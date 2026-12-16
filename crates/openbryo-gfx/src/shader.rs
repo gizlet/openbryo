@@ -1,4 +1,4 @@
-//! Dual-target GLSL shaders: `#version 330 core` on macOS, `#version 300 es` (FP16-friendly) on Linux.
+//! Dual-target GLSL shaders: `#version 330 core` on macOS, `#version 300 es` (FP16-safe) on Linux.
 
 use std::ffi::CString;
 
@@ -6,6 +6,8 @@ use crate::gl::{
     Gl, GLint, GLuint, GL_COMPILE_STATUS, GL_FRAGMENT_SHADER, GL_INFO_LOG_LENGTH, GL_LINK_STATUS,
     GL_VERTEX_SHADER,
 };
+
+pub const MAX_POINT_LIGHTS: usize = 8;
 
 #[cfg(target_os = "macos")]
 const SHADER_HEADER_VS: &str = "#version 330 core\n";
@@ -23,20 +25,25 @@ layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec2 a_uv;
 layout(location = 3) in vec4 a_color;
 
-uniform mat4 u_mvp;
+uniform mat4 u_view_proj;
+uniform mat4 u_model;
 uniform vec3 u_cam_pos;
 
 out vec3 v_normal;
 out vec2 v_uv;
 out vec4 v_color;
+out vec3 v_rel_pos;
 out float v_dist;
 
 void main() {
-    v_normal = a_normal;
+    vec4 world_p = u_model * vec4(a_pos, 1.0);
+    vec3 rel = world_p.xyz - u_cam_pos;
+    v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
-    v_dist = length(a_pos - u_cam_pos);
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    v_rel_pos = rel;
+    v_dist = length(rel);
+    gl_Position = u_view_proj * world_p;
 }
 "#;
 
@@ -44,6 +51,7 @@ const WORLD_FS_BODY: &str = r#"
 in vec3 v_normal;
 in vec2 v_uv;
 in vec4 v_color;
+in vec3 v_rel_pos;
 in float v_dist;
 
 uniform sampler2D u_tex;
@@ -55,6 +63,10 @@ uniform vec3 u_ground_color;
 uniform vec3 u_fog_color;
 uniform vec2 u_fog_range;
 uniform float u_alpha_ref;
+uniform float u_unlit;
+uniform int u_num_lights;
+uniform vec4 u_light_rel_rad[8];
+uniform vec4 u_light_col_int[8];
 
 out vec4 o_color;
 
@@ -65,16 +77,41 @@ void main() {
         discard;
     }
 
-    vec3 n = normalize(v_normal);
-    if (!gl_FrontFacing) {
-        n = -n;
-    }
+    vec3 lit;
+    if (u_unlit > 0.5) {
+        lit = tex.rgb * v_color.rgb * 1.45;
+    } else {
+        vec3 n = normalize(v_normal);
+        if (!gl_FrontFacing) {
+            n = -n;
+        }
 
-    float ndl = max(dot(n, u_sun_dir), 0.0);
-    float back_fill = max(-dot(n, u_sun_dir), 0.0) * 0.14;
-    float hemi = clamp(n.z * 0.5 + 0.5, 0.0, 1.0);
-    vec3 amb = mix(u_ground_color, u_sky_color, hemi) * u_ambient_color;
-    vec3 lit = tex.rgb * v_color.rgb * (amb + u_sun_color * (ndl + back_fill));
+        float ndl = max(dot(n, u_sun_dir), 0.0);
+        float back_fill = max(-dot(n, u_sun_dir), 0.0) * 0.14;
+        float hemi = clamp(n.z * 0.5 + 0.5, 0.0, 1.0);
+        vec3 amb = mix(u_ground_color, u_sky_color, hemi) * u_ambient_color;
+        vec3 light_sum = amb + u_sun_color * (ndl + back_fill);
+
+        for (int i = 0; i < 8; i++) {
+            if (i >= u_num_lights) {
+                break;
+            }
+            vec3 lvec = u_light_rel_rad[i].xyz - v_rel_pos;
+            float dist = length(lvec);
+            float rad = max(u_light_rel_rad[i].w, 1.0);
+            if (dist < rad) {
+                float att = 1.0 - dist / rad;
+                att = att * att;
+                vec3 ldir = lvec / max(dist, 0.001);
+                float wrap_ndl = max(dot(n, ldir), 0.0) * 0.78 + 0.22;
+                light_sum += u_light_col_int[i].rgb * (u_light_col_int[i].w * att * wrap_ndl);
+            }
+        }
+
+        // Soft shoulder compression to prevent harsh blowout when several bright lamps overlap.
+        vec3 toned_light = light_sum / (vec3(1.0) + light_sum * 0.18);
+        lit = tex.rgb * v_color.rgb * toned_light;
+    }
 
     float fog = clamp((v_dist - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1.0), 0.0, 1.0);
     vec3 final_rgb = mix(lit, u_fog_color, fog);
@@ -100,12 +137,22 @@ in vec2 v_ndc;
 uniform vec3 u_cam_forward;
 uniform vec3 u_cam_right;
 uniform vec3 u_cam_up;
-uniform vec2 u_proj_scale; // (tan_half_fov * aspect, tan_half_fov)
+uniform vec2 u_proj_scale;
 uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_moon_dir;
 uniform vec3 u_sky_top;
+uniform vec3 u_sky_mid;
 uniform vec3 u_sky_horizon;
+uniform float u_night_factor;
 
 out vec4 o_color;
+
+float star_hash(vec3 p) {
+    vec3 q = fract(p * vec3(127.1, 311.7, 74.7));
+    q += dot(q, q.yzx + 19.19);
+    return fract((q.x + q.y) * q.z);
+}
 
 void main() {
     vec3 dir = normalize(
@@ -114,17 +161,132 @@ void main() {
         + u_cam_up * (v_ndc.y * u_proj_scale.y)
     );
     float h = clamp(dir.z, 0.0, 1.0);
-    float t = pow(h, 0.55);
-    vec3 col = mix(u_sky_horizon, u_sky_top, t);
+    vec3 low = mix(u_sky_horizon, u_sky_mid, smoothstep(0.0, 0.24, h));
+    vec3 col = mix(low, u_sky_top, smoothstep(0.18, 0.88, h));
+
+    // Sun disc + warm atmospheric Mie scattering near horizon
+    float sun_vis = smoothstep(-0.10, 0.08, u_sun_dir.z);
     float sun_amt = max(dot(dir, u_sun_dir), 0.0);
-    col += vec3(1.0, 0.88, 0.65) * (pow(sun_amt, 64.0) * 0.65 + pow(sun_amt, 8.0) * 0.14);
+    float horizon_warm = exp(-h * 4.2) * pow(sun_amt, 3.0);
+    col += u_sun_color * sun_vis * (
+        pow(sun_amt, 240.0) * 1.45
+        + pow(sun_amt, 28.0) * 0.38
+        + horizon_warm * 0.42
+    );
+
+    // Desert night stars and moon
+    if (u_night_factor > 0.01 && dir.z > 0.02) {
+        float moon_amt = max(dot(dir, u_moon_dir), 0.0);
+        col += vec3(0.82, 0.88, 1.0) * u_night_factor * (
+            smoothstep(0.9985, 0.9993, moon_amt) * 1.15
+            + pow(moon_amt, 24.0) * 0.16
+        );
+        vec3 cell = floor(dir * 260.0);
+        float sh = star_hash(cell);
+        if (sh > 0.9945) {
+            float bright = (sh - 0.9945) / 0.0055;
+            col += vec3(0.92, 0.95, 1.0) * (bright * bright * u_night_factor * smoothstep(0.04, 0.30, dir.z) * 0.85);
+        }
+    }
+
     o_color = vec4(col, 1.0);
+}
+"#;
+
+const WATER_VS_BODY: &str = r#"
+layout(location = 0) in vec3 a_pos;
+
+uniform mat4 u_view_proj;
+uniform vec3 u_cam_pos;
+
+out vec2 v_world_xy;
+out vec3 v_rel_pos;
+out float v_dist;
+
+void main() {
+    vec3 rel = a_pos - u_cam_pos;
+    v_world_xy = a_pos.xy * 0.012;
+    v_rel_pos = rel;
+    v_dist = length(rel);
+    gl_Position = u_view_proj * vec4(a_pos, 1.0);
+}
+"#;
+
+const WATER_FS_BODY: &str = r#"
+in vec2 v_world_xy;
+in vec3 v_rel_pos;
+in float v_dist;
+
+uniform float u_time;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_sky_color;
+uniform vec3 u_fog_color;
+uniform vec2 u_fog_range;
+
+out vec4 o_color;
+
+void main() {
+    float w1 = sin(v_world_xy.x * 3.1 + u_time * 1.4 + sin(v_world_xy.y * 2.2 - u_time * 0.8));
+    float w2 = cos(v_world_xy.y * 4.3 - u_time * 1.7 + cos(v_world_xy.x * 2.7 + u_time * 1.1));
+    vec3 n = normalize(vec3(w1 * 0.09, w2 * 0.09, 1.0));
+    vec3 v = normalize(-v_rel_pos);
+    float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+
+    vec3 deep_tint = vec3(0.11, 0.24, 0.26);
+    vec3 shallow_tint = vec3(0.22, 0.38, 0.36);
+    vec3 base = mix(deep_tint, shallow_tint, 0.5 + 0.25 * (w1 + w2));
+    vec3 refl = mix(base, u_sky_color * 0.85, clamp(0.22 + fresnel * 0.62, 0.0, 0.85));
+
+    vec3 h = normalize(u_sun_dir + v);
+    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.75;
+    vec3 lit = refl + u_sun_color * spec;
+
+    float fog = clamp((v_dist - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1.0), 0.0, 1.0);
+    vec3 final_rgb = mix(lit, u_fog_color, fog);
+    o_color = vec4(final_rgb, clamp(0.68 + fresnel * 0.24, 0.65, 0.92));
+}
+"#;
+
+const HUD_VS_BODY: &str = r#"
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+
+uniform vec2 u_screen_size;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    vec2 ndc = vec2(
+        (a_pos.x / max(u_screen_size.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (a_pos.y / max(u_screen_size.y, 1.0)) * 2.0
+    );
+    v_uv = a_uv;
+    v_color = a_color;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#;
+
+const HUD_FS_BODY: &str = r#"
+in vec2 v_uv;
+in vec4 v_color;
+
+uniform sampler2D u_atlas;
+
+out vec4 o_color;
+
+void main() {
+    vec4 tex = texture(u_atlas, v_uv);
+    o_color = tex * v_color;
 }
 "#;
 
 pub struct WorldProgram {
     pub program: GLuint,
-    pub u_mvp: GLint,
+    pub u_view_proj: GLint,
+    pub u_model: GLint,
     pub u_cam_pos: GLint,
     pub u_tex: GLint,
     pub u_sun_dir: GLint,
@@ -135,6 +297,10 @@ pub struct WorldProgram {
     pub u_fog_color: GLint,
     pub u_fog_range: GLint,
     pub u_alpha_ref: GLint,
+    pub u_unlit: GLint,
+    pub u_num_lights: GLint,
+    pub u_light_rel_rad: GLint,
+    pub u_light_col_int: GLint,
 }
 
 impl WorldProgram {
@@ -144,7 +310,8 @@ impl WorldProgram {
         let program = link_program(gl, &vs, &fs)?;
         Ok(Self {
             program,
-            u_mvp: gl.uniform_location(program, "u_mvp"),
+            u_view_proj: gl.uniform_location(program, "u_view_proj"),
+            u_model: gl.uniform_location(program, "u_model"),
             u_cam_pos: gl.uniform_location(program, "u_cam_pos"),
             u_tex: gl.uniform_location(program, "u_tex"),
             u_sun_dir: gl.uniform_location(program, "u_sun_dir"),
@@ -155,6 +322,10 @@ impl WorldProgram {
             u_fog_color: gl.uniform_location(program, "u_fog_color"),
             u_fog_range: gl.uniform_location(program, "u_fog_range"),
             u_alpha_ref: gl.uniform_location(program, "u_alpha_ref"),
+            u_unlit: gl.uniform_location(program, "u_unlit"),
+            u_num_lights: gl.uniform_location(program, "u_num_lights"),
+            u_light_rel_rad: gl.uniform_location(program, "u_light_rel_rad[0]"),
+            u_light_col_int: gl.uniform_location(program, "u_light_col_int[0]"),
         })
     }
 }
@@ -166,8 +337,12 @@ pub struct SkyProgram {
     pub u_cam_up: GLint,
     pub u_proj_scale: GLint,
     pub u_sun_dir: GLint,
+    pub u_sun_color: GLint,
+    pub u_moon_dir: GLint,
     pub u_sky_top: GLint,
+    pub u_sky_mid: GLint,
     pub u_sky_horizon: GLint,
+    pub u_night_factor: GLint,
 }
 
 impl SkyProgram {
@@ -182,8 +357,62 @@ impl SkyProgram {
             u_cam_up: gl.uniform_location(program, "u_cam_up"),
             u_proj_scale: gl.uniform_location(program, "u_proj_scale"),
             u_sun_dir: gl.uniform_location(program, "u_sun_dir"),
+            u_sun_color: gl.uniform_location(program, "u_sun_color"),
+            u_moon_dir: gl.uniform_location(program, "u_moon_dir"),
             u_sky_top: gl.uniform_location(program, "u_sky_top"),
+            u_sky_mid: gl.uniform_location(program, "u_sky_mid"),
             u_sky_horizon: gl.uniform_location(program, "u_sky_horizon"),
+            u_night_factor: gl.uniform_location(program, "u_night_factor"),
+        })
+    }
+}
+
+pub struct WaterProgram {
+    pub program: GLuint,
+    pub u_view_proj: GLint,
+    pub u_cam_pos: GLint,
+    pub u_time: GLint,
+    pub u_sun_dir: GLint,
+    pub u_sun_color: GLint,
+    pub u_sky_color: GLint,
+    pub u_fog_color: GLint,
+    pub u_fog_range: GLint,
+}
+
+impl WaterProgram {
+    pub fn build(gl: &Gl) -> Result<Self, String> {
+        let vs = format!("{SHADER_HEADER_VS}{WATER_VS_BODY}");
+        let fs = format!("{SHADER_HEADER_FS}{WATER_FS_BODY}");
+        let program = link_program(gl, &vs, &fs)?;
+        Ok(Self {
+            program,
+            u_view_proj: gl.uniform_location(program, "u_view_proj"),
+            u_cam_pos: gl.uniform_location(program, "u_cam_pos"),
+            u_time: gl.uniform_location(program, "u_time"),
+            u_sun_dir: gl.uniform_location(program, "u_sun_dir"),
+            u_sun_color: gl.uniform_location(program, "u_sun_color"),
+            u_sky_color: gl.uniform_location(program, "u_sky_color"),
+            u_fog_color: gl.uniform_location(program, "u_fog_color"),
+            u_fog_range: gl.uniform_location(program, "u_fog_range"),
+        })
+    }
+}
+
+pub struct HudProgram {
+    pub program: GLuint,
+    pub u_screen_size: GLint,
+    pub u_atlas: GLint,
+}
+
+impl HudProgram {
+    pub fn build(gl: &Gl) -> Result<Self, String> {
+        let vs = format!("{SHADER_HEADER_VS}{HUD_VS_BODY}");
+        let fs = format!("{SHADER_HEADER_FS}{HUD_FS_BODY}");
+        let program = link_program(gl, &vs, &fs)?;
+        Ok(Self {
+            program,
+            u_screen_size: gl.uniform_location(program, "u_screen_size"),
+            u_atlas: gl.uniform_location(program, "u_atlas"),
         })
     }
 }

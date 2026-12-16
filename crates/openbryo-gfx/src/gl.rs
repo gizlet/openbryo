@@ -24,6 +24,7 @@ pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_LESS: GLenum = 0x0201;
 pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_ONE: GLenum = 1;
 pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 pub const GL_BACK: GLenum = 0x0405;
@@ -39,6 +40,7 @@ pub const GL_UNSIGNED_INT: GLenum = 0x1405;
 pub const GL_FLOAT: GLenum = 0x1406;
 pub const GL_RGB: GLenum = 0x1907;
 pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_NEAREST: GLint = 0x2600;
 pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_LINEAR_MIPMAP_LINEAR: GLint = 0x2703;
 pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -46,6 +48,7 @@ pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 pub const GL_REPEAT: GLint = 0x2901;
+pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 pub const GL_POLYGON_OFFSET_FILL: GLenum = 0x8037;
 
 pub const GL_RGB8: GLenum = 0x8051;
@@ -59,6 +62,7 @@ pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
 
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
@@ -137,6 +141,8 @@ pub struct Gl {
     pub Uniform1f: unsafe extern "C" fn(GLint, GLfloat),
     pub Uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
     pub Uniform3f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat),
+    pub Uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
+    pub Uniform4fv: unsafe extern "C" fn(GLint, GLsizei, *const GLfloat),
     pub UniformMatrix4fv: unsafe extern "C" fn(GLint, GLsizei, GLboolean, *const GLfloat),
 
     pub GenFramebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
@@ -246,6 +252,11 @@ impl Gl {
             Uniform1f: load_fn!(Uniform1f, unsafe extern "C" fn(GLint, GLfloat)),
             Uniform2f: load_fn!(Uniform2f, unsafe extern "C" fn(GLint, GLfloat, GLfloat)),
             Uniform3f: load_fn!(Uniform3f, unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat)),
+            Uniform4f: load_fn!(
+                Uniform4f,
+                unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat)
+            ),
+            Uniform4fv: load_fn!(Uniform4fv, unsafe extern "C" fn(GLint, GLsizei, *const GLfloat)),
             UniformMatrix4fv: load_fn!(
                 UniformMatrix4fv,
                 unsafe extern "C" fn(GLint, GLsizei, GLboolean, *const GLfloat)

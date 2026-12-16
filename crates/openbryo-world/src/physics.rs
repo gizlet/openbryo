@@ -1,0 +1,845 @@
+//! Walkable first-person physics, spatial-grid triangle + terrain collision, and crosshair raycasting.
+
+use std::collections::HashMap;
+
+use openbryo_formats::math::{Aabb, Vec3};
+
+use crate::terrain::TerrainHeightMap;
+
+const GRID_CELL_SIZE: f32 = 128.0;
+/// Minimum |normal.z| to treat a surface as walkable (~49 degrees max slope).
+const WALKABLE_NORMAL_Z: f32 = 0.65;
+
+pub const PLAYER_RADIUS: f32 = 22.0;
+pub const PLAYER_STAND_HEIGHT: f32 = 120.0;
+pub const PLAYER_STAND_EYE: f32 = 108.0;
+pub const PLAYER_CROUCH_HEIGHT: f32 = 72.0;
+pub const PLAYER_CROUCH_EYE: f32 = 64.0;
+pub const PLAYER_STEP_HEIGHT: f32 = 28.0;
+pub const PLAYER_GRAVITY: f32 = -900.0;
+pub const PLAYER_JUMP_SPEED: f32 = 340.0;
+pub const PLAYER_WALK_SPEED: f32 = 250.0;
+pub const PLAYER_SPRINT_MULT: f32 = 1.75;
+pub const PLAYER_CROUCH_MULT: f32 = 0.55;
+
+#[derive(Clone, Copy, Debug)]
+struct ColliderTri {
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    normal: Vec3,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    min_z: f32,
+    max_z: f32,
+}
+
+/// Fast 2D uniform-grid collision world combining solid static/door triangles and exterior `LAND` terrain.
+#[derive(Clone, Debug, Default)]
+pub struct SpatialCollider {
+    triangles: Vec<ColliderTri>,
+    grid: HashMap<(i32, i32), Vec<u32>>,
+    terrain: TerrainHeightMap,
+}
+
+impl SpatialCollider {
+    pub fn set_terrain(&mut self, terrain: TerrainHeightMap) {
+        self.terrain = terrain;
+    }
+
+    pub fn terrain(&self) -> &TerrainHeightMap {
+        &self.terrain
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    pub fn add_triangle(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {
+        let e1 = v1.sub(v0);
+        let e2 = v2.sub(v0);
+        let cross = e1.cross(e2);
+        let area2 = cross.length();
+        if !area2.is_finite() || area2 < 1e-2 {
+            return;
+        }
+        let normal = cross.scale(1.0 / area2);
+        let min_x = v0.x.min(v1.x).min(v2.x);
+        let max_x = v0.x.max(v1.x).max(v2.x);
+        let min_y = v0.y.min(v1.y).min(v2.y);
+        let max_y = v0.y.max(v1.y).max(v2.y);
+        let min_z = v0.z.min(v1.z).min(v2.z);
+        let max_z = v0.z.max(v1.z).max(v2.z);
+
+        let idx = self.triangles.len() as u32;
+        self.triangles.push(ColliderTri {
+            v0,
+            v1,
+            v2,
+            normal,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            min_z,
+            max_z,
+        });
+
+        let gx0 = (min_x / GRID_CELL_SIZE).floor() as i32;
+        let gx1 = (max_x / GRID_CELL_SIZE).floor() as i32;
+        let gy0 = (min_y / GRID_CELL_SIZE).floor() as i32;
+        let gy1 = (max_y / GRID_CELL_SIZE).floor() as i32;
+        // Clamp degenerate huge triangles from polluting thousands of cells.
+        if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+            return;
+        }
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                self.grid.entry((gx, gy)).or_default().push(idx);
+            }
+        }
+    }
+
+    /// Sample the highest walkable surface (terrain or mesh triangle) at `(x, y)` whose Z lies
+    /// within `[max_z - max_drop, max_z]`. Uses a 5-point foot footprint to bridge tiny mesh seams.
+    pub fn ground_height_below(
+        &self,
+        x: f32,
+        y: f32,
+        max_z: f32,
+        max_drop: f32,
+    ) -> Option<(f32, Vec3)> {
+        let min_z = max_z - max_drop;
+        let mut best: Option<(f32, Vec3)> = None;
+
+        // 1. Continuous terrain heightfield
+        if let Some(th) = self.terrain.sample(x, y) {
+            if th <= max_z && th >= min_z {
+                let n = self.terrain.sample_normal(x, y).unwrap_or(Vec3::Z);
+                best = Some((th, n));
+            }
+        }
+
+        // 2. Walkable mesh triangles across small foot footprint
+        let r = 8.0f32;
+        let probes = [
+            (x, y),
+            (x + r, y),
+            (x - r, y),
+            (x, y + r),
+            (x, y - r),
+        ];
+
+        let gx0 = ((x - r) / GRID_CELL_SIZE).floor() as i32;
+        let gx1 = ((x + r) / GRID_CELL_SIZE).floor() as i32;
+        let gy0 = ((y - r) / GRID_CELL_SIZE).floor() as i32;
+        let gy1 = ((y + r) / GRID_CELL_SIZE).floor() as i32;
+
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let Some(list) = self.grid.get(&(gx, gy)) else {
+                    continue;
+                };
+                for &ti in list {
+                    let tri = &self.triangles[ti as usize];
+                    if tri.normal.z.abs() < WALKABLE_NORMAL_Z {
+                        continue;
+                    }
+                    if tri.min_z > max_z || tri.max_z < min_z {
+                        continue;
+                    }
+                    if tri.max_x < x - r || tri.min_x > x + r || tri.max_y < y - r || tri.min_y > y + r {
+                        continue;
+                    }
+                    for &(px, py) in &probes {
+                        if let Some(z) = eval_triangle_z_at_xy(tri, px, py) {
+                            if z <= max_z && z >= min_z {
+                                let better = match best {
+                                    Some((bz, _)) => z > bz,
+                                    None => true,
+                                };
+                                if better {
+                                    let up_n = if tri.normal.z >= 0.0 {
+                                        tri.normal
+                                    } else {
+                                        tri.normal.scale(-1.0)
+                                    };
+                                    best = Some((z, up_n));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Find the lowest ceiling triangle above `(x, y, start_z)` within `max_rise`.
+    pub fn ceiling_height_above(&self, x: f32, y: f32, start_z: f32, max_rise: f32) -> Option<f32> {
+        let max_z = start_z + max_rise;
+        let gx = (x / GRID_CELL_SIZE).floor() as i32;
+        let gy = (y / GRID_CELL_SIZE).floor() as i32;
+        let list = self.grid.get(&(gx, gy))?;
+        let mut best: Option<f32> = None;
+        for &ti in list {
+            let tri = &self.triangles[ti as usize];
+            if tri.normal.z.abs() < 0.5 || tri.max_z < start_z || tri.min_z > max_z {
+                continue;
+            }
+            if let Some(z) = eval_triangle_z_at_xy(tri, x, y) {
+                if z >= start_z && z <= max_z {
+                    best = Some(match best {
+                        Some(b) => b.min(z),
+                        None => z,
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    /// Resolve horizontal capsule penetration against solid walls/obstacles above `foot_z + step_height`.
+    pub fn resolve_capsule_horizontal(
+        &self,
+        mut pos: Vec3,
+        radius: f32,
+        height: f32,
+        step_height: f32,
+    ) -> Vec3 {
+        let z_low = pos.z + step_height + radius * 0.35;
+        let z_mid = pos.z + height * 0.55;
+        let z_high = (pos.z + height - radius * 0.6).max(z_low);
+        let sphere_zs = [z_low, z_mid, z_high];
+        let cap_min_z = pos.z + step_height;
+        let cap_max_z = pos.z + height;
+        let r2 = radius * radius;
+
+        for _iter in 0..4 {
+            let mut moved = false;
+            let gx0 = ((pos.x - radius) / GRID_CELL_SIZE).floor() as i32;
+            let gx1 = ((pos.x + radius) / GRID_CELL_SIZE).floor() as i32;
+            let gy0 = ((pos.y - radius) / GRID_CELL_SIZE).floor() as i32;
+            let gy1 = ((pos.y + radius) / GRID_CELL_SIZE).floor() as i32;
+
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let Some(list) = self.grid.get(&(gx, gy)) else {
+                        continue;
+                    };
+                    for &ti in list {
+                        let tri = &self.triangles[ti as usize];
+                        if tri.max_z <= cap_min_z || tri.min_z >= cap_max_z {
+                            continue;
+                        }
+                        if tri.max_x < pos.x - radius
+                            || tri.min_x > pos.x + radius
+                            || tri.max_y < pos.y - radius
+                            || tri.min_y > pos.y + radius
+                        {
+                            continue;
+                        }
+                        // Flat floors/ceilings are handled vertically; only push horizontally against
+                        // walls, furniture sides, steep slopes, or solid obstacles in the torso band.
+                        if tri.normal.z.abs() >= 0.85 {
+                            continue;
+                        }
+
+                        for &sz in &sphere_zs {
+                            let center = Vec3::new(pos.x, pos.y, sz);
+                            let cp = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
+                            let diff = center.sub(cp);
+                            let dist_sq = diff.length_sq();
+                            if dist_sq < r2 && dist_sq > 1e-8 {
+                                let dist = dist_sq.sqrt();
+                                let pen = radius - dist;
+                                let hlen = (diff.x * diff.x + diff.y * diff.y).sqrt();
+                                if hlen > 1e-4 {
+                                    // Project pushout onto XY plane to keep horizontal wall slide crisp.
+                                    let push = pen.min(radius);
+                                    pos.x += (diff.x / hlen) * push;
+                                    pos.y += (diff.y / hlen) * push;
+                                    moved = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        pos
+    }
+}
+
+/// Raycast from `origin` along unit `dir` up to `max_dist` against a list of AABBs,
+/// returning `(index, distance)` for the closest hit.
+pub fn raycast_aabbs(
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    aabbs: &[Aabb],
+    expand_margin: f32,
+) -> Option<(usize, f32)> {
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, aabb) in aabbs.iter().enumerate() {
+        let box_hit = if expand_margin > 0.0 {
+            aabb.expanded(expand_margin)
+                .intersects_ray(origin, dir, max_dist)
+        } else {
+            aabb.intersects_ray(origin, dir, max_dist)
+        };
+        if let Some(t) = box_hit {
+            let better = match best {
+                Some((_, bt)) => t < bt,
+                None => true,
+            };
+            if better {
+                best = Some((idx, t));
+            }
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoveInput {
+    pub forward: f32,
+    pub strafe: f32,
+    pub fly_vertical: f32,
+    pub sprint: bool,
+    pub crouch: bool,
+    pub jump_pressed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerController {
+    pub foot_pos: Vec3,
+    pub vel: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub walk_mode: bool,
+    pub grounded: bool,
+    pub crouching: bool,
+    pub distance_walked: f32,
+}
+
+impl PlayerController {
+    /// Spawn a player in Walk mode (default) grounded cleanly onto the floor/terrain below `hint_eye_or_foot`.
+    /// When `is_foot_pos` is true, `pos` is treated as foot coordinates (e.g. `XTEL` destination or `COCMarkerHeading`);
+    /// otherwise `pos` is treated as an eye-height camera spawn and shifted down by `PLAYER_STAND_EYE`.
+    pub fn spawn_grounded(
+        pos: Vec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        is_foot_pos: bool,
+        walk_mode: bool,
+        collider: &SpatialCollider,
+    ) -> Self {
+        let mut foot = if is_foot_pos {
+            pos
+        } else {
+            Vec3::new(pos.x, pos.y, pos.z - PLAYER_STAND_EYE)
+        };
+
+        let mut grounded = false;
+        if walk_mode {
+            // Probe downward from slightly above the spawn feet to land cleanly on floor/porch/terrain.
+            if let Some((gz, _)) = collider.ground_height_below(foot.x, foot.y, foot.z + 96.0, 2048.0)
+            {
+                foot.z = gz;
+                grounded = true;
+            } else if let Some(tz) = collider.terrain().sample(foot.x, foot.y) {
+                foot.z = tz;
+                grounded = true;
+            }
+        }
+
+        Self {
+            foot_pos: foot,
+            vel: Vec3::ZERO,
+            yaw_deg,
+            pitch_deg,
+            walk_mode,
+            grounded,
+            crouching: false,
+            distance_walked: 0.0,
+        }
+    }
+
+    pub fn eye_height(&self) -> f32 {
+        if self.crouching {
+            PLAYER_CROUCH_EYE
+        } else {
+            PLAYER_STAND_EYE
+        }
+    }
+
+    pub fn capsule_height(&self) -> f32 {
+        if self.crouching {
+            PLAYER_CROUCH_HEIGHT
+        } else {
+            PLAYER_STAND_HEIGHT
+        }
+    }
+
+    pub fn eye_pos(&self) -> Vec3 {
+        Vec3::new(
+            self.foot_pos.x,
+            self.foot_pos.y,
+            self.foot_pos.z + self.eye_height(),
+        )
+    }
+
+    pub fn forward_dir(&self) -> Vec3 {
+        let yaw = self.yaw_deg.to_radians();
+        let pitch = self.pitch_deg.to_radians();
+        Vec3::new(yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()).normalize_or_z()
+    }
+
+    pub fn toggle_walk_mode(&mut self, collider: &SpatialCollider) {
+        self.walk_mode = !self.walk_mode;
+        self.vel = Vec3::ZERO;
+        if self.walk_mode {
+            // If toggled back to walk near ground, snap softly if very close; otherwise fall under gravity.
+            if let Some((gz, _)) =
+                collider.ground_height_below(self.foot_pos.x, self.foot_pos.y, self.foot_pos.z + 32.0, 48.0)
+            {
+                self.foot_pos.z = gz;
+                self.grounded = true;
+            } else {
+                self.grounded = false;
+            }
+        } else {
+            self.grounded = false;
+            self.crouching = false;
+        }
+    }
+
+    /// Advance the player controller by `dt` seconds. Returns `true` if a footstep cadence crossed.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        input: MoveInput,
+        is_interior: bool,
+        collider: &SpatialCollider,
+    ) -> bool {
+        let dt = dt.clamp(0.0001, 0.05);
+        if !self.walk_mode {
+            self.step_free_fly(dt, input, is_interior);
+            return false;
+        }
+
+        self.crouching = input.crouch;
+        let height = self.capsule_height();
+
+        // Horizontal movement vector on XY plane
+        let yaw = self.yaw_deg.to_radians();
+        let flat_fwd = Vec3::new(yaw.sin(), yaw.cos(), 0.0);
+        let flat_right = Vec3::new(yaw.cos(), -yaw.sin(), 0.0);
+        let mut wish = flat_fwd
+            .scale(input.forward)
+            .add(flat_right.scale(input.strafe));
+        let wish_len = wish.length();
+        if wish_len > 1.0 {
+            wish = wish.scale(1.0 / wish_len);
+        }
+
+        let mut speed = PLAYER_WALK_SPEED;
+        if input.sprint && !self.crouching {
+            speed *= PLAYER_SPRINT_MULT;
+        } else if self.crouching {
+            speed *= PLAYER_CROUCH_MULT;
+        }
+
+        let desired_dx = wish.x * speed * dt;
+        let desired_dy = wish.y * speed * dt;
+        let desired_dist = (desired_dx * desired_dx + desired_dy * desired_dy).sqrt();
+
+        // 1. Try horizontal movement with wall slide + step-up over stairs/porches
+        if desired_dist > 1e-5 {
+            let flat_target = Vec3::new(
+                self.foot_pos.x + desired_dx,
+                self.foot_pos.y + desired_dy,
+                self.foot_pos.z,
+            );
+            let flat_resolved = collider.resolve_capsule_horizontal(
+                flat_target,
+                PLAYER_RADIUS,
+                height,
+                PLAYER_STEP_HEIGHT,
+            );
+            let flat_prog = ((flat_resolved.x - self.foot_pos.x).powi(2)
+                + (flat_resolved.y - self.foot_pos.y).powi(2))
+            .sqrt();
+
+            let mut chosen = flat_resolved;
+
+            // If grounded and blocked or climbing stairs, test a stepped-up capsule.
+            if self.grounded && flat_prog < desired_dist * 0.90 {
+                let stepped_target = Vec3::new(
+                    self.foot_pos.x + desired_dx,
+                    self.foot_pos.y + desired_dy,
+                    self.foot_pos.z + PLAYER_STEP_HEIGHT,
+                );
+                let stepped_resolved = collider.resolve_capsule_horizontal(
+                    stepped_target,
+                    PLAYER_RADIUS,
+                    height,
+                    8.0,
+                );
+                let stepped_prog = ((stepped_resolved.x - self.foot_pos.x).powi(2)
+                    + (stepped_resolved.y - self.foot_pos.y).powi(2))
+                .sqrt();
+
+                if stepped_prog > flat_prog + 0.25 {
+                    // Check there's actually walkable ground on the step and headroom above it.
+                    if let Some((step_gz, _)) = collider.ground_height_below(
+                        stepped_resolved.x,
+                        stepped_resolved.y,
+                        self.foot_pos.z + PLAYER_STEP_HEIGHT + 4.0,
+                        PLAYER_STEP_HEIGHT + 8.0,
+                    ) {
+                        let ceiling_ok = collider
+                            .ceiling_height_above(
+                                stepped_resolved.x,
+                                stepped_resolved.y,
+                                step_gz + 16.0,
+                                height,
+                            )
+                            .map(|cz| cz >= step_gz + height - 4.0)
+                            .unwrap_or(true);
+                        if ceiling_ok && step_gz >= self.foot_pos.z - 2.0 {
+                            chosen = Vec3::new(stepped_resolved.x, stepped_resolved.y, step_gz);
+                        }
+                    }
+                }
+            }
+
+            let moved_xy = ((chosen.x - self.foot_pos.x).powi(2)
+                + (chosen.y - self.foot_pos.y).powi(2))
+            .sqrt();
+            self.foot_pos = chosen;
+            if self.grounded {
+                self.distance_walked += moved_xy;
+            }
+        }
+
+        // 2. Jump & gravity
+        if self.grounded && input.jump_pressed {
+            self.vel.z = PLAYER_JUMP_SPEED;
+            self.grounded = false;
+        }
+        if !self.grounded {
+            self.vel.z = (self.vel.z + PLAYER_GRAVITY * dt).max(-2200.0);
+        }
+
+        let prev_z = self.foot_pos.z;
+        let next_z = prev_z + self.vel.z * dt;
+
+        // Ceiling clamp while rising
+        if self.vel.z > 0.0 {
+            if let Some(cz) = collider.ceiling_height_above(
+                self.foot_pos.x,
+                self.foot_pos.y,
+                prev_z + height * 0.5,
+                height * 0.5 + (next_z - prev_z) + 8.0,
+            ) {
+                if next_z + height > cz {
+                    self.foot_pos.z = (cz - height).max(prev_z);
+                    self.vel.z = 0.0;
+                } else {
+                    self.foot_pos.z = next_z;
+                }
+            } else {
+                self.foot_pos.z = next_z;
+            }
+        } else {
+            // Probe walkable floor from slightly above prev_z (to climb smooth slopes & stairs)
+            let probe_top = prev_z + PLAYER_STEP_HEIGHT;
+            let probe_drop = if self.grounded {
+                PLAYER_STEP_HEIGHT * 2.2
+            } else {
+                PLAYER_STEP_HEIGHT + (prev_z - next_z).max(0.0) + 12.0
+            };
+
+            if let Some((gz, _normal)) =
+                collider.ground_height_below(self.foot_pos.x, self.foot_pos.y, probe_top, probe_drop)
+            {
+                if self.grounded {
+                    // Stay smoothly stuck to slopes & stairs descending within step_height
+                    if gz >= prev_z - PLAYER_STEP_HEIGHT && gz <= prev_z + PLAYER_STEP_HEIGHT {
+                        self.foot_pos.z = gz;
+                        self.vel.z = 0.0;
+                        self.grounded = true;
+                    } else {
+                        self.foot_pos.z = next_z;
+                        self.grounded = false;
+                    }
+                } else if next_z <= gz + 2.0 {
+                    self.foot_pos.z = gz;
+                    self.vel.z = 0.0;
+                    self.grounded = true;
+                } else {
+                    self.foot_pos.z = next_z;
+                }
+            } else {
+                self.foot_pos.z = next_z;
+                self.grounded = false;
+            }
+        }
+
+        // Exterior terrain floor safety net: never tunnel beneath exterior ground heightmap.
+        if let Some(tz) = collider.terrain().sample(self.foot_pos.x, self.foot_pos.y) {
+            if self.foot_pos.z < tz {
+                self.foot_pos.z = tz;
+                if self.vel.z < 0.0 {
+                    self.vel.z = 0.0;
+                }
+                self.grounded = true;
+            }
+        }
+
+        // Footstep cadence every ~115 units walked
+        if self.grounded && self.distance_walked >= 115.0 {
+            self.distance_walked -= 115.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn step_free_fly(&mut self, dt: f32, input: MoveInput, is_interior: bool) {
+        let base_speed = if is_interior { 260.0 } else { 680.0 };
+        let mult = if input.sprint { 3.5 } else { 1.0 };
+        let fwd = self.forward_dir();
+        let right = fwd.cross(Vec3::Z).normalize_or_z();
+        let delta = fwd
+            .scale(input.forward)
+            .add(right.scale(input.strafe))
+            .add(Vec3::Z.scale(input.fly_vertical))
+            .scale(base_speed * mult * dt);
+        self.foot_pos = self.foot_pos.add(delta);
+    }
+}
+
+/// Evaluate triangle Z at `(px, py)` if `(px, py)` falls inside the triangle's XY projection.
+#[inline]
+fn eval_triangle_z_at_xy(tri: &ColliderTri, px: f32, py: f32) -> Option<f32> {
+    let ax = tri.v0.x;
+    let ay = tri.v0.y;
+    let bx = tri.v1.x;
+    let by = tri.v1.y;
+    let cx = tri.v2.x;
+    let cy = tri.v2.y;
+
+    let v0x = bx - ax;
+    let v0y = by - ay;
+    let v1x = cx - ax;
+    let v1y = cy - ay;
+    let denom = v0x * v1y - v1x * v0y;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let dx = px - ax;
+    let dy = py - ay;
+    let u = (dx * v1y - v1x * dy) * inv;
+    let v = (v0x * dy - dx * v0y) * inv;
+    const EPS: f32 = -1e-3;
+    if u >= EPS && v >= EPS && (u + v) <= 1.0 - EPS {
+        let w = 1.0 - u - v;
+        Some(w * tri.v0.z + u * tri.v1.z + v * tri.v2.z)
+    } else {
+        None
+    }
+}
+
+/// Exact closest point on triangle `(a, b, c)` to query point `p` (Ericson Voronoi-region test).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b.sub(a);
+    let ac = c.sub(a);
+    let ap = p.sub(a);
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p.sub(b);
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a.add(ab.scale(v));
+    }
+
+    let cp = p.sub(c);
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a.add(ac.scale(w));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b.add(c.sub(b).scale(w));
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_quad(col: &mut SpatialCollider, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
+        col.add_triangle(a, b, c);
+        col.add_triangle(a, c, d);
+    }
+
+    #[test]
+    fn player_settles_on_floor_without_falling_through() {
+        let mut col = SpatialCollider::default();
+        add_quad(
+            &mut col,
+            Vec3::new(-200.0, -200.0, 100.0),
+            Vec3::new(200.0, -200.0, 100.0),
+            Vec3::new(200.0, 200.0, 100.0),
+            Vec3::new(-200.0, 200.0, 100.0),
+        );
+
+        let mut player = PlayerController::spawn_grounded(
+            Vec3::new(0.0, 0.0, 140.0),
+            0.0,
+            0.0,
+            true,
+            true,
+            &col,
+        );
+        assert!(player.grounded);
+        assert!((player.foot_pos.z - 100.0).abs() < 1e-2);
+
+        // Simulate 60 gravity ticks standing still
+        for _ in 0..60 {
+            player.step(1.0 / 60.0, MoveInput::default(), true, &col);
+        }
+        assert!(player.grounded);
+        assert!((player.foot_pos.z - 100.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn player_steps_up_stairs_and_slides_along_wall() {
+        let mut col = SpatialCollider::default();
+        // Lower floor at z=0, y in [-100, 100]
+        add_quad(
+            &mut col,
+            Vec3::new(-200.0, -100.0, 0.0),
+            Vec3::new(200.0, -100.0, 0.0),
+            Vec3::new(200.0, 100.0, 0.0),
+            Vec3::new(-200.0, 100.0, 0.0),
+        );
+        // Step riser at y=100 (z=0..20) and upper landing at z=20, y in [100, 300]
+        add_quad(
+            &mut col,
+            Vec3::new(-200.0, 100.0, 0.0),
+            Vec3::new(200.0, 100.0, 0.0),
+            Vec3::new(200.0, 100.0, 20.0),
+            Vec3::new(-200.0, 100.0, 20.0),
+        );
+        add_quad(
+            &mut col,
+            Vec3::new(-200.0, 100.0, 20.0),
+            Vec3::new(200.0, 100.0, 20.0),
+            Vec3::new(200.0, 300.0, 20.0),
+            Vec3::new(-200.0, 300.0, 20.0),
+        );
+        // Solid wall at y=250 (z=20..220)
+        add_quad(
+            &mut col,
+            Vec3::new(-200.0, 250.0, 20.0),
+            Vec3::new(200.0, 250.0, 20.0),
+            Vec3::new(200.0, 250.0, 220.0),
+            Vec3::new(-200.0, 250.0, 220.0),
+        );
+
+        let mut player = PlayerController::spawn_grounded(
+            Vec3::new(0.0, 50.0, 0.0),
+            0.0, // North (+Y)
+            0.0,
+            true,
+            true,
+            &col,
+        );
+        // Walk north up the step and into the wall with slight strafe
+        for _ in 0..90 {
+            player.step(
+                1.0 / 60.0,
+                MoveInput {
+                    forward: 1.0,
+                    strafe: 0.4,
+                    ..Default::default()
+                },
+                true,
+                &col,
+            );
+        }
+        assert!(player.grounded);
+        assert!(
+            (player.foot_pos.z - 20.0).abs() < 1.0,
+            "expected player to climb onto z=20 step, got z={}",
+            player.foot_pos.z
+        );
+        // Should slide along wall at y=250 without penetrating past y=250-radius
+        assert!(
+            player.foot_pos.y <= 250.0 - PLAYER_RADIUS + 2.0,
+            "player tunneled through wall: y={}",
+            player.foot_pos.y
+        );
+        assert!(
+            player.foot_pos.x > 40.0,
+            "player should slide east along wall, got x={}",
+            player.foot_pos.x
+        );
+    }
+
+    #[test]
+    fn raycast_picks_closest_door_within_reach() {
+        let aabbs = [
+            Aabb {
+                min: Vec3::new(-20.0, 120.0, 0.0),
+                max: Vec3::new(20.0, 140.0, 140.0),
+            },
+            Aabb {
+                min: Vec3::new(-20.0, 260.0, 0.0),
+                max: Vec3::new(20.0, 280.0, 140.0),
+            },
+        ];
+        let hit = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::Y, 180.0, &aabbs, 6.0);
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, 0);
+
+        let miss = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 180.0, &aabbs, 6.0);
+        assert!(miss.is_none());
+    }
+}

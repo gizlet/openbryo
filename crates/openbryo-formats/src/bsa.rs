@@ -339,6 +339,36 @@ impl Vfs {
         let norm = normalize_vfs_path(name);
         self.loose_files.get(&norm).cloned()
     }
+
+    /// Find the first VFS path matching a normalized directory prefix and file extension (e.g. `".wav"`).
+    /// Searches loose files first, then archives in priority order, sorted deterministically.
+    pub fn find_first_with_prefix(&self, prefix: &str, ext: &str) -> Option<String> {
+        let norm_prefix = normalize_vfs_path(prefix);
+        let ext_lower = ext.to_ascii_lowercase();
+
+        let mut loose_matches: Vec<&str> = self
+            .loose_files
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.starts_with(&norm_prefix) && k.ends_with(&ext_lower))
+            .collect();
+        if !loose_matches.is_empty() {
+            loose_matches.sort_unstable();
+            return Some(loose_matches[0].to_string());
+        }
+
+        for archive in &self.archives {
+            let mut matches: Vec<&str> = archive
+                .keys()
+                .filter(|k| k.starts_with(&norm_prefix) && k.ends_with(&ext_lower))
+                .collect();
+            if !matches.is_empty() {
+                matches.sort_unstable();
+                return Some(matches[0].to_string());
+            }
+        }
+        None
+    }
 }
 
 fn index_loose_dir(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) {
