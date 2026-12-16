@@ -1,3 +1,5 @@
+mod pack_cli;
+
 use std::collections::HashSet;
 use std::env;
 use std::mem::size_of;
@@ -10,6 +12,7 @@ use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
+use openbryo_formats::Result as FormatResult;
 use openbryo_gfx::audio::AudioEngine;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
@@ -33,6 +36,9 @@ use openbryo_gfx::sdl::{
     SCANCODE_RIGHT, SCANCODE_RIGHTBRACKET, SCANCODE_RSHIFT, SCANCODE_S, SCANCODE_SPACE,
     SCANCODE_TAB, SCANCODE_UP, SCANCODE_W,
 };
+use openbryo_pack::etc2::Etc2Format;
+use openbryo_pack::packer::dir_size_bytes;
+use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::physics::{raycast_aabbs, MoveInput, PlayerController, PLAYER_STAND_EYE};
 use openbryo_world::rpg::{
     fire_hitscan_shot, step_actors_ai, ActorAiState, ActorRenderPose, ActorRuntime,
@@ -40,7 +46,7 @@ use openbryo_world::rpg::{
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{
-    load_door_destination_cached, load_scene_cached, CellTarget, NifCache, Scene,
+    load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
 };
 use openbryo_world::Vertex;
 
@@ -73,6 +79,7 @@ struct CliArgs {
     headless_stats: bool,
     test_walk_door: bool,
     test_rpg: bool,
+    bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
 
@@ -99,6 +106,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut headless_stats = false;
     let mut test_walk_door = false;
     let mut test_rpg = false;
+    let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
     let mut args = env::args().skip(1);
@@ -179,6 +187,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--headless-stats" => headless_stats = true,
             "--test-walk-door" => test_walk_door = true,
             "--test-rpg" => test_rpg = true,
+            "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
                 cam_override = Some(parse_cam_spec(&v)?);
@@ -211,6 +220,7 @@ fn parse_args() -> Result<CliArgs, String> {
         headless_stats,
         test_walk_door,
         test_rpg,
+        bench_pack,
         cam_override,
     })
 }
@@ -241,9 +251,10 @@ fn print_usage() {
          \n\
          USAGE:\n\
            openbryo --data <DIR> [OPTIONS]\n\
+           openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [PACK OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --data <DIR>            Path to game Data/ directory (required)\n\
+           --data <DIR>            Path to raw or packed game Data/ directory (required)\n\
            --cell <NAME|X,Y>       Interior EDID or exterior cell/grid (default: Goodsprings)\n\
            --world <EDID>          Worldspace EDID (default: WastelandNV)\n\
            --radius <N>            Exterior cell grid radius (default: 1)\n\
@@ -266,8 +277,42 @@ fn print_usage() {
            --weapon <EDID>         Override starting equipped weapon EDID\n\
            --headless-stats        Compute scene, actor & VRAM stats without a window\n\
            --test-walk-door        Run automated M2 physics, XTEL door & actor verification\n\
-           --test-rpg              Run automated M3 RPG, dialogue, combat, save/load & perf tests"
+           --test-rpg              Run automated M3 RPG, dialogue, combat, save/load & perf tests\n\
+           --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
+}
+
+fn load_scene_any(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+) -> FormatResult<Scene> {
+    if let Some(pack) = packed {
+        if let Some(scene) = pack.try_load_scene(world_edid, target)? {
+            return Ok(scene);
+        }
+    }
+    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
+}
+
+fn load_door_destination_any(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    target: &DoorCellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+) -> FormatResult<Scene> {
+    if let Some(pack) = packed {
+        if let Some(scene) = pack.try_load_door_destination(target)? {
+            return Ok(scene);
+        }
+    }
+    load_door_destination_cached(vfs, esm, target, radius, nif_cache)
 }
 
 fn camera_from_player(player: &PlayerController, scene: &Scene, fov_y_deg: f32) -> Camera {
@@ -713,7 +758,13 @@ fn resolve_sfx_fallback(vfs: &Vfs, candidates: &[&str]) -> Option<String> {
     None
 }
 
-fn run_headless_stats(vfs: &Vfs, scene: &Scene, max_tex: u32, compact_tex: bool) {
+fn run_headless_stats(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    scene: &Scene,
+    max_tex: u32,
+    compact_tex: bool,
+) {
     let t0 = Instant::now();
     let mut unique_paths = HashSet::new();
     let mut geom_bytes = 0usize;
@@ -742,13 +793,25 @@ fn run_headless_stats(vfs: &Vfs, scene: &Scene, max_tex: u32, compact_tex: bool)
         }
     }
 
+    let tex_pack = packed.and_then(PackedDataset::textures);
     let mut decoded_ok = 0usize;
     let mut decoded_rgb565 = 0usize;
     let mut decoded_rgba8 = 0usize;
+    let mut decoded_etc2_rgb8 = 0usize;
+    let mut decoded_etc2_rgba8 = 0usize;
     let mut missing = 0usize;
     let mut tex_vram_bytes = 0usize;
 
     for path in &unique_paths {
+        if let Some(meta) = tex_pack.and_then(|tp| tp.get_meta(path)) {
+            decoded_ok += 1;
+            match meta.format {
+                Etc2Format::Rgb8 => decoded_etc2_rgb8 += 1,
+                Etc2Format::Rgba8Eac => decoded_etc2_rgba8 += 1,
+            }
+            tex_vram_bytes += meta.byte_len as usize;
+            continue;
+        }
         match vfs.read(path).and_then(|bytes| decode_dds(&bytes, max_tex)) {
             Ok(img) => {
                 decoded_ok += 1;
@@ -766,7 +829,10 @@ fn run_headless_stats(vfs: &Vfs, scene: &Scene, max_tex: u32, compact_tex: bool)
     }
 
     let total_vram_bytes = tex_vram_bytes + geom_bytes;
-    println!("=== openbryo M3 headless stats ===");
+    println!(
+        "=== openbryo headless stats ({}) ===",
+        if packed.is_some() { "PACKED ETC2" } else { "RAW" }
+    );
     println!(
         "Scene:              {} [{}] ({})",
         scene.display_name,
@@ -818,10 +884,12 @@ fn run_headless_stats(vfs: &Vfs, scene: &Scene, max_tex: u32, compact_tex: bool)
         geom_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "Textures (max {}):  {} unique / {} decoded ({} RGB565, {} RGBA8) / {} missing",
+        "Textures (max {}):  {} unique / {} decoded ({} ETC2-RGB8, {} ETC2-RGBA8, {} RGB565, {} RGBA8) / {} missing",
         max_tex,
         unique_paths.len(),
         decoded_ok,
+        decoded_etc2_rgb8,
+        decoded_etc2_rgba8,
         decoded_rgb565,
         decoded_rgba8,
         missing
@@ -839,13 +907,19 @@ fn run_headless_stats(vfs: &Vfs, scene: &Scene, max_tex: u32, compact_tex: bool)
     );
 }
 
-fn run_test_walk_door(vfs: &Vfs, esm: &EsmIndex, world: &str) -> Result<(), String> {
+fn run_test_walk_door(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world: &str,
+) -> Result<(), String> {
     println!("=== openbryo M2 automated --test-walk-door verification ===");
     let mut nif_cache = NifCache::new();
     let empty_picked = HashSet::new();
 
     // Step 1: GSDocMitchellHouse
-    let doc_scene = load_scene_cached(
+    let doc_scene = load_scene_any(
+        packed,
         vfs,
         esm,
         world,
@@ -914,7 +988,7 @@ fn run_test_walk_door(vfs: &Vfs, esm: &EsmIndex, world: &str) -> Result<(), Stri
         .clone()
         .ok_or("Doc Mitchell's exit door has unresolved dest_target")?;
 
-    let gs_scene = load_door_destination_cached(vfs, esm, &exit_target, 2, &mut nif_cache)
+    let gs_scene = load_door_destination_any(packed, vfs, esm, &exit_target, 2, &mut nif_cache)
         .map_err(|e| format!("failed XTEL transition to Goodsprings: {e}"))?;
     let mut gs_player = PlayerController::spawn_grounded(
         exit_door.dest_pos,
@@ -936,7 +1010,8 @@ fn run_test_walk_door(vfs: &Vfs, esm: &EsmIndex, world: &str) -> Result<(), Stri
         .find(|d| d.dest_cell_name.to_ascii_lowercase().contains("prospector saloon"))
         .ok_or("Prospector Saloon XTEL door not found in Goodsprings")?
         .clone();
-    let saloon_scene = load_door_destination_cached(
+    let saloon_scene = load_door_destination_any(
+        packed,
         vfs,
         esm,
         saloon_door.dest_target.as_ref().unwrap(),
@@ -963,6 +1038,7 @@ fn run_test_walk_door(vfs: &Vfs, esm: &EsmIndex, world: &str) -> Result<(), Stri
 /// 5. Goodsprings distance-culling draw-call & triangle reduction benchmark.
 /// 6. Goodsprings Source hostile Gecko LVLC spawn, combat AI, hitscan damage, death, XP, quest & corpse loot.
 fn run_test_rpg(
+    packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
     world: &str,
@@ -974,7 +1050,8 @@ fn run_test_rpg(
 
     // 1. Load Doc Mitchell's House
     let t_doc = Instant::now();
-    let doc_scene = load_scene_cached(
+    let doc_scene = load_scene_any(
+        packed,
         vfs,
         esm,
         world,
@@ -1073,12 +1150,19 @@ fn run_test_rpg(
         .model
         .as_deref()
         .ok_or("equipped weapon has no MODL NIF path")?;
-    let vm_bytes = vfs
-        .read(vm_path)
-        .map_err(|e| format!("failed to read weapon NIF '{vm_path}': {e}"))?;
-    let vm_nif = parse_nif(&vm_bytes)
-        .map_err(|e| format!("failed to parse weapon NIF '{vm_path}': {e}"))?;
-    let vm_tris: usize = vm_nif.meshes.iter().map(|m| m.indices.len() / 3).sum();
+    let vm_tris: usize = if let Some(pm) = packed
+        .and_then(PackedDataset::meshes)
+        .and_then(|mp| mp.get(vm_path))
+    {
+        pm.batches.iter().map(|b| b.indices.len() / 3).sum()
+    } else {
+        let vm_bytes = vfs
+            .read(vm_path)
+            .map_err(|e| format!("failed to read weapon NIF '{vm_path}': {e}"))?;
+        let vm_nif = parse_nif(&vm_bytes)
+            .map_err(|e| format!("failed to parse weapon NIF '{vm_path}': {e}"))?;
+        vm_nif.meshes.iter().map(|m| m.indices.len() / 3).sum()
+    };
     if vm_tris == 0 {
         return Err(format!("weapon viewmodel NIF '{vm_path}' has 0 triangles"));
     }
@@ -1154,12 +1238,13 @@ fn run_test_rpg(
         .clone()
         .ok_or("unresolved door target")?;
     let t_gs_cold = Instant::now();
-    let gs_scene = load_door_destination_cached(vfs, esm, &exit_target, 1, &mut nif_cache)
+    let gs_scene = load_door_destination_any(packed, vfs, esm, &exit_target, 1, &mut nif_cache)
         .map_err(|e| format!("failed cold Goodsprings door transition: {e}"))?;
     let gs_cold_ms = t_gs_cold.elapsed().as_secs_f64() * 1000.0;
 
     let t_doc_warm = Instant::now();
-    let _doc_warm = load_scene_cached(
+    let _doc_warm = load_scene_any(
+        packed,
         vfs,
         esm,
         world,
@@ -1171,7 +1256,7 @@ fn run_test_rpg(
     let doc_warm_ms = t_doc_warm.elapsed().as_secs_f64() * 1000.0;
 
     let t_gs_warm = Instant::now();
-    let _gs_warm = load_door_destination_cached(vfs, esm, &exit_target, 1, &mut nif_cache)
+    let _gs_warm = load_door_destination_any(packed, vfs, esm, &exit_target, 1, &mut nif_cache)
         .map_err(|e| format!("failed warm Goodsprings door transition: {e}"))?;
     let gs_warm_ms = t_gs_warm.elapsed().as_secs_f64() * 1000.0;
     println!(
@@ -1240,7 +1325,8 @@ fn run_test_rpg(
     );
 
     // 7. Load Goodsprings Source (-16, -5) and verify hostile Gecko combat, death, XP & looting!
-    let src_scene = load_scene_cached(
+    let src_scene = load_scene_any(
+        packed,
         vfs,
         esm,
         world,
@@ -1316,6 +1402,155 @@ fn run_test_rpg(
         corpse_loot.len()
     );
     println!("=== ALL M3 RPG + DIALOGUE + COMBAT + SAVE/LOAD + PERF CHECKS PASSED ===");
+    Ok(())
+}
+
+/// Standardized head-to-head Raw vs Packed benchmark (`--bench-pack`).
+fn run_bench_pack(
+    data_dir: &Path,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world: &str,
+    startup_ms: f64,
+    max_tex: u32,
+    compact_tex: bool,
+) -> Result<(), String> {
+    let mut nif_cache = NifCache::new();
+    let mode_label = match packed {
+        Some(p) => format!("PACKED ({}, {})", p.manifest().mode, p.manifest().tex_format),
+        None => "RAW (unpacked Data/)".to_string(),
+    };
+    let disk_mib = dir_size_bytes(data_dir) as f64 / (1024.0 * 1024.0);
+
+    let t_dlg = Instant::now();
+    let dlg = esm.dialogue();
+    let dlg_ms = t_dlg.elapsed().as_secs_f64() * 1000.0;
+
+    let mut bench_cell = |spec: &str| -> Result<(Scene, f64, f64), String> {
+        let target = CellTarget::parse(spec);
+        let t0 = Instant::now();
+        let sc = load_scene_any(packed, vfs, esm, world, &target, 1, &mut nif_cache)
+            .map_err(|e| format!("failed loading {spec}: {e}"))?;
+        let cold = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let _sc2 = load_scene_any(packed, vfs, esm, world, &target, 1, &mut nif_cache)
+            .map_err(|e| format!("failed warm loading {spec}: {e}"))?;
+        let warm = t1.elapsed().as_secs_f64() * 1000.0;
+        Ok((sc, cold, warm))
+    };
+
+    let (doc_sc, doc_cold, doc_warm) = bench_cell("GSDocMitchellHouse")?;
+    let (gs_sc, gs_cold, gs_warm) = bench_cell("Goodsprings")?;
+    let (sal_sc, sal_cold, sal_warm) = bench_cell("GSProspectorSaloonInterior")?;
+    let (src_sc, src_cold, src_warm) = bench_cell("-16,-5")?;
+
+    // Compute Goodsprings frustum+distance-culled DC/tris and exact texture VRAM
+    let gs_cam = Camera {
+        pos: gs_sc.default_camera.pos,
+        yaw_deg: gs_sc.default_camera.yaw_deg,
+        pitch_deg: gs_sc.default_camera.pitch_deg,
+        fov_y_deg: 68.0,
+        z_near: 12.0,
+        z_far: 28000.0,
+    };
+    let vp = gs_cam.proj_matrix(16.0 / 9.0).mul(&gs_cam.view_matrix());
+    let frustum = Frustum::from_view_proj(&vp);
+    let mut vis_dc = 0usize;
+    let mut vis_tris = 0usize;
+    for b in &gs_sc.batches {
+        if frustum.intersects_aabb(&b.aabb)
+            && !should_distance_cull(gs_cam.pos, &b.aabb, b.max_draw_dist, 1.0)
+        {
+            vis_dc += 1;
+            vis_tris += b.indices.len() / 3;
+        }
+    }
+
+    let mut gs_tex = HashSet::new();
+    let mut gs_geom_bytes = 0usize;
+    for b in &gs_sc.batches {
+        gs_geom_bytes += b.vertices.len() * size_of::<Vertex>() + b.indices.len() * size_of::<u32>();
+        if let Some(p) = &b.texture_path {
+            gs_tex.insert(p.as_str());
+        }
+    }
+    for a in &gs_sc.actors {
+        for b in &a.batches {
+            gs_geom_bytes +=
+                b.vertices.len() * size_of::<Vertex>() + b.indices.len() * size_of::<u32>();
+            if let Some(p) = &b.texture_path {
+                gs_tex.insert(p.as_str());
+            }
+        }
+    }
+    for it in &gs_sc.world_items {
+        for b in &it.batches {
+            gs_geom_bytes +=
+                b.vertices.len() * size_of::<Vertex>() + b.indices.len() * size_of::<u32>();
+            if let Some(p) = &b.texture_path {
+                gs_tex.insert(p.as_str());
+            }
+        }
+    }
+
+    let tex_pack = packed.and_then(PackedDataset::textures);
+    let t_tex = Instant::now();
+    let mut tex_vram_bytes = 0usize;
+    let mut tex_ok = 0usize;
+    let mut tex_missing = 0usize;
+    for path in &gs_tex {
+        if let Some(meta) = tex_pack.and_then(|tp| tp.get_meta(path)) {
+            tex_ok += 1;
+            tex_vram_bytes += meta.byte_len as usize;
+        } else if let Ok(img) = vfs.read(path).and_then(|b| decode_dds(&b, max_tex)) {
+            tex_ok += 1;
+            tex_vram_bytes += img.estimated_gpu_bytes(compact_tex, true);
+        } else {
+            tex_missing += 1;
+        }
+    }
+    let tex_ms = t_tex.elapsed().as_secs_f64() * 1000.0;
+
+    println!("=== openbryo --bench-pack ({mode_label}) ===");
+    println!("Dataset dir:        {} ({:.2} MiB on disk)", data_dir.display(), disk_mib);
+    println!(
+        "Startup (ESM+VFS):  {:.1} ms | Dialogue load: {:.2} ms ({} topics, {} infos)",
+        startup_ms,
+        dlg_ms,
+        dlg.topics.len(),
+        dlg.infos.len()
+    );
+    println!(
+        "Doc Mitchell House: cold={:.1} ms | warm={:.1} ms | {} DC | {} tris",
+        doc_cold, doc_warm, doc_sc.stats.draw_calls, doc_sc.stats.total_triangles
+    );
+    println!(
+        "Goodsprings (3x3):  cold={:.1} ms | warm={:.1} ms | {} DC ({} frustum) | {} tris ({} frustum)",
+        gs_cold,
+        gs_warm,
+        gs_sc.stats.draw_calls,
+        vis_dc,
+        gs_sc.stats.total_triangles,
+        vis_tris
+    );
+    println!(
+        "Prospector Saloon:  cold={:.1} ms | warm={:.1} ms | {} DC | {} tris",
+        sal_cold, sal_warm, sal_sc.stats.draw_calls, sal_sc.stats.total_triangles
+    );
+    println!(
+        "Goodsprings Source: cold={:.1} ms | warm={:.1} ms | {} DC | {} tris",
+        src_cold, src_warm, src_sc.stats.draw_calls, src_sc.stats.total_triangles
+    );
+    println!(
+        "Goodsprings VRAM:   {:.2} MiB textures ({} ok, {} missing, {:.1} ms lookup/decode) + {:.2} MiB geom = {:.2} MiB total",
+        tex_vram_bytes as f64 / (1024.0 * 1024.0),
+        tex_ok,
+        tex_missing,
+        tex_ms,
+        gs_geom_bytes as f64 / (1024.0 * 1024.0),
+        (tex_vram_bytes + gs_geom_bytes) as f64 / (1024.0 * 1024.0)
+    );
     Ok(())
 }
 
@@ -1432,6 +1667,13 @@ fn position_camera_for_actor(
 }
 
 fn main() {
+    // Subcommand dispatch: `openbryo pack ...`
+    let raw_args: Vec<String> = env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("pack") {
+        pack_cli::run_pack_subcommand(&raw_args[2..]);
+        return;
+    }
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -1441,6 +1683,16 @@ fn main() {
     };
 
     let t_start = Instant::now();
+    let packed = match PackedDataset::try_open(&args.data_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "error opening packed dataset at {}: {e}",
+                args.data_dir.display()
+            );
+            process::exit(1);
+        }
+    };
     let vfs = match Vfs::open(&args.data_dir) {
         Ok(v) => v,
         Err(e) => {
@@ -1448,40 +1700,67 @@ fn main() {
             process::exit(1);
         }
     };
-    let esm_path = vfs
-        .find_plugin("FalloutNV.esm")
-        .or_else(|| {
-            std::fs::read_dir(&args.data_dir)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("esm"))
-                        .unwrap_or(false)
-                })
-        })
-        .unwrap_or_else(|| {
-            eprintln!(
-                "error: no .esm master file found in {}",
-                args.data_dir.display()
-            );
-            process::exit(1);
-        });
 
-    let esm = match EsmIndex::open(&esm_path) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("error indexing ESM {}: {e}", esm_path.display());
-            process::exit(1);
-        }
+    let (esm, source_label) = if let Some(pack) = packed.as_ref() {
+        let esm = match pack.load_esm_index() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("error loading packed index.obidx: {e}");
+                process::exit(1);
+            }
+        };
+        let label = format!(
+            "PACKED {} (mode={}, {} cells, {} ETC2 tex, {} meshes)",
+            pack.manifest().source_plugin,
+            pack.manifest().mode,
+            pack.manifest().cells.len(),
+            pack.manifest().texture_count,
+            pack.manifest().mesh_count,
+        );
+        (esm, label)
+    } else {
+        let esm_path = vfs
+            .find_plugin("FalloutNV.esm")
+            .or_else(|| {
+                std::fs::read_dir(&args.data_dir)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("esm"))
+                            .unwrap_or(false)
+                    })
+            })
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "error: no .esm master file or .openbryo/pack.json found in {}",
+                    args.data_dir.display()
+                );
+                process::exit(1);
+            });
+
+        let esm = match EsmIndex::open(&esm_path) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("error indexing ESM {}: {e}", esm_path.display());
+                process::exit(1);
+            }
+        };
+        let label = esm_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("esm")
+            .to_string();
+        (esm, label)
     };
+    let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Loaded VFS ({} BSAs, {} files) & ESM {} ({} base, {} WEAP, {} ARMO, {} ALCH, {} CONT, {} QUST, {} doors indexed) in {:.1} ms",
+        "Loaded VFS ({} BSAs, {} files) & {} ({} base, {} WEAP, {} ARMO, {} ALCH, {} CONT, {} QUST, {} doors indexed) in {:.1} ms",
         vfs.archive_count(),
         vfs.total_archived_files(),
-        esm_path.file_name().and_then(|s| s.to_str()).unwrap_or("esm"),
+        source_label,
         esm.base_objects.len(),
         esm.weapons.len(),
         esm.armors.len(),
@@ -1489,11 +1768,28 @@ fn main() {
         esm.containers.len(),
         esm.quests.len(),
         esm.door_owners.len(),
-        t_start.elapsed().as_secs_f64() * 1000.0
+        startup_ms
     );
 
+    if args.bench_pack {
+        if let Err(e) = run_bench_pack(
+            &args.data_dir,
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            startup_ms,
+            args.max_tex,
+            args.compact_tex,
+        ) {
+            eprintln!("Benchmark FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_walk_door {
-        if let Err(e) = run_test_walk_door(&vfs, &esm, &args.world) {
+        if let Err(e) = run_test_walk_door(packed.as_ref(), &vfs, &esm, &args.world) {
             eprintln!("M2 verification FAILED: {e}");
             process::exit(1);
         }
@@ -1501,12 +1797,21 @@ fn main() {
     }
 
     if args.test_rpg {
-        if let Err(e) = run_test_rpg(&vfs, &esm, &args.world, args.save_path.as_deref()) {
+        if let Err(e) = run_test_rpg(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_path.as_deref(),
+        ) {
             eprintln!("M3 verification FAILED: {e}");
             process::exit(1);
         }
         return;
     }
+
+    let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
+    let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
     let mut nif_cache = NifCache::new();
     let mut rpg = RpgState::new_game(&esm);
@@ -1524,8 +1829,15 @@ fn main() {
     let mut current_cell = args.cell.clone();
     let target = CellTarget::parse(&current_cell);
     let t_scene = Instant::now();
-    let mut scene = match load_scene_cached(&vfs, &esm, &args.world, &target, args.radius, &mut nif_cache)
-    {
+    let mut scene = match load_scene_any(
+        packed.as_ref(),
+        &vfs,
+        &esm,
+        &args.world,
+        &target,
+        args.radius,
+        &mut nif_cache,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error loading cell '{}': {e}", current_cell);
@@ -1546,7 +1858,7 @@ fn main() {
     );
 
     if args.headless_stats {
-        run_headless_stats(&vfs, &scene, args.max_tex, args.compact_tex);
+        run_headless_stats(packed.as_ref(), &vfs, &scene, args.max_tex, args.compact_tex);
         return;
     }
 
@@ -1577,22 +1889,39 @@ fn main() {
     println!("GL: {gl_renderer} | {gl_version}");
 
     let t_up = Instant::now();
-    renderer.upload_scene(&scene, &vfs, args.max_tex, args.compact_tex);
+    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
     renderer.set_viewmodel_weapon(
         &vfs,
+        tex_pack,
+        mesh_pack,
         equipped_weapon_model(&esm, &rpg),
         args.max_tex,
         args.compact_tex,
     );
-    println!(
-        "Uploaded GPU resources in {:.1} ms: {} textures ({} RGB565, {} RGBA8, {} missing), {:.2} MiB VRAM",
-        t_up.elapsed().as_secs_f64() * 1000.0,
-        renderer.mem_stats.texture_count,
-        renderer.mem_stats.compact_rgb565_count,
-        renderer.mem_stats.rgba8_count,
-        renderer.mem_stats.missing_textures,
-        renderer.mem_stats.total_vram_mib(),
-    );
+    if renderer.mem_stats.etc2_rgb8_count + renderer.mem_stats.etc2_rgba8_count > 0 {
+        println!(
+            "Uploaded GPU resources in {:.1} ms: {} textures ({} ETC2-RGB8, {} ETC2-RGBA8, {} RGB565, {} RGBA8, {} missing), {:.2} MiB VRAM (handheld ETC2 tex: {:.2} MiB)",
+            t_up.elapsed().as_secs_f64() * 1000.0,
+            renderer.mem_stats.texture_count,
+            renderer.mem_stats.etc2_rgb8_count,
+            renderer.mem_stats.etc2_rgba8_count,
+            renderer.mem_stats.compact_rgb565_count,
+            renderer.mem_stats.rgba8_count,
+            renderer.mem_stats.missing_textures,
+            renderer.mem_stats.total_vram_mib(),
+            renderer.mem_stats.etc2_vram_mib(),
+        );
+    } else {
+        println!(
+            "Uploaded GPU resources in {:.1} ms: {} textures ({} RGB565, {} RGBA8, {} missing), {:.2} MiB VRAM",
+            t_up.elapsed().as_secs_f64() * 1000.0,
+            renderer.mem_stats.texture_count,
+            renderer.mem_stats.compact_rgb565_count,
+            renderer.mem_stats.rgba8_count,
+            renderer.mem_stats.missing_textures,
+            renderer.mem_stats.total_vram_mib(),
+        );
+    }
 
     let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
 
@@ -2008,7 +2337,8 @@ fn main() {
                     renderer.render_loading_screen(dw, dh, &format!("Loading {}...", sd.cell_spec));
                     window.swap();
                     let next_target = CellTarget::parse(&sd.cell_spec);
-                    match load_scene_cached(
+                    match load_scene_any(
+                        packed.as_ref(),
                         &vfs,
                         &esm,
                         &sd.world_edid,
@@ -2018,10 +2348,18 @@ fn main() {
                     ) {
                         Ok(next_scene) => {
                             scene = next_scene;
-                            renderer.upload_scene(&scene, &vfs, args.max_tex, args.compact_tex);
+                            renderer.upload_scene(
+                                &scene,
+                                &vfs,
+                                tex_pack,
+                                args.max_tex,
+                                args.compact_tex,
+                            );
                             rpg = sd.into_rpg_state(&esm);
                             renderer.set_viewmodel_weapon(
                                 &vfs,
+                                tex_pack,
+                                mesh_pack,
                                 equipped_weapon_model(&esm, &rpg),
                                 args.max_tex,
                                 args.compact_tex,
@@ -2121,6 +2459,8 @@ fn main() {
                                         UseItemOutcome::EquippedWeapon(name) => {
                                             renderer.set_viewmodel_weapon(
                                                 &vfs,
+                                                tex_pack,
+                                                mesh_pack,
                                                 equipped_weapon_model(&esm, &rpg),
                                                 args.max_tex,
                                                 args.compact_tex,
@@ -2131,6 +2471,8 @@ fn main() {
                                         UseItemOutcome::UnequippedWeapon(name) => {
                                             renderer.set_viewmodel_weapon(
                                                 &vfs,
+                                                tex_pack,
+                                                mesh_pack,
                                                 None,
                                                 args.max_tex,
                                                 args.compact_tex,
@@ -2315,7 +2657,8 @@ fn main() {
             renderer.render_loading_screen(dw, dh, &splash_msg);
             window.swap();
             let next_target = CellTarget::parse(&dest_cell);
-            match load_scene_cached(
+            match load_scene_any(
+                packed.as_ref(),
                 &vfs,
                 &esm,
                 &dest_world,
@@ -2325,9 +2668,11 @@ fn main() {
             ) {
                 Ok(next_scene) => {
                     scene = next_scene;
-                    renderer.upload_scene(&scene, &vfs, args.max_tex, args.compact_tex);
+                    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     renderer.set_viewmodel_weapon(
                         &vfs,
+                        tex_pack,
+                        mesh_pack,
                         equipped_weapon_model(&esm, &rpg),
                         args.max_tex,
                         args.compact_tex,
@@ -2500,7 +2845,8 @@ fn main() {
                             window.swap();
 
                             let t_door = Instant::now();
-                            match load_door_destination_cached(
+                            match load_door_destination_any(
+                                packed.as_ref(),
                                 &vfs,
                                 &esm,
                                 dest_target,
@@ -2512,6 +2858,7 @@ fn main() {
                                     renderer.upload_scene(
                                         &scene,
                                         &vfs,
+                                        tex_pack,
                                         args.max_tex,
                                         args.compact_tex,
                                     );
@@ -2620,7 +2967,8 @@ fn main() {
                 let (dw, dh) = window.drawable_size();
                 renderer.render_loading_screen(dw, dh, &format!("Loading {next_cell}..."));
                 window.swap();
-                if let Ok(next_scene) = load_scene_cached(
+                if let Ok(next_scene) = load_scene_any(
+                    packed.as_ref(),
                     &vfs,
                     &esm,
                     &args.world,
@@ -2630,7 +2978,7 @@ fn main() {
                 ) {
                     scene = next_scene;
                     current_cell = next_cell.to_string();
-                    renderer.upload_scene(&scene, &vfs, args.max_tex, args.compact_tex);
+                    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                     let keep_walk = player.walk_mode;
                     player = PlayerController::spawn_grounded(
@@ -2747,7 +3095,8 @@ fn main() {
                     window.swap();
                     rpg.hp = rpg.max_hp;
                     rpg.ap = rpg.max_ap;
-                    if let Ok(doc_scene) = load_scene_cached(
+                    if let Ok(doc_scene) = load_scene_any(
+                        packed.as_ref(),
                         &vfs,
                         &esm,
                         &args.world,
@@ -2757,7 +3106,13 @@ fn main() {
                     ) {
                         scene = doc_scene;
                         current_cell = "GSDocMitchellHouse".to_string();
-                        renderer.upload_scene(&scene, &vfs, args.max_tex, args.compact_tex);
+                        renderer.upload_scene(
+                            &scene,
+                            &vfs,
+                            tex_pack,
+                            args.max_tex,
+                            args.compact_tex,
+                        );
                         runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                         player = PlayerController::spawn_grounded(
                             scene.default_camera.pos,

@@ -13,6 +13,13 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
+#[cfg(target_os = "macos")]
+use openbryo_pack::etc2::decode_etc2_rgba;
+#[cfg(not(target_os = "macos"))]
+use openbryo_pack::etc2::EncodedEtc2Texture;
+use openbryo_pack::etc2::Etc2Format;
+use openbryo_pack::obmsh::MeshPack;
+use openbryo_pack::obtex::TexturePack;
 use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
@@ -318,8 +325,13 @@ pub struct GpuMemoryStats {
     pub texture_count: usize,
     pub compact_rgb565_count: usize,
     pub rgba8_count: usize,
+    pub etc2_rgb8_count: usize,
+    pub etc2_rgba8_count: usize,
     pub missing_textures: usize,
     pub texture_vram_bytes: usize,
+    /// Exact handheld OpenGL ES 3.0 ETC2 VRAM bytes for ETC2-sourced textures (0.5 B/px RGB8,
+    /// 1.0 B/px RGBA8 EAC, including full mip chain).
+    pub etc2_vram_bytes: usize,
     pub geometry_vram_bytes: usize,
 }
 
@@ -334,6 +346,10 @@ impl GpuMemoryStats {
 
     pub fn texture_vram_mib(&self) -> f64 {
         self.texture_vram_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn etc2_vram_mib(&self) -> f64 {
+        self.etc2_vram_bytes as f64 / (1024.0 * 1024.0)
     }
 }
 
@@ -372,12 +388,21 @@ struct GpuViewmodel {
     align_rot: Mat3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexStorageKind {
+    Rgb565,
+    Rgba8,
+    Etc2Rgb8,
+    Etc2Rgba8,
+    Missing,
+}
+
 struct CachedTexture {
     id: GLuint,
     bytes: usize,
+    etc2_bytes: usize,
     last_used_gen: u64,
-    is_rgb565: bool,
-    is_missing: bool,
+    kind: TexStorageKind,
 }
 
 enum DecodedTexPayload {
@@ -392,6 +417,15 @@ enum DecodedTexPayload {
         height: u32,
         pixels: Vec<u8>,
         vram_bytes: usize,
+    },
+    #[cfg(not(target_os = "macos"))]
+    Etc2Compressed(EncodedEtc2Texture),
+    #[cfg(target_os = "macos")]
+    Etc2DecodedMips {
+        format: Etc2Format,
+        etc2_bytes: usize,
+        vram_bytes: usize,
+        mips: Vec<(u32, u32, Vec<u8>)>,
     },
 }
 
@@ -532,7 +566,14 @@ impl Renderer {
         self.mem_stats.geometry_vram_bytes = 0;
     }
 
-    pub fn upload_scene(&mut self, scene: &Scene, vfs: &Vfs, max_tex: u32, compact_tex: bool) {
+    pub fn upload_scene(
+        &mut self,
+        scene: &Scene,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
         self.clear_scene();
         self.cache_gen += 1;
         let cur_gen = self.cache_gen;
@@ -550,7 +591,7 @@ impl Renderer {
         };
         self.point_lights = scene.point_lights.clone();
 
-        // 1. Collect all unique texture paths for this scene and parallel-decode cache misses across up to 4 threads.
+        // 1. Collect all unique texture paths for this scene and parallel-load cache misses across CPU cores.
         let mut needed: HashSet<String> = HashSet::new();
         for b in &scene.batches {
             if let Some(p) = &b.texture_path {
@@ -571,7 +612,7 @@ impl Renderer {
                 }
             }
         }
-        self.preload_textures_parallel(&needed, vfs, max_tex, compact_tex);
+        self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
 
         // 2. Upload static world batches
         for batch in &scene.batches {
@@ -579,7 +620,7 @@ impl Renderer {
                 continue;
             }
             let texture = match batch.texture_path.as_deref() {
-                Some(path) => self.get_or_upload_texture(path, vfs, max_tex, compact_tex),
+                Some(path) => self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex),
                 None => self.white_tex,
             };
 
@@ -609,7 +650,9 @@ impl Renderer {
                     continue;
                 }
                 let texture = match batch.texture_path.as_deref() {
-                    Some(path) => self.get_or_upload_texture(path, vfs, max_tex, compact_tex),
+                    Some(path) => {
+                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                    }
                     None => self.white_tex,
                 };
                 let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
@@ -646,7 +689,9 @@ impl Renderer {
                     continue;
                 }
                 let texture = match batch.texture_path.as_deref() {
-                    Some(path) => self.get_or_upload_texture(path, vfs, max_tex, compact_tex),
+                    Some(path) => {
+                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                    }
                     None => self.white_tex,
                 };
                 let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
@@ -683,10 +728,13 @@ impl Renderer {
         self.recompute_texture_stats();
     }
 
-    /// Load or clear the equipped first-person weapon viewmodel NIF.
+    /// Load or clear the equipped first-person weapon viewmodel (checking packed `.obmsh` first,
+    /// then falling back to raw NIF in `Vfs`).
     pub fn set_viewmodel_weapon(
         &mut self,
         vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        mesh_pack: Option<&MeshPack>,
         model_path: Option<&str>,
         max_tex: u32,
         compact_tex: bool,
@@ -707,69 +755,102 @@ impl Renderer {
         let Some(path) = model_path else {
             return;
         };
-        let Ok(bytes) = vfs.read(path) else {
-            return;
-        };
-        // Weapon NIFs prefix animated gun parts (slide `##nmBar`, trigger, hammer, bolt, clip) with `##`,
-        // so disable actor gore-cap filtering here to preserve the complete firearm geometry!
-        let Ok(nif) = parse_nif_with_skeleton(
-            &bytes,
-            None,
-            NifLoadOptions {
-                skip_gore_caps: false,
-                ..Default::default()
-            },
-        ) else {
-            return;
-        };
 
         let mut vm_batches = Vec::new();
         let mut aabb = Aabb::EMPTY;
-        for mesh in &nif.meshes {
-            if mesh.positions.is_empty() || mesh.indices.is_empty() {
-                continue;
-            }
-            // Skip invisible trigger/muzzle/projectile helper nodes if any
-            let nlow = mesh.node_name.to_ascii_lowercase();
-            if nlow.contains("projectile") || nlow.contains("muzzle") || nlow.contains("shell") {
-                continue;
-            }
-            let texture = match mesh.diffuse_texture.as_deref() {
-                Some(tp) => self.get_or_upload_texture(tp, vfs, max_tex, compact_tex),
-                None => self.white_tex,
-            };
-            let alpha_mode = match mesh.alpha_mode {
-                NifAlphaMode::Opaque => AlphaMode::Opaque,
-                NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
-                NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
-                NifAlphaMode::Additive => AlphaMode::Additive,
-            };
-            let mut verts = Vec::with_capacity(mesh.positions.len());
-            let mut sub_aabb = Aabb::EMPTY;
-            for i in 0..mesh.positions.len() {
-                let p = mesh.positions[i];
-                aabb.expand(p);
-                sub_aabb.expand(p);
-                verts.push(Vertex {
-                    pos: p.to_array(),
-                    normal: mesh.normals[i].to_array(),
-                    uv: mesh.uvs[i].to_array(),
-                    color: mesh.colors[i],
+
+        if let Some(pm) = mesh_pack.and_then(|mp| mp.get(path)) {
+            aabb = pm.aabb;
+            for batch in &pm.batches {
+                if batch.vertices.is_empty() || batch.indices.is_empty() {
+                    continue;
+                }
+                let texture = match batch.texture_path.as_deref() {
+                    Some(tp) => {
+                        self.get_or_upload_texture(tp, vfs, tex_pack, max_tex, compact_tex)
+                    }
+                    None => self.white_tex,
+                };
+                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                vm_batches.push(GpuBatch {
+                    vao,
+                    vbo,
+                    ebo,
+                    index_count: batch.indices.len() as GLsizei,
+                    texture,
+                    alpha_mode: batch.alpha_mode,
+                    double_sided: batch.double_sided,
+                    unlit: batch.unlit,
+                    aabb: batch.aabb,
+                    max_draw_dist: 0.0,
                 });
             }
-            let (vao, vbo, ebo) = upload_mesh(&self.gl, &verts, &mesh.indices);
-            vm_batches.push(GpuBatch {
-                vao,
-                vbo,
-                ebo,
-                index_count: mesh.indices.len() as GLsizei,
-                texture,
-                alpha_mode,
-                double_sided: mesh.double_sided,
-                unlit: mesh.unlit,
-                aabb: sub_aabb,
-                max_draw_dist: 0.0,
-            });
+        } else {
+            let Ok(bytes) = vfs.read(path) else {
+                return;
+            };
+            // Weapon NIFs prefix animated gun parts (slide `##nmBar`, trigger, hammer, bolt, clip) with `##`,
+            // so disable actor gore-cap filtering here to preserve the complete firearm geometry!
+            let Ok(nif) = parse_nif_with_skeleton(
+                &bytes,
+                None,
+                NifLoadOptions {
+                    skip_gore_caps: false,
+                    ..Default::default()
+                },
+            ) else {
+                return;
+            };
+
+            for mesh in &nif.meshes {
+                if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                // Skip invisible trigger/muzzle/projectile helper nodes if any
+                let nlow = mesh.node_name.to_ascii_lowercase();
+                if nlow.contains("projectile") || nlow.contains("muzzle") || nlow.contains("shell")
+                {
+                    continue;
+                }
+                let texture = match mesh.diffuse_texture.as_deref() {
+                    Some(tp) => {
+                        self.get_or_upload_texture(tp, vfs, tex_pack, max_tex, compact_tex)
+                    }
+                    None => self.white_tex,
+                };
+                let alpha_mode = match mesh.alpha_mode {
+                    NifAlphaMode::Opaque => AlphaMode::Opaque,
+                    NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                    NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                    NifAlphaMode::Additive => AlphaMode::Additive,
+                };
+                let mut verts = Vec::with_capacity(mesh.positions.len());
+                let mut sub_aabb = Aabb::EMPTY;
+                for i in 0..mesh.positions.len() {
+                    let p = mesh.positions[i];
+                    aabb.expand(p);
+                    sub_aabb.expand(p);
+                    verts.push(Vertex {
+                        pos: p.to_array(),
+                        normal: mesh.normals[i].to_array(),
+                        uv: mesh.uvs[i].to_array(),
+                        color: mesh.colors[i],
+                    });
+                }
+                let (vao, vbo, ebo) = upload_mesh(&self.gl, &verts, &mesh.indices);
+                vm_batches.push(GpuBatch {
+                    vao,
+                    vbo,
+                    ebo,
+                    index_count: mesh.indices.len() as GLsizei,
+                    texture,
+                    alpha_mode,
+                    double_sided: mesh.double_sided,
+                    unlit: mesh.unlit,
+                    aabb: sub_aabb,
+                    max_draw_dist: 0.0,
+                });
+            }
         }
 
         if vm_batches.is_empty() || !aabb.is_valid() {
@@ -827,6 +908,7 @@ impl Renderer {
         &mut self,
         needed: &HashSet<String>,
         vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
         max_tex: u32,
         compact_tex: bool,
     ) {
@@ -849,24 +931,7 @@ impl Renderer {
             .min(missing.len());
 
         let decode_one = |path: &str| -> Option<DecodedTexPayload> {
-            let bytes = vfs.read(path).ok()?;
-            let img = decode_dds(&bytes, max_tex).ok()?;
-            let vram_bytes = img.estimated_gpu_bytes(compact_tex, true);
-            if compact_tex && !img.has_alpha {
-                Some(DecodedTexPayload::Rgb565 {
-                    width: img.width,
-                    height: img.height,
-                    pixels: img.to_rgb565(),
-                    vram_bytes,
-                })
-            } else {
-                Some(DecodedTexPayload::Rgba8 {
-                    width: img.width,
-                    height: img.height,
-                    pixels: img.rgba,
-                    vram_bytes,
-                })
-            }
+            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex)
         };
 
         let decoded: Vec<(String, Option<DecodedTexPayload>)> = if workers <= 1 || missing.len() < 4
@@ -910,16 +975,16 @@ impl Renderer {
                 CachedTexture {
                     id: self.missing_tex,
                     bytes: 0,
+                    etc2_bytes: 0,
                     last_used_gen: cur_gen,
-                    is_rgb565: false,
-                    is_missing: true,
+                    kind: TexStorageKind::Missing,
                 },
             );
             return self.missing_tex;
         };
 
         let mut tex_id = 0;
-        let (vram_bytes, is_rgb565) = unsafe {
+        let (vram_bytes, etc2_bytes, kind) = unsafe {
             (self.gl.GenTextures)(1, &mut tex_id);
             (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
             (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
@@ -946,7 +1011,8 @@ impl Renderer {
                         GL_UNSIGNED_SHORT_5_6_5,
                         pixels.as_ptr() as *const c_void,
                     );
-                    (vram_bytes, true)
+                    (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
+                    (vram_bytes, 0, TexStorageKind::Rgb565)
                 }
                 DecodedTexPayload::Rgba8 {
                     width,
@@ -965,11 +1031,76 @@ impl Renderer {
                         GL_UNSIGNED_BYTE,
                         pixels.as_ptr() as *const c_void,
                     );
-                    (vram_bytes, false)
+                    (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
+                    (vram_bytes, 0, TexStorageKind::Rgba8)
+                }
+                #[cfg(not(target_os = "macos"))]
+                DecodedTexPayload::Etc2Compressed(enc) => {
+                    let internal_fmt = match enc.format {
+                        Etc2Format::Rgb8 => GL_COMPRESSED_RGB8_ETC2,
+                        Etc2Format::Rgba8Eac => GL_COMPRESSED_RGBA8_ETC2_EAC,
+                    };
+                    for level in 0..enc.mip_count {
+                        if let Some((mw, mh, slice)) = enc.mip_slice(level) {
+                            (self.gl.CompressedTexImage2D)(
+                                GL_TEXTURE_2D,
+                                level as GLint,
+                                internal_fmt,
+                                mw as GLsizei,
+                                mh as GLsizei,
+                                0,
+                                slice.len() as GLsizei,
+                                slice.as_ptr() as *const c_void,
+                            );
+                        }
+                    }
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                    (self.gl.TexParameteri)(
+                        GL_TEXTURE_2D,
+                        GL_TEXTURE_MAX_LEVEL,
+                        enc.mip_count.saturating_sub(1) as GLint,
+                    );
+                    let etc2_sz = enc.data.len();
+                    let kind = match enc.format {
+                        Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
+                        Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
+                    };
+                    (etc2_sz, etc2_sz, kind)
+                }
+                #[cfg(target_os = "macos")]
+                DecodedTexPayload::Etc2DecodedMips {
+                    format,
+                    etc2_bytes,
+                    vram_bytes,
+                    mips,
+                } => {
+                    for (level, (mw, mh, pixels)) in mips.iter().enumerate() {
+                        (self.gl.TexImage2D)(
+                            GL_TEXTURE_2D,
+                            level as GLint,
+                            GL_RGBA8 as GLint,
+                            *mw as GLsizei,
+                            *mh as GLsizei,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            pixels.as_ptr() as *const c_void,
+                        );
+                    }
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                    (self.gl.TexParameteri)(
+                        GL_TEXTURE_2D,
+                        GL_TEXTURE_MAX_LEVEL,
+                        mips.len().saturating_sub(1) as GLint,
+                    );
+                    let kind = match format {
+                        Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
+                        Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
+                    };
+                    (vram_bytes, etc2_bytes, kind)
                 }
             };
 
-            (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -982,9 +1113,9 @@ impl Renderer {
             CachedTexture {
                 id: tex_id,
                 bytes: vram_bytes,
+                etc2_bytes,
                 last_used_gen: cur_gen,
-                is_rgb565,
-                is_missing: false,
+                kind,
             },
         );
         tex_id
@@ -994,6 +1125,7 @@ impl Renderer {
         &mut self,
         path: &str,
         vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
         max_tex: u32,
         compact_tex: bool,
     ) -> GLuint {
@@ -1003,28 +1135,7 @@ impl Renderer {
             return entry.id;
         }
 
-        let payload = vfs
-            .read(path)
-            .ok()
-            .and_then(|bytes| decode_dds(&bytes, max_tex).ok())
-            .map(|img| {
-                let vram_bytes = img.estimated_gpu_bytes(compact_tex, true);
-                if compact_tex && !img.has_alpha {
-                    DecodedTexPayload::Rgb565 {
-                        width: img.width,
-                        height: img.height,
-                        pixels: img.to_rgb565(),
-                        vram_bytes,
-                    }
-                } else {
-                    DecodedTexPayload::Rgba8 {
-                        width: img.width,
-                        height: img.height,
-                        pixels: img.rgba,
-                        vram_bytes,
-                    }
-                }
-            });
+        let payload = decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex);
         self.upload_decoded_texture(path.to_string(), payload)
     }
 
@@ -1036,7 +1147,7 @@ impl Renderer {
         let mut candidates: Vec<(u64, String)> = self
             .textures
             .iter()
-            .filter(|(_, t)| t.last_used_gen < cur_gen && !t.is_missing)
+            .filter(|(_, t)| t.last_used_gen < cur_gen && t.kind != TexStorageKind::Missing)
             .map(|(k, t)| (t.last_used_gen, k.clone()))
             .collect();
         candidates.sort_unstable_by_key(|(g, _)| *g);
@@ -1046,7 +1157,7 @@ impl Renderer {
             }
             if let Some(removed) = self.textures.remove(&key) {
                 total_bytes = total_bytes.saturating_sub(removed.bytes);
-                if !removed.is_missing && removed.id != self.missing_tex {
+                if removed.kind != TexStorageKind::Missing && removed.id != self.missing_tex {
                     unsafe {
                         (self.gl.DeleteTextures)(1, &removed.id);
                     }
@@ -1059,26 +1170,46 @@ impl Renderer {
         let mut count = 0usize;
         let mut rgb565 = 0usize;
         let mut rgba8 = 0usize;
+        let mut etc2_rgb8 = 0usize;
+        let mut etc2_rgba8 = 0usize;
         let mut missing = 0usize;
         let mut bytes = 0usize;
+        let mut etc2_bytes = 0usize;
         for t in self.textures.values() {
-            if t.is_missing {
-                missing += 1;
-            } else {
-                count += 1;
-                bytes += t.bytes;
-                if t.is_rgb565 {
+            match t.kind {
+                TexStorageKind::Missing => missing += 1,
+                TexStorageKind::Rgb565 => {
+                    count += 1;
                     rgb565 += 1;
-                } else {
+                    bytes += t.bytes;
+                }
+                TexStorageKind::Rgba8 => {
+                    count += 1;
                     rgba8 += 1;
+                    bytes += t.bytes;
+                }
+                TexStorageKind::Etc2Rgb8 => {
+                    count += 1;
+                    etc2_rgb8 += 1;
+                    bytes += t.bytes;
+                    etc2_bytes += t.etc2_bytes;
+                }
+                TexStorageKind::Etc2Rgba8 => {
+                    count += 1;
+                    etc2_rgba8 += 1;
+                    bytes += t.bytes;
+                    etc2_bytes += t.etc2_bytes;
                 }
             }
         }
         self.mem_stats.texture_count = count;
         self.mem_stats.compact_rgb565_count = rgb565;
         self.mem_stats.rgba8_count = rgba8;
+        self.mem_stats.etc2_rgb8_count = etc2_rgb8;
+        self.mem_stats.etc2_rgba8_count = etc2_rgba8;
         self.mem_stats.missing_textures = missing;
         self.mem_stats.texture_vram_bytes = bytes;
+        self.mem_stats.etc2_vram_bytes = etc2_bytes;
     }
 
     fn ensure_scale_target(&mut self, w: i32, h: i32) -> Option<GLuint> {
@@ -1976,7 +2107,7 @@ impl Drop for Renderer {
         }
         unsafe {
             for (_, tex) in self.textures.drain() {
-                if !tex.is_missing && tex.id != self.missing_tex {
+                if tex.kind != TexStorageKind::Missing && tex.id != self.missing_tex {
                     (self.gl.DeleteTextures)(1, &tex.id);
                 }
             }
@@ -1991,6 +2122,65 @@ impl Drop for Renderer {
             (self.gl.DeleteProgram)(self.water_prog.program);
             (self.gl.DeleteProgram)(self.blit_prog.program);
         }
+    }
+}
+
+fn decode_texture_payload(
+    path: &str,
+    vfs: &Vfs,
+    tex_pack: Option<&TexturePack>,
+    max_tex: u32,
+    compact_tex: bool,
+) -> Option<DecodedTexPayload> {
+    // 1. Prefer pre-baked mip-chained ETC2 archive (`textures.obtex`) when available.
+    if let Some(pack) = tex_pack {
+        if let Ok(enc) = pack.read(path) {
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Some(DecodedTexPayload::Etc2Compressed(enc));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let etc2_bytes = enc.data.len();
+                let mut mips = Vec::with_capacity(enc.mip_count as usize);
+                let mut vram_bytes = 0usize;
+                for level in 0..enc.mip_count {
+                    if let Some((mw, mh, slice)) = enc.mip_slice(level) {
+                        let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
+                        vram_bytes += rgba.len();
+                        mips.push((mw, mh, rgba));
+                    }
+                }
+                if !mips.is_empty() {
+                    return Some(DecodedTexPayload::Etc2DecodedMips {
+                        format: enc.format,
+                        etc2_bytes,
+                        vram_bytes,
+                        mips,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to raw DDS inside BSA/loose VFS.
+    let bytes = vfs.read(path).ok()?;
+    let img = decode_dds(&bytes, max_tex).ok()?;
+    let vram_bytes = img.estimated_gpu_bytes(compact_tex, true);
+    if compact_tex && !img.has_alpha {
+        Some(DecodedTexPayload::Rgb565 {
+            width: img.width,
+            height: img.height,
+            pixels: img.to_rgb565(),
+            vram_bytes,
+        })
+    } else {
+        Some(DecodedTexPayload::Rgba8 {
+            width: img.width,
+            height: img.height,
+            pixels: img.rgba,
+            vram_bytes,
+        })
     }
 }
 

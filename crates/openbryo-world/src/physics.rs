@@ -23,17 +23,44 @@ pub const PLAYER_SPRINT_MULT: f32 = 1.75;
 pub const PLAYER_CROUCH_MULT: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug)]
-struct ColliderTri {
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
-    normal: Vec3,
-    min_x: f32,
-    max_x: f32,
-    min_y: f32,
-    max_y: f32,
-    min_z: f32,
-    max_z: f32,
+pub struct ColliderTri {
+    pub v0: Vec3,
+    pub v1: Vec3,
+    pub v2: Vec3,
+    pub normal: Vec3,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+}
+
+impl ColliderTri {
+    #[inline]
+    pub fn from_vertices(v0: Vec3, v1: Vec3, v2: Vec3) -> Self {
+        let e1 = v1.sub(v0);
+        let e2 = v2.sub(v0);
+        let cross = e1.cross(e2);
+        let area2 = cross.length();
+        let normal = if area2.is_finite() && area2 > 1e-6 {
+            cross.scale(1.0 / area2)
+        } else {
+            Vec3::Z
+        };
+        Self {
+            v0,
+            v1,
+            v2,
+            normal,
+            min_x: v0.x.min(v1.x).min(v2.x),
+            max_x: v0.x.max(v1.x).max(v2.x),
+            min_y: v0.y.min(v1.y).min(v2.y),
+            max_y: v0.y.max(v1.y).max(v2.y),
+            min_z: v0.z.min(v1.z).min(v2.z),
+            max_z: v0.z.max(v1.z).max(v2.z),
+        }
+    }
 }
 
 /// Fast 2D uniform-grid collision world combining solid static/door triangles and exterior `LAND` terrain.
@@ -55,6 +82,26 @@ impl SpatialCollider {
 
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
+    }
+
+    pub fn raw_triangles(&self) -> &[ColliderTri] {
+        &self.triangles
+    }
+
+    pub fn raw_grid(&self) -> &HashMap<(i32, i32), Vec<u32>> {
+        &self.grid
+    }
+
+    pub fn from_raw(
+        triangles: Vec<ColliderTri>,
+        grid: HashMap<(i32, i32), Vec<u32>>,
+        terrain: TerrainHeightMap,
+    ) -> Self {
+        Self {
+            triangles,
+            grid,
+            terrain,
+        }
     }
 
     pub fn add_triangle(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {

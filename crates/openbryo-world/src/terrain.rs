@@ -24,6 +24,14 @@ impl TerrainHeightMap {
         self.cells.is_empty()
     }
 
+    pub fn cells(&self) -> &HashMap<(i32, i32), Vec<f32>> {
+        &self.cells
+    }
+
+    pub fn from_cells(cells: HashMap<(i32, i32), Vec<f32>>) -> Self {
+        Self { cells }
+    }
+
     pub fn insert(&mut self, gx: i32, gy: i32, heights: Vec<f32>) {
         if heights.len() == GRID_VERTS * GRID_VERTS {
             self.cells.insert((gx, gy), heights);

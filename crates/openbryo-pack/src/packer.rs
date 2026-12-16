@@ -1,0 +1,666 @@
+//! End-to-end offline handheld asset baking pipeline (`openbryo pack`).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use openbryo_formats::bsa::Vfs;
+use openbryo_formats::dds::decode_dds;
+use openbryo_formats::esm::EsmIndex;
+use openbryo_formats::math::Aabb;
+use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
+use openbryo_formats::{normalize_vfs_path, FormatError, Result};
+use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
+use openbryo_world::{AlphaMode, MeshBatch, Vertex};
+
+use crate::etc2::{encode_etc2_mipchain, EncodedEtc2Texture, Etc2Format};
+use crate::manifest::{PackManifest, PackedCellEntry};
+use crate::obcell::write_scene_file;
+use crate::obidx::write_esm_index_file;
+use crate::obmsh::{write_mesh_pack, PackedMesh};
+use crate::obtex::write_texture_pack;
+use crate::optimize::{optimize_scene, OptimizeConfig};
+use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
+
+pub const DEFAULT_PACK_CELLS: &[&str] = &[
+    "GSDocMitchellHouse",
+    "GSProspectorSaloonInterior",
+    "GSGeneralStore",
+    "Goodsprings",
+    "GoodspringsSource",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackMode {
+    /// Writes `.openbryo/` + hardlinks/copies minimal fallback runtime files (`FalloutNV.esm`,
+    /// `Fallout - Sound.bsa`, ambient music, plus optional other BSAs if `include_bsa`).
+    Hybrid,
+    /// Writes ONLY `.openbryo/` + extracted referenced `.wav` SFX + ambient `.mp3` music (zero
+    /// `.bsa` and zero `.esm` files!) for minimum handheld storage footprint.
+    Standalone,
+}
+
+impl PackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Standalone => "standalone",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackConfig {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub world: String,
+    pub cells: Vec<String>,
+    pub radius: i32,
+    pub max_tex: u32,
+    pub lod_ratio: f32,
+    pub mode: PackMode,
+    pub include_bsa: bool,
+}
+
+impl PackConfig {
+    pub fn with_defaults(input: PathBuf, output: PathBuf) -> Self {
+        Self {
+            input,
+            output,
+            world: "WastelandNV".to_string(),
+            cells: DEFAULT_PACK_CELLS.iter().map(|s| s.to_string()).collect(),
+            radius: 1,
+            max_tex: 512,
+            lod_ratio: 0.65,
+            mode: PackMode::Hybrid,
+            include_bsa: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackReport {
+    pub manifest: PackManifest,
+    pub raw_dds_bytes: u64,
+    pub decoded_rgba_bytes: u64,
+    pub etc2_rgb8_count: usize,
+    pub etc2_rgba8_count: usize,
+    pub textures_missing: usize,
+    pub sfx_extracted: usize,
+    pub elapsed_secs: f64,
+    pub esm_index_secs: f64,
+    pub cells_secs: f64,
+    pub textures_secs: f64,
+}
+
+/// Run the full `openbryo pack` offline optimization pipeline.
+pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
+    let t_total = Instant::now();
+
+    let vfs = Vfs::open(&cfg.input)?;
+    let esm_path = vfs
+        .find_plugin("FalloutNV.esm")
+        .or_else(|| {
+            fs::read_dir(&cfg.input)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("esm"))
+                        .unwrap_or(false)
+                })
+        })
+        .ok_or_else(|| {
+            FormatError::NotFound(format!(
+                "no .esm master file found in {}",
+                cfg.input.display()
+            ))
+        })?;
+    let plugin_name = esm_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("FalloutNV.esm")
+        .to_string();
+
+    let raw_input_bytes = dir_size_bytes(&cfg.input);
+
+    let pack_dir = cfg.output.join(PACK_DIR_NAME);
+    let cells_dir = pack_dir.join("cells");
+    fs::create_dir_all(&cells_dir)?;
+
+    // 1. Index ESM + eagerly parse full DialogueDatabase and write `index.obidx`.
+    let t_idx = Instant::now();
+    let esm = EsmIndex::open(&esm_path)?;
+    let _ = esm.dialogue(); // populate full DIAL/INFO database before writing
+    let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
+    let esm_index_secs = t_idx.elapsed().as_secs_f64();
+
+    // 2. Build, aggressively re-batch, QEM-LOD simplify, and write every requested cell `.obcell`.
+    let t_cells = Instant::now();
+    let mut packed_cells = Vec::with_capacity(cfg.cells.len());
+    let mut needed_textures: HashSet<String> = HashSet::new();
+    let mut needed_sfx: HashSet<String> = HashSet::new();
+    let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
+    let mut seen_cell_keys: HashSet<String> = HashSet::new();
+
+    for spec in &cfg.cells {
+        let target = CellTarget::parse(spec);
+        let (cell_key, edid, is_interior, grid) = resolve_cell_identity(&esm, &cfg.world, &target)?;
+        if !seen_cell_keys.insert(cell_key.clone()) {
+            continue;
+        }
+
+        // Fresh NifCache per cell guarantees order-independent packing with zero mid-cell LRU eviction.
+        let mut nif_cache = NifCache::new();
+        let mut scene = load_scene_cached(&vfs, &esm, &cfg.world, &target, cfg.radius, &mut nif_cache)?;
+        let opt = optimize_scene(
+            &mut scene,
+            OptimizeConfig {
+                lod_ratio: cfg.lod_ratio,
+            },
+        );
+
+        collect_scene_assets(
+            &scene,
+            &esm,
+            &mut needed_textures,
+            &mut needed_sfx,
+            &mut needed_weapon_ids,
+        );
+
+        let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
+        let byte_len = write_scene_file(&scene, &cell_file)? as u64;
+
+        packed_cells.push(PackedCellEntry {
+            key: cell_key,
+            edid,
+            display_name: scene.display_name,
+            is_interior,
+            world_edid: if is_interior {
+                String::new()
+            } else {
+                cfg.world.clone()
+            },
+            grid,
+            radius: if is_interior { 0 } else { cfg.radius },
+            draw_calls_before: opt.draw_calls_before,
+            draw_calls_after: opt.draw_calls_after,
+            triangles_before: opt.triangles_before,
+            triangles_after: opt.triangles_after,
+            byte_len,
+        });
+    }
+    let cells_secs = t_cells.elapsed().as_secs_f64();
+
+    // 3. Collect and bake starter + scene weapon viewmodel meshes into `meshes.obmsh`.
+    for starter_edid in ["WeapNV9mmPistol", "Weap10mmPistol", "WeapNVVarmintRifle"] {
+        if let Some(w) = esm.find_weapon_by_edid(starter_edid) {
+            needed_weapon_ids.insert(w.form_id);
+        }
+    }
+    let mut packed_meshes: Vec<PackedMesh> = Vec::new();
+    let mut seen_mesh_paths: HashSet<String> = HashSet::new();
+    for wid in &needed_weapon_ids {
+        let Some(weap) = esm.weapons.get(wid) else {
+            continue;
+        };
+        if let Some(sid) = weap.fire_sound_id {
+            if let Some(soun) = esm.sounds.get(&sid) {
+                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+            }
+        }
+        if let Some(sid) = weap.dry_fire_sound_id {
+            if let Some(soun) = esm.sounds.get(&sid) {
+                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+            }
+        }
+        if let Some(sid) = weap.equip_sound_id {
+            if let Some(soun) = esm.sounds.get(&sid) {
+                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+            }
+        }
+        let Some(model_path) = weap.model.as_deref() else {
+            continue;
+        };
+        let norm = normalize_vfs_path(model_path);
+        if !seen_mesh_paths.insert(norm.clone()) {
+            continue;
+        }
+        if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, &mut needed_textures) {
+            packed_meshes.push(pm);
+        }
+    }
+    let mesh_count = packed_meshes.len();
+    let meshes_bytes = write_mesh_pack(pack_dir.join("meshes.obmsh"), packed_meshes)? as u64;
+
+    // 4. Parallel-decode DDS & encode full mip-chained ETC2 RGB8 / RGBA8 EAC textures.
+    let t_tex = Instant::now();
+    let mut tex_paths: Vec<String> = needed_textures.into_iter().collect();
+    tex_paths.sort_unstable();
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 12))
+        .unwrap_or(4)
+        .min(tex_paths.len().max(1));
+
+    struct TexJobOut {
+        path: String,
+        raw_dds_len: u64,
+        decoded_rgba_len: u64,
+        encoded: Option<EncodedEtc2Texture>,
+    }
+
+    let process_one = |p: &str| -> TexJobOut {
+        let Ok(raw) = vfs.read(p) else {
+            return TexJobOut {
+                path: p.to_string(),
+                raw_dds_len: 0,
+                decoded_rgba_len: 0,
+                encoded: None,
+            };
+        };
+        let raw_len = raw.len() as u64;
+        let Ok(img) = decode_dds(&raw, cfg.max_tex) else {
+            return TexJobOut {
+                path: p.to_string(),
+                raw_dds_len: raw_len,
+                decoded_rgba_len: 0,
+                encoded: None,
+            };
+        };
+        let rgba_len = (img.width as u64) * (img.height as u64) * 4;
+        let enc = encode_etc2_mipchain(&img.rgba, img.width, img.height, img.has_alpha);
+        TexJobOut {
+            path: p.to_string(),
+            raw_dds_len: raw_len,
+            decoded_rgba_len: rgba_len,
+            encoded: Some(enc),
+        }
+    };
+
+    let tex_results: Vec<TexJobOut> = if workers <= 1 || tex_paths.len() < 4 {
+        tex_paths.iter().map(|p| process_one(p)).collect()
+    } else {
+        let chunk_size = tex_paths.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in tex_paths.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    chunk.iter().map(|p| process_one(p)).collect::<Vec<_>>()
+                }));
+            }
+            let mut merged = Vec::with_capacity(tex_paths.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    };
+
+    let mut raw_dds_bytes = 0u64;
+    let mut decoded_rgba_bytes = 0u64;
+    let mut etc2_rgb8_count = 0usize;
+    let mut etc2_rgba8_count = 0usize;
+    let mut textures_missing = 0usize;
+    let mut encoded_entries: Vec<(String, EncodedEtc2Texture)> =
+        Vec::with_capacity(tex_results.len());
+
+    for r in tex_results {
+        raw_dds_bytes += r.raw_dds_len;
+        decoded_rgba_bytes += r.decoded_rgba_len;
+        match r.encoded {
+            Some(enc) => {
+                match enc.format {
+                    Etc2Format::Rgb8 => etc2_rgb8_count += 1,
+                    Etc2Format::Rgba8Eac => etc2_rgba8_count += 1,
+                }
+                encoded_entries.push((r.path, enc));
+            }
+            None => textures_missing += 1,
+        }
+    }
+
+    let texture_count = encoded_entries.len();
+    let textures_bytes =
+        write_texture_pack(pack_dir.join("textures.obtex"), encoded_entries)? as u64;
+    let textures_secs = t_tex.elapsed().as_secs_f64();
+
+    // 5. Copy/hardlink runtime audio and optional hybrid fallback files.
+    copy_ambient_music(&cfg.input, &cfg.output)?;
+
+    let mut sfx_extracted = 0usize;
+    match cfg.mode {
+        PackMode::Standalone => {
+            // Add standard UI/footstep/combat/weapon SFX used by openbryo-app.
+            for sfx_spec in [
+                "sound\\fx\\drs\\drs_woodlight_01_open.wav",
+                "sound\\fx\\fst\\wood\\run\\left\\fst_wood_run_01.wav",
+                "sound\\fx\\fst\\dirt\\walk\\left\\fst_dirt_walk_01.wav",
+                "sound\\fx\\ui\\items\\generic\\ui_items_generic_up_01.wav",
+                "sound\\fx\\wpn\\pistol_9mm\\fire_2d\\",
+                "sound\\fx\\wpn\\pistol_9mm\\reload\\",
+                "sound\\fx\\wpn\\pistol_10mm\\wpn_pistol10mm_firedry.wav",
+                "sound\\fx\\ui\\health\\ui_health_chems_wearoff.wav",
+                "sound\\fx\\phy\\impact\\flesh\\",
+            ] {
+                add_sound_path(&vfs, sfx_spec, &mut needed_sfx);
+            }
+            let mut sfx_list: Vec<String> = needed_sfx.into_iter().collect();
+            sfx_list.sort_unstable();
+            for rel in sfx_list {
+                if let Ok(bytes) = vfs.read(&rel) {
+                    let fs_rel = rel.replace('\\', "/");
+                    let dest = cfg.output.join(fs_rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dest, bytes)?;
+                    sfx_extracted += 1;
+                }
+            }
+        }
+        PackMode::Hybrid => {
+            // Hardlink (with copy fallback) FalloutNV.esm & Sound.bsa (plus optional BSAs).
+            hardlink_or_copy(&esm_path, &cfg.output.join(&plugin_name))?;
+            if let Some(sound_bsa) = vfs.find_plugin("Fallout - Sound.bsa") {
+                hardlink_or_copy(&sound_bsa, &cfg.output.join("Fallout - Sound.bsa"))?;
+            }
+            if cfg.include_bsa {
+                for entry in fs::read_dir(&cfg.input)? {
+                    let entry = entry?;
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let is_bsa = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("bsa"))
+                        .unwrap_or(false);
+                    if is_bsa {
+                        if let Some(fname) = p.file_name() {
+                            let dest = cfg.output.join(fname);
+                            if !dest.exists() {
+                                hardlink_or_copy(&p, &dest)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Write final `pack.json` manifest (including accurate packed output size).
+    let mut manifest = PackManifest {
+        version: PACK_SCHEMA_VERSION,
+        source_plugin: plugin_name,
+        mode: cfg.mode.as_str().to_string(),
+        max_tex: cfg.max_tex,
+        tex_format: "etc2".to_string(),
+        lod_ratio: cfg.lod_ratio,
+        radius: cfg.radius,
+        index_bytes,
+        textures_bytes,
+        meshes_bytes,
+        texture_count,
+        mesh_count,
+        raw_input_bytes,
+        packed_output_bytes: 0,
+        cells: packed_cells,
+    };
+    let manifest_path = pack_dir.join("pack.json");
+    manifest.write_to_file(&manifest_path)?;
+    manifest.packed_output_bytes = dir_size_bytes(&cfg.output);
+    manifest.write_to_file(&manifest_path)?;
+
+    Ok(PackReport {
+        manifest,
+        raw_dds_bytes,
+        decoded_rgba_bytes,
+        etc2_rgb8_count,
+        etc2_rgba8_count,
+        textures_missing,
+        sfx_extracted,
+        elapsed_secs: t_total.elapsed().as_secs_f64(),
+        esm_index_secs,
+        cells_secs,
+        textures_secs,
+    })
+}
+
+fn resolve_cell_identity(
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+) -> Result<(String, String, bool, Option<(i32, i32)>)> {
+    match target {
+        CellTarget::Name(name) => {
+            if let Some(cell) = esm.find_interior_cell(name) {
+                let key = sanitize_key(&cell.edid);
+                return Ok((key, cell.edid.clone(), true, None));
+            }
+            if let Some((world, cell)) = esm.find_exterior_cell_by_edid(world_edid, name) {
+                let (gx, gy) = cell.grid.ok_or_else(|| {
+                    FormatError::InvalidData(format!("exterior cell '{name}' has no grid"))
+                })?;
+                let key = format!("ext_{}_{}_{}", sanitize_key(&world.edid), gx, gy);
+                let edid = if !cell.edid.is_empty() {
+                    cell.edid.clone()
+                } else {
+                    name.clone()
+                };
+                return Ok((key, edid, false, Some((gx, gy))));
+            }
+            Err(FormatError::NotFound(format!(
+                "cell '{name}' not found in ESM"
+            )))
+        }
+        CellTarget::Grid(gx, gy) => {
+            let (world, cell) = esm
+                .find_exterior_cell_by_grid(world_edid, *gx, *gy)
+                .ok_or_else(|| {
+                    FormatError::NotFound(format!(
+                        "exterior cell ({gx},{gy}) not found in '{world_edid}'"
+                    ))
+                })?;
+            let key = format!("ext_{}_{}_{}", sanitize_key(&world.edid), gx, gy);
+            let edid = if !cell.edid.is_empty() {
+                cell.edid.clone()
+            } else {
+                format!("{gx},{gy}")
+            };
+            Ok((key, edid, false, Some((*gx, *gy))))
+        }
+    }
+}
+
+fn sanitize_key(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn collect_scene_assets(
+    scene: &Scene,
+    esm: &EsmIndex,
+    textures: &mut HashSet<String>,
+    sfx: &mut HashSet<String>,
+    weapon_ids: &mut HashSet<u32>,
+) {
+    for b in &scene.batches {
+        if let Some(p) = &b.texture_path {
+            textures.insert(normalize_vfs_path(p));
+        }
+    }
+    for a in &scene.actors {
+        for b in &a.batches {
+            if let Some(p) = &b.texture_path {
+                textures.insert(normalize_vfs_path(p));
+            }
+        }
+        for &(fid, _) in &a.loot_items {
+            if esm.weapons.contains_key(&fid) {
+                weapon_ids.insert(fid);
+            }
+        }
+    }
+    for it in &scene.world_items {
+        if esm.weapons.contains_key(&it.base_id) {
+            weapon_ids.insert(it.base_id);
+        }
+        for b in &it.batches {
+            if let Some(p) = &b.texture_path {
+                textures.insert(normalize_vfs_path(p));
+            }
+        }
+    }
+    for d in &scene.doors {
+        if let Some(p) = &d.open_sound_path {
+            sfx.insert(normalize_vfs_path(p));
+        }
+    }
+    for c in &scene.containers {
+        if let Some(p) = &c.open_sound_path {
+            sfx.insert(normalize_vfs_path(p));
+        }
+        for &(fid, _) in &c.initial_items {
+            if esm.weapons.contains_key(&fid) {
+                weapon_ids.insert(fid);
+            }
+        }
+    }
+}
+
+fn bake_viewmodel_mesh(
+    vfs: &Vfs,
+    norm_path: &str,
+    needed_textures: &mut HashSet<String>,
+) -> Option<PackedMesh> {
+    let bytes = vfs.read(norm_path).ok()?;
+    let nif = parse_nif_with_skeleton(
+        &bytes,
+        None,
+        NifLoadOptions {
+            skip_gore_caps: false,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+
+    let mut batches = Vec::new();
+    let mut aabb = Aabb::EMPTY;
+    for mesh in &nif.meshes {
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+        let nlow = mesh.node_name.to_ascii_lowercase();
+        if nlow.contains("projectile") || nlow.contains("muzzle") || nlow.contains("shell") {
+            continue;
+        }
+        let tex_path = mesh.diffuse_texture.as_deref().map(normalize_vfs_path);
+        if let Some(tp) = &tex_path {
+            needed_textures.insert(tp.clone());
+        }
+        let alpha_mode = match mesh.alpha_mode {
+            NifAlphaMode::Opaque => AlphaMode::Opaque,
+            NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+            NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+            NifAlphaMode::Additive => AlphaMode::Additive,
+        };
+        let mut verts = Vec::with_capacity(mesh.positions.len());
+        let mut sub_aabb = Aabb::EMPTY;
+        for i in 0..mesh.positions.len() {
+            let p = mesh.positions[i];
+            aabb.expand(p);
+            sub_aabb.expand(p);
+            verts.push(Vertex {
+                pos: p.to_array(),
+                normal: mesh.normals[i].to_array(),
+                uv: mesh.uvs[i].to_array(),
+                color: mesh.colors[i],
+            });
+        }
+        batches.push(MeshBatch {
+            vertices: verts,
+            indices: mesh.indices.clone(),
+            texture_path: tex_path,
+            alpha_mode,
+            double_sided: mesh.double_sided,
+            unlit: mesh.unlit,
+            layer: 0,
+            aabb: sub_aabb,
+            max_draw_dist: 0.0,
+        });
+    }
+
+    if batches.is_empty() || !aabb.is_valid() {
+        return None;
+    }
+    Some(PackedMesh {
+        path: norm_path.to_string(),
+        aabb,
+        batches,
+    })
+}
+
+fn add_sound_path(vfs: &Vfs, spec: &str, out: &mut HashSet<String>) {
+    let norm = normalize_vfs_path(spec);
+    if norm.ends_with(".wav") && vfs.exists(&norm) {
+        out.insert(norm);
+        return;
+    }
+    if let Some(found) = vfs.find_first_with_prefix(&norm, ".wav") {
+        out.insert(found);
+    }
+}
+
+fn copy_ambient_music(input_dir: &Path, output_dir: &Path) -> Result<()> {
+    let rel = "Music/LOC/DesertExploration/mus_LOC_DesExpl_Day_1Low.mp3";
+    let src = input_dir.join(rel);
+    if src.is_file() {
+        let dest = output_dir.join(rel);
+        hardlink_or_copy(&src, &dest)?;
+    }
+    Ok(())
+}
+
+fn hardlink_or_copy(src: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    if fs::hard_link(src, dest).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dest)?;
+    Ok(())
+}
+
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += dir_size_bytes(&p);
+        } else if let Ok(meta) = entry.metadata() {
+            total += meta.len();
+        }
+    }
+    total
+}

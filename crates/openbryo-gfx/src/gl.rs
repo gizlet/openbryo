@@ -49,12 +49,16 @@ pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 pub const GL_REPEAT: GLint = 0x2901;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+pub const GL_TEXTURE_BASE_LEVEL: GLenum = 0x813C;
+pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
 pub const GL_POLYGON_OFFSET_FILL: GLenum = 0x8037;
 
 pub const GL_RGB8: GLenum = 0x8051;
 pub const GL_RGBA4: GLenum = 0x8056;
 pub const GL_RGBA8: GLenum = 0x8058;
 pub const GL_RGB565: GLenum = 0x8D62;
+pub const GL_COMPRESSED_RGB8_ETC2: GLenum = 0x9274;
+pub const GL_COMPRESSED_RGBA8_ETC2_EAC: GLenum = 0x9278;
 pub const GL_UNSIGNED_SHORT_4_4_4_4: GLenum = 0x8033;
 pub const GL_UNSIGNED_SHORT_5_6_5: GLenum = 0x8363;
 
@@ -118,6 +122,7 @@ pub struct Gl {
     pub ActiveTexture: unsafe extern "C" fn(GLenum),
     pub TexParameteri: unsafe extern "C" fn(GLenum, GLenum, GLint),
     pub TexImage2D: unsafe extern "C" fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void),
+    pub CompressedTexImage2D: unsafe extern "C" fn(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, *const c_void),
     pub GenerateMipmap: unsafe extern "C" fn(GLenum),
     pub DeleteTextures: unsafe extern "C" fn(GLsizei, *const GLuint),
 
@@ -220,6 +225,10 @@ impl Gl {
             TexImage2D: load_fn!(
                 TexImage2D,
                 unsafe extern "C" fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void)
+            ),
+            CompressedTexImage2D: load_fn!(
+                CompressedTexImage2D,
+                unsafe extern "C" fn(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, *const c_void)
             ),
             GenerateMipmap: load_fn!(GenerateMipmap, unsafe extern "C" fn(GLenum)),
             DeleteTextures: load_fn!(DeleteTextures, unsafe extern "C" fn(GLsizei, *const GLuint)),

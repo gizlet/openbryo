@@ -11,6 +11,9 @@
 # Copyrighted game data & binary assets (STRICT: never commit)
 Data/
 data/
+PackedData/
+packeddata/
+.openbryo/
 *.esm
 *.ESM
 *.esp
@@ -37,6 +40,14 @@ data/
 *.MP3
 *.ogg
 *.OGG
+*.obidx
+*.OBIDX
+*.obtex
+*.OBTEX
+*.obcell
+*.OBCELL
+*.obmsh
+*.OBMSH
 
 # Screenshots & local captures
 *.ppm

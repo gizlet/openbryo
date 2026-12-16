@@ -835,6 +835,76 @@ impl EsmIndex {
         &self.path
     }
 
+    pub fn dial_grup(&self) -> Option<ByteSpan> {
+        self.dial_grup
+    }
+
+    /// Construct an `EsmIndex` directly from pre-baked binary index parts (used by `openbryo-pack`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        path: PathBuf,
+        base_objects: HashMap<u32, BaseObject>,
+        sounds: HashMap<u32, SoundRecord>,
+        lights: HashMap<u32, LightRecord>,
+        npcs: HashMap<u32, NpcRecord>,
+        creatures: HashMap<u32, CreaRecord>,
+        races: HashMap<u32, RaceRecord>,
+        armors: HashMap<u32, ArmorRecord>,
+        weapons: HashMap<u32, WeaponRecord>,
+        alchs: HashMap<u32, AlchRecord>,
+        ammos: HashMap<u32, AmmoRecord>,
+        miscs: HashMap<u32, MiscRecord>,
+        containers: HashMap<u32, ContRecord>,
+        form_lists: HashMap<u32, FormListRecord>,
+        hairs: HashMap<u32, HairRecord>,
+        head_parts: HashMap<u32, HeadPartRecord>,
+        eyes: HashMap<u32, EyesRecord>,
+        leveled_items: HashMap<u32, LeveledItemRecord>,
+        leveled_creatures: HashMap<u32, LeveledCreatureRecord>,
+        quests: HashMap<u32, QuestRecord>,
+        texture_sets: HashMap<u32, TextureSet>,
+        land_textures: HashMap<u32, LandTexture>,
+        interior_cells: Vec<CellMeta>,
+        worlds: Vec<WorldMeta>,
+        door_owners: HashMap<u32, DoorOwner>,
+        dial_grup: Option<ByteSpan>,
+        dialogue: Option<DialogueDatabase>,
+    ) -> Self {
+        let dialogue_cache = OnceLock::new();
+        if let Some(db) = dialogue {
+            let _ = dialogue_cache.set(db);
+        }
+        Self {
+            path,
+            base_objects,
+            sounds,
+            lights,
+            npcs,
+            creatures,
+            races,
+            armors,
+            weapons,
+            alchs,
+            ammos,
+            miscs,
+            containers,
+            form_lists,
+            hairs,
+            head_parts,
+            eyes,
+            leveled_items,
+            leveled_creatures,
+            quests,
+            texture_sets,
+            land_textures,
+            interior_cells,
+            worlds,
+            door_owners,
+            dial_grup,
+            dialogue_cache,
+        }
+    }
+
     /// Lazily load and cache the full `DIAL` + child `INFO` dialogue database on first access.
     pub fn dialogue(&self) -> &DialogueDatabase {
         self.dialogue_cache.get_or_init(|| {

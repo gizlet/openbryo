@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 const FORBIDDEN_EXTENSIONS: &[&str] = &[
     "esm", "esp", "bsa", "nif", "kf", "dds", "exe", "fos", "bik", "sdp", "wav", "mp3", "ogg",
-    "ppm", "png",
+    "ppm", "png", "obidx", "obtex", "obcell", "obmsh",
 ];
 
 fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
@@ -26,7 +26,10 @@ fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
         }
 
         if path.is_dir() {
-            if name_str.eq_ignore_ascii_case("data") {
+            if name_str.eq_ignore_ascii_case("data")
+                || name_str.eq_ignore_ascii_case("packeddata")
+                || name_str.eq_ignore_ascii_case(".openbryo")
+            {
                 let rel = path.strip_prefix(root).unwrap_or(&path);
                 violations.push(format!("forbidden directory: {}", rel.display()));
             }
