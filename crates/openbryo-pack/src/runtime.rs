@@ -1,0 +1,173 @@
+//! Runtime auto-detection and zero-overhead loader for packed `.openbryo/` datasets.
+
+use std::path::{Path, PathBuf};
+
+use openbryo_formats::esm::EsmIndex;
+use openbryo_formats::Result;
+use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
+
+use crate::manifest::{PackManifest, PackedCellEntry};
+use crate::obcell::read_scene_file;
+use crate::obidx::read_esm_index_file;
+use crate::obmsh::MeshPack;
+use crate::obtex::TexturePack;
+use crate::PACK_DIR_NAME;
+
+/// Handle to an opened `<data_dir>/.openbryo/` packed dataset.
+pub struct PackedDataset {
+    data_dir: PathBuf,
+    pack_dir: PathBuf,
+    manifest: PackManifest,
+    textures: Option<TexturePack>,
+    meshes: Option<MeshPack>,
+}
+
+impl PackedDataset {
+    /// Automatically detect and open `<data_dir>/.openbryo/pack.json` if present.
+    /// Returns `Ok(None)` when `<data_dir>` is a standard raw Bethesda `Data/` directory.
+    pub fn try_open<P: AsRef<Path>>(data_dir: P) -> Result<Option<Self>> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let pack_dir = data_dir.join(PACK_DIR_NAME);
+        let manifest_path = pack_dir.join("pack.json");
+        if !manifest_path.is_file() {
+            return Ok(None);
+        }
+        let manifest = PackManifest::read_from_file(&manifest_path)?;
+
+        let tex_path = pack_dir.join("textures.obtex");
+        let textures = if tex_path.is_file() {
+            Some(TexturePack::open(&tex_path)?)
+        } else {
+            None
+        };
+
+        let msh_path = pack_dir.join("meshes.obmsh");
+        let meshes = if msh_path.is_file() {
+            Some(MeshPack::open(&msh_path)?)
+        } else {
+            None
+        };
+
+        Ok(Some(Self {
+            data_dir,
+            pack_dir,
+            manifest,
+            textures,
+            meshes,
+        }))
+    }
+
+    pub fn manifest(&self) -> &PackManifest {
+        &self.manifest
+    }
+
+    pub fn pack_dir(&self) -> &Path {
+        &self.pack_dir
+    }
+
+    pub fn textures(&self) -> Option<&TexturePack> {
+        self.textures.as_ref()
+    }
+
+    pub fn meshes(&self) -> Option<&MeshPack> {
+        self.meshes.as_ref()
+    }
+
+    /// Load the pre-baked `EsmIndex` + embedded `DialogueDatabase` from `index.obidx`.
+    /// Points `esm.path` to `<data_dir>/<source_plugin>` so unbaked cells still fall back cleanly
+    /// when the source `.esm` is present.
+    pub fn load_esm_index(&self) -> Result<EsmIndex> {
+        let idx_path = self.pack_dir.join("index.obidx");
+        let fallback_esm = self.data_dir.join(&self.manifest.source_plugin);
+        read_esm_index_file(&idx_path, fallback_esm)
+    }
+
+    /// Look up a pre-baked cell entry matching `target` in `world_edid`.
+    pub fn find_cell_for_target(
+        &self,
+        world_edid: &str,
+        target: &CellTarget,
+    ) -> Option<&PackedCellEntry> {
+        match target {
+            CellTarget::Name(name) => self.manifest.cells.iter().find(|c| {
+                c.edid.eq_ignore_ascii_case(name)
+                    || c.key.eq_ignore_ascii_case(name)
+                    || c.display_name.eq_ignore_ascii_case(name)
+            }),
+            CellTarget::Grid(gx, gy) => self.find_exterior_cell(world_edid, *gx, *gy),
+        }
+    }
+
+    /// Look up a pre-baked cell entry matching a `DoorCellTarget`.
+    pub fn find_cell_for_door(&self, target: &DoorCellTarget) -> Option<&PackedCellEntry> {
+        match target {
+            DoorCellTarget::Interior { edid } => self
+                .manifest
+                .cells
+                .iter()
+                .find(|c| c.is_interior && c.edid.eq_ignore_ascii_case(edid)),
+            DoorCellTarget::Exterior { world_edid, gx, gy } => {
+                self.find_exterior_cell(world_edid, *gx, *gy)
+            }
+        }
+    }
+
+    fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
+        // 1. Exact center-grid match
+        if let Some(exact) = self.manifest.cells.iter().find(|c| {
+            !c.is_interior
+                && c.world_edid.eq_ignore_ascii_case(world_edid)
+                && c.grid == Some((gx, gy))
+        }) {
+            return Some(exact);
+        }
+        // 2. Covered within an already-packed exterior region's loaded radius (e.g. door exits on
+        //    adjacent grid cell within a packed town's 3×3 neighborhood).
+        let mut best: Option<(i32, &PackedCellEntry)> = None;
+        for c in &self.manifest.cells {
+            if c.is_interior || !c.world_edid.eq_ignore_ascii_case(world_edid) {
+                continue;
+            }
+            if let Some((cx, cy)) = c.grid {
+                let dx = (gx - cx).abs();
+                let dy = (gy - cy).abs();
+                if dx <= c.radius && dy <= c.radius {
+                    let dist = dx + dy;
+                    if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                        best = Some((dist, c));
+                    }
+                }
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    /// Load a pre-baked `Scene` from `cells/<entry.key>.obcell`.
+    pub fn load_scene_entry(&self, entry: &PackedCellEntry) -> Result<Scene> {
+        let cell_path = self
+            .pack_dir
+            .join("cells")
+            .join(format!("{}.obcell", entry.key));
+        read_scene_file(&cell_path)
+    }
+
+    /// Try to load a pre-baked `Scene` for `target`, returning `Ok(None)` if not packed.
+    pub fn try_load_scene(
+        &self,
+        world_edid: &str,
+        target: &CellTarget,
+    ) -> Result<Option<Scene>> {
+        let Some(entry) = self.find_cell_for_target(world_edid, target) else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_scene_entry(entry)?))
+    }
+
+    /// Try to load a pre-baked `Scene` for a door destination, returning `Ok(None)` if not packed.
+    pub fn try_load_door_destination(&self, target: &DoorCellTarget) -> Result<Option<Scene>> {
+        let Some(entry) = self.find_cell_for_door(target) else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_scene_entry(entry)?))
+    }
+}

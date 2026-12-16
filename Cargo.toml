@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/openbryo-formats",
     "crates/openbryo-world",
+    "crates/openbryo-pack",
     "crates/openbryo-gfx",
     "crates/openbryo-app",
 ]
@@ -19,6 +20,7 @@ libc = "0.2"
 nanomp3 = { version = "0.2.0", default-features = false, features = ["std"] }
 openbryo-formats = { path = "crates/openbryo-formats" }
 openbryo-world = { path = "crates/openbryo-world" }
+openbryo-pack = { path = "crates/openbryo-pack" }
 openbryo-gfx = { path = "crates/openbryo-gfx" }
 
 [profile.release]

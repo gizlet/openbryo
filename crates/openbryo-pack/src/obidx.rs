@@ -1,0 +1,1489 @@
+//! Deterministic binary encoder/decoder for `index.obidx` (full `EsmIndex` + `DialogueDatabase`).
+//!
+//! Eliminates the sequential 234 MiB `FalloutNV.esm` scan and lazy `DIAL` parse at startup,
+//! loading all indexed records and dialogue lines in a single contiguous read (< 25 ms).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use openbryo_formats::esm::{
+    AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, ByteSpan, CellLighting, CellMeta,
+    Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
+    EsmIndex, EyesRecord, FormListRecord, HairRecord, HeadPartRecord, LandTexture,
+    LeveledCreatureRecord, LeveledItemRecord, LightRecord, MiscRecord, NpcRecord, QuestObjective,
+    QuestRecord, QuestStage, RaceGenderParts, RaceRecord, SoundRecord, TextureSet, WeaponRecord,
+    WorldMeta,
+};
+use openbryo_formats::{FormatError, Result};
+
+use crate::binio::{BinReader, BinWriter};
+use crate::PACK_SCHEMA_VERSION;
+
+const OBIDX_MAGIC: &[u8; 8] = b"OBIDX01\0";
+
+/// Encode an `EsmIndex` (including its full `DialogueDatabase`) into `index.obidx` bytes.
+pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
+    let dialogue = esm.dialogue();
+    let mut w = BinWriter::with_capacity(16 * 1024 * 1024);
+
+    w.write_bytes(OBIDX_MAGIC);
+    w.write_u32(PACK_SCHEMA_VERSION);
+    write_opt_span(&mut w, esm.dial_grup());
+
+    // 1. Base objects
+    let base_keys = sorted_keys(&esm.base_objects);
+    w.write_u32(base_keys.len() as u32);
+    for k in base_keys {
+        let b = &esm.base_objects[&k];
+        w.write_u32(b.form_id);
+        w.write_bytes(&b.sig);
+        w.write_str(&b.edid);
+        w.write_str(&b.full_name);
+        w.write_opt_str(b.model.as_deref());
+        write_alt_textures(&mut w, &b.alt_textures);
+        w.write_opt_u32(b.open_sound_id);
+        w.write_opt_u32(b.close_sound_id);
+    }
+
+    // 2. Sounds
+    let keys = sorted_keys(&esm.sounds);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.sounds[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.filename);
+    }
+
+    // 3. Lights
+    let keys = sorted_keys(&esm.lights);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.lights[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_f32(r.radius);
+        w.write_f32x3(r.color);
+        w.write_u32(r.flags);
+        w.write_f32(r.falloff);
+        w.write_f32(r.fade);
+    }
+
+    // 4. NPCs
+    let keys = sorted_keys(&esm.npcs);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.npcs[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_bool(r.is_female);
+        w.write_i16(r.level);
+        w.write_i32(r.base_health);
+        w.write_u8(r.aggression);
+        w.write_opt_u32(r.race_id);
+        w.write_opt_u32(r.template_id);
+        w.write_opt_u32(r.hair_id);
+        match r.hair_color {
+            Some(c) => {
+                w.write_u8(1);
+                w.write_bytes(&c);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_opt_u32(r.eyes_id);
+        write_u32_vec(&mut w, &r.head_parts);
+        w.write_opt_str(r.skeleton_model.as_deref());
+        write_u32_vec(&mut w, &r.inventory);
+        write_u32_i32_vec(&mut w, &r.item_counts);
+    }
+
+    // 5. Creatures
+    let keys = sorted_keys(&esm.creatures);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.creatures[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_opt_str(r.skeleton_model.as_deref());
+        w.write_u32(r.model_parts.len() as u32);
+        for p in &r.model_parts {
+            w.write_str(p);
+        }
+        w.write_opt_u32(r.template_id);
+        w.write_f32(r.base_scale);
+        w.write_i16(r.level);
+        w.write_u16(r.health);
+        w.write_i16(r.attack_damage);
+        w.write_u8(r.aggression);
+        write_u32_i32_vec(&mut w, &r.inventory);
+    }
+
+    // 6. Races
+    let keys = sorted_keys(&esm.races);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.races[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        write_race_parts(&mut w, &r.male);
+        write_race_parts(&mut w, &r.female);
+    }
+
+    // 7. Armors (ARMO + ARMA)
+    let keys = sorted_keys(&esm.armors);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.armors[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_u32(r.biped_flags);
+        w.write_opt_str(r.male_model.as_deref());
+        w.write_opt_str(r.female_model.as_deref());
+        w.write_opt_str(r.world_model.as_deref());
+        write_alt_textures(&mut w, &r.male_alt_textures);
+        write_alt_textures(&mut w, &r.female_alt_textures);
+        w.write_i32(r.value);
+        w.write_i32(r.health);
+        w.write_f32(r.weight);
+        w.write_i16(r.ar);
+        w.write_f32(r.dt);
+    }
+
+    // 8. Weapons
+    let keys = sorted_keys(&esm.weapons);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.weapons[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_opt_str(r.model.as_deref());
+        w.write_opt_u32(r.ammo_id);
+        w.write_i32(r.value);
+        w.write_i32(r.health);
+        w.write_f32(r.weight);
+        w.write_u16(r.base_damage);
+        w.write_u8(r.clip_size);
+        w.write_u32(r.anim_type);
+        w.write_f32(r.anim_mult);
+        w.write_f32(r.reach);
+        w.write_f32(r.min_spread);
+        w.write_f32(r.spread);
+        w.write_opt_u32(r.fire_sound_id);
+        w.write_opt_u32(r.dry_fire_sound_id);
+        w.write_opt_u32(r.equip_sound_id);
+    }
+
+    // 9. Alchs
+    let keys = sorted_keys(&esm.alchs);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.alchs[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_opt_str(r.model.as_deref());
+        w.write_f32(r.weight);
+        w.write_i32(r.value);
+        w.write_f32(r.heal_hp);
+        w.write_f32(r.rad_delta);
+    }
+
+    // 10. Ammos
+    let keys = sorted_keys(&esm.ammos);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.ammos[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_str(&r.short_name);
+        w.write_opt_str(r.model.as_deref());
+        w.write_f32(r.speed);
+        w.write_u8(r.flags);
+        w.write_i32(r.value);
+        w.write_u8(r.clip_rounds);
+    }
+
+    // 11. Miscs
+    let keys = sorted_keys(&esm.miscs);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.miscs[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_opt_str(r.model.as_deref());
+        w.write_i32(r.value);
+        w.write_f32(r.weight);
+    }
+
+    // 12. Containers
+    let keys = sorted_keys(&esm.containers);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.containers[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_opt_str(r.model.as_deref());
+        write_u32_i32_vec(&mut w, &r.items);
+        w.write_opt_u32(r.open_sound_id);
+    }
+
+    // 13. FormLists
+    let keys = sorted_keys(&esm.form_lists);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.form_lists[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        write_u32_vec(&mut w, &r.entries);
+    }
+
+    // 14. Hairs
+    let keys = sorted_keys(&esm.hairs);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.hairs[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_opt_str(r.model.as_deref());
+        w.write_opt_str(r.texture.as_deref());
+    }
+
+    // 15. HeadParts
+    let keys = sorted_keys(&esm.head_parts);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.head_parts[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_opt_str(r.model.as_deref());
+    }
+
+    // 16. Eyes
+    let keys = sorted_keys(&esm.eyes);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.eyes[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_opt_str(r.texture.as_deref());
+    }
+
+    // 17. Leveled items
+    let keys = sorted_keys(&esm.leveled_items);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.leveled_items[&k];
+        w.write_u32(r.form_id);
+        write_u32_vec(&mut w, &r.entries);
+    }
+
+    // 18. Leveled creatures
+    let keys = sorted_keys(&esm.leveled_creatures);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.leveled_creatures[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        write_u32_vec(&mut w, &r.entries);
+    }
+
+    // 19. Quests
+    let keys = sorted_keys(&esm.quests);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.quests[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_str(&r.full_name);
+        w.write_u32(r.stages.len() as u32);
+        for st in &r.stages {
+            w.write_i16(st.index);
+            w.write_str(&st.log_entry);
+        }
+        w.write_u32(r.objectives.len() as u32);
+        for obj in &r.objectives {
+            w.write_i32(obj.index);
+            w.write_str(&obj.text);
+        }
+    }
+
+    // 20. TextureSets
+    let keys = sorted_keys(&esm.texture_sets);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.texture_sets[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_opt_str(r.diffuse.as_deref());
+    }
+
+    // 21. LandTextures
+    let keys = sorted_keys(&esm.land_textures);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.land_textures[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_opt_u32(r.txst_id);
+        w.write_opt_str(r.icon_fallback.as_deref());
+    }
+
+    // 22. Interior cells
+    w.write_u32(esm.interior_cells.len() as u32);
+    for c in &esm.interior_cells {
+        write_cell_meta(&mut w, c);
+    }
+
+    // 23. Worlds
+    w.write_u32(esm.worlds.len() as u32);
+    for world in &esm.worlds {
+        w.write_u32(world.form_id);
+        w.write_str(&world.edid);
+        w.write_str(&world.full_name);
+        write_opt_span(&mut w, world.persistent_grup);
+        w.write_u32(world.cells.len() as u32);
+        for c in &world.cells {
+            write_cell_meta(&mut w, c);
+        }
+    }
+
+    // 24. Door owners
+    let keys = sorted_keys(&esm.door_owners);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        w.write_u32(k);
+        match esm.door_owners[&k] {
+            DoorOwner::Interior { cell_idx } => {
+                w.write_u8(0);
+                w.write_u32(cell_idx as u32);
+            }
+            DoorOwner::World { world_idx } => {
+                w.write_u8(1);
+                w.write_u32(world_idx as u32);
+            }
+        }
+    }
+
+    // 25. Full DialogueDatabase
+    write_dialogue_db(&mut w, dialogue);
+
+    w.into_bytes()
+}
+
+/// Write `index.obidx` to disk.
+pub fn write_esm_index_file<P: AsRef<Path>>(esm: &EsmIndex, path: P) -> Result<usize> {
+    let bytes = encode_esm_index(esm);
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path.as_ref(), &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Decode `index.obidx` bytes into an `EsmIndex` with pre-populated `DialogueDatabase`.
+pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmIndex> {
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_array::<8>()?;
+    if &magic != OBIDX_MAGIC {
+        return Err(FormatError::InvalidData("bad .obidx magic".into()));
+    }
+    let version = r.read_u32()?;
+    if version != PACK_SCHEMA_VERSION {
+        return Err(FormatError::Unsupported(format!(
+            "unsupported .obidx schema version {version}"
+        )));
+    }
+    let dial_grup = read_opt_span(&mut r)?;
+
+    // 1. Base objects
+    let n = r.read_u32()? as usize;
+    let mut base_objects = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let sig = r.read_array::<4>()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let alt_textures = read_alt_textures(&mut r)?;
+        let open_sound_id = r.read_opt_u32()?;
+        let close_sound_id = r.read_opt_u32()?;
+        base_objects.insert(
+            form_id,
+            BaseObject {
+                form_id,
+                sig,
+                edid,
+                full_name,
+                model,
+                alt_textures,
+                open_sound_id,
+                close_sound_id,
+            },
+        );
+    }
+
+    // 2. Sounds
+    let n = r.read_u32()? as usize;
+    let mut sounds = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let filename = r.read_str()?;
+        sounds.insert(
+            form_id,
+            SoundRecord {
+                form_id,
+                edid,
+                filename,
+            },
+        );
+    }
+
+    // 3. Lights
+    let n = r.read_u32()? as usize;
+    let mut lights = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let radius = r.read_f32()?;
+        let color = r.read_f32x3()?;
+        let flags = r.read_u32()?;
+        let falloff = r.read_f32()?;
+        let fade = r.read_f32()?;
+        lights.insert(
+            form_id,
+            LightRecord {
+                form_id,
+                edid,
+                radius,
+                color,
+                flags,
+                falloff,
+                fade,
+            },
+        );
+    }
+
+    // 4. NPCs
+    let n = r.read_u32()? as usize;
+    let mut npcs = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let is_female = r.read_bool()?;
+        let level = r.read_i16()?;
+        let base_health = r.read_i32()?;
+        let aggression = r.read_u8()?;
+        let race_id = r.read_opt_u32()?;
+        let template_id = r.read_opt_u32()?;
+        let hair_id = r.read_opt_u32()?;
+        let hair_color = if r.read_u8()? != 0 {
+            Some(r.read_array::<3>()?)
+        } else {
+            None
+        };
+        let eyes_id = r.read_opt_u32()?;
+        let head_parts = read_u32_vec(&mut r)?;
+        let skeleton_model = r.read_opt_str()?;
+        let inventory = read_u32_vec(&mut r)?;
+        let item_counts = read_u32_i32_vec(&mut r)?;
+        npcs.insert(
+            form_id,
+            NpcRecord {
+                form_id,
+                edid,
+                full_name,
+                is_female,
+                level,
+                base_health,
+                aggression,
+                race_id,
+                template_id,
+                hair_id,
+                hair_color,
+                eyes_id,
+                head_parts,
+                skeleton_model,
+                inventory,
+                item_counts,
+            },
+        );
+    }
+
+    // 5. Creatures
+    let n = r.read_u32()? as usize;
+    let mut creatures = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let skeleton_model = r.read_opt_str()?;
+        let mp_len = r.read_u32()? as usize;
+        let mut model_parts = Vec::with_capacity(mp_len);
+        for _ in 0..mp_len {
+            model_parts.push(r.read_str()?);
+        }
+        let template_id = r.read_opt_u32()?;
+        let base_scale = r.read_f32()?;
+        let level = r.read_i16()?;
+        let health = r.read_u16()?;
+        let attack_damage = r.read_i16()?;
+        let aggression = r.read_u8()?;
+        let inventory = read_u32_i32_vec(&mut r)?;
+        creatures.insert(
+            form_id,
+            CreaRecord {
+                form_id,
+                edid,
+                full_name,
+                skeleton_model,
+                model_parts,
+                template_id,
+                base_scale,
+                level,
+                health,
+                attack_damage,
+                aggression,
+                inventory,
+            },
+        );
+    }
+
+    // 6. Races
+    let n = r.read_u32()? as usize;
+    let mut races = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let male = read_race_parts(&mut r)?;
+        let female = read_race_parts(&mut r)?;
+        races.insert(
+            form_id,
+            RaceRecord {
+                form_id,
+                edid,
+                male,
+                female,
+            },
+        );
+    }
+
+    // 7. Armors
+    let n = r.read_u32()? as usize;
+    let mut armors = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let biped_flags = r.read_u32()?;
+        let male_model = r.read_opt_str()?;
+        let female_model = r.read_opt_str()?;
+        let world_model = r.read_opt_str()?;
+        let male_alt_textures = read_alt_textures(&mut r)?;
+        let female_alt_textures = read_alt_textures(&mut r)?;
+        let value = r.read_i32()?;
+        let health = r.read_i32()?;
+        let weight = r.read_f32()?;
+        let ar = r.read_i16()?;
+        let dt = r.read_f32()?;
+        armors.insert(
+            form_id,
+            ArmorRecord {
+                form_id,
+                edid,
+                full_name,
+                biped_flags,
+                male_model,
+                female_model,
+                world_model,
+                male_alt_textures,
+                female_alt_textures,
+                value,
+                health,
+                weight,
+                ar,
+                dt,
+            },
+        );
+    }
+
+    // 8. Weapons
+    let n = r.read_u32()? as usize;
+    let mut weapons = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let ammo_id = r.read_opt_u32()?;
+        let value = r.read_i32()?;
+        let health = r.read_i32()?;
+        let weight = r.read_f32()?;
+        let base_damage = r.read_u16()?;
+        let clip_size = r.read_u8()?;
+        let anim_type = r.read_u32()?;
+        let anim_mult = r.read_f32()?;
+        let reach = r.read_f32()?;
+        let min_spread = r.read_f32()?;
+        let spread = r.read_f32()?;
+        let fire_sound_id = r.read_opt_u32()?;
+        let dry_fire_sound_id = r.read_opt_u32()?;
+        let equip_sound_id = r.read_opt_u32()?;
+        weapons.insert(
+            form_id,
+            WeaponRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                ammo_id,
+                value,
+                health,
+                weight,
+                base_damage,
+                clip_size,
+                anim_type,
+                anim_mult,
+                reach,
+                min_spread,
+                spread,
+                fire_sound_id,
+                dry_fire_sound_id,
+                equip_sound_id,
+            },
+        );
+    }
+
+    // 9. Alchs
+    let n = r.read_u32()? as usize;
+    let mut alchs = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let weight = r.read_f32()?;
+        let value = r.read_i32()?;
+        let heal_hp = r.read_f32()?;
+        let rad_delta = r.read_f32()?;
+        alchs.insert(
+            form_id,
+            AlchRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                weight,
+                value,
+                heal_hp,
+                rad_delta,
+            },
+        );
+    }
+
+    // 10. Ammos
+    let n = r.read_u32()? as usize;
+    let mut ammos = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let short_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let speed = r.read_f32()?;
+        let flags = r.read_u8()?;
+        let value = r.read_i32()?;
+        let clip_rounds = r.read_u8()?;
+        ammos.insert(
+            form_id,
+            AmmoRecord {
+                form_id,
+                edid,
+                full_name,
+                short_name,
+                model,
+                speed,
+                flags,
+                value,
+                clip_rounds,
+            },
+        );
+    }
+
+    // 11. Miscs
+    let n = r.read_u32()? as usize;
+    let mut miscs = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let value = r.read_i32()?;
+        let weight = r.read_f32()?;
+        miscs.insert(
+            form_id,
+            MiscRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                value,
+                weight,
+            },
+        );
+    }
+
+    // 12. Containers
+    let n = r.read_u32()? as usize;
+    let mut containers = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let items = read_u32_i32_vec(&mut r)?;
+        let open_sound_id = r.read_opt_u32()?;
+        containers.insert(
+            form_id,
+            ContRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                items,
+                open_sound_id,
+            },
+        );
+    }
+
+    // 13. FormLists
+    let n = r.read_u32()? as usize;
+    let mut form_lists = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let entries = read_u32_vec(&mut r)?;
+        form_lists.insert(
+            form_id,
+            FormListRecord {
+                form_id,
+                edid,
+                entries,
+            },
+        );
+    }
+
+    // 14. Hairs
+    let n = r.read_u32()? as usize;
+    let mut hairs = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let model = r.read_opt_str()?;
+        let texture = r.read_opt_str()?;
+        hairs.insert(
+            form_id,
+            HairRecord {
+                form_id,
+                edid,
+                model,
+                texture,
+            },
+        );
+    }
+
+    // 15. HeadParts
+    let n = r.read_u32()? as usize;
+    let mut head_parts = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let model = r.read_opt_str()?;
+        head_parts.insert(
+            form_id,
+            HeadPartRecord {
+                form_id,
+                edid,
+                model,
+            },
+        );
+    }
+
+    // 16. Eyes
+    let n = r.read_u32()? as usize;
+    let mut eyes = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let texture = r.read_opt_str()?;
+        eyes.insert(
+            form_id,
+            EyesRecord {
+                form_id,
+                edid,
+                texture,
+            },
+        );
+    }
+
+    // 17. Leveled items
+    let n = r.read_u32()? as usize;
+    let mut leveled_items = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let entries = read_u32_vec(&mut r)?;
+        leveled_items.insert(form_id, LeveledItemRecord { form_id, entries });
+    }
+
+    // 18. Leveled creatures
+    let n = r.read_u32()? as usize;
+    let mut leveled_creatures = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let entries = read_u32_vec(&mut r)?;
+        leveled_creatures.insert(
+            form_id,
+            LeveledCreatureRecord {
+                form_id,
+                edid,
+                entries,
+            },
+        );
+    }
+
+    // 19. Quests
+    let n = r.read_u32()? as usize;
+    let mut quests = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let sn = r.read_u32()? as usize;
+        let mut stages = Vec::with_capacity(sn);
+        for _ in 0..sn {
+            stages.push(QuestStage {
+                index: r.read_i16()?,
+                log_entry: r.read_str()?,
+            });
+        }
+        let on = r.read_u32()? as usize;
+        let mut objectives = Vec::with_capacity(on);
+        for _ in 0..on {
+            objectives.push(QuestObjective {
+                index: r.read_i32()?,
+                text: r.read_str()?,
+            });
+        }
+        quests.insert(
+            form_id,
+            QuestRecord {
+                form_id,
+                edid,
+                full_name,
+                stages,
+                objectives,
+            },
+        );
+    }
+
+    // 20. TextureSets
+    let n = r.read_u32()? as usize;
+    let mut texture_sets = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let diffuse = r.read_opt_str()?;
+        texture_sets.insert(
+            form_id,
+            TextureSet {
+                form_id,
+                edid,
+                diffuse,
+            },
+        );
+    }
+
+    // 21. LandTextures
+    let n = r.read_u32()? as usize;
+    let mut land_textures = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let txst_id = r.read_opt_u32()?;
+        let icon_fallback = r.read_opt_str()?;
+        land_textures.insert(
+            form_id,
+            LandTexture {
+                form_id,
+                edid,
+                txst_id,
+                icon_fallback,
+            },
+        );
+    }
+
+    // 22. Interior cells
+    let n = r.read_u32()? as usize;
+    let mut interior_cells = Vec::with_capacity(n);
+    for _ in 0..n {
+        interior_cells.push(read_cell_meta(&mut r)?);
+    }
+
+    // 23. Worlds
+    let n = r.read_u32()? as usize;
+    let mut worlds = Vec::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let persistent_grup = read_opt_span(&mut r)?;
+        let cn = r.read_u32()? as usize;
+        let mut cells = Vec::with_capacity(cn);
+        let mut grid_index = HashMap::with_capacity(cn);
+        for idx in 0..cn {
+            let cm = read_cell_meta(&mut r)?;
+            if let Some(g) = cm.grid {
+                grid_index.insert(g, idx);
+            }
+            cells.push(cm);
+        }
+        worlds.push(WorldMeta {
+            form_id,
+            edid,
+            full_name,
+            persistent_grup,
+            cells,
+            grid_index,
+        });
+    }
+
+    // 24. Door owners
+    let n = r.read_u32()? as usize;
+    let mut door_owners = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let k = r.read_u32()?;
+        let kind = r.read_u8()?;
+        let idx = r.read_u32()? as usize;
+        let owner = match kind {
+            0 => DoorOwner::Interior { cell_idx: idx },
+            1 => DoorOwner::World { world_idx: idx },
+            _ => {
+                return Err(FormatError::InvalidData(format!(
+                    "invalid DoorOwner tag {kind}"
+                )));
+            }
+        };
+        door_owners.insert(k, owner);
+    }
+
+    // 25. DialogueDatabase
+    let dialogue = read_dialogue_db(&mut r)?;
+
+    Ok(EsmIndex::from_parts(
+        fallback_esm_path,
+        base_objects,
+        sounds,
+        lights,
+        npcs,
+        creatures,
+        races,
+        armors,
+        weapons,
+        alchs,
+        ammos,
+        miscs,
+        containers,
+        form_lists,
+        hairs,
+        head_parts,
+        eyes,
+        leveled_items,
+        leveled_creatures,
+        quests,
+        texture_sets,
+        land_textures,
+        interior_cells,
+        worlds,
+        door_owners,
+        dial_grup,
+        Some(dialogue),
+    ))
+}
+
+/// Load an `EsmIndex` directly from an `index.obidx` file on disk.
+pub fn read_esm_index_file<P: AsRef<Path>>(path: P, fallback_esm_path: PathBuf) -> Result<EsmIndex> {
+    let bytes = fs::read(path.as_ref())?;
+    decode_esm_index(&bytes, fallback_esm_path)
+}
+
+fn sorted_keys<V>(map: &HashMap<u32, V>) -> Vec<u32> {
+    let mut keys: Vec<u32> = map.keys().copied().collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn write_opt_span(w: &mut BinWriter, s: Option<ByteSpan>) {
+    match s {
+        Some(sp) => {
+            w.write_u8(1);
+            w.write_u64(sp.offset);
+            w.write_u64(sp.len);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn read_opt_span(r: &mut BinReader<'_>) -> Result<Option<ByteSpan>> {
+    if r.read_u8()? != 0 {
+        Ok(Some(ByteSpan {
+            offset: r.read_u64()?,
+            len: r.read_u64()?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_alt_textures(w: &mut BinWriter, alts: &[AltTexture]) {
+    w.write_u32(alts.len() as u32);
+    for a in alts {
+        w.write_str(&a.node_name);
+        w.write_u32(a.txst_id);
+        w.write_i32(a.index_3d);
+    }
+}
+
+fn read_alt_textures(r: &mut BinReader<'_>) -> Result<Vec<AltTexture>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(AltTexture {
+            node_name: r.read_str()?,
+            txst_id: r.read_u32()?,
+            index_3d: r.read_i32()?,
+        });
+    }
+    Ok(out)
+}
+
+fn write_u32_vec(w: &mut BinWriter, vals: &[u32]) {
+    w.write_u32(vals.len() as u32);
+    for &v in vals {
+        w.write_u32(v);
+    }
+}
+
+fn read_u32_vec(r: &mut BinReader<'_>) -> Result<Vec<u32>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.read_u32()?);
+    }
+    Ok(out)
+}
+
+fn write_u32_i32_vec(w: &mut BinWriter, vals: &[(u32, i32)]) {
+    w.write_u32(vals.len() as u32);
+    for &(a, b) in vals {
+        w.write_u32(a);
+        w.write_i32(b);
+    }
+}
+
+fn read_u32_i32_vec(r: &mut BinReader<'_>) -> Result<Vec<(u32, i32)>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push((r.read_u32()?, r.read_i32()?));
+    }
+    Ok(out)
+}
+
+fn write_race_parts(w: &mut BinWriter, p: &RaceGenderParts) {
+    w.write_opt_str(p.head_model.as_deref());
+    w.write_opt_str(p.head_tex.as_deref());
+    w.write_opt_str(p.eye_left_model.as_deref());
+    w.write_opt_str(p.eye_right_model.as_deref());
+    w.write_opt_str(p.upper_body_model.as_deref());
+    w.write_opt_str(p.upper_body_tex.as_deref());
+    w.write_opt_str(p.left_hand_model.as_deref());
+    w.write_opt_str(p.right_hand_model.as_deref());
+    w.write_opt_str(p.hand_tex.as_deref());
+}
+
+fn read_race_parts(r: &mut BinReader<'_>) -> Result<RaceGenderParts> {
+    Ok(RaceGenderParts {
+        head_model: r.read_opt_str()?,
+        head_tex: r.read_opt_str()?,
+        eye_left_model: r.read_opt_str()?,
+        eye_right_model: r.read_opt_str()?,
+        upper_body_model: r.read_opt_str()?,
+        upper_body_tex: r.read_opt_str()?,
+        left_hand_model: r.read_opt_str()?,
+        right_hand_model: r.read_opt_str()?,
+        hand_tex: r.read_opt_str()?,
+    })
+}
+
+fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
+    w.write_u32(c.form_id);
+    w.write_str(&c.edid);
+    w.write_str(&c.full_name);
+    w.write_bool(c.is_interior);
+    w.write_u8(c.flags);
+    w.write_opt_f32(c.water_height);
+    match c.grid {
+        Some((gx, gy)) => {
+            w.write_u8(1);
+            w.write_i32(gx);
+            w.write_i32(gy);
+        }
+        None => w.write_u8(0),
+    }
+    match c.lighting {
+        Some(l) => {
+            w.write_u8(1);
+            w.write_f32x3(l.ambient);
+            w.write_f32x3(l.directional);
+            w.write_f32x3(l.fog_color);
+            w.write_f32(l.fog_near);
+            w.write_f32(l.fog_far);
+        }
+        None => w.write_u8(0),
+    }
+    w.write_opt_u32(c.world_form_id);
+    write_opt_span(w, c.child_grup);
+}
+
+fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
+    let form_id = r.read_u32()?;
+    let edid = r.read_str()?;
+    let full_name = r.read_str()?;
+    let is_interior = r.read_bool()?;
+    let flags = r.read_u8()?;
+    let water_height = r.read_opt_f32()?;
+    let grid = if r.read_u8()? != 0 {
+        Some((r.read_i32()?, r.read_i32()?))
+    } else {
+        None
+    };
+    let lighting = if r.read_u8()? != 0 {
+        Some(CellLighting {
+            ambient: r.read_f32x3()?,
+            directional: r.read_f32x3()?,
+            fog_color: r.read_f32x3()?,
+            fog_near: r.read_f32()?,
+            fog_far: r.read_f32()?,
+        })
+    } else {
+        None
+    };
+    let world_form_id = r.read_opt_u32()?;
+    let child_grup = read_opt_span(r)?;
+    Ok(CellMeta {
+        form_id,
+        edid,
+        full_name,
+        is_interior,
+        flags,
+        water_height,
+        grid,
+        lighting,
+        world_form_id,
+        child_grup,
+    })
+}
+
+fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
+    let topic_keys = sorted_keys(&db.topics);
+    w.write_u32(topic_keys.len() as u32);
+    for k in topic_keys {
+        let t = &db.topics[&k];
+        w.write_u32(t.form_id);
+        w.write_str(&t.edid);
+        w.write_str(&t.full_name);
+        w.write_u8(t.dialogue_type);
+        w.write_u8(t.flags);
+    }
+
+    w.write_u32(db.infos.len() as u32);
+    for info in &db.infos {
+        w.write_u32(info.form_id);
+        w.write_u32(info.dial_id);
+        w.write_u32(info.quest_id);
+        w.write_opt_str(info.prompt_override.as_deref());
+        w.write_u32(info.responses.len() as u32);
+        for resp in &info.responses {
+            w.write_str(resp);
+        }
+        w.write_u32(info.conditions.len() as u32);
+        for c in &info.conditions {
+            w.write_u8(c.operator);
+            w.write_f32(c.comp_val);
+            w.write_u16(c.func_id);
+            w.write_u32(c.param1);
+            w.write_u32(c.param2);
+        }
+        write_u32_vec(w, &info.linked_topics);
+        w.write_opt_u32(info.speaker_id);
+    }
+
+    let spk_keys = sorted_keys(&db.speaker_infos);
+    w.write_u32(spk_keys.len() as u32);
+    for spk in spk_keys {
+        let list = &db.speaker_infos[&spk];
+        w.write_u32(spk);
+        w.write_u32(list.len() as u32);
+        for &idx in list {
+            w.write_u32(idx as u32);
+        }
+    }
+}
+
+fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
+    let tn = r.read_u32()? as usize;
+    let mut topics = HashMap::with_capacity(tn);
+    for _ in 0..tn {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let dialogue_type = r.read_u8()?;
+        let flags = r.read_u8()?;
+        topics.insert(
+            form_id,
+            DialogueTopic {
+                form_id,
+                edid,
+                full_name,
+                dialogue_type,
+                flags,
+            },
+        );
+    }
+
+    let in_len = r.read_u32()? as usize;
+    let mut infos = Vec::with_capacity(in_len);
+    let mut topic_infos: HashMap<u32, Vec<usize>> = HashMap::with_capacity(tn);
+    for idx in 0..in_len {
+        let form_id = r.read_u32()?;
+        let dial_id = r.read_u32()?;
+        let quest_id = r.read_u32()?;
+        let prompt_override = r.read_opt_str()?;
+        let rn = r.read_u32()? as usize;
+        let mut responses = Vec::with_capacity(rn);
+        for _ in 0..rn {
+            responses.push(r.read_str()?);
+        }
+        let cn = r.read_u32()? as usize;
+        let mut conditions = Vec::with_capacity(cn);
+        for _ in 0..cn {
+            conditions.push(Condition {
+                operator: r.read_u8()?,
+                comp_val: r.read_f32()?,
+                func_id: r.read_u16()?,
+                param1: r.read_u32()?,
+                param2: r.read_u32()?,
+            });
+        }
+        let linked_topics = read_u32_vec(r)?;
+        let speaker_id = r.read_opt_u32()?;
+        topic_infos.entry(dial_id).or_default().push(idx);
+        infos.push(DialogueInfo {
+            form_id,
+            dial_id,
+            quest_id,
+            prompt_override,
+            responses,
+            conditions,
+            linked_topics,
+            speaker_id,
+        });
+    }
+
+    let sn = r.read_u32()? as usize;
+    let mut speaker_infos = HashMap::with_capacity(sn);
+    for _ in 0..sn {
+        let spk = r.read_u32()?;
+        let cnt = r.read_u32()? as usize;
+        let mut list = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            list.push(r.read_u32()? as usize);
+        }
+        speaker_infos.insert(spk, list);
+    }
+
+    Ok(DialogueDatabase {
+        topics,
+        infos,
+        speaker_infos,
+        topic_infos,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obidx_roundtrip_preserves_esm_and_dialogue() {
+        let mut base_objects = HashMap::new();
+        base_objects.insert(
+            0x1234,
+            BaseObject {
+                form_id: 0x1234,
+                sig: *b"STAT",
+                edid: "TestHouse".into(),
+                full_name: "Test House".into(),
+                model: Some("meshes\\test\\house.nif".into()),
+                alt_textures: vec![AltTexture {
+                    node_name: "Wall".into(),
+                    txst_id: 0x99,
+                    index_3d: 0,
+                }],
+                open_sound_id: Some(0x55),
+                close_sound_id: None,
+            },
+        );
+        let mut weapons = HashMap::new();
+        weapons.insert(
+            0x2000,
+            WeaponRecord {
+                form_id: 0x2000,
+                edid: "WeapNV9mmPistol".into(),
+                full_name: "9mm Pistol".into(),
+                model: Some("meshes\\weapons\\9mm.nif".into()),
+                ammo_id: Some(0x2001),
+                value: 100,
+                health: 200,
+                weight: 1.5,
+                base_damage: 16,
+                clip_size: 13,
+                anim_type: 3,
+                anim_mult: 1.0,
+                reach: 1.0,
+                min_spread: 0.5,
+                spread: 1.2,
+                fire_sound_id: Some(0x300),
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+            },
+        );
+        let mut door_owners = HashMap::new();
+        door_owners.insert(0xAAAA, DoorOwner::Interior { cell_idx: 0 });
+        door_owners.insert(0xBBBB, DoorOwner::World { world_idx: 0 });
+
+        let mut dlg = DialogueDatabase::default();
+        dlg.topics.insert(
+            0xD001,
+            DialogueTopic {
+                form_id: 0xD001,
+                edid: "GREETING".into(),
+                full_name: "Greeting".into(),
+                dialogue_type: 0,
+                flags: 0x02,
+            },
+        );
+        dlg.infos.push(DialogueInfo {
+            form_id: 0x1F01,
+            dial_id: 0xD001,
+            quest_id: 0x5000,
+            prompt_override: Some("Hello Doc!".into()),
+            responses: vec!["Welcome back to Goodsprings.".into()],
+            conditions: vec![Condition {
+                operator: 0,
+                comp_val: 1.0,
+                func_id: 72,
+                param1: 0x104C0C,
+                param2: 0,
+            }],
+            linked_topics: vec![0xD002],
+            speaker_id: Some(0x104C0C),
+        });
+        dlg.speaker_infos.insert(0x104C0C, vec![0]);
+        dlg.topic_infos.insert(0xD001, vec![0]);
+
+        let esm = EsmIndex::from_parts(
+            PathBuf::from("FalloutNV.esm"),
+            base_objects,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            weapons,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            vec![CellMeta {
+                form_id: 0xC001,
+                edid: "GSDocMitchellHouse".into(),
+                full_name: "Doc Mitchell's House".into(),
+                is_interior: true,
+                flags: 1,
+                water_height: None,
+                grid: None,
+                lighting: Some(CellLighting::default()),
+                world_form_id: None,
+                child_grup: Some(ByteSpan { offset: 100, len: 500 }),
+            }],
+            vec![WorldMeta {
+                form_id: 0x000DA726,
+                edid: "WastelandNV".into(),
+                full_name: "Mojave Wasteland".into(),
+                persistent_grup: None,
+                cells: vec![CellMeta {
+                    form_id: 0xC002,
+                    edid: "Goodsprings".into(),
+                    full_name: "Goodsprings".into(),
+                    is_interior: false,
+                    flags: 0,
+                    water_height: None,
+                    grid: Some((-18, 0)),
+                    lighting: None,
+                    world_form_id: Some(0x000DA726),
+                    child_grup: None,
+                }],
+                grid_index: HashMap::from([((-18, 0), 0)]),
+            }],
+            door_owners,
+            Some(ByteSpan { offset: 999, len: 2048 }),
+            Some(dlg),
+        );
+
+        let bytes = encode_esm_index(&esm);
+        let decoded = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
+
+        assert_eq!(decoded.base_objects.len(), 1);
+        assert_eq!(decoded.base_objects[&0x1234].edid, "TestHouse");
+        assert_eq!(decoded.weapons[&0x2000].clip_size, 13);
+        assert_eq!(decoded.door_owners[&0xAAAA], DoorOwner::Interior { cell_idx: 0 });
+        assert_eq!(decoded.worlds[0].grid_index[&(-18, 0)], 0);
+        let dd = decoded.dialogue();
+        assert_eq!(dd.topics.len(), 1);
+        assert_eq!(dd.infos.len(), 1);
+        assert_eq!(dd.infos[0].responses[0], "Welcome back to Goodsprings.");
+        assert_eq!(dd.speaker_infos[&0x104C0C], vec![0]);
+        assert_eq!(dd.topic_infos[&0xD001], vec![0]);
+    }
+}

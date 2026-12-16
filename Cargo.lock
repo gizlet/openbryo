@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "openbryo-formats",
  "openbryo-gfx",
+ "openbryo-pack",
  "openbryo-world",
 ]
 
@@ -87,6 +88,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nanomp3",
+ "openbryo-formats",
+ "openbryo-pack",
+ "openbryo-world",
+]
+
+[[package]]
+name = "openbryo-pack"
+version = "0.1.0"
+dependencies = [
  "openbryo-formats",
  "openbryo-world",
 ]

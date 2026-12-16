@@ -1,0 +1,281 @@
+//! `openbryo pack` CLI subcommand argument parsing and formatted summary reporting.
+
+use std::path::PathBuf;
+use std::process;
+
+use openbryo_pack::packer::{run_pack, PackConfig, PackMode, DEFAULT_PACK_CELLS};
+
+pub fn run_pack_subcommand(args: &[String]) {
+    let cfg = match parse_pack_args(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\nRun `openbryo pack --help` for usage.");
+            process::exit(2);
+        }
+    };
+
+    println!(
+        "Packing {} -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
+        cfg.input.display(),
+        cfg.output.display(),
+        cfg.mode.as_str(),
+        cfg.max_tex,
+        cfg.lod_ratio,
+        cfg.radius,
+        cfg.cells.len(),
+    );
+
+    let report = match run_pack(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error packing dataset: {e}");
+            process::exit(1);
+        }
+    };
+
+    let m = &report.manifest;
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let raw_mib = mib(m.raw_input_bytes);
+    let packed_mib = mib(m.packed_output_bytes);
+    let size_saved_pct = if m.raw_input_bytes > 0 {
+        (1.0 - (m.packed_output_bytes as f64 / m.raw_input_bytes as f64)) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut total_dc_before = 0usize;
+    let mut total_dc_after = 0usize;
+    let mut total_tris_before = 0usize;
+    let mut total_tris_after = 0usize;
+    let mut total_cells_bytes = 0u64;
+
+    println!();
+    println!("=== openbryo pack summary ===");
+    println!(
+        "Mode / Config:      {} | max_tex={} | format={} | lod_ratio={:.2} | radius={}",
+        m.mode, m.max_tex, m.tex_format, m.lod_ratio, m.radius
+    );
+    println!(
+        "Storage footprint:  {:.2} MiB raw -> {:.2} MiB packed ({:.1}% reduction)",
+        raw_mib, packed_mib, size_saved_pct
+    );
+    println!(
+        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB",
+        mib(m.index_bytes),
+        mib(m.textures_bytes),
+        mib(m.meshes_bytes),
+    );
+    println!();
+    println!(
+        "{:<28} {:>9} {:>17} {:>25} {:>9}",
+        "Cell", "Kind", "Draw Calls", "Triangles", "Size"
+    );
+    println!("{}", "-".repeat(94));
+    for c in &m.cells {
+        total_dc_before += c.draw_calls_before;
+        total_dc_after += c.draw_calls_after;
+        total_tris_before += c.triangles_before;
+        total_tris_after += c.triangles_after;
+        total_cells_bytes += c.byte_len;
+
+        let dc_pct = pct_change(c.draw_calls_before, c.draw_calls_after);
+        let tri_pct = pct_change(c.triangles_before, c.triangles_after);
+        let kind = if c.is_interior { "interior" } else { "exterior" };
+        println!(
+            "{:<28} {:>9} {:>5} -> {:<5} ({:+5.1}%) {:>8} -> {:<8} ({:+5.1}%) {:>6.2} MiB",
+            truncate_str(&c.edid, 28),
+            kind,
+            c.draw_calls_before,
+            c.draw_calls_after,
+            dc_pct,
+            c.triangles_before,
+            c.triangles_after,
+            tri_pct,
+            mib(c.byte_len),
+        );
+    }
+    println!("{}", "-".repeat(94));
+    println!(
+        "{:<28} {:>9} {:>5} -> {:<5} ({:+5.1}%) {:>8} -> {:<8} ({:+5.1}%) {:>6.2} MiB",
+        format!("TOTAL ({} cells)", m.cells.len()),
+        "",
+        total_dc_before,
+        total_dc_after,
+        pct_change(total_dc_before, total_dc_after),
+        total_tris_before,
+        total_tris_after,
+        pct_change(total_tris_before, total_tris_after),
+        mib(total_cells_bytes),
+    );
+    println!();
+    println!(
+        "Textures (ETC2):    {} packed ({} RGB8_ETC2, {} RGBA8_ETC2_EAC, {} missing)",
+        m.texture_count, report.etc2_rgb8_count, report.etc2_rgba8_count, report.textures_missing
+    );
+    println!(
+        "Texture bytes:      {:.2} MiB raw DDS / {:.2} MiB decoded RGBA -> {:.2} MiB ETC2+mips ({:.1}% vs RGBA)",
+        mib(report.raw_dds_bytes),
+        mib(report.decoded_rgba_bytes),
+        mib(m.textures_bytes),
+        if report.decoded_rgba_bytes > 0 {
+            (1.0 - (m.textures_bytes as f64 / report.decoded_rgba_bytes as f64)) * 100.0
+        } else {
+            0.0
+        }
+    );
+    println!(
+        "Viewmodel meshes:   {} packed ({:.2} MiB) | SFX extracted: {}",
+        m.mesh_count,
+        mib(m.meshes_bytes),
+        report.sfx_extracted
+    );
+    println!(
+        "Elapsed time:       {:.2}s (index={:.2}s, cells+LOD={:.2}s, ETC2 textures={:.2}s)",
+        report.elapsed_secs, report.esm_index_secs, report.cells_secs, report.textures_secs
+    );
+}
+
+fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut world = "WastelandNV".to_string();
+    let mut cells: Vec<String> = DEFAULT_PACK_CELLS.iter().map(|s| s.to_string()).collect();
+    let mut radius = 1i32;
+    let mut max_tex = 512u32;
+    let mut lod_ratio = 0.65f32;
+    let mut mode = PackMode::Hybrid;
+    let mut include_bsa = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_pack_usage();
+                process::exit(0);
+            }
+            "--input" => {
+                i += 1;
+                let v = args.get(i).ok_or("--input requires a raw Data/ directory")?;
+                input = Some(PathBuf::from(v));
+            }
+            "--output" => {
+                i += 1;
+                let v = args.get(i).ok_or("--output requires an output directory")?;
+                output = Some(PathBuf::from(v));
+            }
+            "--world" => {
+                i += 1;
+                world = args.get(i).ok_or("--world requires a worldspace EDID")?.clone();
+            }
+            "--cells" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cells requires a comma-separated cell list")?;
+                cells = split_cell_specs(v);
+                if cells.is_empty() {
+                    return Err("--cells list cannot be empty".into());
+                }
+            }
+            "--radius" => {
+                i += 1;
+                let v = args.get(i).ok_or("--radius requires an integer")?;
+                radius = v.parse().map_err(|_| format!("invalid --radius: {v}"))?;
+            }
+            "--max-tex" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-tex requires an integer")?;
+                max_tex = v.parse().map_err(|_| format!("invalid --max-tex: {v}"))?;
+            }
+            "--lod-ratio" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lod-ratio requires a float in 0.15..1.0")?;
+                lod_ratio = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --lod-ratio: {v}"))?
+                    .clamp(0.15, 1.0);
+            }
+            "--mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("--mode requires hybrid|standalone")?;
+                mode = match v.to_ascii_lowercase().as_str() {
+                    "hybrid" => PackMode::Hybrid,
+                    "standalone" => PackMode::Standalone,
+                    _ => return Err(format!("invalid --mode '{v}' (expected hybrid or standalone)")),
+                };
+            }
+            "--include-bsa" => include_bsa = true,
+            other => return Err(format!("unknown pack argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or("missing required --input <RAW_DATA_DIR>")?;
+    let output = output.ok_or("missing required --output <PACKED_DATA_DIR>")?;
+    Ok(PackConfig {
+        input,
+        output,
+        world,
+        cells,
+        radius,
+        max_tex,
+        lod_ratio,
+        mode,
+        include_bsa,
+    })
+}
+
+/// Split comma-separated cell specs while preserving `x,y` grid pairs (e.g. `Goodsprings,-16,-5`
+/// or `Goodsprings,-16:-5` -> `["Goodsprings", "-16,-5"]`).
+fn split_cell_specs(raw: &str) -> Vec<String> {
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if i + 1 < tokens.len()
+            && tokens[i].parse::<i32>().is_ok()
+            && tokens[i + 1].parse::<i32>().is_ok()
+        {
+            out.push(format!("{},{}", tokens[i], tokens[i + 1]));
+            i += 2;
+        } else {
+            out.push(tokens[i].replace(':', ","));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn pct_change(before: usize, after: usize) -> f64 {
+    if before == 0 {
+        0.0
+    } else {
+        (after as f64 - before as f64) * 100.0 / before as f64
+    }
+}
+
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max_len.saturating_sub(3)])
+    }
+}
+
+fn print_pack_usage() {
+    println!(
+        "openbryo pack - Offline handheld asset optimizer & binary baking pipeline\n\
+         \n\
+         USAGE:\n\
+           openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           --input <DIR>          Raw Bethesda game Data/ directory (required)\n\
+           --output <DIR>         Target packed handheld Data/ directory (required)\n\
+           --world <EDID>         Worldspace EDID for exterior cells (default: WastelandNV)\n\
+           --cells <LIST>         Comma-separated cell list (default: Goodsprings starter region)\n\
+           --radius <N>           Exterior cell grid radius (default: 1)\n\
+           --max-tex <DIM>        Max texture dimension before ETC2 encode (default: 512)\n\
+           --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\
+           --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
+           --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback"
+    );
+}
