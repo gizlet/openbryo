@@ -890,7 +890,8 @@ impl Renderer {
         self.recompute_texture_stats();
     }
 
-    /// Update dynamic vertex buffers for an animated actor in-place via `glBufferSubData`.
+    /// Update dynamic vertex buffers for an animated actor via VBO orphaning (`glBufferData`
+    /// with `GL_STREAM_DRAW`), avoiding synchronous GPU pipeline stalls on Mali-G31 Panfrost.
     pub fn update_actor_vertices(&self, actor_idx: usize, batches: &[Vec<Vertex>]) {
         let Some(actor) = self.actors.get(actor_idx) else {
             return;
@@ -901,11 +902,11 @@ impl Renderer {
                     continue;
                 }
                 (self.gl.BindBuffer)(GL_ARRAY_BUFFER, gb.vbo);
-                (self.gl.BufferSubData)(
+                (self.gl.BufferData)(
                     GL_ARRAY_BUFFER,
-                    0,
                     (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
                     verts.as_ptr() as *const c_void,
+                    GL_STREAM_DRAW,
                 );
             }
             (self.gl.BindBuffer)(GL_ARRAY_BUFFER, 0);

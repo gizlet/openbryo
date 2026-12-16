@@ -67,6 +67,7 @@ pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
 
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
