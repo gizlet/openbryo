@@ -85,14 +85,29 @@ pub const SCANCODE_E: usize = 8;
 pub const SCANCODE_F: usize = 9;
 pub const SCANCODE_H: usize = 11;
 pub const SCANCODE_M: usize = 16;
+pub const SCANCODE_P: usize = 19;
 pub const SCANCODE_Q: usize = 20;
+pub const SCANCODE_R: usize = 21;
 pub const SCANCODE_S: usize = 22;
 pub const SCANCODE_W: usize = 26;
+pub const SCANCODE_1: usize = 30;
+pub const SCANCODE_2: usize = 31;
+pub const SCANCODE_3: usize = 32;
+pub const SCANCODE_4: usize = 33;
+pub const SCANCODE_5: usize = 34;
+pub const SCANCODE_RETURN: usize = 40;
 pub const SCANCODE_ESCAPE: usize = 41;
+pub const SCANCODE_BACKSPACE: usize = 42;
 pub const SCANCODE_TAB: usize = 43;
 pub const SCANCODE_SPACE: usize = 44;
 pub const SCANCODE_LEFTBRACKET: usize = 47;
 pub const SCANCODE_RIGHTBRACKET: usize = 48;
+pub const SCANCODE_F5: usize = 62;
+pub const SCANCODE_F9: usize = 66;
+pub const SCANCODE_RIGHT: usize = 79;
+pub const SCANCODE_LEFT: usize = 80;
+pub const SCANCODE_DOWN: usize = 81;
+pub const SCANCODE_UP: usize = 82;
 pub const SCANCODE_LCTRL: usize = 224;
 pub const SCANCODE_LSHIFT: usize = 225;
 pub const SCANCODE_RCTRL: usize = 228;
@@ -103,6 +118,8 @@ pub const CONTROLLER_AXIS_LEFTX: c_int = 0;
 pub const CONTROLLER_AXIS_LEFTY: c_int = 1;
 pub const CONTROLLER_AXIS_RIGHTX: c_int = 2;
 pub const CONTROLLER_AXIS_RIGHTY: c_int = 3;
+pub const CONTROLLER_AXIS_TRIGGERLEFT: c_int = 4;
+pub const CONTROLLER_AXIS_TRIGGERRIGHT: c_int = 5;
 
 pub const CONTROLLER_BUTTON_A: c_int = 0;
 pub const CONTROLLER_BUTTON_B: c_int = 1;
@@ -113,6 +130,10 @@ pub const CONTROLLER_BUTTON_START: c_int = 6;
 pub const CONTROLLER_BUTTON_LEFTSTICK: c_int = 7;
 pub const CONTROLLER_BUTTON_LEFTSHOULDER: c_int = 9;
 pub const CONTROLLER_BUTTON_RIGHTSHOULDER: c_int = 10;
+pub const CONTROLLER_BUTTON_DPAD_UP: c_int = 11;
+pub const CONTROLLER_BUTTON_DPAD_DOWN: c_int = 12;
+pub const CONTROLLER_BUTTON_DPAD_LEFT: c_int = 13;
+pub const CONTROLLER_BUTTON_DPAD_RIGHT: c_int = 14;
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -586,6 +607,24 @@ impl SdlWindow {
             0.0
         } else {
             best.clamp(-1.0, 1.0)
+        }
+    }
+
+    /// Read analog trigger axis (`CONTROLLER_AXIS_TRIGGERLEFT` / `TRIGGERRIGHT`) normalized to `0.0..=1.0`.
+    pub fn controller_trigger(&self, axis: c_int) -> f32 {
+        let mut best = 0.0f32;
+        unsafe {
+            for &ctrl in &self.controllers {
+                let raw = ((self.sdl.SDL_GameControllerGetAxis)(ctrl, axis) as f32 / 32767.0).max(0.0);
+                if raw > best {
+                    best = raw;
+                }
+            }
+        }
+        if best < 0.15 {
+            0.0
+        } else {
+            best.clamp(0.0, 1.0)
         }
     }
 

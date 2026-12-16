@@ -275,6 +275,150 @@ impl SpatialCollider {
         }
         pos
     }
+
+    /// Cast a ray from `origin` along unit `dir` up to `max_dist`, returning the nearest hit
+    /// distance against solid collider triangles and exterior `LAND` terrain.
+    pub fn raycast_distance(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+        let mut best = max_dist;
+        let mut hit_any = false;
+
+        // 1. March 2D uniform grid cells along XY projection of the ray.
+        let mut gx = (origin.x / GRID_CELL_SIZE).floor() as i32;
+        let mut gy = (origin.y / GRID_CELL_SIZE).floor() as i32;
+        let end_p = origin.add(dir.scale(max_dist));
+        let end_gx = (end_p.x / GRID_CELL_SIZE).floor() as i32;
+        let end_gy = (end_p.y / GRID_CELL_SIZE).floor() as i32;
+
+        let step_x = if dir.x > 0.0 { 1 } else if dir.x < 0.0 { -1 } else { 0 };
+        let step_y = if dir.y > 0.0 { 1 } else if dir.y < 0.0 { -1 } else { 0 };
+
+        let mut t_max_x = if step_x > 0 {
+            (((gx + 1) as f32 * GRID_CELL_SIZE) - origin.x) / dir.x
+        } else if step_x < 0 {
+            ((gx as f32 * GRID_CELL_SIZE) - origin.x) / dir.x
+        } else {
+            f32::INFINITY
+        };
+        let mut t_max_y = if step_y > 0 {
+            (((gy + 1) as f32 * GRID_CELL_SIZE) - origin.y) / dir.y
+        } else if step_y < 0 {
+            ((gy as f32 * GRID_CELL_SIZE) - origin.y) / dir.y
+        } else {
+            f32::INFINITY
+        };
+        let t_delta_x = if step_x != 0 {
+            GRID_CELL_SIZE / dir.x.abs()
+        } else {
+            f32::INFINITY
+        };
+        let t_delta_y = if step_y != 0 {
+            GRID_CELL_SIZE / dir.y.abs()
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_cell_enter = 0.0f32;
+        for _ in 0..256 {
+            if t_cell_enter > best {
+                break;
+            }
+            if let Some(list) = self.grid.get(&(gx, gy)) {
+                for &ti in list {
+                    let tri = &self.triangles[ti as usize];
+                    if let Some(t) = ray_triangle_hit(origin, dir, tri.v0, tri.v1, tri.v2, best) {
+                        if t < best {
+                            best = t;
+                            hit_any = true;
+                        }
+                    }
+                }
+            }
+            if gx == end_gx && gy == end_gy {
+                break;
+            }
+            if t_max_x < t_max_y {
+                t_cell_enter = t_max_x;
+                t_max_x += t_delta_x;
+                gx += step_x;
+            } else {
+                t_cell_enter = t_max_y;
+                t_max_y += t_delta_y;
+                gy += step_y;
+            }
+        }
+
+        // 2. Check terrain heightfield crossing along ray up to `best`.
+        if !self.terrain.is_empty() {
+            let step = 48.0f32;
+            let mut t = 0.0f32;
+            while t < best {
+                let p = origin.add(dir.scale(t));
+                if let Some(tz) = self.terrain.sample(p.x, p.y) {
+                    if p.z <= tz {
+                        // Refine crossing via binary search on [t - step, t]
+                        let mut lo = (t - step).max(0.0);
+                        let mut hi = t;
+                        for _ in 0..6 {
+                            let mid = 0.5 * (lo + hi);
+                            let mp = origin.add(dir.scale(mid));
+                            if self.terrain.sample(mp.x, mp.y).map(|z| mp.z <= z).unwrap_or(false) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        if hi < best {
+                            best = hi;
+                            hit_any = true;
+                        }
+                        break;
+                    }
+                }
+                t += step;
+            }
+        }
+
+        if hit_any {
+            Some(best)
+        } else {
+            None
+        }
+    }
+}
+
+/// Möller–Trumbore ray-triangle intersection returning distance `t` in `(0.001, max_t]`.
+fn ray_triangle_hit(
+    origin: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let e1 = v1.sub(v0);
+    let e2 = v2.sub(v0);
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin.sub(v0);
+    let u = tvec.dot(pvec) * inv_det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if t > 1e-3 && t <= max_t {
+        Some(t)
+    } else {
+        None
+    }
 }
 
 /// Raycast from `origin` along unit `dir` up to `max_dist` against a list of AABBs,
@@ -840,6 +984,24 @@ mod tests {
         assert_eq!(hit.unwrap().0, 0);
 
         let miss = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 180.0, &aabbs, 6.0);
+        assert!(miss.is_none());
+    }
+
+    #[test]
+    fn collider_raycast_stops_bullets_on_walls() {
+        let mut col = SpatialCollider::default();
+        add_quad(
+            &mut col,
+            Vec3::new(-100.0, 200.0, 0.0),
+            Vec3::new(100.0, 200.0, 0.0),
+            Vec3::new(100.0, 200.0, 200.0),
+            Vec3::new(-100.0, 200.0, 200.0),
+        );
+        let hit = col.raycast_distance(Vec3::new(0.0, 0.0, 100.0), Vec3::Y, 1000.0);
+        assert!(hit.is_some());
+        assert!((hit.unwrap() - 200.0).abs() < 1e-2);
+
+        let miss = col.raycast_distance(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 1000.0);
         assert!(miss.is_none());
     }
 }
