@@ -1,0 +1,13 @@
+[package]
+name = "openbryo-gfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+openbryo-formats.workspace = true
+openbryo-world.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libc.workspace = true

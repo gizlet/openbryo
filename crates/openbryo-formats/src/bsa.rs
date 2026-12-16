@@ -1,0 +1,567 @@
+//! BSA v104 archive reader and layered Gamebryo Virtual File System (VFS).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use flate2::read::ZlibDecoder;
+
+use crate::{normalize_vfs_path, FormatError, Result};
+
+const BSA_MAGIC: &[u8; 4] = b"BSA\0";
+const FLAG_INCLUDE_DIR_NAMES: u32 = 0x0001;
+const FLAG_INCLUDE_FILE_NAMES: u32 = 0x0002;
+const FLAG_DEFAULT_COMPRESSED: u32 = 0x0004;
+const FLAG_EMBEDDED_FILENAMES: u32 = 0x0100;
+const FILE_COMPRESS_TOGGLE: u32 = 1 << 30;
+const FILE_SIZE_MASK: u32 = 0x3FFF_FFFF;
+
+#[derive(Clone, Copy, Debug)]
+struct BsaEntry {
+    raw_size: u32,
+    data_offset: u32,
+}
+
+/// An indexed BSA v104 archive backed by a read-only file handle.
+pub struct BsaArchive {
+    path: PathBuf,
+    file: File,
+    default_compressed: bool,
+    embedded_filenames: bool,
+    entries: HashMap<String, BsaEntry>,
+}
+
+impl BsaArchive {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut file = File::open(&path)?;
+
+        let mut header = [0u8; 36];
+        file.read_exact(&mut header)?;
+        if &header[0..4] != BSA_MAGIC {
+            return Err(FormatError::InvalidData(format!(
+                "{}: bad BSA magic",
+                path.display()
+            )));
+        }
+        let version = u32_le(&header[4..8]);
+        if version != 103 && version != 104 && version != 105 {
+            return Err(FormatError::Unsupported(format!(
+                "{}: unsupported BSA version {version}",
+                path.display()
+            )));
+        }
+        let folders_offset = u32_le(&header[8..12]) as usize;
+        let archive_flags = u32_le(&header[12..16]);
+        let folder_count = u32_le(&header[16..20]) as usize;
+        let file_count = u32_le(&header[20..24]) as usize;
+        let total_folder_name_len = u32_le(&header[24..28]) as usize;
+        let total_file_name_len = u32_le(&header[28..32]) as usize;
+        let _file_flags = u32_le(&header[32..36]);
+
+        let include_dir_names = (archive_flags & FLAG_INCLUDE_DIR_NAMES) != 0;
+        let include_file_names = (archive_flags & FLAG_INCLUDE_FILE_NAMES) != 0;
+        let default_compressed = (archive_flags & FLAG_DEFAULT_COMPRESSED) != 0;
+        let embedded_filenames = (archive_flags & FLAG_EMBEDDED_FILENAMES) != 0;
+
+        // Read directory metadata block in one contiguous read for speed.
+        // Layout: [folder records: folder_count*16] + [file record blocks] + [file names blob]
+        let folder_records_len = folder_count * 16;
+        let file_blocks_len = folder_count * usize::from(include_dir_names)
+            + if include_dir_names {
+                total_folder_name_len
+            } else {
+                0
+            }
+            + file_count * 16;
+        let meta_end = folders_offset + folder_records_len + file_blocks_len + total_file_name_len;
+
+        let mut meta = vec![0u8; meta_end];
+        read_exact_at(&file, 0, &mut meta)?;
+
+        // Parse folder records.
+        let mut folders = Vec::with_capacity(folder_count);
+        for i in 0..folder_count {
+            let off = folders_offset + i * 16;
+            if off + 16 > meta.len() {
+                return Err(FormatError::InvalidData("BSA folder table truncated".into()));
+            }
+            let _hash = u64_le(&meta[off..off + 8]);
+            let count = u32_le(&meta[off + 8..off + 12]) as usize;
+            let offset = u32_le(&meta[off + 12..off + 16]) as usize;
+            folders.push((count, offset));
+        }
+
+        // Parse file record blocks and track end of last block to locate file names blob.
+        let mut raw_files: Vec<(String, BsaEntry)> = Vec::with_capacity(file_count);
+        let mut max_block_end = folders_offset + folder_records_len;
+        for (count, folder_offset) in folders {
+            let mut pos = folder_offset.checked_sub(total_file_name_len).ok_or_else(|| {
+                FormatError::InvalidData("BSA folder offset underflow".into())
+            })?;
+            let folder_name = if include_dir_names {
+                if pos >= meta.len() {
+                    return Err(FormatError::InvalidData("BSA folder name OOB".into()));
+                }
+                let name_len = meta[pos] as usize;
+                pos += 1;
+                if pos + name_len > meta.len() {
+                    return Err(FormatError::InvalidData("BSA folder name truncated".into()));
+                }
+                let raw = &meta[pos..pos + name_len];
+                pos += name_len;
+                let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+                String::from_utf8_lossy(trimmed).into_owned()
+            } else {
+                String::new()
+            };
+
+            for _ in 0..count {
+                if pos + 16 > meta.len() {
+                    return Err(FormatError::InvalidData("BSA file record truncated".into()));
+                }
+                let _hash = u64_le(&meta[pos..pos + 8]);
+                let raw_size = u32_le(&meta[pos + 8..pos + 12]);
+                let data_offset = u32_le(&meta[pos + 12..pos + 16]);
+                pos += 16;
+                raw_files.push((
+                    folder_name.clone(),
+                    BsaEntry {
+                        raw_size,
+                        data_offset,
+                    },
+                ));
+            }
+            if pos > max_block_end {
+                max_block_end = pos;
+            }
+        }
+
+        // Parse NUL-separated file names blob in exact file order.
+        let mut entries = HashMap::with_capacity(raw_files.len());
+        if include_file_names {
+            let names_blob_end = (max_block_end + total_file_name_len).min(meta.len());
+            let names_blob = &meta[max_block_end..names_blob_end];
+            let mut cursor = 0usize;
+            for (folder_name, entry) in raw_files {
+                let rel_end = names_blob[cursor..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(names_blob.len() - cursor);
+                let fname = String::from_utf8_lossy(&names_blob[cursor..cursor + rel_end]);
+                cursor = (cursor + rel_end + 1).min(names_blob.len());
+
+                let full = if folder_name.is_empty() {
+                    normalize_vfs_path(&fname)
+                } else {
+                    normalize_vfs_path(&format!("{folder_name}\\{fname}"))
+                };
+                entries.insert(full, entry);
+            }
+        }
+
+        Ok(Self {
+            path,
+            file,
+            default_compressed,
+            embedded_filenames,
+            entries,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, norm_path: &str) -> bool {
+        self.entries.contains_key(norm_path)
+    }
+
+    pub fn read_normalized(&self, norm_path: &str) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .get(norm_path)
+            .ok_or_else(|| FormatError::NotFound(norm_path.to_string()))?;
+
+        let toggled = (entry.raw_size & FILE_COMPRESS_TOGGLE) != 0;
+        let is_compressed = self.default_compressed ^ toggled;
+        let mut stored_size = (entry.raw_size & FILE_SIZE_MASK) as usize;
+        let mut offset = entry.data_offset as u64;
+
+        if self.embedded_filenames {
+            let mut len_buf = [0u8; 1];
+            read_exact_at(&self.file, offset, &mut len_buf)?;
+            let skip = 1usize + len_buf[0] as usize;
+            offset += skip as u64;
+            stored_size = stored_size.saturating_sub(skip);
+        }
+
+        let mut payload = vec![0u8; stored_size];
+        read_exact_at(&self.file, offset, &mut payload)?;
+
+        if !is_compressed {
+            return Ok(payload);
+        }
+
+        if payload.len() < 4 {
+            return Err(FormatError::InvalidData(format!(
+                "{}: compressed BSA entry '{norm_path}' shorter than 4 bytes",
+                self.path.display()
+            )));
+        }
+        let uncompressed_size = u32_le(&payload[0..4]) as usize;
+        let mut decoder = ZlibDecoder::new(&payload[4..]);
+        let mut out = Vec::with_capacity(uncompressed_size.min(64 * 1024 * 1024));
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+}
+
+/// Layered VFS: loose files in `Data/` > `Update.bsa` > base `*.bsa` archives.
+pub struct Vfs {
+    data_dir: PathBuf,
+    loose_files: HashMap<String, PathBuf>,
+    archives: Vec<BsaArchive>,
+}
+
+impl Vfs {
+    pub fn open<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        if !data_dir.is_dir() {
+            return Err(FormatError::NotFound(format!(
+                "data directory does not exist: {}",
+                data_dir.display()
+            )));
+        }
+
+        // Index loose files recursively so case-insensitive lookups work on Linux & macOS.
+        let mut loose_files = HashMap::new();
+        index_loose_dir(&data_dir, &data_dir, &mut loose_files);
+
+        // Discover BSA files in data_dir.
+        let mut update_bsas = Vec::new();
+        let mut other_bsas = Vec::new();
+        for entry in fs::read_dir(&data_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_bsa = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("bsa"))
+                .unwrap_or(false);
+            if !is_bsa {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname == "update.bsa" {
+                update_bsas.push(path);
+            } else {
+                other_bsas.push(path);
+            }
+        }
+        other_bsas.sort();
+
+        // Priority order: Update.bsa first, then other BSAs.
+        let mut archives = Vec::new();
+        for bsa_path in update_bsas.into_iter().chain(other_bsas.into_iter()) {
+            match BsaArchive::open(&bsa_path) {
+                Ok(bsa) => archives.push(bsa),
+                Err(err) => {
+                    eprintln!("warning: skipping BSA {}: {err}", bsa_path.display());
+                }
+            }
+        }
+
+        Ok(Self {
+            data_dir,
+            loose_files,
+            archives,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
+    pub fn total_archived_files(&self) -> usize {
+        self.archives.iter().map(BsaArchive::len).sum()
+    }
+
+    pub fn exists(&self, rel_path: &str) -> bool {
+        let norm = normalize_vfs_path(rel_path);
+        if self.loose_files.contains_key(&norm) {
+            return true;
+        }
+        self.archives.iter().any(|a| a.contains(&norm))
+    }
+
+    pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
+        let norm = normalize_vfs_path(rel_path);
+        if let Some(loose) = self.loose_files.get(&norm) {
+            return Ok(fs::read(loose)?);
+        }
+        for archive in &self.archives {
+            if archive.contains(&norm) {
+                return archive.read_normalized(&norm);
+            }
+        }
+        Err(FormatError::NotFound(format!(
+            "VFS file not found: {rel_path} (normalized: {norm})"
+        )))
+    }
+
+    /// Resolve a master/plugin file directly inside `Data/` (case-insensitive).
+    pub fn find_plugin(&self, name: &str) -> Option<PathBuf> {
+        let norm = normalize_vfs_path(name);
+        self.loose_files.get(&norm).cloned()
+    }
+}
+
+fn index_loose_dir(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            index_loose_dir(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                if let Some(s) = rel.to_str() {
+                    out.insert(normalize_vfs_path(s), path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in BSA read_at",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
+}
+
+#[inline]
+fn u32_le(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+fn u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    /// Build a synthetic BSA v104 archive in memory for round-trip testing.
+    fn build_synthetic_bsa(
+        default_compressed: bool,
+        embedded_filenames: bool,
+        files: &[(&str, &str, &[u8], bool)], // (folder, filename, data, toggle_compress)
+    ) -> Vec<u8> {
+        let mut folders: Vec<(&str, Vec<(&str, &[u8], bool)>)> = Vec::new();
+        for &(folder, fname, data, toggle) in files {
+            if let Some((_, list)) = folders.iter_mut().find(|(f, _)| *f == folder) {
+                list.push((fname, data, toggle));
+            } else {
+                folders.push((folder, vec![(fname, data, toggle)]));
+            }
+        }
+
+        let mut total_folder_name_len = 0u32;
+        let mut total_file_name_len = 0u32;
+        let mut file_count = 0u32;
+        for (folder, list) in &folders {
+            total_folder_name_len += folder.len() as u32 + 1; // NUL-terminated
+            for (fname, _, _) in list {
+                total_file_name_len += fname.len() as u32 + 1;
+                file_count += 1;
+            }
+        }
+
+        let mut aflags = FLAG_INCLUDE_DIR_NAMES | FLAG_INCLUDE_FILE_NAMES;
+        if default_compressed {
+            aflags |= FLAG_DEFAULT_COMPRESSED;
+        }
+        if embedded_filenames {
+            aflags |= FLAG_EMBEDDED_FILENAMES;
+        }
+
+        let header_size = 36usize;
+        let folder_records_size = folders.len() * 16;
+        let mut file_block_offsets = Vec::new();
+        let mut cur = header_size + folder_records_size;
+        for (folder, list) in &folders {
+            file_block_offsets.push(cur);
+            cur += 1 + (folder.len() + 1) + list.len() * 16;
+        }
+        let file_names_offset = cur;
+        let data_start = file_names_offset + total_file_name_len as usize;
+
+        let mut data_blob = Vec::new();
+        let mut record_entries: Vec<Vec<(u32, u32)>> = Vec::new();
+        for (folder, list) in &folders {
+            let mut entries = Vec::new();
+            for &(fname, raw, toggle) in list {
+                let data_offset = (data_start + data_blob.len()) as u32;
+                let mut entry_bytes = Vec::new();
+                if embedded_filenames {
+                    let full = format!("{folder}\\{fname}");
+                    entry_bytes.push(full.len() as u8);
+                    entry_bytes.extend_from_slice(full.as_bytes());
+                }
+                let compressed = default_compressed ^ toggle;
+                if compressed {
+                    entry_bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+                    enc.write_all(raw).unwrap();
+                    entry_bytes.extend_from_slice(&enc.finish().unwrap());
+                } else {
+                    entry_bytes.extend_from_slice(raw);
+                }
+                let mut raw_size = entry_bytes.len() as u32;
+                if toggle {
+                    raw_size |= FILE_COMPRESS_TOGGLE;
+                }
+                data_blob.extend_from_slice(&entry_bytes);
+                entries.push((raw_size, data_offset));
+            }
+            record_entries.push(entries);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(BSA_MAGIC);
+        out.extend_from_slice(&104u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(&aflags.to_le_bytes());
+        out.extend_from_slice(&(folders.len() as u32).to_le_bytes());
+        out.extend_from_slice(&file_count.to_le_bytes());
+        out.extend_from_slice(&total_folder_name_len.to_le_bytes());
+        out.extend_from_slice(&total_file_name_len.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        for (i, (_, list)) in folders.iter().enumerate() {
+            out.extend_from_slice(&(i as u64).to_le_bytes()); // hash
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            out.extend_from_slice(
+                &((file_block_offsets[i] + total_file_name_len as usize) as u32).to_le_bytes(),
+            );
+        }
+
+        for (i, (folder, _)) in folders.iter().enumerate() {
+            out.push((folder.len() + 1) as u8);
+            out.extend_from_slice(folder.as_bytes());
+            out.push(0);
+            for &(raw_size, data_offset) in &record_entries[i] {
+                out.extend_from_slice(&0u64.to_le_bytes()); // hash
+                out.extend_from_slice(&raw_size.to_le_bytes());
+                out.extend_from_slice(&data_offset.to_le_bytes());
+            }
+        }
+
+        for (_, list) in &folders {
+            for &(fname, _, _) in list {
+                out.extend_from_slice(fname.as_bytes());
+                out.push(0);
+            }
+        }
+        assert_eq!(out.len(), data_start);
+        out.extend_from_slice(&data_blob);
+        out
+    }
+
+    #[test]
+    fn bsa_roundtrip_compressed_and_embedded_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_bsa_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("textures")).unwrap();
+
+        let base_bsa = build_synthetic_bsa(
+            true,
+            true,
+            &[
+                ("textures\\test", "rock.dds", b"BASE_ROCK_PAYLOAD_123456", false),
+                ("meshes\\test", "box.nif", b"RAW_UNCOMPRESSED_NIF", true),
+            ],
+        );
+        fs::write(dir.join("Base.bsa"), base_bsa).unwrap();
+
+        let update_bsa = build_synthetic_bsa(
+            false,
+            false,
+            &[("textures\\test", "rock.dds", b"UPDATE_ROCK_PAYLOAD", false)],
+        );
+        fs::write(dir.join("Update.bsa"), update_bsa).unwrap();
+
+        // Loose file overrides Update.bsa for loose_override.dds
+        fs::write(dir.join("textures").join("loose.dds"), b"LOOSE_FILE").unwrap();
+
+        let vfs = Vfs::open(&dir).unwrap();
+        assert_eq!(vfs.archive_count(), 2);
+        // Update.bsa beats Base.bsa
+        assert_eq!(
+            vfs.read("TEXTURES/Test/Rock.DDS").unwrap(),
+            b"UPDATE_ROCK_PAYLOAD"
+        );
+        // Per-file compression toggle inside default-compressed + embedded-filename BSA
+        assert_eq!(
+            vfs.read("meshes\\test\\box.nif").unwrap(),
+            b"RAW_UNCOMPRESSED_NIF"
+        );
+        // Loose file works
+        assert_eq!(vfs.read("textures\\loose.dds").unwrap(), b"LOOSE_FILE");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

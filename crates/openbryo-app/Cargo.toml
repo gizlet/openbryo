@@ -1,0 +1,15 @@
+[package]
+name = "openbryo-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "openbryo"
+path = "src/main.rs"
+
+[dependencies]
+openbryo-formats.workspace = true
+openbryo-world.workspace = true
+openbryo-gfx.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "openbryo-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+openbryo-formats.workspace = true
