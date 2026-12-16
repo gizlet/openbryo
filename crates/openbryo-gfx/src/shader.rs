@@ -283,6 +283,27 @@ void main() {
 }
 "#;
 
+const BLIT_VS_BODY: &str = r#"
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2(
+        (gl_VertexID == 1) ? 3.0 : -1.0,
+        (gl_VertexID == 2) ? 3.0 : -1.0
+    );
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+const BLIT_FS_BODY: &str = r#"
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o_color;
+void main() {
+    o_color = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}
+"#;
+
 pub struct WorldProgram {
     pub program: GLuint,
     pub u_view_proj: GLint,
@@ -413,6 +434,23 @@ impl HudProgram {
             program,
             u_screen_size: gl.uniform_location(program, "u_screen_size"),
             u_atlas: gl.uniform_location(program, "u_atlas"),
+        })
+    }
+}
+
+pub struct BlitProgram {
+    pub program: GLuint,
+    pub u_tex: GLint,
+}
+
+impl BlitProgram {
+    pub fn build(gl: &Gl) -> Result<Self, String> {
+        let vs = format!("{SHADER_HEADER_VS}{BLIT_VS_BODY}");
+        let fs = format!("{SHADER_HEADER_FS}{BLIT_FS_BODY}");
+        let program = link_program(gl, &vs, &fs)?;
+        Ok(Self {
+            program,
+            u_tex: gl.uniform_location(program, "u_tex"),
         })
     }
 }

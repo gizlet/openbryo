@@ -27,14 +27,23 @@ const BMDT_HAT: u32 = 1 << 10;
 const BMDT_HEADBAND_MASK: u32 = BMDT_HEAD | BMDT_HAIR | BMDT_HAT | (1 << 9) | (1 << 11) | (1 << 12);
 
 /// Renderable actor instance placed in the scene, with geometry in actor-local space (feet at Z=0)
-/// so the renderer can apply subtle idle breathing/sway with zero per-frame CPU re-skinning.
+/// so the renderer can apply subtle idle breathing/sway and live combat AI motion with zero re-skinning.
 #[derive(Clone, Debug)]
 pub struct ActorInstance {
     pub form_id: u32,
+    pub base_id: u32,
+    pub race_id: Option<u32>,
     pub name: String,
     pub edid: String,
     pub is_creature: bool,
+    pub max_hp: f32,
+    pub attack_damage: f32,
+    pub dt: f32,
+    pub hostile_by_default: bool,
+    pub loot_items: Vec<(u32, u32)>,
     pub transform: Transform,
+    pub local_aabb: Aabb,
+    pub local_height: f32,
     pub aabb: Aabb,
     pub triangle_count: usize,
     pub phase: f32,
@@ -185,6 +194,7 @@ fn build_creature(
     };
 
     let world_aabb = transform_aabb(&local_aabb, &transform);
+    let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(24.0, 260.0);
     let triangle_count: usize = local_batches.iter().map(|b| b.indices.len() / 3).sum();
     let name = if !crea.full_name.is_empty() {
         crea.full_name.clone()
@@ -193,13 +203,37 @@ fn build_creature(
     } else {
         "Creature".to_string()
     };
+    let max_hp = if crea.health > 0 {
+        (crea.health as f32).clamp(15.0, 500.0)
+    } else {
+        40.0
+    };
+    let attack_damage = if crea.attack_damage > 0 {
+        (crea.attack_damage as f32).clamp(4.0, 65.0)
+    } else {
+        12.0
+    };
+    let hostile_by_default = is_creature_hostile(&crea, &name);
+    let mut loot_items = resolve_actor_loot(esm, &crea.inventory);
+    if loot_items.is_empty() {
+        loot_items = fallback_creature_loot(esm, &name);
+    }
 
     Some(ActorInstance {
         form_id: placed.form_id,
+        base_id: crea.form_id,
+        race_id: None,
         name,
         edid: crea.edid.clone(),
         is_creature: true,
+        max_hp,
+        attack_damage,
+        dt: 0.0,
+        hostile_by_default,
+        loot_items,
         transform,
+        local_aabb,
+        local_height,
         aabb: world_aabb,
         triangle_count,
         phase: (idx as f32) * 1.37,
@@ -502,6 +536,7 @@ fn build_npc(
     };
 
     let world_aabb = transform_aabb(&local_aabb, &transform);
+    let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(60.0, 180.0);
     let triangle_count: usize = local_batches.iter().map(|b| b.indices.len() / 3).sum();
     let name = if !npc.full_name.is_empty() {
         npc.full_name.clone()
@@ -510,13 +545,31 @@ fn build_npc(
     } else {
         "NPC".to_string()
     };
+    let max_hp = (npc.base_health as f32).clamp(40.0, 350.0);
+    let armor_dt: f32 = worn_armors.iter().map(|a| a.dt).sum::<f32>().clamp(0.0, 30.0);
+    let hostile_by_default = is_npc_hostile(&npc);
+    let mut loot_items = resolve_actor_loot(esm, &npc.item_counts);
+    if loot_items.is_empty() {
+        if let Some(caps) = esm.find_misc_by_edid("Caps001") {
+            loot_items.push((caps.form_id, 12));
+        }
+    }
 
     Some(ActorInstance {
         form_id: placed.form_id,
+        base_id: npc.form_id,
+        race_id: npc.race_id,
         name,
         edid: npc.edid.clone(),
         is_creature: false,
+        max_hp,
+        attack_damage: 14.0,
+        dt: armor_dt,
+        hostile_by_default,
+        loot_items,
         transform,
+        local_aabb,
+        local_height,
         aabb: world_aabb,
         triangle_count,
         phase: (idx as f32) * 1.618,
@@ -566,17 +619,25 @@ fn resolve_npc(esm: &EsmIndex, id: u32) -> Option<NpcRecord> {
 }
 
 fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
-    let base = esm.creatures.get(&id)?.clone();
-    if base.skeleton_model.is_some() && !base.model_parts.is_empty() {
+    let resolved_id = esm.resolve_leveled_creature(id, 4)?;
+    let base = esm.creatures.get(&resolved_id)?.clone();
+    if base.skeleton_model.is_some()
+        && !base.model_parts.is_empty()
+        && !base.full_name.is_empty()
+        && base.health > 0
+    {
         return Some(base);
     }
     let mut merged = base;
     let mut cur_tplt = merged.template_id;
-    for _ in 0..4 {
+    for _ in 0..6 {
         let Some(tid) = cur_tplt else {
             break;
         };
-        let Some(tpl) = esm.creatures.get(&tid) else {
+        let Some(crea_tid) = esm.resolve_leveled_creature(tid, 4) else {
+            break;
+        };
+        let Some(tpl) = esm.creatures.get(&crea_tid) else {
             break;
         };
         if merged.full_name.is_empty() {
@@ -588,9 +649,123 @@ fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
         if merged.model_parts.is_empty() {
             merged.model_parts = tpl.model_parts.clone();
         }
+        if merged.health == 0 {
+            merged.health = tpl.health;
+        }
+        if merged.attack_damage == 0 {
+            merged.attack_damage = tpl.attack_damage;
+        }
+        merged.aggression = merged.aggression.max(tpl.aggression);
+        if merged.inventory.is_empty() {
+            merged.inventory = tpl.inventory.clone();
+        }
         cur_tplt = tpl.template_id;
     }
     Some(merged)
+}
+
+fn is_creature_hostile(crea: &CreaRecord, name: &str) -> bool {
+    let lower_edid = crea.edid.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    // Friendly named/town creatures stay non-hostile unless provoked
+    if lower_name.contains("victor")
+        || lower_name.contains("cheyenne")
+        || lower_name.contains("bighorner")
+        || lower_name.contains("brahmin")
+        || lower_name.contains("raven")
+        || lower_edid.contains("cheyenne")
+        || lower_edid.contains("victor")
+        || lower_edid.contains("bighorner")
+        || lower_edid.contains("brahmin")
+        || lower_edid.contains("raven")
+    {
+        return false;
+    }
+    if crea.aggression >= 2 {
+        return true;
+    }
+    if crea.aggression >= 1 {
+        let wild_hostiles = [
+            "gecko",
+            "scorpion",
+            "coyote",
+            "mantis",
+            "bloatfly",
+            "cazador",
+            "deathclaw",
+            "molerat",
+            "ant",
+            "centaur",
+            "nightstalker",
+            "ghoul",
+            "viper",
+        ];
+        return wild_hostiles
+            .iter()
+            .any(|kw| lower_name.contains(kw) || lower_edid.contains(kw));
+    }
+    false
+}
+
+fn is_npc_hostile(npc: &NpcRecord) -> bool {
+    let lower = npc.edid.to_ascii_lowercase();
+    if lower.starts_with("gs")
+        || lower.contains("docmitchell")
+        || lower.contains("easypete")
+        || lower.contains("sunnysmiles")
+        || lower.contains("trudy")
+        || lower.contains("chet")
+        || lower.contains("settler")
+    {
+        return false;
+    }
+    npc.aggression >= 2
+        || lower.contains("powderganger")
+        || lower.contains("fiend")
+        || lower.contains("jackal")
+        || lower.contains("raider")
+}
+
+fn resolve_actor_loot(esm: &EsmIndex, raw: &[(u32, i32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &(item_id, count) in raw {
+        let Some(concrete) = esm.resolve_leveled_item(item_id, 3) else {
+            continue;
+        };
+        let qty = count.clamp(1, 25) as u32;
+        if let Some(existing) = out.iter_mut().find(|(id, _)| *id == concrete) {
+            existing.1 = existing.1.saturating_add(qty);
+        } else if out.len() < 8 {
+            out.push((concrete, qty));
+        }
+    }
+    out
+}
+
+fn fallback_creature_loot(esm: &EsmIndex, name: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("gecko") {
+        if let Some(meat) = esm
+            .find_alch_by_edid("GeckoMeat")
+            .or_else(|| esm.find_alch_by_edid("GeckoSteak"))
+        {
+            out.push((meat.form_id, 1));
+        }
+        if let Some(hide) = esm
+            .find_misc_by_edid("GeckoHide")
+            .or_else(|| esm.find_misc_by_edid("NVGeckoHide"))
+            .or_else(|| esm.miscs.values().find(|m| m.edid.to_ascii_lowercase().contains("geckohide")))
+        {
+            out.push((hide.form_id, 1));
+        }
+    }
+    if out.is_empty() {
+        if let Some(caps) = esm.find_misc_by_edid("Caps001") {
+            out.push((caps.form_id, 8));
+        }
+    }
+    out
 }
 
 fn resolve_armor_item(esm: &EsmIndex, item_id: u32, depth: u8) -> Option<&ArmorRecord> {
@@ -693,6 +868,7 @@ fn append_nif_meshes(
             unlit: mesh.unlit,
             layer: 0,
             aabb,
+            max_draw_dist: 0.0,
         });
     }
 }

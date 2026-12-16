@@ -153,6 +153,7 @@ pub struct Gl {
     pub BindRenderbuffer: unsafe extern "C" fn(GLenum, GLuint),
     pub RenderbufferStorage: unsafe extern "C" fn(GLenum, GLenum, GLsizei, GLsizei),
     pub FramebufferRenderbuffer: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint),
+    pub FramebufferTexture2D: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
     pub DeleteRenderbuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
 }
 
@@ -275,6 +276,10 @@ impl Gl {
             FramebufferRenderbuffer: load_fn!(
                 FramebufferRenderbuffer,
                 unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint)
+            ),
+            FramebufferTexture2D: load_fn!(
+                FramebufferTexture2D,
+                unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint)
             ),
             DeleteRenderbuffers: load_fn!(DeleteRenderbuffers, unsafe extern "C" fn(GLsizei, *const GLuint)),
         })

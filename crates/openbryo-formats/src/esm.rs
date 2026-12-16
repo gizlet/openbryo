@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use flate2::read::ZlibDecoder;
 
@@ -74,6 +75,9 @@ pub struct NpcRecord {
     pub edid: String,
     pub full_name: String,
     pub is_female: bool,
+    pub level: i16,
+    pub base_health: i32,
+    pub aggression: u8,
     pub race_id: Option<u32>,
     pub template_id: Option<u32>,
     pub hair_id: Option<u32>,
@@ -82,6 +86,7 @@ pub struct NpcRecord {
     pub head_parts: Vec<u32>,
     pub skeleton_model: Option<String>,
     pub inventory: Vec<u32>,
+    pub item_counts: Vec<(u32, i32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +98,11 @@ pub struct CreaRecord {
     pub model_parts: Vec<String>,
     pub template_id: Option<u32>,
     pub base_scale: f32,
+    pub level: i16,
+    pub health: u16,
+    pub attack_damage: i16,
+    pub aggression: u8,
+    pub inventory: Vec<(u32, i32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,11 +130,342 @@ pub struct RaceRecord {
 pub struct ArmorRecord {
     pub form_id: u32,
     pub edid: String,
+    pub full_name: String,
     pub biped_flags: u32,
     pub male_model: Option<String>,
     pub female_model: Option<String>,
+    pub world_model: Option<String>,
     pub male_alt_textures: Vec<AltTexture>,
     pub female_alt_textures: Vec<AltTexture>,
+    pub value: i32,
+    pub health: i32,
+    pub weight: f32,
+    pub ar: i16,
+    pub dt: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WeaponRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub model: Option<String>,
+    pub ammo_id: Option<u32>,
+    pub value: i32,
+    pub health: i32,
+    pub weight: f32,
+    pub base_damage: u16,
+    pub clip_size: u8,
+    pub anim_type: u32,
+    pub anim_mult: f32,
+    pub reach: f32,
+    pub min_spread: f32,
+    pub spread: f32,
+    pub fire_sound_id: Option<u32>,
+    pub dry_fire_sound_id: Option<u32>,
+    pub equip_sound_id: Option<u32>,
+}
+
+impl WeaponRecord {
+    pub fn is_melee(&self) -> bool {
+        self.anim_type <= 2
+    }
+
+    pub fn fire_cooldown_secs(&self) -> f32 {
+        let base = match self.anim_type {
+            0..=2 => 0.55, // melee
+            3 => 0.24,     // 1H pistol
+            4 => 0.12,     // 1H auto
+            5 => 0.52,     // 2H rifle / shotgun
+            6 => 0.14,     // 2H auto
+            _ => 0.45,
+        };
+        (base / self.anim_mult.clamp(0.4, 3.0)).clamp(0.08, 1.5)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AlchRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub model: Option<String>,
+    pub weight: f32,
+    pub value: i32,
+    pub heal_hp: f32,
+    pub rad_delta: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct AmmoRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub short_name: String,
+    pub model: Option<String>,
+    pub speed: f32,
+    pub flags: u8,
+    pub value: i32,
+    pub clip_rounds: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct MiscRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub model: Option<String>,
+    pub value: i32,
+    pub weight: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub model: Option<String>,
+    pub items: Vec<(u32, i32)>,
+    pub open_sound_id: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FormListRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub entries: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeveledCreatureRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub entries: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestStage {
+    pub index: i16,
+    pub log_entry: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestObjective {
+    pub index: i32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub stages: Vec<QuestStage>,
+    pub objectives: Vec<QuestObjective>,
+}
+
+/// FNV `CTDA` dialogue/quest condition subrecord.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Condition {
+    /// Raw operator byte: bits 5..7 = comparison (`0:==, 1:!=, 2:>, 3:>=, 4:<, 5:<=`), bit 0 = OR with next.
+    pub operator: u8,
+    pub comp_val: f32,
+    pub func_id: u16,
+    pub param1: u32,
+    pub param2: u32,
+}
+
+impl Condition {
+    pub fn is_or(&self) -> bool {
+        (self.operator & 0x01) != 0
+    }
+
+    pub fn cmp_op(&self) -> u8 {
+        (self.operator >> 5) & 0x07
+    }
+
+    pub fn compare(&self, lhs: f32) -> bool {
+        let rhs = self.comp_val;
+        match self.cmp_op() {
+            0 => (lhs - rhs).abs() < 1e-3,
+            1 => (lhs - rhs).abs() >= 1e-3,
+            2 => lhs > rhs,
+            3 => lhs >= rhs - 1e-3,
+            4 => lhs < rhs,
+            5 => lhs <= rhs + 1e-3,
+            _ => true,
+        }
+    }
+}
+
+/// Evaluation context for `CTDA` dialogue/quest conditions.
+#[derive(Clone, Debug, Default)]
+pub struct ConditionContext {
+    pub speaker_base_id: u32,
+    pub speaker_race_id: Option<u32>,
+    pub speaker_is_creature: bool,
+    pub current_cell_id: Option<u32>,
+    pub quest_stages: HashMap<u32, i16>,
+    pub completed_stages: std::collections::HashSet<(u32, i16)>,
+    pub running_quests: std::collections::HashSet<u32>,
+    pub dead_actors: std::collections::HashSet<u32>,
+    pub globals: HashMap<u32, f32>,
+    pub actor_values: HashMap<u32, f32>,
+    pub item_counts: HashMap<u32, u32>,
+}
+
+/// Key FNV CTDA function IDs.
+pub const CTDA_GET_ACTOR_VALUE: u16 = 14;
+pub const CTDA_GET_DEAD: u16 = 46;
+pub const CTDA_GET_ITEM_COUNT: u16 = 47;
+pub const CTDA_GET_QUEST_RUNNING: u16 = 56;
+pub const CTDA_GET_STAGE: u16 = 58;
+pub const CTDA_GET_STAGE_DONE: u16 = 59;
+pub const CTDA_GET_IS_CREATURE: u16 = 64;
+pub const CTDA_GET_IN_CELL: u16 = 67;
+pub const CTDA_GET_IS_RACE: u16 = 69;
+pub const CTDA_GET_IS_ID: u16 = 72;
+pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
+
+/// Evaluate a single `CTDA` condition. Returns `Some(bool)` for supported functions,
+/// or `None` for unknown/untracked engine functions so callers can decide strict vs lenient handling.
+pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> {
+    let val = match cond.func_id {
+        CTDA_GET_IS_ID => {
+            if ctx.speaker_base_id == cond.param1 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IS_CREATURE => {
+            if ctx.speaker_is_creature {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IS_RACE => {
+            if ctx.speaker_race_id == Some(cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IN_CELL => {
+            if ctx.current_cell_id == Some(cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_DEAD => {
+            if ctx.dead_actors.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_QUEST_RUNNING => {
+            if ctx.running_quests.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_STAGE => *ctx.quest_stages.get(&cond.param1).unwrap_or(&0) as f32,
+        CTDA_GET_STAGE_DONE => {
+            if ctx.completed_stages.contains(&(cond.param1, cond.param2 as i16)) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_GLOBAL_VALUE => *ctx.globals.get(&cond.param1).unwrap_or(&0.0),
+        CTDA_GET_ACTOR_VALUE => *ctx.actor_values.get(&cond.param1).unwrap_or(&50.0),
+        CTDA_GET_ITEM_COUNT => *ctx.item_counts.get(&cond.param1).unwrap_or(&0) as f32,
+        _ => return None,
+    };
+    Some(cond.compare(val))
+}
+
+/// Evaluate a full `CTDA` condition list respecting Bethesda OR-chaining (`operator & 0x01`).
+/// Unknown functions treat as `unknown_default`.
+pub fn eval_conditions(
+    conditions: &[Condition],
+    ctx: &ConditionContext,
+    unknown_default: bool,
+) -> bool {
+    let mut i = 0usize;
+    while i < conditions.len() {
+        let mut group_ok = false;
+        loop {
+            let c = &conditions[i];
+            let res = eval_condition(c, ctx).unwrap_or(unknown_default);
+            group_ok |= res;
+            let chained_or = c.is_or();
+            i += 1;
+            if !chained_or || i >= conditions.len() {
+                break;
+            }
+        }
+        if !group_ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip `{voice acting stage directions}` embedded in `FalloutNV.esm` `NAM1` subtitle strings.
+pub fn strip_dialogue_stage_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0u32;
+    for ch in raw.chars() {
+        match ch {
+            '{' => depth = depth.saturating_add(1),
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Clone, Debug)]
+pub struct DialogueTopic {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `0=Topic, 1=Conversation, 2=Combat, 3=Persuasion, 4=Detection, 5=Service, 6=Misc, 7=Radio`
+    pub dialogue_type: u8,
+    /// Bit `0x02` = top-level selectable player topic.
+    pub flags: u8,
+}
+
+impl DialogueTopic {
+    pub fn is_top_level(&self) -> bool {
+        (self.flags & 0x02) != 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DialogueInfo {
+    pub form_id: u32,
+    pub dial_id: u32,
+    pub quest_id: u32,
+    pub prompt_override: Option<String>,
+    pub responses: Vec<String>,
+    pub conditions: Vec<Condition>,
+    pub linked_topics: Vec<u32>,
+    pub speaker_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DialogueDatabase {
+    pub topics: HashMap<u32, DialogueTopic>,
+    pub infos: Vec<DialogueInfo>,
+    pub speaker_infos: HashMap<u32, Vec<usize>>,
+    pub topic_infos: HashMap<u32, Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -299,21 +640,34 @@ pub struct EsmIndex {
     pub creatures: HashMap<u32, CreaRecord>,
     pub races: HashMap<u32, RaceRecord>,
     pub armors: HashMap<u32, ArmorRecord>,
+    pub weapons: HashMap<u32, WeaponRecord>,
+    pub alchs: HashMap<u32, AlchRecord>,
+    pub ammos: HashMap<u32, AmmoRecord>,
+    pub miscs: HashMap<u32, MiscRecord>,
+    pub containers: HashMap<u32, ContRecord>,
+    pub form_lists: HashMap<u32, FormListRecord>,
     pub hairs: HashMap<u32, HairRecord>,
     pub head_parts: HashMap<u32, HeadPartRecord>,
     pub eyes: HashMap<u32, EyesRecord>,
     pub leveled_items: HashMap<u32, LeveledItemRecord>,
+    pub leveled_creatures: HashMap<u32, LeveledCreatureRecord>,
+    pub quests: HashMap<u32, QuestRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
     pub worlds: Vec<WorldMeta>,
+    /// O(1) persistent `REFR` -> owning cell/worldspace index built once at open time.
+    pub door_owners: HashMap<u32, DoorOwner>,
+    dial_grup: Option<ByteSpan>,
+    dialogue_cache: OnceLock<DialogueDatabase>,
 }
 
 impl EsmIndex {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut file = File::open(&path)?;
+        let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
+        let mut reader = BufferedCursor::new(file);
 
         let mut base_objects = HashMap::new();
         let mut sounds = HashMap::new();
@@ -322,20 +676,29 @@ impl EsmIndex {
         let mut creatures = HashMap::new();
         let mut races = HashMap::new();
         let mut armors = HashMap::new();
+        let mut weapons = HashMap::new();
+        let mut alchs = HashMap::new();
+        let mut ammos = HashMap::new();
+        let mut miscs = HashMap::new();
+        let mut containers = HashMap::new();
+        let mut form_lists = HashMap::new();
         let mut hairs = HashMap::new();
         let mut head_parts = HashMap::new();
         let mut eyes = HashMap::new();
         let mut leveled_items = HashMap::new();
+        let mut leveled_creatures = HashMap::new();
+        let mut quests = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
         let mut worlds = Vec::new();
+        let mut door_owners = HashMap::new();
+        let mut dial_grup = None;
 
         let mut pos = 0u64;
         let mut hdr = [0u8; 24];
         while pos + 24 <= file_len {
-            file.seek(SeekFrom::Start(pos))?;
-            file.read_exact(&mut hdr)?;
+            reader.read_exact_at(pos, &mut hdr)?;
             let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
             if &sig == b"GRUP" {
                 let group_size = u32_le(&hdr[4..8]) as u64;
@@ -348,58 +711,85 @@ impl EsmIndex {
                 let group_end = pos + group_size;
 
                 if BASE_OBJECT_TYPES.contains(&label) {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_base_objects_buf(&data, &mut base_objects)?;
-                    if &label == b"LIGH" {
-                        parse_lights_buf(&data, &mut lights)?;
-                    } else if &label == b"ARMO" {
-                        parse_armors_buf(&data, &mut armors)?;
+                    match &label {
+                        b"LIGH" => parse_lights_buf(&data, &mut lights)?,
+                        b"ARMO" => parse_armors_buf(&data, &mut armors)?,
+                        b"WEAP" => parse_weapons_buf(&data, &mut weapons)?,
+                        b"ALCH" => parse_alchs_buf(&data, &mut alchs)?,
+                        b"AMMO" => parse_ammos_buf(&data, &mut ammos)?,
+                        b"MISC" => parse_miscs_buf(&data, &mut miscs)?,
+                        b"CONT" => parse_containers_buf(&data, &mut containers)?,
+                        _ => {}
                     }
                 } else if &label == b"ARMA" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_armors_buf(&data, &mut armors)?;
                 } else if &label == b"SOUN" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_sounds_buf(&data, &mut sounds)?;
                 } else if &label == b"NPC_" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_npcs_buf(&data, &mut npcs)?;
                 } else if &label == b"CREA" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_creatures_buf(&data, &mut creatures)?;
                 } else if &label == b"RACE" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_races_buf(&data, &mut races)?;
                 } else if &label == b"HAIR" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_hairs_buf(&data, &mut hairs)?;
                 } else if &label == b"HDPT" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_head_parts_buf(&data, &mut head_parts)?;
                 } else if &label == b"EYES" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_eyes_buf(&data, &mut eyes)?;
                 } else if &label == b"LVLI" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_leveled_items_buf(&data, &mut leveled_items)?;
+                } else if &label == b"LVLC" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_leveled_creatures_buf(&data, &mut leveled_creatures)?;
+                } else if &label == b"FLST" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_form_lists_buf(&data, &mut form_lists)?;
+                } else if &label == b"QUST" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_quests_buf(&data, &mut quests)?;
+                } else if &label == b"DIAL" {
+                    dial_grup = Some(ByteSpan {
+                        offset: pos + 24,
+                        len: group_size - 24,
+                    });
                 } else if &label == b"TXST" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_txst_buf(&data, &mut texture_sets)?;
                 } else if &label == b"LTEX" {
-                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_ltex_buf(&data, &mut land_textures)?;
                 } else if &label == b"CELL" {
                     index_cell_group(
-                        &mut file,
+                        &mut reader,
                         pos + 24,
                         group_end,
+                        None,
                         None,
                         false,
                         &mut interior_cells,
                         None,
+                        &mut door_owners,
                     )?;
                 } else if &label == b"WRLD" {
-                    index_wrld_group(&mut file, pos + 24, group_end, &mut worlds)?;
+                    index_wrld_group(
+                        &mut reader,
+                        pos + 24,
+                        group_end,
+                        &mut worlds,
+                        &mut door_owners,
+                    )?;
                 }
                 pos = group_end;
             } else {
@@ -419,19 +809,218 @@ impl EsmIndex {
             creatures,
             races,
             armors,
+            weapons,
+            alchs,
+            ammos,
+            miscs,
+            containers,
+            form_lists,
             hairs,
             head_parts,
             eyes,
             leveled_items,
+            leveled_creatures,
+            quests,
             texture_sets,
             land_textures,
             interior_cells,
             worlds,
+            door_owners,
+            dial_grup,
+            dialogue_cache: OnceLock::new(),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Lazily load and cache the full `DIAL` + child `INFO` dialogue database on first access.
+    pub fn dialogue(&self) -> &DialogueDatabase {
+        self.dialogue_cache.get_or_init(|| {
+            let Some(span) = self.dial_grup else {
+                return DialogueDatabase::default();
+            };
+            let Ok(mut file) = File::open(&self.path) else {
+                return DialogueDatabase::default();
+            };
+            let Ok(buf) = read_span(&mut file, span.offset, span.len) else {
+                return DialogueDatabase::default();
+            };
+            parse_dialogue_buf(&buf).unwrap_or_default()
+        })
+    }
+
+    /// Resolve a weapon's `NAM0` ammo reference to a concrete `AMMO` FormID (following `FLST` lists).
+    pub fn resolve_weapon_ammo(&self, weap: &WeaponRecord) -> Option<u32> {
+        let id = weap.ammo_id?;
+        if self.ammos.contains_key(&id) {
+            return Some(id);
+        }
+        if let Some(flst) = self.form_lists.get(&id) {
+            for &entry in &flst.entries {
+                if self.ammos.contains_key(&entry) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a possibly leveled item (`LVLI`) FormID to a concrete inventory item FormID.
+    pub fn resolve_leveled_item(&self, item_id: u32, depth: u8) -> Option<u32> {
+        if self.weapons.contains_key(&item_id)
+            || self.armors.contains_key(&item_id)
+            || self.alchs.contains_key(&item_id)
+            || self.ammos.contains_key(&item_id)
+            || self.miscs.contains_key(&item_id)
+        {
+            return Some(item_id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let lvli = self.leveled_items.get(&item_id)?;
+        for &entry in &lvli.entries {
+            if let Some(resolved) = self.resolve_leveled_item(entry, depth - 1) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    /// Resolve a possibly leveled creature (`LVLC`) FormID to a concrete `CREA` FormID.
+    pub fn resolve_leveled_creature(&self, id: u32, depth: u8) -> Option<u32> {
+        if self.creatures.contains_key(&id) {
+            return Some(id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let lvlc = self.leveled_creatures.get(&id)?;
+        for &entry in &lvlc.entries {
+            if let Some(resolved) = self.resolve_leveled_creature(entry, depth - 1) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    pub fn find_weapon_by_edid(&self, edid: &str) -> Option<&WeaponRecord> {
+        self.weapons
+            .values()
+            .find(|w| w.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_armor_by_edid(&self, edid: &str) -> Option<&ArmorRecord> {
+        self.armors
+            .values()
+            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_alch_by_edid(&self, edid: &str) -> Option<&AlchRecord> {
+        self.alchs
+            .values()
+            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_ammo_by_edid(&self, edid: &str) -> Option<&AmmoRecord> {
+        self.ammos
+            .values()
+            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_misc_by_edid(&self, edid: &str) -> Option<&MiscRecord> {
+        self.miscs
+            .values()
+            .find(|m| m.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_quest_by_edid(&self, edid: &str) -> Option<&QuestRecord> {
+        self.quests
+            .values()
+            .find(|q| q.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn item_display_name(&self, form_id: u32) -> String {
+        if let Some(w) = self.weapons.get(&form_id) {
+            return if !w.full_name.is_empty() {
+                w.full_name.clone()
+            } else {
+                w.edid.clone()
+            };
+        }
+        if let Some(a) = self.armors.get(&form_id) {
+            return if !a.full_name.is_empty() {
+                a.full_name.clone()
+            } else {
+                a.edid.clone()
+            };
+        }
+        if let Some(a) = self.alchs.get(&form_id) {
+            return if !a.full_name.is_empty() {
+                a.full_name.clone()
+            } else {
+                a.edid.clone()
+            };
+        }
+        if let Some(a) = self.ammos.get(&form_id) {
+            return if !a.full_name.is_empty() {
+                a.full_name.clone()
+            } else {
+                a.edid.clone()
+            };
+        }
+        if let Some(m) = self.miscs.get(&form_id) {
+            return if !m.full_name.is_empty() {
+                m.full_name.clone()
+            } else {
+                m.edid.clone()
+            };
+        }
+        if let Some(b) = self.base_objects.get(&form_id) {
+            return if !b.full_name.is_empty() {
+                b.full_name.clone()
+            } else {
+                b.edid.clone()
+            };
+        }
+        format!("Item 0x{form_id:08x}")
+    }
+
+    pub fn item_weight(&self, form_id: u32) -> f32 {
+        if let Some(w) = self.weapons.get(&form_id) {
+            return w.weight;
+        }
+        if let Some(a) = self.armors.get(&form_id) {
+            return a.weight;
+        }
+        if let Some(a) = self.alchs.get(&form_id) {
+            return a.weight;
+        }
+        if let Some(m) = self.miscs.get(&form_id) {
+            return m.weight;
+        }
+        0.0
+    }
+
+    pub fn item_value(&self, form_id: u32) -> i32 {
+        if let Some(w) = self.weapons.get(&form_id) {
+            return w.value;
+        }
+        if let Some(a) = self.armors.get(&form_id) {
+            return a.value;
+        }
+        if let Some(a) = self.alchs.get(&form_id) {
+            return a.value;
+        }
+        if let Some(a) = self.ammos.get(&form_id) {
+            return a.value;
+        }
+        if let Some(m) = self.miscs.get(&form_id) {
+            return m.value;
+        }
+        0
     }
 
     /// Resolve a `TXST` FormID into its normalized VFS texture path (`textures\...`).
@@ -545,71 +1134,64 @@ impl EsmIndex {
             .refrs)
     }
 
-    /// Resolve a set of destination door `REFR` FormIDs to their owning interior cell or worldspace.
-    /// Uses fast header-only scans (no decompression/subrecord parsing) and exits early once all IDs are found.
+    /// Resolve a set of destination door `REFR` FormIDs to their owning interior cell or worldspace
+    /// in O(1) memory with ZERO disk seeks (backed by `self.door_owners` built during `EsmIndex::open`).
     pub fn resolve_door_owners(&self, door_ref_ids: &[u32]) -> HashMap<u32, DoorOwner> {
-        let mut found = HashMap::new();
-        if door_ref_ids.is_empty() {
-            return found;
-        }
-        let mut remaining: std::collections::HashSet<u32> = door_ref_ids.iter().copied().collect();
-        let Ok(mut file) = File::open(&self.path) else {
-            return found;
-        };
-
-        // 1. Check worldspace persistent groups first (almost all exterior doors live here).
-        for (world_idx, world) in self.worlds.iter().enumerate() {
-            if remaining.is_empty() {
-                return found;
-            }
-            if let Some(span) = world.persistent_grup {
-                scan_span_for_ref_ids(
-                    &mut file,
-                    span,
-                    DoorOwner::World { world_idx },
-                    &mut remaining,
-                    &mut found,
-                );
+        let mut found = HashMap::with_capacity(door_ref_ids.len());
+        for &id in door_ref_ids {
+            if let Some(&owner) = self.door_owners.get(&id) {
+                found.insert(id, owner);
             }
         }
-
-        // 2. Check interior cells.
-        for (cell_idx, cell) in self.interior_cells.iter().enumerate() {
-            if remaining.is_empty() {
-                return found;
-            }
-            if let Some(span) = cell.child_grup {
-                scan_span_for_ref_ids(
-                    &mut file,
-                    span,
-                    DoorOwner::Interior { cell_idx },
-                    &mut remaining,
-                    &mut found,
-                );
-            }
-        }
-
-        // 3. Fallback: non-persistent exterior cell children (rare).
-        if !remaining.is_empty() {
-            for (world_idx, world) in self.worlds.iter().enumerate() {
-                for cell in &world.cells {
-                    if remaining.is_empty() {
-                        return found;
-                    }
-                    if let Some(span) = cell.child_grup {
-                        scan_span_for_ref_ids(
-                            &mut file,
-                            span,
-                            DoorOwner::World { world_idx },
-                            &mut remaining,
-                            &mut found,
-                        );
-                    }
-                }
-            }
-        }
-
         found
+    }
+}
+
+/// Forward-friendly buffered reader that uses `seek_relative` on small forward skips so the
+/// 256 KiB read buffer stays hot across sequential ESM header scans (huge win on TF cards!).
+struct BufferedCursor {
+    reader: BufReader<File>,
+    pos: u64,
+}
+
+impl BufferedCursor {
+    fn new(file: File) -> Self {
+        Self {
+            reader: BufReader::with_capacity(256 * 1024, file),
+            pos: 0,
+        }
+    }
+
+    fn seek_to(&mut self, target: u64) -> Result<()> {
+        if target == self.pos {
+            return Ok(());
+        }
+        if target > self.pos {
+            let delta = target - self.pos;
+            if delta <= 256 * 1024 {
+                self.reader.seek_relative(delta as i64)?;
+                self.pos = target;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(target))?;
+        self.pos = target;
+        Ok(())
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.seek_to(offset)?;
+        self.reader.read_exact(buf)?;
+        self.pos += buf.len() as u64;
+        Ok(())
+    }
+
+    fn read_span(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.seek_to(offset)?;
+        let mut buf = vec![0u8; len as usize];
+        self.reader.read_exact(&mut buf)?;
+        self.pos += len;
+        Ok(buf)
     }
 }
 
@@ -647,20 +1229,22 @@ fn read_span(file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_cell_group(
-    file: &mut File,
+    reader: &mut BufferedCursor,
     mut pos: u64,
     end: u64,
     world_form_id: Option<u32>,
+    world_idx: Option<usize>,
     is_world_root: bool,
     out_cells: &mut Vec<CellMeta>,
     mut persistent_out: Option<&mut Option<ByteSpan>>,
+    door_owners: &mut HashMap<u32, DoorOwner>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     let mut last_cell_was_persistent = false;
     while pos + 24 <= end {
-        file.seek(SeekFrom::Start(pos))?;
-        file.read_exact(&mut hdr)?;
+        reader.read_exact_at(pos, &mut hdr)?;
         let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
         if &sig == b"GRUP" {
             let group_size = u32_le(&hdr[4..8]) as u64;
@@ -672,13 +1256,15 @@ fn index_cell_group(
             match gtype {
                 2 | 3 | 4 | 5 => {
                     index_cell_group(
-                        file,
+                        reader,
                         pos + 24,
                         group_end,
                         world_form_id,
+                        world_idx,
                         false,
                         out_cells,
                         None,
+                        door_owners,
                     )?;
                 }
                 6 => {
@@ -690,8 +1276,26 @@ fn index_cell_group(
                         if let Some(slot) = persistent_out.as_deref_mut() {
                             *slot = Some(span);
                         }
+                        if let Some(wi) = world_idx {
+                            index_persistent_refrs_in_child_grup(
+                                reader,
+                                span,
+                                DoorOwner::World { world_idx: wi },
+                                door_owners,
+                            )?;
+                        }
                     } else if let Some(last) = out_cells.last_mut() {
                         last.child_grup = Some(span);
+                        // For interior cells, also index persistent REFRs (gtype == 8) for O(1) XTEL lookup.
+                        if world_idx.is_none() {
+                            let cell_idx = out_cells.len() - 1;
+                            index_persistent_refrs_in_child_grup(
+                                reader,
+                                span,
+                                DoorOwner::Interior { cell_idx },
+                                door_owners,
+                            )?;
+                        }
                     }
                     last_cell_was_persistent = false;
                 }
@@ -707,7 +1311,7 @@ fn index_cell_group(
                 break;
             }
             if &sig == b"CELL" {
-                let raw = read_span(file, pos + 24, data_size)?;
+                let raw = reader.read_span(pos + 24, data_size)?;
                 let body = maybe_decompress(flags, &raw)?;
                 let meta = parse_cell_meta(form_id, world_form_id, &body);
                 if is_world_root && persistent_out.is_some() {
@@ -723,16 +1327,80 @@ fn index_cell_group(
     Ok(())
 }
 
+/// Index ONLY `gtype == 8` (Persistent Children) `REFR` FormIDs inside a cell child `GRUP` (`gtype == 6`),
+/// skipping `gtype == 9` (Temporary Children) without reading their bytes.
+fn index_persistent_refrs_in_child_grup(
+    reader: &mut BufferedCursor,
+    span: ByteSpan,
+    owner: DoorOwner,
+    door_owners: &mut HashMap<u32, DoorOwner>,
+) -> Result<()> {
+    let mut pos = span.offset;
+    let end = span.offset + span.len;
+    let mut hdr = [0u8; 24];
+    while pos + 24 <= end {
+        reader.read_exact_at(pos, &mut hdr)?;
+        let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
+        let size = u32_le(&hdr[4..8]) as u64;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > end {
+                break;
+            }
+            let gtype = u32_le(&hdr[12..16]);
+            if gtype == 8 {
+                let buf = reader.read_span(pos + 24, size - 24)?;
+                index_refr_headers_buf(&buf, owner, door_owners);
+            }
+            pos += size;
+        } else {
+            let form_id = u32_le(&hdr[12..16]);
+            if &sig == b"REFR" {
+                door_owners.insert(form_id, owner);
+            }
+            let rec_end = pos + 24 + size;
+            if rec_end > end {
+                break;
+            }
+            pos = rec_end;
+        }
+    }
+    Ok(())
+}
+
+fn index_refr_headers_buf(buf: &[u8], owner: DoorOwner, door_owners: &mut HashMap<u32, DoorOwner>) {
+    let mut pos = 0usize;
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            index_refr_headers_buf(&buf[pos + 24..pos + size], owner, door_owners);
+            pos += size;
+            continue;
+        }
+        let form_id = u32_le(&buf[pos + 12..pos + 16]);
+        if &sig == b"REFR" {
+            door_owners.insert(form_id, owner);
+        }
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        pos += 24 + size;
+    }
+}
+
 fn index_wrld_group(
-    file: &mut File,
+    reader: &mut BufferedCursor,
     mut pos: u64,
     end: u64,
     out_worlds: &mut Vec<WorldMeta>,
+    door_owners: &mut HashMap<u32, DoorOwner>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     while pos + 24 <= end {
-        file.seek(SeekFrom::Start(pos))?;
-        file.read_exact(&mut hdr)?;
+        reader.read_exact_at(pos, &mut hdr)?;
         let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
         if &sig == b"GRUP" {
             let group_size = u32_le(&hdr[4..8]) as u64;
@@ -742,16 +1410,19 @@ fn index_wrld_group(
             let gtype = u32_le(&hdr[12..16]);
             let group_end = pos + group_size;
             if gtype == 1 {
+                let world_idx = out_worlds.len().saturating_sub(1);
                 if let Some(world) = out_worlds.last_mut() {
                     let wid = world.form_id;
                     index_cell_group(
-                        file,
+                        reader,
                         pos + 24,
                         group_end,
                         Some(wid),
+                        Some(world_idx),
                         true,
                         &mut world.cells,
                         Some(&mut world.persistent_grup),
+                        door_owners,
                     )?;
                     for (idx, cell) in world.cells.iter().enumerate() {
                         if let Some(g) = cell.grid {
@@ -770,7 +1441,7 @@ fn index_wrld_group(
                 break;
             }
             if &sig == b"WRLD" {
-                let raw = read_span(file, pos + 24, data_size)?;
+                let raw = reader.read_span(pos + 24, data_size)?;
                 let body = maybe_decompress(flags, &raw)?;
                 let mut edid = String::new();
                 let mut full_name = String::new();
@@ -897,6 +1568,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
             let mut edid = String::new();
             let mut full_name = String::new();
             let mut model = None;
+            let mut ground_model = None;
             let mut alt_textures = Vec::new();
             let mut open_sound_id = None;
             let mut close_sound_id = None;
@@ -910,10 +1582,16 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                             model = Some(ensure_meshes_prefix(&m));
                         }
                     }
+                    b"MOD2" if &sig == b"ARMO" && ground_model.is_none() => {
+                        let m = read_cstr(sub_data);
+                        if !m.is_empty() {
+                            ground_model = Some(ensure_meshes_prefix(&m));
+                        }
+                    }
                     b"MODS" => {
                         parse_mods_subrecord(sub_data, &mut alt_textures);
                     }
-                    b"SNAM" if &sig == b"DOOR" && sub_data.len() >= 4 => {
+                    b"SNAM" if (&sig == b"DOOR" || &sig == b"CONT") && sub_data.len() >= 4 => {
                         let id = u32_le(&sub_data[0..4]);
                         if id != 0 {
                             open_sound_id = Some(id);
@@ -927,6 +1605,9 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                     }
                     _ => {}
                 }
+            }
+            if let Some(gm) = ground_model {
+                model = Some(gm);
             }
             out.insert(
                 form_id,
@@ -1049,6 +1730,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut edid = String::new();
         let mut full_name = String::new();
         let mut is_female = false;
+        let mut level = 1i16;
+        let mut base_health = 50i32;
+        let mut aggression = 0u8;
         let mut race_id = None;
         let mut template_id = None;
         let mut hair_id = None;
@@ -1057,6 +1741,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut head_parts = Vec::new();
         let mut skeleton_model = None;
         let mut inventory = Vec::new();
+        let mut item_counts = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -1064,6 +1749,18 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 b"FULL" => full_name = read_cstr(sub_data),
                 b"ACBS" if sub_data.len() >= 4 => {
                     is_female = (u32_le(&sub_data[0..4]) & 0x0001) != 0;
+                    if sub_data.len() >= 10 {
+                        level = i16::from_le_bytes([sub_data[8], sub_data[9]]);
+                    }
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    let h = i32_le(&sub_data[0..4]);
+                    if h > 0 {
+                        base_health = h;
+                    }
+                }
+                b"AIDT" if !sub_data.is_empty() => {
+                    aggression = sub_data[0];
                 }
                 b"RNAM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
@@ -1106,8 +1803,14 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 }
                 b"CNTO" if sub_data.len() >= 4 => {
                     let item_id = u32_le(&sub_data[0..4]);
+                    let count = if sub_data.len() >= 8 {
+                        i32_le(&sub_data[4..8]).max(1)
+                    } else {
+                        1
+                    };
                     if item_id != 0 {
                         inventory.push(item_id);
+                        item_counts.push((item_id, count));
                     }
                 }
                 _ => {}
@@ -1120,6 +1823,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 edid,
                 full_name,
                 is_female,
+                level,
+                base_health,
+                aggression,
                 race_id,
                 template_id,
                 hair_id,
@@ -1128,6 +1834,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 head_parts,
                 skeleton_model,
                 inventory,
+                item_counts,
             },
         );
         Ok(())
@@ -1146,6 +1853,11 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut model_parts = Vec::new();
         let mut template_id = None;
         let mut base_scale = 1.0f32;
+        let mut level = 1i16;
+        let mut health = 0u16;
+        let mut attack_damage = 0i16;
+        let mut aggression = 0u8;
+        let mut inventory = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -1176,6 +1888,23 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         base_scale = sc;
                     }
                 }
+                b"ACBS" if sub_data.len() >= 10 => {
+                    level = i16::from_le_bytes([sub_data[8], sub_data[9]]);
+                }
+                b"DATA" if sub_data.len() >= 10 => {
+                    health = u16::from_le_bytes([sub_data[4], sub_data[5]]);
+                    attack_damage = i16::from_le_bytes([sub_data[8], sub_data[9]]);
+                }
+                b"AIDT" if !sub_data.is_empty() => {
+                    aggression = sub_data[0];
+                }
+                b"CNTO" if sub_data.len() >= 8 => {
+                    let item_id = u32_le(&sub_data[0..4]);
+                    let count = i32_le(&sub_data[4..8]).max(1);
+                    if item_id != 0 {
+                        inventory.push((item_id, count));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1189,6 +1918,11 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 model_parts,
                 template_id,
                 base_scale,
+                level,
+                health,
+                attack_damage,
+                aggression,
+                inventory,
             },
         );
         Ok(())
@@ -1289,20 +2023,34 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
         }
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
+        let mut full_name = String::new();
         let mut biped_flags = 0u32;
         let mut male_model = None;
         let mut female_model = None;
+        let mut world_model = None;
         let mut male_alt_textures = Vec::new();
         let mut female_alt_textures = Vec::new();
+        let mut value = 0i32;
+        let mut health = 100i32;
+        let mut weight = 0.0f32;
+        let mut ar = 0i16;
+        let mut dt = 0.0f32;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
                 b"BMDT" if sub_data.len() >= 4 => biped_flags = u32_le(&sub_data[0..4]),
                 b"MODL" if male_model.is_none() => {
                     let s = read_cstr(sub_data);
                     if !s.is_empty() {
                         male_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"MOD2" if world_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        world_model = Some(ensure_meshes_prefix(&s));
                     }
                 }
                 b"MOD3" if female_model.is_none() => {
@@ -1313,6 +2061,23 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
                 }
                 b"MODS" => parse_mods_subrecord(sub_data, &mut male_alt_textures),
                 b"MO3S" => parse_mods_subrecord(sub_data, &mut female_alt_textures),
+                b"DATA" if sub_data.len() >= 12 => {
+                    value = i32_le(&sub_data[0..4]);
+                    health = i32_le(&sub_data[4..8]);
+                    let w = f32_le(&sub_data[8..12]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                }
+                b"DNAM" if sub_data.len() >= 2 => {
+                    ar = i16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    if sub_data.len() >= 8 {
+                        let d = f32_le(&sub_data[4..8]);
+                        if d.is_finite() && d >= 0.0 {
+                            dt = d;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1321,13 +2086,668 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
             ArmorRecord {
                 form_id,
                 edid,
+                full_name,
                 biped_flags,
                 male_model,
                 female_model,
+                world_model,
                 male_alt_textures,
                 female_alt_textures,
+                value,
+                health,
+                weight,
+                ar,
+                dt,
             },
         );
+        Ok(())
+    })
+}
+
+fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"WEAP" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut model = None;
+        let mut ammo_id = None;
+        let mut value = 0i32;
+        let mut health = 100i32;
+        let mut weight = 0.0f32;
+        let mut base_damage = 10u16;
+        let mut clip_size = 0u8;
+        let mut anim_type = 3u32;
+        let mut anim_mult = 1.0f32;
+        let mut reach = 1.0f32;
+        let mut min_spread = 0.5f32;
+        let mut spread = 1.0f32;
+        let mut snam_sound = None;
+        let mut xnam_sound = None;
+        let mut dry_fire_sound_id = None;
+        let mut equip_sound_id = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"NAM0" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        ammo_id = Some(id);
+                    }
+                }
+                b"DATA" if sub_data.len() >= 15 => {
+                    value = i32_le(&sub_data[0..4]);
+                    health = i32_le(&sub_data[4..8]);
+                    let w = f32_le(&sub_data[8..12]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                    base_damage = u16::from_le_bytes([sub_data[12], sub_data[13]]);
+                    clip_size = sub_data[14];
+                }
+                b"DNAM" if sub_data.len() >= 24 => {
+                    anim_type = u32_le(&sub_data[0..4]);
+                    let am = f32_le(&sub_data[4..8]);
+                    if am.is_finite() && am > 0.05 {
+                        anim_mult = am;
+                    }
+                    let rc = f32_le(&sub_data[8..12]);
+                    if rc.is_finite() && rc >= 0.0 {
+                        reach = rc;
+                    }
+                    let ms = f32_le(&sub_data[16..20]);
+                    if ms.is_finite() {
+                        min_spread = ms;
+                    }
+                    let sp = f32_le(&sub_data[20..24]);
+                    if sp.is_finite() {
+                        spread = sp;
+                    }
+                }
+                b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        xnam_sound = Some(id);
+                    }
+                }
+                b"SNAM" if sub_data.len() >= 4 && snam_sound.is_none() => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        snam_sound = Some(id);
+                    }
+                }
+                b"TNAM" if sub_data.len() >= 4 && dry_fire_sound_id.is_none() => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        dry_fire_sound_id = Some(id);
+                    }
+                }
+                b"NAM9" if sub_data.len() >= 4 && equip_sound_id.is_none() => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        equip_sound_id = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            WeaponRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                ammo_id,
+                value,
+                health,
+                weight,
+                base_damage,
+                clip_size,
+                anim_type,
+                anim_mult,
+                reach,
+                min_spread,
+                spread,
+                fire_sound_id: xnam_sound.or(snam_sound),
+                dry_fire_sound_id,
+                equip_sound_id,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"ALCH" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut model = None;
+        let mut weight = 0.0f32;
+        let mut value = 0i32;
+        let mut cur_efid = 0u32;
+        let mut max_heal_hp = 0.0f32;
+        let mut rad_delta = 0.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    let w = f32_le(&sub_data[0..4]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                }
+                b"ENIT" if sub_data.len() >= 4 => {
+                    value = i32_le(&sub_data[0..4]);
+                }
+                b"EFID" if sub_data.len() >= 4 => {
+                    cur_efid = u32_le(&sub_data[0..4]);
+                }
+                b"EFIT" if sub_data.len() >= 20 => {
+                    let mag = u32_le(&sub_data[0..4]);
+                    let dur = u32_le(&sub_data[8..12]);
+                    let actor_val = i32_le(&sub_data[16..20]);
+                    let total = (mag as f32) * (dur.max(1) as f32);
+                    // ActorValue 16 = Health; MGEF 0x0000014e = RestoreHealth; 0x0009fe63 = Stimpak
+                    if actor_val == 16 || cur_efid == 0x0000_014e || cur_efid == 0x0009_fe63 {
+                        if total > max_heal_hp {
+                            max_heal_hp = total;
+                        }
+                    } else if actor_val == 54 {
+                        // Radiation (negative for RadAway, positive for irradiated food)
+                        if cur_efid == 0x0001_517a {
+                            rad_delta = -total.max(rad_delta.abs());
+                        } else if rad_delta >= 0.0 {
+                            rad_delta = rad_delta.max(total);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            AlchRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                weight,
+                value,
+                heal_hp: max_heal_hp,
+                rad_delta,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_ammos_buf(buf: &[u8], out: &mut HashMap<u32, AmmoRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"AMMO" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut short_name = String::new();
+        let mut model = None;
+        let mut speed = 1.0f32;
+        let mut aflags = 0u8;
+        let mut value = 1i32;
+        let mut clip_rounds = 1u8;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"ONAM" if short_name.is_empty() => short_name = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if sub_data.len() >= 13 => {
+                    speed = f32_le(&sub_data[0..4]);
+                    aflags = sub_data[4];
+                    value = i32_le(&sub_data[8..12]);
+                    clip_rounds = sub_data[12];
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            AmmoRecord {
+                form_id,
+                edid,
+                full_name,
+                short_name,
+                model,
+                speed,
+                flags: aflags,
+                value,
+                clip_rounds,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_miscs_buf(buf: &[u8], out: &mut HashMap<u32, MiscRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"MISC" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut model = None;
+        let mut value = 0i32;
+        let mut weight = 0.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if sub_data.len() >= 8 => {
+                    value = i32_le(&sub_data[0..4]);
+                    let w = f32_le(&sub_data[4..8]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            MiscRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                value,
+                weight,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_containers_buf(buf: &[u8], out: &mut HashMap<u32, ContRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CONT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut model = None;
+        let mut items = Vec::new();
+        let mut open_sound_id = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"CNTO" if sub_data.len() >= 8 => {
+                    let item_id = u32_le(&sub_data[0..4]);
+                    let count = i32_le(&sub_data[4..8]).max(1);
+                    if item_id != 0 {
+                        items.push((item_id, count));
+                    }
+                }
+                b"SNAM" if sub_data.len() >= 4 && open_sound_id.is_none() => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        open_sound_id = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ContRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                items,
+                open_sound_id,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_form_lists_buf(buf: &[u8], out: &mut HashMap<u32, FormListRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"FLST" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut entries = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"LNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        entries.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            FormListRecord {
+                form_id,
+                edid,
+                entries,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_leveled_creatures_buf(
+    buf: &[u8],
+    out: &mut HashMap<u32, LeveledCreatureRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"LVLC" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut entries = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"LVLO" if sub_data.len() >= 8 => {
+                    let id = u32_le(&sub_data[4..8]);
+                    if id != 0 {
+                        entries.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            LeveledCreatureRecord {
+                form_id,
+                edid,
+                entries,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"QUST" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut stages = Vec::new();
+        let mut objectives = Vec::new();
+        let mut cur_stage: Option<i16> = None;
+        let mut cur_obj: Option<i32> = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"INDX" if sub_data.len() >= 2 => {
+                    cur_stage = Some(i16::from_le_bytes([sub_data[0], sub_data[1]]));
+                }
+                b"CNAM" => {
+                    if let Some(idx) = cur_stage {
+                        let txt = read_cstr(sub_data);
+                        if !txt.is_empty() {
+                            stages.push(QuestStage {
+                                index: idx,
+                                log_entry: txt,
+                            });
+                        }
+                    }
+                }
+                b"QOBJ" if sub_data.len() >= 4 => {
+                    cur_obj = Some(i32_le(&sub_data[0..4]));
+                }
+                b"NNAM" => {
+                    if let Some(idx) = cur_obj {
+                        let txt = read_cstr(sub_data);
+                        if !txt.is_empty() {
+                            objectives.push(QuestObjective {
+                                index: idx,
+                                text: txt,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        objectives.sort_by_key(|o| o.index);
+        stages.sort_by_key(|s| s.index);
+        out.insert(
+            form_id,
+            QuestRecord {
+                form_id,
+                edid,
+                full_name,
+                stages,
+                objectives,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_dialogue_buf(buf: &[u8]) -> Result<DialogueDatabase> {
+    let mut db = DialogueDatabase::default();
+    let mut pos = 0usize;
+    let mut current_dial_id: Option<u32> = None;
+
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            if gtype == 7 {
+                let dial_id = current_dial_id.unwrap_or_else(|| u32_le(&buf[pos + 8..pos + 12]));
+                parse_topic_info_children(&buf[pos + 24..pos + size], dial_id, &mut db)?;
+            }
+            pos += size;
+            continue;
+        }
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let form_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"DIAL" && (flags & REC_FLAG_DELETED) == 0 {
+            let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+            let mut edid = String::new();
+            let mut full_name = String::new();
+            let mut dialogue_type = 0u8;
+            let mut dflags = 0u8;
+            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                match &sub_sig {
+                    b"EDID" => edid = read_cstr(sub_data),
+                    b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                    b"DATA" if !sub_data.is_empty() => {
+                        dialogue_type = sub_data[0];
+                        if sub_data.len() >= 2 {
+                            dflags = sub_data[1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            db.topics.insert(
+                form_id,
+                DialogueTopic {
+                    form_id,
+                    edid,
+                    full_name,
+                    dialogue_type,
+                    flags: dflags,
+                },
+            );
+            current_dial_id = Some(form_id);
+        }
+        pos += 24 + size;
+    }
+
+    Ok(db)
+}
+
+fn parse_topic_info_children(
+    buf: &[u8],
+    dial_id: u32,
+    db: &mut DialogueDatabase,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"INFO" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut quest_id = 0u32;
+        let mut prompt_override = None;
+        let mut responses = Vec::new();
+        let mut conditions = Vec::new();
+        let mut linked_topics = Vec::new();
+        let mut speaker_ids = Vec::new();
+        let mut speaker_override = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"QSTI" if sub_data.len() >= 4 => {
+                    quest_id = u32_le(&sub_data[0..4]);
+                }
+                b"RNAM" if prompt_override.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        prompt_override = Some(s);
+                    }
+                }
+                b"NAM1" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        responses.push(s);
+                    }
+                }
+                b"TCLT" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        linked_topics.push(id);
+                    }
+                }
+                b"NAME" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        speaker_override = Some(id);
+                    }
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    let operator = sub_data[0];
+                    let comp_val = f32_le(&sub_data[4..8]);
+                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
+                    let param1 = u32_le(&sub_data[12..16]);
+                    let param2 = u32_le(&sub_data[16..20]);
+                    let cond = Condition {
+                        operator,
+                        comp_val,
+                        func_id,
+                        param1,
+                        param2,
+                    };
+                    if func_id == CTDA_GET_IS_ID
+                        && cond.cmp_op() == 0
+                        && (comp_val - 1.0).abs() < 0.01
+                        && param1 != 0
+                        && !speaker_ids.contains(&param1)
+                    {
+                        speaker_ids.push(param1);
+                    }
+                    conditions.push(cond);
+                }
+                _ => {}
+            }
+        }
+
+        if responses.is_empty() {
+            return Ok(());
+        }
+        if let Some(ov) = speaker_override {
+            if !speaker_ids.contains(&ov) {
+                speaker_ids.push(ov);
+            }
+        }
+        let primary_speaker = speaker_ids.first().copied();
+        let idx = db.infos.len();
+        db.infos.push(DialogueInfo {
+            form_id,
+            dial_id,
+            quest_id,
+            prompt_override,
+            responses,
+            conditions,
+            linked_topics,
+            speaker_id: primary_speaker,
+        });
+        db.topic_infos.entry(dial_id).or_default().push(idx);
+        for spk in speaker_ids {
+            db.speaker_infos.entry(spk).or_default().push(idx);
+        }
         Ok(())
     })
 }
@@ -1487,47 +2907,6 @@ where
         Ok(())
     }
     inner(buf, &mut f)
-}
-
-fn scan_span_for_ref_ids(
-    file: &mut File,
-    span: ByteSpan,
-    owner: DoorOwner,
-    remaining: &mut std::collections::HashSet<u32>,
-    found: &mut HashMap<u32, DoorOwner>,
-) {
-    let Ok(buf) = read_span(file, span.offset, span.len) else {
-        return;
-    };
-    fn scan_buf(
-        buf: &[u8],
-        owner: DoorOwner,
-        remaining: &mut std::collections::HashSet<u32>,
-        found: &mut HashMap<u32, DoorOwner>,
-    ) {
-        let mut pos = 0usize;
-        while pos + 24 <= buf.len() && !remaining.is_empty() {
-            let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
-            let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
-            if &sig == b"GRUP" {
-                if size < 24 || pos + size > buf.len() {
-                    break;
-                }
-                scan_buf(&buf[pos + 24..pos + size], owner, remaining, found);
-                pos += size;
-                continue;
-            }
-            let form_id = u32_le(&buf[pos + 12..pos + 16]);
-            if &sig == b"REFR" && remaining.remove(&form_id) {
-                found.insert(form_id, owner);
-            }
-            if pos + 24 + size > buf.len() {
-                break;
-            }
-            pos += 24 + size;
-        }
-    }
-    scan_buf(&buf, owner, remaining, found);
 }
 
 fn parse_mods_subrecord(data: &[u8], out: &mut Vec<AltTexture>) {
@@ -2354,6 +3733,191 @@ mod tests {
         let owners = esm.resolve_door_owners(&[0x901, 0x801]);
         assert_eq!(owners.get(&0x901), Some(&DoorOwner::World { world_idx: 0 }));
         assert_eq!(owners.get(&0x801), Some(&DoorOwner::Interior { cell_idx: 0 }));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_parses_m3_rpg_items_dialogue_conditions_and_quests() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // AMMO + FLST
+        let mut ammo_data = Vec::new();
+        ammo_data.extend_from_slice(&1.0f32.to_le_bytes());
+        ammo_data.extend_from_slice(&[0u8, 0, 0, 0]);
+        ammo_data.extend_from_slice(&1i32.to_le_bytes());
+        ammo_data.push(20);
+        let ammo_body = [
+            sub(b"EDID", b"Ammo9mm\0"),
+            sub(b"FULL", b"9mm Round\0"),
+            sub(b"ONAM", b"9mm\0"),
+            sub(b"DATA", &ammo_data),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"AMMO", 0, &rec(b"AMMO", 0, 0x1001, &ammo_body)));
+
+        let flst_body = [
+            sub(b"EDID", b"AmmoList9mm\0"),
+            sub(b"LNAM", &0x1001u32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"FLST", 0, &rec(b"FLST", 0, 0x1002, &flst_body)));
+
+        // WEAP
+        let mut wdata = Vec::new();
+        wdata.extend_from_slice(&100i32.to_le_bytes()); // value
+        wdata.extend_from_slice(&150i32.to_le_bytes()); // health
+        wdata.extend_from_slice(&1.5f32.to_le_bytes()); // weight
+        wdata.extend_from_slice(&16u16.to_le_bytes()); // base dmg
+        wdata.push(13); // clip
+        let mut wdnam = vec![0u8; 24];
+        wdnam[0..4].copy_from_slice(&3u32.to_le_bytes()); // 1H pistol
+        wdnam[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        let weap_body = [
+            sub(b"EDID", b"WeapNV9mmPistol\0"),
+            sub(b"FULL", b"9mm Pistol\0"),
+            sub(b"MODL", b"weapons\\1handpistol\\9mm.nif\0"),
+            sub(b"NAM0", &0x1002u32.to_le_bytes()),
+            sub(b"DATA", &wdata),
+            sub(b"DNAM", &wdnam),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"WEAP", 0, &rec(b"WEAP", 0, 0x1003, &weap_body)));
+
+        // ARMO with DT=6.0
+        let mut adata = Vec::new();
+        adata.extend_from_slice(&160i32.to_le_bytes());
+        adata.extend_from_slice(&150i32.to_le_bytes());
+        adata.extend_from_slice(&15.0f32.to_le_bytes());
+        let mut adnam = Vec::new();
+        adnam.extend_from_slice(&0i16.to_le_bytes());
+        adnam.extend_from_slice(&0u16.to_le_bytes());
+        adnam.extend_from_slice(&6.0f32.to_le_bytes());
+        let armo_body = [
+            sub(b"EDID", b"ArmorLeather\0"),
+            sub(b"FULL", b"Leather Armor\0"),
+            sub(b"MOD2", b"armor\\leather\\go.nif\0"),
+            sub(b"DATA", &adata),
+            sub(b"DNAM", &adnam),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"ARMO", 0, &rec(b"ARMO", 0, 0x1004, &armo_body)));
+
+        // ALCH (Stimpak)
+        let mut efit = Vec::new();
+        efit.extend_from_slice(&36u32.to_le_bytes()); // mag
+        efit.extend_from_slice(&0u32.to_le_bytes()); // area
+        efit.extend_from_slice(&0u32.to_le_bytes()); // dur
+        efit.extend_from_slice(&0u32.to_le_bytes()); // type
+        efit.extend_from_slice(&16i32.to_le_bytes()); // Health AV
+        let alch_body = [
+            sub(b"EDID", b"Stimpak\0"),
+            sub(b"FULL", b"Stimpak\0"),
+            sub(b"DATA", &0.0f32.to_le_bytes()),
+            sub(b"ENIT", &[75i32.to_le_bytes(), 0i32.to_le_bytes()].concat()),
+            sub(b"EFID", &0x0000_014eu32.to_le_bytes()),
+            sub(b"EFIT", &efit),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"ALCH", 0, &rec(b"ALCH", 0, 0x1005, &alch_body)));
+
+        // CONT
+        let cnto = [0x1005u32.to_le_bytes(), 2i32.to_le_bytes()].concat();
+        let cont_body = [
+            sub(b"EDID", b"FirstAidBox\0"),
+            sub(b"FULL", b"First Aid Box\0"),
+            sub(b"CNTO", &cnto),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"CONT", 0, &rec(b"CONT", 0, 0x1006, &cont_body)));
+
+        // QUST
+        let qust_body = [
+            sub(b"EDID", b"VCG01\0"),
+            sub(b"FULL", b"Ain't That a Kick in the Head\0"),
+            sub(b"INDX", &10i16.to_le_bytes()),
+            sub(b"CNAM", b"Woke up in Doc Mitchell's house.\0"),
+            sub(b"QOBJ", &10i32.to_le_bytes()),
+            sub(b"NNAM", b"Talk to Doc Mitchell.\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"QUST", 0, &rec(b"QUST", 0, 0x1007, &qust_body)));
+
+        // DIAL + child INFO GRUP (gtype=7) with GetIsID CTDA + stage tag + multi-page NAM1
+        let mut ctda = vec![0u8; 28];
+        ctda[0] = 0; // ==
+        ctda[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        ctda[8..10].copy_from_slice(&CTDA_GET_IS_ID.to_le_bytes());
+        ctda[12..16].copy_from_slice(&0x0010_4c0cu32.to_le_bytes());
+        let info_body = [
+            sub(b"QSTI", &0x1007u32.to_le_bytes()),
+            sub(b"RNAM", b"What town is this?\0"),
+            sub(b"NAM1", b"{warm}This here's Goodsprings.\0"),
+            sub(b"NAM1", b"Named after the water.\0"),
+            sub(b"CTDA", &ctda),
+            sub(b"TCLT", &0x2002u32.to_le_bytes()),
+        ]
+        .concat();
+        let dial_rec = rec(
+            b"DIAL",
+            0,
+            0x2001,
+            &[
+                sub(b"EDID", b"DocTownTopic\0"),
+                sub(b"FULL", b"InternalTown\0"),
+                sub(b"DATA", &[0u8, 2u8]),
+            ]
+            .concat(),
+        );
+        let dial_children = grup(&0x2001u32.to_le_bytes(), 7, &rec(b"INFO", 0, 0x2101, &info_body));
+        esm_bytes.extend_from_slice(&grup(b"DIAL", 0, &[dial_rec, dial_children].concat()));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_m3_test_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        let weap = esm.find_weapon_by_edid("WeapNV9mmPistol").unwrap();
+        assert_eq!(weap.base_damage, 16);
+        assert_eq!(weap.clip_size, 13);
+        assert_eq!(esm.resolve_weapon_ammo(weap), Some(0x1001));
+
+        let armo = esm.find_armor_by_edid("ArmorLeather").unwrap();
+        assert!((armo.dt - 6.0).abs() < 1e-4);
+        assert_eq!(
+            esm.base_objects.get(&0x1004).unwrap().model.as_deref(),
+            Some("meshes\\armor\\leather\\go.nif")
+        );
+
+        let stim = esm.find_alch_by_edid("Stimpak").unwrap();
+        assert!((stim.heal_hp - 36.0).abs() < 1e-4);
+
+        let cont = esm.containers.get(&0x1006).unwrap();
+        assert_eq!(cont.items, vec![(0x1005, 2)]);
+
+        let qust = esm.find_quest_by_edid("VCG01").unwrap();
+        assert_eq!(qust.full_name, "Ain't That a Kick in the Head");
+        assert_eq!(qust.objectives.len(), 1);
+
+        let dlg = esm.dialogue();
+        let doc_infos = dlg.speaker_infos.get(&0x0010_4c0c).unwrap();
+        assert_eq!(doc_infos.len(), 1);
+        let info = &dlg.infos[doc_infos[0]];
+        assert_eq!(info.prompt_override.as_deref(), Some("What town is this?"));
+        assert_eq!(info.responses.len(), 2);
+        assert_eq!(
+            strip_dialogue_stage_tags(&info.responses[0]),
+            "This here's Goodsprings."
+        );
+        assert_eq!(info.linked_topics, vec![0x2002]);
+
+        let mut ctx = ConditionContext {
+            speaker_base_id: 0x0010_4c0c,
+            ..Default::default()
+        };
+        assert!(eval_conditions(&info.conditions, &ctx, true));
+        ctx.speaker_base_id = 0x9999;
+        assert!(!eval_conditions(&info.conditions, &ctx, true));
 
         let _ = std::fs::remove_file(&tmp);
     }

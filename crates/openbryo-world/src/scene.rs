@@ -15,6 +15,149 @@ use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::{AlphaMode, MeshBatch, Vertex};
 
 const BATCH_CHUNK_SIZE: f32 = 2048.0;
+const NIF_CACHE_MAX_ENTRIES: usize = 512;
+pub const SMALL_CLUTTER_DRAW_DIST: f32 = 1800.0;
+pub const MEDIUM_PROP_DRAW_DIST: f32 = 3400.0;
+
+/// Reusable cross-cell NIF parse cache (bounded to keep 1 GiB handheld RAM safe).
+#[derive(Default)]
+pub struct NifCache {
+    entries: HashMap<String, (u64, Option<NifFile>)>,
+    clock: u64,
+}
+
+impl NifCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    pub fn get(&mut self, path: &str) -> Option<&Option<NifFile>> {
+        if self.entries.contains_key(path) {
+            self.clock += 1;
+            let tick = self.clock;
+            if let Some(entry) = self.entries.get_mut(path) {
+                entry.0 = tick;
+                return Some(&entry.1);
+            }
+        }
+        None
+    }
+
+    pub fn insert(&mut self, path: String, nif: Option<NifFile>) {
+        self.clock += 1;
+        let tick = self.clock;
+        self.entries.insert(path, (tick, nif));
+        if self.entries.len() > NIF_CACHE_MAX_ENTRIES {
+            // Evict oldest ~20% to amortize eviction cost
+            let remove_count = self.entries.len() / 5;
+            let mut ages: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(k, (t, _))| (*t, k.clone()))
+                .collect();
+            ages.sort_unstable_by_key(|(t, _)| *t);
+            for (_, k) in ages.into_iter().take(remove_count) {
+                self.entries.remove(&k);
+            }
+        }
+    }
+
+    /// Decode any uncached NIF paths in parallel across up to 4 worker threads (zero external deps).
+    pub fn preload_parallel(&mut self, vfs: &Vfs, paths: &[String]) -> usize {
+        let missing: Vec<&String> = paths
+            .iter()
+            .filter(|p| !self.entries.contains_key(p.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return 0;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2)
+            .min(missing.len());
+
+        let results: Vec<(String, Option<NifFile>)> = if workers <= 1 || missing.len() < 4 {
+            missing
+                .iter()
+                .map(|p| {
+                    let parsed = vfs
+                        .read(p)
+                        .ok()
+                        .and_then(|bytes| parse_nif(&bytes).ok());
+                    ((*p).clone(), parsed)
+                })
+                .collect()
+        } else {
+            let chunk_size = missing.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in missing.chunks(chunk_size) {
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| {
+                                let parsed = vfs
+                                    .read(p)
+                                    .ok()
+                                    .and_then(|bytes| parse_nif(&bytes).ok());
+                                ((*p).clone(), parsed)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(missing.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            })
+        };
+
+        let mut failed = 0usize;
+        for (path, parsed) in results {
+            if parsed.is_none() {
+                failed += 1;
+            }
+            self.insert(path, parsed);
+        }
+        failed
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorldItemInstance {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub name: String,
+    pub pos: Vec3,
+    pub aabb: Aabb,
+    pub batches: Vec<MeshBatch>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContainerInstance {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub name: String,
+    pub pos: Vec3,
+    pub aabb: Aabb,
+    pub open_sound_path: Option<String>,
+    pub initial_items: Vec<(u32, u32)>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CameraSpawn {
@@ -102,12 +245,15 @@ pub struct SceneStats {
     pub actors_loaded: usize,
     pub actor_triangles: usize,
     pub collider_triangles: usize,
+    pub world_items: usize,
+    pub containers: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub name: String,
     pub display_name: String,
+    pub cell_form_id: Option<u32>,
     pub is_interior: bool,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
@@ -121,6 +267,8 @@ pub struct Scene {
     pub point_lights: Vec<PointLight>,
     pub doors: Vec<DoorInstance>,
     pub actors: Vec<ActorInstance>,
+    pub world_items: Vec<WorldItemInstance>,
+    pub containers: Vec<ContainerInstance>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -148,6 +296,7 @@ impl CellTarget {
 struct BatchKey {
     chunk_x: i32,
     chunk_y: i32,
+    lod_tier: u8,
     texture: Option<String>,
     alpha_mode: AlphaMode,
     double_sided: bool,
@@ -170,7 +319,7 @@ impl BatchBuilder {
     }
 }
 
-/// Build a renderable, collidable, interactive `Scene` from an indexed ESM and VFS.
+/// Build a renderable, collidable, interactive `Scene` using a fresh temporary NIF cache.
 pub fn load_scene(
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -178,10 +327,24 @@ pub fn load_scene(
     target: &CellTarget,
     radius: i32,
 ) -> Result<Scene> {
+    let mut cache = NifCache::new();
+    load_scene_cached(vfs, esm, world_edid, target, radius, &mut cache)
+}
+
+/// Build a renderable, collidable, interactive `Scene` reusing a cross-cell `NifCache`
+/// and decoding uncached NIFs in parallel across up to 4 CPU cores.
+pub fn load_scene_cached(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+) -> Result<Scene> {
     match target {
         CellTarget::Name(name) => {
             if let Some(cell) = esm.find_interior_cell(name) {
-                return load_interior_scene(vfs, esm, cell);
+                return load_interior_scene(vfs, esm, cell, nif_cache);
             }
             if let Some((world, cell)) = esm.find_exterior_cell_by_edid(world_edid, name) {
                 let (cx, cy) = cell.grid.ok_or_else(|| {
@@ -194,7 +357,16 @@ pub fn load_scene(
                 } else {
                     name.as_str()
                 };
-                return load_exterior_scene(vfs, esm, world.edid.as_str(), cx, cy, label, radius);
+                return load_exterior_scene(
+                    vfs,
+                    esm,
+                    world.edid.as_str(),
+                    cx,
+                    cy,
+                    label,
+                    radius,
+                    nif_cache,
+                );
             }
             Err(FormatError::NotFound(format!(
                 "cell '{name}' not found in interiors or worldspace '{world_edid}'"
@@ -217,7 +389,16 @@ pub fn load_scene(
             } else {
                 world.edid.clone()
             };
-            load_exterior_scene(vfs, esm, world.edid.as_str(), *cx, *cy, &label, radius)
+            load_exterior_scene(
+                vfs,
+                esm,
+                world.edid.as_str(),
+                *cx,
+                *cy,
+                &label,
+                radius,
+                nif_cache,
+            )
         }
     }
 }
@@ -229,13 +410,35 @@ pub fn load_door_destination(
     target: &DoorCellTarget,
     radius: i32,
 ) -> Result<Scene> {
+    let mut cache = NifCache::new();
+    load_door_destination_cached(vfs, esm, target, radius, &mut cache)
+}
+
+/// Load a door destination scene reusing the session's `NifCache`.
+pub fn load_door_destination_cached(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    target: &DoorCellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+) -> Result<Scene> {
     match target {
-        DoorCellTarget::Interior { edid } => {
-            load_scene(vfs, esm, "WastelandNV", &CellTarget::Name(edid.clone()), radius)
-        }
-        DoorCellTarget::Exterior { world_edid, gx, gy } => {
-            load_scene(vfs, esm, world_edid, &CellTarget::Grid(*gx, *gy), radius)
-        }
+        DoorCellTarget::Interior { edid } => load_scene_cached(
+            vfs,
+            esm,
+            "WastelandNV",
+            &CellTarget::Name(edid.clone()),
+            radius,
+            nif_cache,
+        ),
+        DoorCellTarget::Exterior { world_edid, gx, gy } => load_scene_cached(
+            vfs,
+            esm,
+            world_edid,
+            &CellTarget::Grid(*gx, *gy),
+            radius,
+            nif_cache,
+        ),
     }
 }
 
@@ -243,6 +446,7 @@ fn load_interior_scene(
     vfs: &Vfs,
     esm: &EsmIndex,
     cell: &openbryo_formats::esm::CellMeta,
+    nif_cache: &mut NifCache,
 ) -> Result<Scene> {
     let contents = match cell.child_grup {
         Some(span) => esm.load_cell_contents(span)?,
@@ -255,13 +459,18 @@ fn load_interior_scene(
         ..Default::default()
     };
 
-    let mut nif_cache: HashMap<String, Option<NifFile>> = HashMap::new();
+    // Preload all unique uncached NIFs across up to 4 CPU threads before building geometry.
+    let needed_paths = collect_unique_nif_paths(esm, &contents.refrs);
+    stats.nifs_missing_or_failed += nif_cache.preload_parallel(vfs, &needed_paths);
+
     let mut builders: HashMap<BatchKey, BatchBuilder> = HashMap::new();
     let mut collider = SpatialCollider::default();
     let mut world_aabb = Aabb::EMPTY;
     let mut coc_spawn: Option<CameraSpawn> = None;
     let mut point_lights: Vec<PointLight> = Vec::new();
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
+    let mut world_items: Vec<WorldItemInstance> = Vec::new();
+    let mut containers: Vec<ContainerInstance> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
@@ -277,16 +486,19 @@ fn load_interior_scene(
             esm,
             refr,
             false,
-            &mut nif_cache,
+            nif_cache,
             &mut builders,
+            &mut world_items,
             &mut collider,
             &mut world_aabb,
-            &mut stats,
         );
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
+            }
+            if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
+                containers.push(cont);
             }
         } else if refr.xtel.is_some() {
             // Even if door NIF failed, keep a fallback interact AABB around the door position.
@@ -322,10 +534,12 @@ fn load_interior_scene(
     finalize_stats(
         &batches,
         &actors,
+        &world_items,
+        &containers,
         &doors,
         &point_lights,
         &collider,
-        &nif_cache,
+        nif_cache,
         &mut stats,
     );
 
@@ -411,6 +625,7 @@ fn load_interior_scene(
     Ok(Scene {
         name: cell.edid.clone(),
         display_name,
+        cell_form_id: Some(cell.form_id),
         is_interior: true,
         sun_dir: Vec3::new(0.35, 0.25, 0.90).normalize_or_z(),
         sun_color: sun,
@@ -428,6 +643,8 @@ fn load_interior_scene(
         point_lights,
         doors,
         actors,
+        world_items,
+        containers,
         water,
         collider,
         default_camera,
@@ -435,6 +652,7 @@ fn load_interior_scene(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_exterior_scene(
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -443,6 +661,7 @@ fn load_exterior_scene(
     cy: i32,
     label: &str,
     radius: i32,
+    nif_cache: &mut NifCache,
 ) -> Result<Scene> {
     let world = esm
         .find_world(world_edid)
@@ -467,6 +686,7 @@ fn load_exterior_scene(
     let mut seen_form_ids: HashSet<u32> = HashSet::new();
     let mut seen_actor_ids: HashSet<u32> = HashSet::new();
     let mut water_height: Option<f32> = None;
+    let mut center_cell_form_id: Option<u32> = None;
 
     for gy in min_gy..=max_gy {
         for gx in min_gx..=max_gx {
@@ -477,6 +697,7 @@ fn load_exterior_scene(
             stats.cells_loaded += 1;
             if gx == cx && cy == gy {
                 water_height = cell.water_height;
+                center_cell_form_id = Some(cell.form_id);
             } else if water_height.is_none() && cell.water_height.is_some() {
                 water_height = cell.water_height;
             }
@@ -520,12 +741,17 @@ fn load_exterior_scene(
 
     stats.refrs_total = all_refrs.len();
 
-    let mut nif_cache: HashMap<String, Option<NifFile>> = HashMap::new();
+    // Preload all unique uncached NIFs in parallel across up to 4 CPU cores.
+    let needed_paths = collect_unique_nif_paths(esm, &all_refrs);
+    stats.nifs_missing_or_failed += nif_cache.preload_parallel(vfs, &needed_paths);
+
     let mut builders: HashMap<BatchKey, BatchBuilder> = HashMap::new();
     let mut collider = SpatialCollider::default();
     let mut world_aabb = Aabb::EMPTY;
     let mut point_lights: Vec<PointLight> = Vec::new();
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
+    let mut world_items: Vec<WorldItemInstance> = Vec::new();
+    let mut containers: Vec<ContainerInstance> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -544,16 +770,19 @@ fn load_exterior_scene(
             esm,
             refr,
             true,
-            &mut nif_cache,
+            nif_cache,
             &mut builders,
+            &mut world_items,
             &mut collider,
             &mut world_aabb,
-            &mut stats,
         );
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
+            }
+            if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
+                containers.push(cont);
             }
             let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
             if p.x >= center_min_x
@@ -600,10 +829,12 @@ fn load_exterior_scene(
     finalize_stats(
         &batches,
         &actors,
+        &world_items,
+        &containers,
         &doors,
         &point_lights,
         &collider,
-        &nif_cache,
+        nif_cache,
         &mut stats,
     );
 
@@ -620,6 +851,7 @@ fn load_exterior_scene(
     Ok(Scene {
         name: format!("{label} ({cx},{cy})"),
         display_name: format!("{label} ({cx},{cy})"),
+        cell_form_id: center_cell_form_id,
         is_interior: false,
         sun_dir: Vec3::new(0.42, -0.52, 0.74).normalize_or_z(),
         sun_color: [1.05, 0.96, 0.82],
@@ -633,6 +865,8 @@ fn load_exterior_scene(
         point_lights,
         doors,
         actors,
+        world_items,
+        containers,
         water,
         collider,
         default_camera,
@@ -877,17 +1111,110 @@ fn resolve_sound_wav_path(vfs: &Vfs, sound_path: &str) -> Option<String> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_refr(
+fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for refr in refrs {
+        if refr.is_map_marker {
+            continue;
+        }
+        let Some(base) = esm.base_objects.get(&refr.base_id) else {
+            continue;
+        };
+        let Some(model_path) = base.model.as_deref() else {
+            continue;
+        };
+        if !model_path.ends_with(".nif") || is_marker_model_path(model_path) {
+            continue;
+        }
+        if seen.insert(model_path) {
+            out.push(model_path.to_string());
+        }
+    }
+    out
+}
+
+fn is_pickable_item_sig(sig: &[u8; 4]) -> bool {
+    matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK")
+}
+
+fn try_build_container(
     vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
+    aabb: Aabb,
+) -> Option<ContainerInstance> {
+    let cont = esm.containers.get(&refr.base_id)?;
+    let name = if !cont.full_name.is_empty() {
+        cont.full_name.clone()
+    } else if !cont.edid.is_empty() {
+        cont.edid.clone()
+    } else {
+        "Container".to_string()
+    };
+    let mut initial_items: Vec<(u32, u32)> = Vec::new();
+    for &(item_id, count) in &cont.items {
+        let Some(concrete) = esm.resolve_leveled_item(item_id, 4) else {
+            continue;
+        };
+        let qty = count.clamp(1, 50) as u32;
+        if let Some(ex) = initial_items.iter_mut().find(|(id, _)| *id == concrete) {
+            ex.1 = ex.1.saturating_add(qty);
+        } else {
+            initial_items.push((concrete, qty));
+        }
+    }
+    let open_sound_path = cont
+        .open_sound_id
+        .and_then(|sid| esm.sounds.get(&sid))
+        .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+    Some(ContainerInstance {
+        form_id: refr.form_id,
+        base_id: refr.base_id,
+        name,
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        aabb,
+        open_sound_path,
+        initial_items,
+    })
+}
+
+fn is_skyline_or_building_model(sig: &[u8; 4], model_path: &str) -> bool {
+    if sig == b"DOOR" || sig == b"SCOL" {
+        return true;
+    }
+    model_path.contains("architecture\\")
+        || model_path.contains("\\house")
+        || model_path.contains("\\saloon")
+        || model_path.contains("\\shack")
+        || model_path.contains("\\bridge")
+        || model_path.contains("\\tower")
+        || model_path.contains("\\watertower")
+        || model_path.contains("\\windmill")
+        || model_path.contains("\\billboard")
+}
+
+fn is_small_foliage_or_clutter(model_path: &str) -> bool {
+    model_path.contains("\\clutter\\")
+        || model_path.contains("\\plants\\")
+        || model_path.contains("\\grass\\")
+        || model_path.contains("\\foliage\\")
+        || model_path.contains("\\trash\\")
+        || model_path.contains("\\rubble\\")
+        || model_path.contains("\\debris\\")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_refr(
+    _vfs: &Vfs,
+    esm: &EsmIndex,
+    refr: &PlacedRef,
     spatial_chunking: bool,
-    nif_cache: &mut HashMap<String, Option<NifFile>>,
+    nif_cache: &mut NifCache,
     builders: &mut HashMap<BatchKey, BatchBuilder>,
+    world_items: &mut Vec<WorldItemInstance>,
     collider: &mut SpatialCollider,
     world_aabb: &mut Aabb,
-    stats: &mut SceneStats,
 ) -> Option<Aabb> {
     if refr.is_map_marker {
         return None;
@@ -896,17 +1223,6 @@ fn emit_refr(
     let model_path = base.model.as_deref()?;
     if !model_path.ends_with(".nif") || is_marker_model_path(model_path) {
         return None;
-    }
-
-    if !nif_cache.contains_key(model_path) {
-        let parsed = match vfs.read(model_path).and_then(|bytes| parse_nif(&bytes)) {
-            Ok(nif) => Some(nif),
-            Err(_) => {
-                stats.nifs_missing_or_failed += 1;
-                None
-            }
-        };
-        nif_cache.insert(model_path.to_string(), parsed);
     }
 
     let nif = nif_cache.get(model_path)?.as_ref()?;
@@ -920,10 +1236,108 @@ fn emit_refr(
         scale: refr.scale,
     };
 
+    // Loose pickable items become individual WorldItemInstances so picking them up hides them immediately.
+    if is_pickable_item_sig(&base.sig) {
+        let mut item_batches = Vec::new();
+        let mut item_aabb = Aabb::EMPTY;
+        for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
+            if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mut tex_path = mesh.diffuse_texture.clone();
+            if !base.alt_textures.is_empty() {
+                if let Some(alt) = base.alt_textures.iter().find(|a| {
+                    (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
+                        || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
+                }) {
+                    if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                        tex_path = Some(resolved);
+                    }
+                }
+            }
+            let alpha_mode = match mesh.alpha_mode {
+                NifAlphaMode::Opaque => AlphaMode::Opaque,
+                NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                NifAlphaMode::Additive => AlphaMode::Additive,
+            };
+            let mut verts = Vec::with_capacity(mesh.positions.len());
+            let mut sub_aabb = Aabb::EMPTY;
+            for i in 0..mesh.positions.len() {
+                let wp = xform.transform_point(mesh.positions[i]);
+                let wn = xform.transform_normal(mesh.normals[i]);
+                sub_aabb.expand(wp);
+                item_aabb.expand(wp);
+                world_aabb.expand(wp);
+                verts.push(Vertex {
+                    pos: wp.to_array(),
+                    normal: wn.to_array(),
+                    uv: mesh.uvs[i].to_array(),
+                    color: mesh.colors[i],
+                });
+            }
+            item_batches.push(MeshBatch {
+                vertices: verts,
+                indices: mesh.indices.clone(),
+                texture_path: tex_path,
+                alpha_mode,
+                double_sided: mesh.double_sided,
+                unlit: mesh.unlit,
+                layer: 0,
+                aabb: sub_aabb,
+                max_draw_dist: if spatial_chunking {
+                    SMALL_CLUTTER_DRAW_DIST
+                } else {
+                    0.0
+                },
+            });
+        }
+        if !item_batches.is_empty() && item_aabb.is_valid() {
+            let name = esm.item_display_name(refr.base_id);
+            world_items.push(WorldItemInstance {
+                form_id: refr.form_id,
+                base_id: refr.base_id,
+                name,
+                pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+                aabb: item_aabb,
+                batches: item_batches,
+            });
+            return Some(item_aabb);
+        }
+        return None;
+    }
+
+    // Compute object world bounding radius for exterior prop distance-culling LOD tiers.
+    let mut local_aabb = Aabb::EMPTY;
+    for mesh in &nif.meshes {
+        for &p in &mesh.positions {
+            local_aabb.expand(p);
+        }
+    }
+    let obj_radius = if local_aabb.is_valid() {
+        local_aabb.max.sub(local_aabb.min).length() * 0.5 * refr.scale
+    } else {
+        200.0
+    };
+    let lod_tier = if !spatial_chunking || is_skyline_or_building_model(&base.sig, model_path) {
+        0u8
+    } else if obj_radius < 45.0 || (is_small_foliage_or_clutter(model_path) && obj_radius < 110.0) {
+        2u8
+    } else if obj_radius < 240.0 {
+        1u8
+    } else {
+        0u8
+    };
+
     let (chunk_x, chunk_y) = if spatial_chunking {
+        let chunk_sz = if lod_tier > 0 {
+            1024.0
+        } else {
+            BATCH_CHUNK_SIZE
+        };
         (
-            (refr.pos[0] / BATCH_CHUNK_SIZE).floor() as i32,
-            (refr.pos[1] / BATCH_CHUNK_SIZE).floor() as i32,
+            (refr.pos[0] / chunk_sz).floor() as i32,
+            (refr.pos[1] / chunk_sz).floor() as i32,
         )
     } else {
         (0, 0)
@@ -960,6 +1374,7 @@ fn emit_refr(
         let key = BatchKey {
             chunk_x,
             chunk_y,
+            lod_tier,
             texture: tex_path,
             alpha_mode,
             double_sided: mesh.double_sided,
@@ -1046,6 +1461,11 @@ fn finalize_batches(
         if b.indices.is_empty() {
             continue;
         }
+        let max_draw_dist = match key.lod_tier {
+            2 => SMALL_CLUTTER_DRAW_DIST,
+            1 => MEDIUM_PROP_DRAW_DIST,
+            _ => 0.0,
+        };
         batches.push(MeshBatch {
             vertices: b.vertices,
             indices: b.indices,
@@ -1055,6 +1475,7 @@ fn finalize_batches(
             unlit: key.unlit,
             layer: 0,
             aabb: b.aabb,
+            max_draw_dist,
         });
     }
     // Sort deterministically: Opaque -> TerrainSplat (by layer) -> AlphaTest -> AlphaBlend.
@@ -1074,18 +1495,23 @@ fn finalize_batches(
     batches
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_stats(
     batches: &[MeshBatch],
     actors: &[ActorInstance],
+    world_items: &[WorldItemInstance],
+    containers: &[ContainerInstance],
     doors: &[DoorInstance],
     point_lights: &[PointLight],
     collider: &SpatialCollider,
-    nif_cache: &HashMap<String, Option<NifFile>>,
+    nif_cache: &NifCache,
     stats: &mut SceneStats,
 ) {
     let mut unique_tex = HashSet::new();
-    stats.nifs_cached = nif_cache.values().filter(|v| v.is_some()).count();
-    stats.draw_calls = batches.len() + actors.iter().map(|a| a.batches.len()).sum::<usize>();
+    stats.nifs_cached = nif_cache.len();
+    stats.draw_calls = batches.len()
+        + actors.iter().map(|a| a.batches.len()).sum::<usize>()
+        + world_items.iter().map(|i| i.batches.len()).sum::<usize>();
     for b in batches {
         stats.total_vertices += b.vertices.len();
         stats.total_triangles += b.indices.len() / 3;
@@ -1106,8 +1532,19 @@ fn finalize_stats(
             }
         }
     }
+    for item in world_items {
+        for b in &item.batches {
+            stats.total_vertices += b.vertices.len();
+            stats.total_triangles += b.indices.len() / 3;
+            if let Some(p) = &b.texture_path {
+                unique_tex.insert(p.as_str());
+            }
+        }
+    }
     stats.unique_textures = unique_tex.len();
     stats.actors_loaded = actors.len();
+    stats.world_items = world_items.len();
+    stats.containers = containers.len();
     stats.doors_interactive = doors.len();
     stats.point_lights = point_lights.len();
     stats.collider_triangles = collider.triangle_count();

@@ -159,6 +159,7 @@ pub fn build_land_batches(
             unlit: false,
             layer: -1,
             aabb,
+            max_draw_dist: 0.0,
         });
 
         // 2. Alpha overlay splat layers (ATXT + VTXT), sorted by layer index.
@@ -247,6 +248,7 @@ pub fn build_land_batches(
                     unlit: false,
                     layer: splat.layer,
                     aabb: s_aabb,
+                    max_draw_dist: 0.0,
                 });
             }
         }

@@ -2,7 +2,7 @@
 //! 8 active point lights, dynamic Mojave sky/time-of-day, animated water, crisp 2D HUD,
 //! exact VRAM accounting, frustum culling, and offscreen PPM screenshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::mem::size_of;
@@ -12,12 +12,17 @@ use std::path::Path;
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Transform, Vec3};
+use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
+use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
 
 use crate::gl::*;
-use crate::hud::{HudRenderer, HudState};
-use crate::shader::{SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS};
+use crate::hud::{HudRenderer, HudState, UiOverlay};
+use crate::shader::{BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS};
+
+/// Cap persistent cross-cell GPU texture cache at 96 MiB to stay safe on 1 GiB handhelds.
+const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -259,7 +264,53 @@ pub struct FrameStats {
     pub draw_calls: usize,
     pub triangles: usize,
     pub culled_batches: usize,
+    pub dist_culled_batches: usize,
     pub active_point_lights: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewmodelAnim {
+    /// Walk bob phase (radians) & amplitude (0..1).
+    pub bob_phase: f32,
+    pub bob_amount: f32,
+    /// Recoil kickback (0..1), decays quickly after firing.
+    pub recoil: f32,
+    /// Reload dip (0..1).
+    pub reload_dip: f32,
+    /// ADS aim blend (0=hip, 1=iron-sights center).
+    pub aim_blend: f32,
+    /// Transient muzzle-flash intensity (0..1), injects a warm dynamic point light.
+    pub muzzle_flash: f32,
+}
+
+pub struct RenderParams<'a> {
+    pub time_sec: f32,
+    pub hour: f32,
+    pub draw_dist_scale: f32,
+    pub render_scale: f32,
+    pub actor_poses: &'a [ActorRenderPose],
+    pub hidden_refs: &'a HashSet<u32>,
+    pub viewmodel: ViewmodelAnim,
+    pub hud: Option<&'a HudState>,
+}
+
+/// Pure distance check against an AABB; returns `true` when the batch should be distance-culled.
+#[inline]
+pub fn should_distance_cull(
+    cam_pos: Vec3,
+    aabb: &Aabb,
+    max_draw_dist: f32,
+    dist_scale: f32,
+) -> bool {
+    if max_draw_dist <= 0.0 || dist_scale <= 0.0 {
+        return false;
+    }
+    let dx = (aabb.min.x - cam_pos.x).max(0.0).max(cam_pos.x - aabb.max.x);
+    let dy = (aabb.min.y - cam_pos.y).max(0.0).max(cam_pos.y - aabb.max.y);
+    let dz = (aabb.min.z - cam_pos.z).max(0.0).max(cam_pos.z - aabb.max.z);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let limit = max_draw_dist * dist_scale;
+    dist_sq > limit * limit
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -296,6 +347,7 @@ struct GpuBatch {
     double_sided: bool,
     unlit: bool,
     aabb: Aabb,
+    max_draw_dist: f32,
 }
 
 struct GpuActorGroup {
@@ -303,6 +355,52 @@ struct GpuActorGroup {
     aabb: Aabb,
     phase: f32,
     batches: Vec<GpuBatch>,
+}
+
+struct GpuWorldItem {
+    form_id: u32,
+    aabb: Aabb,
+    batches: Vec<GpuBatch>,
+}
+
+struct GpuViewmodel {
+    model_path: String,
+    batches: Vec<GpuBatch>,
+    local_center: Vec3,
+    norm_scale: f32,
+    /// Rotation aligning the NIF weapon barrel to +Y (camera forward) and top to +Z (camera up).
+    align_rot: Mat3,
+}
+
+struct CachedTexture {
+    id: GLuint,
+    bytes: usize,
+    last_used_gen: u64,
+    is_rgb565: bool,
+    is_missing: bool,
+}
+
+enum DecodedTexPayload {
+    Rgb565 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u16>,
+        vram_bytes: usize,
+    },
+    Rgba8 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        vram_bytes: usize,
+    },
+}
+
+struct ScaleTarget {
+    fbo: GLuint,
+    color_tex: GLuint,
+    depth_rb: GLuint,
+    width: i32,
+    height: i32,
 }
 
 struct GpuWater {
@@ -328,13 +426,18 @@ pub struct Renderer {
     world_prog: WorldProgram,
     sky_prog: SkyProgram,
     water_prog: WaterProgram,
+    blit_prog: BlitProgram,
     hud: HudRenderer,
     empty_vao: GLuint,
     white_tex: GLuint,
     missing_tex: GLuint,
-    textures: HashMap<String, GLuint>,
+    textures: HashMap<String, CachedTexture>,
+    cache_gen: u64,
     batches: Vec<GpuBatch>,
     actors: Vec<GpuActorGroup>,
+    world_items: Vec<GpuWorldItem>,
+    viewmodel: Option<GpuViewmodel>,
+    scale_target: Option<ScaleTarget>,
     point_lights: Vec<PointLight>,
     water: Option<GpuWater>,
     lighting: SceneLightingState,
@@ -346,6 +449,7 @@ impl Renderer {
         let world_prog = WorldProgram::build(&gl)?;
         let sky_prog = SkyProgram::build(&gl)?;
         let water_prog = WaterProgram::build(&gl)?;
+        let blit_prog = BlitProgram::build(&gl)?;
         let hud = HudRenderer::new(&gl)?;
 
         let mut empty_vao = 0;
@@ -367,13 +471,18 @@ impl Renderer {
             world_prog,
             sky_prog,
             water_prog,
+            blit_prog,
             hud,
             empty_vao,
             white_tex,
             missing_tex,
             textures: HashMap::new(),
+            cache_gen: 1,
             batches: Vec::new(),
             actors: Vec::new(),
+            world_items: Vec::new(),
+            viewmodel: None,
+            scale_target: None,
             point_lights: Vec::new(),
             water: None,
             lighting: SceneLightingState {
@@ -398,6 +507,7 @@ impl Renderer {
         )
     }
 
+    /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
     pub fn clear_scene(&mut self) {
         unsafe {
             for b in self.batches.drain(..) {
@@ -408,20 +518,25 @@ impl Renderer {
                     delete_gpu_batch(&self.gl, b);
                 }
             }
+            for item in self.world_items.drain(..) {
+                for b in &item.batches {
+                    delete_gpu_batch(&self.gl, b);
+                }
+            }
             if let Some(w) = self.water.take() {
                 (self.gl.DeleteBuffers)(1, &w.vbo);
                 (self.gl.DeleteVertexArrays)(1, &w.vao);
             }
-            for (_, tex) in self.textures.drain() {
-                (self.gl.DeleteTextures)(1, &tex);
-            }
         }
         self.point_lights.clear();
-        self.mem_stats = GpuMemoryStats::default();
+        self.mem_stats.geometry_vram_bytes = 0;
     }
 
     pub fn upload_scene(&mut self, scene: &Scene, vfs: &Vfs, max_tex: u32, compact_tex: bool) {
         self.clear_scene();
+        self.cache_gen += 1;
+        let cur_gen = self.cache_gen;
+
         self.lighting = SceneLightingState {
             is_interior: scene.is_interior,
             sun_dir: scene.sun_dir,
@@ -435,6 +550,30 @@ impl Renderer {
         };
         self.point_lights = scene.point_lights.clone();
 
+        // 1. Collect all unique texture paths for this scene and parallel-decode cache misses across up to 4 threads.
+        let mut needed: HashSet<String> = HashSet::new();
+        for b in &scene.batches {
+            if let Some(p) = &b.texture_path {
+                needed.insert(p.clone());
+            }
+        }
+        for a in &scene.actors {
+            for b in &a.batches {
+                if let Some(p) = &b.texture_path {
+                    needed.insert(p.clone());
+                }
+            }
+        }
+        for item in &scene.world_items {
+            for b in &item.batches {
+                if let Some(p) = &b.texture_path {
+                    needed.insert(p.clone());
+                }
+            }
+        }
+        self.preload_textures_parallel(&needed, vfs, max_tex, compact_tex);
+
+        // 2. Upload static world batches
         for batch in &scene.batches {
             if batch.indices.is_empty() || batch.vertices.is_empty() {
                 continue;
@@ -458,9 +597,11 @@ impl Renderer {
                 double_sided: batch.double_sided,
                 unlit: batch.unlit,
                 aabb: batch.aabb,
+                max_draw_dist: batch.max_draw_dist,
             });
         }
 
+        // 3. Upload actor groups
         for actor in &scene.actors {
             let mut gpu_batches = Vec::with_capacity(actor.batches.len());
             for batch in &actor.batches {
@@ -484,6 +625,7 @@ impl Renderer {
                     double_sided: batch.double_sided,
                     unlit: batch.unlit,
                     aabb: batch.aabb,
+                    max_draw_dist: batch.max_draw_dist,
                 });
             }
             if !gpu_batches.is_empty() {
@@ -496,9 +638,356 @@ impl Renderer {
             }
         }
 
+        // 4. Upload loose pickable world items
+        for item in &scene.world_items {
+            let mut gpu_batches = Vec::with_capacity(item.batches.len());
+            for batch in &item.batches {
+                if batch.indices.is_empty() || batch.vertices.is_empty() {
+                    continue;
+                }
+                let texture = match batch.texture_path.as_deref() {
+                    Some(path) => self.get_or_upload_texture(path, vfs, max_tex, compact_tex),
+                    None => self.white_tex,
+                };
+                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
+                    + batch.indices.len() * size_of::<u32>();
+                gpu_batches.push(GpuBatch {
+                    vao,
+                    vbo,
+                    ebo,
+                    index_count: batch.indices.len() as GLsizei,
+                    texture,
+                    alpha_mode: batch.alpha_mode,
+                    double_sided: batch.double_sided,
+                    unlit: batch.unlit,
+                    aabb: batch.aabb,
+                    max_draw_dist: batch.max_draw_dist,
+                });
+            }
+            if !gpu_batches.is_empty() {
+                self.world_items.push(GpuWorldItem {
+                    form_id: item.form_id,
+                    aabb: item.aabb,
+                    batches: gpu_batches,
+                });
+            }
+        }
+
         if let Some(wp) = scene.water {
             self.water = Some(upload_water_plane(&self.gl, wp));
         }
+
+        // Evict stale textures only if persistent cache exceeds 96 MiB budget
+        self.evict_stale_textures_if_needed(cur_gen);
+        self.recompute_texture_stats();
+    }
+
+    /// Load or clear the equipped first-person weapon viewmodel NIF.
+    pub fn set_viewmodel_weapon(
+        &mut self,
+        vfs: &Vfs,
+        model_path: Option<&str>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        if let Some(cur) = &self.viewmodel {
+            if model_path == Some(cur.model_path.as_str()) {
+                return;
+            }
+        }
+        // Clear previous viewmodel GPU buffers
+        if let Some(old) = self.viewmodel.take() {
+            unsafe {
+                for b in &old.batches {
+                    delete_gpu_batch(&self.gl, b);
+                }
+            }
+        }
+        let Some(path) = model_path else {
+            return;
+        };
+        let Ok(bytes) = vfs.read(path) else {
+            return;
+        };
+        // Weapon NIFs prefix animated gun parts (slide `##nmBar`, trigger, hammer, bolt, clip) with `##`,
+        // so disable actor gore-cap filtering here to preserve the complete firearm geometry!
+        let Ok(nif) = parse_nif_with_skeleton(
+            &bytes,
+            None,
+            NifLoadOptions {
+                skip_gore_caps: false,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+
+        let mut vm_batches = Vec::new();
+        let mut aabb = Aabb::EMPTY;
+        for mesh in &nif.meshes {
+            if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+            // Skip invisible trigger/muzzle/projectile helper nodes if any
+            let nlow = mesh.node_name.to_ascii_lowercase();
+            if nlow.contains("projectile") || nlow.contains("muzzle") || nlow.contains("shell") {
+                continue;
+            }
+            let texture = match mesh.diffuse_texture.as_deref() {
+                Some(tp) => self.get_or_upload_texture(tp, vfs, max_tex, compact_tex),
+                None => self.white_tex,
+            };
+            let alpha_mode = match mesh.alpha_mode {
+                NifAlphaMode::Opaque => AlphaMode::Opaque,
+                NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                NifAlphaMode::Additive => AlphaMode::Additive,
+            };
+            let mut verts = Vec::with_capacity(mesh.positions.len());
+            let mut sub_aabb = Aabb::EMPTY;
+            for i in 0..mesh.positions.len() {
+                let p = mesh.positions[i];
+                aabb.expand(p);
+                sub_aabb.expand(p);
+                verts.push(Vertex {
+                    pos: p.to_array(),
+                    normal: mesh.normals[i].to_array(),
+                    uv: mesh.uvs[i].to_array(),
+                    color: mesh.colors[i],
+                });
+            }
+            let (vao, vbo, ebo) = upload_mesh(&self.gl, &verts, &mesh.indices);
+            vm_batches.push(GpuBatch {
+                vao,
+                vbo,
+                ebo,
+                index_count: mesh.indices.len() as GLsizei,
+                texture,
+                alpha_mode,
+                double_sided: mesh.double_sided,
+                unlit: mesh.unlit,
+                aabb: sub_aabb,
+                max_draw_dist: 0.0,
+            });
+        }
+
+        if vm_batches.is_empty() || !aabb.is_valid() {
+            return;
+        }
+
+        let ext = aabb.max.sub(aabb.min);
+        let max_dim = ext.x.max(ext.y).max(ext.z).max(1.0);
+        // Normalize weapon length so pistols (~20u) and rifles (~68u) frame comfortably in first-person view.
+        let desired_len = if max_dim > 30.0 { 24.0 } else { 13.5 };
+        let norm_scale = (desired_len / max_dim).clamp(0.30, 1.25);
+
+        // Fallout: New Vegas firearm NIFs are modeled side-on: +X = barrel forward, +Y = up (grip->sights), +Z = thickness.
+        // Map (+X, +Y, +Z) -> camera (+Y forward, +Z up, +X right), a proper rotation with det = +1.
+        let align_rot = if ext.x >= ext.y && ext.x >= ext.z {
+            Mat3::from_rows([
+                0.0, 0.0, 1.0, //
+                1.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, //
+            ])
+        } else if ext.z > ext.x && ext.z > ext.y {
+            Mat3::from_axis_angle(Vec3::X, (-24.0_f32).to_radians())
+        } else {
+            Mat3::IDENTITY
+        };
+
+        self.viewmodel = Some(GpuViewmodel {
+            model_path: path.to_string(),
+            batches: vm_batches,
+            local_center: aabb.center(),
+            norm_scale,
+            align_rot,
+        });
+        self.recompute_texture_stats();
+    }
+
+    /// Render a single crisp Fallout loading splash frame immediately before blocking on cell load.
+    pub fn render_loading_screen(&self, width: i32, height: i32, message: &str) {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.ClearColor)(0.05, 0.04, 0.03, 1.0);
+            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+        let state = HudState {
+            overlay: UiOverlay::Loading(message.to_string()),
+            ..Default::default()
+        };
+        self.hud.draw(&self.gl, w, h, &state);
+    }
+
+    fn preload_textures_parallel(
+        &mut self,
+        needed: &HashSet<String>,
+        vfs: &Vfs,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        let cur_gen = self.cache_gen;
+        let mut missing: Vec<String> = Vec::new();
+        for p in needed {
+            if let Some(entry) = self.textures.get_mut(p) {
+                entry.last_used_gen = cur_gen;
+            } else {
+                missing.push(p.clone());
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2)
+            .min(missing.len());
+
+        let decode_one = |path: &str| -> Option<DecodedTexPayload> {
+            let bytes = vfs.read(path).ok()?;
+            let img = decode_dds(&bytes, max_tex).ok()?;
+            let vram_bytes = img.estimated_gpu_bytes(compact_tex, true);
+            if compact_tex && !img.has_alpha {
+                Some(DecodedTexPayload::Rgb565 {
+                    width: img.width,
+                    height: img.height,
+                    pixels: img.to_rgb565(),
+                    vram_bytes,
+                })
+            } else {
+                Some(DecodedTexPayload::Rgba8 {
+                    width: img.width,
+                    height: img.height,
+                    pixels: img.rgba,
+                    vram_bytes,
+                })
+            }
+        };
+
+        let decoded: Vec<(String, Option<DecodedTexPayload>)> = if workers <= 1 || missing.len() < 4
+        {
+            missing
+                .iter()
+                .map(|p| (p.clone(), decode_one(p)))
+                .collect()
+        } else {
+            let chunk_size = missing.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in missing.chunks(chunk_size) {
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| (p.clone(), decode_one(p)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(missing.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            })
+        };
+
+        for (path, payload) in decoded {
+            self.upload_decoded_texture(path, payload);
+        }
+    }
+
+    fn upload_decoded_texture(&mut self, path: String, payload: Option<DecodedTexPayload>) -> GLuint {
+        let cur_gen = self.cache_gen;
+        let Some(data) = payload else {
+            self.textures.insert(
+                path,
+                CachedTexture {
+                    id: self.missing_tex,
+                    bytes: 0,
+                    last_used_gen: cur_gen,
+                    is_rgb565: false,
+                    is_missing: true,
+                },
+            );
+            return self.missing_tex;
+        };
+
+        let mut tex_id = 0;
+        let (vram_bytes, is_rgb565) = unsafe {
+            (self.gl.GenTextures)(1, &mut tex_id);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
+            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+
+            let res = match data {
+                DecodedTexPayload::Rgb565 {
+                    width,
+                    height,
+                    pixels,
+                    vram_bytes,
+                } => {
+                    #[cfg(target_os = "macos")]
+                    let internal_fmt = GL_RGB as GLint;
+                    #[cfg(not(target_os = "macos"))]
+                    let internal_fmt = GL_RGB565 as GLint;
+                    (self.gl.TexImage2D)(
+                        GL_TEXTURE_2D,
+                        0,
+                        internal_fmt,
+                        width as GLsizei,
+                        height as GLsizei,
+                        0,
+                        GL_RGB,
+                        GL_UNSIGNED_SHORT_5_6_5,
+                        pixels.as_ptr() as *const c_void,
+                    );
+                    (vram_bytes, true)
+                }
+                DecodedTexPayload::Rgba8 {
+                    width,
+                    height,
+                    pixels,
+                    vram_bytes,
+                } => {
+                    (self.gl.TexImage2D)(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA8 as GLint,
+                        width as GLsizei,
+                        height as GLsizei,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        pixels.as_ptr() as *const c_void,
+                    );
+                    (vram_bytes, false)
+                }
+            };
+
+            (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            res
+        };
+
+        self.textures.insert(
+            path,
+            CachedTexture {
+                id: tex_id,
+                bytes: vram_bytes,
+                last_used_gen: cur_gen,
+                is_rgb565,
+                is_missing: false,
+            },
+        );
+        tex_id
     }
 
     fn get_or_upload_texture(
@@ -508,84 +997,249 @@ impl Renderer {
         max_tex: u32,
         compact_tex: bool,
     ) -> GLuint {
-        if let Some(&tex) = self.textures.get(path) {
-            return tex;
+        let cur_gen = self.cache_gen;
+        if let Some(entry) = self.textures.get_mut(path) {
+            entry.last_used_gen = cur_gen;
+            return entry.id;
         }
 
-        let decoded = vfs
+        let payload = vfs
             .read(path)
             .ok()
-            .and_then(|bytes| decode_dds(&bytes, max_tex).ok());
+            .and_then(|bytes| decode_dds(&bytes, max_tex).ok())
+            .map(|img| {
+                let vram_bytes = img.estimated_gpu_bytes(compact_tex, true);
+                if compact_tex && !img.has_alpha {
+                    DecodedTexPayload::Rgb565 {
+                        width: img.width,
+                        height: img.height,
+                        pixels: img.to_rgb565(),
+                        vram_bytes,
+                    }
+                } else {
+                    DecodedTexPayload::Rgba8 {
+                        width: img.width,
+                        height: img.height,
+                        pixels: img.rgba,
+                        vram_bytes,
+                    }
+                }
+            });
+        self.upload_decoded_texture(path.to_string(), payload)
+    }
 
-        let Some(img) = decoded else {
-            self.mem_stats.missing_textures += 1;
-            self.textures.insert(path.to_string(), self.missing_tex);
-            return self.missing_tex;
-        };
-
-        let mut tex_id = 0;
-        unsafe {
-            (self.gl.GenTextures)(1, &mut tex_id);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
-            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
-
-            let use_rgb565 = compact_tex && !img.has_alpha;
-            if use_rgb565 {
-                let packed = img.to_rgb565();
-                #[cfg(target_os = "macos")]
-                let internal_fmt = GL_RGB as GLint;
-                #[cfg(not(target_os = "macos"))]
-                let internal_fmt = GL_RGB565 as GLint;
-
-                (self.gl.TexImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    internal_fmt,
-                    img.width as GLsizei,
-                    img.height as GLsizei,
-                    0,
-                    GL_RGB,
-                    GL_UNSIGNED_SHORT_5_6_5,
-                    packed.as_ptr() as *const c_void,
-                );
-                self.mem_stats.compact_rgb565_count += 1;
-            } else {
-                (self.gl.TexImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA8 as GLint,
-                    img.width as GLsizei,
-                    img.height as GLsizei,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    img.rgba.as_ptr() as *const c_void,
-                );
-                self.mem_stats.rgba8_count += 1;
-            }
-
-            (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    fn evict_stale_textures_if_needed(&mut self, cur_gen: u64) {
+        let mut total_bytes: usize = self.textures.values().map(|t| t.bytes).sum();
+        if total_bytes <= MAX_TEXTURE_CACHE_BYTES {
+            return;
         }
+        let mut candidates: Vec<(u64, String)> = self
+            .textures
+            .iter()
+            .filter(|(_, t)| t.last_used_gen < cur_gen && !t.is_missing)
+            .map(|(k, t)| (t.last_used_gen, k.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(g, _)| *g);
+        for (_, key) in candidates {
+            if total_bytes <= (MAX_TEXTURE_CACHE_BYTES * 3) / 4 {
+                break;
+            }
+            if let Some(removed) = self.textures.remove(&key) {
+                total_bytes = total_bytes.saturating_sub(removed.bytes);
+                if !removed.is_missing && removed.id != self.missing_tex {
+                    unsafe {
+                        (self.gl.DeleteTextures)(1, &removed.id);
+                    }
+                }
+            }
+        }
+    }
 
-        self.mem_stats.texture_count += 1;
-        self.mem_stats.texture_vram_bytes += img.estimated_gpu_bytes(compact_tex, true);
-        self.textures.insert(path.to_string(), tex_id);
-        tex_id
+    fn recompute_texture_stats(&mut self) {
+        let mut count = 0usize;
+        let mut rgb565 = 0usize;
+        let mut rgba8 = 0usize;
+        let mut missing = 0usize;
+        let mut bytes = 0usize;
+        for t in self.textures.values() {
+            if t.is_missing {
+                missing += 1;
+            } else {
+                count += 1;
+                bytes += t.bytes;
+                if t.is_rgb565 {
+                    rgb565 += 1;
+                } else {
+                    rgba8 += 1;
+                }
+            }
+        }
+        self.mem_stats.texture_count = count;
+        self.mem_stats.compact_rgb565_count = rgb565;
+        self.mem_stats.rgba8_count = rgba8;
+        self.mem_stats.missing_textures = missing;
+        self.mem_stats.texture_vram_bytes = bytes;
+    }
+
+    fn ensure_scale_target(&mut self, w: i32, h: i32) -> Option<GLuint> {
+        if let Some(st) = &self.scale_target {
+            if st.width == w && st.height == h {
+                return Some(st.fbo);
+            }
+        }
+        self.destroy_scale_target();
+
+        let mut fbo = 0;
+        let mut color_tex = 0;
+        let mut depth_rb = 0;
+        unsafe {
+            (self.gl.GenFramebuffers)(1, &mut fbo);
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
+
+            (self.gl.GenTextures)(1, &mut color_tex);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, color_tex);
+            (self.gl.TexImage2D)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8 as GLint,
+                w,
+                h,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (self.gl.FramebufferTexture2D)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                color_tex,
+                0,
+            );
+
+            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
+            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
+            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            (self.gl.FramebufferRenderbuffer)(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_RENDERBUFFER,
+                depth_rb,
+            );
+
+            let ok = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            if !ok {
+                (self.gl.DeleteRenderbuffers)(1, &depth_rb);
+                (self.gl.DeleteTextures)(1, &color_tex);
+                (self.gl.DeleteFramebuffers)(1, &fbo);
+                return None;
+            }
+        }
+        self.scale_target = Some(ScaleTarget {
+            fbo,
+            color_tex,
+            depth_rb,
+            width: w,
+            height: h,
+        });
+        Some(fbo)
+    }
+
+    fn destroy_scale_target(&mut self) {
+        if let Some(st) = self.scale_target.take() {
+            unsafe {
+                (self.gl.DeleteRenderbuffers)(1, &st.depth_rb);
+                (self.gl.DeleteTextures)(1, &st.color_tex);
+                (self.gl.DeleteFramebuffers)(1, &st.fbo);
+            }
+        }
     }
 
     pub fn render(
-        &self,
+        &mut self,
         camera: &Camera,
         width: i32,
         height: i32,
-        time_sec: f32,
-        hour: f32,
-        hud: Option<&HudState>,
+        params: &RenderParams<'_>,
     ) -> FrameStats {
+        self.render_into_fbo(0, camera, width, height, params)
+    }
+
+    fn render_into_fbo(
+        &mut self,
+        dest_fbo: GLuint,
+        camera: &Camera,
+        width: i32,
+        height: i32,
+        params: &RenderParams<'_>,
+    ) -> FrameStats {
+        let out_w = width.max(1);
+        let out_h = height.max(1);
+        let scale = params.render_scale.clamp(0.5, 1.0);
+        let use_scaled_fbo = scale < 0.995;
+
+        let (world_fbo, world_w, world_h) = if use_scaled_fbo {
+            let sw = ((out_w as f32 * scale).round() as i32).max(64);
+            let sh = ((out_h as f32 * scale).round() as i32).max(64);
+            if let Some(sfbo) = self.ensure_scale_target(sw, sh) {
+                (sfbo, sw, sh)
+            } else {
+                (dest_fbo, out_w, out_h)
+            }
+        } else {
+            (dest_fbo, out_w, out_h)
+        };
+
+        let mut stats = self.render_world_pass(world_fbo, camera, world_w, world_h, params);
+
+        unsafe {
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, dest_fbo);
+            (self.gl.Viewport)(0, 0, out_w, out_h);
+
+            // If 3D world rendered into an internal scaled FBO, blit it cleanly with bilinear upscaling.
+            if world_fbo != dest_fbo {
+                if let Some(st) = &self.scale_target {
+                    (self.gl.Disable)(GL_DEPTH_TEST);
+                    (self.gl.DepthMask)(GL_FALSE);
+                    (self.gl.Disable)(GL_CULL_FACE);
+                    (self.gl.Disable)(GL_BLEND);
+                    (self.gl.UseProgram)(self.blit_prog.program);
+                    (self.gl.ActiveTexture)(GL_TEXTURE0);
+                    (self.gl.BindTexture)(GL_TEXTURE_2D, st.color_tex);
+                    (self.gl.Uniform1i)(self.blit_prog.u_tex, 0);
+                    (self.gl.BindVertexArray)(self.empty_vao);
+                    (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
+                    (self.gl.DepthMask)(GL_TRUE);
+                    (self.gl.Enable)(GL_DEPTH_TEST);
+                }
+            }
+
+            // Crisp native-resolution 2D HUD & RPG overlays
+            if let Some(hud_state) = params.hud {
+                self.hud.draw(&self.gl, out_w, out_h, hud_state);
+                stats.draw_calls += 1;
+            }
+        }
+
+        stats
+    }
+
+    fn render_world_pass(
+        &self,
+        target_fbo: GLuint,
+        camera: &Camera,
+        width: i32,
+        height: i32,
+        params: &RenderParams<'_>,
+    ) -> FrameStats {
+        let time_sec = params.time_sec;
+        let hour = params.hour;
+        let dist_scale = params.draw_dist_scale;
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         let view = camera.view_matrix();
         let proj = camera.proj_matrix(aspect);
@@ -614,30 +1268,82 @@ impl Renderer {
                 )
             };
 
-        // Pick up to MAX_POINT_LIGHTS nearest/most influential active point lights.
         let mut light_rel_rad = [0.0f32; MAX_POINT_LIGHTS * 4];
         let mut light_col_int = [0.0f32; MAX_POINT_LIGHTS * 4];
-        let active_lights = self.select_active_lights(
+        let mut active_lights = self.select_active_lights(
             camera.pos,
             time_sec,
             &mut light_rel_rad,
             &mut light_col_int,
         );
+        // Inject transient warm muzzle-flash point light when firing!
+        if params.viewmodel.muzzle_flash > 0.02 {
+            let slot = if active_lights < MAX_POINT_LIGHTS {
+                let s = active_lights;
+                active_lights += 1;
+                s
+            } else {
+                MAX_POINT_LIGHTS - 1
+            };
+            let rel = camera.forward().scale(36.0).add(camera.right().scale(8.0));
+            light_rel_rad[slot * 4] = rel.x;
+            light_rel_rad[slot * 4 + 1] = rel.y;
+            light_rel_rad[slot * 4 + 2] = rel.z;
+            light_rel_rad[slot * 4 + 3] = 420.0;
+            light_col_int[slot * 4] = 1.0;
+            light_col_int[slot * 4 + 1] = 0.72;
+            light_col_int[slot * 4 + 2] = 0.30;
+            light_col_int[slot * 4 + 3] = 2.6 * params.viewmodel.muzzle_flash.clamp(0.0, 1.0);
+        }
 
         let mut stats = FrameStats {
             active_point_lights: active_lights,
             ..Default::default()
         };
 
-        // Precompute visible actor model matrices with subtle idle breathing/sway.
-        let visible_actors: Vec<(&GpuActorGroup, Mat4)> = self
+        // Precompute visible actor model matrices using live AI poses (or static idle fallback).
+        let visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = self
             .actors
             .iter()
-            .filter(|a| frustum.intersects_aabb(&a.aabb))
-            .map(|a| (a, actor_idle_model_matrix(a, time_sec)))
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
+                    (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
+                } else {
+                    (actor_idle_model_matrix(a, time_sec), a.aabb)
+                };
+                if frustum.intersects_aabb(&aabb) {
+                    Some((a, model, aabb))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Filter visible un-looted loose world items (distance + frustum culled).
+        let visible_items: Vec<&GpuWorldItem> = self
+            .world_items
+            .iter()
+            .filter(|it| {
+                if params.hidden_refs.contains(&it.form_id) {
+                    return false;
+                }
+                if !frustum.intersects_aabb(&it.aabb) {
+                    stats.culled_batches += 1;
+                    return false;
+                }
+                if let Some(first) = it.batches.first() {
+                    if should_distance_cull(camera.pos, &it.aabb, first.max_draw_dist, dist_scale) {
+                        stats.dist_culled_batches += 1;
+                        return false;
+                    }
+                }
+                true
+            })
             .collect();
 
         unsafe {
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, target_fbo);
             (self.gl.Viewport)(0, 0, width.max(1), height.max(1));
             (self.gl.DepthMask)(GL_TRUE);
             if self.lighting.is_interior {
@@ -720,7 +1426,7 @@ impl Renderer {
             (self.gl.ActiveTexture)(GL_TEXTURE0);
             (self.gl.Enable)(GL_DEPTH_TEST);
 
-            // Pass 1: Opaque world + opaque actors
+            // Pass 1: Opaque world + loose items + opaque actors
             (self.gl.Disable)(GL_BLEND);
             (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
             (self.gl.DepthFunc)(GL_LESS);
@@ -734,9 +1440,20 @@ impl Renderer {
                     stats.culled_batches += 1;
                     continue;
                 }
+                if should_distance_cull(camera.pos, &b.aabb, b.max_draw_dist, dist_scale) {
+                    stats.dist_culled_batches += 1;
+                    continue;
+                }
                 self.draw_batch(b, &mut stats);
             }
-            for (actor, model) in &visible_actors {
+            for item in &visible_items {
+                for b in &item.batches {
+                    if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                        self.draw_batch(b, &mut stats);
+                    }
+                }
+            }
+            for (actor, model, _) in &visible_actors {
                 (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
@@ -771,7 +1488,7 @@ impl Renderer {
             }
             (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
 
-            // Pass 3: Alpha-tested cutouts (foliage, fences, grates, actor hair/beards)
+            // Pass 3: Alpha-tested cutouts (foliage, fences, grates, items, actor hair/beards)
             (self.gl.Disable)(GL_BLEND);
             (self.gl.DepthFunc)(GL_LESS);
             (self.gl.DepthMask)(GL_TRUE);
@@ -783,10 +1500,23 @@ impl Renderer {
                     stats.culled_batches += 1;
                     continue;
                 }
+                if should_distance_cull(camera.pos, &b.aabb, b.max_draw_dist, dist_scale) {
+                    stats.dist_culled_batches += 1;
+                    continue;
+                }
                 (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
                 self.draw_batch(b, &mut stats);
             }
-            for (actor, model) in &visible_actors {
+            for item in &visible_items {
+                for b in &item.batches {
+                    let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
+                        continue;
+                    };
+                    (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
+                    self.draw_batch(b, &mut stats);
+                }
+            }
+            for (actor, model, _) in &visible_actors {
                 (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
@@ -816,7 +1546,6 @@ impl Renderer {
                     fog_color,
                     &mut stats,
                 );
-                // Rebind world program for alpha-blended pass
                 (self.gl.UseProgram)(self.world_prog.program);
             }
 
@@ -830,11 +1559,23 @@ impl Renderer {
                     stats.culled_batches += 1;
                     continue;
                 }
+                if should_distance_cull(camera.pos, &b.aabb, b.max_draw_dist, dist_scale) {
+                    stats.dist_culled_batches += 1;
+                    continue;
+                }
                 let d2 = b.aabb.center().sub(camera.pos).length_sq();
                 blended.push((d2, b, None));
             }
-            for (actor, model) in &visible_actors {
-                let d2 = actor.aabb.center().sub(camera.pos).length_sq();
+            for item in &visible_items {
+                let d2 = item.aabb.center().sub(camera.pos).length_sq();
+                for b in &item.batches {
+                    if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
+                        blended.push((d2, b, None));
+                    }
+                }
+            }
+            for (actor, model, aabb) in &visible_actors {
+                let d2 = aabb.center().sub(camera.pos).length_sq();
                 for b in &actor.batches {
                     if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
                         blended.push((d2, b, Some(*model)));
@@ -857,18 +1598,102 @@ impl Renderer {
                 self.draw_batch(b, &mut stats);
             }
 
+            // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane; hidden behind modal UI)
+            let modal_open = matches!(
+                params.hud.map(|h| &h.overlay),
+                Some(UiOverlay::Dialogue(_) | UiOverlay::PipBoy(_) | UiOverlay::Loot(_) | UiOverlay::Loading(_))
+            );
+            if !modal_open {
+                if let Some(vm) = &self.viewmodel {
+                    self.draw_viewmodel(vm, camera, aspect, params.viewmodel, &mut stats);
+                }
+            }
+
             (self.gl.DepthMask)(GL_TRUE);
             (self.gl.Disable)(GL_BLEND);
             (self.gl.BindVertexArray)(0);
-
-            // Pass 6: Crisp 2D HUD overlay
-            if let Some(hud_state) = hud {
-                self.hud.draw(&self.gl, width, height, hud_state);
-                stats.draw_calls += 1;
-            }
         }
 
         stats
+    }
+
+    unsafe fn draw_viewmodel(
+        &self,
+        vm: &GpuViewmodel,
+        camera: &Camera,
+        aspect: f32,
+        anim: ViewmodelAnim,
+        stats: &mut FrameStats,
+    ) {
+        // CRITICAL: DepthMask MUST be GL_TRUE before glClear(GL_DEPTH_BUFFER_BIT) — otherwise OpenGL masks out the clear!
+        (self.gl.DepthMask)(GL_TRUE);
+        (self.gl.Enable)(GL_DEPTH_TEST);
+        (self.gl.DepthFunc)(GL_LESS);
+        (self.gl.Disable)(GL_BLEND);
+        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
+
+        // Tight near-plane viewmodel projection so weapon never clips into near plane or walls
+        let vm_proj = Mat4::perspective(54.0_f32.to_radians(), aspect, 0.5, 250.0);
+        let vm_vp = vm_proj.mul(&camera.view_matrix());
+
+        let fwd = camera.forward();
+        let right = camera.right();
+        let up = camera.up();
+
+        // Hip vs ADS offset in camera space (right, forward, up)
+        let aim = anim.aim_blend.clamp(0.0, 1.0);
+        let bob_x = (anim.bob_phase).cos() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+        let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+        let recoil = anim.recoil.clamp(0.0, 1.0);
+        let reload = anim.reload_dip.clamp(0.0, 1.0);
+
+        let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x;
+        let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8;
+        let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 + recoil * 0.6;
+
+        let anchor = camera
+            .pos
+            .add(right.scale(off_right))
+            .add(fwd.scale(off_fwd))
+            .add(up.scale(off_up));
+
+        // Camera basis matrix: columns are (right, fwd, up) so weapon +X=right, +Y=forward, +Z=up
+        let cam_basis = Mat3::from_rows([
+            right.x, fwd.x, up.x, //
+            right.y, fwd.y, up.y, //
+            right.z, fwd.z, up.z,
+        ]);
+        // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload tilt
+        let yaw_in = (7.5_f32 * (1.0 - aim)).to_radians();
+        let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0).to_radians();
+        let roll_tilt = (reload * 18.0).to_radians();
+        let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
+            .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
+            .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, roll_tilt));
+
+        let rot = cam_basis.mul_mat3(&local_anim_rot).mul_mat3(&vm.align_rot);
+        let center_offset = rot.mul_vec3(vm.local_center).scale(vm.norm_scale);
+        let model = Mat4::from_transform(&Transform {
+            translation: anchor.sub(center_offset),
+            rotation: rot,
+            scale: vm.norm_scale,
+        });
+
+        (self.gl.UseProgram)(self.world_prog.program);
+        (self.gl.UniformMatrix4fv)(self.world_prog.u_view_proj, 1, GL_FALSE, vm_vp.c.as_ptr());
+        (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
+        (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.0);
+
+        for b in &vm.batches {
+            if matches!(b.alpha_mode, AlphaMode::AlphaTest(t) if t > 0) {
+                if let AlphaMode::AlphaTest(thresh) = b.alpha_mode {
+                    (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
+                }
+            } else {
+                (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.0);
+            }
+            self.draw_batch(b, stats);
+        }
     }
 
     fn select_active_lights(
@@ -1047,17 +1872,14 @@ impl Renderer {
         stats.triangles += (b.index_count as usize) / 3;
     }
 
-    /// Render the scene (including HUD if provided) into an offscreen FBO of exact `(width, height)`
-    /// and write a binary P6 PPM file.
-    #[allow(clippy::too_many_arguments)]
+    /// Render the scene (including viewmodel & HUD if provided) into an offscreen FBO of exact
+    /// `(width, height)` and write a binary P6 PPM file.
     pub fn render_to_ppm<P: AsRef<Path>>(
-        &self,
+        &mut self,
         camera: &Camera,
         width: i32,
         height: i32,
-        time_sec: f32,
-        hour: f32,
-        hud: Option<&HudState>,
+        params: &RenderParams<'_>,
         out_path: P,
     ) -> Result<FrameStats, String> {
         let w = width.max(1);
@@ -1102,8 +1924,9 @@ impl Renderer {
                 return Err(format!("offscreen FBO incomplete: 0x{status:x}"));
             }
 
-            stats = self.render(camera, w, h, time_sec, hour, hud);
+            stats = self.render_into_fbo(fbo, camera, w, h, params);
 
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
             (self.gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
             (self.gl.ReadPixels)(
                 0,
@@ -1143,6 +1966,21 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.clear_scene();
+        self.destroy_scale_target();
+        if let Some(vm) = self.viewmodel.take() {
+            unsafe {
+                for b in &vm.batches {
+                    delete_gpu_batch(&self.gl, b);
+                }
+            }
+        }
+        unsafe {
+            for (_, tex) in self.textures.drain() {
+                if !tex.is_missing && tex.id != self.missing_tex {
+                    (self.gl.DeleteTextures)(1, &tex.id);
+                }
+            }
+        }
         self.hud.destroy(&self.gl);
         unsafe {
             (self.gl.DeleteTextures)(1, &self.white_tex);
@@ -1151,8 +1989,34 @@ impl Drop for Renderer {
             (self.gl.DeleteProgram)(self.world_prog.program);
             (self.gl.DeleteProgram)(self.sky_prog.program);
             (self.gl.DeleteProgram)(self.water_prog.program);
+            (self.gl.DeleteProgram)(self.blit_prog.program);
         }
     }
+}
+
+fn actor_pose_model_matrix(
+    actor: &GpuActorGroup,
+    pose: &ActorRenderPose,
+    time_sec: f32,
+) -> Mat4 {
+    let (sway, breathe) = if pose.alive {
+        (
+            (time_sec * 0.85 + actor.phase).sin() * 2.2_f32.to_radians(),
+            (time_sec * 1.75 + actor.phase).sin() * 0.50,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let rot = Mat3::from_refr_euler(pose.death_pitch, 0.0, pose.yaw_rad + sway);
+    Mat4::from_transform(&Transform {
+        translation: Vec3::new(
+            pose.translation.x,
+            pose.translation.y,
+            pose.translation.z + breathe,
+        ),
+        rotation: rot,
+        scale: actor.transform.scale,
+    })
 }
 
 fn actor_idle_model_matrix(actor: &GpuActorGroup, time_sec: f32) -> Mat4 {
@@ -1296,5 +2160,21 @@ mod tests {
         // Night enables starfield & moon
         assert!(night.night_factor > 0.9);
         assert_eq!(MojaveEnvironment::format_clock(15.5), "15:30");
+    }
+
+    #[test]
+    fn distance_culling_respects_unlimited_and_scaled_thresholds() {
+        let aabb = Aabb {
+            min: Vec3::new(2400.0, -20.0, -20.0),
+            max: Vec3::new(2440.0, 20.0, 20.0),
+        };
+        let cam = Vec3::ZERO;
+        // Unlimited (0.0) never culls
+        assert!(!should_distance_cull(cam, &aabb, 0.0, 1.0));
+        // Small clutter threshold (1800u) culls at 2400u
+        assert!(should_distance_cull(cam, &aabb, 1800.0, 1.0));
+        // Medium prop threshold (4800u) keeps visible at 2400u, culls when scaled to 0.4
+        assert!(!should_distance_cull(cam, &aabb, 4800.0, 1.0));
+        assert!(should_distance_cull(cam, &aabb, 4800.0, 0.4));
     }
 }

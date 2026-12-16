@@ -1,5 +1,7 @@
 pub mod actors;
 pub mod physics;
+pub mod rpg;
+pub mod save;
 pub mod scene;
 pub mod terrain;
 
@@ -34,4 +36,6 @@ pub struct MeshBatch {
     pub unlit: bool,
     pub layer: i16,
     pub aabb: Aabb,
+    /// Maximum distance (world units) from camera at which this batch draws; `0.0` means unlimited.
+    pub max_draw_dist: f32,
 }
