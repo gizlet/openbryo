@@ -1,3 +1,5 @@
+pub mod actors;
+pub mod physics;
 pub mod scene;
 pub mod terrain;
 
@@ -19,6 +21,7 @@ pub enum AlphaMode {
     TerrainSplat,
     AlphaTest(u8),
     AlphaBlend,
+    Additive,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +31,7 @@ pub struct MeshBatch {
     pub texture_path: Option<String>,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
+    pub unlit: bool,
     pub layer: i16,
     pub aabb: Aabb,
 }

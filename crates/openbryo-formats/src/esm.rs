@@ -32,8 +32,127 @@ pub struct BaseObject {
     pub form_id: u32,
     pub sig: [u8; 4],
     pub edid: String,
+    pub full_name: String,
     pub model: Option<String>,
     pub alt_textures: Vec<AltTexture>,
+    pub open_sound_id: Option<u32>,
+    pub close_sound_id: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SoundRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// Normalized VFS path or directory prefix under `sound\...`.
+    pub filename: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LightRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub radius: f32,
+    pub color: [f32; 3],
+    pub flags: u32,
+    pub falloff: f32,
+    pub fade: f32,
+}
+
+impl LightRecord {
+    pub fn is_off_by_default(&self) -> bool {
+        (self.flags & 0x0020) != 0
+    }
+
+    pub fn is_flicker(&self) -> bool {
+        (self.flags & (0x0008 | 0x0040 | 0x0080)) != 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NpcRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub is_female: bool,
+    pub race_id: Option<u32>,
+    pub template_id: Option<u32>,
+    pub hair_id: Option<u32>,
+    pub hair_color: Option<[u8; 3]>,
+    pub eyes_id: Option<u32>,
+    pub head_parts: Vec<u32>,
+    pub skeleton_model: Option<String>,
+    pub inventory: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreaRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub skeleton_model: Option<String>,
+    pub model_parts: Vec<String>,
+    pub template_id: Option<u32>,
+    pub base_scale: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RaceGenderParts {
+    pub head_model: Option<String>,
+    pub head_tex: Option<String>,
+    pub eye_left_model: Option<String>,
+    pub eye_right_model: Option<String>,
+    pub upper_body_model: Option<String>,
+    pub upper_body_tex: Option<String>,
+    pub left_hand_model: Option<String>,
+    pub right_hand_model: Option<String>,
+    pub hand_tex: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RaceRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub male: RaceGenderParts,
+    pub female: RaceGenderParts,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArmorRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub biped_flags: u32,
+    pub male_model: Option<String>,
+    pub female_model: Option<String>,
+    pub male_alt_textures: Vec<AltTexture>,
+    pub female_alt_textures: Vec<AltTexture>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HairRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub texture: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeadPartRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EyesRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub texture: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeveledItemRecord {
+    pub form_id: u32,
+    pub entries: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +201,10 @@ pub struct ByteSpan {
 pub struct CellMeta {
     pub form_id: u32,
     pub edid: String,
+    pub full_name: String,
     pub is_interior: bool,
+    pub flags: u8,
+    pub water_height: Option<f32>,
     pub grid: Option<(i32, i32)>,
     pub lighting: Option<CellLighting>,
     pub world_form_id: Option<u32>,
@@ -93,9 +215,24 @@ pub struct CellMeta {
 pub struct WorldMeta {
     pub form_id: u32,
     pub edid: String,
+    pub full_name: String,
     pub persistent_grup: Option<ByteSpan>,
     pub cells: Vec<CellMeta>,
     pub grid_index: HashMap<(i32, i32), usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoorTeleport {
+    pub dest_door_ref_id: u32,
+    pub dest_pos: [f32; 3],
+    pub dest_rot: [f32; 3],
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorOwner {
+    Interior { cell_idx: usize },
+    World { world_idx: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +244,18 @@ pub struct PlacedRef {
     pub rot: [f32; 3],
     pub scale: f32,
     pub is_map_marker: bool,
+    pub xtel: Option<DoorTeleport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlacedActor {
+    pub form_id: u32,
+    pub is_creature: bool,
+    pub edid: String,
+    pub base_id: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +285,7 @@ pub struct LandData {
 #[derive(Clone, Debug, Default)]
 pub struct CellContents {
     pub refrs: Vec<PlacedRef>,
+    pub actors: Vec<PlacedActor>,
     pub land: Option<LandData>,
 }
 
@@ -143,6 +293,16 @@ pub struct CellContents {
 pub struct EsmIndex {
     path: PathBuf,
     pub base_objects: HashMap<u32, BaseObject>,
+    pub sounds: HashMap<u32, SoundRecord>,
+    pub lights: HashMap<u32, LightRecord>,
+    pub npcs: HashMap<u32, NpcRecord>,
+    pub creatures: HashMap<u32, CreaRecord>,
+    pub races: HashMap<u32, RaceRecord>,
+    pub armors: HashMap<u32, ArmorRecord>,
+    pub hairs: HashMap<u32, HairRecord>,
+    pub head_parts: HashMap<u32, HeadPartRecord>,
+    pub eyes: HashMap<u32, EyesRecord>,
+    pub leveled_items: HashMap<u32, LeveledItemRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -156,6 +316,16 @@ impl EsmIndex {
         let file_len = file.metadata()?.len();
 
         let mut base_objects = HashMap::new();
+        let mut sounds = HashMap::new();
+        let mut lights = HashMap::new();
+        let mut npcs = HashMap::new();
+        let mut creatures = HashMap::new();
+        let mut races = HashMap::new();
+        let mut armors = HashMap::new();
+        let mut hairs = HashMap::new();
+        let mut head_parts = HashMap::new();
+        let mut eyes = HashMap::new();
+        let mut leveled_items = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -180,6 +350,38 @@ impl EsmIndex {
                 if BASE_OBJECT_TYPES.contains(&label) {
                     let data = read_span(&mut file, pos + 24, group_size - 24)?;
                     parse_base_objects_buf(&data, &mut base_objects)?;
+                    if &label == b"LIGH" {
+                        parse_lights_buf(&data, &mut lights)?;
+                    } else if &label == b"ARMO" {
+                        parse_armors_buf(&data, &mut armors)?;
+                    }
+                } else if &label == b"ARMA" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_armors_buf(&data, &mut armors)?;
+                } else if &label == b"SOUN" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_sounds_buf(&data, &mut sounds)?;
+                } else if &label == b"NPC_" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_npcs_buf(&data, &mut npcs)?;
+                } else if &label == b"CREA" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_creatures_buf(&data, &mut creatures)?;
+                } else if &label == b"RACE" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_races_buf(&data, &mut races)?;
+                } else if &label == b"HAIR" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_hairs_buf(&data, &mut hairs)?;
+                } else if &label == b"HDPT" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_head_parts_buf(&data, &mut head_parts)?;
+                } else if &label == b"EYES" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_eyes_buf(&data, &mut eyes)?;
+                } else if &label == b"LVLI" {
+                    let data = read_span(&mut file, pos + 24, group_size - 24)?;
+                    parse_leveled_items_buf(&data, &mut leveled_items)?;
                 } else if &label == b"TXST" {
                     let data = read_span(&mut file, pos + 24, group_size - 24)?;
                     parse_txst_buf(&data, &mut texture_sets)?;
@@ -211,6 +413,16 @@ impl EsmIndex {
         Ok(Self {
             path,
             base_objects,
+            sounds,
+            lights,
+            npcs,
+            creatures,
+            races,
+            armors,
+            hairs,
+            head_parts,
+            eyes,
+            leveled_items,
             texture_sets,
             land_textures,
             interior_cells,
@@ -300,6 +512,25 @@ impl EsmIndex {
         Ok(out)
     }
 
+    /// Load persistent `REFR`s and `ACHR`/`ACRE` actors for a worldspace within XY bounds.
+    pub fn load_persistent_in_bounds(
+        &self,
+        world: &WorldMeta,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    ) -> Result<CellContents> {
+        let Some(span) = world.persistent_grup else {
+            return Ok(CellContents::default());
+        };
+        let mut file = File::open(&self.path)?;
+        let buf = read_span(&mut file, span.offset, span.len)?;
+        let mut out = CellContents::default();
+        parse_cell_children_buf(&buf, &mut out, Some((min_x, max_x, min_y, max_y)))?;
+        Ok(out)
+    }
+
     /// Load persistent `REFR`s for a worldspace whose `(x, y)` falls within `[min_x, max_x] x [min_y, max_y]`.
     pub fn load_persistent_refrs_in_bounds(
         &self,
@@ -309,14 +540,85 @@ impl EsmIndex {
         min_y: f32,
         max_y: f32,
     ) -> Result<Vec<PlacedRef>> {
-        let Some(span) = world.persistent_grup else {
-            return Ok(Vec::new());
+        Ok(self
+            .load_persistent_in_bounds(world, min_x, max_x, min_y, max_y)?
+            .refrs)
+    }
+
+    /// Resolve a set of destination door `REFR` FormIDs to their owning interior cell or worldspace.
+    /// Uses fast header-only scans (no decompression/subrecord parsing) and exits early once all IDs are found.
+    pub fn resolve_door_owners(&self, door_ref_ids: &[u32]) -> HashMap<u32, DoorOwner> {
+        let mut found = HashMap::new();
+        if door_ref_ids.is_empty() {
+            return found;
+        }
+        let mut remaining: std::collections::HashSet<u32> = door_ref_ids.iter().copied().collect();
+        let Ok(mut file) = File::open(&self.path) else {
+            return found;
         };
-        let mut file = File::open(&self.path)?;
-        let buf = read_span(&mut file, span.offset, span.len)?;
-        let mut out = CellContents::default();
-        parse_cell_children_buf(&buf, &mut out, Some((min_x, max_x, min_y, max_y)))?;
-        Ok(out.refrs)
+
+        // 1. Check worldspace persistent groups first (almost all exterior doors live here).
+        for (world_idx, world) in self.worlds.iter().enumerate() {
+            if remaining.is_empty() {
+                return found;
+            }
+            if let Some(span) = world.persistent_grup {
+                scan_span_for_ref_ids(
+                    &mut file,
+                    span,
+                    DoorOwner::World { world_idx },
+                    &mut remaining,
+                    &mut found,
+                );
+            }
+        }
+
+        // 2. Check interior cells.
+        for (cell_idx, cell) in self.interior_cells.iter().enumerate() {
+            if remaining.is_empty() {
+                return found;
+            }
+            if let Some(span) = cell.child_grup {
+                scan_span_for_ref_ids(
+                    &mut file,
+                    span,
+                    DoorOwner::Interior { cell_idx },
+                    &mut remaining,
+                    &mut found,
+                );
+            }
+        }
+
+        // 3. Fallback: non-persistent exterior cell children (rare).
+        if !remaining.is_empty() {
+            for (world_idx, world) in self.worlds.iter().enumerate() {
+                for cell in &world.cells {
+                    if remaining.is_empty() {
+                        return found;
+                    }
+                    if let Some(span) = cell.child_grup {
+                        scan_span_for_ref_ids(
+                            &mut file,
+                            span,
+                            DoorOwner::World { world_idx },
+                            &mut remaining,
+                            &mut found,
+                        );
+                    }
+                }
+            }
+        }
+
+        found
+    }
+}
+
+pub fn ensure_sound_prefix(raw: &str) -> String {
+    let norm = normalize_vfs_path(raw);
+    if norm.starts_with("sound\\") {
+        norm
+    } else {
+        format!("sound\\{norm}")
     }
 }
 
@@ -471,14 +773,18 @@ fn index_wrld_group(
                 let raw = read_span(file, pos + 24, data_size)?;
                 let body = maybe_decompress(flags, &raw)?;
                 let mut edid = String::new();
+                let mut full_name = String::new();
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-                    if &sub_sig == b"EDID" {
-                        edid = read_cstr(sub_data);
+                    match &sub_sig {
+                        b"EDID" => edid = read_cstr(sub_data),
+                        b"FULL" => full_name = read_cstr(sub_data),
+                        _ => {}
                     }
                 }
                 out_worlds.push(WorldMeta {
                     form_id,
                     edid,
+                    full_name,
                     persistent_grup: None,
                     cells: Vec::new(),
                     grid_index: HashMap::new(),
@@ -492,15 +798,26 @@ fn index_wrld_group(
 
 fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> CellMeta {
     let mut edid = String::new();
+    let mut full_name = String::new();
     let mut is_interior = world_form_id.is_none();
+    let mut flags = if is_interior { 0x01u8 } else { 0u8 };
+    let mut raw_water: Option<f32> = None;
     let mut grid = None;
     let mut lighting = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
             b"EDID" => edid = read_cstr(data),
+            b"FULL" => full_name = read_cstr(data),
             b"DATA" if !data.is_empty() => {
-                is_interior = (data[0] & 0x01) != 0;
+                flags = data[0];
+                is_interior = (flags & 0x01) != 0;
+            }
+            b"XCLW" if data.len() >= 4 => {
+                let h = f32_le(&data[0..4]);
+                if h.is_finite() && h.abs() < 1e9 && h > -1e9 {
+                    raw_water = Some(h);
+                }
             }
             b"XCLC" if data.len() >= 8 => {
                 let gx = i32_le(&data[0..4]);
@@ -537,10 +854,19 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         }
     }
 
+    let water_height = if (flags & 0x02) != 0 {
+        raw_water
+    } else {
+        None
+    };
+
     CellMeta {
         form_id,
         edid,
+        full_name,
         is_interior,
+        flags,
+        water_height,
         grid,
         lighting,
         world_form_id,
@@ -569,11 +895,15 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
         if (flags & REC_FLAG_DELETED) == 0 {
             let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
             let mut edid = String::new();
+            let mut full_name = String::new();
             let mut model = None;
             let mut alt_textures = Vec::new();
+            let mut open_sound_id = None;
+            let mut close_sound_id = None;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
+                    b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
                     b"MODL" if model.is_none() => {
                         let m = read_cstr(sub_data);
                         if !m.is_empty() {
@@ -582,6 +912,18 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                     }
                     b"MODS" => {
                         parse_mods_subrecord(sub_data, &mut alt_textures);
+                    }
+                    b"SNAM" if &sig == b"DOOR" && sub_data.len() >= 4 => {
+                        let id = u32_le(&sub_data[0..4]);
+                        if id != 0 {
+                            open_sound_id = Some(id);
+                        }
+                    }
+                    b"ANAM" if &sig == b"DOOR" && sub_data.len() >= 4 => {
+                        let id = u32_le(&sub_data[0..4]);
+                        if id != 0 {
+                            close_sound_id = Some(id);
+                        }
                     }
                     _ => {}
                 }
@@ -592,14 +934,600 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                     form_id,
                     sig,
                     edid,
+                    full_name,
                     model,
                     alt_textures,
+                    open_sound_id,
+                    close_sound_id,
                 },
             );
         }
         pos += 24 + size;
     }
     Ok(())
+}
+
+fn parse_sounds_buf(buf: &[u8], out: &mut HashMap<u32, SoundRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"SOUN" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut filename = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FNAM" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        filename = ensure_sound_prefix(&s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !filename.is_empty() {
+            out.insert(
+                form_id,
+                SoundRecord {
+                    form_id,
+                    edid,
+                    filename,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
+fn parse_lights_buf(buf: &[u8], out: &mut HashMap<u32, LightRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"LIGH" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut radius = 0.0f32;
+        let mut color = [1.0f32, 0.9, 0.75];
+        let mut lflags = 0u32;
+        let mut falloff = 1.0f32;
+        let mut fade = 1.0f32;
+        let mut has_data = false;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 16 => {
+                    has_data = true;
+                    radius = u32_le(&sub_data[4..8]) as f32;
+                    color = [
+                        sub_data[8] as f32 / 255.0,
+                        sub_data[9] as f32 / 255.0,
+                        sub_data[10] as f32 / 255.0,
+                    ];
+                    lflags = u32_le(&sub_data[12..16]);
+                    if sub_data.len() >= 20 {
+                        let f = f32_le(&sub_data[16..20]);
+                        if f.is_finite() && f > 0.0 {
+                            falloff = f;
+                        }
+                    }
+                }
+                b"FNAM" if sub_data.len() >= 4 => {
+                    let f = f32_le(&sub_data[0..4]);
+                    if f.is_finite() && f > 0.0 {
+                        fade = f;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_data {
+            out.insert(
+                form_id,
+                LightRecord {
+                    form_id,
+                    edid,
+                    radius,
+                    color,
+                    flags: lflags,
+                    falloff,
+                    fade,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
+fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"NPC_" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut is_female = false;
+        let mut race_id = None;
+        let mut template_id = None;
+        let mut hair_id = None;
+        let mut hair_color = None;
+        let mut eyes_id = None;
+        let mut head_parts = Vec::new();
+        let mut skeleton_model = None;
+        let mut inventory = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"ACBS" if sub_data.len() >= 4 => {
+                    is_female = (u32_le(&sub_data[0..4]) & 0x0001) != 0;
+                }
+                b"RNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        race_id = Some(id);
+                    }
+                }
+                b"TPLT" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        template_id = Some(id);
+                    }
+                }
+                b"HNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        hair_id = Some(id);
+                    }
+                }
+                b"HCLR" if sub_data.len() >= 3 => {
+                    hair_color = Some([sub_data[0], sub_data[1], sub_data[2]]);
+                }
+                b"ENAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        eyes_id = Some(id);
+                    }
+                }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        head_parts.push(id);
+                    }
+                }
+                b"MODL" if skeleton_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        skeleton_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"CNTO" if sub_data.len() >= 4 => {
+                    let item_id = u32_le(&sub_data[0..4]);
+                    if item_id != 0 {
+                        inventory.push(item_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            NpcRecord {
+                form_id,
+                edid,
+                full_name,
+                is_female,
+                race_id,
+                template_id,
+                hair_id,
+                hair_color,
+                eyes_id,
+                head_parts,
+                skeleton_model,
+                inventory,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CREA" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut skeleton_model = None;
+        let mut model_parts = Vec::new();
+        let mut template_id = None;
+        let mut base_scale = 1.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"MODL" if skeleton_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        skeleton_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"NIFZ" => {
+                    for part in sub_data.split(|&b| b == 0) {
+                        if !part.is_empty() {
+                            model_parts.push(String::from_utf8_lossy(part).into_owned());
+                        }
+                    }
+                }
+                b"TPLT" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        template_id = Some(id);
+                    }
+                }
+                b"BNAM" if sub_data.len() >= 4 => {
+                    let sc = f32_le(&sub_data[0..4]);
+                    if sc.is_finite() && sc > 0.05 && sc < 20.0 {
+                        base_scale = sc;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CreaRecord {
+                form_id,
+                edid,
+                full_name,
+                skeleton_model,
+                model_parts,
+                template_id,
+                base_scale,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_races_buf(buf: &[u8], out: &mut HashMap<u32, RaceRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"RACE" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut male = RaceGenderParts::default();
+        let mut female = RaceGenderParts::default();
+        // section: 0=none, 1=NAM0 (head), 2=NAM1 (body)
+        let mut section = 0u8;
+        let mut is_female = false;
+        let mut cur_indx = u32::MAX;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"NAM0" => {
+                    section = 1;
+                    cur_indx = u32::MAX;
+                }
+                b"NAM1" => {
+                    section = 2;
+                    cur_indx = u32::MAX;
+                }
+                b"MNAM" => {
+                    is_female = false;
+                    cur_indx = u32::MAX;
+                }
+                b"FNAM" => {
+                    is_female = true;
+                    cur_indx = u32::MAX;
+                }
+                b"INDX" if sub_data.len() >= 4 => {
+                    cur_indx = u32_le(&sub_data[0..4]);
+                }
+                b"MODL" => {
+                    let s = read_cstr(sub_data);
+                    if s.is_empty() || !s.to_ascii_lowercase().ends_with(".nif") {
+                        continue;
+                    }
+                    let path = ensure_meshes_prefix(&s);
+                    let target = if is_female { &mut female } else { &mut male };
+                    match (section, cur_indx) {
+                        (1, 0) => target.head_model = Some(path),
+                        (1, 6) => target.eye_left_model = Some(path),
+                        (1, 7) => target.eye_right_model = Some(path),
+                        (2, 0) => target.upper_body_model = Some(path),
+                        (2, 1) => target.left_hand_model = Some(path),
+                        (2, 2) => target.right_hand_model = Some(path),
+                        _ => {}
+                    }
+                }
+                b"ICON" => {
+                    let s = read_cstr(sub_data);
+                    if s.is_empty() || !s.to_ascii_lowercase().ends_with(".dds") {
+                        continue;
+                    }
+                    let path = ensure_textures_prefix(&s);
+                    let target = if is_female { &mut female } else { &mut male };
+                    match (section, cur_indx) {
+                        (1, 0) => target.head_tex = Some(path),
+                        (2, 0) => target.upper_body_tex = Some(path),
+                        (2, 1) | (2, 2) => {
+                            if target.hand_tex.is_none() {
+                                target.hand_tex = Some(path);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            RaceRecord {
+                form_id,
+                edid,
+                male,
+                female,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if (&sig != b"ARMO" && &sig != b"ARMA") || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut biped_flags = 0u32;
+        let mut male_model = None;
+        let mut female_model = None;
+        let mut male_alt_textures = Vec::new();
+        let mut female_alt_textures = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"BMDT" if sub_data.len() >= 4 => biped_flags = u32_le(&sub_data[0..4]),
+                b"MODL" if male_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        male_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"MOD3" if female_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        female_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"MODS" => parse_mods_subrecord(sub_data, &mut male_alt_textures),
+                b"MO3S" => parse_mods_subrecord(sub_data, &mut female_alt_textures),
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ArmorRecord {
+                form_id,
+                edid,
+                biped_flags,
+                male_model,
+                female_model,
+                male_alt_textures,
+                female_alt_textures,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_hairs_buf(buf: &[u8], out: &mut HashMap<u32, HairRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"HAIR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut model = None;
+        let mut texture = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"ICON" if texture.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        texture = Some(ensure_textures_prefix(&s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            HairRecord {
+                form_id,
+                edid,
+                model,
+                texture,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_head_parts_buf(buf: &[u8], out: &mut HashMap<u32, HeadPartRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"HDPT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut model = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            HeadPartRecord {
+                form_id,
+                edid,
+                model,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_eyes_buf(buf: &[u8], out: &mut HashMap<u32, EyesRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"EYES" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut texture = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"ICON" if texture.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        texture = Some(ensure_textures_prefix(&s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            EyesRecord {
+                form_id,
+                edid,
+                texture,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_leveled_items_buf(buf: &[u8], out: &mut HashMap<u32, LeveledItemRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"LVLI" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut entries = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            if &sub_sig == b"LVLO" && sub_data.len() >= 8 {
+                let item_id = u32_le(&sub_data[4..8]);
+                if item_id != 0 {
+                    entries.push(item_id);
+                }
+            }
+        }
+        out.insert(form_id, LeveledItemRecord { form_id, entries });
+        Ok(())
+    })
+}
+
+fn walk_records<F>(buf: &[u8], mut f: F) -> Result<()>
+where
+    F: FnMut([u8; 4], u32, u32, &[u8]) -> Result<()>,
+{
+    fn inner<F>(buf: &[u8], f: &mut F) -> Result<()>
+    where
+        F: FnMut([u8; 4], u32, u32, &[u8]) -> Result<()>,
+    {
+        let mut pos = 0usize;
+        while pos + 24 <= buf.len() {
+            let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+            let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+            if &sig == b"GRUP" {
+                if size < 24 || pos + size > buf.len() {
+                    break;
+                }
+                inner(&buf[pos + 24..pos + size], f)?;
+                pos += size;
+                continue;
+            }
+            let flags = u32_le(&buf[pos + 8..pos + 12]);
+            let form_id = u32_le(&buf[pos + 12..pos + 16]);
+            if pos + 24 + size > buf.len() {
+                break;
+            }
+            f(sig, flags, form_id, &buf[pos + 24..pos + 24 + size])?;
+            pos += 24 + size;
+        }
+        Ok(())
+    }
+    inner(buf, &mut f)
+}
+
+fn scan_span_for_ref_ids(
+    file: &mut File,
+    span: ByteSpan,
+    owner: DoorOwner,
+    remaining: &mut std::collections::HashSet<u32>,
+    found: &mut HashMap<u32, DoorOwner>,
+) {
+    let Ok(buf) = read_span(file, span.offset, span.len) else {
+        return;
+    };
+    fn scan_buf(
+        buf: &[u8],
+        owner: DoorOwner,
+        remaining: &mut std::collections::HashSet<u32>,
+        found: &mut HashMap<u32, DoorOwner>,
+    ) {
+        let mut pos = 0usize;
+        while pos + 24 <= buf.len() && !remaining.is_empty() {
+            let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+            let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+            if &sig == b"GRUP" {
+                if size < 24 || pos + size > buf.len() {
+                    break;
+                }
+                scan_buf(&buf[pos + 24..pos + size], owner, remaining, found);
+                pos += size;
+                continue;
+            }
+            let form_id = u32_le(&buf[pos + 12..pos + 16]);
+            if &sig == b"REFR" && remaining.remove(&form_id) {
+                found.insert(form_id, owner);
+            }
+            if pos + 24 + size > buf.len() {
+                break;
+            }
+            pos += 24 + size;
+        }
+    }
+    scan_buf(&buf, owner, remaining, found);
 }
 
 fn parse_mods_subrecord(data: &[u8], out: &mut Vec<AltTexture>) {
@@ -777,6 +1705,23 @@ fn parse_cell_children_buf(
                         }
                     }
                 }
+                b"ACHR" | b"ACRE" => {
+                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                    if let Some(actor) = parse_actor_ref(form_id, &sig == b"ACRE", &body) {
+                        let in_bounds = match xy_bounds {
+                            Some((min_x, max_x, min_y, max_y)) => {
+                                actor.pos[0] >= min_x
+                                    && actor.pos[0] <= max_x
+                                    && actor.pos[1] >= min_y
+                                    && actor.pos[1] <= max_y
+                            }
+                            None => true,
+                        };
+                        if in_bounds {
+                            out.actors.push(actor);
+                        }
+                    }
+                }
                 b"LAND" if xy_bounds.is_none() => {
                     let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
                     out.land = Some(parse_land(form_id, &body));
@@ -795,6 +1740,7 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
     let mut pos_rot = None;
     let mut scale = 1.0f32;
     let mut is_map_marker = false;
+    let mut xtel = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -821,6 +1767,35 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                 }
             }
             b"XMRK" => is_map_marker = true,
+            b"XTEL" if data.len() >= 28 => {
+                let dest_door_ref_id = u32_le(&data[0..4]);
+                let dest_pos = [
+                    f32_le(&data[4..8]),
+                    f32_le(&data[8..12]),
+                    f32_le(&data[12..16]),
+                ];
+                let dest_rot = [
+                    f32_le(&data[16..20]),
+                    f32_le(&data[20..24]),
+                    f32_le(&data[24..28]),
+                ];
+                let flags = if data.len() >= 32 {
+                    u32_le(&data[28..32])
+                } else {
+                    0
+                };
+                if dest_door_ref_id != 0
+                    && dest_pos.iter().all(|v| v.is_finite())
+                    && dest_rot.iter().all(|v| v.is_finite())
+                {
+                    xtel = Some(DoorTeleport {
+                        dest_door_ref_id,
+                        dest_pos,
+                        dest_rot,
+                        flags,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -835,6 +1810,54 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         rot,
         scale,
         is_map_marker,
+        xtel,
+    })
+}
+
+fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<PlacedActor> {
+    let mut edid = String::new();
+    let mut base_id = None;
+    let mut pos_rot = None;
+    let mut scale = 1.0f32;
+
+    for (sig, data) in SubrecordIter::new(body) {
+        match &sig {
+            b"EDID" => edid = read_cstr(data),
+            b"NAME" if data.len() >= 4 => base_id = Some(u32_le(&data[0..4])),
+            b"DATA" if data.len() >= 24 => {
+                pos_rot = Some((
+                    [
+                        f32_le(&data[0..4]),
+                        f32_le(&data[4..8]),
+                        f32_le(&data[8..12]),
+                    ],
+                    [
+                        f32_le(&data[12..16]),
+                        f32_le(&data[16..20]),
+                        f32_le(&data[20..24]),
+                    ],
+                ));
+            }
+            b"XSCL" if data.len() >= 4 => {
+                let s = f32_le(&data[0..4]);
+                if s.is_finite() && s > 0.05 && s < 20.0 {
+                    scale = s;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let base_id = base_id?;
+    let (pos, rot) = pos_rot?;
+    Some(PlacedActor {
+        form_id,
+        is_creature,
+        edid,
+        base_id,
+        pos,
+        rot,
+        scale,
     })
 }
 
@@ -1122,6 +2145,215 @@ mod tests {
             .unwrap();
         assert_eq!(persist.len(), 1);
         assert_eq!(persist[0].base_id, 0x300);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_parses_xtel_ligh_water_and_actors() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // SOUN
+        let soun_body = [sub(b"EDID", b"DoorOpenSfx\0"), sub(b"FNAM", b"fx\\drs\\open.wav\0")].concat();
+        esm_bytes.extend_from_slice(&grup(b"SOUN", 0, &rec(b"SOUN", 0, 0x10, &soun_body)));
+
+        // DOOR with FULL and SNAM
+        let door_body = [
+            sub(b"EDID", b"FrontDoor\0"),
+            sub(b"FULL", b"Wooden Door\0"),
+            sub(b"MODL", b"architecture\\door.nif\0"),
+            sub(b"SNAM", &0x10u32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"DOOR", 0, &rec(b"DOOR", 0, 0x20, &door_body)));
+
+        // LIGH with DATA + FNAM
+        let mut ldata = Vec::new();
+        ldata.extend_from_slice(&(-1i32).to_le_bytes()); // time
+        ldata.extend_from_slice(&350u32.to_le_bytes()); // radius
+        ldata.extend_from_slice(&[255u8, 200, 120, 0]); // rgba
+        ldata.extend_from_slice(&0x0008u32.to_le_bytes()); // flicker flag
+        ldata.extend_from_slice(&1.5f32.to_le_bytes()); // falloff
+        ldata.extend_from_slice(&90.0f32.to_le_bytes()); // fov
+        let ligh_body = [
+            sub(b"EDID", b"WarmLamp\0"),
+            sub(b"DATA", &ldata),
+            sub(b"FNAM", &1.75f32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"LIGH", 0, &rec(b"LIGH", 0, 0x30, &ligh_body)));
+
+        // RACE
+        let race_body = [
+            sub(b"EDID", b"HumanRace\0"),
+            sub(b"NAM0", &[]),
+            sub(b"MNAM", &[]),
+            sub(b"INDX", &0u32.to_le_bytes()),
+            sub(b"MODL", b"characters\\head\\head.nif\0"),
+            sub(b"ICON", b"characters\\male\\head.dds\0"),
+            sub(b"NAM1", &[]),
+            sub(b"MNAM", &[]),
+            sub(b"INDX", &0u32.to_le_bytes()),
+            sub(b"MODL", b"characters\\_male\\upper.nif\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"RACE", 0, &rec(b"RACE", 0, 0x40, &race_body)));
+
+        // ARMO
+        let armo_body = [
+            sub(b"EDID", b"Jacket\0"),
+            sub(b"BMDT", &[0x04, 0, 0, 0, 0, 0, 0, 0]),
+            sub(b"MODL", b"armor\\jacket_m.nif\0"),
+            sub(b"MOD3", b"armor\\jacket_f.nif\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"ARMO", 0, &rec(b"ARMO", 0, 0x50, &armo_body)));
+
+        // NPC_
+        let mut cnto = Vec::new();
+        cnto.extend_from_slice(&0x50u32.to_le_bytes());
+        cnto.extend_from_slice(&1i32.to_le_bytes());
+        let npc_body = [
+            sub(b"EDID", b"DocNpc\0"),
+            sub(b"FULL", b"Doc Test\0"),
+            sub(b"ACBS", &0u32.to_le_bytes()),
+            sub(b"RNAM", &0x40u32.to_le_bytes()),
+            sub(b"CNTO", &cnto),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"NPC_", 0, &rec(b"NPC_", 0, 0x60, &npc_body)));
+
+        // CREA
+        let crea_body = [
+            sub(b"EDID", b"BotCrea\0"),
+            sub(b"FULL", b"Victor Bot\0"),
+            sub(b"MODL", b"creatures\\bot\\skeleton.nif\0"),
+            sub(b"NIFZ", b"bot.nif\0screen.nif\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"CREA", 0, &rec(b"CREA", 0, 0x70, &crea_body)));
+
+        // Interior CELL with water flag (0x03), XCLW=128.0, XTEL door (0x801 -> 0x901), ACHR, ACRE
+        let mut xtel = Vec::new();
+        xtel.extend_from_slice(&0x901u32.to_le_bytes());
+        for f in [100.0f32, 200.0, 300.0, 0.0, 0.0, 1.57] {
+            xtel.extend_from_slice(&f.to_le_bytes());
+        }
+        xtel.extend_from_slice(&0u32.to_le_bytes());
+        let pos_bytes = |x: f32, y: f32, z: f32| -> Vec<u8> {
+            [x, y, z, 0.0, 0.0, 0.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+        let door_refr = rec(
+            b"REFR",
+            0,
+            0x801,
+            &[
+                sub(b"NAME", &0x20u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes(10.0, 20.0, 30.0)),
+                sub(b"XTEL", &xtel),
+            ]
+            .concat(),
+        );
+        let achr_rec = rec(
+            b"ACHR",
+            0,
+            0x802,
+            &[
+                sub(b"NAME", &0x60u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes(50.0, 60.0, 0.0)),
+            ]
+            .concat(),
+        );
+        let acre_rec = rec(
+            b"ACRE",
+            0,
+            0x803,
+            &[
+                sub(b"NAME", &0x70u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes(80.0, 90.0, 0.0)),
+            ]
+            .concat(),
+        );
+
+        let int_cell_body = [
+            sub(b"EDID", b"TestHouse\0"),
+            sub(b"FULL", b"Test House\0"),
+            sub(b"DATA", &[0x03u8]),
+            sub(b"XCLW", &128.0f32.to_le_bytes()),
+        ]
+        .concat();
+        let int_cell = rec(b"CELL", 0, 0x800, &int_cell_body);
+        let int_children = grup(
+            &0x800u32.to_le_bytes(),
+            6,
+            &grup(&0x800u32.to_le_bytes(), 8, &[door_refr, achr_rec, acre_rec].concat()),
+        );
+        esm_bytes.extend_from_slice(&grup(b"CELL", 0, &[int_cell, int_children].concat()));
+
+        // WRLD with persistent destination door 0x901
+        let ext_door_refr = rec(
+            b"REFR",
+            0,
+            0x901,
+            &[
+                sub(b"NAME", &0x20u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes(100.0, 200.0, 300.0)),
+            ]
+            .concat(),
+        );
+        let persist_cell = rec(b"CELL", 0, 0x902, &sub(b"DATA", &[0u8]));
+        let persist_children = grup(
+            &0x902u32.to_le_bytes(),
+            6,
+            &grup(&0x902u32.to_le_bytes(), 8, &ext_door_refr),
+        );
+        let wrld_rec = rec(
+            b"WRLD",
+            0,
+            0x900,
+            &[sub(b"EDID", b"Mojave\0"), sub(b"FULL", b"Mojave Wasteland\0")].concat(),
+        );
+        let wrld_children = grup(&0x900u32.to_le_bytes(), 1, &[persist_cell, persist_children].concat());
+        esm_bytes.extend_from_slice(&grup(b"WRLD", 0, &[wrld_rec, wrld_children].concat()));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_m2_test_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        assert_eq!(esm.sounds.get(&0x10).unwrap().filename, "sound\\fx\\drs\\open.wav");
+        assert_eq!(esm.base_objects.get(&0x20).unwrap().full_name, "Wooden Door");
+        assert_eq!(esm.base_objects.get(&0x20).unwrap().open_sound_id, Some(0x10));
+
+        let light = esm.lights.get(&0x30).unwrap();
+        assert_eq!(light.radius, 350.0);
+        assert!(light.is_flicker());
+        assert!((light.fade - 1.75).abs() < 1e-4);
+
+        assert_eq!(esm.races.get(&0x40).unwrap().male.head_model.as_deref(), Some("meshes\\characters\\head\\head.nif"));
+        assert_eq!(esm.armors.get(&0x50).unwrap().biped_flags, 0x04);
+        assert_eq!(esm.npcs.get(&0x60).unwrap().full_name, "Doc Test");
+        assert_eq!(esm.creatures.get(&0x70).unwrap().model_parts, vec!["bot.nif", "screen.nif"]);
+
+        let house = esm.find_interior_cell("TestHouse").unwrap();
+        assert_eq!(house.full_name, "Test House");
+        assert_eq!(house.water_height, Some(128.0));
+
+        let contents = esm.load_cell_contents(house.child_grup.unwrap()).unwrap();
+        assert_eq!(contents.refrs.len(), 1);
+        let xtel_parsed = contents.refrs[0].xtel.unwrap();
+        assert_eq!(xtel_parsed.dest_door_ref_id, 0x901);
+        assert_eq!(xtel_parsed.dest_pos, [100.0, 200.0, 300.0]);
+        assert_eq!(contents.actors.len(), 2);
+        assert!(!contents.actors[0].is_creature);
+        assert!(contents.actors[1].is_creature);
+
+        let owners = esm.resolve_door_owners(&[0x901, 0x801]);
+        assert_eq!(owners.get(&0x901), Some(&DoorOwner::World { world_idx: 0 }));
+        assert_eq!(owners.get(&0x801), Some(&DoorOwner::Interior { cell_idx: 0 }));
 
         let _ = std::fs::remove_file(&tmp);
     }

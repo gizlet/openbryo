@@ -1,5 +1,7 @@
 //! Pure-Rust NIF v20.2.0.7 (user_version=11, user_version_2=34) scene-graph and geometry parser.
 
+use std::collections::HashMap;
+
 use crate::math::{Mat3, Transform, Vec2, Vec3};
 use crate::{normalize_vfs_path, FormatError, Result};
 
@@ -15,9 +17,10 @@ pub enum NifAlphaMode {
     Opaque,
     AlphaTest(u8),
     AlphaBlend,
+    Additive,
 }
 
-/// Flattened static mesh extracted from a NIF scene graph (already in NIF root space).
+/// Flattened mesh extracted from a NIF scene graph (already in NIF root or skeleton space).
 #[derive(Clone, Debug)]
 pub struct NifMesh {
     pub node_name: String,
@@ -31,11 +34,154 @@ pub struct NifMesh {
     pub alpha_mode: NifAlphaMode,
     pub double_sided: bool,
     pub use_vertex_colors: bool,
+    pub is_skinned: bool,
+    pub unlit: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct NifFile {
     pub meshes: Vec<NifMesh>,
+    pub prn_bone: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NifLoadOptions<'a> {
+    pub attach_to_prn: bool,
+    pub fallback_bone: Option<&'a str>,
+    pub upright_head_frame: bool,
+    pub skip_gore_caps: bool,
+    pub prefer_hat_hair: bool,
+}
+
+impl Default for NifLoadOptions<'_> {
+    fn default() -> Self {
+        Self {
+            attach_to_prn: false,
+            fallback_bone: None,
+            upright_head_frame: false,
+            skip_gore_caps: true,
+            prefer_hat_hair: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SkeletonNode {
+    name_lower: String,
+    local_xform: Transform,
+    children: Vec<usize>,
+}
+
+/// Hierarchical bone pose parsed from an actor `skeleton.nif`.
+#[derive(Clone, Debug, Default)]
+pub struct NifSkeleton {
+    nodes: Vec<SkeletonNode>,
+    root_idx: Option<usize>,
+    pub bones: HashMap<String, Transform>,
+}
+
+impl NifSkeleton {
+    pub fn bone(&self, name: &str) -> Option<Transform> {
+        self.bones.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// Return a copy of this skeleton with humanoid arms lowered from the stiff
+    /// T/A-pose into a relaxed standing posture (only affects `Bip01 L/R UpperArm` subtrees).
+    pub fn with_relaxed_humanoid_arms(&self) -> Self {
+        let mut out = self.clone();
+        let Some(root) = out.root_idx else {
+            return out;
+        };
+        let mut world = vec![Transform::IDENTITY; out.nodes.len()];
+        compute_skel_world(&out.nodes, root, Transform::IDENTITY, true, &mut world);
+
+        // Find left/right upper arm nodes and pivot their subtrees downward toward -Z.
+        let l_arm = out
+            .nodes
+            .iter()
+            .position(|n| n.name_lower == "bip01 l upperarm");
+        let r_arm = out
+            .nodes
+            .iter()
+            .position(|n| n.name_lower == "bip01 r upperarm");
+        if let Some(idx) = l_arm {
+            let pivot = world[idx].translation;
+            // Left arm points roughly along -X; rotating by -48 deg around +Y lowers it cleanly to side.
+            let rot = Mat3::from_axis_angle(Vec3::Y, -48.0_f32.to_radians());
+            pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+        }
+        if let Some(idx) = r_arm {
+            let pivot = world[idx].translation;
+            // Right arm points roughly along +X; rotating by +48 deg around +Y lowers it cleanly to side.
+            let rot = Mat3::from_axis_angle(Vec3::Y, 48.0_f32.to_radians());
+            pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+        }
+
+        // Slightly bend forearms forward (+Y) for a natural idle posture.
+        let l_fore = out
+            .nodes
+            .iter()
+            .position(|n| n.name_lower == "bip01 l forearm");
+        let r_fore = out
+            .nodes
+            .iter()
+            .position(|n| n.name_lower == "bip01 r forearm");
+        if let Some(idx) = l_fore {
+            let pivot = world[idx].translation;
+            let rot = Mat3::from_axis_angle(Vec3::X, 16.0_f32.to_radians());
+            pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+        }
+        if let Some(idx) = r_fore {
+            let pivot = world[idx].translation;
+            let rot = Mat3::from_axis_angle(Vec3::X, 16.0_f32.to_radians());
+            pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+        }
+
+        out.bones.clear();
+        for (i, n) in out.nodes.iter().enumerate() {
+            if !n.name_lower.is_empty() {
+                out.bones.insert(n.name_lower.clone(), world[i]);
+            }
+        }
+        out
+    }
+}
+
+fn compute_skel_world(
+    nodes: &[SkeletonNode],
+    idx: usize,
+    parent: Transform,
+    is_root: bool,
+    out: &mut [Transform],
+) {
+    let w = if is_root {
+        parent
+    } else {
+        parent.combine(&nodes[idx].local_xform)
+    };
+    out[idx] = w;
+    for &c in &nodes[idx].children {
+        compute_skel_world(nodes, c, w, false, out);
+    }
+}
+
+fn pivot_subtree(
+    nodes: &[SkeletonNode],
+    idx: usize,
+    pivot: Vec3,
+    rot: Mat3,
+    world: &mut [Transform],
+) {
+    let cur = world[idx];
+    let rel = cur.translation.sub(pivot);
+    world[idx] = Transform {
+        translation: pivot.add(rot.mul_vec3(rel)),
+        rotation: rot.mul_mat3(&cur.rotation),
+        scale: cur.scale,
+    };
+    for &c in &nodes[idx].children {
+        pivot_subtree(nodes, c, pivot, rot, world);
+    }
 }
 
 struct Reader<'a> {
@@ -117,6 +263,7 @@ impl<'a> Reader<'a> {
 
 struct AvObjectHeader {
     name: String,
+    extra_data: Vec<i32>,
     flags: u16,
     transform: Transform,
     props: Vec<i32>,
@@ -131,6 +278,21 @@ struct ParsedNode {
 struct ParsedGeom {
     header: AvObjectHeader,
     data_idx: i32,
+    skin_idx: i32,
+}
+
+struct ParsedSkinInstance {
+    data_idx: i32,
+    bones: Vec<i32>,
+}
+
+struct ParsedSkinBone {
+    inv_bind: Transform,
+    weights: Vec<(u16, f32)>,
+}
+
+struct ParsedSkinData {
+    bones: Vec<ParsedSkinBone>,
 }
 
 struct ParsedGeomData {
@@ -150,6 +312,210 @@ struct ParsedShaderProp {
 }
 
 pub fn parse_nif(data: &[u8]) -> Result<NifFile> {
+    parse_nif_with_skeleton(data, None, NifLoadOptions::default())
+}
+
+pub fn parse_nif_skeleton(data: &[u8]) -> Result<NifSkeleton> {
+    let parsed = parse_nif_header(data)?;
+    let ctx = parsed.ctx();
+
+    let mut nodes = Vec::new();
+    let mut visited = vec![false; ctx.block_slices.len()];
+    let mut root_idx = None;
+
+    for &root in &parsed.roots {
+        if root >= 0 && (root as usize) < ctx.block_slices.len() {
+            if let Some(r_id) = build_skeleton_tree(&ctx, root as usize, &mut visited, &mut nodes) {
+                root_idx = Some(r_id);
+                break;
+            }
+        }
+    }
+
+    let mut bones = HashMap::new();
+    if let Some(r_id) = root_idx {
+        let mut world = vec![Transform::IDENTITY; nodes.len()];
+        compute_skel_world(&nodes, r_id, Transform::IDENTITY, true, &mut world);
+        for (i, n) in nodes.iter().enumerate() {
+            if !n.name_lower.is_empty() {
+                bones.insert(n.name_lower.clone(), world[i]);
+            }
+        }
+    }
+
+    Ok(NifSkeleton {
+        nodes,
+        root_idx,
+        bones,
+    })
+}
+
+fn build_skeleton_tree(
+    ctx: &NifContext<'_>,
+    idx: usize,
+    visited: &mut [bool],
+    out: &mut Vec<SkeletonNode>,
+) -> Option<usize> {
+    if idx >= ctx.block_slices.len() || visited[idx] {
+        return None;
+    }
+    if !is_node_block_type(ctx.block_type(idx)) {
+        return None;
+    }
+    visited[idx] = true;
+    let Ok(node) = ctx.parse_node(idx, false) else {
+        return None;
+    };
+    let my_id = out.len();
+    out.push(SkeletonNode {
+        name_lower: node.header.name.to_ascii_lowercase(),
+        local_xform: node.header.transform,
+        children: Vec::new(),
+    });
+    let mut child_ids = Vec::new();
+    for c in node.children {
+        if c >= 0 {
+            if let Some(cid) = build_skeleton_tree(ctx, c as usize, visited, out) {
+                child_ids.push(cid);
+            }
+        }
+    }
+    out[my_id].children = child_ids;
+    Some(my_id)
+}
+
+pub fn parse_nif_with_skeleton(
+    data: &[u8],
+    skeleton: Option<&NifSkeleton>,
+    options: NifLoadOptions<'_>,
+) -> Result<NifFile> {
+    let parsed = parse_nif_header(data)?;
+    let ctx = parsed.ctx();
+    let num_blocks = ctx.block_slices.len();
+
+    // Pre-collect node names & world transforms inside this NIF for skinning bone resolution
+    // and root Prn bone detection.
+    let mut nif_node_info: HashMap<usize, (String, Transform)> = HashMap::new();
+    let mut prn_bone: Option<String> = None;
+    let mut root_local_xform = Transform::IDENTITY;
+    let mut node_visited = vec![false; num_blocks];
+    for &root in &parsed.roots {
+        if root >= 0 && (root as usize) < num_blocks {
+            if prn_bone.is_none() {
+                prn_bone = ctx.extract_root_prn(root as usize);
+                if let Ok(n) = ctx.parse_node(root as usize, false) {
+                    root_local_xform = n.header.transform;
+                }
+            }
+            ctx.collect_node_transforms(
+                root as usize,
+                Transform::IDENTITY,
+                true,
+                &mut node_visited,
+                &mut nif_node_info,
+            );
+        }
+    }
+
+    // Determine optional attachment transform for unskinned actor parts (Prn / headgear / hair).
+    let (attach_xform, preserve_root_xform) = if let Some(skel) = skeleton {
+        if options.upright_head_frame {
+            // Humanoid hair/beard/hat attachments use upright head-local coordinates
+            // (HeadAnims frame = Bip01 Head translation with identity rotation) while
+            // preserving NIF root rotation (e.g. HairBun's R_root * R_child = I).
+            let head_pos = skel
+                .bone("headanims")
+                .or_else(|| skel.bone("bip01 head"))
+                .map(|t| t.translation)
+                .unwrap_or(Vec3::new(0.0, 0.4, 112.82));
+            let base = Transform {
+                translation: head_pos,
+                rotation: Mat3::IDENTITY,
+                scale: 1.0,
+            };
+            (Some(base), true)
+        } else if options.attach_to_prn {
+            let bone_name = prn_bone.as_deref().or(options.fallback_bone);
+            if let Some(bn) = bone_name {
+                if let Some(bone_xf) = skel.bone(bn) {
+                    (Some(bone_xf), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
+    let _ = root_local_xform;
+
+    let mut meshes = Vec::new();
+    let mut visited = vec![false; num_blocks];
+    for &root in &parsed.roots {
+        if root >= 0 && (root as usize) < num_blocks {
+            ctx.walk_block(
+                root as usize,
+                attach_xform.unwrap_or(Transform::IDENTITY),
+                !preserve_root_xform,
+                skeleton,
+                &nif_node_info,
+                options,
+                &mut visited,
+                &mut meshes,
+            );
+        }
+    }
+
+    // If this is a HAIR NIF containing both "NoHat" and "Hat" submeshes, keep only the matching variant.
+    let has_nohat = meshes
+        .iter()
+        .any(|m| m.node_name.eq_ignore_ascii_case("nohat"));
+    let has_hat = meshes
+        .iter()
+        .any(|m| m.node_name.eq_ignore_ascii_case("hat"));
+    if has_nohat && has_hat {
+        let keep_name = if options.prefer_hat_hair {
+            "hat"
+        } else {
+            "nohat"
+        };
+        meshes.retain(|m| {
+            let l = m.node_name.to_ascii_lowercase();
+            (l != "hat" && l != "nohat") || l == keep_name
+        });
+    }
+
+    Ok(NifFile { meshes, prn_bone })
+}
+
+struct ParsedNifHeader<'a> {
+    user_version: u32,
+    user_version_2: u32,
+    type_names: Vec<String>,
+    block_type_indices: Vec<usize>,
+    block_slices: Vec<&'a [u8]>,
+    strings: Vec<String>,
+    roots: Vec<i32>,
+}
+
+impl<'a> ParsedNifHeader<'a> {
+    fn ctx(&self) -> NifContext<'_> {
+        NifContext {
+            user_version: self.user_version,
+            user_version_2: self.user_version_2,
+            type_names: &self.type_names,
+            block_type_indices: &self.block_type_indices,
+            block_slices: &self.block_slices,
+            strings: &self.strings,
+        }
+    }
+}
+
+fn parse_nif_header(data: &[u8]) -> Result<ParsedNifHeader<'_>> {
     let newline = data
         .iter()
         .position(|&b| b == b'\n')
@@ -222,24 +588,33 @@ pub fn parse_nif(data: &[u8]) -> Result<NifFile> {
         roots.push(0);
     }
 
-    let ctx = NifContext {
+    Ok(ParsedNifHeader {
         user_version,
         user_version_2,
-        type_names: &type_names,
-        block_type_indices: &block_type_indices,
-        block_slices: &block_slices,
-        strings: &strings,
-    };
+        type_names,
+        block_type_indices,
+        block_slices,
+        strings,
+        roots,
+    })
+}
 
-    let mut meshes = Vec::new();
-    let mut visited = vec![false; num_blocks];
-    for root in roots {
-        if root >= 0 && (root as usize) < num_blocks {
-            ctx.walk_block(root as usize, Transform::IDENTITY, true, &mut visited, &mut meshes);
-        }
-    }
-
-    Ok(NifFile { meshes })
+fn is_node_block_type(btype: &str) -> bool {
+    matches!(
+        btype,
+        "NiNode"
+            | "BSFadeNode"
+            | "BSOrderedNode"
+            | "BSMultiBoundNode"
+            | "NiBillboardNode"
+            | "BSBlastNode"
+            | "BSDamageStage"
+            | "BSValueNode"
+            | "NiBSAnimationNode"
+            | "NiSwitchNode"
+            | "NiLODNode"
+            | "BSRangeNode"
+    )
 }
 
 struct NifContext<'a> {
@@ -268,11 +643,71 @@ impl<'a> NifContext<'a> {
         }
     }
 
+    fn extract_root_prn(&self, root_idx: usize) -> Option<String> {
+        if !is_node_block_type(self.block_type(root_idx)) {
+            return None;
+        }
+        let node = self.parse_node(root_idx, false).ok()?;
+        for &ex_idx in &node.header.extra_data {
+            if ex_idx < 0 || (ex_idx as usize) >= self.block_slices.len() {
+                continue;
+            }
+            if self.block_type(ex_idx as usize) == "NiStringExtraData" {
+                let mut r = Reader::new(self.block_slices[ex_idx as usize]);
+                if let (Ok(k_idx), Ok(v_idx)) = (r.read_i32(), r.read_i32()) {
+                    let k = self.resolve_string(k_idx);
+                    if k.eq_ignore_ascii_case("prn") {
+                        let v = self.resolve_string(v_idx);
+                        if !v.is_empty() {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_node_transforms(
+        &self,
+        idx: usize,
+        parent_xform: Transform,
+        is_root: bool,
+        visited: &mut [bool],
+        out: &mut HashMap<usize, (String, Transform)>,
+    ) {
+        if idx >= self.block_slices.len() || visited[idx] {
+            return;
+        }
+        if !is_node_block_type(self.block_type(idx)) {
+            return;
+        }
+        visited[idx] = true;
+        let Ok(node) = self.parse_node(idx, false) else {
+            return;
+        };
+        let world_xform = if is_root {
+            parent_xform
+        } else {
+            parent_xform.combine(&node.header.transform)
+        };
+        out.insert(idx, (node.header.name, world_xform));
+        for child in node.children {
+            if child >= 0 {
+                self.collect_node_transforms(child as usize, world_xform, false, visited, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_block(
         &self,
         idx: usize,
         parent_xform: Transform,
         is_root: bool,
+        skeleton: Option<&NifSkeleton>,
+        nif_node_info: &HashMap<usize, (String, Transform)>,
+        options: NifLoadOptions<'_>,
         visited: &mut [bool],
         out: &mut Vec<NifMesh>,
     ) {
@@ -295,14 +730,18 @@ impl<'a> NifContext<'a> {
             | "NiSwitchNode"
             | "NiLODNode"
             | "BSRangeNode" => {
-                let Ok(node) = self.parse_node(idx, matches!(btype, "NiSwitchNode" | "NiLODNode" | "BSRangeNode")) else {
+                let Ok(node) = self.parse_node(
+                    idx,
+                    matches!(btype, "NiSwitchNode" | "NiLODNode" | "BSRangeNode"),
+                ) else {
                     return;
                 };
                 if (node.header.flags & NODE_FLAG_HIDDEN) != 0 || is_editor_marker(&node.header.name) {
                     return;
                 }
                 // Gamebryo replaces the root node's local transform with the placed REFR's transform;
-                // only child node transforms within the NIF scene graph are accumulated.
+                // only child node transforms within the NIF scene graph are accumulated unless
+                // attaching a bone-parented part (preserve_root_xform sets is_root=false).
                 let world_xform = if is_root {
                     parent_xform
                 } else {
@@ -315,12 +754,30 @@ impl<'a> NifContext<'a> {
                         .iter()
                         .find(|&&c| c >= 0 && (c as usize) < self.block_slices.len())
                     {
-                        self.walk_block(child as usize, world_xform, false, visited, out);
+                        self.walk_block(
+                            child as usize,
+                            world_xform,
+                            false,
+                            skeleton,
+                            nif_node_info,
+                            options,
+                            visited,
+                            out,
+                        );
                     }
                 } else {
                     for child in node.children {
                         if child >= 0 {
-                            self.walk_block(child as usize, world_xform, false, visited, out);
+                            self.walk_block(
+                                child as usize,
+                                world_xform,
+                                false,
+                                skeleton,
+                                nif_node_info,
+                                options,
+                                visited,
+                                out,
+                            );
                         }
                     }
                 }
@@ -329,7 +786,10 @@ impl<'a> NifContext<'a> {
                 let Ok(geom) = self.parse_geom(idx) else {
                     return;
                 };
-                if (geom.header.flags & NODE_FLAG_HIDDEN) != 0 || is_editor_marker(&geom.header.name) {
+                if (geom.header.flags & NODE_FLAG_HIDDEN) != 0
+                    || is_editor_marker(&geom.header.name)
+                    || (options.skip_gore_caps && is_gore_or_helper_mesh(&geom.header.name))
+                {
                     return;
                 }
                 if geom.data_idx < 0 || (geom.data_idx as usize) >= self.block_slices.len() {
@@ -355,6 +815,7 @@ impl<'a> NifContext<'a> {
                 let mut use_vertex_colors = false;
                 let mut has_shader_or_tex = false;
                 let mut skip_mesh = false;
+                let mut unlit = false;
 
                 for &prop_ref in &geom.header.props {
                     if prop_ref < 0 || (prop_ref as usize) >= self.block_slices.len() {
@@ -377,6 +838,9 @@ impl<'a> NifContext<'a> {
                         | "TileShaderProperty"
                         | "TallGrassShaderProperty" => {
                             has_shader_or_tex = true;
+                            if self.block_type(pidx) == "BSShaderNoLightingProperty" {
+                                unlit = true;
+                            }
                             if let Ok(sp) = self.parse_bs_no_lighting_shader(pidx) {
                                 if sp.diffuse.is_some() {
                                     diffuse_texture = sp.diffuse;
@@ -426,14 +890,30 @@ impl<'a> NifContext<'a> {
                 } else {
                     parent_xform.combine(&geom.header.transform)
                 };
-                let mut positions = Vec::with_capacity(gdata.positions.len());
-                let mut normals = Vec::with_capacity(gdata.normals.len());
-                for p in &gdata.positions {
-                    positions.push(world_xform.transform_point(*p));
-                }
-                for n in &gdata.normals {
-                    normals.push(world_xform.transform_normal(*n));
-                }
+
+                // Apply CPU bind/skeleton skinning when the geometry references a NiSkinInstance /
+                // BSDismemberSkinInstance; otherwise transform rigidly via world_xform.
+                let (positions, normals, is_skinned) = if let Some((s_pos, s_nrm)) = self
+                    .try_skin_geometry(
+                        geom.skin_idx,
+                        &gdata.positions,
+                        &gdata.normals,
+                        world_xform,
+                        skeleton,
+                        nif_node_info,
+                    ) {
+                    (s_pos, s_nrm, true)
+                } else {
+                    let mut positions = Vec::with_capacity(gdata.positions.len());
+                    let mut normals = Vec::with_capacity(gdata.normals.len());
+                    for p in &gdata.positions {
+                        positions.push(world_xform.transform_point(*p));
+                    }
+                    for n in &gdata.normals {
+                        normals.push(world_xform.transform_normal(*n));
+                    }
+                    (positions, normals, false)
+                };
 
                 let colors = if use_vertex_colors && gdata.has_vcolors {
                     gdata.colors
@@ -452,22 +932,164 @@ impl<'a> NifContext<'a> {
                     alpha_mode,
                     double_sided,
                     use_vertex_colors: use_vertex_colors && gdata.has_vcolors,
+                    is_skinned,
+                    unlit,
                 });
             }
             _ => {}
         }
     }
 
-    fn read_object_net(&self, r: &mut Reader<'_>) -> Result<String> {
+    fn try_skin_geometry(
+        &self,
+        skin_idx: i32,
+        src_pos: &[Vec3],
+        src_nrm: &[Vec3],
+        fallback_xform: Transform,
+        skeleton: Option<&NifSkeleton>,
+        nif_node_info: &HashMap<usize, (String, Transform)>,
+    ) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
+        if skin_idx < 0 || (skin_idx as usize) >= self.block_slices.len() {
+            return None;
+        }
+        let stype = self.block_type(skin_idx as usize);
+        if stype != "NiSkinInstance" && stype != "BSDismemberSkinInstance" {
+            return None;
+        }
+        let inst = self.parse_skin_instance(skin_idx as usize).ok()?;
+        if inst.data_idx < 0 || (inst.data_idx as usize) >= self.block_slices.len() {
+            return None;
+        }
+        if self.block_type(inst.data_idx as usize) != "NiSkinData" {
+            return None;
+        }
+        let sdata = self.parse_skin_data(inst.data_idx as usize).ok()?;
+        if sdata.bones.is_empty() || sdata.bones.len() != inst.bones.len() {
+            return None;
+        }
+
+        let nv = src_pos.len();
+        let mut acc_pos = vec![Vec3::ZERO; nv];
+        let mut acc_nrm = vec![Vec3::ZERO; nv];
+        let mut w_sum = vec![0.0f32; nv];
+        let mut any_weights = false;
+
+        for (bi, sbone) in sdata.bones.iter().enumerate() {
+            let bone_ref = inst.bones[bi];
+            if bone_ref < 0 {
+                continue;
+            }
+            let bone_world = if let Some((bname, local_world)) = nif_node_info.get(&(bone_ref as usize)) {
+                skeleton
+                    .and_then(|sk| sk.bone(bname))
+                    .unwrap_or(*local_world)
+            } else {
+                continue;
+            };
+            let comb = bone_world.combine(&sbone.inv_bind);
+            for &(vi, w) in &sbone.weights {
+                let idx = vi as usize;
+                if idx < nv && w > 0.0 {
+                    any_weights = true;
+                    let tp = comb.transform_point(src_pos[idx]);
+                    let tn = comb.transform_normal(src_nrm[idx]);
+                    acc_pos[idx] = acc_pos[idx].add(tp.scale(w));
+                    acc_nrm[idx] = acc_nrm[idx].add(tn.scale(w));
+                    w_sum[idx] += w;
+                }
+            }
+        }
+
+        if !any_weights {
+            return None;
+        }
+
+        let mut out_pos = Vec::with_capacity(nv);
+        let mut out_nrm = Vec::with_capacity(nv);
+        for i in 0..nv {
+            if w_sum[i] > 1e-4 {
+                let inv = 1.0 / w_sum[i];
+                out_pos.push(acc_pos[i].scale(inv));
+                out_nrm.push(acc_nrm[i].normalize_or_z());
+            } else {
+                out_pos.push(fallback_xform.transform_point(src_pos[i]));
+                out_nrm.push(fallback_xform.transform_normal(src_nrm[i]));
+            }
+        }
+        Some((out_pos, out_nrm))
+    }
+
+    fn parse_skin_instance(&self, idx: usize) -> Result<ParsedSkinInstance> {
+        let mut r = Reader::new(self.block_slices[idx]);
+        let data_idx = r.read_i32()?;
+        let _skin_partition = r.read_i32()?;
+        let _skeleton_root = r.read_i32()?;
+        let num_bones = r.read_u32()? as usize;
+        let mut bones = Vec::with_capacity(num_bones.min(256));
+        for _ in 0..num_bones {
+            bones.push(r.read_i32()?);
+        }
+        Ok(ParsedSkinInstance { data_idx, bones })
+    }
+
+    fn parse_skin_data(&self, idx: usize) -> Result<ParsedSkinData> {
+        let mut r = Reader::new(self.block_slices[idx]);
+        // Overall SkinTransform (Rotation 36B + Translation 12B + Scale 4B)
+        r.skip(52)?;
+        let num_bones = r.read_u32()? as usize;
+        let has_vertex_weights = r.read_u8()? != 0;
+
+        let mut bones = Vec::with_capacity(num_bones.min(256));
+        for _ in 0..num_bones {
+            let mut m = [0.0f32; 9];
+            for entry in &mut m {
+                *entry = r.read_f32()?;
+            }
+            let tx = r.read_f32()?;
+            let ty = r.read_f32()?;
+            let tz = r.read_f32()?;
+            let scale = r.read_f32()?;
+            // Bounding sphere (center 12B + radius 4B)
+            r.skip(16)?;
+            let num_verts = r.read_u16()? as usize;
+            let mut weights = Vec::new();
+            if has_vertex_weights {
+                weights.reserve(num_verts);
+                for _ in 0..num_verts {
+                    let vi = r.read_u16()?;
+                    let w = r.read_f32()?;
+                    weights.push((vi, w));
+                }
+            }
+            bones.push(ParsedSkinBone {
+                inv_bind: Transform {
+                    translation: Vec3::new(tx, ty, tz),
+                    rotation: Mat3::from_rows(m),
+                    scale: if scale.is_finite() && scale.abs() > 1e-6 {
+                        scale
+                    } else {
+                        1.0
+                    },
+                },
+                weights,
+            });
+        }
+        Ok(ParsedSkinData { bones })
+    }
+
+    fn read_object_net(&self, r: &mut Reader<'_>) -> Result<(String, Vec<i32>)> {
         let name_idx = r.read_i32()?;
         let num_extra = r.read_u32()? as usize;
-        r.skip(num_extra * 4)?;
+        let mut extra_data = Vec::with_capacity(num_extra.min(16));
+        for _ in 0..num_extra {
+            extra_data.push(r.read_i32()?);
+        }
         let _controller = r.read_i32()?;
-        Ok(self.resolve_string(name_idx))
+        Ok((self.resolve_string(name_idx), extra_data))
     }
 
     fn read_av_object(&self, r: &mut Reader<'_>) -> Result<AvObjectHeader> {
-        let name = self.read_object_net(r)?;
+        let (name, extra_data) = self.read_object_net(r)?;
         let flags = r.read_u16()?;
         if self.user_version == 11 && self.user_version_2 > 26 {
             let _unk_short = r.read_u16()?;
@@ -488,6 +1110,7 @@ impl<'a> NifContext<'a> {
         let _collision = r.read_i32()?;
         Ok(AvObjectHeader {
             name,
+            extra_data,
             flags,
             transform: Transform {
                 translation: Vec3::new(tx, ty, tz),
@@ -521,7 +1144,16 @@ impl<'a> NifContext<'a> {
         let mut r = Reader::new(self.block_slices[idx]);
         let header = self.read_av_object(&mut r)?;
         let data_idx = r.read_i32()?;
-        Ok(ParsedGeom { header, data_idx })
+        let skin_idx = if r.remaining() >= 4 {
+            r.read_i32()?
+        } else {
+            -1
+        };
+        Ok(ParsedGeom {
+            header,
+            data_idx,
+            skin_idx,
+        })
     }
 
     fn parse_geom_data(&self, idx: usize, is_strips: bool) -> Result<ParsedGeomData> {
@@ -811,8 +1443,12 @@ impl<'a> NifContext<'a> {
         let threshold = r.read_u8()?;
         let blend = (flags & ALPHA_FLAG_BLEND) != 0;
         let test = (flags & ALPHA_FLAG_TEST) != 0;
+        let dst_blend = (flags >> 5) & 0xF;
         if test && (threshold > 0 || !blend) {
             Ok(NifAlphaMode::AlphaTest(threshold.max(1)))
+        } else if blend && dst_blend == 0 {
+            // Gamebryo dst_blend == 0 corresponds to GL_ONE (additive glow / screen glare / light beams).
+            Ok(NifAlphaMode::Additive)
         } else if blend {
             Ok(NifAlphaMode::AlphaBlend)
         } else {
@@ -861,6 +1497,19 @@ fn is_editor_marker(name: &str) -> bool {
         || lower == "bsbound"
         || lower.starts_with("bsbound:")
         || lower == "collision"
+}
+
+fn is_gore_or_helper_mesh(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("meatcap")
+        || lower.contains("bodycap")
+        || lower.contains("limbcap")
+        || lower.contains("meatneck")
+        || lower.contains("meathead")
+        || lower.starts_with("##")
 }
 
 #[cfg(test)]
@@ -1029,5 +1678,159 @@ mod tests {
         );
         assert_eq!(m.alpha_mode, NifAlphaMode::AlphaTest(128));
         assert!(m.double_sided);
+    }
+
+    #[test]
+    fn nif_skins_vertices_using_skeleton_and_skips_gore_caps() {
+        // Block 0: NiNode "Scene Root" -> children [1 (NiNode "Bip01 Head"), 2 (NiTriShape "Body"), 7 (NiTriShape "MeatCapBody:0")]
+        let mut b0 = av_object_bytes(0, 0, [0.0, 0.0, 0.0], &[]);
+        b0.extend_from_slice(&3u32.to_le_bytes());
+        b0.extend_from_slice(&1i32.to_le_bytes());
+        b0.extend_from_slice(&2i32.to_le_bytes());
+        b0.extend_from_slice(&7i32.to_le_bytes());
+
+        // Block 1: Bone NiNode "Bip01 Head" at local (0, 0, 100)
+        let mut b1 = av_object_bytes(1, 0, [0.0, 0.0, 100.0], &[]);
+        b1.extend_from_slice(&0u32.to_le_bytes());
+
+        // Block 2: Skinned NiTriShape "Body" -> data=3, skin=5, props=[4]
+        let mut b2 = av_object_bytes(2, 0, [0.0, 0.0, 0.0], &[4]);
+        b2.extend_from_slice(&3i32.to_le_bytes());
+        b2.extend_from_slice(&5i32.to_le_bytes());
+
+        // Block 3: NiTriShapeData (3 verts around z=0)
+        let mut b3 = Vec::new();
+        b3.extend_from_slice(&0u32.to_le_bytes());
+        b3.extend_from_slice(&3u16.to_le_bytes());
+        b3.extend_from_slice(&[0u8, 0, 1]);
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                b3.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        b3.extend_from_slice(&1u16.to_le_bytes()); // 1 UV set
+        b3.push(0); // no normals
+        b3.extend_from_slice(&[0u8; 16]); // bbox sphere
+        b3.push(0); // no vcolors
+        for _ in 0..3 {
+            b3.extend_from_slice(&[0u8; 8]);
+        }
+        b3.extend_from_slice(&0u16.to_le_bytes());
+        b3.extend_from_slice(&(-1i32).to_le_bytes());
+        b3.extend_from_slice(&1u16.to_le_bytes()); // 1 tri
+        b3.extend_from_slice(&3u32.to_le_bytes());
+        b3.push(1);
+        for idx in [0u16, 1, 2] {
+            b3.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // Block 4: BSShaderPPLightingProperty (minimal)
+        let mut b4 = Vec::new();
+        b4.extend_from_slice(&(-1i32).to_le_bytes());
+        b4.extend_from_slice(&0u32.to_le_bytes());
+        b4.extend_from_slice(&(-1i32).to_le_bytes());
+        b4.extend_from_slice(&1u16.to_le_bytes());
+        b4.extend_from_slice(&1u32.to_le_bytes());
+        b4.extend_from_slice(&0u32.to_le_bytes());
+        b4.extend_from_slice(&0u32.to_le_bytes());
+        b4.extend_from_slice(&1.0f32.to_le_bytes());
+        b4.extend_from_slice(&0u32.to_le_bytes());
+        b4.extend_from_slice(&(-1i32).to_le_bytes());
+
+        // Block 5: BSDismemberSkinInstance -> data=6, part=-1, root=0, bones=[1]
+        let mut b5 = Vec::new();
+        b5.extend_from_slice(&6i32.to_le_bytes());
+        b5.extend_from_slice(&(-1i32).to_le_bytes());
+        b5.extend_from_slice(&0i32.to_le_bytes());
+        b5.extend_from_slice(&1u32.to_le_bytes());
+        b5.extend_from_slice(&1i32.to_le_bytes());
+
+        // Block 6: NiSkinData (1 bone with inv_bind translation = (0, 0, 5), weights 1.0 on verts 0..3)
+        let mut b6 = Vec::new();
+        for v in Mat3::IDENTITY.m {
+            b6.extend_from_slice(&v.to_le_bytes());
+        }
+        b6.extend_from_slice(&[0u8; 12]);
+        b6.extend_from_slice(&1.0f32.to_le_bytes());
+        b6.extend_from_slice(&1u32.to_le_bytes()); // num_bones = 1
+        b6.push(1); // has_vertex_weights
+        for v in Mat3::IDENTITY.m {
+            b6.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f32, 0.0, 5.0] {
+            b6.extend_from_slice(&v.to_le_bytes());
+        }
+        b6.extend_from_slice(&1.0f32.to_le_bytes());
+        b6.extend_from_slice(&[0u8; 16]); // bounding sphere
+        b6.extend_from_slice(&3u16.to_le_bytes());
+        for vi in 0u16..3 {
+            b6.extend_from_slice(&vi.to_le_bytes());
+            b6.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+
+        // Block 7: NiTriShape "MeatCapBody:0" (should be skipped by gore filter)
+        let mut b7 = av_object_bytes(3, 0, [0.0, 0.0, 0.0], &[4]);
+        b7.extend_from_slice(&3i32.to_le_bytes());
+        b7.extend_from_slice(&(-1i32).to_le_bytes());
+
+        let blocks = [b0, b1, b2, b3, b4, b5, b6, b7];
+        let types = [
+            "NiNode",
+            "NiTriShape",
+            "NiTriShapeData",
+            "BSShaderPPLightingProperty",
+            "BSDismemberSkinInstance",
+            "NiSkinData",
+        ];
+        let btype_ids = [0u16, 0, 1, 2, 3, 4, 5, 1];
+        let strs = ["Scene Root", "Bip01 Head", "Body", "MeatCapBody:0"];
+
+        let mut nif = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+        nif.extend_from_slice(&0x1402_0007u32.to_le_bytes());
+        nif.push(1);
+        nif.extend_from_slice(&11u32.to_le_bytes());
+        nif.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        nif.extend_from_slice(&34u32.to_le_bytes());
+        nif.extend_from_slice(&short_str("test"));
+        nif.extend_from_slice(&short_str(""));
+        nif.extend_from_slice(&short_str(""));
+        nif.extend_from_slice(&(types.len() as u16).to_le_bytes());
+        for t in types {
+            nif.extend_from_slice(&sized_str(t));
+        }
+        for tid in btype_ids {
+            nif.extend_from_slice(&tid.to_le_bytes());
+        }
+        for blk in &blocks {
+            nif.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+        }
+        nif.extend_from_slice(&(strs.len() as u32).to_le_bytes());
+        nif.extend_from_slice(&16u32.to_le_bytes());
+        for s in strs {
+            nif.extend_from_slice(&sized_str(s));
+        }
+        nif.extend_from_slice(&0u32.to_le_bytes());
+        for blk in &blocks {
+            nif.extend_from_slice(blk);
+        }
+        nif.extend_from_slice(&1u32.to_le_bytes());
+        nif.extend_from_slice(&0i32.to_le_bytes());
+
+        // External skeleton places Bip01 Head at z = 112.0 -> inv_bind +5 => final z = 117.0
+        let mut skel = NifSkeleton::default();
+        skel.bones.insert(
+            "bip01 head".to_string(),
+            Transform {
+                translation: Vec3::new(0.0, 0.0, 112.0),
+                rotation: Mat3::IDENTITY,
+                scale: 1.0,
+            },
+        );
+
+        let parsed = parse_nif_with_skeleton(&nif, Some(&skel), NifLoadOptions::default()).unwrap();
+        assert_eq!(parsed.meshes.len(), 1);
+        assert_eq!(parsed.meshes[0].node_name, "Body");
+        assert!(parsed.meshes[0].is_skinned);
+        assert!((parsed.meshes[0].positions[0].z - 117.0).abs() < 1e-4);
     }
 }

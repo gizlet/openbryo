@@ -6,8 +6,41 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 
+pub const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 pub const SDL_INIT_VIDEO: u32 = 0x0000_0020;
 pub const SDL_INIT_GAMECONTROLLER: u32 = 0x0000_2000;
+
+pub const AUDIO_S16LSB: u16 = 0x8010;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SdlAudioSpec {
+    pub freq: c_int,
+    pub format: u16,
+    pub channels: u8,
+    pub silence: u8,
+    pub samples: u16,
+    pub padding: u16,
+    pub size: u32,
+    pub callback: *const c_void,
+    pub userdata: *mut c_void,
+}
+
+impl Default for SdlAudioSpec {
+    fn default() -> Self {
+        Self {
+            freq: 44100,
+            format: AUDIO_S16LSB,
+            channels: 2,
+            silence: 0,
+            samples: 2048,
+            padding: 0,
+            size: 0,
+            callback: std::ptr::null(),
+            userdata: std::ptr::null_mut(),
+        }
+    }
+}
 
 pub const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000u32 as c_int;
 pub const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
@@ -46,14 +79,20 @@ pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 
 // Scancodes
 pub const SCANCODE_A: usize = 4;
+pub const SCANCODE_C: usize = 6;
 pub const SCANCODE_D: usize = 7;
 pub const SCANCODE_E: usize = 8;
+pub const SCANCODE_F: usize = 9;
+pub const SCANCODE_H: usize = 11;
+pub const SCANCODE_M: usize = 16;
 pub const SCANCODE_Q: usize = 20;
 pub const SCANCODE_S: usize = 22;
 pub const SCANCODE_W: usize = 26;
 pub const SCANCODE_ESCAPE: usize = 41;
 pub const SCANCODE_TAB: usize = 43;
 pub const SCANCODE_SPACE: usize = 44;
+pub const SCANCODE_LEFTBRACKET: usize = 47;
+pub const SCANCODE_RIGHTBRACKET: usize = 48;
 pub const SCANCODE_LCTRL: usize = 224;
 pub const SCANCODE_LSHIFT: usize = 225;
 pub const SCANCODE_RCTRL: usize = 228;
@@ -65,9 +104,13 @@ pub const CONTROLLER_AXIS_LEFTY: c_int = 1;
 pub const CONTROLLER_AXIS_RIGHTX: c_int = 2;
 pub const CONTROLLER_AXIS_RIGHTY: c_int = 3;
 
+pub const CONTROLLER_BUTTON_A: c_int = 0;
+pub const CONTROLLER_BUTTON_B: c_int = 1;
+pub const CONTROLLER_BUTTON_X: c_int = 2;
 pub const CONTROLLER_BUTTON_Y: c_int = 3;
 pub const CONTROLLER_BUTTON_BACK: c_int = 4;
 pub const CONTROLLER_BUTTON_START: c_int = 6;
+pub const CONTROLLER_BUTTON_LEFTSTICK: c_int = 7;
 pub const CONTROLLER_BUTTON_LEFTSHOULDER: c_int = 9;
 pub const CONTROLLER_BUTTON_RIGHTSHOULDER: c_int = 10;
 
@@ -145,6 +188,7 @@ mod sys {
     use super::*;
     extern "C" {
         pub fn SDL_Init(flags: u32) -> c_int;
+        pub fn SDL_InitSubSystem(flags: u32) -> c_int;
         pub fn SDL_Quit();
         pub fn SDL_GetError() -> *const c_char;
         pub fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> c_int;
@@ -176,6 +220,18 @@ mod sys {
         pub fn SDL_GameControllerClose(ctrl: *mut c_void);
         pub fn SDL_GameControllerGetAxis(ctrl: *mut c_void, axis: c_int) -> i16;
         pub fn SDL_GameControllerGetButton(ctrl: *mut c_void, button: c_int) -> u8;
+        pub fn SDL_OpenAudioDevice(
+            device: *const c_char,
+            iscapture: c_int,
+            desired: *const SdlAudioSpec,
+            obtained: *mut SdlAudioSpec,
+            allowed_changes: c_int,
+        ) -> u32;
+        pub fn SDL_PauseAudioDevice(dev: u32, pause_on: c_int);
+        pub fn SDL_QueueAudio(dev: u32, data: *const c_void, len: u32) -> c_int;
+        pub fn SDL_GetQueuedAudioSize(dev: u32) -> u32;
+        pub fn SDL_ClearQueuedAudio(dev: u32);
+        pub fn SDL_CloseAudioDevice(dev: u32);
     }
 }
 
@@ -184,6 +240,7 @@ struct SdlTable {
     #[cfg(not(target_os = "macos"))]
     _lib_handle: *mut c_void,
     SDL_Init: unsafe extern "C" fn(u32) -> c_int,
+    SDL_InitSubSystem: unsafe extern "C" fn(u32) -> c_int,
     SDL_Quit: unsafe extern "C" fn(),
     SDL_GetError: unsafe extern "C" fn() -> *const c_char,
     SDL_GL_SetAttribute: unsafe extern "C" fn(c_int, c_int) -> c_int,
@@ -208,6 +265,18 @@ struct SdlTable {
     SDL_GameControllerClose: unsafe extern "C" fn(*mut c_void),
     SDL_GameControllerGetAxis: unsafe extern "C" fn(*mut c_void, c_int) -> i16,
     SDL_GameControllerGetButton: unsafe extern "C" fn(*mut c_void, c_int) -> u8,
+    SDL_OpenAudioDevice: unsafe extern "C" fn(
+        *const c_char,
+        c_int,
+        *const SdlAudioSpec,
+        *mut SdlAudioSpec,
+        c_int,
+    ) -> u32,
+    SDL_PauseAudioDevice: unsafe extern "C" fn(u32, c_int),
+    SDL_QueueAudio: unsafe extern "C" fn(u32, *const c_void, u32) -> c_int,
+    SDL_GetQueuedAudioSize: unsafe extern "C" fn(u32) -> u32,
+    SDL_ClearQueuedAudio: unsafe extern "C" fn(u32),
+    SDL_CloseAudioDevice: unsafe extern "C" fn(u32),
 }
 
 impl SdlTable {
@@ -215,6 +284,7 @@ impl SdlTable {
     fn load() -> Result<Self, String> {
         Ok(Self {
             SDL_Init: sys::SDL_Init,
+            SDL_InitSubSystem: sys::SDL_InitSubSystem,
             SDL_Quit: sys::SDL_Quit,
             SDL_GetError: sys::SDL_GetError,
             SDL_GL_SetAttribute: sys::SDL_GL_SetAttribute,
@@ -239,6 +309,12 @@ impl SdlTable {
             SDL_GameControllerClose: sys::SDL_GameControllerClose,
             SDL_GameControllerGetAxis: sys::SDL_GameControllerGetAxis,
             SDL_GameControllerGetButton: sys::SDL_GameControllerGetButton,
+            SDL_OpenAudioDevice: sys::SDL_OpenAudioDevice,
+            SDL_PauseAudioDevice: sys::SDL_PauseAudioDevice,
+            SDL_QueueAudio: sys::SDL_QueueAudio,
+            SDL_GetQueuedAudioSize: sys::SDL_GetQueuedAudioSize,
+            SDL_ClearQueuedAudio: sys::SDL_ClearQueuedAudio,
+            SDL_CloseAudioDevice: sys::SDL_CloseAudioDevice,
         })
     }
 
@@ -283,6 +359,7 @@ impl SdlTable {
             Ok(Self {
                 _lib_handle: handle,
                 SDL_Init: sym!(SDL_Init, unsafe extern "C" fn(u32) -> c_int),
+                SDL_InitSubSystem: sym!(SDL_InitSubSystem, unsafe extern "C" fn(u32) -> c_int),
                 SDL_Quit: sym!(SDL_Quit, unsafe extern "C" fn()),
                 SDL_GetError: sym!(SDL_GetError, unsafe extern "C" fn() -> *const c_char),
                 SDL_GL_SetAttribute: sym!(SDL_GL_SetAttribute, unsafe extern "C" fn(c_int, c_int) -> c_int),
@@ -322,6 +399,15 @@ impl SdlTable {
                     SDL_GameControllerGetButton,
                     unsafe extern "C" fn(*mut c_void, c_int) -> u8
                 ),
+                SDL_OpenAudioDevice: sym!(
+                    SDL_OpenAudioDevice,
+                    unsafe extern "C" fn(*const c_char, c_int, *const SdlAudioSpec, *mut SdlAudioSpec, c_int) -> u32
+                ),
+                SDL_PauseAudioDevice: sym!(SDL_PauseAudioDevice, unsafe extern "C" fn(u32, c_int)),
+                SDL_QueueAudio: sym!(SDL_QueueAudio, unsafe extern "C" fn(u32, *const c_void, u32) -> c_int),
+                SDL_GetQueuedAudioSize: sym!(SDL_GetQueuedAudioSize, unsafe extern "C" fn(u32) -> u32),
+                SDL_ClearQueuedAudio: sym!(SDL_ClearQueuedAudio, unsafe extern "C" fn(u32)),
+                SDL_CloseAudioDevice: sym!(SDL_CloseAudioDevice, unsafe extern "C" fn(u32)),
             })
         }
     }
@@ -519,6 +605,72 @@ impl SdlWindow {
             let cnt = (self.sdl.SDL_GetPerformanceCounter)() as f64;
             let freq = (self.sdl.SDL_GetPerformanceFrequency)().max(1) as f64;
             cnt / freq
+        }
+    }
+
+    /// Initialize SDL audio subsystem and open a 44.1 kHz stereo S16 output device.
+    /// Returns `None` gracefully if no audio backend is available.
+    pub fn open_audio_device(&self, freq: i32, channels: u8, samples: u16) -> Option<u32> {
+        unsafe {
+            if (self.sdl.SDL_InitSubSystem)(SDL_INIT_AUDIO) != 0 {
+                return None;
+            }
+            let desired = SdlAudioSpec {
+                freq,
+                format: AUDIO_S16LSB,
+                channels,
+                samples,
+                ..Default::default()
+            };
+            let mut obtained = SdlAudioSpec::default();
+            let dev = (self.sdl.SDL_OpenAudioDevice)(
+                std::ptr::null(),
+                0,
+                &desired,
+                &mut obtained,
+                0, // let SDL resample if hardware differs so we always feed exact desired format
+            );
+            if dev == 0 {
+                return None;
+            }
+            (self.sdl.SDL_PauseAudioDevice)(dev, 0);
+            Some(dev)
+        }
+    }
+
+    pub fn queue_audio(&self, dev: u32, pcm_i16: &[i16]) {
+        if dev == 0 || pcm_i16.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = (self.sdl.SDL_QueueAudio)(
+                dev,
+                pcm_i16.as_ptr() as *const c_void,
+                (pcm_i16.len() * std::mem::size_of::<i16>()) as u32,
+            );
+        }
+    }
+
+    pub fn queued_audio_bytes(&self, dev: u32) -> u32 {
+        if dev == 0 {
+            return 0;
+        }
+        unsafe { (self.sdl.SDL_GetQueuedAudioSize)(dev) }
+    }
+
+    pub fn clear_queued_audio(&self, dev: u32) {
+        if dev != 0 {
+            unsafe {
+                (self.sdl.SDL_ClearQueuedAudio)(dev);
+            }
+        }
+    }
+
+    pub fn close_audio_device(&self, dev: u32) {
+        if dev != 0 {
+            unsafe {
+                (self.sdl.SDL_CloseAudioDevice)(dev);
+            }
         }
     }
 }

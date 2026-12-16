@@ -114,6 +114,25 @@ impl Vec3 {
     }
 
     #[inline]
+    pub fn normalize_or_zero(self) -> Self {
+        let len = self.length();
+        if len > 1e-6 {
+            self.scale(1.0 / len)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    #[inline]
+    pub fn lerp(self, o: Self, t: f32) -> Self {
+        Self::new(
+            self.x + (o.x - self.x) * t,
+            self.y + (o.y - self.y) * t,
+            self.z + (o.z - self.z) * t,
+        )
+    }
+
+    #[inline]
     pub fn min(self, o: Self) -> Self {
         Self::new(self.x.min(o.x), self.y.min(o.y), self.z.min(o.z))
     }
@@ -191,6 +210,30 @@ impl Mat3 {
         let mz = Self::from_rows([cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0]);
 
         mx.mul_mat3(&my).mul_mat3(&mz)
+    }
+
+    #[inline]
+    pub fn transpose(&self) -> Self {
+        let m = &self.m;
+        Self::from_rows([m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]])
+    }
+
+    /// Rotation matrix around unit axis `axis` by `angle_rad` (right-handed).
+    pub fn from_axis_angle(axis: Vec3, angle_rad: f32) -> Self {
+        let u = axis.normalize_or_z();
+        let (s, c) = angle_rad.sin_cos();
+        let omc = 1.0 - c;
+        Self::from_rows([
+            c + u.x * u.x * omc,
+            u.x * u.y * omc - u.z * s,
+            u.x * u.z * omc + u.y * s,
+            u.y * u.x * omc + u.z * s,
+            c + u.y * u.y * omc,
+            u.y * u.z * omc - u.x * s,
+            u.z * u.x * omc - u.y * s,
+            u.z * u.y * omc + u.x * s,
+            c + u.z * u.z * omc,
+        ])
     }
 }
 
@@ -312,6 +355,32 @@ impl Mat4 {
             ],
         }
     }
+
+    /// Build a column-major 4x4 matrix from a similarity `Transform`.
+    pub fn from_transform(t: &Transform) -> Self {
+        let m = &t.rotation.m;
+        let s = t.scale;
+        Self {
+            c: [
+                m[0] * s,
+                m[3] * s,
+                m[6] * s,
+                0.0,
+                m[1] * s,
+                m[4] * s,
+                m[7] * s,
+                0.0,
+                m[2] * s,
+                m[5] * s,
+                m[8] * s,
+                0.0,
+                t.translation.x,
+                t.translation.y,
+                t.translation.z,
+                1.0,
+            ],
+        }
+    }
 }
 
 /// Axis-aligned bounding box in world space.
@@ -349,6 +418,50 @@ impl Aabb {
     #[inline]
     pub fn center(&self) -> Vec3 {
         self.min.add(self.max).scale(0.5)
+    }
+
+    #[inline]
+    pub fn expanded(&self, margin: f32) -> Self {
+        let m = Vec3::new(margin, margin, margin);
+        Self {
+            min: self.min.sub(m),
+            max: self.max.add(m),
+        }
+    }
+
+    /// Ray-AABB slab intersection returning nearest distance `t` in `[0.0, max_dist]`.
+    pub fn intersects_ray(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+        if !self.is_valid() {
+            return None;
+        }
+        let mut tmin = 0.0f32;
+        let mut tmax = max_dist;
+
+        let axes = [
+            (origin.x, dir.x, self.min.x, self.max.x),
+            (origin.y, dir.y, self.min.y, self.max.y),
+            (origin.z, dir.z, self.min.z, self.max.z),
+        ];
+        for (o, d, bmin, bmax) in axes {
+            if d.abs() < 1e-8 {
+                if o < bmin || o > bmax {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t1 = (bmin - o) * inv;
+                let mut t2 = (bmax - o) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+        Some(tmin)
     }
 }
 

@@ -14,12 +14,16 @@ pub const GRID_VERTS: usize = 33;
 const TERRAIN_UV_SCALE: f32 = 0.5;
 
 /// Lookup table for sampling terrain height across loaded exterior cells.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TerrainHeightMap {
     cells: HashMap<(i32, i32), Vec<f32>>,
 }
 
 impl TerrainHeightMap {
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
     pub fn insert(&mut self, gx: i32, gy: i32, heights: Vec<f32>) {
         if heights.len() == GRID_VERTS * GRID_VERTS {
             self.cells.insert((gx, gy), heights);
@@ -44,6 +48,16 @@ impl TerrainHeightMap {
         let hx0 = h00 + (h10 - h00) * fx;
         let hx1 = h01 + (h11 - h01) * fx;
         Some(hx0 + (hx1 - hx0) * fy)
+    }
+
+    pub fn sample_normal(&self, world_x: f32, world_y: f32) -> Option<Vec3> {
+        let eps = 8.0f32;
+        let hc = self.sample(world_x, world_y)?;
+        let hx = self.sample(world_x + eps, world_y).unwrap_or(hc);
+        let hy = self.sample(world_x, world_y + eps).unwrap_or(hc);
+        let dhdx = (hx - hc) / eps;
+        let dhdy = (hy - hc) / eps;
+        Some(Vec3::new(-dhdx, -dhdy, 1.0).normalize_or_z())
     }
 }
 
@@ -142,6 +156,7 @@ pub fn build_land_batches(
             texture_path: base_tex,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            unlit: false,
             layer: -1,
             aabb,
         });
@@ -229,6 +244,7 @@ pub fn build_land_batches(
                     texture_path: Some(tex_path),
                     alpha_mode: AlphaMode::TerrainSplat,
                     double_sided: false,
+                    unlit: false,
                     layer: splat.layer,
                     aabb: s_aabb,
                 });
