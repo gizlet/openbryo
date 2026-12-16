@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openbryo-formats",
+    "crates/openbryo-world",
+    "crates/openbryo-gfx",
+    "crates/openbryo-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/gizlet/openbryo"
+
+[workspace.dependencies]
+flate2 = "1.0"
+libc = "0.2"
+openbryo-formats = { path = "crates/openbryo-formats" }
+openbryo-world = { path = "crates/openbryo-world" }
+openbryo-gfx = { path = "crates/openbryo-gfx" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

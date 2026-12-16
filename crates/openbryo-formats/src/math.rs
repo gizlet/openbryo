@@ -1,0 +1,462 @@
+//! Clean-room 3D math primitives for Gamebryo's right-handed Z-up world space.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    #[inline]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    #[inline]
+    pub const fn to_array(self) -> [f32; 2] {
+        [self.x, self.y]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const ONE: Self = Self {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
+    pub const X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    pub const Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    #[inline]
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    #[inline]
+    pub const fn to_array(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    #[inline]
+    pub fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    #[inline]
+    pub fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    #[inline]
+    pub fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    #[inline]
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline]
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    #[inline]
+    pub fn length_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    #[inline]
+    pub fn length(self) -> f32 {
+        self.length_sq().sqrt()
+    }
+
+    #[inline]
+    pub fn normalize_or_z(self) -> Self {
+        let len = self.length();
+        if len > 1e-6 {
+            self.scale(1.0 / len)
+        } else {
+            Self::Z
+        }
+    }
+
+    #[inline]
+    pub fn min(self, o: Self) -> Self {
+        Self::new(self.x.min(o.x), self.y.min(o.y), self.z.min(o.z))
+    }
+
+    #[inline]
+    pub fn max(self, o: Self) -> Self {
+        Self::new(self.x.max(o.x), self.y.max(o.y), self.z.max(o.z))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Vec4 {
+    #[inline]
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+}
+
+/// Row-major 3x3 matrix (`m[row * 3 + col]`), matching NIF's `NiMatrix3`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat3 {
+    pub m: [f32; 9],
+}
+
+impl Mat3 {
+    pub const IDENTITY: Self = Self {
+        m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    };
+
+    #[inline]
+    pub const fn from_rows(m: [f32; 9]) -> Self {
+        Self { m }
+    }
+
+    #[inline]
+    pub fn mul_vec3(&self, v: Vec3) -> Vec3 {
+        Vec3::new(
+            self.m[0] * v.x + self.m[1] * v.y + self.m[2] * v.z,
+            self.m[3] * v.x + self.m[4] * v.y + self.m[5] * v.z,
+            self.m[6] * v.x + self.m[7] * v.y + self.m[8] * v.z,
+        )
+    }
+
+    #[inline]
+    pub fn mul_mat3(&self, o: &Self) -> Self {
+        let mut out = [0.0f32; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                out[r * 3 + c] = self.m[r * 3] * o.m[c]
+                    + self.m[r * 3 + 1] * o.m[3 + c]
+                    + self.m[r * 3 + 2] * o.m[6 + c];
+            }
+        }
+        Self { m: out }
+    }
+
+    /// Gamebryo `REFR` rotation from Euler angles `(rx, ry, rz)` in radians.
+    ///
+    /// Gamebryo's `NiMatrix3::FromEulerAnglesXYZ` builds clockwise rotations
+    /// `Rx(-rx) * Ry(-ry) * Rz(-rz)` when transforming column vectors `v' = R * v`.
+    pub fn from_refr_euler(rx: f32, ry: f32, rz: f32) -> Self {
+        let (sx, cx) = rx.sin_cos();
+        let (sy, cy) = ry.sin_cos();
+        let (sz, cz) = rz.sin_cos();
+
+        let mx = Self::from_rows([1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx]);
+        let my = Self::from_rows([cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy]);
+        let mz = Self::from_rows([cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0]);
+
+        mx.mul_mat3(&my).mul_mat3(&mz)
+    }
+}
+
+/// Similarity transform `p' = translation + scale * (rotation * p)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Mat3,
+    pub scale: f32,
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        translation: Vec3::ZERO,
+        rotation: Mat3::IDENTITY,
+        scale: 1.0,
+    };
+
+    #[inline]
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        self.rotation.mul_vec3(p).scale(self.scale).add(self.translation)
+    }
+
+    #[inline]
+    pub fn transform_normal(&self, n: Vec3) -> Vec3 {
+        self.rotation.mul_vec3(n).normalize_or_z()
+    }
+
+    /// Compose `self * child` so `(self * child)(p) = self(child(p))`.
+    #[inline]
+    pub fn combine(&self, child: &Self) -> Self {
+        Self {
+            translation: self.transform_point(child.translation),
+            rotation: self.rotation.mul_mat3(&child.rotation),
+            scale: self.scale * child.scale,
+        }
+    }
+}
+
+/// Column-major 4x4 matrix suitable for OpenGL `glUniformMatrix4fv(..., GL_FALSE, ...)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat4 {
+    pub c: [f32; 16],
+}
+
+impl Mat4 {
+    pub const IDENTITY: Self = Self {
+        c: [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, //
+        ],
+    };
+
+    #[inline]
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = self.c[row] * rhs.c[col * 4]
+                    + self.c[4 + row] * rhs.c[col * 4 + 1]
+                    + self.c[8 + row] * rhs.c[col * 4 + 2]
+                    + self.c[12 + row] * rhs.c[col * 4 + 3];
+            }
+        }
+        Self { c: out }
+    }
+
+    /// Right-handed OpenGL perspective projection (clip Z in `[-1, 1]`).
+    pub fn perspective(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Self {
+        let f = 1.0 / (0.5 * fov_y_rad).tan();
+        let nf = 1.0 / (z_near - z_far);
+        Self {
+            c: [
+                f / aspect.max(1e-4),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                f,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                (z_far + z_near) * nf,
+                -1.0,
+                0.0,
+                0.0,
+                2.0 * z_far * z_near * nf,
+                0.0,
+            ],
+        }
+    }
+
+    /// Right-handed look-at view matrix.
+    pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
+        let f = target.sub(eye).normalize_or_z();
+        let s = f.cross(up).normalize_or_z();
+        let u = s.cross(f);
+        Self {
+            c: [
+                s.x,
+                u.x,
+                -f.x,
+                0.0,
+                s.y,
+                u.y,
+                -f.y,
+                0.0,
+                s.z,
+                u.z,
+                -f.z,
+                0.0,
+                -s.dot(eye),
+                -u.dot(eye),
+                f.dot(eye),
+                1.0,
+            ],
+        }
+    }
+}
+
+/// Axis-aligned bounding box in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Aabb {
+    pub const EMPTY: Self = Self {
+        min: Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+        max: Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+    };
+
+    #[inline]
+    pub fn expand(&mut self, p: Vec3) {
+        self.min = self.min.min(p);
+        self.max = self.max.max(p);
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        if other.is_valid() {
+            self.expand(other.min);
+            self.expand(other.max);
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z
+    }
+
+    #[inline]
+    pub fn center(&self) -> Vec3 {
+        self.min.add(self.max).scale(0.5)
+    }
+}
+
+/// Six frustum planes `(a, b, c, d)` with inward-pointing normals (`a*x + b*y + c*z + d >= 0` inside).
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum {
+    pub planes: [Vec4; 6],
+}
+
+impl Frustum {
+    /// Extract frustum planes from a combined view-projection matrix (Gribb-Hartmann method).
+    pub fn from_view_proj(vp: &Mat4) -> Self {
+        let m = &vp.c;
+        let row = |r: usize| Vec4::new(m[r], m[4 + r], m[8 + r], m[12 + r]);
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+
+        let norm = |p: Vec4| {
+            let len = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
+            if len > 1e-6 {
+                Vec4::new(p.x / len, p.y / len, p.z / len, p.w / len)
+            } else {
+                p
+            }
+        };
+
+        let add = |a: Vec4, b: Vec4| Vec4::new(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        let sub = |a: Vec4, b: Vec4| Vec4::new(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+
+        Self {
+            planes: [
+                norm(add(r3, r0)), // Left
+                norm(sub(r3, r0)), // Right
+                norm(add(r3, r1)), // Bottom
+                norm(sub(r3, r1)), // Top
+                norm(add(r3, r2)), // Near
+                norm(sub(r3, r2)), // Far
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        if !aabb.is_valid() {
+            return false;
+        }
+        for p in &self.planes {
+            let px = if p.x >= 0.0 { aabb.max.x } else { aabb.min.x };
+            let py = if p.y >= 0.0 { aabb.max.y } else { aabb.min.y };
+            let pz = if p.z >= 0.0 { aabb.max.z } else { aabb.min.z };
+            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refr_yaw_rotates_north_toward_east() {
+        let r = Mat3::from_refr_euler(0.0, 0.0, std::f32::consts::FRAC_PI_2);
+        let east = r.mul_vec3(Vec3::Y);
+        assert!((east.x - 1.0).abs() < 1e-5);
+        assert!(east.y.abs() < 1e-5);
+        assert!(east.z.abs() < 1e-5);
+    }
+
+    #[test]
+    fn transform_combine_matches_sequential_application() {
+        let parent = Transform {
+            translation: Vec3::new(10.0, -5.0, 3.0),
+            rotation: Mat3::from_refr_euler(0.3, -0.4, 0.8),
+            scale: 2.0,
+        };
+        let child = Transform {
+            translation: Vec3::new(1.0, 2.0, -4.0),
+            rotation: Mat3::from_refr_euler(-0.2, 0.5, 0.1),
+            scale: 0.5,
+        };
+        let p = Vec3::new(3.0, -1.0, 7.0);
+        let a = parent.transform_point(child.transform_point(p));
+        let b = parent.combine(&child).transform_point(p);
+        assert!((a.x - b.x).abs() < 1e-4);
+        assert!((a.y - b.y).abs() < 1e-4);
+        assert!((a.z - b.z).abs() < 1e-4);
+    }
+
+    #[test]
+    fn frustum_culling_accepts_front_and_rejects_behind() {
+        let view = Mat4::look_at(Vec3::ZERO, Vec3::Y, Vec3::Z);
+        let proj = Mat4::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 1000.0);
+        let frustum = Frustum::from_view_proj(&proj.mul(&view));
+
+        let in_front = Aabb {
+            min: Vec3::new(-5.0, 20.0, -5.0),
+            max: Vec3::new(5.0, 30.0, 5.0),
+        };
+        let behind = Aabb {
+            min: Vec3::new(-5.0, -30.0, -5.0),
+            max: Vec3::new(5.0, -20.0, 5.0),
+        };
+        assert!(frustum.intersects_aabb(&in_front));
+        assert!(!frustum.intersects_aabb(&behind));
+    }
+}

@@ -1,0 +1,33 @@
+pub mod scene;
+pub mod terrain;
+
+use openbryo_formats::math::Aabb;
+
+/// Compact 36-byte GPU vertex shared across static NIF meshes and terrain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlphaMode {
+    Opaque,
+    TerrainSplat,
+    AlphaTest(u8),
+    AlphaBlend,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshBatch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub texture_path: Option<String>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub layer: i16,
+    pub aabb: Aabb,
+}

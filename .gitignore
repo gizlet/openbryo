@@ -1,0 +1,41 @@
+# Build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Copyrighted game data & binary assets (STRICT: never commit)
+Data/
+data/
+*.esm
+*.ESM
+*.esp
+*.ESP
+*.bsa
+*.BSA
+*.nif
+*.NIF
+*.kf
+*.KF
+*.dds
+*.DDS
+*.exe
+*.EXE
+*.fos
+*.FOS
+*.bik
+*.BIK
+*.sdp
+*.SDP
+
+# Screenshots & local captures
+*.ppm
+*.PPM
+*.png
+*.PNG
+*.bmp
+*.BMP
