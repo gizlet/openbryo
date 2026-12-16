@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::Result;
+use openbryo_world::actors::AnimLibrary;
 use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
 
 use crate::manifest::{PackManifest, PackedCellEntry};
+use crate::obanim::AnimPack;
 use crate::obcell::read_scene_file;
 use crate::obidx::read_esm_index_file;
 use crate::obmsh::MeshPack;
@@ -20,6 +22,7 @@ pub struct PackedDataset {
     manifest: PackManifest,
     textures: Option<TexturePack>,
     meshes: Option<MeshPack>,
+    anims: Option<AnimPack>,
 }
 
 impl PackedDataset {
@@ -48,12 +51,20 @@ impl PackedDataset {
             None
         };
 
+        let anim_path = pack_dir.join("anims.obanim");
+        let anims = if anim_path.is_file() {
+            Some(AnimPack::open(&anim_path)?)
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             data_dir,
             pack_dir,
             manifest,
             textures,
             meshes,
+            anims,
         }))
     }
 
@@ -71,6 +82,16 @@ impl PackedDataset {
 
     pub fn meshes(&self) -> Option<&MeshPack> {
         self.meshes.as_ref()
+    }
+
+    pub fn anims(&self) -> Option<&AnimPack> {
+        self.anims.as_ref()
+    }
+
+    pub fn populate_anim_library(&self, lib: &mut AnimLibrary) {
+        if let Some(a) = &self.anims {
+            a.populate_library(lib);
+        }
     }
 
     /// Load the pre-baked `EsmIndex` + embedded `DialogueDatabase` from `index.obidx`.

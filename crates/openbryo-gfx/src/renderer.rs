@@ -357,6 +357,7 @@ struct GpuBatch {
     vao: GLuint,
     vbo: GLuint,
     ebo: GLuint,
+    vertex_count: usize,
     index_count: GLsizei,
     texture: GLuint,
     alpha_mode: AlphaMode,
@@ -632,6 +633,7 @@ impl Renderer {
                 vao,
                 vbo,
                 ebo,
+                vertex_count: batch.vertices.len(),
                 index_count: batch.indices.len() as GLsizei,
                 texture,
                 alpha_mode: batch.alpha_mode,
@@ -642,26 +644,26 @@ impl Renderer {
             });
         }
 
-        // 3. Upload actor groups
+        // 3. Upload actor groups (1:1 aligned with `scene.actors` & `actor.batches`, GL_DYNAMIC_DRAW
+        //    so `.kf` skeletal re-skinning updates VBO vertices in-place via glBufferSubData)
         for actor in &scene.actors {
             let mut gpu_batches = Vec::with_capacity(actor.batches.len());
             for batch in &actor.batches {
-                if batch.indices.is_empty() || batch.vertices.is_empty() {
-                    continue;
-                }
                 let texture = match batch.texture_path.as_deref() {
                     Some(path) => {
                         self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
                     }
                     None => self.white_tex,
                 };
-                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                let (vao, vbo, ebo) =
+                    upload_mesh_usage(&self.gl, &batch.vertices, &batch.indices, GL_DYNAMIC_DRAW);
                 self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
                     + batch.indices.len() * size_of::<u32>();
                 gpu_batches.push(GpuBatch {
                     vao,
                     vbo,
                     ebo,
+                    vertex_count: batch.vertices.len(),
                     index_count: batch.indices.len() as GLsizei,
                     texture,
                     alpha_mode: batch.alpha_mode,
@@ -671,14 +673,12 @@ impl Renderer {
                     max_draw_dist: batch.max_draw_dist,
                 });
             }
-            if !gpu_batches.is_empty() {
-                self.actors.push(GpuActorGroup {
-                    transform: actor.transform,
-                    aabb: actor.aabb,
-                    phase: actor.phase,
-                    batches: gpu_batches,
-                });
-            }
+            self.actors.push(GpuActorGroup {
+                transform: actor.transform,
+                aabb: actor.aabb,
+                phase: actor.phase,
+                batches: gpu_batches,
+            });
         }
 
         // 4. Upload loose pickable world items
@@ -701,6 +701,7 @@ impl Renderer {
                     vao,
                     vbo,
                     ebo,
+                    vertex_count: batch.vertices.len(),
                     index_count: batch.indices.len() as GLsizei,
                     texture,
                     alpha_mode: batch.alpha_mode,
@@ -776,6 +777,7 @@ impl Renderer {
                     vao,
                     vbo,
                     ebo,
+                    vertex_count: batch.vertices.len(),
                     index_count: batch.indices.len() as GLsizei,
                     texture,
                     alpha_mode: batch.alpha_mode,
@@ -842,6 +844,7 @@ impl Renderer {
                     vao,
                     vbo,
                     ebo,
+                    vertex_count: verts.len(),
                     index_count: mesh.indices.len() as GLsizei,
                     texture,
                     alpha_mode,
@@ -885,6 +888,28 @@ impl Renderer {
             align_rot,
         });
         self.recompute_texture_stats();
+    }
+
+    /// Update dynamic vertex buffers for an animated actor in-place via `glBufferSubData`.
+    pub fn update_actor_vertices(&self, actor_idx: usize, batches: &[Vec<Vertex>]) {
+        let Some(actor) = self.actors.get(actor_idx) else {
+            return;
+        };
+        unsafe {
+            for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
+                if verts.is_empty() || verts.len() != gb.vertex_count {
+                    continue;
+                }
+                (self.gl.BindBuffer)(GL_ARRAY_BUFFER, gb.vbo);
+                (self.gl.BufferSubData)(
+                    GL_ARRAY_BUFFER,
+                    0,
+                    (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
+                    verts.as_ptr() as *const c_void,
+                );
+            }
+            (self.gl.BindBuffer)(GL_ARRAY_BUFFER, 0);
+        }
     }
 
     /// Render a single crisp Fallout loading splash frame immediately before blocking on cell load.
@@ -1732,7 +1757,14 @@ impl Renderer {
             // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane; hidden behind modal UI)
             let modal_open = matches!(
                 params.hud.map(|h| &h.overlay),
-                Some(UiOverlay::Dialogue(_) | UiOverlay::PipBoy(_) | UiOverlay::Loot(_) | UiOverlay::Loading(_))
+                Some(
+                    UiOverlay::Dialogue(_)
+                        | UiOverlay::PipBoy(_)
+                        | UiOverlay::Loot(_)
+                        | UiOverlay::Barter(_)
+                        | UiOverlay::Lockpick(_)
+                        | UiOverlay::Loading(_)
+                )
             );
             if !modal_open {
                 if let Some(vm) = &self.viewmodel {
@@ -2189,7 +2221,8 @@ fn actor_pose_model_matrix(
     pose: &ActorRenderPose,
     time_sec: f32,
 ) -> Mat4 {
-    let (sway, breathe) = if pose.alive {
+    // Only apply procedural sway/breathe fallback when the actor is NOT driven by real `.kf` skinning.
+    let (sway, breathe) = if pose.alive && !pose.kf_animated {
         (
             (time_sec * 0.85 + actor.phase).sin() * 2.2_f32.to_radians(),
             (time_sec * 1.75 + actor.phase).sin() * 0.50,
@@ -2287,6 +2320,15 @@ fn upload_solid_rgba(gl: &Gl, rgba: [u8; 4]) -> GLuint {
 }
 
 fn upload_mesh(gl: &Gl, verts: &[Vertex], indices: &[u32]) -> (GLuint, GLuint, GLuint) {
+    upload_mesh_usage(gl, verts, indices, GL_STATIC_DRAW)
+}
+
+fn upload_mesh_usage(
+    gl: &Gl,
+    verts: &[Vertex],
+    indices: &[u32],
+    vbo_usage: GLenum,
+) -> (GLuint, GLuint, GLuint) {
     let mut vao = 0;
     let mut vbo = 0;
     let mut ebo = 0;
@@ -2302,7 +2344,7 @@ fn upload_mesh(gl: &Gl, verts: &[Vertex], indices: &[u32]) -> (GLuint, GLuint, G
             GL_ARRAY_BUFFER,
             (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
             verts.as_ptr() as *const c_void,
-            GL_STATIC_DRAW,
+            vbo_usage,
         );
 
         (gl.GenBuffers)(1, &mut ebo);

@@ -1,0 +1,292 @@
+//! Compact binary pack (`anims.obanim`) for pre-decoded `.kf` skeletal animation clips.
+//!
+//! Eliminates runtime `.kf` BSA lookups and B-spline baking in standalone packed builds so
+//! actors animate smoothly with zero `.bsa` files on handheld storage.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use openbryo_formats::kf::{BoneTrack, KfClip};
+use openbryo_formats::math::Quat;
+use openbryo_formats::{normalize_vfs_path, FormatError, Result};
+use openbryo_world::actors::AnimLibrary;
+
+use crate::binio::{BinReader, BinWriter};
+use crate::PACK_SCHEMA_VERSION;
+
+const OBANIM_MAGIC: &[u8; 8] = b"OBANM01\0";
+
+/// In-memory catalog of pre-decoded `.kf` clips loaded from `anims.obanim`.
+#[derive(Clone, Debug, Default)]
+pub struct AnimPack {
+    clips: HashMap<String, KfClip>,
+}
+
+impl AnimPack {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let bytes = fs::read(path.as_ref())?;
+        decode_anim_pack(&bytes)
+    }
+
+    pub fn from_entries(entries: Vec<(String, KfClip)>) -> Self {
+        let mut clips = HashMap::with_capacity(entries.len());
+        for (p, c) in entries {
+            clips.insert(normalize_vfs_path(&p), c);
+        }
+        Self { clips }
+    }
+
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn get(&self, vfs_path: &str) -> Option<&KfClip> {
+        self.clips.get(&normalize_vfs_path(vfs_path))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &KfClip)> {
+        self.clips.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Seed an `AnimLibrary` with every pre-baked `.kf` clip in this pack.
+    pub fn populate_library(&self, lib: &mut AnimLibrary) {
+        for (path, clip) in &self.clips {
+            lib.insert_prebaked(path.clone(), clip.clone());
+        }
+    }
+}
+
+/// Encode `(vfs_path, KfClip)` entries into deterministic `anims.obanim` bytes.
+pub fn encode_anim_pack(entries: &[(String, KfClip)]) -> Vec<u8> {
+    let mut sorted: Vec<(&str, &KfClip)> = entries.iter().map(|(p, c)| (p.as_str(), c)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut w = BinWriter::with_capacity(512 * 1024);
+    w.write_bytes(OBANIM_MAGIC);
+    w.write_u32(PACK_SCHEMA_VERSION);
+    w.write_u32(sorted.len() as u32);
+
+    for (path, clip) in sorted {
+        w.write_str(path);
+        write_kf_clip(&mut w, clip);
+    }
+    w.into_bytes()
+}
+
+pub fn write_anim_pack<P: AsRef<Path>>(path: P, entries: &[(String, KfClip)]) -> Result<usize> {
+    let bytes = encode_anim_pack(entries);
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path.as_ref(), &bytes)?;
+    Ok(bytes.len())
+}
+
+pub fn decode_anim_pack(bytes: &[u8]) -> Result<AnimPack> {
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_array::<8>()?;
+    if &magic != OBANIM_MAGIC {
+        return Err(FormatError::InvalidData("bad .obanim magic".into()));
+    }
+    let version = r.read_u32()?;
+    if version != PACK_SCHEMA_VERSION {
+        return Err(FormatError::Unsupported(format!(
+            "unsupported .obanim schema version {version}"
+        )));
+    }
+    let count = r.read_u32()? as usize;
+    let mut clips = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let path = normalize_vfs_path(&r.read_str()?);
+        let clip = read_kf_clip(&mut r)?;
+        clips.insert(path, clip);
+    }
+    Ok(AnimPack { clips })
+}
+
+fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
+    w.write_str(&clip.name);
+    w.write_f32(clip.duration);
+    w.write_u32(clip.cycle_type);
+    w.write_f32(clip.frequency);
+    w.write_opt_str(clip.accum_root.as_deref());
+
+    let mut bone_names: Vec<&String> = clip.tracks.keys().collect();
+    bone_names.sort_unstable();
+    w.write_u32(bone_names.len() as u32);
+    for bone in bone_names {
+        let tr = &clip.tracks[bone];
+        w.write_str(bone);
+        match tr.base_translation {
+            Some(v) => {
+                w.write_u8(1);
+                w.write_vec3(v);
+            }
+            None => w.write_u8(0),
+        }
+        match tr.base_rotation {
+            Some(q) => {
+                w.write_u8(1);
+                write_quat(w, q);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_opt_f32(tr.base_scale);
+
+        w.write_u32(tr.rot_keys.len() as u32);
+        for &(t, q) in &tr.rot_keys {
+            w.write_f32(t);
+            write_quat(w, q);
+        }
+
+        w.write_u32(tr.trans_keys.len() as u32);
+        for &(t, v) in &tr.trans_keys {
+            w.write_f32(t);
+            w.write_vec3(v);
+        }
+
+        w.write_u32(tr.scale_keys.len() as u32);
+        for &(t, s) in &tr.scale_keys {
+            w.write_f32(t);
+            w.write_f32(s);
+        }
+    }
+}
+
+fn read_kf_clip(r: &mut BinReader<'_>) -> Result<KfClip> {
+    let name = r.read_str()?;
+    let duration = r.read_f32()?;
+    let cycle_type = r.read_u32()?;
+    let frequency = r.read_f32()?;
+    let accum_root = r.read_opt_str()?;
+
+    let tn = r.read_u32()? as usize;
+    let mut tracks = HashMap::with_capacity(tn);
+    for _ in 0..tn {
+        let bone = r.read_str()?;
+        let base_translation = if r.read_u8()? != 0 {
+            Some(r.read_vec3()?)
+        } else {
+            None
+        };
+        let base_rotation = if r.read_u8()? != 0 {
+            Some(read_quat(r)?)
+        } else {
+            None
+        };
+        let base_scale = r.read_opt_f32()?;
+
+        let rn = r.read_u32()? as usize;
+        let mut rot_keys = Vec::with_capacity(rn);
+        for _ in 0..rn {
+            rot_keys.push((r.read_f32()?, read_quat(r)?));
+        }
+
+        let trn = r.read_u32()? as usize;
+        let mut trans_keys = Vec::with_capacity(trn);
+        for _ in 0..trn {
+            trans_keys.push((r.read_f32()?, r.read_vec3()?));
+        }
+
+        let sn = r.read_u32()? as usize;
+        let mut scale_keys = Vec::with_capacity(sn);
+        for _ in 0..sn {
+            scale_keys.push((r.read_f32()?, r.read_f32()?));
+        }
+
+        tracks.insert(
+            bone,
+            BoneTrack {
+                base_translation,
+                base_rotation,
+                base_scale,
+                rot_keys,
+                trans_keys,
+                scale_keys,
+            },
+        );
+    }
+
+    Ok(KfClip {
+        name,
+        duration,
+        cycle_type,
+        frequency,
+        accum_root,
+        tracks,
+    })
+}
+
+#[inline]
+fn write_quat(w: &mut BinWriter, q: Quat) {
+    w.write_f32(q.w);
+    w.write_f32(q.x);
+    w.write_f32(q.y);
+    w.write_f32(q.z);
+}
+
+#[inline]
+fn read_quat(r: &mut BinReader<'_>) -> Result<Quat> {
+    Ok(Quat::new(
+        r.read_f32()?,
+        r.read_f32()?,
+        r.read_f32()?,
+        r.read_f32()?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbryo_formats::math::Vec3;
+
+    #[test]
+    fn obanim_roundtrip_preserves_kf_clip_and_sampling() {
+        let mut tracks = HashMap::new();
+        tracks.insert(
+            "bip01 spine".to_string(),
+            BoneTrack {
+                base_translation: Some(Vec3::new(0.0, 0.0, 10.0)),
+                base_rotation: Some(Quat::IDENTITY),
+                base_scale: Some(1.0),
+                rot_keys: vec![
+                    (0.0, Quat::IDENTITY),
+                    (1.0, Quat::from_euler_xyz(0.0, 0.0, 0.5)),
+                ],
+                trans_keys: vec![
+                    (0.0, Vec3::new(0.0, 0.0, 10.0)),
+                    (1.0, Vec3::new(0.0, 0.0, 12.0)),
+                ],
+                scale_keys: vec![(0.0, 1.0), (1.0, 1.05)],
+            },
+        );
+        let clip = KfClip {
+            name: "Idle".into(),
+            duration: 1.0,
+            cycle_type: 0,
+            frequency: 1.0,
+            accum_root: Some("bip01".into()),
+            tracks,
+        };
+        let bytes = encode_anim_pack(&[(
+            "meshes\\characters\\_male\\locomotion\\mtidle.kf".into(),
+            clip.clone(),
+        )]);
+        let dec = decode_anim_pack(&bytes).unwrap();
+        assert_eq!(dec.len(), 1);
+        let got = dec
+            .get("meshes/characters/_male/locomotion/mtidle.kf")
+            .unwrap();
+        assert_eq!(got.name, "Idle");
+        assert_eq!(got.accum_root.as_deref(), Some("bip01"));
+        let s0 = clip.sample_bone("Bip01 Spine", 0.5).unwrap();
+        let s1 = got.sample_bone("Bip01 Spine", 0.5).unwrap();
+        assert!((s0.translation.unwrap().z - s1.translation.unwrap().z).abs() < 1e-5);
+        assert!((s0.rotation.unwrap().dot(s1.rotation.unwrap()).abs() - 1.0).abs() < 1e-5);
+    }
+}

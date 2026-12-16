@@ -271,6 +271,141 @@ impl Transform {
             scale: self.scale * child.scale,
         }
     }
+
+    /// Invert a similarity transform (`rotation` assumed orthonormal, `scale != 0`).
+    #[inline]
+    pub fn inverse(&self) -> Self {
+        let inv_scale = if self.scale.abs() > 1e-6 {
+            1.0 / self.scale
+        } else {
+            1.0
+        };
+        let inv_rot = self.rotation.transpose();
+        let inv_trans = inv_rot.mul_vec3(self.translation).scale(-inv_scale);
+        Self {
+            translation: inv_trans,
+            rotation: inv_rot,
+            scale: inv_scale,
+        }
+    }
+}
+
+/// Unit quaternion `(w, x, y, z)` matching NIF's `NiQuaternion` layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quat {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Default for Quat {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quat {
+    pub const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    #[inline]
+    pub const fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
+        Self { w, x, y, z }
+    }
+
+    #[inline]
+    pub fn normalize(self) -> Self {
+        let len_sq = self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z;
+        if len_sq > 1e-12 && len_sq.is_finite() {
+            let inv = 1.0 / len_sq.sqrt();
+            Self::new(self.w * inv, self.x * inv, self.y * inv, self.z * inv)
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    #[inline]
+    pub fn dot(self, o: Self) -> f32 {
+        self.w * o.w + self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    /// Shortest-arc spherical linear interpolation between two unit quaternions.
+    pub fn slerp(self, mut other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mut cos_theta = self.dot(other);
+        if cos_theta < 0.0 {
+            other = Self::new(-other.w, -other.x, -other.y, -other.z);
+            cos_theta = -cos_theta;
+        }
+        if cos_theta > 0.9995 {
+            return Self::new(
+                self.w + (other.w - self.w) * t,
+                self.x + (other.x - self.x) * t,
+                self.y + (other.y - self.y) * t,
+                self.z + (other.z - self.z) * t,
+            )
+            .normalize();
+        }
+        let theta = cos_theta.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin();
+        if sin_theta.abs() < 1e-6 {
+            return self.normalize();
+        }
+        let s0 = ((1.0 - t) * theta).sin() / sin_theta;
+        let s1 = (t * theta).sin() / sin_theta;
+        Self::new(
+            self.w * s0 + other.w * s1,
+            self.x * s0 + other.x * s1,
+            self.y * s0 + other.y * s1,
+            self.z * s0 + other.z * s1,
+        )
+        .normalize()
+    }
+
+    /// Convert quaternion `(w, x, y, z)` to row-major right-handed `Mat3` matching NIF `NiMatrix3`.
+    #[inline]
+    pub fn to_mat3(self) -> Mat3 {
+        let q = self.normalize();
+        let xx = q.x * q.x;
+        let yy = q.y * q.y;
+        let zz = q.z * q.z;
+        let xy = q.x * q.y;
+        let xz = q.x * q.z;
+        let yz = q.y * q.z;
+        let wx = q.w * q.x;
+        let wy = q.w * q.y;
+        let wz = q.w * q.z;
+        Mat3::from_rows([
+            1.0 - 2.0 * (yy + zz),
+            2.0 * (xy - wz),
+            2.0 * (xz + wy),
+            2.0 * (xy + wz),
+            1.0 - 2.0 * (xx + zz),
+            2.0 * (yz - wx),
+            2.0 * (xz - wy),
+            2.0 * (yz + wx),
+            1.0 - 2.0 * (xx + yy),
+        ])
+    }
+
+    /// Build quaternion from Gamebryo XYZ Euler angles (radians).
+    pub fn from_euler_xyz(rx: f32, ry: f32, rz: f32) -> Self {
+        let (sx, cx) = (rx * 0.5).sin_cos();
+        let (sy, cy) = (ry * 0.5).sin_cos();
+        let (sz, cz) = (rz * 0.5).sin_cos();
+        Self::new(
+            cx * cy * cz - sx * sy * sz,
+            sx * cy * cz + cx * sy * sz,
+            cx * sy * cz - sx * cy * sz,
+            cx * cy * sz + sx * sy * cz,
+        )
+        .normalize()
+    }
 }
 
 /// Column-major 4x4 matrix suitable for OpenGL `glUniformMatrix4fv(..., GL_FALSE, ...)`.
@@ -571,5 +706,29 @@ mod tests {
         };
         assert!(frustum.intersects_aabb(&in_front));
         assert!(!frustum.intersects_aabb(&behind));
+    }
+
+    #[test]
+    fn quat_slerp_and_mat3_roundtrip_work() {
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_euler_xyz(0.0, 0.0, std::f32::consts::FRAC_PI_2);
+        let qmid = q0.slerp(q1, 0.5);
+        let m = qmid.to_mat3();
+        let v = m.mul_vec3(Vec3::X);
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((v.x - expected).abs() < 1e-4);
+        assert!((v.y - expected).abs() < 1e-4);
+        assert!(v.z.abs() < 1e-4);
+
+        let xf = Transform {
+            translation: Vec3::new(12.0, -5.0, 8.0),
+            rotation: m,
+            scale: 1.5,
+        };
+        let p = Vec3::new(3.0, 4.0, -2.0);
+        let back = xf.inverse().transform_point(xf.transform_point(p));
+        assert!((back.x - p.x).abs() < 1e-4);
+        assert!((back.y - p.y).abs() < 1e-4);
+        assert!((back.z - p.z).abs() < 1e-4);
     }
 }

@@ -7,10 +7,11 @@ use openbryo_formats::esm::{
     ensure_meshes_prefix, AltTexture, ArmorRecord, CreaRecord, EsmIndex, NpcRecord, PlacedActor,
     RaceGenderParts,
 };
+use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{
     parse_nif_skeleton, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions, NifMesh,
-    NifSkeleton,
+    NifSkeleton, NifSkinBinding,
 };
 use openbryo_formats::normalize_vfs_path;
 
@@ -26,8 +27,28 @@ const BMDT_RIGHT_HAND: u32 = 1 << 4;
 const BMDT_HAT: u32 = 1 << 10;
 const BMDT_HEADBAND_MASK: u32 = BMDT_HEAD | BMDT_HAIR | BMDT_HAT | (1 << 9) | (1 << 11) | (1 << 12);
 
+/// Per-batch CPU skinning data aligned 1:1 with `ActorInstance::batches`.
+#[derive(Clone, Debug)]
+pub struct SkinBatchRig {
+    /// `(lowercase_bone_name, inv_bind)` matrix palette entries.
+    pub bones: Vec<(String, Transform)>,
+    pub src_positions: Vec<[f32; 3]>,
+    pub src_normals: Vec<[f32; 3]>,
+    pub bone_indices: Vec<[u16; 4]>,
+    /// Quantized weights (`0..=255`; all zeros = unskinned static vertex).
+    pub bone_weights: Vec<[u8; 4]>,
+}
+
+/// Complete CPU skeletal animation rig attached to an `ActorInstance`.
+#[derive(Clone, Debug)]
+pub struct ActorSkinRig {
+    pub skeleton_path: String,
+    pub skeleton: NifSkeleton,
+    pub batch_rigs: Vec<SkinBatchRig>,
+}
+
 /// Renderable actor instance placed in the scene, with geometry in actor-local space (feet at Z=0)
-/// so the renderer can apply subtle idle breathing/sway and live combat AI motion with zero re-skinning.
+/// and an optional `ActorSkinRig` for real `.kf` skeletal animation.
 #[derive(Clone, Debug)]
 pub struct ActorInstance {
     pub form_id: u32,
@@ -36,6 +57,8 @@ pub struct ActorInstance {
     pub name: String,
     pub edid: String,
     pub is_creature: bool,
+    pub is_female: bool,
+    pub services: u32,
     pub max_hp: f32,
     pub attack_damage: f32,
     pub dt: f32,
@@ -48,6 +71,210 @@ pub struct ActorInstance {
     pub triangle_count: usize,
     pub phase: f32,
     pub batches: Vec<MeshBatch>,
+    pub skin_rig: Option<ActorSkinRig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActorAnimKind {
+    Idle,
+    Walk,
+    Attack,
+}
+
+/// Resolve ordered candidate `.kf` VFS paths for an actor's skeleton & motion state.
+pub fn resolve_actor_kf_candidates(
+    skeleton_path: &str,
+    is_creature: bool,
+    is_female: bool,
+    kind: ActorAnimKind,
+) -> Vec<String> {
+    let norm = normalize_vfs_path(skeleton_path);
+    let base_dir = parent_vfs_dir(&norm);
+    if !is_creature {
+        match kind {
+            ActorAnimKind::Idle => vec![
+                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
+                "meshes\\characters\\_male\\mtidle.kf".to_string(),
+            ],
+            ActorAnimKind::Walk => {
+                if is_female {
+                    vec![
+                        "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf".to_string(),
+                        "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf".to_string(),
+                        "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf".to_string(),
+                    ]
+                }
+            }
+            ActorAnimKind::Attack => vec![
+                "meshes\\characters\\_male\\h2hattackleft.kf".to_string(),
+                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
+            ],
+        }
+    } else if !base_dir.is_empty() {
+        match kind {
+            ActorAnimKind::Idle => vec![
+                format!("{base_dir}\\mtidle.kf"),
+                format!("{base_dir}\\locomotion\\mtidle.kf"),
+            ],
+            ActorAnimKind::Walk => vec![
+                format!("{base_dir}\\locomotion\\mtforward.kf"),
+                format!("{base_dir}\\locomotion\\mtfastforward.kf"),
+                format!("{base_dir}\\mtforward.kf"),
+                format!("{base_dir}\\mtidle.kf"),
+            ],
+            ActorAnimKind::Attack => vec![
+                format!("{base_dir}\\h2hattackleft.kf"),
+                format!("{base_dir}\\h2hattackright.kf"),
+                format!("{base_dir}\\h2hattackpower.kf"),
+                format!("{base_dir}\\mtidle.kf"),
+            ],
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// Runtime `.kf` clip cache backed by either pre-baked `.obanim` clips or raw VFS `.kf` files.
+#[derive(Default)]
+pub struct AnimLibrary {
+    clips: HashMap<String, Option<KfClip>>,
+}
+
+impl AnimLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_prebaked(&mut self, vfs_path: String, clip: KfClip) {
+        self.clips.insert(normalize_vfs_path(&vfs_path), Some(clip));
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clips.values().filter(|v| v.is_some()).count()
+    }
+
+    /// Look up or lazily load the best matching `.kf` clip for `actor` and `kind`.
+    pub fn get_for_actor(
+        &mut self,
+        actor: &ActorInstance,
+        kind: ActorAnimKind,
+        vfs: &Vfs,
+    ) -> Option<&KfClip> {
+        let skel_path = actor.skin_rig.as_ref()?.skeleton_path.as_str();
+        let candidates =
+            resolve_actor_kf_candidates(skel_path, actor.is_creature, actor.is_female, kind);
+        for cand in &candidates {
+            let key = normalize_vfs_path(cand);
+            if !self.clips.contains_key(&key) {
+                let loaded = vfs.read(&key).ok().and_then(|bytes| parse_kf(&bytes).ok());
+                self.clips.insert(key.clone(), loaded);
+            }
+            if self.clips.get(&key).and_then(|o| o.as_ref()).is_some() {
+                return self.clips.get(&key).and_then(|o| o.as_ref());
+            }
+        }
+        None
+    }
+}
+
+/// Re-skin all vertex batches of `actor` on CPU using `clip` at `time` (seconds).
+/// Returns `(animated_bone_count, max_vertex_displacement)` and writes updated vertices into `out_batches`.
+pub fn reskin_actor_with_kf(
+    actor: &ActorInstance,
+    clip: &KfClip,
+    time: f32,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return (0, 0.0);
+    };
+    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf(clip, time);
+    if animated_bones == 0 {
+        return (0, 0.0);
+    }
+
+    if out_batches.len() != actor.batches.len() {
+        out_batches.clear();
+        for b in &actor.batches {
+            out_batches.push(b.vertices.clone());
+        }
+    }
+
+    let mut max_disp_sq = 0.0f32;
+    let mut palette: Vec<Transform> = Vec::new();
+
+    for (bi, (batch, brig)) in actor.batches.iter().zip(rig.batch_rigs.iter()).enumerate() {
+        let dst = &mut out_batches[bi];
+        if dst.len() != batch.vertices.len() {
+            *dst = batch.vertices.clone();
+        }
+        if brig.bones.is_empty() || brig.src_positions.len() != dst.len() {
+            continue;
+        }
+        palette.clear();
+        palette.reserve(brig.bones.len());
+        for (bname, inv_bind) in &brig.bones {
+            let bw = posed_bones
+                .get(bname)
+                .or_else(|| rig.skeleton.bones.get(bname))
+                .copied()
+                .unwrap_or(Transform::IDENTITY);
+            palette.push(bw.combine(inv_bind));
+        }
+
+        for i in 0..dst.len() {
+            let bw = brig.bone_weights[i];
+            let w_total = (bw[0] as u32) + (bw[1] as u32) + (bw[2] as u32) + (bw[3] as u32);
+            if w_total == 0 {
+                continue;
+            }
+            let bi4 = brig.bone_indices[i];
+            let sp = Vec3::new(
+                brig.src_positions[i][0],
+                brig.src_positions[i][1],
+                brig.src_positions[i][2],
+            );
+            let sn = Vec3::new(
+                brig.src_normals[i][0],
+                brig.src_normals[i][1],
+                brig.src_normals[i][2],
+            );
+
+            let mut acc_p = Vec3::ZERO;
+            let mut acc_n = Vec3::ZERO;
+            let inv_w = 1.0 / (w_total as f32);
+            for slot in 0..4 {
+                let w_u8 = bw[slot];
+                if w_u8 == 0 {
+                    continue;
+                }
+                let pidx = bi4[slot] as usize;
+                if pidx >= palette.len() {
+                    continue;
+                }
+                let wf = (w_u8 as f32) * inv_w;
+                let xf = &palette[pidx];
+                acc_p = acc_p.add(xf.transform_point(sp).scale(wf));
+                acc_n = acc_n.add(xf.transform_normal(sn).scale(wf));
+            }
+            let prev = batch.vertices[i].pos;
+            let dx = acc_p.x - prev[0];
+            let dy = acc_p.y - prev[1];
+            let dz = acc_p.z - prev[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > max_disp_sq {
+                max_disp_sq = d2;
+            }
+            dst[i].pos = acc_p.to_array();
+            dst[i].normal = acc_n.normalize_or_z().to_array();
+        }
+    }
+
+    (animated_bones, max_disp_sq.sqrt())
 }
 
 struct SkeletonCache {
@@ -132,7 +359,7 @@ fn build_creature(
         l.contains("screen") && !l.contains("screenstatic")
     });
 
-    let mut local_batches: Vec<MeshBatch> = Vec::new();
+    let mut local_batches: Vec<(MeshBatch, Option<NifSkinBinding>)> = Vec::new();
     let mut local_aabb = Aabb::EMPTY;
 
     for part in &crea.model_parts {
@@ -195,7 +422,7 @@ fn build_creature(
 
     let world_aabb = transform_aabb(&local_aabb, &transform);
     let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(24.0, 260.0);
-    let triangle_count: usize = local_batches.iter().map(|b| b.indices.len() / 3).sum();
+    let triangle_count: usize = local_batches.iter().map(|(b, _)| b.indices.len() / 3).sum();
     let name = if !crea.full_name.is_empty() {
         crea.full_name.clone()
     } else if !crea.edid.is_empty() {
@@ -219,6 +446,13 @@ fn build_creature(
         loot_items = fallback_creature_loot(esm, &name);
     }
 
+    let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
+    let skin_rig = Some(ActorSkinRig {
+        skeleton_path: normalize_vfs_path(skel_path),
+        skeleton,
+        batch_rigs,
+    });
+
     Some(ActorInstance {
         form_id: placed.form_id,
         base_id: crea.form_id,
@@ -226,6 +460,8 @@ fn build_creature(
         name,
         edid: crea.edid.clone(),
         is_creature: true,
+        is_female: false,
+        services: 0,
         max_hp,
         attack_damage,
         dt: 0.0,
@@ -237,7 +473,8 @@ fn build_creature(
         aabb: world_aabb,
         triangle_count,
         phase: (idx as f32) * 1.37,
-        batches: merge_actor_batches(local_batches),
+        batches: merged_batches,
+        skin_rig,
     })
 }
 
@@ -284,7 +521,7 @@ fn build_npc(
     let has_hands_armor = (occupied_slots & (BMDT_LEFT_HAND | BMDT_RIGHT_HAND)) != 0;
     let wears_hat = (occupied_slots & BMDT_HEADBAND_MASK) != 0;
 
-    let mut local_batches: Vec<MeshBatch> = Vec::new();
+    let mut local_batches: Vec<(MeshBatch, Option<NifSkinBinding>)> = Vec::new();
     let mut local_aabb = Aabb::EMPTY;
 
     // 1. Worn armor / clothing meshes
@@ -537,7 +774,7 @@ fn build_npc(
 
     let world_aabb = transform_aabb(&local_aabb, &transform);
     let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(60.0, 180.0);
-    let triangle_count: usize = local_batches.iter().map(|b| b.indices.len() / 3).sum();
+    let triangle_count: usize = local_batches.iter().map(|(b, _)| b.indices.len() / 3).sum();
     let name = if !npc.full_name.is_empty() {
         npc.full_name.clone()
     } else if !npc.edid.is_empty() {
@@ -555,6 +792,13 @@ fn build_npc(
         }
     }
 
+    let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
+    let skin_rig = Some(ActorSkinRig {
+        skeleton_path: normalize_vfs_path(skel_path),
+        skeleton,
+        batch_rigs,
+    });
+
     Some(ActorInstance {
         form_id: placed.form_id,
         base_id: npc.form_id,
@@ -562,6 +806,8 @@ fn build_npc(
         name,
         edid: npc.edid.clone(),
         is_creature: false,
+        is_female: npc.is_female,
+        services: npc.services,
         max_hp,
         attack_damage: 14.0,
         dt: armor_dt,
@@ -573,7 +819,8 @@ fn build_npc(
         aabb: world_aabb,
         triangle_count,
         phase: (idx as f32) * 1.618,
-        batches: merge_actor_batches(local_batches),
+        batches: merged_batches,
+        skin_rig,
     })
 }
 
@@ -612,6 +859,9 @@ fn resolve_npc(esm: &EsmIndex, id: u32) -> Option<NpcRecord> {
         }
         if merged.inventory.is_empty() {
             merged.inventory = tpl.inventory.clone();
+        }
+        if merged.services == 0 {
+            merged.services = tpl.services;
         }
         cur_tplt = tpl.template_id;
     }
@@ -789,7 +1039,7 @@ fn append_nif_meshes(
     alt_override: Option<(&EsmIndex, &[AltTexture])>,
     race_parts: Option<&RaceGenderParts>,
     tint_rgb: Option<[u8; 3]>,
-    out_batches: &mut Vec<MeshBatch>,
+    out_batches: &mut Vec<(MeshBatch, Option<NifSkinBinding>)>,
     out_aabb: &mut Aabb,
 ) {
     for (mesh_idx, mesh) in meshes.iter().enumerate() {
@@ -859,22 +1109,28 @@ fn append_nif_meshes(
             });
         }
 
-        out_batches.push(MeshBatch {
-            vertices: verts,
-            indices: mesh.indices.clone(),
-            texture_path: tex_path,
-            alpha_mode,
-            double_sided: mesh.double_sided,
-            unlit: mesh.unlit,
-            layer: 0,
-            aabb,
-            max_draw_dist: 0.0,
-        });
+        out_batches.push((
+            MeshBatch {
+                vertices: verts,
+                indices: mesh.indices.clone(),
+                texture_path: tex_path,
+                alpha_mode,
+                double_sided: mesh.double_sided,
+                unlit: mesh.unlit,
+                layer: 0,
+                aabb,
+                max_draw_dist: 0.0,
+            },
+            mesh.skin_binding.clone(),
+        ));
     }
 }
 
-/// Merge actor submeshes sharing identical texture + alpha mode + double_sided + unlit to minimize draw calls.
-fn merge_actor_batches(batches: Vec<MeshBatch>) -> Vec<MeshBatch> {
+/// Merge actor submeshes sharing identical texture + alpha mode + double_sided + unlit to minimize draw calls,
+/// preserving per-vertex CPU skinning weights & bone palettes in lockstep.
+fn merge_actor_batches(
+    batches: Vec<(MeshBatch, Option<NifSkinBinding>)>,
+) -> (Vec<MeshBatch>, Vec<SkinBatchRig>) {
     #[derive(Hash, PartialEq, Eq)]
     struct Key {
         tex: Option<String>,
@@ -882,26 +1138,73 @@ fn merge_actor_batches(batches: Vec<MeshBatch>) -> Vec<MeshBatch> {
         ds: bool,
         unlit: bool,
     }
-    let mut map: HashMap<Key, MeshBatch> = HashMap::new();
-    for b in batches {
+
+    let make_rig = |b: &MeshBatch, bind: Option<NifSkinBinding>| -> SkinBatchRig {
+        if let Some(sb) = bind {
+            if sb.src_positions.len() == b.vertices.len() && sb.weights.len() == b.vertices.len() {
+                let mut bone_indices = Vec::with_capacity(sb.weights.len());
+                let mut bone_weights = Vec::with_capacity(sb.weights.len());
+                for (bi, bw) in sb.weights {
+                    bone_indices.push(bi);
+                    bone_weights.push(bw);
+                }
+                return SkinBatchRig {
+                    bones: sb.bones,
+                    src_positions: sb.src_positions.into_iter().map(Vec3::to_array).collect(),
+                    src_normals: sb.src_normals.into_iter().map(Vec3::to_array).collect(),
+                    bone_indices,
+                    bone_weights,
+                };
+            }
+        }
+        let n = b.vertices.len();
+        SkinBatchRig {
+            bones: Vec::new(),
+            src_positions: b.vertices.iter().map(|v| v.pos).collect(),
+            src_normals: b.vertices.iter().map(|v| v.normal).collect(),
+            bone_indices: vec![[0u16; 4]; n],
+            bone_weights: vec![[0u8; 4]; n],
+        }
+    };
+
+    let mut map: HashMap<Key, (MeshBatch, SkinBatchRig)> = HashMap::new();
+    for (b, bind) in batches {
         let key = Key {
             tex: b.texture_path.clone(),
             alpha: b.alpha_mode,
             ds: b.double_sided,
             unlit: b.unlit,
         };
-        if let Some(existing) = map.get_mut(&key) {
-            let base = existing.vertices.len() as u32;
+        let rig = make_rig(&b, bind);
+        if let Some((existing, ex_rig)) = map.get_mut(&key) {
+            let base_v = existing.vertices.len() as u32;
+            let base_b = ex_rig.bones.len() as u16;
             existing.vertices.extend_from_slice(&b.vertices);
-            existing.indices.extend(b.indices.iter().map(|&i| base + i));
+            existing.indices.extend(b.indices.iter().map(|&i| base_v + i));
             existing.aabb.merge(b.aabb);
+            ex_rig.bones.extend(rig.bones);
+            ex_rig.src_positions.extend(rig.src_positions);
+            ex_rig.src_normals.extend(rig.src_normals);
+            for mut bi in rig.bone_indices {
+                for slot in &mut bi {
+                    *slot = slot.saturating_add(base_b);
+                }
+                ex_rig.bone_indices.push(bi);
+            }
+            ex_rig.bone_weights.extend(rig.bone_weights);
         } else {
-            map.insert(key, b);
+            map.insert(key, (b, rig));
         }
     }
-    let mut out: Vec<MeshBatch> = map.into_values().collect();
-    out.sort_by(|a, b| a.texture_path.cmp(&b.texture_path));
-    out
+    let mut pairs: Vec<(MeshBatch, SkinBatchRig)> = map.into_values().collect();
+    pairs.sort_by(|a, b| a.0.texture_path.cmp(&b.0.texture_path));
+    let mut out_batches = Vec::with_capacity(pairs.len());
+    let mut out_rigs = Vec::with_capacity(pairs.len());
+    for (b, r) in pairs {
+        out_batches.push(b);
+        out_rigs.push(r);
+    }
+    (out_batches, out_rigs)
 }
 
 fn parent_vfs_dir(path: &str) -> &str {

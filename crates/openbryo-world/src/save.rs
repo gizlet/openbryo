@@ -8,7 +8,7 @@ use openbryo_formats::esm::EsmIndex;
 
 use crate::rpg::{InventoryItem, QuestProgress, RpgState};
 
-pub const SAVE_FORMAT_VERSION: u32 = 1;
+pub const SAVE_FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -40,6 +40,10 @@ pub struct SaveData {
     pub talked_to_npcs: Vec<u32>,
     pub geckos_killed: u32,
     pub quests: Vec<(u32, String, String, i16, bool, String)>,
+    pub globals: Vec<(u32, f32)>,
+    pub unlocked_refs: Vec<u32>,
+    pub disabled_refs: Vec<u32>,
+    pub script_locals: Vec<(u32, u16, f32)>,
 }
 
 impl SaveData {
@@ -91,6 +95,22 @@ impl SaveData {
             .collect();
         actor_loot.sort_unstable_by_key(|(k, _)| *k);
 
+        let mut globals: Vec<(u32, f32)> = rpg.globals.iter().map(|(&k, &v)| (k, v)).collect();
+        globals.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut unlocked_refs: Vec<u32> = rpg.unlocked_refs.iter().copied().collect();
+        unlocked_refs.sort_unstable();
+
+        let mut disabled_refs: Vec<u32> = rpg.disabled_refs.iter().copied().collect();
+        disabled_refs.sort_unstable();
+
+        let mut script_locals: Vec<(u32, u16, f32)> = rpg
+            .script_locals
+            .iter()
+            .map(|(&(o, idx), &v)| (o, idx, v))
+            .collect();
+        script_locals.sort_unstable_by_key(|(o, idx, _)| (*o, *idx));
+
         Self {
             version: SAVE_FORMAT_VERSION,
             cell_spec: cell_spec.to_string(),
@@ -133,10 +153,14 @@ impl SaveData {
                     )
                 })
                 .collect(),
+            globals,
+            unlocked_refs,
+            disabled_refs,
+            script_locals,
         }
     }
 
-    pub fn into_rpg_state(&self, _esm: &EsmIndex) -> RpgState {
+    pub fn into_rpg_state(&self, esm: &EsmIndex) -> RpgState {
         let mut ammo_in_clip = HashMap::new();
         for &(k, v) in &self.ammo_in_clip {
             ammo_in_clip.insert(k, v);
@@ -158,6 +182,15 @@ impl SaveData {
                     .map(|&(form_id, count)| InventoryItem { form_id, count })
                     .collect(),
             );
+        }
+
+        let mut globals: HashMap<u32, f32> = esm.globals.iter().map(|(&k, g)| (k, g.value)).collect();
+        for &(gid, val) in &self.globals {
+            globals.insert(gid, val);
+        }
+        let mut script_locals = HashMap::new();
+        for &(owner, idx, val) in &self.script_locals {
+            script_locals.insert((owner, idx), val);
         }
 
         RpgState {
@@ -196,6 +229,17 @@ impl SaveData {
                 .collect(),
             talked_to_npcs: self.talked_to_npcs.iter().copied().collect::<HashSet<_>>(),
             geckos_killed: self.geckos_killed,
+            globals,
+            unlocked_refs: self.unlocked_refs.iter().copied().collect::<HashSet<_>>(),
+            disabled_refs: self.disabled_refs.iter().copied().collect::<HashSet<_>>(),
+            script_locals,
+            completed_stages: HashSet::new(),
+            displayed_objectives: HashSet::new(),
+            completed_objectives: HashSet::new(),
+            notes: HashSet::new(),
+            reputations: HashMap::new(),
+            merchant_caps: HashMap::new(),
+            merchant_stock: HashMap::new(),
         }
     }
 
@@ -292,6 +336,25 @@ impl SaveData {
         }
         if !self.quests.is_empty() {
             out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+
+        write_u32_list(&mut out, "unlocked_refs", &self.unlocked_refs);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "disabled_refs", &self.disabled_refs);
+        out.push_str(",\n  \"globals\": [");
+        for (i, &(k, v)) in self.globals.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+        }
+        out.push_str("],\n  \"script_locals\": [");
+        for (i, &(o, idx, v)) in self.script_locals.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:.4}]"));
         }
         out.push_str("]\n}\n");
         out
@@ -428,6 +491,33 @@ impl SaveData {
             }
         }
 
+        let mut globals = Vec::new();
+        if let Some(JsonVal::Array(arr)) = map.get("globals") {
+            for entry in arr {
+                if let JsonVal::Array(p) = entry {
+                    if p.len() >= 2 {
+                        if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
+                            globals.push((k as u32, v as f32));
+                        }
+                    }
+                }
+            }
+        }
+        let mut script_locals = Vec::new();
+        if let Some(JsonVal::Array(arr)) = map.get("script_locals") {
+            for entry in arr {
+                if let JsonVal::Array(t) = entry {
+                    if t.len() >= 3 {
+                        if let (Some(o), Some(idx), Some(v)) =
+                            (t[0].as_f64(), t[1].as_f64(), t[2].as_f64())
+                        {
+                            script_locals.push((o as u32, idx as u16, v as f32));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             version: get_u32("version", SAVE_FORMAT_VERSION),
             cell_spec: get_str("cell_spec", "Goodsprings"),
@@ -457,6 +547,10 @@ impl SaveData {
             talked_to_npcs: parse_u32s("talked_to_npcs"),
             geckos_killed: get_u32("geckos_killed", 0),
             quests,
+            globals,
+            unlocked_refs: parse_u32s("unlocked_refs"),
+            disabled_refs: parse_u32s("disabled_refs"),
+            script_locals,
         })
     }
 
@@ -796,6 +890,10 @@ mod tests {
             completed: false,
             objective: "Exit Doc \"Mitchell's\" House.".into(),
         });
+        rpg.globals.insert(0x0017_6537, 1.0);
+        rpg.unlocked_refs.insert(0x0010_873f);
+        rpg.disabled_refs.insert(0x0011_8354);
+        rpg.script_locals.insert((0x0010_4eae, 4), 1.0);
 
         let saved = SaveData::from_runtime(
             "GSDocMitchellHouse",
@@ -822,6 +920,10 @@ mod tests {
         assert_eq!(loaded.container_contents.len(), 1);
         assert_eq!(loaded.quests.len(), 1);
         assert_eq!(loaded.quests[0].5, "Exit Doc \"Mitchell's\" House.");
+        assert_eq!(loaded.globals, vec![(0x0017_6537, 1.0)]);
+        assert_eq!(loaded.unlocked_refs, vec![0x0010_873f]);
+        assert_eq!(loaded.disabled_refs, vec![0x0011_8354]);
+        assert_eq!(loaded.script_locals, vec![(0x0010_4eae, 4, 1.0)]);
         assert!((loaded.pos[0] - 1234.5).abs() < 1e-2);
         assert!((loaded.hp - 92.5).abs() < 1e-2);
     }

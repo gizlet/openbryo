@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::kf::KfClip;
 use crate::math::{Mat3, Transform, Vec2, Vec3};
 use crate::{normalize_vfs_path, FormatError, Result};
 
@@ -20,6 +21,19 @@ pub enum NifAlphaMode {
     Additive,
 }
 
+/// Lightweight per-mesh CPU skinning rig preserved for real-time `.kf` skeletal animation.
+#[derive(Clone, Debug)]
+pub struct NifSkinBinding {
+    /// Lowercase bone name + inverse-bind transform per palette entry.
+    pub bones: Vec<(String, Transform)>,
+    /// Unskinned source vertex positions (or bind-pose positions for rigid bone attachments).
+    pub src_positions: Vec<Vec3>,
+    /// Unskinned source vertex normals.
+    pub src_normals: Vec<Vec3>,
+    /// Per-vertex up to 4 bone palette indices + quantized weights (summing to 255).
+    pub weights: Vec<([u16; 4], [u8; 4])>,
+}
+
 /// Flattened mesh extracted from a NIF scene graph (already in NIF root or skeleton space).
 #[derive(Clone, Debug)]
 pub struct NifMesh {
@@ -36,6 +50,8 @@ pub struct NifMesh {
     pub use_vertex_colors: bool,
     pub is_skinned: bool,
     pub unlit: bool,
+    /// Optional CPU skinning binding populated when loaded with a `NifSkeleton`.
+    pub skin_binding: Option<NifSkinBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,23 +82,112 @@ impl Default for NifLoadOptions<'_> {
 }
 
 #[derive(Clone, Debug)]
-struct SkeletonNode {
-    name_lower: String,
-    local_xform: Transform,
-    children: Vec<usize>,
+pub struct SkeletonNode {
+    pub name_lower: String,
+    pub local_xform: Transform,
+    pub children: Vec<usize>,
 }
 
 /// Hierarchical bone pose parsed from an actor `skeleton.nif`.
 #[derive(Clone, Debug, Default)]
 pub struct NifSkeleton {
-    nodes: Vec<SkeletonNode>,
-    root_idx: Option<usize>,
+    pub nodes: Vec<SkeletonNode>,
+    pub root_idx: Option<usize>,
     pub bones: HashMap<String, Transform>,
 }
 
 impl NifSkeleton {
+    pub fn from_nodes(nodes: Vec<SkeletonNode>, root_idx: Option<usize>) -> Self {
+        let mut bones = HashMap::new();
+        if let Some(r_id) = root_idx {
+            if r_id < nodes.len() {
+                let mut world = vec![Transform::IDENTITY; nodes.len()];
+                compute_skel_world(&nodes, r_id, Transform::IDENTITY, true, &mut world);
+                for (i, n) in nodes.iter().enumerate() {
+                    if !n.name_lower.is_empty() {
+                        bones.insert(n.name_lower.clone(), world[i]);
+                    }
+                }
+            }
+        }
+        Self {
+            nodes,
+            root_idx,
+            bones,
+        }
+    }
+
     pub fn bone(&self, name: &str) -> Option<Transform> {
         self.bones.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// Evaluate hierarchical world-space bone transforms driven by a `.kf` clip at `time` (seconds).
+    /// Returns `(world_bones_by_lowercase_name, animated_bone_count)`.
+    /// Strips horizontal XY root-motion translation on `clip.accum_root` so locomotion clips
+    /// stay anchored to the actor's physics world position.
+    pub fn evaluate_with_kf(&self, clip: &KfClip, time: f32) -> (HashMap<String, Transform>, usize) {
+        let Some(root) = self.root_idx else {
+            return (self.bones.clone(), 0);
+        };
+        if root >= self.nodes.len() {
+            return (self.bones.clone(), 0);
+        }
+        let norm_t = clip.normalize_time(time);
+        let accum_lower = clip.accum_root.as_deref();
+        let nonaccum_name = accum_lower.map(|a| format!("{a} nonaccum"));
+        let nonaccum_has_trans = nonaccum_name
+            .as_deref()
+            .and_then(|n| clip.sample_bone_lower(n, norm_t))
+            .and_then(|s| s.translation)
+            .is_some();
+
+        let mut local_xforms: Vec<Transform> = Vec::with_capacity(self.nodes.len());
+        let mut animated_bones = 0usize;
+
+        for node in &self.nodes {
+            let mut xf = node.local_xform;
+            let is_accum = Some(node.name_lower.as_str()) == accum_lower;
+            if let Some(sample) = clip.sample_bone_lower(&node.name_lower, norm_t) {
+                animated_bones += 1;
+                if let Some(q) = sample.rotation {
+                    xf.rotation = q.to_mat3();
+                }
+                if let Some(tr) = sample.translation {
+                    if is_accum {
+                        // Gamebryo accum root carries horizontal locomotion delta; strip XY so
+                        // actors stay anchored to physics, and zero Z if NonAccum supplies height.
+                        xf.translation = if nonaccum_has_trans {
+                            Vec3::ZERO
+                        } else {
+                            Vec3::new(0.0, 0.0, tr.z)
+                        };
+                    } else {
+                        xf.translation = tr;
+                    }
+                } else if is_accum && nonaccum_has_trans {
+                    xf.translation = Vec3::ZERO;
+                }
+                if let Some(sc) = sample.scale {
+                    xf.scale = sc;
+                }
+            } else if is_accum && nonaccum_has_trans {
+                // When the clip drives `Bip01 NonAccum` with absolute pelvis height (e.g. mtidle.kf)
+                // without keying `Bip01`, zero `Bip01`'s bind translation so height isn't doubled!
+                xf.translation = Vec3::ZERO;
+            }
+            local_xforms.push(xf);
+        }
+
+        let mut world = vec![Transform::IDENTITY; self.nodes.len()];
+        compute_skel_world_custom(&self.nodes, &local_xforms, root, Transform::IDENTITY, true, &mut world);
+
+        let mut out = HashMap::with_capacity(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !n.name_lower.is_empty() {
+                out.insert(n.name_lower.clone(), world[i]);
+            }
+        }
+        (out, animated_bones)
     }
 
     /// Return a copy of this skeleton with humanoid arms lowered from the stiff
@@ -162,6 +267,25 @@ fn compute_skel_world(
     out[idx] = w;
     for &c in &nodes[idx].children {
         compute_skel_world(nodes, c, w, false, out);
+    }
+}
+
+fn compute_skel_world_custom(
+    nodes: &[SkeletonNode],
+    locals: &[Transform],
+    idx: usize,
+    parent: Transform,
+    is_root: bool,
+    out: &mut [Transform],
+) {
+    let w = if is_root {
+        parent
+    } else {
+        parent.combine(&locals[idx])
+    };
+    out[idx] = w;
+    for &c in &nodes[idx].children {
+        compute_skel_world_custom(nodes, locals, c, w, false, out);
     }
 }
 
@@ -418,7 +542,7 @@ pub fn parse_nif_with_skeleton(
     }
 
     // Determine optional attachment transform for unskinned actor parts (Prn / headgear / hair).
-    let (attach_xform, preserve_root_xform) = if let Some(skel) = skeleton {
+    let (attach_xform, preserve_root_xform, rigid_attach_bone) = if let Some(skel) = skeleton {
         if options.upright_head_frame {
             // Humanoid hair/beard/hat attachments use upright head-local coordinates
             // (HeadAnims frame = Bip01 Head translation with identity rotation) while
@@ -433,23 +557,28 @@ pub fn parse_nif_with_skeleton(
                 rotation: Mat3::IDENTITY,
                 scale: 1.0,
             };
-            (Some(base), true)
+            let rigid_bone = if skel.bone("bip01 head").is_some() {
+                Some("bip01 head".to_string())
+            } else {
+                None
+            };
+            (Some(base), true, rigid_bone)
         } else if options.attach_to_prn {
             let bone_name = prn_bone.as_deref().or(options.fallback_bone);
             if let Some(bn) = bone_name {
                 if let Some(bone_xf) = skel.bone(bn) {
-                    (Some(bone_xf), true)
+                    (Some(bone_xf), true, Some(bn.to_ascii_lowercase()))
                 } else {
-                    (None, false)
+                    (None, false, None)
                 }
             } else {
-                (None, false)
+                (None, false, None)
             }
         } else {
-            (None, false)
+            (None, false, None)
         }
     } else {
-        (None, false)
+        (None, false, None)
     };
     let _ = root_local_xform;
 
@@ -462,6 +591,7 @@ pub fn parse_nif_with_skeleton(
                 attach_xform.unwrap_or(Transform::IDENTITY),
                 !preserve_root_xform,
                 skeleton,
+                rigid_attach_bone.as_deref(),
                 &nif_node_info,
                 options,
                 &mut visited,
@@ -706,6 +836,7 @@ impl<'a> NifContext<'a> {
         parent_xform: Transform,
         is_root: bool,
         skeleton: Option<&NifSkeleton>,
+        rigid_attach_bone: Option<&str>,
         nif_node_info: &HashMap<usize, (String, Transform)>,
         options: NifLoadOptions<'_>,
         visited: &mut [bool],
@@ -759,6 +890,7 @@ impl<'a> NifContext<'a> {
                             world_xform,
                             false,
                             skeleton,
+                            rigid_attach_bone,
                             nif_node_info,
                             options,
                             visited,
@@ -773,6 +905,7 @@ impl<'a> NifContext<'a> {
                                 world_xform,
                                 false,
                                 skeleton,
+                                rigid_attach_bone,
                                 nif_node_info,
                                 options,
                                 visited,
@@ -893,16 +1026,19 @@ impl<'a> NifContext<'a> {
 
                 // Apply CPU bind/skeleton skinning when the geometry references a NiSkinInstance /
                 // BSDismemberSkinInstance; otherwise transform rigidly via world_xform.
-                let (positions, normals, is_skinned) = if let Some((s_pos, s_nrm)) = self
-                    .try_skin_geometry(
-                        geom.skin_idx,
-                        &gdata.positions,
-                        &gdata.normals,
-                        world_xform,
-                        skeleton,
-                        nif_node_info,
-                    ) {
-                    (s_pos, s_nrm, true)
+                let (positions, normals, is_skinned, skin_binding) = if let Some((
+                    s_pos,
+                    s_nrm,
+                    binding,
+                )) = self.try_skin_geometry(
+                    geom.skin_idx,
+                    &gdata.positions,
+                    &gdata.normals,
+                    world_xform,
+                    skeleton,
+                    nif_node_info,
+                ) {
+                    (s_pos, s_nrm, true, Some(binding))
                 } else {
                     let mut positions = Vec::with_capacity(gdata.positions.len());
                     let mut normals = Vec::with_capacity(gdata.normals.len());
@@ -912,7 +1048,29 @@ impl<'a> NifContext<'a> {
                     for n in &gdata.normals {
                         normals.push(world_xform.transform_normal(*n));
                     }
-                    (positions, normals, false)
+                    // For unskinned actor attachments (eyes, hair, hats, Prn props), bind rigidly
+                    // to the attachment bone via `B_posed * B_bind^-1` so they follow `.kf` motion!
+                    let rigid_binding = skeleton.and_then(|sk| {
+                        let bname = rigid_attach_bone
+                            .or_else(|| {
+                                let gn = geom.header.name.to_ascii_lowercase();
+                                if gn.contains("head") || gn.contains("eye") || gn.contains("hair") {
+                                    Some("bip01 head")
+                                } else {
+                                    None
+                                }
+                            })?;
+                        let bind_xf = sk.bone(bname)?;
+                        let inv_bind = bind_xf.inverse();
+                        let weights = vec![([0u16, 0, 0, 0], [255u8, 0, 0, 0]); positions.len()];
+                        Some(NifSkinBinding {
+                            bones: vec![(bname.to_string(), inv_bind)],
+                            src_positions: positions.clone(),
+                            src_normals: normals.clone(),
+                            weights,
+                        })
+                    });
+                    (positions, normals, false, rigid_binding)
                 };
 
                 let colors = if use_vertex_colors && gdata.has_vcolors {
@@ -934,6 +1092,7 @@ impl<'a> NifContext<'a> {
                     use_vertex_colors: use_vertex_colors && gdata.has_vcolors,
                     is_skinned,
                     unlit,
+                    skin_binding,
                 });
             }
             _ => {}
@@ -948,7 +1107,7 @@ impl<'a> NifContext<'a> {
         fallback_xform: Transform,
         skeleton: Option<&NifSkeleton>,
         nif_node_info: &HashMap<usize, (String, Transform)>,
-    ) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
+    ) -> Option<(Vec<Vec3>, Vec<Vec3>, NifSkinBinding)> {
         if skin_idx < 0 || (skin_idx as usize) >= self.block_slices.len() {
             return None;
         }
@@ -974,18 +1133,26 @@ impl<'a> NifContext<'a> {
         let mut w_sum = vec![0.0f32; nv];
         let mut any_weights = false;
 
+        let mut palette_bones: Vec<(String, Transform)> = Vec::with_capacity(sdata.bones.len());
+        let mut vert_influences: Vec<Vec<(u16, f32)>> = vec![Vec::new(); nv];
+
         for (bi, sbone) in sdata.bones.iter().enumerate() {
             let bone_ref = inst.bones[bi];
             if bone_ref < 0 {
                 continue;
             }
-            let bone_world = if let Some((bname, local_world)) = nif_node_info.get(&(bone_ref as usize)) {
-                skeleton
-                    .and_then(|sk| sk.bone(bname))
-                    .unwrap_or(*local_world)
-            } else {
-                continue;
-            };
+            let (bname_lower, bone_world) =
+                if let Some((bname, local_world)) = nif_node_info.get(&(bone_ref as usize)) {
+                    let bw = skeleton
+                        .and_then(|sk| sk.bone(bname))
+                        .unwrap_or(*local_world);
+                    (bname.to_ascii_lowercase(), bw)
+                } else {
+                    continue;
+                };
+            let pal_idx = palette_bones.len() as u16;
+            palette_bones.push((bname_lower, sbone.inv_bind));
+
             let comb = bone_world.combine(&sbone.inv_bind);
             for &(vi, w) in &sbone.weights {
                 let idx = vi as usize;
@@ -996,6 +1163,7 @@ impl<'a> NifContext<'a> {
                     acc_pos[idx] = acc_pos[idx].add(tp.scale(w));
                     acc_nrm[idx] = acc_nrm[idx].add(tn.scale(w));
                     w_sum[idx] += w;
+                    vert_influences[idx].push((pal_idx, w));
                 }
             }
         }
@@ -1006,6 +1174,7 @@ impl<'a> NifContext<'a> {
 
         let mut out_pos = Vec::with_capacity(nv);
         let mut out_nrm = Vec::with_capacity(nv);
+        let mut packed_weights = Vec::with_capacity(nv);
         for i in 0..nv {
             if w_sum[i] > 1e-4 {
                 let inv = 1.0 / w_sum[i];
@@ -1015,8 +1184,37 @@ impl<'a> NifContext<'a> {
                 out_pos.push(fallback_xform.transform_point(src_pos[i]));
                 out_nrm.push(fallback_xform.transform_normal(src_nrm[i]));
             }
+            let inf = &mut vert_influences[i];
+            if inf.len() > 4 {
+                inf.sort_by(|a, b| b.1.total_cmp(&a.1));
+                inf.truncate(4);
+            }
+            let sum: f32 = inf.iter().map(|(_, w)| *w).sum();
+            let mut b_idx = [0u16; 4];
+            let mut b_w = [0u8; 4];
+            if sum > 1e-4 {
+                let mut total_q = 0u32;
+                for (slot, &(pi, w)) in inf.iter().enumerate() {
+                    b_idx[slot] = pi;
+                    let q = ((w / sum) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    b_w[slot] = q;
+                    total_q += q as u32;
+                }
+                if total_q != 255 && !inf.is_empty() {
+                    let diff = 255i32 - total_q as i32;
+                    b_w[0] = (b_w[0] as i32 + diff).clamp(0, 255) as u8;
+                }
+            }
+            packed_weights.push((b_idx, b_w));
         }
-        Some((out_pos, out_nrm))
+
+        let binding = NifSkinBinding {
+            bones: palette_bones,
+            src_positions: src_pos.to_vec(),
+            src_normals: src_nrm.to_vec(),
+            weights: packed_weights,
+        };
+        Some((out_pos, out_nrm, binding))
     }
 
     fn parse_skin_instance(&self, idx: usize) -> Result<ParsedSkinInstance> {

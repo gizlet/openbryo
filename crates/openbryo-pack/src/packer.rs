@@ -8,14 +8,17 @@ use std::time::Instant;
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::EsmIndex;
+use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::math::Aabb;
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
+use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
 use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
 use crate::etc2::{encode_etc2_mipchain, EncodedEtc2Texture, Etc2Format};
 use crate::manifest::{PackManifest, PackedCellEntry};
+use crate::obanim::write_anim_pack;
 use crate::obcell::write_scene_file;
 use crate::obidx::write_esm_index_file;
 use crate::obmsh::{write_mesh_pack, PackedMesh};
@@ -144,6 +147,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut needed_textures: HashSet<String> = HashSet::new();
     let mut needed_sfx: HashSet<String> = HashSet::new();
     let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
+    let mut needed_kf_paths: HashSet<String> = HashSet::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
 
     for spec in &cfg.cells {
@@ -166,9 +170,11 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         collect_scene_assets(
             &scene,
             &esm,
+            &vfs,
             &mut needed_textures,
             &mut needed_sfx,
             &mut needed_weapon_ids,
+            &mut needed_kf_paths,
         );
 
         let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
@@ -235,6 +241,38 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
     let mesh_count = packed_meshes.len();
     let meshes_bytes = write_mesh_pack(pack_dir.join("meshes.obmsh"), packed_meshes)? as u64;
+
+    // 3b. Bake referenced `.kf` skeletal animation clips into `anims.obanim`.
+    for baseline in [
+        "meshes\\characters\\_male\\locomotion\\mtidle.kf",
+        "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf",
+        "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf",
+        "meshes\\characters\\_male\\h2hattackleft.kf",
+        "meshes\\creatures\\nvgecko\\mtidle.kf",
+        "meshes\\creatures\\nvgecko\\locomotion\\mtforward.kf",
+        "meshes\\creatures\\nvgecko\\h2hattackleft.kf",
+        "meshes\\creatures\\nvsecuritron\\mtidle.kf",
+        "meshes\\creatures\\dog\\mtidle.kf",
+    ] {
+        let norm = normalize_vfs_path(baseline);
+        if vfs.exists(&norm) {
+            needed_kf_paths.insert(norm);
+        }
+    }
+    let mut kf_sorted: Vec<String> = needed_kf_paths.into_iter().collect();
+    kf_sorted.sort_unstable();
+    let mut packed_anims: Vec<(String, KfClip)> = Vec::new();
+    for kf_path in kf_sorted {
+        if let Ok(raw) = vfs.read(&kf_path) {
+            if let Ok(clip) = parse_kf(&raw) {
+                if !clip.tracks.is_empty() {
+                    packed_anims.push((kf_path, clip));
+                }
+            }
+        }
+    }
+    let anim_count = packed_anims.len();
+    let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
     // 4. Parallel-decode DDS & encode full mip-chained ETC2 RGB8 / RGBA8 EAC textures.
     let t_tex = Instant::now();
@@ -346,6 +384,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 "sound\\fx\\wpn\\pistol_9mm\\reload\\",
                 "sound\\fx\\wpn\\pistol_10mm\\wpn_pistol10mm_firedry.wav",
                 "sound\\fx\\ui\\health\\ui_health_chems_wearoff.wav",
+                "sound\\fx\\ui\\lockpicking\\",
+                "sound\\fx\\ui\\items\\bottlecaps\\",
                 "sound\\fx\\phy\\impact\\flesh\\",
             ] {
                 add_sound_path(&vfs, sfx_spec, &mut needed_sfx);
@@ -407,8 +447,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         index_bytes,
         textures_bytes,
         meshes_bytes,
+        anims_bytes,
         texture_count,
         mesh_count,
+        anim_count,
         raw_input_bytes,
         packed_output_bytes: 0,
         cells: packed_cells,
@@ -494,9 +536,11 @@ fn sanitize_key(s: &str) -> String {
 fn collect_scene_assets(
     scene: &Scene,
     esm: &EsmIndex,
+    vfs: &Vfs,
     textures: &mut HashSet<String>,
     sfx: &mut HashSet<String>,
     weapon_ids: &mut HashSet<u32>,
+    kf_paths: &mut HashSet<String>,
 ) {
     for b in &scene.batches {
         if let Some(p) = &b.texture_path {
@@ -504,6 +548,19 @@ fn collect_scene_assets(
         }
     }
     for a in &scene.actors {
+        if let Some(rig) = &a.skin_rig {
+            for kind in [ActorAnimKind::Idle, ActorAnimKind::Walk, ActorAnimKind::Attack] {
+                for cand in
+                    resolve_actor_kf_candidates(&rig.skeleton_path, a.is_creature, a.is_female, kind)
+                {
+                    let norm = normalize_vfs_path(&cand);
+                    if vfs.exists(&norm) {
+                        kf_paths.insert(norm);
+                        break;
+                    }
+                }
+            }
+        }
         for b in &a.batches {
             if let Some(p) = &b.texture_path {
                 textures.insert(normalize_vfs_path(p));
