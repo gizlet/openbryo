@@ -15,6 +15,116 @@ use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
+pub const GUIDED_STAGE_TALK_DOC: u16 = 10;
+pub const GUIDED_STAGE_LEAVE_CLINIC: u16 = 20;
+pub const GUIDED_STAGE_MEET_SUNNY: u16 = 30;
+pub const GUIDED_STAGE_CLEAR_GECKOS: u16 = 40;
+pub const GUIDED_STAGE_EXPLORE_MOJAVE: u16 = 50;
+
+/// Center of exterior cell `GoodspringsSource (-16, -5)` in WastelandNV world units.
+pub const GOODSPRINGS_SOURCE_POS: Vec3 = Vec3 {
+    x: -63488.0,
+    y: -18432.0,
+    z: 7500.0,
+};
+
+/// Gamebryo world units per meter (standard Bethesda RPG scale).
+pub const UNITS_PER_METER: f32 = 70.0;
+
+/// Wrap any angle in degrees into `(-180.0, 180.0]`.
+#[inline]
+pub fn wrap_angle_deg(deg: f32) -> f32 {
+    let mut a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if a <= -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+/// World compass bearing in `[0.0, 360.0)` from `from` to `to` (`0 = N (+Y)`, `90 = E (+X)`,
+/// `180 = S (-Y)`, `270 = W (-X)`), matching `Camera::forward()`.
+#[inline]
+pub fn bearing_deg_to(from: Vec3, to: Vec3) -> f32 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if dx * dx + dy * dy < 1e-6 {
+        return 0.0;
+    }
+    dx.atan2(dy).to_degrees().rem_euclid(360.0)
+}
+
+/// Relative compass bearing in `(-180.0, 180.0]` from `player_yaw_deg` toward `to`
+/// (`0` = straight ahead, `+90` = right, `-90` = left, `±180` = directly behind).
+#[inline]
+pub fn relative_bearing_deg(player_yaw_deg: f32, from: Vec3, to: Vec3) -> f32 {
+    wrap_angle_deg(bearing_deg_to(from, to) - player_yaw_deg)
+}
+
+/// Convert Gamebryo world units to meters.
+#[inline]
+pub fn units_to_meters(units: f32) -> f32 {
+    (units.max(0.0)) / UNITS_PER_METER
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaypointTargetKind {
+    Actor,
+    Door,
+    Location,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestWaypoint {
+    pub quest_title: String,
+    pub label: String,
+    pub world_pos: Option<Vec3>,
+    pub distance_meters: Option<f32>,
+    pub bearing_deg: Option<f32>,
+    pub rel_bearing_deg: Option<f32>,
+    pub target_kind: WaypointTargetKind,
+}
+
+impl QuestWaypoint {
+    /// Format compact Fallout HUD objective line, e.g. `"OBJ: Talk to Doc Mitchell (4m)"`.
+    pub fn format_banner(&self) -> String {
+        if let Some(m) = self.distance_meters {
+            let meters = m.round().max(1.0) as u32;
+            format!("OBJ: {} ({}m)", self.label, meters)
+        } else {
+            format!("OBJ: {}", self.label)
+        }
+    }
+}
+
+/// Collect relative compass bearings (`-180..=180`) for all living hostile actors within `max_range`.
+pub fn collect_hostile_compass_bearings(
+    player_pos: Vec3,
+    player_yaw_deg: f32,
+    runtimes: &[ActorRuntime],
+    max_range: f32,
+) -> Vec<f32> {
+    let max_sq = max_range * max_range;
+    let mut out = Vec::new();
+    for rt in runtimes {
+        if rt.state == ActorAiState::Dead || !rt.hostile {
+            continue;
+        }
+        let d = rt.pos.sub(player_pos);
+        if d.x * d.x + d.y * d.y <= max_sq {
+            out.push(relative_bearing_deg(player_yaw_deg, player_pos, rt.pos));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StimpakOutcome {
+    Healed { amount: f32, remaining: u32 },
+    AlreadyFull,
+    NoneLeft,
+}
+
 pub const SPECIAL_NAMES: [&str; 7] = [
     "Strength",
     "Perception",
@@ -134,6 +244,8 @@ pub struct RpgState {
     pub special: [u8; 7],
     pub inventory: Vec<InventoryItem>,
     pub equipped_weapon: Option<u32>,
+    /// True when the player's equipped weapon is holstered (starts true in Doc Mitchell's clinic).
+    pub weapon_holstered: bool,
     pub equipped_armor: Option<u32>,
     pub ammo_in_clip: HashMap<u32, u32>,
     pub picked_up_refs: HashSet<u32>,
@@ -141,6 +253,12 @@ pub struct RpgState {
     pub dead_actors: HashSet<u32>,
     pub actor_loot: HashMap<u32, Vec<InventoryItem>>,
     pub quests: Vec<QuestProgress>,
+    /// Guided Goodsprings opening quest stage (`10 -> 20 -> 30 -> 40 -> 50`).
+    pub guided_stage: u16,
+    /// Whether Doc Mitchell's starter kit grant toast has been shown.
+    pub starter_kit_announced: bool,
+    /// Whether the player ran the optional clinic S.P.E.C.I.A.L. vitals tune-up.
+    pub special_tuned_at_clinic: bool,
     pub talked_to_npcs: HashSet<u32>,
     pub geckos_killed: u32,
     /// Runtime `GLOB` values modified by `SCDA` scripts (falls back to `EsmIndex::globals`).
@@ -179,6 +297,7 @@ impl Default for RpgState {
             special: [5, 5, 5, 5, 5, 5, 5],
             inventory: Vec::new(),
             equipped_weapon: None,
+            weapon_holstered: false,
             equipped_armor: None,
             ammo_in_clip: HashMap::new(),
             picked_up_refs: HashSet::new(),
@@ -186,6 +305,9 @@ impl Default for RpgState {
             dead_actors: HashSet::new(),
             actor_loot: HashMap::new(),
             quests: Vec::new(),
+            guided_stage: GUIDED_STAGE_TALK_DOC,
+            starter_kit_announced: false,
+            special_tuned_at_clinic: false,
             talked_to_npcs: HashSet::new(),
             geckos_killed: 0,
             globals: HashMap::new(),
@@ -244,6 +366,11 @@ impl RpgState {
             }
         }
         s.equipped_weapon = primary_weap;
+        // Authentic clinic opening: start holstered so the Courier isn't aiming a pistol at Doc Mitchell.
+        s.weapon_holstered = true;
+        s.guided_stage = GUIDED_STAGE_TALK_DOC;
+        s.starter_kit_announced = false;
+        s.special_tuned_at_clinic = false;
 
         // Starter armor: Armored Vault 21 Jumpsuit or Leather Armor + Vault 21 Jumpsuit
         if let Some(armored) = esm
@@ -290,17 +417,11 @@ impl RpgState {
                 },
                 stage: 10,
                 completed: false,
-                objective: "Talk to Doc Mitchell, then exit to Goodsprings.".to_string(),
+                objective: "Talk to Doc Mitchell.".to_string(),
             });
         }
         if let Some(q) = esm.find_quest_by_edid("VCG02") {
-            let obj = q
-                .objectives
-                .iter()
-                .find(|o| o.text.to_ascii_lowercase().contains("gecko"))
-                .or_else(|| q.objectives.first())
-                .map(|o| o.text.clone())
-                .unwrap_or_else(|| "Talk to Sunny Smiles and hunt Geckos at Goodsprings Source.".to_string());
+            let obj = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
             s.quests.push(QuestProgress {
                 quest_id: q.form_id,
                 edid: q.edid.clone(),
@@ -454,9 +575,11 @@ impl RpgState {
         if let Some(weap) = esm.weapons.get(&form_id) {
             if self.equipped_weapon == Some(form_id) {
                 self.equipped_weapon = None;
+                self.weapon_holstered = false;
                 return UseItemOutcome::UnequippedWeapon(name);
             }
             self.equipped_weapon = Some(form_id);
+            self.weapon_holstered = false;
             let clip_cap = (weap.clip_size as u32).max(1);
             if !weap.is_melee() && !self.ammo_in_clip.contains_key(&form_id) {
                 // Auto-chamber from reserve ammo if available
@@ -568,6 +691,419 @@ impl RpgState {
         load
     }
 
+    /// Draw the currently equipped weapon if holstered. Returns `true` if state changed.
+    pub fn draw_weapon(&mut self) -> bool {
+        if self.equipped_weapon.is_some() && self.weapon_holstered {
+            self.weapon_holstered = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Holster the currently equipped weapon if drawn. Returns `true` if state changed.
+    pub fn holster_weapon(&mut self) -> bool {
+        if self.equipped_weapon.is_some() && !self.weapon_holstered {
+            self.weapon_holstered = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle holster/draw for the equipped weapon (if unarmed, draws the first carried weapon).
+    /// Returns `(is_now_holstered, weapon_name)`.
+    pub fn toggle_holster(&mut self, esm: &EsmIndex) -> (bool, Option<String>) {
+        if let Some(wid) = self.equipped_weapon {
+            self.weapon_holstered = !self.weapon_holstered;
+            let name = esm.item_display_name(wid);
+            (self.weapon_holstered, Some(name))
+        } else if let Some(first_w) = self
+            .inventory
+            .iter()
+            .find(|it| esm.weapons.contains_key(&it.form_id))
+            .map(|it| it.form_id)
+        {
+            self.equipped_weapon = Some(first_w);
+            self.weapon_holstered = false;
+            (false, Some(esm.item_display_name(first_w)))
+        } else {
+            (true, None)
+        }
+    }
+
+    /// Quick-cycle equipped weapon (`Unarmed` <-> carried weapons) by `delta` (`+1` or `-1`).
+    /// Auto-draws any selected weapon.
+    pub fn cycle_weapon(&mut self, esm: &EsmIndex, delta: i32) -> (Option<u32>, String) {
+        let mut slots: Vec<Option<u32>> = vec![None];
+        for it in &self.inventory {
+            if esm.weapons.contains_key(&it.form_id) && !slots.contains(&Some(it.form_id)) {
+                slots.push(Some(it.form_id));
+            }
+        }
+        let cur_idx = slots
+            .iter()
+            .position(|&s| s == self.equipped_weapon)
+            .unwrap_or(0);
+        let len = slots.len() as i32;
+        let next_idx = ((cur_idx as i32 + delta).rem_euclid(len)) as usize;
+        let next = slots[next_idx];
+        self.equipped_weapon = next;
+        self.weapon_holstered = false;
+        if let Some(wid) = next {
+            if let Some(weap) = esm.weapons.get(&wid) {
+                let clip_cap = (weap.clip_size as u32).max(1);
+                if !weap.is_melee() && !self.ammo_in_clip.contains_key(&wid) {
+                    let loaded = if let Some(ammo_id) = esm.resolve_weapon_ammo(weap) {
+                        let take = self.item_count(ammo_id).min(clip_cap);
+                        if take > 0 {
+                            self.remove_item(ammo_id, take);
+                        }
+                        take
+                    } else {
+                        clip_cap
+                    };
+                    self.ammo_in_clip.insert(wid, loaded);
+                }
+            }
+            (Some(wid), esm.item_display_name(wid))
+        } else {
+            (None, "Unarmed".to_string())
+        }
+    }
+
+    /// Quick-use a Stimpak from inventory (D-Pad Up hotkey).
+    pub fn quick_use_stimpak(&mut self, esm: &EsmIndex) -> StimpakOutcome {
+        let stim_id = self.inventory.iter().find_map(|it| {
+            let a = esm.alchs.get(&it.form_id)?;
+            if a.edid.to_ascii_lowercase().contains("stimpak")
+                || a.full_name.to_ascii_lowercase().contains("stimpak")
+            {
+                Some(it.form_id)
+            } else {
+                None
+            }
+        });
+        let Some(fid) = stim_id else {
+            return StimpakOutcome::NoneLeft;
+        };
+        if self.hp >= self.max_hp - 0.5 {
+            return StimpakOutcome::AlreadyFull;
+        }
+        match self.equip_or_use(esm, fid) {
+            UseItemOutcome::Healed { amount, .. } => StimpakOutcome::Healed {
+                amount,
+                remaining: self.item_count(fid),
+            },
+            _ => StimpakOutcome::NoneLeft,
+        }
+    }
+
+    /// Synchronize the guided quest stage when launching directly into a non-clinic cell (e.g.
+    /// `--cell Goodsprings`, `--cell GSProspectorSaloonInterior`, or `--cell -16,-5`).
+    pub fn sync_guided_stage_for_cell(&mut self, cell_name: &str, display_name: &str) {
+        let low = format!("{} {}", cell_name, display_name).to_ascii_lowercase();
+        if low.contains("mitchell") {
+            return;
+        }
+        if low.contains("goodspringssource") || low.contains("-16,-5") || low.contains("(-16,-5)") {
+            if self.guided_stage < GUIDED_STAGE_CLEAR_GECKOS {
+                self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
+                self.starter_kit_announced = true;
+                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
+                    q.stage = 100;
+                    q.completed = true;
+                }
+                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
+                    q.stage = 30;
+                    q.objective = "Clear Geckos at Goodsprings Source.".to_string();
+                }
+            }
+        } else if low.contains("goodsprings") || low.contains("saloon") || low.contains("generalstore")
+        {
+            if self.guided_stage < GUIDED_STAGE_MEET_SUNNY {
+                self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
+                self.starter_kit_announced = true;
+                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
+                    q.stage = 100;
+                    q.completed = true;
+                }
+                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
+                    q.stage = 10;
+                    q.objective = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
+                }
+            }
+        }
+    }
+
+    /// Human-readable active quest title & objective text for HUD and Pause menu.
+    pub fn active_guided_objective_text(&self, is_interior: bool, scene_name: &str) -> (&'static str, String) {
+        let low = scene_name.to_ascii_lowercase();
+        match self.guided_stage {
+            GUIDED_STAGE_TALK_DOC => (
+                "Ain't That a Kick in the Head",
+                "Talk to Doc Mitchell".to_string(),
+            ),
+            GUIDED_STAGE_LEAVE_CLINIC => (
+                "Ain't That a Kick in the Head",
+                "Leave Doc Mitchell's House".to_string(),
+            ),
+            GUIDED_STAGE_MEET_SUNNY => {
+                let label = if low.contains("saloon") {
+                    "Talk to Sunny Smiles"
+                } else if is_interior {
+                    "Exit to Goodsprings"
+                } else {
+                    "Meet Sunny Smiles"
+                };
+                ("Back in the Saddle", label.to_string())
+            }
+            GUIDED_STAGE_CLEAR_GECKOS => {
+                let label = if is_interior {
+                    "Exit to Goodsprings"
+                } else {
+                    "Clear Geckos at GS Source"
+                };
+                ("Back in the Saddle", label.to_string())
+            }
+            _ => (
+                "They Went That-a-Way",
+                "Explore Goodsprings & Mojave".to_string(),
+            ),
+        }
+    }
+
+    /// Resolve the live 3D quest objective waypoint and compass bearing for the active guided stage.
+    pub fn resolve_quest_waypoint(
+        &self,
+        player_pos: Vec3,
+        player_yaw_deg: f32,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+    ) -> QuestWaypoint {
+        let make = |quest_title: &str,
+                    label: &str,
+                    pos: Option<Vec3>,
+                    kind: WaypointTargetKind|
+         -> QuestWaypoint {
+            let (dist_m, bearing, rel) = match pos {
+                Some(t) => {
+                    let dx = t.x - player_pos.x;
+                    let dy = t.y - player_pos.y;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    (
+                        Some(units_to_meters(d)),
+                        Some(bearing_deg_to(player_pos, t)),
+                        Some(relative_bearing_deg(player_yaw_deg, player_pos, t)),
+                    )
+                }
+                None => (None, None, None),
+            };
+            QuestWaypoint {
+                quest_title: quest_title.to_string(),
+                label: label.to_string(),
+                world_pos: pos,
+                distance_meters: dist_m,
+                bearing_deg: bearing,
+                rel_bearing_deg: rel,
+                target_kind: kind,
+            }
+        };
+
+        let find_living_actor = |needle: &str| -> Option<Vec3> {
+            scene.actors.iter().enumerate().find_map(|(i, a)| {
+                let rt = runtimes.get(i)?;
+                if rt.state != ActorAiState::Dead
+                    && (a.name.to_ascii_lowercase().contains(needle)
+                        || a.edid.to_ascii_lowercase().contains(needle))
+                {
+                    Some(rt.pos)
+                } else {
+                    None
+                }
+            })
+        };
+
+        let find_door_matching = |needle: &str| -> Option<Vec3> {
+            scene
+                .doors
+                .iter()
+                .find(|d| {
+                    d.dest_cell_name.to_ascii_lowercase().contains(needle)
+                        || d.name.to_ascii_lowercase().contains(needle)
+                })
+                .map(|d| d.aabb.center())
+        };
+
+        let find_interior_exit_door = || -> Option<Vec3> {
+            scene
+                .doors
+                .iter()
+                .find(|d| {
+                    let dest = d.dest_cell_name.to_ascii_lowercase();
+                    dest.contains("goodsprings")
+                        || dest.contains("wasteland")
+                        || dest.contains("mojave")
+                })
+                .or_else(|| scene.doors.first())
+                .map(|d| d.aabb.center())
+        };
+
+        match self.guided_stage {
+            GUIDED_STAGE_TALK_DOC => {
+                if let Some(pos) = find_living_actor("doc mitchell") {
+                    make(
+                        "Ain't That a Kick in the Head",
+                        "Talk to Doc Mitchell",
+                        Some(pos),
+                        WaypointTargetKind::Actor,
+                    )
+                } else if let Some(pos) = find_door_matching("mitchell") {
+                    make(
+                        "Ain't That a Kick in the Head",
+                        "Enter Doc Mitchell's House",
+                        Some(pos),
+                        WaypointTargetKind::Door,
+                    )
+                } else {
+                    make(
+                        "Ain't That a Kick in the Head",
+                        "Talk to Doc Mitchell",
+                        None,
+                        WaypointTargetKind::None,
+                    )
+                }
+            }
+            GUIDED_STAGE_LEAVE_CLINIC => {
+                if scene.is_interior {
+                    let pos = find_interior_exit_door();
+                    make(
+                        "Ain't That a Kick in the Head",
+                        "Leave Doc Mitchell's House",
+                        pos,
+                        if pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        },
+                    )
+                } else {
+                    make(
+                        "Back in the Saddle",
+                        "Meet Sunny Smiles",
+                        find_door_matching("prospector saloon"),
+                        WaypointTargetKind::Door,
+                    )
+                }
+            }
+            GUIDED_STAGE_MEET_SUNNY => {
+                if let Some(pos) = find_living_actor("sunny smiles") {
+                    make(
+                        "Back in the Saddle",
+                        "Talk to Sunny Smiles",
+                        Some(pos),
+                        WaypointTargetKind::Actor,
+                    )
+                } else if scene.is_interior {
+                    let pos = find_interior_exit_door();
+                    make(
+                        "Back in the Saddle",
+                        "Exit to Goodsprings",
+                        pos,
+                        if pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        },
+                    )
+                } else if let Some(pos) = find_door_matching("prospector saloon") {
+                    make(
+                        "Back in the Saddle",
+                        "Meet Sunny Smiles",
+                        Some(pos),
+                        WaypointTargetKind::Door,
+                    )
+                } else {
+                    make(
+                        "Back in the Saddle",
+                        "Meet Sunny Smiles",
+                        None,
+                        WaypointTargetKind::None,
+                    )
+                }
+            }
+            GUIDED_STAGE_CLEAR_GECKOS => {
+                if scene.is_interior {
+                    let pos = find_interior_exit_door();
+                    make(
+                        "Back in the Saddle",
+                        "Exit to Goodsprings",
+                        pos,
+                        if pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        },
+                    )
+                } else {
+                    // Point to nearest living Gecko if loaded in current grid; otherwise point SE to Goodsprings Source (-16,-5)
+                    let nearest_gecko = scene
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, a)| {
+                            let rt = runtimes.get(i)?;
+                            if rt.state != ActorAiState::Dead
+                                && a.name.to_ascii_lowercase().contains("gecko")
+                            {
+                                let d2 = rt.pos.sub(player_pos).length_sq();
+                                Some((d2, rt.pos))
+                            } else {
+                                None
+                            }
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, pos)| pos);
+
+                    if let Some(pos) = nearest_gecko {
+                        make(
+                            "Back in the Saddle",
+                            "Clear Geckos",
+                            Some(pos),
+                            WaypointTargetKind::Actor,
+                        )
+                    } else {
+                        make(
+                            "Back in the Saddle",
+                            "Geckos @ GS Source",
+                            Some(GOODSPRINGS_SOURCE_POS),
+                            WaypointTargetKind::Location,
+                        )
+                    }
+                }
+            }
+            _ => {
+                // Stage 50: Explore Goodsprings & the Mojave (gently point toward Chet's store when in town)
+                if !scene.is_interior {
+                    if let Some(pos) = find_door_matching("general store") {
+                        return make(
+                            "They Went That-a-Way",
+                            "Explore Goodsprings",
+                            Some(pos),
+                            WaypointTargetKind::Door,
+                        );
+                    }
+                }
+                make(
+                    "They Went That-a-Way",
+                    "Explore the Mojave",
+                    None,
+                    WaypointTargetKind::None,
+                )
+            }
+        }
+    }
+
     /// Award XP and handle level-up progression. Returns toast message if leveled up.
     pub fn award_xp(&mut self, amount: u32) -> Option<String> {
         self.xp = self.xp.saturating_add(amount);
@@ -615,20 +1151,39 @@ impl RpgState {
         self.talked_to_npcs.insert(npc_base_id);
         let lower = npc_name.to_ascii_lowercase();
         if lower.contains("doc mitchell") {
+            let mut updated = false;
+            if self.guided_stage <= GUIDED_STAGE_TALK_DOC {
+                self.guided_stage = GUIDED_STAGE_LEAVE_CLINIC;
+                updated = true;
+            }
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
                 if q.stage < 50 && !q.completed {
                     q.stage = 50;
-                    q.objective = "Exit Doc Mitchell's House into Goodsprings.".to_string();
-                    return Some(format!("Quest Updated: {}", q.title));
+                    q.objective = "Leave Doc Mitchell's House into Goodsprings.".to_string();
+                    updated = true;
                 }
             }
+            if updated || !self.starter_kit_announced {
+                self.starter_kit_announced = true;
+                return Some("Added: Pip-Boy 3000, 9mm Pistol, 3 Stimpaks".to_string());
+            }
         } else if lower.contains("sunny smiles") {
+            let mut updated = false;
+            if self.guided_stage <= GUIDED_STAGE_MEET_SUNNY {
+                self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
+                updated = true;
+            }
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
                 if q.stage < 30 && !q.completed {
                     q.stage = 30;
-                    q.objective = "Travel to Goodsprings Source and clear out the Geckos.".to_string();
-                    return Some(format!("Quest Updated: {}", q.title));
+                    q.objective =
+                        "Clear Geckos at Goodsprings Source (or Fast Travel in Pip-Boy DATA)."
+                            .to_string();
+                    updated = true;
                 }
+            }
+            if updated {
+                return Some("Quest Updated: Back in the Saddle".to_string());
             }
         } else if lower.contains("trudy") || lower.contains("easy pete") || lower.contains("victor") {
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
@@ -645,14 +1200,37 @@ impl RpgState {
     /// Update quest progression when entering a new cell.
     pub fn on_entered_cell(&mut self, cell_name: &str) -> Option<String> {
         let lower = cell_name.to_ascii_lowercase();
-        if lower.contains("goodsprings") && !lower.contains("mitchell") {
+        if lower.contains("goodsprings")
+            && !lower.contains("mitchell")
+            && !lower.contains("saloon")
+            && !lower.contains("store")
+        {
+            let mut completed_vcg01 = false;
+            if self.guided_stage <= GUIDED_STAGE_LEAVE_CLINIC {
+                self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
+                self.starter_kit_announced = true;
+                completed_vcg01 = true;
+            }
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
                 if !q.completed {
                     q.stage = 100;
                     q.completed = true;
                     q.objective = "Completed: Stepped out into the Mojave Wasteland.".to_string();
-                    return Some(format!("Quest Completed: {}", q.title));
+                    completed_vcg01 = true;
                 }
+            }
+            if completed_vcg01 {
+                if let Some(q2) = self
+                    .quests
+                    .iter_mut()
+                    .find(|q| q.edid.eq_ignore_ascii_case("VCG02"))
+                {
+                    if !q2.completed && q2.stage < 10 {
+                        q2.stage = 10;
+                        q2.objective = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
+                    }
+                }
+                return Some("Quest Completed: Ain't That a Kick in the Head".to_string());
             }
         }
         None
@@ -662,6 +1240,7 @@ impl RpgState {
     pub fn on_actor_killed(&mut self, actor_name: &str) -> Option<String> {
         if actor_name.to_ascii_lowercase().contains("gecko") {
             self.geckos_killed += 1;
+            let mut completed_now = false;
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
                 if !q.completed {
                     q.stage = 100;
@@ -670,8 +1249,16 @@ impl RpgState {
                         "Completed: Defeated {} Gecko(s) around Goodsprings Source.",
                         self.geckos_killed
                     );
-                    return Some(format!("Quest Completed: {}", q.title));
+                    completed_now = true;
                 }
+            }
+            if self.guided_stage < GUIDED_STAGE_EXPLORE_MOJAVE {
+                self.guided_stage = GUIDED_STAGE_EXPLORE_MOJAVE;
+                completed_now = true;
+            }
+            if completed_now {
+                let _ = self.award_xp(100);
+                return Some("Quest Completed: Back in the Saddle (+100 XP)".to_string());
             }
         }
         None
@@ -722,6 +1309,13 @@ impl RpgState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuidedDialogueAction {
+    None,
+    TuneSpecial,
+    AcceptStarterKit,
+}
+
 /// Selectable player dialogue option in `DialogueSession`.
 #[derive(Clone, Debug)]
 pub struct DialogueChoice {
@@ -730,6 +1324,7 @@ pub struct DialogueChoice {
     pub prompt: String,
     pub is_goodbye: bool,
     pub is_barter_shortcut: bool,
+    pub guided_action: GuidedDialogueAction,
 }
 
 /// Result of selecting a dialogue option (includes any `SCDA` result-script side effects).
@@ -778,10 +1373,13 @@ impl DialogueSession {
 
         let mut greeting_pages = Vec::new();
         let mut greeting_linked = Vec::new();
+        let is_doc_intro = speaker_name.to_ascii_lowercase().contains("doc mitchell")
+            && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC;
+        let vcg01_id = esm.find_quest_by_edid("VCG01").map(|q| q.form_id);
 
         if let Some(indices) = db.speaker_infos.get(&speaker_base_id) {
             // Rank GREETING infos: prefer condition-passing, non-combat/non-gunfight greetings with
-            // rich authentic text!
+            // rich authentic text! During the clinic intro, prefer Doc Mitchell's real VCG01 greeting.
             let mut best: Option<(i32, &DialogueInfo)> = None;
             for &idx in indices {
                 let info = &db.infos[idx];
@@ -813,6 +1411,14 @@ impl DialogueSession {
                 {
                     score -= 40;
                 }
+                if is_doc_intro {
+                    if vcg01_id == Some(info.quest_id) {
+                        score += 60;
+                    }
+                    if lower.contains("welcome back") {
+                        score -= 70;
+                    }
+                }
                 if !info.linked_topics.is_empty() {
                     score += 12;
                 }
@@ -836,9 +1442,16 @@ impl DialogueSession {
         }
 
         if greeting_pages.is_empty() {
-            greeting_pages.push(format!(
-                "Howdy, traveler. Stay safe out there in the Mojave."
-            ));
+            if is_doc_intro {
+                greeting_pages.push(
+                    "Easy now, you're awake. Take a moment to get your bearings, check your vitals, and grab your Pip-Boy 3000 before stepping out into Goodsprings."
+                        .to_string(),
+                );
+            } else {
+                greeting_pages.push(
+                    "Howdy, traveler. Stay safe out there in the Mojave.".to_string(),
+                );
+            }
         }
 
         let speaker_is_merchant = esm
@@ -955,6 +1568,45 @@ impl DialogueSession {
                 open_barter_discount: Some(0),
                 script_report: ScriptExecReport::default(),
             };
+        }
+        match choice.guided_action {
+            GuidedDialogueAction::TuneSpecial => {
+                if !rpg.special_tuned_at_clinic {
+                    rpg.special[1] = (rpg.special[1] + 1).min(10); // Perception
+                    rpg.special[5] = (rpg.special[5] + 1).min(10); // Agility
+                    rpg.hp = rpg.max_hp;
+                    rpg.ap = rpg.max_ap;
+                    rpg.special_tuned_at_clinic = true;
+                }
+                self.current_pages = vec![
+                    "Vitals look sharp! Perception and Agility are dialed in (+1 PER, +1 AGI). Grab your Pip-Boy 3000 and starter kit whenever you're ready to head outside."
+                        .to_string(),
+                ];
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                let mut report = ScriptExecReport::default();
+                report
+                    .messages
+                    .push("Vitals Checked: +1 PER, +1 AGI".to_string());
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::AcceptStarterKit => {
+                let toast = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
+                let mut report = ScriptExecReport::default();
+                if let Some(msg) = toast {
+                    report.messages.push(msg);
+                }
+                return DialogueSelectOutcome {
+                    closed: true,
+                    open_barter_discount: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::None => {}
         }
         let db = esm.dialogue();
         if let Some(idx) = choice.info_idx {
@@ -1073,6 +1725,7 @@ impl DialogueSession {
                         prompt,
                         is_goodbye: false,
                         is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::None,
                     });
                 }
             }
@@ -1121,7 +1774,7 @@ impl DialogueSession {
             candidate_dials.sort_by_key(|&id| (self.visited_dials.contains(&id), id));
 
             for dial_id in candidate_dials {
-                if choices.len() >= 7 {
+                if choices.len() >= 5 {
                     break;
                 }
                 if let Some((info_idx, prompt)) = pick_info_for_topic(dial_id) {
@@ -1133,10 +1786,37 @@ impl DialogueSession {
                             prompt,
                             is_goodbye: false,
                             is_barter_shortcut: false,
+                            guided_action: GuidedDialogueAction::None,
                         });
                     }
                 }
             }
+        }
+
+        // During Doc Mitchell's opening clinic sequence, surface clear guided choices right alongside
+        // his authentic FalloutNV.esm topics so players can tune vitals and claim the Pip-Boy 3000.
+        if self.speaker_name.to_ascii_lowercase().contains("doc mitchell")
+            && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
+        {
+            if !rpg.special_tuned_at_clinic {
+                choices.push(DialogueChoice {
+                    dial_id: 0,
+                    info_idx: None,
+                    prompt: "[Vitals] Check S.P.E.C.I.A.L. (+1 PER, +1 AGI)".to_string(),
+                    is_goodbye: false,
+                    is_barter_shortcut: false,
+                    guided_action: GuidedDialogueAction::TuneSpecial,
+                });
+            }
+            choices.push(DialogueChoice {
+                dial_id: 0,
+                info_idx: None,
+                prompt: "[Ready] Take Pip-Boy 3000 & starter gear, head to Goodsprings."
+                    .to_string(),
+                is_goodbye: false,
+                is_barter_shortcut: false,
+                guided_action: GuidedDialogueAction::AcceptStarterKit,
+            });
         }
 
         // If this NPC is a merchant (`AIDT` barter services) and no choice triggers `ShowBarterMenu`,
@@ -1155,6 +1835,7 @@ impl DialogueSession {
                         prompt: "[Barter] Let's see what you have for sale.".to_string(),
                         is_goodbye: false,
                         is_barter_shortcut: true,
+                        guided_action: GuidedDialogueAction::None,
                     },
                 );
             }
@@ -1167,6 +1848,7 @@ impl DialogueSession {
             prompt: "[Goodbye]".to_string(),
             is_goodbye: true,
             is_barter_shortcut: false,
+            guided_action: GuidedDialogueAction::None,
         });
 
         self.choices = choices;
@@ -1480,5 +2162,214 @@ mod tests {
         assert_eq!(rpg.xp, 25);
         assert_eq!(rpg.max_hp, 135.0);
         assert_eq!(rpg.hp, 135.0);
+    }
+
+    #[test]
+    fn compass_bearing_math_handles_cardinals_and_wraparound() {
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        // +Y = North (0°), +X = East (90°), -Y = South (180°), -X = West (270°)
+        assert!((bearing_deg_to(origin, Vec3::new(0.0, 100.0, 0.0)) - 0.0).abs() < 1e-3);
+        assert!((bearing_deg_to(origin, Vec3::new(100.0, 0.0, 0.0)) - 90.0).abs() < 1e-3);
+        assert!((bearing_deg_to(origin, Vec3::new(0.0, -100.0, 0.0)) - 180.0).abs() < 1e-3);
+        assert!((bearing_deg_to(origin, Vec3::new(-100.0, 0.0, 0.0)) - 270.0).abs() < 1e-3);
+
+        // Facing North (0°): East is +90° (right), West is -90° (left), South is +180° (behind)
+        assert!((relative_bearing_deg(0.0, origin, Vec3::new(100.0, 0.0, 0.0)) - 90.0).abs() < 1e-3);
+        assert!(
+            (relative_bearing_deg(0.0, origin, Vec3::new(-100.0, 0.0, 0.0)) + 90.0).abs() < 1e-3
+        );
+        assert!(
+            (relative_bearing_deg(0.0, origin, Vec3::new(0.0, -100.0, 0.0)).abs() - 180.0).abs()
+                < 1e-3
+        );
+
+        // Facing 350° (NNW): target at 10° (NNE) is +20° right across the 360/0 seam
+        let nne = Vec3::new(10.0_f32.to_radians().sin(), 10.0_f32.to_radians().cos(), 0.0);
+        assert!((relative_bearing_deg(350.0, origin, nne) - 20.0).abs() < 1e-2);
+        // Facing 10° (NNE): target at 350° (NNW) is -20° left across the 0/360 seam
+        let nnw = Vec3::new(
+            350.0_f32.to_radians().sin(),
+            350.0_f32.to_radians().cos(),
+            0.0,
+        );
+        assert!((relative_bearing_deg(10.0, origin, nnw) + 20.0).abs() < 1e-2);
+
+        assert!((units_to_meters(700.0) - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn guided_goodsprings_quest_chain_transitions_10_to_50() {
+        let mut rpg = RpgState::default();
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
+
+        // Stage 10 -> 20: Talk to Doc Mitchell
+        let t1 = rpg.on_talked_to_npc(0x0010_4c0c, "Doc Mitchell");
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_LEAVE_CLINIC);
+        assert!(
+            t1.as_deref()
+                .unwrap_or("")
+                .contains("Pip-Boy 3000"),
+            "expected starter gear toast, got {t1:?}"
+        );
+
+        // Stage 20 -> 30: Exit to Goodsprings
+        let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_MEET_SUNNY);
+        assert!(t2.is_some());
+
+        // Stage 30 -> 40: Talk to Sunny Smiles
+        let t3 = rpg.on_talked_to_npc(0x0010_4e85, "Sunny Smiles");
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_CLEAR_GECKOS);
+        assert!(t3.is_some());
+
+        // Stage 40 -> 50: Defeat a Gecko (+100 XP & Back in the Saddle completed)
+        let xp_before = rpg.xp;
+        let t4 = rpg.on_actor_killed("Young Gecko");
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_EXPLORE_MOJAVE);
+        assert_eq!(rpg.xp, xp_before + 100);
+        assert!(
+            t4.as_deref()
+                .unwrap_or("")
+                .contains("Back in the Saddle"),
+            "expected quest completion toast, got {t4:?}"
+        );
+    }
+
+    #[test]
+    fn weapon_holster_draw_cycle_and_stimpak_work_cleanly() {
+        use openbryo_formats::esm::{AlchRecord, WeaponRecord};
+        use std::path::PathBuf;
+
+        let mut weapons = HashMap::new();
+        weapons.insert(
+            0x1001,
+            WeaponRecord {
+                form_id: 0x1001,
+                edid: "WeapNV9mmPistol".into(),
+                full_name: "9mm Pistol".into(),
+                model: None,
+                ammo_id: None,
+                value: 100,
+                health: 100,
+                weight: 1.5,
+                base_damage: 16,
+                clip_size: 13,
+                anim_type: 3,
+                anim_mult: 1.0,
+                reach: 1.0,
+                min_spread: 0.5,
+                spread: 1.0,
+                fire_sound_id: None,
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+            },
+        );
+        weapons.insert(
+            0x1002,
+            WeaponRecord {
+                form_id: 0x1002,
+                edid: "WeapNVVarmintRifle".into(),
+                full_name: "Varmint Rifle".into(),
+                model: None,
+                ammo_id: None,
+                value: 75,
+                health: 100,
+                weight: 5.5,
+                base_damage: 18,
+                clip_size: 5,
+                anim_type: 5,
+                anim_mult: 1.0,
+                reach: 1.0,
+                min_spread: 0.3,
+                spread: 0.8,
+                fire_sound_id: None,
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+            },
+        );
+        let mut alchs = HashMap::new();
+        alchs.insert(
+            0x2001,
+            AlchRecord {
+                form_id: 0x2001,
+                edid: "Stimpak".into(),
+                full_name: "Stimpak".into(),
+                model: None,
+                value: 75,
+                weight: 0.0,
+                heal_hp: 30.0,
+                rad_delta: 0.0,
+            },
+        );
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            weapons,
+            alchs,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+
+        let mut rpg = RpgState::new_game(&esm);
+        assert!(rpg.weapon_holstered);
+        assert_eq!(rpg.equipped_weapon, Some(0x1001));
+
+        assert!(rpg.draw_weapon());
+        assert!(!rpg.weapon_holstered);
+        assert!(!rpg.draw_weapon());
+
+        assert!(rpg.holster_weapon());
+        assert!(rpg.weapon_holstered);
+
+        let (holstered, name) = rpg.toggle_holster(&esm);
+        assert!(!holstered);
+        assert_eq!(name.as_deref(), Some("9mm Pistol"));
+
+        // Cycle forward: 9mm Pistol -> Varmint Rifle -> Unarmed -> 9mm Pistol
+        let (w1, n1) = rpg.cycle_weapon(&esm, 1);
+        assert_eq!(w1, Some(0x1002));
+        assert_eq!(n1, "Varmint Rifle");
+        assert!(!rpg.weapon_holstered);
+        let (w2, n2) = rpg.cycle_weapon(&esm, 1);
+        assert_eq!(w2, None);
+        assert_eq!(n2, "Unarmed");
+        let (w3, n3) = rpg.cycle_weapon(&esm, 1);
+        assert_eq!(w3, Some(0x1001));
+        assert_eq!(n3, "9mm Pistol");
+
+        // Quick-use Stimpak
+        assert_eq!(rpg.quick_use_stimpak(&esm), StimpakOutcome::AlreadyFull);
+        rpg.hp = 60.0;
+        assert_eq!(
+            rpg.quick_use_stimpak(&esm),
+            StimpakOutcome::Healed {
+                amount: 30.0,
+                remaining: 2
+            }
+        );
+        assert!((rpg.hp - 90.0).abs() < 1e-3);
     }
 }

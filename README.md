@@ -67,13 +67,14 @@ openbryo --data <DIR> [OPTIONS]
 openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [PACK OPTIONS]
 
   --data <DIR>            Path to raw or packed game Data/ directory (required)
-  --cell <NAME|X,Y>       Interior cell EDID or exterior cell name/grid (default: Goodsprings)
+  --cell <NAME|X,Y>       Interior cell EDID or exterior cell name/grid (default: GSDocMitchellHouse)
   --world <EDID>          Worldspace EDID for exterior cells (default: WastelandNV)
   --radius <N>            Exterior cell grid radius around center cell (default: 1 -> 3x3)
   --hour <0.0..24.0>      Time of day in hours (default: 15.5 Mojave afternoon)
   --fly                   Start in Free-Fly noclip mode instead of Walk mode
   --no-hud                Hide 2D bitmap HUD overlay
   --no-audio              Disable SDL2 audio playback
+  --no-intro              Skip automatic Doc Mitchell opening dialogue sequence
   --max-tex <DIM>         Maximum texture dimension via DDS mip-skipping (default: 512)
   --compact-tex           Upload opaque textures as RGB565 (default: on)
   --no-compact-tex        Upload all textures as RGBA8
@@ -81,25 +82,36 @@ openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [PACK OPTIONS]
   --height <PX>           Viewport height (default: 720)
   --cam <X,Y,Z,YAW,PITCH> Override camera position and orientation (degrees)
   --screenshot <FILE.ppm> Render a single frame to PPM and exit
+  --screenshot-ui <MODE>  Capture UI overlay: hud|intro|pause|pause-controls|dialogue|pipboy-*|vats|barter|lockpick|kf-pose
   --headless-stats        Load scene, actors and textures, print stats + VRAM budget, and exit
   --test-walk-door        Run automated M2 physics, XTEL door transition & actor verification
   --test-rpg              Run automated M3 RPG, dialogue, combat, save/load & perf tests
+  --test-m4               Run automated M4 SCPT VM, .kf, V.A.T.S., Barter, Lockpick & Streaming tests
+  --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests
   --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark
 ```
 
 ## Controls
 
-| Input | Action |
+| Input (Handheld / Keyboard) | Action |
 | --- | --- |
-| `W / A / S / D` or Left Stick | Walk / Move |
-| Mouse click (lock) / drag or Right Stick | Look |
-| `E` or Controller `A` | Open targeted `XTEL` door (transition cells) |
-| `Space` or Controller `X` | Jump (Walk) / Fly up (Free-Fly) |
-| `C` / `Ctrl` or Controller `B` | Crouch (Walk) / Fly down (Free-Fly) |
-| `Shift` | Sprint |
-| `F` or Controller `L3` | Toggle Walk ↔ Free-Fly noclip mode |
+| Left Stick / `W A S D` | Walk / Move (Menus: navigate with repeat debounce) |
+| Right Stick / Mouse | Look |
+| `A` / `E` | Interact (Talk / Open Door / Take / Search / Lockpick; Menus: Confirm) |
+| `B` / `Tab`, `P` | Pip-Boy 3000 (Menus: Back / Close) |
+| `Y` / `Space` | Jump (Walk) / Fly up (Free-Fly) |
+| `X` / `R` | Tap: Reload (or Draw/Holster when holstered/full) · Hold: Holster/Draw · Loot: Take All · V.A.T.S.: Execute |
+| `R2` / Left Click | Fire / Attack (auto-draws weapon if holstered; V.A.T.S.: Execute) |
+| `L2` / Right Click | Aim Down Sights (Zoom) |
+| `R1` / `V` | V.A.T.S. (Menus: Next Tab / Pane) |
+| `L1` / `Shift` | Sprint (1.6× speed; Menus: Previous Tab / Pane) |
+| `L3` / `C`, `Ctrl` | Crouch / Sneak toggle |
+| `D-Pad Up` / `3` | Quick-Use Stimpak |
+| `D-Pad Left` / `Right` (`1` / `2`) | Quick-Cycle Equipped Weapon |
+| `D-Pad Down` | Show active Quest Objective & Controls Hint |
+| `Start` / `Esc` | Pause Menu (Resume, Quick Save/Load, Controls Guide, Debug Free-Fly, Quit) |
+| `Select` / `H` | Toggle Compact Telemetry Bar (`Select`) / Full HUD (`H`) |
+| `Select + Start` | Instant Quit to Gizlet OS |
+| `F5` / `F9` | Quick Save / Quick Load |
 | `[` / `]` | Scrub Mojave time of day backward / forward |
-| `H` | Toggle 2D HUD overlay |
 | `M` | Toggle audio mute |
-| `Tab` or Controller `Y` | Cycle `Goodsprings` → `GSDocMitchellHouse` → `GSProspectorSaloonInterior` |
-| `Esc` or `Select + Start` | Release mouse / Quit |

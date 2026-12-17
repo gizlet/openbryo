@@ -194,6 +194,71 @@ pub struct LockpickUiState {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct CompassState {
+    /// Player look yaw in degrees (`0 = N`, `90 = E`, `180 = S`, `270 = W`).
+    pub player_yaw_deg: f32,
+    /// Relative bearing to the active quest waypoint in `(-180, 180]` (`0` = ahead).
+    pub waypoint_rel_deg: Option<f32>,
+    /// True when the waypoint points to an interior/exterior door transition (hollow chevron).
+    pub waypoint_is_door: bool,
+    /// Relative bearings in `(-180, 180]` for nearby living hostile enemies.
+    pub hostile_rel_degs: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseAction {
+    Resume,
+    QuickSave,
+    QuickLoad,
+    Controls,
+    ToggleFreeFly,
+    Quit,
+}
+
+impl PauseAction {
+    pub const ALL: [Self; 6] = [
+        Self::Resume,
+        Self::QuickSave,
+        Self::QuickLoad,
+        Self::Controls,
+        Self::ToggleFreeFly,
+        Self::Quit,
+    ];
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PauseMenuState {
+    pub selected: usize,
+    pub show_controls: bool,
+    pub status: String,
+}
+
+impl PauseMenuState {
+    pub fn move_selection(&mut self, delta: i32) {
+        let n = PauseAction::ALL.len() as i32;
+        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn current_action(&self) -> PauseAction {
+        PauseAction::ALL
+            .get(self.selected)
+            .copied()
+            .unwrap_or(PauseAction::Resume)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PauseUiState {
+    pub location: String,
+    pub selected: usize,
+    pub show_controls: bool,
+    pub walk_mode: bool,
+    pub quest_title: String,
+    pub quest_objective: String,
+    pub status_line: String,
+}
+
+#[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
     None,
@@ -203,6 +268,7 @@ pub enum UiOverlay {
     Vats(VatsUiState),
     Barter(BarterUiState),
     Lockpick(LockpickUiState),
+    Pause(PauseUiState),
     Loading(String),
 }
 
@@ -216,8 +282,15 @@ pub struct HudState {
     pub level: u32,
     pub caps: u32,
     pub weapon_name: String,
+    pub weapon_holstered: bool,
+    pub stance_tag: Option<String>,
     pub ammo_clip: Option<u32>,
     pub ammo_reserve: Option<u32>,
+    pub compass: CompassState,
+    pub objective_banner: Option<String>,
+    pub control_hint: Option<String>,
+    /// Optional intro title card `(title, subtitle, fade_alpha 0..1)` during clinic opening.
+    pub intro_banner: Option<(String, String, f32)>,
     pub prompt: Option<String>,
     pub target: CrosshairTarget,
     pub enemy_bar: Option<EnemyBarState>,
@@ -238,8 +311,14 @@ impl Default for HudState {
             level: 1,
             caps: 50,
             weapon_name: "Unarmed".to_string(),
+            weapon_holstered: false,
+            stance_tag: None,
             ammo_clip: None,
             ammo_reserve: None,
+            compass: CompassState::default(),
+            objective_banner: None,
+            control_hint: None,
+            intro_banner: None,
             prompt: None,
             target: CrosshairTarget::None,
             enemy_bar: None,
@@ -360,11 +439,14 @@ impl HudRenderer {
 
         let modal_open = !matches!(state.overlay, UiOverlay::None);
 
-        // 1. Top-left compact telemetry bar (hidden behind full-frame Pip-Boy & Barter terminals)
+        // 1. Top-left compact telemetry bar (hidden behind full-frame Pip-Boy, Barter & Pause terminals)
         let mut telemetry_right = 0.0f32;
         let mut telemetry_bottom = 8.0 * s;
         if !state.telemetry.is_empty()
-            && !matches!(state.overlay, UiOverlay::PipBoy(_) | UiOverlay::Barter(_))
+            && !matches!(
+                state.overlay,
+                UiOverlay::PipBoy(_) | UiOverlay::Barter(_) | UiOverlay::Pause(_)
+            )
         {
             let pad_x = 8.0 * s;
             let pad_y = 5.0 * s;
@@ -382,12 +464,47 @@ impl HudRenderer {
             telemetry_bottom = by + bh;
         }
 
-        // 2. Active in-game HUD elements (suppressed while modal overlays are open)
+        // 2. Active Objective Banner (top-right, stacks cleanly under telemetry on narrow screens)
+        let mut right_stack_bottom = 8.0 * s;
         if !modal_open {
-            draw_ingame_hud(&mut verts, w, h, s, state, telemetry_bottom);
+            if let Some(obj) = state.objective_banner.as_deref() {
+                if !obj.is_empty() {
+                    let pad_x = 8.0 * s;
+                    let pad_y = 5.0 * s;
+                    let max_chars = (((w - 24.0 * s) / (8.0 * s)) as usize).max(14);
+                    let txt = truncate_str(obj, max_chars);
+                    let tw = measure_text(&txt, s);
+                    let th = 8.0 * s;
+                    let bw = tw + pad_x * 2.0;
+                    let bh = th + pad_y * 2.0;
+                    let bx = (w - bw - 10.0 * s).max(10.0 * s);
+                    let by = if bx < telemetry_right + 8.0 * s && telemetry_right > 0.0 {
+                        telemetry_bottom + 5.0 * s
+                    } else {
+                        8.0 * s
+                    };
+                    push_panel(&mut verts, bx, by, bw, bh, 1.5 * s, COL_BG, COL_AMBER);
+                    push_text_shadow(
+                        &mut verts,
+                        bx + pad_x,
+                        by + pad_y,
+                        s,
+                        &txt,
+                        COL_AMBER_BRIGHT,
+                        COL_SHADOW,
+                    );
+                    right_stack_bottom = by + bh;
+                }
+            }
         }
 
-        // 3. Optional notification toast (top-right, or stacked neatly under telemetry on narrow screens)
+        // 3. Active in-game HUD elements (suppressed while modal overlays are open)
+        if !modal_open {
+            let top_clear_y = telemetry_bottom.max(right_stack_bottom);
+            draw_ingame_hud(&mut verts, w, h, s, state, top_clear_y);
+        }
+
+        // 4. Optional notification toast (top-right, stacked cleanly below objective/telemetry)
         if let Some(toast) = state.toast.as_deref() {
             if !toast.is_empty() {
                 let pad_x = 8.0 * s;
@@ -399,7 +516,11 @@ impl HudRenderer {
                 let bw = tw + pad_x * 2.0;
                 let bh = th + pad_y * 2.0;
                 let bx = (w - bw - 10.0 * s).max(10.0 * s);
-                let by = if bx < telemetry_right + 8.0 * s && !matches!(state.overlay, UiOverlay::PipBoy(_)) {
+                let by = if right_stack_bottom > 10.0 * s {
+                    right_stack_bottom + 5.0 * s
+                } else if bx < telemetry_right + 8.0 * s
+                    && !matches!(state.overlay, UiOverlay::PipBoy(_) | UiOverlay::Pause(_))
+                {
                     telemetry_bottom + 6.0 * s
                 } else {
                     8.0 * s
@@ -409,7 +530,7 @@ impl HudRenderer {
             }
         }
 
-        // 4. Modal overlays (Dialogue / Pip-Boy 3000 / Loot / V.A.T.S. / Barter / Lockpick)
+        // 5. Modal overlays (Dialogue / Pip-Boy 3000 / Loot / V.A.T.S. / Barter / Lockpick / Pause)
         match &state.overlay {
             UiOverlay::None | UiOverlay::Loading(_) => {}
             UiOverlay::Dialogue(dlg) => draw_dialogue_overlay(&mut verts, w, h, s, dlg),
@@ -418,6 +539,7 @@ impl HudRenderer {
             UiOverlay::Vats(vats) => draw_vats_overlay(&mut verts, w, h, s, vats, telemetry_bottom),
             UiOverlay::Barter(barter) => draw_barter_overlay(&mut verts, w, h, s, barter),
             UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut verts, w, h, s, lp),
+            UiOverlay::Pause(pause) => draw_pause_overlay(&mut verts, w, h, s, pause),
         }
 
         self.flush(gl, w, h, &verts);
@@ -566,69 +688,107 @@ fn draw_ingame_hud(
         );
     }
 
-    // 4. Bottom-left HP + Level + Caps panel
-    let bl_w = (196.0 * s).min(w * 0.45);
-    let bl_h = 44.0 * s;
+    // 4. Bottom-left HP + Fallout Compass Bar panel
+    let bl_w = (206.0 * s).min(w * 0.45);
+    let bl_h = 56.0 * s;
     let bl_x = 10.0 * s;
     let bl_y = (h - bl_h - 10.0 * s).floor();
     let hp_frac = (state.hp / state.max_hp.max(1.0)).clamp(0.0, 1.0);
     let hp_col = if hp_frac < 0.30 { COL_RED } else { COL_AMBER };
     push_panel(verts, bl_x, bl_y, bl_w, bl_h, 1.5 * s, COL_BG, hp_col);
     let hp_txt = format!("HP {:>3.0}/{:.0}", state.hp.ceil().max(0.0), state.max_hp);
-    push_text_shadow(verts, bl_x + 8.0 * s, bl_y + 6.0 * s, s, &hp_txt, COL_AMBER_BRIGHT, COL_SHADOW);
+    push_text_shadow(verts, bl_x + 8.0 * s, bl_y + 5.0 * s, s, &hp_txt, COL_AMBER_BRIGHT, COL_SHADOW);
+    let lvl_txt = format!("L{} {}c", state.level, state.caps);
+    let lvl_w = measure_text(&lvl_txt, s);
+    if bl_x + bl_w - 8.0 * s - lvl_w > bl_x + 8.0 * s + measure_text(&hp_txt, s) + 4.0 * s {
+        push_text_shadow(
+            verts,
+            (bl_x + bl_w - 8.0 * s - lvl_w).floor(),
+            bl_y + 5.0 * s,
+            s,
+            &lvl_txt,
+            COL_AMBER,
+            COL_SHADOW,
+        );
+    }
     push_bar(
         verts,
         bl_x + 8.0 * s,
-        bl_y + 18.0 * s,
+        bl_y + 16.0 * s,
         bl_w - 16.0 * s,
-        7.0 * s,
+        6.0 * s,
         hp_frac,
         hp_col,
     );
-    let stat_line = format!("LVL {}   CAPS {}", state.level, state.caps);
-    let stat_trunc = truncate_str(&stat_line, (((bl_w - 16.0 * s) / (8.0 * s)) as usize).max(8));
-    push_text_shadow(
+
+    // Authentic Fallout Compass Bar directly beneath the HP bar
+    draw_compass_bar(
         verts,
         bl_x + 8.0 * s,
-        bl_y + 30.0 * s,
+        bl_y + 25.0 * s,
+        bl_w - 16.0 * s,
         s,
-        &stat_trunc,
-        COL_AMBER,
-        COL_SHADOW,
+        &state.compass,
     );
 
     // 5. Bottom-right AP + Equipped Weapon & Ammo panel
-    let br_w = (212.0 * s).min(w * 0.46);
-    let br_h = 44.0 * s;
+    let br_w = (206.0 * s).min(w * 0.45);
+    let br_h = 46.0 * s;
     let br_x = (w - br_w - 10.0 * s).floor();
     let br_y = (h - br_h - 10.0 * s).floor();
     let ap_frac = (state.ap / state.max_ap.max(1.0)).clamp(0.0, 1.0);
     push_panel(verts, br_x, br_y, br_w, br_h, 1.5 * s, COL_BG, COL_AMBER);
     let ap_txt = format!("AP {:>3.0}/{:.0}", state.ap.ceil().max(0.0), state.max_ap);
     push_text_shadow(verts, br_x + 8.0 * s, br_y + 6.0 * s, s, &ap_txt, COL_AMBER_BRIGHT, COL_SHADOW);
+    if let Some(tag) = state.stance_tag.as_deref() {
+        let tw = measure_text(tag, s);
+        let tcol = if tag.contains("SNEAK") {
+            COL_GREEN_TEXT
+        } else {
+            COL_AMBER_BRIGHT
+        };
+        push_text_shadow(
+            verts,
+            (br_x + br_w - 8.0 * s - tw).floor(),
+            br_y + 6.0 * s,
+            s,
+            tag,
+            tcol,
+            COL_SHADOW,
+        );
+    }
     push_bar(
         verts,
         br_x + 8.0 * s,
         br_y + 18.0 * s,
         br_w - 16.0 * s,
-        7.0 * s,
+        6.5 * s,
         ap_frac,
         COL_AMBER,
     );
-    let ammo_str = match (state.ammo_clip, state.ammo_reserve) {
-        (Some(clip), Some(res)) => format!("{clip}/{res}"),
-        _ => "MELEE".to_string(),
+    let ammo_str = if state.weapon_holstered && state.weapon_name != "Unarmed" {
+        "HOLSTER".to_string()
+    } else {
+        match (state.ammo_clip, state.ammo_reserve) {
+            (Some(clip), Some(res)) => format!("{clip}/{res}"),
+            _ => "MELEE".to_string(),
+        }
     };
     let max_total_ch = (((br_w - 16.0 * s) / (8.0 * s)) as usize).max(10);
     let max_weap_ch = max_total_ch.saturating_sub(ammo_str.len() + 2).max(4);
     let weap_short = truncate_str(&state.weapon_name, max_weap_ch);
+    let weap_col = if state.weapon_holstered {
+        COL_AMBER_DIM
+    } else {
+        COL_AMBER
+    };
     push_text_shadow(
         verts,
         br_x + 8.0 * s,
         br_y + 30.0 * s,
         s,
         &weap_short,
-        COL_AMBER,
+        weap_col,
         COL_SHADOW,
     );
     let ammo_w = measure_text(&ammo_str, s);
@@ -638,11 +798,43 @@ fn draw_ingame_hud(
         br_y + 30.0 * s,
         s,
         &ammo_str,
-        COL_AMBER_BRIGHT,
+        if state.weapon_holstered {
+            COL_AMBER_DIM
+        } else {
+            COL_AMBER_BRIGHT
+        },
         COL_SHADOW,
     );
 
-    // 6. Bottom-center interact prompt (positioned cleanly above HP/AP corners so zero overlap at 640x480)
+    // 6. Optional subtle first-time control hint strip (above bottom panels, fades out automatically)
+    let mut bottom_center_top = (h - bl_h - 14.0 * s).floor();
+    if let Some(hint) = state.control_hint.as_deref() {
+        if !hint.is_empty() {
+            let pad_x = 8.0 * s;
+            let pad_y = 4.0 * s;
+            let max_ch = (((w - 28.0 * s) / (8.0 * s)) as usize).max(16);
+            let txt = truncate_str(hint, max_ch);
+            let tw = measure_text(&txt, s);
+            let bw = tw + pad_x * 2.0;
+            let bh = 8.0 * s + pad_y * 2.0;
+            let bx = ((w - bw) * 0.5).floor();
+            let by = (bottom_center_top - bh - 4.0 * s).floor();
+            push_panel(
+                verts,
+                bx,
+                by,
+                bw,
+                bh,
+                1.0 * s,
+                [14, 10, 6, 178],
+                COL_AMBER_DIM,
+            );
+            push_text_shadow(verts, bx + pad_x, by + pad_y, s, &txt, COL_AMBER, COL_SHADOW);
+            bottom_center_top = by;
+        }
+    }
+
+    // 7. Bottom-center interact prompt (always stacked cleanly above hint strip & HP/AP corners)
     if let Some(prompt) = state.prompt.as_deref() {
         if !prompt.is_empty() {
             let (p_border, p_text) = match state.target {
@@ -659,9 +851,184 @@ fn draw_ingame_hud(
             let bw = tw + pad_x * 2.0;
             let bh = th + pad_y * 2.0;
             let bx = ((w - bw) * 0.5).floor();
-            let by = (h - bl_h - bh - 22.0 * s).floor();
+            let by = (bottom_center_top - bh - 6.0 * s).floor();
             push_panel(verts, bx, by, bw, bh, 1.5 * s, COL_BG, p_border);
             push_text_shadow(verts, bx + pad_x, by + pad_y, s, &txt, p_text, COL_SHADOW);
+        }
+    }
+
+    // 8. Optional new-game warm fade-in & opening welcome card ("AIN'T THAT A KICK IN THE HEAD")
+    if let Some((title, subtitle, alpha)) = &state.intro_banner {
+        let a = alpha.clamp(0.0, 1.0);
+        if a > 0.01 {
+            let fade_scrim = (a * 140.0) as u8;
+            push_rect(verts, 0.0, 0.0, w, h, [14, 10, 5, fade_scrim]);
+            let max_ch = (((w - 48.0 * s) / (8.0 * s)) as usize).max(18);
+            let t_txt = truncate_str(title, max_ch);
+            let s_txt = truncate_str(subtitle, max_ch);
+            let tw = measure_text(&t_txt, s).max(measure_text(&s_txt, s));
+            let bw = (tw + 28.0 * s).min(w - 24.0 * s);
+            let bh = 42.0 * s;
+            let bx = ((w - bw) * 0.5).floor();
+            let by = (telemetry_bottom + 24.0 * s).min(h * 0.24).floor();
+            push_double_panel(verts, bx, by, bw, bh, s, COL_BG_MODAL, COL_AMBER_BRIGHT);
+            let t_w = measure_text(&t_txt, s);
+            push_text_shadow(
+                verts,
+                (bx + (bw - t_w) * 0.5).floor(),
+                by + 10.0 * s,
+                s,
+                &t_txt,
+                COL_AMBER_BRIGHT,
+                COL_SHADOW,
+            );
+            let s_w = measure_text(&s_txt, s);
+            push_text_shadow(
+                verts,
+                (bx + (bw - s_w) * 0.5).floor(),
+                by + 24.0 * s,
+                s,
+                &s_txt,
+                COL_AMBER,
+                COL_SHADOW,
+            );
+        }
+    }
+}
+
+const COMPASS_HALF_SPAN_DEG: f32 = 85.0;
+
+#[inline]
+fn wrap_compass_deg(deg: f32) -> f32 {
+    let mut a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if a <= -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+fn draw_compass_bar(
+    verts: &mut Vec<HudVertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: f32,
+    compass: &CompassState,
+) {
+    let mid_x = x + w * 0.5;
+    let half_w = w * 0.5;
+    let rule_y = (y + 10.0 * s).floor();
+    let rule_h = (1.5 * s).max(1.0);
+
+    // Compass baseline ruler + crisp left/right end caps
+    push_rect(verts, x, rule_y, w, rule_h, COL_AMBER);
+    push_rect(verts, x, rule_y - 3.0 * s, rule_h, 7.0 * s, COL_AMBER);
+    push_rect(verts, x + w - rule_h, rule_y - 3.0 * s, rule_h, 7.0 * s, COL_AMBER);
+
+    // Degree tick marks every 15 degrees
+    for deg in (0..360).step_by(15) {
+        let rel = wrap_compass_deg(deg as f32 - compass.player_yaw_deg);
+        if rel.abs() > COMPASS_HALF_SPAN_DEG - 4.0 {
+            continue;
+        }
+        let tx = (mid_x + (rel / COMPASS_HALF_SPAN_DEG) * half_w).floor();
+        if deg % 45 == 0 {
+            push_rect(verts, tx, rule_y - 2.5 * s, (1.5 * s).max(1.0), 5.5 * s, COL_AMBER);
+        } else {
+            push_rect(verts, tx, rule_y, (1.0 * s).max(1.0), 3.0 * s, COL_AMBER_DIM);
+        }
+    }
+
+    // Center heading pip
+    push_rect(
+        verts,
+        (mid_x - 1.0 * s).floor(),
+        rule_y - 2.0 * s,
+        (2.0 * s).max(2.0),
+        5.0 * s,
+        COL_AMBER_BRIGHT,
+    );
+
+    // Scrolling cardinal ticks (N, NE, E, SE, S, SW, W, NW)
+    const CARDINALS: [(f32, &str, bool); 8] = [
+        (0.0, "N", true),
+        (45.0, "NE", false),
+        (90.0, "E", true),
+        (135.0, "SE", false),
+        (180.0, "S", true),
+        (225.0, "SW", false),
+        (270.0, "W", true),
+        (315.0, "NW", false),
+    ];
+    let label_y = (rule_y + 5.0 * s).floor();
+    for &(deg, lbl, primary) in &CARDINALS {
+        let rel = wrap_compass_deg(deg - compass.player_yaw_deg);
+        let lw = measure_text(lbl, s);
+        let lx = (mid_x + (rel / COMPASS_HALF_SPAN_DEG) * half_w - lw * 0.5).floor();
+        if lx >= x + 1.0 && lx + lw <= x + w - 1.0 {
+            let col = if primary {
+                COL_AMBER_BRIGHT
+            } else {
+                COL_AMBER_DIM
+            };
+            push_text_shadow(verts, lx, label_y, s, lbl, col, COL_SHADOW);
+        }
+    }
+
+    // Red hostile enemy ticks on the compass track
+    for &hrel in &compass.hostile_rel_degs {
+        let u = (hrel / COMPASS_HALF_SPAN_DEG).clamp(-0.96, 0.96);
+        let hx = (mid_x + u * half_w).floor();
+        let tw = (3.0 * s).max(2.0);
+        let th = (7.0 * s).max(6.0);
+        push_rect(verts, hx - tw * 0.5 - 1.0, rule_y - th + 1.0, tw + 2.0, th + 1.0, COL_SHADOW);
+        push_rect(verts, hx - tw * 0.5, rule_y - th + 2.0, tw, th - 1.0, COL_RED_BRIGHT);
+    }
+
+    // Active Quest Waypoint Marker (downward amber chevron 'v', clamps smoothly at edges if behind)
+    if let Some(wrel) = compass.waypoint_rel_deg {
+        let behind_left = wrel < -COMPASS_HALF_SPAN_DEG;
+        let behind_right = wrel > COMPASS_HALF_SPAN_DEG;
+        let u = (wrel / COMPASS_HALF_SPAN_DEG).clamp(-0.95, 0.95);
+        let wx = (mid_x + u * half_w).floor();
+        let tip_y = rule_y - 1.5 * s;
+
+        if behind_left {
+            push_text_shadow(verts, x + 1.0 * s, y + 0.5 * s, s, "<", COL_AMBER_BRIGHT, COL_SHADOW);
+        } else if behind_right {
+            push_text_shadow(
+                verts,
+                (x + w - 9.0 * s).floor(),
+                y + 0.5 * s,
+                s,
+                ">",
+                COL_AMBER_BRIGHT,
+                COL_SHADOW,
+            );
+        } else if compass.waypoint_is_door {
+            // Hollow amber downward chevron (authentic Fallout door/cell-transition marker)
+            let hh = 7.0 * s;
+            let hw = 4.5 * s;
+            let top_y = tip_y - hh;
+            push_thick_line(verts, wx - hw, top_y, wx + hw, top_y, (1.5 * s).max(1.5), COL_AMBER_BRIGHT);
+            push_thick_line(verts, wx - hw, top_y, wx, tip_y, (1.5 * s).max(1.5), COL_AMBER_BRIGHT);
+            push_thick_line(verts, wx + hw, top_y, wx, tip_y, (1.5 * s).max(1.5), COL_AMBER_BRIGHT);
+        } else {
+            // Solid amber downward triangle (same-cell live target marker)
+            let steps = 5;
+            for i in 0..steps {
+                let frac = 1.0 - (i as f32) / (steps as f32);
+                let rw = (9.0 * s * frac).max(2.0 * s);
+                let ry = tip_y - (steps - i) as f32 * (1.4 * s);
+                push_rect(
+                    verts,
+                    (wx - rw * 0.5).floor(),
+                    ry.floor(),
+                    rw.ceil(),
+                    (1.6 * s).ceil(),
+                    COL_AMBER_BRIGHT,
+                );
+            }
         }
     }
 }
@@ -795,9 +1162,9 @@ fn draw_dialogue_overlay(
 
     // Footer hint
     let hint = if dlg.has_more_pages {
-        "[E/Enter/A] Continue   [Esc/B] Exit"
+        "[A/Enter/E] Continue   [B/Esc] Exit"
     } else {
-        "[UP/DN] Select   [E/Enter/A] Choose   [Esc/B] Goodbye"
+        "[D-Pad/Stick] Select   [A/Enter/E] Choose   [B/Esc] Goodbye"
     };
     let hint_clipped = truncate_str(hint, max_chars);
     push_text_shadow(
@@ -1054,9 +1421,9 @@ fn draw_pipboy_overlay(
 
     // Bottom legend (fits comfortably within both 1280x720 and 640x480 panels)
     let legend = match pb.tab {
-        PipBoyTab::Items => "[1-3/L1/R1] Tab  [L/R] Cat  [UP/DN] Move  [Enter/A] Use  [Tab/B] Close",
-        PipBoyTab::Data => "[1-3/L1/R1] Tab  [UP/DN] Select  [Enter/A] Activate  [Tab/B] Close",
-        PipBoyTab::Stats => "[1-3/L1/R1] Tab  [F5] Quick Save  [F9] Quick Load  [Tab/B] Close",
+        PipBoyTab::Items => "[L1/R1/1-3] Tab  [L/R] Cat  [UP/DN] Move  [A/Enter] Use  [B/Tab] Close",
+        PipBoyTab::Data => "[L1/R1/1-3] Tab  [UP/DN] Select  [A/Enter] Activate  [B/Tab] Close",
+        PipBoyTab::Stats => "[L1/R1/1-3] Tab  [F5] Quick Save  [F9] Quick Load  [B/Tab] Close",
     };
     let max_leg = (((pw - pad_x * 2.0) / (8.0 * s)) as usize).max(16);
     let clipped = truncate_str(legend, max_leg);
@@ -1124,7 +1491,7 @@ fn draw_loot_overlay(
     }
 
     push_rect(verts, px + 8.0 * s, footer_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
-    let hint = truncate_str("[E/Enter/A] Take   [R/X] Take All   [Esc/B] Close", max_ch);
+    let hint = truncate_str("[A/Enter/E] Take   [X/R] Take All   [B/Esc] Close", max_ch);
     push_text_shadow(verts, px + pad_x, footer_y, s, &hint, COL_AMBER_DIM, COL_SHADOW);
 }
 
@@ -1371,7 +1738,7 @@ fn draw_vats_overlay(
     let hint = if vats.executing_idx.is_some() {
         "Executing V.A.T.S. sequence..."
     } else {
-        "[UP/DN] Part  [L/R] Target  [Enter/A] Queue  [E/X/R2] Fire  [Bksp/B] Exit"
+        "[UP/DN] Part  [L/R/L1/R1] Target  [A/Enter] Queue  [X/R2/E] Fire  [B] Back"
     };
     let hclip = truncate_str(hint, foot_ch);
     let hw = measure_text(&hclip, s);
@@ -1708,6 +2075,185 @@ fn draw_lockpick_overlay(
     push_rect(verts, px + 8.0 * s, footer_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
     let hint = truncate_str("[A/D] Pin Angle  [W/Space/R2] Turn  [Esc/B] Exit", max_ch);
     push_text_shadow(verts, px + pad, footer_y, s, &hint, COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_pause_overlay(
+    verts: &mut Vec<HudVertex>,
+    w: f32,
+    h: f32,
+    s: f32,
+    pause: &PauseUiState,
+) {
+    push_rect(verts, 0.0, 0.0, w, h, COL_DIM);
+
+    let (pw, ph) = if pause.show_controls {
+        ((w - 20.0 * s).min(616.0 * s), (h - 24.0 * s).min(344.0 * s))
+    } else {
+        ((w - 32.0 * s).min(340.0 * s), (h - 32.0 * s).min(238.0 * s))
+    };
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    push_double_panel(verts, px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 12.0 * s;
+    let max_hdr_ch = (((pw - pad * 2.0) / (8.0 * s)) as usize).max(18);
+    let hdr_y = py + 9.0 * s;
+    push_text_shadow(verts, px + pad, hdr_y, s, "PAUSED", COL_AMBER_BRIGHT, COL_SHADOW);
+    let loc_max = max_hdr_ch.saturating_sub(9).max(8);
+    let loc_txt = truncate_str(&pause.location.to_ascii_uppercase(), loc_max);
+    let loc_w = measure_text(&loc_txt, s);
+    push_text_shadow(
+        verts,
+        (px + pw - pad - loc_w).floor(),
+        hdr_y,
+        s,
+        &loc_txt,
+        COL_AMBER,
+        COL_SHADOW,
+    );
+
+    let content_top = py + 26.0 * s;
+    let footer_y = py + ph - 17.0 * s;
+    push_rect(verts, px + 8.0 * s, content_top - 3.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+    push_rect(verts, px + 8.0 * s, footer_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    let debug_label = if pause.walk_mode {
+        "DEBUG: WALK"
+    } else {
+        "DEBUG: FREE-FLY"
+    };
+    let controls_label = if pause.show_controls {
+        "CONTROLS [ON]"
+    } else {
+        "CONTROLS"
+    };
+    let items: [&str; 6] = [
+        "RESUME",
+        "QUICK SAVE",
+        "QUICK LOAD",
+        controls_label,
+        debug_label,
+        "QUIT TO DESKTOP",
+    ];
+
+    let left_x = px + pad;
+    let left_w = if pause.show_controls {
+        (188.0 * s).min(pw * 0.34)
+    } else {
+        pw - pad * 2.0
+    };
+    let left_ch = ((left_w / (8.0 * s)) as usize).max(14);
+    let mut y = content_top + 6.0 * s;
+
+    if pause.show_controls {
+        push_text_shadow(verts, left_x, y, s, "SYSTEM MENU", COL_AMBER_DIM, COL_SHADOW);
+        y += 14.0 * s;
+    }
+
+    let row_h = 18.0 * s;
+    for (i, label) in items.iter().enumerate() {
+        let ry = y + (i as f32) * row_h;
+        let is_sel = i == pause.selected;
+        let prefix = if is_sel { "> " } else { "  " };
+        let line = truncate_str(&format!("{prefix}{label}"), left_ch);
+        if is_sel {
+            push_rect(verts, left_x - 2.0 * s, ry - 2.0 * s, left_w + 2.0 * s, row_h - 2.0 * s, COL_AMBER);
+            push_text(verts, left_x, ry + 2.0 * s, s, &line, COL_DARK_TEXT);
+        } else {
+            let col = if i == 5 { COL_RED_BRIGHT } else { COL_AMBER_BRIGHT };
+            push_text_shadow(verts, left_x, ry + 2.0 * s, s, &line, col, COL_SHADOW);
+        }
+    }
+
+    // Active quest reminder & status inside left pane below menu items
+    let mut qy = y + (items.len() as f32) * row_h + 8.0 * s;
+    if qy + 26.0 * s < footer_y - 6.0 * s {
+        push_rect(verts, left_x, qy - 3.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        qy += 3.0 * s;
+        for line in wrap_text(&pause.quest_title, left_ch).into_iter().take(2) {
+            if qy + 10.0 * s >= footer_y - 6.0 * s {
+                break;
+            }
+            push_text_shadow(verts, left_x, qy, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
+            qy += 11.5 * s;
+        }
+        qy += 2.0 * s;
+        for line in wrap_text(&pause.quest_objective, left_ch).into_iter().take(3) {
+            if qy + 10.0 * s >= footer_y - 6.0 * s {
+                break;
+            }
+            push_text_shadow(verts, left_x, qy, s, &line, COL_AMBER, COL_SHADOW);
+            qy += 11.0 * s;
+        }
+    }
+    if !pause.status_line.is_empty() {
+        let sy = (footer_y - 16.0 * s).max(qy + 2.0 * s);
+        let st = truncate_str(&pause.status_line, left_ch);
+        push_text_shadow(verts, left_x, sy, s, &st, COL_GREEN_TEXT, COL_SHADOW);
+    }
+
+    // Right pane: crisp Handheld & Keyboard Controls Guide (zero clipping at 640x480!)
+    if pause.show_controls {
+        let div_x = (left_x + left_w + 8.0 * s).floor();
+        push_rect(
+            verts,
+            div_x,
+            content_top + 2.0 * s,
+            (1.0 * s).max(1.0),
+            footer_y - content_top - 10.0 * s,
+            COL_AMBER_DIM,
+        );
+        let rx = div_x + 9.0 * s;
+        let rw = (px + pw - pad - rx).max(120.0 * s);
+        let rch = ((rw / (8.0 * s)) as usize).max(20);
+        let mut cy = content_top + 5.0 * s;
+
+        let guide_hdr = truncate_str("CONTROLS GUIDE (HANDHELD / KEYBOARD)", rch);
+        push_text_shadow(verts, rx, cy, s, &guide_hdr, COL_AMBER_BRIGHT, COL_SHADOW);
+        cy += 11.0 * s;
+        push_rect(verts, rx, cy, rw, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        cy += 6.0 * s;
+
+        const ROWS: [(&str, &str); 14] = [
+            ("Move / Look", "L-Stick,WASD / R-Stick,Mouse"),
+            ("Interact", "A / E (Talk,Door,Loot,Pick)"),
+            ("Pip-Boy 3000", "B / Tab, P (Menus: Back)"),
+            ("Jump", "Y / Space"),
+            ("Reload / Draw", "X / R (Hold: Holster)"),
+            ("Fire / Aim", "R2, LMB / L2, RMB"),
+            ("V.A.T.S.", "R1 / V (X or R2: Fire)"),
+            ("Sprint", "L1 / Shift"),
+            ("Crouch/Sneak", "L3 / C, Ctrl (Toggle)"),
+            ("Stimpak", "D-Pad Up"),
+            ("Cycle Weapon", "D-Pad Left / Right"),
+            ("Objective", "D-Pad Down | HUD: Select/H"),
+            ("Menus", "D-Pad,L-Stick | L1/R1 Tabs"),
+            ("Pause / Quit", "Start,Esc | Select+Start"),
+        ];
+
+        let avail_h = (footer_y - cy - 6.0 * s).max(80.0 * s);
+        let c_row_h = (avail_h / ROWS.len() as f32).clamp(11.5 * s, 19.0 * s);
+        let val_x = rx + (14.0 * 8.0 * s).min(rw * 0.36);
+        let val_ch = (((rx + rw - val_x) / (8.0 * s)) as usize).max(12);
+
+        for (i, &(action, bind)) in ROWS.iter().enumerate() {
+            let ry = (cy + (i as f32) * c_row_h).floor();
+            if i % 2 == 0 {
+                push_rect(verts, rx - 2.0 * s, ry - 1.5 * s, rw + 4.0 * s, c_row_h - 1.0 * s, [26, 19, 11, 140]);
+            }
+            push_text_shadow(verts, rx, ry + 1.0 * s, s, action, COL_AMBER_BRIGHT, COL_SHADOW);
+            let bclip = truncate_str(bind, val_ch);
+            push_text_shadow(verts, val_x, ry + 1.0 * s, s, &bclip, COL_AMBER, COL_SHADOW);
+        }
+    }
+
+    let foot = if pause.show_controls {
+        "[D-Pad/Stick] Move   [A/Enter] Activate   [B/Start/Esc] Resume"
+    } else {
+        "[UP/DN] Move  [A/Enter] Select  [B/Start] Resume"
+    };
+    let fclip = truncate_str(foot, max_hdr_ch);
+    push_text_shadow(verts, px + pad, footer_y, s, &fclip, COL_AMBER_DIM, COL_SHADOW);
 }
 
 fn draw_loading_overlay(verts: &mut Vec<HudVertex>, w: f32, h: f32, s: f32, msg: &str) {
@@ -2114,5 +2660,33 @@ mod tests {
         assert_eq!(&rgba[o..o + 4], &[255, 255, 255, 255]);
         // Space (' ', cell 0) is transparent
         assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pause_menu_navigation_wraps_and_toggles_controls() {
+        let mut pm = PauseMenuState::default();
+        assert_eq!(pm.current_action(), PauseAction::Resume);
+        pm.move_selection(-1);
+        assert_eq!(pm.current_action(), PauseAction::Quit);
+        pm.move_selection(1);
+        assert_eq!(pm.current_action(), PauseAction::Resume);
+        pm.move_selection(3);
+        assert_eq!(pm.current_action(), PauseAction::Controls);
+        pm.show_controls = !pm.show_controls;
+        assert!(pm.show_controls);
+    }
+
+    #[test]
+    fn compass_bar_renders_vertices_with_waypoint_and_hostiles() {
+        let mut verts = Vec::new();
+        let compass = CompassState {
+            player_yaw_deg: 45.0,
+            waypoint_rel_deg: Some(15.0),
+            waypoint_is_door: false,
+            hostile_rel_degs: vec![-30.0, 120.0],
+        };
+        draw_compass_bar(&mut verts, 18.0, 430.0, 190.0, 1.0, &compass);
+        assert!(!verts.is_empty());
+        assert_eq!(verts.len() % 6, 0);
     }
 }

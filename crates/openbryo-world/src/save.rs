@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::rpg::{InventoryItem, QuestProgress, RpgState};
+use crate::rpg::{InventoryItem, QuestProgress, RpgState, GUIDED_STAGE_TALK_DOC};
 
 pub const SAVE_FORMAT_VERSION: u32 = 2;
 
@@ -31,6 +31,7 @@ pub struct SaveData {
     pub special: [u8; 7],
     pub inventory: Vec<(u32, u32)>,
     pub equipped_weapon: Option<u32>,
+    pub weapon_holstered: bool,
     pub equipped_armor: Option<u32>,
     pub ammo_in_clip: Vec<(u32, u32)>,
     pub picked_up_refs: Vec<u32>,
@@ -39,6 +40,9 @@ pub struct SaveData {
     pub actor_loot: Vec<(u32, Vec<(u32, u32)>)>,
     pub talked_to_npcs: Vec<u32>,
     pub geckos_killed: u32,
+    pub guided_stage: u16,
+    pub starter_kit_announced: bool,
+    pub special_tuned_at_clinic: bool,
     pub quests: Vec<(u32, String, String, i16, bool, String)>,
     pub globals: Vec<(u32, f32)>,
     pub unlocked_refs: Vec<u32>,
@@ -131,6 +135,7 @@ impl SaveData {
             special: rpg.special,
             inventory: rpg.inventory.iter().map(|i| (i.form_id, i.count)).collect(),
             equipped_weapon: rpg.equipped_weapon,
+            weapon_holstered: rpg.weapon_holstered,
             equipped_armor: rpg.equipped_armor,
             ammo_in_clip,
             picked_up_refs,
@@ -139,6 +144,9 @@ impl SaveData {
             actor_loot,
             talked_to_npcs,
             geckos_killed: rpg.geckos_killed,
+            guided_stage: rpg.guided_stage,
+            starter_kit_announced: rpg.starter_kit_announced,
+            special_tuned_at_clinic: rpg.special_tuned_at_clinic,
             quests: rpg
                 .quests
                 .iter()
@@ -209,6 +217,7 @@ impl SaveData {
                 .map(|&(form_id, count)| InventoryItem { form_id, count })
                 .collect(),
             equipped_weapon: self.equipped_weapon,
+            weapon_holstered: self.weapon_holstered,
             equipped_armor: self.equipped_armor,
             ammo_in_clip,
             picked_up_refs: self.picked_up_refs.iter().copied().collect::<HashSet<_>>(),
@@ -227,6 +236,9 @@ impl SaveData {
                     objective: objective.clone(),
                 })
                 .collect(),
+            guided_stage: self.guided_stage,
+            starter_kit_announced: self.starter_kit_announced,
+            special_tuned_at_clinic: self.special_tuned_at_clinic,
             talked_to_npcs: self.talked_to_npcs.iter().copied().collect::<HashSet<_>>(),
             geckos_killed: self.geckos_killed,
             globals,
@@ -290,6 +302,16 @@ impl SaveData {
             Some(id) => out.push_str(&id.to_string()),
             None => out.push_str("null"),
         }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
+                self.weapon_holstered,
+                self.guided_stage,
+                self.starter_kit_announced,
+                self.special_tuned_at_clinic,
+            ),
+        );
         out.push_str(",\n  \"equipped_armor\": ");
         match self.equipped_armor {
             Some(id) => out.push_str(&id.to_string()),
@@ -538,6 +560,7 @@ impl SaveData {
             special,
             inventory: parse_pairs("inventory"),
             equipped_weapon: get_opt_u32("equipped_weapon"),
+            weapon_holstered: get_bool("weapon_holstered", false),
             equipped_armor: get_opt_u32("equipped_armor"),
             ammo_in_clip: parse_pairs("ammo_in_clip"),
             picked_up_refs: parse_u32s("picked_up_refs"),
@@ -546,6 +569,9 @@ impl SaveData {
             actor_loot: parse_nested_pairs("actor_loot"),
             talked_to_npcs: parse_u32s("talked_to_npcs"),
             geckos_killed: get_u32("geckos_killed", 0),
+            guided_stage: get_u32("guided_stage", GUIDED_STAGE_TALK_DOC as u32) as u16,
+            starter_kit_announced: get_bool("starter_kit_announced", false),
+            special_tuned_at_clinic: get_bool("special_tuned_at_clinic", false),
             quests,
             globals,
             unlocked_refs: parse_u32s("unlocked_refs"),
@@ -863,6 +889,9 @@ mod tests {
         rpg.level = 2;
         rpg.xp = 75;
         rpg.equipped_weapon = Some(0x000e_3778);
+        rpg.weapon_holstered = true;
+        rpg.guided_stage = 30;
+        rpg.starter_kit_announced = true;
         rpg.equipped_armor = Some(0x0002_0423);
         rpg.inventory.push(InventoryItem {
             form_id: 0x000e_3778,
@@ -913,6 +942,9 @@ mod tests {
         assert_eq!(loaded.level, 2);
         assert_eq!(loaded.xp, 75);
         assert_eq!(loaded.equipped_weapon, Some(0x000e_3778));
+        assert!(loaded.weapon_holstered);
+        assert_eq!(loaded.guided_stage, 30);
+        assert!(loaded.starter_kit_announced);
         assert_eq!(loaded.equipped_armor, Some(0x0002_0423));
         assert_eq!(loaded.ammo_in_clip, vec![(0x000e_3778, 11)]);
         assert_eq!(loaded.picked_up_refs, vec![0x0010_5bf3]);

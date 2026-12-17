@@ -19,7 +19,7 @@ pub const PLAYER_STEP_HEIGHT: f32 = 28.0;
 pub const PLAYER_GRAVITY: f32 = -900.0;
 pub const PLAYER_JUMP_SPEED: f32 = 340.0;
 pub const PLAYER_WALK_SPEED: f32 = 250.0;
-pub const PLAYER_SPRINT_MULT: f32 = 1.75;
+pub const PLAYER_SPRINT_MULT: f32 = 1.6;
 pub const PLAYER_CROUCH_MULT: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug)]
