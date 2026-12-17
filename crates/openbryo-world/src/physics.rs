@@ -518,6 +518,12 @@ pub struct PlayerController {
     pub grounded: bool,
     pub crouching: bool,
     pub distance_walked: f32,
+    /// True when the Courier is sitting on a `FURN` chair/bench/stool.
+    pub is_seated: bool,
+    /// Smooth seated eye-height Z while `is_seated == true`.
+    pub seat_eye_z: f32,
+    /// Standing foot position saved before sitting so standing back up never clips into chair geometry.
+    pub saved_stand_foot: Vec3,
 }
 
 impl PlayerController {
@@ -560,11 +566,57 @@ impl PlayerController {
             grounded,
             crouching: false,
             distance_walked: 0.0,
+            is_seated: false,
+            seat_eye_z: foot.z + PLAYER_STAND_EYE,
+            saved_stand_foot: foot,
         }
     }
 
+    /// Smoothly sit the player onto a `FURN` chair/bench/stool, lowering eye height to seated level
+    /// and facing outward along the furniture orientation.
+    pub fn sit_on(&mut self, seat_pos: Vec3, seat_rot_z: f32, seat_aabb: Aabb) {
+        if !self.is_seated {
+            self.saved_stand_foot = self.foot_pos;
+        }
+        self.is_seated = true;
+        self.crouching = false;
+        self.vel = Vec3::ZERO;
+        let cx = if seat_aabb.is_valid() {
+            0.5 * (seat_aabb.min.x + seat_aabb.max.x)
+        } else {
+            seat_pos.x
+        };
+        let cy = if seat_aabb.is_valid() {
+            0.5 * (seat_aabb.min.y + seat_aabb.max.y)
+        } else {
+            seat_pos.y
+        };
+        let base_z = if seat_aabb.is_valid() {
+            seat_aabb.min.z.min(seat_pos.z)
+        } else {
+            seat_pos.z
+        };
+        self.foot_pos = Vec3::new(cx, cy, base_z);
+        // Seated eye height (~72u above floor, clearly below 108u standing height).
+        self.seat_eye_z = base_z + 72.0;
+        self.yaw_deg = seat_rot_z.to_degrees().rem_euclid(360.0);
+        self.pitch_deg = -4.0;
+    }
+
+    /// Stand cleanly back up from a chair/bench to the saved standing position.
+    pub fn stand_up(&mut self) {
+        if !self.is_seated {
+            return;
+        }
+        self.is_seated = false;
+        self.foot_pos = self.saved_stand_foot;
+        self.vel = Vec3::ZERO;
+    }
+
     pub fn eye_height(&self) -> f32 {
-        if self.crouching {
+        if self.is_seated {
+            (self.seat_eye_z - self.foot_pos.z).clamp(48.0, PLAYER_STAND_EYE - 16.0)
+        } else if self.crouching {
             PLAYER_CROUCH_EYE
         } else {
             PLAYER_STAND_EYE
@@ -580,11 +632,15 @@ impl PlayerController {
     }
 
     pub fn eye_pos(&self) -> Vec3 {
-        Vec3::new(
-            self.foot_pos.x,
-            self.foot_pos.y,
-            self.foot_pos.z + self.eye_height(),
-        )
+        if self.is_seated {
+            Vec3::new(self.foot_pos.x, self.foot_pos.y, self.seat_eye_z)
+        } else {
+            Vec3::new(
+                self.foot_pos.x,
+                self.foot_pos.y,
+                self.foot_pos.z + self.eye_height(),
+            )
+        }
     }
 
     pub fn forward_dir(&self) -> Vec3 {

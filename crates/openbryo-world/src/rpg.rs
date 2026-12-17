@@ -692,6 +692,10 @@ pub struct RpgState {
     pub goodsprings_defenders_killed: u32,
     /// Transient queue of Fallout top-left Reputation Gained/Lost banners emitted by quest/script actions.
     pub pending_reputation_banners: Vec<crate::director::ReputationBannerEvent>,
+    /// Number of witnessed thefts committed locally (repeated `>= 2` turns witnesses hostile).
+    pub local_theft_count: u32,
+    /// Runtime on/off toggle states for interactive world tabletop radios (`REFR` FormID -> is_on).
+    pub radio_states: HashMap<u32, bool>,
 }
 
 impl Default for RpgState {
@@ -765,6 +769,8 @@ impl Default for RpgState {
             evil_raid_victory: false,
             goodsprings_defenders_killed: 0,
             pending_reputation_banners: Vec::new(),
+            local_theft_count: 0,
+            radio_states: HashMap::new(),
         }
     }
 }
@@ -4369,6 +4375,10 @@ pub struct ActorRuntime {
     pub hurt_flash: f32,
     pub world_aabb: Aabb,
     pub kf_animated: bool,
+    /// Smoothly ramped speaking envelope `[0.0..=1.0]` during dialogue / SayTo / ambient bark voice playback.
+    pub speaking_level: f32,
+    /// Continuous conversational cadence phase (seconds) for head-nod & torso gesture rhythm.
+    pub speaking_phase: f32,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -4381,6 +4391,10 @@ pub struct ActorRenderPose {
     pub visible: bool,
     pub world_aabb: Aabb,
     pub kf_animated: bool,
+    /// Subtle speaking nod offset (radians) applied on fallback/rigid actors during voice playback.
+    pub speaking_nod: f32,
+    /// Subtle speaking yaw cadence offset (radians) during voice playback.
+    pub speaking_turn: f32,
 }
 
 impl ActorRuntime {
@@ -4444,12 +4458,25 @@ impl ActorRuntime {
                     hurt_flash: 0.0,
                     world_aabb: a.aabb,
                     kf_animated: false,
+                    speaking_level: 0.0,
+                    speaking_phase: (idx as f32) * 0.71,
                 }
             })
             .collect()
     }
 
     pub fn to_render_pose(&self) -> ActorRenderPose {
+        let speak_nod = if self.speaking_level > 0.005 && self.state != ActorAiState::Dead {
+            let p = self.speaking_phase;
+            ((p * 11.5).sin() * 0.65 + (p * 16.2).sin() * 0.35) * 0.045 * self.speaking_level
+        } else {
+            0.0
+        };
+        let speak_turn = if self.speaking_level > 0.005 && self.state != ActorAiState::Dead {
+            (self.speaking_phase * 5.6).sin() * 0.055 * self.speaking_level
+        } else {
+            0.0
+        };
         ActorRenderPose {
             translation: self.pos,
             yaw_rad: self.yaw_rad,
@@ -4458,6 +4485,8 @@ impl ActorRuntime {
             visible: self.state != ActorAiState::Inactive,
             world_aabb: self.world_aabb,
             kf_animated: self.kf_animated,
+            speaking_nod: speak_nod,
+            speaking_turn: speak_turn,
         }
     }
 
@@ -5468,6 +5497,7 @@ mod tests {
             name: "GS".into(),
             display_name: "GS".into(),
             cell_form_id: None,
+            cell_owner_id: None,
             is_interior: false,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -5485,10 +5515,12 @@ mod tests {
             containers: Vec::new(),
             activators: Vec::new(),
             terminals: Vec::new(),
+            furniture: Vec::new(),
             target_bottles: Vec::new(),
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            building_footprints: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {

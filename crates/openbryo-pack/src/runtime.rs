@@ -102,6 +102,16 @@ impl PackedDataset {
         self.voices.as_ref()
     }
 
+    /// Return `<data_dir>/.openbryo/intro.obvid` if an optional packed intro video is present.
+    pub fn intro_video_path(&self) -> Option<PathBuf> {
+        let p = self.pack_dir.join("intro.obvid");
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
     pub fn populate_anim_library(&self, lib: &mut AnimLibrary) {
         if let Some(a) = &self.anims {
             a.populate_library(lib);

@@ -16,13 +16,14 @@ use crate::actors::{build_actor_instances, ActorInstance};
 use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
-    build_door_instances, collect_unique_nif_paths, compute_exterior_walk_spawn, emit_refr,
-    finalize_batches, finalize_stats, populate_goodsprings_phase_b_elements,
-    populate_goodsprings_source_companions, try_build_activator, try_build_container,
-    try_build_terminal, try_extract_point_light, try_extract_scene_marker,
+    build_door_instances, collect_unique_nif_paths, compact_building_footprints,
+    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats,
+    populate_goodsprings_phase_b_elements, populate_goodsprings_source_companions,
+    try_build_activator, try_build_container, try_build_furniture, try_build_terminal,
+    try_extract_building_footprint, try_extract_point_light, try_extract_scene_marker,
     try_extract_trigger_volume, ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance,
-    DoorInstance, NifCache, PointLight, Scene, SceneMarker, SceneStats, TargetBottleInstance,
-    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
+    DoorInstance, FurnitureInstance, NifCache, PointLight, Scene, SceneMarker, SceneStats,
+    TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::MeshBatch;
@@ -86,10 +87,12 @@ pub struct CellChunk {
     pub containers: Vec<ContainerInstance>,
     pub activators: Vec<ActivatorInstance>,
     pub terminals: Vec<TerminalInstance>,
+    pub furniture: Vec<FurnitureInstance>,
     pub target_bottles: Vec<TargetBottleInstance>,
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
     pub triggers: Vec<TriggerVolume>,
+    pub building_footprints: Vec<[f32; 4]>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
     pub persistent_refrs: usize,
@@ -365,8 +368,10 @@ impl WorldStreamer {
         let mut containers = Vec::new();
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
+        let mut furniture = Vec::new();
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
+        let mut building_footprints = Vec::new();
         let mut refrs_rendered = 0usize;
 
         for (i, refr) in all_refrs.iter().enumerate() {
@@ -383,6 +388,7 @@ impl WorldStreamer {
                 vfs,
                 esm,
                 refr,
+                None,
                 true,
                 nif_cache,
                 &mut builders,
@@ -395,7 +401,7 @@ impl WorldStreamer {
                 if refr.xtel.is_some() {
                     door_refrs.push((refr, aabb));
                 }
-                if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
+                if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                     containers.push(cont);
                 }
                 if let Some(acti) = try_build_activator(esm, refr, aabb) {
@@ -403,6 +409,12 @@ impl WorldStreamer {
                 }
                 if let Some(term) = try_build_terminal(esm, refr, aabb) {
                     terminals.push(term);
+                }
+                if let Some(furn) = try_build_furniture(esm, refr, None, aabb) {
+                    furniture.push(furn);
+                }
+                if let Some(fp) = try_extract_building_footprint(esm, refr, aabb) {
+                    building_footprints.push(fp);
                 }
             } else if refr.xtel.is_some() {
                 let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
@@ -414,7 +426,7 @@ impl WorldStreamer {
             }
         }
 
-        let doors = build_door_instances(vfs, esm, &door_refrs);
+        let doors = build_door_instances(vfs, esm, &door_refrs, None);
         let mut actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
         let mut target_bottles = Vec::new();
         if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -18 && gy == 0 {
@@ -456,10 +468,12 @@ impl WorldStreamer {
             containers,
             activators,
             terminals,
+            furniture,
             target_bottles,
             navmeshes,
             markers,
             triggers,
+            building_footprints,
             refrs_total,
             refrs_rendered,
             persistent_refrs,
@@ -489,10 +503,12 @@ impl WorldStreamer {
         let mut containers = Vec::new();
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
+        let mut furniture = Vec::new();
         let mut target_bottles = Vec::new();
         let mut navmeshes = Vec::new();
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
+        let mut building_footprints = Vec::new();
         let mut water_height = None;
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
@@ -522,10 +538,12 @@ impl WorldStreamer {
             containers.extend(ch.containers.iter().cloned());
             activators.extend(ch.activators.iter().cloned());
             terminals.extend(ch.terminals.iter().cloned());
+            furniture.extend(ch.furniture.iter().cloned());
             target_bottles.extend(ch.target_bottles.iter().cloned());
             navmeshes.extend(ch.navmeshes.iter().cloned());
             markers.extend(ch.markers.iter().cloned());
             triggers.extend(ch.triggers.iter().cloned());
+            building_footprints.extend(ch.building_footprints.iter().copied());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
             stats.persistent_refrs += ch.persistent_refrs;
@@ -570,6 +588,7 @@ impl WorldStreamer {
             name: format!("{label} ({cx},{cy})"),
             display_name: format!("{label} ({cx},{cy})"),
             cell_form_id,
+            cell_owner_id: None,
             is_interior: false,
             sun_dir: Vec3::new(0.42, -0.52, 0.74).normalize_or_z(),
             sun_color: [1.05, 0.96, 0.82],
@@ -587,10 +606,12 @@ impl WorldStreamer {
             containers,
             activators,
             terminals,
+            furniture,
             target_bottles,
             navmeshes,
             markers,
             triggers,
+            building_footprints: compact_building_footprints(building_footprints),
             water,
             collider,
             default_camera,

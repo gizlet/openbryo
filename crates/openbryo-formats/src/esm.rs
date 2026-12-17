@@ -28,6 +28,81 @@ pub struct AltTexture {
     pub index_3d: i32,
 }
 
+/// Classification of Bethesda `FURN` furniture records derived from `MNAM` marker flags,
+/// `EDID`, and `FULL` display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FurnitureKind {
+    #[default]
+    Other = 0,
+    Chair = 1,
+    Bench = 2,
+    Bed = 3,
+}
+
+impl FurnitureKind {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Chair,
+            2 => Self::Bench,
+            3 => Self::Bed,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn is_sittable(self) -> bool {
+        matches!(self, Self::Chair | Self::Bench)
+    }
+
+    pub fn is_bed(self) -> bool {
+        matches!(self, Self::Bed)
+    }
+}
+
+/// Classify a `FURN` base record using Fallout: New Vegas `MNAM` marker flags (`bit 31 = Sleep`,
+/// `bit 30 = Sit`) together with `EDID` / `FULL` naming cues.
+pub fn classify_furniture(edid: &str, full_name: &str, marker_flags: u32) -> FurnitureKind {
+    let low = format!("{} {}", edid, full_name).to_ascii_lowercase();
+    let is_sleep_flag = (marker_flags & 0x8000_0000) != 0;
+    let is_sit_flag = (marker_flags & 0x4000_0000) != 0;
+
+    if is_sleep_flag
+        || low.contains("bed")
+        || low.contains("mattress")
+        || low.contains("sleepingbag")
+        || low.contains("cot")
+    {
+        return FurnitureKind::Bed;
+    }
+
+    if is_sit_flag {
+        if low.contains("bench")
+            || low.contains("couch")
+            || low.contains("sofa")
+            || low.contains("booth")
+            || low.contains("pew")
+        {
+            return FurnitureKind::Bench;
+        }
+        return FurnitureKind::Chair;
+    }
+
+    if low.contains("bench")
+        || low.contains("couch")
+        || low.contains("sofa")
+        || low.contains("booth")
+    {
+        FurnitureKind::Bench
+    } else if low.contains("chair") || low.contains("stool") || low.contains("seat") {
+        FurnitureKind::Chair
+    } else {
+        FurnitureKind::Other
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BaseObject {
     pub form_id: u32,
@@ -40,6 +115,54 @@ pub struct BaseObject {
     pub close_sound_id: Option<u32>,
     /// Attached object script FormID (`SCRI` on `ACTI`/`CONT`/`DOOR`/`WEAP`/`MISC`/`ALCH`/`FURN`/etc.).
     pub script_id: Option<u32>,
+    /// Raw 32-bit `MNAM` furniture marker flags for `FURN` records (`0x8000_0000 = Sleep`, `0x4000_0000 = Sit`).
+    pub furn_marker_flags: u32,
+}
+
+impl BaseObject {
+    /// Classify this base object if it is a `FURN` record.
+    pub fn furniture_kind(&self) -> Option<FurnitureKind> {
+        if &self.sig == b"FURN" {
+            Some(classify_furniture(&self.edid, &self.full_name, self.furn_marker_flags))
+        } else {
+            None
+        }
+    }
+
+    /// True if this `ACTI` or `TACT` base object represents an interactive tabletop/world radio.
+    pub fn is_radio_object(&self) -> bool {
+        if &self.sig != b"ACTI" && &self.sig != b"TACT" {
+            return false;
+        }
+        let edid_low = self.edid.to_ascii_lowercase();
+        let name_low = self.full_name.to_ascii_lowercase();
+        let model_low = self
+            .model
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if edid_low.contains("trigger") || name_low.contains("trigger") {
+            return false;
+        }
+        // Tabletop radios carry radio meshes (`vintageradio`, `jukebox`, `radio`) or explicit `Radio` names.
+        if model_low.contains("radio") {
+            return true;
+        }
+        if name_low == "radio" || name_low.contains("radio") || name_low.contains("收音机") {
+            return true;
+        }
+        &self.sig == b"ACTI"
+            && (edid_low.starts_with("radio")
+                || edid_low.starts_with("nvradio")
+                || edid_low.starts_with("vintageradio")
+                || edid_low.contains("goodspringsradio"))
+    }
+
+    /// True when a world radio starts turned ON by default (e.g. `VintageRadioNVStartON*`).
+    pub fn radio_starts_on(&self) -> bool {
+        let low = self.edid.to_ascii_lowercase();
+        !low.contains("startoff") && !low.contains("_off")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1062,6 +1185,10 @@ pub struct CellMeta {
     pub lighting: Option<CellLighting>,
     pub world_form_id: Option<u32>,
     pub child_grup: Option<ByteSpan>,
+    /// Cell-level `XOWN` owner (`NPC_` or `FACT` FormID, e.g. Chet in `GSGeneralStore`, Trudy in Prospector Saloon).
+    pub owner_id: Option<u32>,
+    /// Optional cell-level `XRNK` faction rank threshold.
+    pub owner_rank: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1100,6 +1227,8 @@ pub struct PlacedRef {
     pub xtel: Option<DoorTeleport>,
     pub lock: Option<LockData>,
     pub owner_id: Option<u32>,
+    /// Optional `XRNK` faction rank threshold for `XOWN` ownership.
+    pub owner_rank: Option<i32>,
     /// `XLKR` Linked Reference FormID (e.g. a `TERM` linked to a locked Safe `REFR`, or patrol chain link).
     pub linked_ref_id: Option<u32>,
     /// `XPRD` Patrol marker idle wait time in seconds.
@@ -2327,6 +2456,8 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
     let mut raw_water: Option<f32> = None;
     let mut grid = None;
     let mut lighting = None;
+    let mut owner_id = None;
+    let mut owner_rank = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -2335,6 +2466,15 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
             b"DATA" if !data.is_empty() => {
                 flags = data[0];
                 is_interior = (flags & 0x01) != 0;
+            }
+            b"XOWN" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    owner_id = Some(id);
+                }
+            }
+            b"XRNK" if data.len() >= 4 => {
+                owner_rank = Some(i32_le(&data[0..4]));
             }
             b"XCLW" if data.len() >= 4 => {
                 let h = f32_le(&data[0..4]);
@@ -2394,6 +2534,8 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         lighting,
         world_form_id,
         child_grup: None,
+        owner_id,
+        owner_rank,
     }
 }
 
@@ -2425,6 +2567,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
             let mut open_sound_id = None;
             let mut close_sound_id = None;
             let mut script_id = None;
+            let mut furn_marker_flags = 0u32;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
@@ -2434,6 +2577,9 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                         if id != 0 {
                             script_id = Some(id);
                         }
+                    }
+                    b"MNAM" if &sig == b"FURN" && sub_data.len() >= 4 => {
+                        furn_marker_flags = u32_le(&sub_data[0..4]);
                     }
                     b"MODL" if model.is_none() => {
                         let m = read_cstr(sub_data);
@@ -2480,6 +2626,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                     open_sound_id,
                     close_sound_id,
                     script_id,
+                    furn_marker_flags,
                 },
             );
         }
@@ -4627,6 +4774,7 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
     let mut xtel = None;
     let mut lock = None;
     let mut owner_id = None;
+    let mut owner_rank = None;
     let mut linked_ref_id = None;
     let mut patrol_idle_secs = None;
     let mut is_patrol_point = false;
@@ -4680,6 +4828,9 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                 if id != 0 {
                     owner_id = Some(id);
                 }
+            }
+            b"XRNK" if data.len() >= 4 => {
+                owner_rank = Some(i32_le(&data[0..4]));
             }
             b"XLKR" if data.len() >= 4 => {
                 let id = u32_le(&data[0..4]);
@@ -4767,6 +4918,7 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         xtel,
         lock,
         owner_id,
+        owner_rank,
         linked_ref_id,
         patrol_idle_secs,
         is_patrol_point,
@@ -6476,5 +6628,190 @@ mod tests {
         let prim = cobb_trig.primitive.expect("GSJoeCobbTriggerRef XPRM");
         assert_eq!(prim.prim_type, 1);
         assert!(esm.resolve_object_script(cobb_trig.base_id).is_some());
+    }
+
+    #[test]
+    fn esm_parses_xown_xrnk_furn_classification_and_radio_acti() {
+        let chair_body = [
+            sub(b"EDID", b"Chair01F\0"),
+            sub(b"FULL", b"Chair\0"),
+            sub(b"MODL", b"Furniture\\Chair01.nif\0"),
+            sub(b"MNAM", &0x4000_0004u32.to_le_bytes()),
+        ]
+        .concat();
+        let bench_body = [
+            sub(b"EDID", b"SubCouchDirty01F\0"),
+            sub(b"FULL", b"Ruined Couch\0"),
+            sub(b"MODL", b"Furniture\\Couch01.nif\0"),
+            sub(b"MNAM", &0x4000_0007u32.to_le_bytes()),
+        ]
+        .concat();
+        let bed_body = [
+            sub(b"EDID", b"NVbedtwin01\0"),
+            sub(b"FULL", b"Bed\0"),
+            sub(b"MODL", b"Furniture\\Bed01.nif\0"),
+            sub(b"MNAM", &0x8000_0001u32.to_le_bytes()),
+        ]
+        .concat();
+        let radio_body = [
+            sub(b"EDID", b"VintageRadioNVStartONCountry\0"),
+            sub(b"FULL", b"Radio\0"),
+            sub(b"MODL", b"Clutter\\VintageRadio\\VintageRadio01.NIF\0"),
+        ]
+        .concat();
+        let item_body = [
+            sub(b"EDID", b"TestOwnedPistol\0"),
+            sub(b"FULL", b"Silenced .22 Pistol\0"),
+            sub(b"MODL", b"Weapons\\Pistol.nif\0"),
+        ]
+        .concat();
+
+        let cell_body = [
+            sub(b"EDID", b"TestOwnedStore\0"),
+            sub(b"FULL", b"Owned General Store\0"),
+            sub(b"DATA", &[0x01]),
+            sub(b"XOWN", &0x0010_4C78u32.to_le_bytes()),
+            sub(b"XRNK", &2i32.to_le_bytes()),
+        ]
+        .concat();
+        let mut pos_rot = Vec::new();
+        for f in [10.0f32, 20.0, 30.0, 0.0, 0.0, 1.5] {
+            pos_rot.extend_from_slice(&f.to_le_bytes());
+        }
+        let refr_owned_body = [
+            sub(b"NAME", &0x0000_9005u32.to_le_bytes()),
+            sub(b"XOWN", &0x0010_4C78u32.to_le_bytes()),
+            sub(b"XRNK", &1i32.to_le_bytes()),
+            sub(b"DATA", &pos_rot),
+        ]
+        .concat();
+        let refr_bed_body = [
+            sub(b"NAME", &0x0000_9003u32.to_le_bytes()),
+            sub(b"DATA", &pos_rot),
+        ]
+        .concat();
+
+        let furn_grup = grup(
+            b"FURN",
+            0,
+            &[
+                rec(b"FURN", 0, 0x0000_9001, &chair_body),
+                rec(b"FURN", 0, 0x0000_9002, &bench_body),
+                rec(b"FURN", 0, 0x0000_9003, &bed_body),
+            ]
+            .concat(),
+        );
+        let acti_grup = grup(b"ACTI", 0, &rec(b"ACTI", 0, 0x0000_9004, &radio_body));
+        let weap_grup = grup(b"WEAP", 0, &rec(b"WEAP", 0, 0x0000_9005, &item_body));
+        let cell_id_bytes = 0x0000_9100u32.to_le_bytes();
+        let cell_children = grup(
+            &cell_id_bytes,
+            6,
+            &grup(
+                &cell_id_bytes,
+                9,
+                &[
+                    rec(b"REFR", 0, 0x0000_9201, &refr_owned_body),
+                    rec(b"REFR", 0, 0x0000_9202, &refr_bed_body),
+                ]
+                .concat(),
+            ),
+        );
+        let cell_grup = grup(
+            b"CELL",
+            0,
+            &[rec(b"CELL", 0, 0x0000_9100, &cell_body), cell_children].concat(),
+        );
+        let esm_bytes = [
+            rec(b"TES4", 0, 0, &[]),
+            furn_grup,
+            acti_grup,
+            weap_grup,
+            cell_grup,
+        ]
+        .concat();
+
+        let tmp = std::env::temp_dir().join("openbryo_pr14_xown_furn_test.esm");
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        assert_eq!(
+            esm.base_objects.get(&0x9001).unwrap().furniture_kind(),
+            Some(FurnitureKind::Chair)
+        );
+        assert_eq!(
+            esm.base_objects.get(&0x9002).unwrap().furniture_kind(),
+            Some(FurnitureKind::Bench)
+        );
+        assert_eq!(
+            esm.base_objects.get(&0x9003).unwrap().furniture_kind(),
+            Some(FurnitureKind::Bed)
+        );
+        let radio = esm.base_objects.get(&0x9004).unwrap();
+        assert!(radio.is_radio_object());
+        assert!(radio.radio_starts_on());
+
+        let cell = esm.find_interior_cell("TestOwnedStore").unwrap();
+        assert_eq!(cell.owner_id, Some(0x0010_4C78));
+        assert_eq!(cell.owner_rank, Some(2));
+        let cc = esm.load_cell_contents(cell.child_grup.unwrap()).unwrap();
+        assert_eq!(cc.refrs[0].owner_id, Some(0x0010_4C78));
+        assert_eq!(cc.refrs[0].owner_rank, Some(1));
+        assert_eq!(cc.refrs[1].owner_id, None);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn real_fnv_esm_parses_xown_furniture_and_radios_if_present() {
+        let esm_path = Path::new("/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm");
+        if !esm_path.is_file() {
+            return;
+        }
+        let esm = EsmIndex::open(esm_path).expect("open real FalloutNV.esm");
+
+        // Owned interiors vs unowned clinic/shack
+        let store = esm.find_interior_cell("GSGeneralStore").unwrap();
+        assert!(store.owner_id.is_some(), "GSGeneralStore should have Chet cell XOWN");
+        let saloon = esm.find_interior_cell("GSProspectorSaloonInterior").unwrap();
+        assert!(saloon.owner_id.is_some(), "GSProspectorSaloonInterior should have Trudy cell XOWN");
+        let clinic = esm.find_interior_cell("GSDocMitchellHouse").unwrap();
+        assert_eq!(clinic.owner_id, None, "GSDocMitchellHouse cell itself is unowned");
+        let victor = esm.find_interior_cell("GSShackVictorInt").unwrap();
+        assert_eq!(victor.owner_id, None, "Victor's Shack cell is unowned");
+
+        // Real REFR XOWN in GSGeneralStore
+        let store_c = esm.load_cell_contents(store.child_grup.unwrap()).unwrap();
+        let owned_count = store_c.refrs.iter().filter(|r| r.owner_id.is_some()).count();
+        assert!(owned_count >= 3, "expected >= 3 explicit REFR XOWN in GSGeneralStore, got {owned_count}");
+
+        // Real FURN chairs & beds in Victor's Shack & Doc Mitchell's House
+        let victor_c = esm.load_cell_contents(victor.child_grup.unwrap()).unwrap();
+        let mut has_unowned_bed = false;
+        let mut has_bench = false;
+        let mut has_radio = false;
+        for r in &victor_c.refrs {
+            if let Some(base) = esm.base_objects.get(&r.base_id) {
+                match base.furniture_kind() {
+                    Some(FurnitureKind::Bed) if r.owner_id.is_none() => has_unowned_bed = true,
+                    Some(FurnitureKind::Bench) => has_bench = true,
+                    _ => {}
+                }
+                if base.is_radio_object() {
+                    has_radio = true;
+                }
+            }
+        }
+        assert!(has_unowned_bed, "expected unowned Bed in GSShackVictorInt");
+        assert!(has_bench, "expected Ruined Couch Bench in GSShackVictorInt");
+        assert!(has_radio, "expected interactive tabletop Radio in GSShackVictorInt");
+
+        // Real tabletop radio in Prospector Saloon
+        let saloon_c = esm.load_cell_contents(saloon.child_grup.unwrap()).unwrap();
+        let saloon_radios = saloon_c
+            .refrs
+            .iter()
+            .filter(|r| esm.base_objects.get(&r.base_id).map(|b| b.is_radio_object()).unwrap_or(false))
+            .count();
+        assert!(saloon_radios >= 1, "expected tabletop Radio in GSProspectorSaloonInterior");
     }
 }

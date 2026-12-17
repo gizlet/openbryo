@@ -404,6 +404,11 @@ impl ScriptDirector {
             .unwrap_or(false)
     }
 
+    /// Return the currently speaking actor's `ACHR` FormID during an active `Say`/`SayTo` scene.
+    pub fn active_speaker_ref_id(&self) -> Option<u32> {
+        self.current_scene_line.as_ref().map(|l| l.speaker_ref_id)
+    }
+
     /// Return `(speaker_name, spoken_text)` for the active multi-NPC `Say`/`SayTo` scene line.
     pub fn active_subtitle(&self) -> Option<(&str, &str)> {
         self.current_scene_line
@@ -1626,6 +1631,7 @@ mod tests {
             name: "GSProspectorSaloonInterior".into(),
             display_name: "Prospector Saloon".into(),
             cell_form_id: Some(0x0010_6185),
+            cell_owner_id: None,
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -1643,6 +1649,7 @@ mod tests {
             containers: Vec::new(),
             activators: Vec::new(),
             terminals: Vec::new(),
+            furniture: Vec::new(),
             target_bottles: Vec::new(),
             navmeshes: Vec::new(),
             markers: Vec::new(),
@@ -1657,6 +1664,7 @@ mod tests {
                 half_extents: [143.5, 598.2, 110.0],
                 prim_type: 1,
             }],
+            building_footprints: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
@@ -1822,6 +1830,7 @@ mod tests {
             name: "TestCell".into(),
             display_name: "TestCell".into(),
             cell_form_id: Some(1),
+            cell_owner_id: None,
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -1839,6 +1848,7 @@ mod tests {
             containers: Vec::new(),
             activators: Vec::new(),
             terminals: Vec::new(),
+            furniture: Vec::new(),
             target_bottles: Vec::new(),
             navmeshes: Vec::new(),
             markers: Vec::new(),
@@ -1853,6 +1863,7 @@ mod tests {
                 half_extents: [60.0, 60.0, 60.0],
                 prim_type: 1,
             }],
+            building_footprints: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {

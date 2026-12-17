@@ -47,6 +47,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(b.open_sound_id);
         w.write_opt_u32(b.close_sound_id);
         w.write_opt_u32(b.script_id);
+        w.write_u32(b.furn_marker_flags);
     }
 
     // 2. Sounds
@@ -595,6 +596,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let open_sound_id = r.read_opt_u32()?;
         let close_sound_id = r.read_opt_u32()?;
         let script_id = r.read_opt_u32()?;
+        let furn_marker_flags = r.read_u32()?;
         base_objects.insert(
             form_id,
             BaseObject {
@@ -607,6 +609,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 open_sound_id,
                 close_sound_id,
                 script_id,
+                furn_marker_flags,
             },
         );
     }
@@ -1634,6 +1637,14 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
     }
     w.write_opt_u32(c.world_form_id);
     write_opt_span(w, c.child_grup);
+    w.write_opt_u32(c.owner_id);
+    match c.owner_rank {
+        Some(rk) => {
+            w.write_u8(1);
+            w.write_i32(rk);
+        }
+        None => w.write_u8(0),
+    }
 }
 
 fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
@@ -1661,6 +1672,12 @@ fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
     };
     let world_form_id = r.read_opt_u32()?;
     let child_grup = read_opt_span(r)?;
+    let owner_id = r.read_opt_u32()?;
+    let owner_rank = if r.read_u8()? != 0 {
+        Some(r.read_i32()?)
+    } else {
+        None
+    };
     Ok(CellMeta {
         form_id,
         edid,
@@ -1672,6 +1689,8 @@ fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
         lighting,
         world_form_id,
         child_grup,
+        owner_id,
+        owner_rank,
     })
 }
 
@@ -1846,6 +1865,7 @@ mod tests {
                 open_sound_id: Some(0x55),
                 close_sound_id: None,
                 script_id: Some(0x4001),
+                furn_marker_flags: 0x4000_0004,
             },
         );
         let mut weapons = HashMap::new();
@@ -2005,6 +2025,8 @@ mod tests {
                 lighting: Some(CellLighting::default()),
                 world_form_id: None,
                 child_grup: Some(ByteSpan { offset: 100, len: 500 }),
+                owner_id: Some(0x104C78),
+                owner_rank: Some(1),
             }],
             vec![WorldMeta {
                 form_id: 0x000DA726,
@@ -2022,6 +2044,8 @@ mod tests {
                     lighting: None,
                     world_form_id: Some(0x000DA726),
                     child_grup: None,
+                    owner_id: None,
+                    owner_rank: None,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
             }],

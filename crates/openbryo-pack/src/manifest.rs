@@ -38,6 +38,7 @@ pub struct PackManifest {
     pub meshes_bytes: u64,
     pub anims_bytes: u64,
     pub voices_bytes: u64,
+    pub intro_video_bytes: u64,
     pub texture_count: usize,
     pub mesh_count: usize,
     pub anim_count: usize,
@@ -57,7 +58,7 @@ impl PackManifest {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"version\": {},\n  \"source_plugin\": {},\n  \"mode\": {},\n  \"max_tex\": {},\n  \"tex_format\": {},\n  \"lod_ratio\": {:.3},\n  \"radius\": {},\n  \"index_bytes\": {},\n  \"textures_bytes\": {},\n  \"meshes_bytes\": {},\n  \"anims_bytes\": {},\n  \"voices_bytes\": {},\n  \"texture_count\": {},\n  \"mesh_count\": {},\n  \"anim_count\": {},\n  \"voice_count\": {},\n  \"radio_count\": {},\n  \"loading_screen_count\": {},\n  \"frontend_music_count\": {},\n  \"raw_input_bytes\": {},\n  \"packed_output_bytes\": {},\n  \"cells\": [",
+                "  \"version\": {},\n  \"source_plugin\": {},\n  \"mode\": {},\n  \"max_tex\": {},\n  \"tex_format\": {},\n  \"lod_ratio\": {:.3},\n  \"radius\": {},\n  \"index_bytes\": {},\n  \"textures_bytes\": {},\n  \"meshes_bytes\": {},\n  \"anims_bytes\": {},\n  \"voices_bytes\": {},\n  \"intro_video_bytes\": {},\n  \"texture_count\": {},\n  \"mesh_count\": {},\n  \"anim_count\": {},\n  \"voice_count\": {},\n  \"radio_count\": {},\n  \"loading_screen_count\": {},\n  \"frontend_music_count\": {},\n  \"raw_input_bytes\": {},\n  \"packed_output_bytes\": {},\n  \"cells\": [",
                 self.version,
                 json_str(&self.source_plugin),
                 json_str(&self.mode),
@@ -70,6 +71,7 @@ impl PackManifest {
                 self.meshes_bytes,
                 self.anims_bytes,
                 self.voices_bytes,
+                self.intro_video_bytes,
                 self.texture_count,
                 self.mesh_count,
                 self.anim_count,
@@ -208,6 +210,7 @@ impl PackManifest {
             meshes_bytes: get_u64("meshes_bytes", 0),
             anims_bytes: get_u64("anims_bytes", 0),
             voices_bytes: get_u64("voices_bytes", 0),
+            intro_video_bytes: get_u64("intro_video_bytes", 0),
             texture_count: get_u64("texture_count", 0) as usize,
             mesh_count: get_u64("mesh_count", 0) as usize,
             anim_count: get_u64("anim_count", 0) as usize,

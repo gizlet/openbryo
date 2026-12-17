@@ -138,6 +138,20 @@ impl NifSkeleton {
         time: f32,
         looping: bool,
     ) -> (HashMap<String, Transform>, usize) {
+        self.evaluate_with_kf_speaking(clip, time, looping, 0.0, 0.0, 0.0)
+    }
+
+    /// Evaluate `.kf` pose with optional subtle expressive speaking motion layered onto
+    /// `Bip01 Head`, `Bip01 Neck`, and `Bip01 Spine2` (zero extra draw calls / allocations).
+    pub fn evaluate_with_kf_speaking(
+        &self,
+        clip: &KfClip,
+        time: f32,
+        looping: bool,
+        head_pitch_rad: f32,
+        head_yaw_rad: f32,
+        spine_pitch_rad: f32,
+    ) -> (HashMap<String, Transform>, usize) {
         let Some(root) = self.root_idx else {
             return (self.bones.clone(), 0);
         };
@@ -162,6 +176,10 @@ impl NifSkeleton {
             .and_then(|n| clip.sample_bone_lower(n, norm_t))
             .and_then(|s| s.translation)
             .is_some();
+
+        let apply_speak = head_pitch_rad.abs() > 1e-4
+            || head_yaw_rad.abs() > 1e-4
+            || spine_pitch_rad.abs() > 1e-4;
 
         let mut local_xforms: Vec<Transform> = Vec::with_capacity(self.nodes.len());
         let mut animated_bones = 0usize;
@@ -196,6 +214,20 @@ impl NifSkeleton {
                 // When the clip drives `Bip01 NonAccum` with absolute pelvis height (e.g. mtidle.kf)
                 // without keying `Bip01`, zero `Bip01`'s bind translation so height isn't doubled!
                 xf.translation = Vec3::ZERO;
+            }
+
+            if apply_speak {
+                if node.name_lower == "bip01 head" {
+                    let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad);
+                    let turn = Mat3::from_axis_angle(Vec3::X, head_yaw_rad);
+                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn);
+                } else if node.name_lower == "bip01 neck" {
+                    let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad * 0.40);
+                    xf.rotation = xf.rotation.mul_mat3(&nod);
+                } else if node.name_lower == "bip01 spine2" || node.name_lower == "bip01 spine1" {
+                    let lean = Mat3::from_axis_angle(Vec3::Z, spine_pitch_rad * 0.55);
+                    xf.rotation = xf.rotation.mul_mat3(&lean);
+                }
             }
             local_xforms.push(xf);
         }

@@ -3,6 +3,7 @@ pub mod director;
 pub mod gameplay;
 pub mod navmesh;
 pub mod physics;
+pub mod polish;
 pub mod radiant;
 pub mod rpg;
 pub mod save;
