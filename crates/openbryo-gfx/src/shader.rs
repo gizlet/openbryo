@@ -19,6 +19,7 @@ const SHADER_HEADER_FS: &str = "#version 330 core\n";
 #[cfg(not(target_os = "macos"))]
 const SHADER_HEADER_FS: &str = "#version 300 es\nprecision mediump float;\nprecision mediump int;\n";
 
+#[cfg(target_os = "macos")]
 const WORLD_VS_BODY: &str = r#"
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -47,7 +48,76 @@ void main() {
 }
 "#;
 
-const WORLD_FS_BODY: &str = r#"
+#[cfg(target_os = "macos")]
+const WORLD_FS_OPAQUE_BODY: &str = r#"
+in vec3 v_normal;
+in vec2 v_uv;
+in vec4 v_color;
+in vec3 v_rel_pos;
+in float v_dist;
+
+uniform sampler2D u_tex;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_ambient_color;
+uniform vec3 u_sky_color;
+uniform vec3 u_ground_color;
+uniform vec3 u_fog_color;
+uniform vec2 u_fog_range;
+uniform float u_unlit;
+uniform int u_num_lights;
+uniform vec4 u_light_rel_rad[8];
+uniform vec4 u_light_col_int[8];
+
+out vec4 o_color;
+
+void main() {
+    vec4 tex = texture(u_tex, v_uv);
+    float alpha = tex.a * v_color.a;
+
+    vec3 lit;
+    if (u_unlit > 0.5) {
+        lit = tex.rgb * v_color.rgb * 1.45;
+    } else {
+        vec3 n = normalize(v_normal);
+        if (!gl_FrontFacing) {
+            n = -n;
+        }
+
+        float ndl = max(dot(n, u_sun_dir), 0.0);
+        float back_fill = max(-dot(n, u_sun_dir), 0.0) * 0.14;
+        float hemi = clamp(n.z * 0.5 + 0.5, 0.0, 1.0);
+        vec3 amb = mix(u_ground_color, u_sky_color, hemi) * u_ambient_color;
+        vec3 light_sum = amb + u_sun_color * (ndl + back_fill);
+
+        for (int i = 0; i < 8; i++) {
+            if (i >= u_num_lights) {
+                break;
+            }
+            vec3 lvec = u_light_rel_rad[i].xyz - v_rel_pos;
+            float dist = length(lvec);
+            float rad = max(u_light_rel_rad[i].w, 1.0);
+            if (dist < rad) {
+                float att = 1.0 - dist / rad;
+                att = att * att;
+                vec3 ldir = lvec / max(dist, 0.001);
+                float wrap_ndl = max(dot(n, ldir), 0.0) * 0.78 + 0.22;
+                light_sum += u_light_col_int[i].rgb * (u_light_col_int[i].w * att * wrap_ndl);
+            }
+        }
+
+        vec3 toned_light = light_sum / (vec3(1.0) + light_sum * 0.18);
+        lit = tex.rgb * v_color.rgb * toned_light;
+    }
+
+    float fog = clamp((v_dist - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1.0), 0.0, 1.0);
+    vec3 final_rgb = mix(lit, u_fog_color, fog);
+    o_color = vec4(final_rgb, alpha);
+}
+"#;
+
+#[cfg(target_os = "macos")]
+const WORLD_FS_ALPHA_BODY: &str = r#"
 in vec3 v_normal;
 in vec2 v_uv;
 in vec4 v_color;
@@ -108,7 +178,6 @@ void main() {
             }
         }
 
-        // Soft shoulder compression to prevent harsh blowout when several bright lamps overlap.
         vec3 toned_light = light_sum / (vec3(1.0) + light_sum * 0.18);
         lit = tex.rgb * v_color.rgb * toned_light;
     }
@@ -116,6 +185,120 @@ void main() {
     float fog = clamp((v_dist - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1.0), 0.0, 1.0);
     vec3 final_rgb = mix(lit, u_fog_color, fog);
     o_color = vec4(final_rgb, alpha);
+}
+"#;
+
+// GLES 3.0 handheld path: evaluate sun + hemisphere + up to 4 nearest point lights + fog in the
+// vertex shader, and split opaque (NO `discard` -> hardware Early-Z / FPZS on Mali-G31!) from
+// alpha-tested geometry so the single Mali-G31 MC1 shader core spends minimal ALU per pixel.
+#[cfg(not(target_os = "macos"))]
+const WORLD_VS_BODY: &str = r#"
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+
+uniform mat4 u_view_proj;
+uniform mat4 u_model;
+uniform vec3 u_cam_pos;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_ambient_color;
+uniform vec3 u_sky_color;
+uniform vec3 u_ground_color;
+uniform vec2 u_fog_range;
+uniform float u_unlit;
+uniform int u_num_lights;
+uniform vec4 u_light_rel_rad[8];
+uniform vec4 u_light_col_int[8];
+
+out vec2 v_uv;
+out vec3 v_light;
+out float v_alpha;
+out float v_fog;
+
+void main() {
+    vec4 world_p = u_model * vec4(a_pos, 1.0);
+    vec3 rel = world_p.xyz - u_cam_pos;
+    float dist = length(rel);
+
+    if (u_unlit > 0.5) {
+        v_light = a_color.rgb * 1.45;
+    } else {
+        vec3 n = normalize(mat3(u_model) * a_normal);
+        float ndl = max(dot(n, u_sun_dir), 0.0);
+        float back_fill = max(-dot(n, u_sun_dir), 0.0) * 0.14;
+        float hemi = clamp(n.z * 0.5 + 0.5, 0.0, 1.0);
+        vec3 amb = mix(u_ground_color, u_sky_color, hemi) * u_ambient_color;
+        vec3 light_sum = amb + u_sun_color * (ndl + back_fill);
+
+        int nlights = min(u_num_lights, 4);
+        for (int i = 0; i < 4; i++) {
+            if (i >= nlights) {
+                break;
+            }
+            vec3 lvec = u_light_rel_rad[i].xyz - rel;
+            float ldist = length(lvec);
+            float rad = max(u_light_rel_rad[i].w, 1.0);
+            if (ldist < rad) {
+                float att = 1.0 - ldist / rad;
+                att = att * att;
+                vec3 ldir = lvec / max(ldist, 0.001);
+                float wrap_ndl = max(dot(n, ldir), 0.0) * 0.78 + 0.22;
+                light_sum += u_light_col_int[i].rgb * (u_light_col_int[i].w * att * wrap_ndl);
+            }
+        }
+        vec3 toned = light_sum / (vec3(1.0) + light_sum * 0.18);
+        v_light = a_color.rgb * toned;
+    }
+
+    v_uv = a_uv;
+    v_alpha = a_color.a;
+    v_fog = clamp((dist - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1.0), 0.0, 1.0);
+    gl_Position = u_view_proj * world_p;
+}
+"#;
+
+#[cfg(not(target_os = "macos"))]
+const WORLD_FS_OPAQUE_BODY: &str = r#"
+in vec2 v_uv;
+in vec3 v_light;
+in float v_alpha;
+in float v_fog;
+
+uniform sampler2D u_tex;
+uniform vec3 u_fog_color;
+
+out vec4 o_color;
+
+void main() {
+    vec4 tex = texture(u_tex, v_uv);
+    vec3 lit = tex.rgb * v_light;
+    o_color = vec4(mix(lit, u_fog_color, v_fog), tex.a * v_alpha);
+}
+"#;
+
+#[cfg(not(target_os = "macos"))]
+const WORLD_FS_ALPHA_BODY: &str = r#"
+in vec2 v_uv;
+in vec3 v_light;
+in float v_alpha;
+in float v_fog;
+
+uniform sampler2D u_tex;
+uniform vec3 u_fog_color;
+uniform float u_alpha_ref;
+
+out vec4 o_color;
+
+void main() {
+    vec4 tex = texture(u_tex, v_uv);
+    float alpha = tex.a * v_alpha;
+    if (u_alpha_ref > 0.0 && alpha < u_alpha_ref) {
+        discard;
+    }
+    vec3 lit = tex.rgb * v_light;
+    o_color = vec4(mix(lit, u_fog_color, v_fog), alpha);
 }
 "#;
 
@@ -325,9 +508,14 @@ pub struct WorldProgram {
 }
 
 impl WorldProgram {
-    pub fn build(gl: &Gl) -> Result<Self, String> {
+    pub fn build(gl: &Gl, alpha_test: bool) -> Result<Self, String> {
         let vs = format!("{SHADER_HEADER_VS}{WORLD_VS_BODY}");
-        let fs = format!("{SHADER_HEADER_FS}{WORLD_FS_BODY}");
+        let fs_body = if alpha_test {
+            WORLD_FS_ALPHA_BODY
+        } else {
+            WORLD_FS_OPAQUE_BODY
+        };
+        let fs = format!("{SHADER_HEADER_FS}{fs_body}");
         let program = link_program(gl, &vs, &fs)?;
         Ok(Self {
             program,

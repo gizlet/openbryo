@@ -235,6 +235,7 @@ mod sys {
         pub fn SDL_PollEvent(event: *mut SdlEventRaw) -> c_int;
         pub fn SDL_GetKeyboardState(numkeys: *mut c_int) -> *const u8;
         pub fn SDL_SetRelativeMouseMode(enabled: c_int) -> c_int;
+        pub fn SDL_ShowCursor(toggle: c_int) -> c_int;
         pub fn SDL_GetPerformanceCounter() -> u64;
         pub fn SDL_GetPerformanceFrequency() -> u64;
         pub fn SDL_NumJoysticks() -> c_int;
@@ -280,6 +281,8 @@ struct SdlTable {
     SDL_PollEvent: unsafe extern "C" fn(*mut SdlEventRaw) -> c_int,
     SDL_GetKeyboardState: unsafe extern "C" fn(*mut c_int) -> *const u8,
     SDL_SetRelativeMouseMode: unsafe extern "C" fn(c_int) -> c_int,
+    #[allow(dead_code)]
+    SDL_ShowCursor: unsafe extern "C" fn(c_int) -> c_int,
     SDL_GetPerformanceCounter: unsafe extern "C" fn() -> u64,
     SDL_GetPerformanceFrequency: unsafe extern "C" fn() -> u64,
     SDL_NumJoysticks: unsafe extern "C" fn() -> c_int,
@@ -324,6 +327,7 @@ impl SdlTable {
             SDL_PollEvent: sys::SDL_PollEvent,
             SDL_GetKeyboardState: sys::SDL_GetKeyboardState,
             SDL_SetRelativeMouseMode: sys::SDL_SetRelativeMouseMode,
+            SDL_ShowCursor: sys::SDL_ShowCursor,
             SDL_GetPerformanceCounter: sys::SDL_GetPerformanceCounter,
             SDL_GetPerformanceFrequency: sys::SDL_GetPerformanceFrequency,
             SDL_NumJoysticks: sys::SDL_NumJoysticks,
@@ -408,6 +412,7 @@ impl SdlTable {
                 SDL_PollEvent: sym!(SDL_PollEvent, unsafe extern "C" fn(*mut SdlEventRaw) -> c_int),
                 SDL_GetKeyboardState: sym!(SDL_GetKeyboardState, unsafe extern "C" fn(*mut c_int) -> *const u8),
                 SDL_SetRelativeMouseMode: sym!(SDL_SetRelativeMouseMode, unsafe extern "C" fn(c_int) -> c_int),
+                SDL_ShowCursor: sym!(SDL_ShowCursor, unsafe extern "C" fn(c_int) -> c_int),
                 SDL_GetPerformanceCounter: sym!(SDL_GetPerformanceCounter, unsafe extern "C" fn() -> u64),
                 SDL_GetPerformanceFrequency: sym!(SDL_GetPerformanceFrequency, unsafe extern "C" fn() -> u64),
                 SDL_NumJoysticks: sym!(SDL_NumJoysticks, unsafe extern "C" fn() -> c_int),
@@ -503,6 +508,11 @@ impl SdlWindow {
             }
             (sdl.SDL_GL_MakeCurrent)(window, gl_ctx);
             let _ = (sdl.SDL_GL_SetSwapInterval)(1);
+            // Hide the DRM/KMS hardware mouse cursor on Linux handhelds.
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (sdl.SDL_ShowCursor)(0);
+            }
 
             let mut me = Self {
                 sdl,

@@ -654,17 +654,33 @@ fn apply_kf_animations(
         skin_bufs.clear();
         skin_bufs.resize_with(scene.actors.len(), Vec::new);
     }
+    #[cfg(target_os = "macos")]
     const MAX_ANIM_DIST_SQ: f32 = 1400.0 * 1400.0;
+    #[cfg(not(target_os = "macos"))]
+    const MAX_ANIM_DIST_SQ: f32 = 750.0 * 750.0;
+
+    let mut candidates: Vec<(f32, usize)> = Vec::new();
     for (i, actor) in scene.actors.iter().enumerate() {
-        let Some(rt) = runtimes.get_mut(i) else {
+        let Some(rt) = runtimes.get(i) else {
             continue;
         };
         if rt.state == ActorAiState::Dead || actor.skin_rig.is_none() {
             continue;
         }
-        if !force_all && rt.pos.sub(cam_pos).length_sq() > MAX_ANIM_DIST_SQ {
+        let d2 = rt.pos.sub(cam_pos).length_sq();
+        if !force_all && d2 > MAX_ANIM_DIST_SQ {
             continue;
         }
+        candidates.push((d2, i));
+    }
+    if !force_all {
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        #[cfg(not(target_os = "macos"))]
+        candidates.truncate(2);
+    }
+    for (_, i) in candidates {
+        let actor = &scene.actors[i];
+        let rt = &mut runtimes[i];
         let kind = match rt.state {
             ActorAiState::Attack => ActorAnimKind::Attack,
             ActorAiState::Chase => ActorAnimKind::Walk,
@@ -4181,7 +4197,11 @@ fn main() {
         if anim_rate > 0.0 {
             anim_clock += dt * anim_rate;
             anim_accum += dt;
-            if anim_accum >= (1.0 / 24.0) {
+            #[cfg(target_os = "macos")]
+            let anim_step = 1.0 / 24.0;
+            #[cfg(not(target_os = "macos"))]
+            let anim_step = 1.0 / 12.0;
+            if anim_accum >= anim_step {
                 anim_accum = 0.0;
                 apply_kf_animations(
                     &scene,
@@ -4265,6 +4285,11 @@ fn main() {
                 renderer.mem_stats.total_vram_mib()
             );
             window.set_title(&title);
+            #[cfg(not(target_os = "macos"))]
+            {
+                println!("{title}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
             fps_frames = 0;
             fps_timer = 0.0;
         }
