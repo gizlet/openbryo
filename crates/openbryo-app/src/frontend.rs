@@ -174,6 +174,8 @@ pub fn summary_to_ui_row(s: &SaveSlotSummary, lang: UiLang) -> SaveSlotUiRow {
         },
         occupied: s.occupied,
         writable: s.slot.is_manual_writable(),
+        courier_name: s.courier_name.clone(),
+        traits: s.traits.clone(),
         location_name: localized_location_name(&s.location_name, lang),
         quest_title: localized_quest_title(&s.quest_title, lang),
         level: s.level,

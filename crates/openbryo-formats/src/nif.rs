@@ -126,13 +126,35 @@ impl NifSkeleton {
     /// Strips horizontal XY root-motion translation on `clip.accum_root` so locomotion clips
     /// stay anchored to the actor's physics world position.
     pub fn evaluate_with_kf(&self, clip: &KfClip, time: f32) -> (HashMap<String, Transform>, usize) {
+        self.evaluate_with_kf_mode(clip, time, true)
+    }
+
+    /// Evaluate hierarchical world-space bone transforms driven by a `.kf` clip at `time` (seconds).
+    /// When `looping` is `false`, time is clamped to `[0, clip.duration]` (ideal for one-shot attack,
+    /// hit-flinch, and knockdown/death clips).
+    pub fn evaluate_with_kf_mode(
+        &self,
+        clip: &KfClip,
+        time: f32,
+        looping: bool,
+    ) -> (HashMap<String, Transform>, usize) {
         let Some(root) = self.root_idx else {
             return (self.bones.clone(), 0);
         };
         if root >= self.nodes.len() {
             return (self.bones.clone(), 0);
         }
-        let norm_t = clip.normalize_time(time);
+        let norm_t = if looping {
+            clip.normalize_time(time)
+        } else {
+            let dur = clip.duration.max(0.0);
+            let freq = if clip.frequency > 0.01 {
+                clip.frequency
+            } else {
+                1.0
+            };
+            (time.max(0.0) * freq).clamp(0.0, dur)
+        };
         let accum_lower = clip.accum_root.as_deref();
         let nonaccum_name = accum_lower.map(|a| format!("{a} nonaccum"));
         let nonaccum_has_trans = nonaccum_name
@@ -249,6 +271,102 @@ impl NifSkeleton {
             }
         }
         out
+    }
+
+    /// Evaluate an articulated skeletal collapse pose (`progress` in `0.0..=1.0`) for actors
+    /// without a bespoke death `.kf` clip, buckling knees/spine/arms naturally to the ground
+    /// instead of tipping rigidly like a wooden plank.
+    pub fn evaluate_death_collapse(
+        &self,
+        progress: f32,
+        is_creature: bool,
+    ) -> (HashMap<String, Transform>, usize) {
+        let Some(root) = self.root_idx else {
+            return (self.bones.clone(), 0);
+        };
+        if root >= self.nodes.len() {
+            return (self.bones.clone(), 0);
+        }
+        let t = progress.clamp(0.0, 1.0);
+        // Smooth ease-out curve so collapse accelerates with gravity then settles cleanly.
+        let ease = 1.0 - (1.0 - t) * (1.0 - t);
+        let mut world = vec![Transform::IDENTITY; self.nodes.len()];
+        compute_skel_world(&self.nodes, root, Transform::IDENTITY, true, &mut world);
+
+        let mut moved = 0usize;
+        if !is_creature {
+            // 1. Buckle knees first as the actor drops.
+            let knee_bend = (t * 1.45).min(1.0);
+            for (bname, axis_sign) in [("bip01 l calf", 1.0f32), ("bip01 r calf", 1.0f32)] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, axis_sign * -52.0_f32.to_radians() * knee_bend);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
+                    moved += 1;
+                }
+            }
+            // 2. Curl spine & head slightly as torso hits the dust.
+            for (bname, angle_deg) in [
+                ("bip01 spine", 22.0f32),
+                ("bip01 spine1", 16.0f32),
+                ("bip01 head", -18.0f32),
+            ] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, angle_deg.to_radians() * ease);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
+                    moved += 1;
+                }
+            }
+            // 3. Flop upper arms outward & down to rest beside the body.
+            for (bname, y_deg, x_deg) in [
+                ("bip01 l upperarm", -28.0f32, 34.0f32),
+                ("bip01 r upperarm", 32.0f32, 26.0f32),
+                ("bip01 l forearm", 0.0f32, 24.0f32),
+                ("bip01 r forearm", 0.0f32, 18.0f32),
+            ] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::Y, y_deg.to_radians() * ease)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, x_deg.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
+                    moved += 1;
+                }
+            }
+            // 4. Lower and recline the pelvis/body naturally onto the ground (Z ~= 12u).
+            let pelvis_idx = self
+                .nodes
+                .iter()
+                .position(|n| n.name_lower == "bip01 pelvis" || n.name_lower == "bip01 nonaccum")
+                .unwrap_or(root);
+            let pivot = Vec3::new(0.0, 0.0, 12.0);
+            let fall_rot = Mat3::from_axis_angle(Vec3::X, -82.0_f32.to_radians() * ease)
+                .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, 10.0_f32.to_radians() * ease));
+            pivot_subtree(&self.nodes, pelvis_idx, pivot, fall_rot, &mut world);
+            let drop_z = -6.0 * ease;
+            for xf in &mut world {
+                xf.translation.z = (xf.translation.z + drop_z).max(2.0);
+            }
+            moved += 1;
+        } else {
+            // Creature collapse: roll onto side and slump close to ground.
+            let pivot = Vec3::new(0.0, 0.0, 14.0);
+            let roll_rot = Mat3::from_axis_angle(Vec3::Y, 78.0_f32.to_radians() * ease)
+                .mul_mat3(&Mat3::from_axis_angle(Vec3::X, -14.0_f32.to_radians() * ease));
+            pivot_subtree(&self.nodes, root, pivot, roll_rot, &mut world);
+            for xf in &mut world {
+                xf.translation.z = (xf.translation.z - 8.0 * ease).max(1.5);
+            }
+            moved += 1;
+        }
+
+        let mut out = HashMap::with_capacity(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !n.name_lower.is_empty() {
+                out.insert(n.name_lower.clone(), world[i]);
+            }
+        }
+        (out, moved)
     }
 }
 
@@ -1016,6 +1134,16 @@ impl<'a> NifContext<'a> {
                 // are 3ds Max skeleton bone helpers or editor proxies and are never drawn.
                 if skip_mesh || !has_shader_or_tex {
                     return;
+                }
+                // Also skip hidden gore meat-cap shapes textured with `gore\meatcap*` when gore
+                // caps are disabled (e.g. `Object01:0` / `Object04:0` in Powder Ganger outfits).
+                if options.skip_gore_caps {
+                    if let Some(tex) = diffuse_texture.as_deref() {
+                        let low = tex.to_ascii_lowercase();
+                        if low.contains("gore\\meatcap") || low.contains("gore/meatcap") {
+                            return;
+                        }
+                    }
                 }
 
                 let world_xform = if is_root {

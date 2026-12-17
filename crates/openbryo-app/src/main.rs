@@ -1,3 +1,4 @@
+mod ch1_complete_test;
 mod frontend;
 mod frontend_test;
 mod m4_test;
@@ -32,11 +33,12 @@ use openbryo_gfx::hud::{
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
-    should_distance_cull, BackdropSpec, Camera, DynamiteVfx, ExplosionVfx, MojaveEnvironment,
-    RenderParams, Renderer, TracerVfx, ViewmodelAnim, WorldVfxFrame,
+    compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamiteVfx,
+    ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment, RenderParams, Renderer, TracerVfx,
+    ViewmodelAnim, WorldVfxFrame,
 };
 use openbryo_gfx::sdl::{
-    SdlEvent, SdlWindow, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
+    scancode_to_ascii, SdlEvent, SdlWindow, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
     CONTROLLER_AXIS_RIGHTY, CONTROLLER_AXIS_TRIGGERLEFT, CONTROLLER_AXIS_TRIGGERRIGHT,
     CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B, CONTROLLER_BUTTON_BACK,
     CONTROLLER_BUTTON_DPAD_DOWN, CONTROLLER_BUTTON_DPAD_LEFT, CONTROLLER_BUTTON_DPAD_RIGHT,
@@ -52,7 +54,9 @@ use openbryo_gfx::sdl::{
 use openbryo_pack::etc2::Etc2Format;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::actors::{reskin_actor_with_kf, ActorAnimKind, AnimLibrary};
+use openbryo_world::actors::{
+    reskin_actor_death_collapse, reskin_actor_with_kf_mode, ActorAnimKind, AnimLibrary,
+};
 use openbryo_world::gameplay::{
     required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
     BarterActionOutcome, BarterPane, BarterSession, CampfireCraftSession, CraftOutcome,
@@ -67,8 +71,9 @@ use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
     compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_ex, step_actors_ai,
     sync_scripted_actors, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession,
-    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, UseItemOutcome,
-    WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
+    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait,
+    UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH,
+    FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
     GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_GUNFIGHT, GUIDED_STAGE_LEAVE_CLINIC,
     GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_MEET_SUNNY, GUIDED_STAGE_RECRUIT_TOWN,
     GUIDED_STAGE_TALK_DOC,
@@ -133,6 +138,7 @@ struct CliArgs {
     test_phase_a: bool,
     test_phase_b: bool,
     test_frontend: bool,
+    test_ch1_complete: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -175,6 +181,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_phase_a = false;
     let mut test_phase_b = false;
     let mut test_frontend = false;
+    let mut test_ch1_complete = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -283,6 +290,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-phase-a" => test_phase_a = true,
             "--test-phase-b" => test_phase_b = true,
             "--test-frontend" => test_frontend = true,
+            "--test-ch1-complete" => test_ch1_complete = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -331,6 +339,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_phase_a,
         test_phase_b,
         test_frontend,
+        test_ch1_complete,
         bench_pack,
         cam_override,
     })
@@ -589,16 +598,50 @@ struct CharGenOverlayState {
     special_selected: usize,
     tag_skills: [bool; 13],
     skill_selected: usize,
+    courier_name: String,
+    name_preset_idx: usize,
+    custom_name_editing: bool,
+    traits: [bool; 6],
+    step3_selected: usize,
     status: String,
 }
 
 impl CharGenOverlayState {
-    fn from_rpg(rpg: &RpgState) -> Self {
+    fn from_rpg_with_lang(rpg: &RpgState, lang: UiLang) -> Self {
         let sum: u32 = rpg.special.iter().map(|&v| v as u32).sum();
         let special = if sum <= 40 {
             rpg.special
         } else {
             [5, 6, 5, 6, 6, 6, 6]
+        };
+        let mut traits = [false; 6];
+        for t in &rpg.traits {
+            let id = t.id() as usize;
+            if id < 6 {
+                traits[id] = true;
+            }
+        }
+        let presets = if lang.is_zh() {
+            COURIER_NAME_PRESETS_ZH
+        } else {
+            COURIER_NAME_PRESETS_EN
+        };
+        let (courier_name, name_preset_idx) = if rpg.courier_name.trim().is_empty()
+            || rpg.courier_name == "Courier Six"
+        {
+            (presets[0].to_string(), 0)
+        } else if let Some(idx) = presets
+            .iter()
+            .position(|&p| p.eq_ignore_ascii_case(&rpg.courier_name))
+            .or_else(|| {
+                COURIER_NAME_PRESETS_EN
+                    .iter()
+                    .position(|&p| p.eq_ignore_ascii_case(&rpg.courier_name))
+            })
+        {
+            (presets[idx].to_string(), idx)
+        } else {
+            (rpg.courier_name.clone(), 3)
         };
         Self {
             step: 0,
@@ -606,8 +649,44 @@ impl CharGenOverlayState {
             special_selected: 0,
             tag_skills: rpg.tag_skills,
             skill_selected: 0,
+            courier_name,
+            name_preset_idx,
+            custom_name_editing: false,
+            traits,
+            step3_selected: 0,
             status: String::new(),
         }
+    }
+
+    fn cycle_name_preset(&mut self, delta: i32, lang: UiLang) {
+        let next = (self.name_preset_idx as i32 + delta).rem_euclid(4) as usize;
+        self.name_preset_idx = next;
+        let presets = if lang.is_zh() {
+            COURIER_NAME_PRESETS_ZH
+        } else {
+            COURIER_NAME_PRESETS_EN
+        };
+        if next < 3 {
+            self.courier_name = presets[next].to_string();
+            self.custom_name_editing = false;
+        } else {
+            self.custom_name_editing = true;
+            if presets.iter().any(|&p| p == self.courier_name) {
+                self.courier_name = "Courier".to_string();
+            }
+        }
+    }
+
+    fn chosen_traits(&self) -> Vec<Trait> {
+        let mut out = Vec::with_capacity(2);
+        for (i, &on) in self.traits.iter().enumerate() {
+            if on {
+                if let Some(t) = Trait::from_id(i as u8) {
+                    out.push(t);
+                }
+            }
+        }
+        out
     }
 
     fn points_remaining(&self) -> i32 {
@@ -629,14 +708,22 @@ impl CharGenOverlayState {
 
     fn to_ui(&self, rpg: &RpgState) -> CharGenUiState {
         let lvl_bonus = rpg.level.saturating_sub(1) as f32;
+        let small_frame = self.traits[Trait::SmallFrame.id() as usize];
+        let eff_agi = if small_frame {
+            (self.special[5] + 1).min(10)
+        } else {
+            self.special[5]
+        };
         let max_hp = 95.0
             + (self.special[2] as f32) * 5.0
             + lvl_bonus * 15.0
             + (rpg.perk_count(Perk::LifeGiver) as f32) * 30.0;
-        let max_ap = 65.0 + (self.special[5] as f32) * 4.0 + lvl_bonus * 5.0;
-        let carry_wt = 150.0
+        let max_ap = 65.0 + (eff_agi as f32) * 4.0 + lvl_bonus * 5.0;
+        let carry_wt = (150.0
             + (self.special[0] as f32) * 10.0
-            + (rpg.perk_count(Perk::StrongBack) as f32) * 50.0;
+            + (rpg.perk_count(Perk::StrongBack) as f32) * 50.0
+            - if small_frame { 15.0 } else { 0.0 })
+            .max(50.0);
         CharGenUiState {
             step: self.step,
             special: self.special,
@@ -645,6 +732,11 @@ impl CharGenOverlayState {
             tag_skills: self.tag_skills,
             skill_values: self.preview_skills(rpg),
             skill_selected: self.skill_selected,
+            courier_name: self.courier_name.clone(),
+            name_preset_idx: self.name_preset_idx,
+            custom_name_editing: self.custom_name_editing,
+            traits: self.traits,
+            step3_selected: self.step3_selected,
             max_hp_preview: max_hp,
             max_ap_preview: max_ap,
             carry_weight_preview: carry_wt,
@@ -790,6 +882,8 @@ fn build_demo_save_summaries() -> Vec<openbryo_world::save::SaveSlotSummary> {
     slots[0] = SaveSlotSummary {
         slot: SaveSlotId::Autosave,
         occupied: true,
+        courier_name: "Courier Six".into(),
+        traits: vec![0, 1],
         location_name: "Goodsprings".into(),
         cell_spec: "Goodsprings".into(),
         quest_title: "Back in the Saddle".into(),
@@ -804,6 +898,8 @@ fn build_demo_save_summaries() -> Vec<openbryo_world::save::SaveSlotSummary> {
     slots[1] = SaveSlotSummary {
         slot: SaveSlotId::Quicksave,
         occupied: true,
+        courier_name: "Mojave Ranger".into(),
+        traits: vec![1, 5],
         location_name: "Prospector Saloon".into(),
         cell_spec: "GSProspectorSaloonInterior".into(),
         quest_title: "Back in the Saddle".into(),
@@ -818,6 +914,8 @@ fn build_demo_save_summaries() -> Vec<openbryo_world::save::SaveSlotSummary> {
     slots[2] = SaveSlotSummary {
         slot: SaveSlotId::Manual(1),
         occupied: true,
+        courier_name: "Courier Six".into(),
+        traits: vec![0],
         location_name: "Doc Mitchell's House".into(),
         cell_spec: "GSDocMitchellHouse".into(),
         quest_title: "Ain't That a Kick in the Head".into(),
@@ -1207,9 +1305,11 @@ fn apply_kf_animations(
         let Some(rt) = runtimes.get(i) else {
             continue;
         };
-        if matches!(rt.state, ActorAiState::Dead | ActorAiState::Inactive)
-            || actor.skin_rig.is_none()
-        {
+        if rt.state == ActorAiState::Inactive || actor.skin_rig.is_none() {
+            continue;
+        }
+        // Dead actors animate smoothly through their collapse duration, then settle at 0 CPU cost.
+        if rt.state == ActorAiState::Dead && rt.death_anim_time > 1.35 && rt.kf_animated && !force_all {
             continue;
         }
         let d2 = rt.pos.sub(cam_pos).length_sq();
@@ -1226,14 +1326,51 @@ fn apply_kf_animations(
     for (_, i) in candidates {
         let actor = &scene.actors[i];
         let rt = &mut runtimes[i];
+        if rt.state == ActorAiState::Dead {
+            let (bones, _) =
+                if let Some(clip) = anim_lib.get_for_actor(actor, ActorAnimKind::Death, vfs) {
+                    reskin_actor_with_kf_mode(
+                        actor,
+                        clip,
+                        rt.death_anim_time,
+                        false,
+                        &mut skin_bufs[i],
+                    )
+                } else {
+                    let prog = (rt.death_anim_time / 0.72).clamp(0.0, 1.0);
+                    reskin_actor_death_collapse(actor, prog, &mut skin_bufs[i])
+                };
+            if bones > 0 {
+                rt.kf_animated = true;
+                renderer.update_actor_vertices(i, &skin_bufs[i]);
+            }
+            continue;
+        }
+
+        if rt.flinch_timer > 0.0 {
+            if let Some(clip) = anim_lib.get_for_actor(actor, ActorAnimKind::HitFlinch, vfs) {
+                let ft = (0.34 - rt.flinch_timer).max(0.0);
+                let (bones, _) =
+                    reskin_actor_with_kf_mode(actor, clip, ft, false, &mut skin_bufs[i]);
+                if bones > 0 {
+                    rt.kf_animated = true;
+                    renderer.update_actor_vertices(i, &skin_bufs[i]);
+                    continue;
+                }
+            }
+        }
+
         let kind = match rt.state {
+            ActorAiState::Attack if actor.has_ranged_weapon && !actor.is_creature => {
+                ActorAnimKind::RangedAttack
+            }
             ActorAiState::Attack => ActorAnimKind::Attack,
             ActorAiState::Chase | ActorAiState::Follow => ActorAnimKind::Walk,
             _ => ActorAnimKind::Idle,
         };
         if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
             let t = anim_time + actor.phase * 0.73;
-            let (bones, _) = reskin_actor_with_kf(actor, clip, t, &mut skin_bufs[i]);
+            let (bones, _) = reskin_actor_with_kf_mode(actor, clip, t, true, &mut skin_bufs[i]);
             if bones > 0 {
                 rt.kf_animated = true;
                 renderer.update_actor_vertices(i, &skin_bufs[i]);
@@ -1446,6 +1583,8 @@ fn build_pipboy_ui(
 
     PipBoyUiState {
         tab: pb.tab,
+        courier_name: rpg.courier_name.clone(),
+        traits: rpg.traits.iter().map(|t| t.id()).collect(),
         hp: rpg.hp,
         max_hp: rpg.max_hp,
         ap: rpg.ap,
@@ -1457,7 +1596,7 @@ fn build_pipboy_ui(
         dt: rpg.player_dt(esm),
         weight: rpg.carry_weight(esm),
         max_weight: rpg.max_weight(),
-        special: rpg.special,
+        special: rpg.effective_special(),
         skills: rpg.all_skills(),
         tag_skills: rpg.tag_skills,
         perks: rpg.perks.iter().map(|p| p.id()).collect(),
@@ -1831,6 +1970,8 @@ fn build_hud_state(
         enemy_bar,
         hitmarker,
         damage_flash,
+        scene_fade_alpha: 0.0,
+        scene_fade_warm: false,
         toast: toast.map(ToString::to_string),
         overlay: ui_overlay,
     }
@@ -3240,6 +3381,22 @@ fn main() {
         return;
     }
 
+    if args.test_ch1_complete {
+        if let Err(e) = ch1_complete_test::run_test_ch1_complete(
+            &args.data_dir,
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_dir.as_deref(),
+            args.save_path.as_deref(),
+        ) {
+            eprintln!("Chapter 1 Complete E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -4078,10 +4235,200 @@ fn main() {
                 AppOverlay::None
             }
             Some("vigor-tester") | Some("chargen") => {
-                let mut cg = CharGenOverlayState::from_rpg(&rpg);
+                let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
                 cg.special = [6, 7, 6, 5, 7, 6, 3];
                 cg.special_selected = 4;
                 AppOverlay::CharGen(cg)
+            }
+            Some("chargen-traits") => {
+                let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                cg.step = 2;
+                cg.special = [6, 7, 6, 5, 7, 6, 3];
+                cg.tag_skills[Skill::Guns.index()] = true;
+                cg.tag_skills[Skill::Medicine.index()] = true;
+                cg.tag_skills[Skill::Speech.index()] = true;
+                cg.traits[Trait::WildWasteland.id() as usize] = true;
+                cg.traits[Trait::TriggerDiscipline.id() as usize] = true;
+                cg.step3_selected = 2; // Highlight Trigger Discipline to display tradeoff details
+                AppOverlay::CharGen(cg)
+            }
+            Some("skyline-sunset") => {
+                let ridge_pos = if args.cam_override.is_none() {
+                    let rx = -68200.0f32;
+                    let ry = 4600.0f32;
+                    let gz = scene
+                        .collider
+                        .ground_height_below(rx, ry, 10200.0, 3500.0)
+                        .map(|(z, _)| z)
+                        .unwrap_or(8780.0);
+                    let pos = Vec3::new(rx, ry, gz + 380.0);
+                    let bearing = compute_lucky38_bearing_deg(pos.x, pos.y);
+                    camera.pos = pos;
+                    camera.yaw_deg = bearing - 3.0;
+                    camera.pitch_deg = 2.0;
+                    camera.fov_y_deg = 58.0;
+                    pos
+                } else {
+                    camera.pos
+                };
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    ridge_pos,
+                    kf_t,
+                    true,
+                );
+                shot_toast = Some(
+                    lang.pick(
+                        "New Vegas Strip & Lucky 38 Tower — North-Northeast across the Mojave",
+                        "莫哈韦荒原东北方 · 新维加斯大道与幸运 38 号高塔",
+                    )
+                    .to_string(),
+                );
+                AppOverlay::None
+            }
+            Some("gunfight-polished") => {
+                rpg.skill_points_spent[Skill::Guns.index()] = 45;
+                let _ = rpg.begin_ghost_town_gunfight(&esm);
+                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
+                    rpg.add_item(&esm, vr.form_id, 1);
+                    rpg.equipped_weapon = Some(vr.form_id);
+                    rpg.weapon_holstered = false;
+                    rpg.ammo_in_clip.insert(vr.form_id, 5);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                let attackers_idx: Vec<usize> = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, a)| {
+                        runtimes[*i].is_alive_active()
+                            && a.raid_role == openbryo_world::actors::ActorRaidRole::RaidAttacker
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let defenders_idx: Vec<usize> = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, a)| {
+                        runtimes[*i].is_alive_active()
+                            && a.raid_role == openbryo_world::actors::ActorRaidRole::RaidDefender
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for &idx in &attackers_idx {
+                    runtimes[idx].state = ActorAiState::Attack;
+                }
+                for &idx in &defenders_idx {
+                    runtimes[idx].state = ActorAiState::Attack;
+                }
+                let focus_idx = attackers_idx.first().copied();
+                let aim_pt = focus_idx
+                    .map(|i| runtimes[i].world_aabb.center())
+                    .unwrap_or(Vec3::new(-68560.0, 2000.0, 8455.0));
+                if args.cam_override.is_none() {
+                    let vantage = Vec3::new(aim_pt.x + 25.0, aim_pt.y + 420.0, aim_pt.z + 18.0);
+                    let mut p = PlayerController::spawn_grounded(
+                        vantage,
+                        180.0,
+                        0.0,
+                        true,
+                        true,
+                        &scene.collider,
+                    );
+                    let dir = aim_pt.sub(p.eye_pos()).normalize_or_z();
+                    p.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                    p.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    *player = p;
+                }
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    kf_t,
+                    true,
+                );
+                camera = camera_from_player(player, scene, 62.0);
+                if let Some(a0) = attackers_idx.first().copied() {
+                    let hit_pt = runtimes[a0]
+                        .world_aabb
+                        .center()
+                        .add(camera.right().scale(-16.0))
+                        .add(Vec3::new(0.0, 0.0, 18.0));
+                    let muzzle = camera
+                        .pos
+                        .add(camera.forward().scale(68.0))
+                        .add(camera.right().scale(14.0))
+                        .add(Vec3::new(0.0, 0.0, -9.0));
+                    shot_vfx.tracers.push(TracerVfx {
+                        start: muzzle,
+                        end: hit_pt,
+                        color: [1.0, 0.82, 0.28],
+                        alpha: 0.94,
+                    });
+                    shot_vfx.impacts.push(ImpactVfx {
+                        pos: hit_pt,
+                        normal: camera.forward().scale(-1.0),
+                        kind: ImpactKind::Blood,
+                        progress: 0.24,
+                        alpha: 0.96,
+                    });
+                    runtimes[a0].hp = (runtimes[a0].max_hp * 0.62).max(25.0);
+                    look_hit = LookHit::Actor {
+                        index: a0,
+                        dist: runtimes[a0].pos.sub(camera.pos).length(),
+                    };
+                }
+                if let (Some(&d0), Some(&a1)) = (defenders_idx.first(), attackers_idx.get(1)) {
+                    let dpos = runtimes[d0].pos.add(Vec3::new(0.0, 0.0, 82.0));
+                    let apos = runtimes[a1].pos.add(Vec3::new(14.0, 10.0, 26.0));
+                    shot_vfx.tracers.push(TracerVfx {
+                        start: dpos,
+                        end: apos,
+                        color: [1.0, 0.78, 0.26],
+                        alpha: 0.90,
+                    });
+                    shot_vfx.impacts.push(ImpactVfx {
+                        pos: apos,
+                        normal: Vec3::new(0.0, 1.0, 0.6),
+                        kind: ImpactKind::Spark,
+                        progress: 0.22,
+                        alpha: 0.95,
+                    });
+                }
+                shot_hitmarker = Some(HitMarkerState {
+                    label: lang.pick("CRIT -34", "命中暴击 -34").to_string(),
+                    headshot: false,
+                    sneak_crit: true,
+                    alpha: 0.95,
+                });
+                AppOverlay::None
             }
             Some("levelup") => {
                 let mut tags = [false; 13];
@@ -4293,7 +4640,8 @@ fn main() {
         let shot_hidden = combined_hidden_refs(&rpg);
         let has_shot_vfx = !shot_vfx.tracers.is_empty()
             || !shot_vfx.dynamites.is_empty()
-            || !shot_vfx.explosions.is_empty();
+            || !shot_vfx.explosions.is_empty()
+            || !shot_vfx.impacts.is_empty();
         let params = RenderParams {
             time_sec: 0.0,
             hour,
@@ -4597,7 +4945,7 @@ fn main() {
     let mut reload_hold_secs = 0.0f32;
     let mut reload_hold_fired = false;
 
-    // Automatic new-game opening sequence in Doc Mitchell's clinic (0.6s warm welcome -> auto dialogue).
+    // Automatic new-game opening sequence in Doc Mitchell's clinic (1.2s warm wake-up eyelid fade -> auto dialogue).
     let mut intro_banner_timer = if !start_in_title_screen
         && !args.no_intro
         && args.cam_override.is_none()
@@ -4608,11 +4956,14 @@ fn main() {
             .unwrap_or(false)
         && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
     {
-        0.65f32
+        1.20f32
     } else {
         0.0f32
     };
     let mut intro_dialogue_pending = intro_banner_timer > 0.0;
+    let mut scene_fade_timer = if intro_banner_timer > 0.0 { 1.20f32 } else { 0.0f32 };
+    let mut scene_fade_duration = if intro_banner_timer > 0.0 { 1.20f32 } else { 0.35f32 };
+    let mut scene_fade_warm = intro_banner_timer > 0.0;
     let mut hint_strip_until = last_time + 10.0;
     let mut hint_dismissed_by_action = false;
 
@@ -4622,6 +4973,7 @@ fn main() {
     let mut damage_flash = 0.0f32;
     let mut hitmarker: Option<(String, bool, bool, f64)> = None;
     let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
+    let mut live_impacts: Vec<(Vec3, Vec3, ImpactKind, f32, f32)> = Vec::new();
     let mut active_dynamites: Vec<ActiveDynamite> = Vec::new();
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
@@ -4664,11 +5016,18 @@ fn main() {
         let mut nav_tab_prev = false;
         let mut nav_tab_next = false;
         let mut tab_direct: Option<PipBoyTab> = None;
+        let mut typed_chars: Vec<char> = Vec::new();
+        let mut backspace_pressed = false;
+        let mut return_pressed = false;
 
         let modal_open = !matches!(overlay, AppOverlay::None) || active_world.is_none();
         let in_vats = matches!(overlay, AppOverlay::Vats { .. });
         let in_lockpick = matches!(overlay, AppOverlay::Lockpick(_));
         let in_pause = matches!(overlay, AppOverlay::Pause(_));
+        let in_chargen_name_row = matches!(
+            &overlay,
+            AppOverlay::CharGen(cg) if cg.step == 2 && (cg.step3_selected == 0 || cg.custom_name_editing)
+        );
         let in_frontend_modal = matches!(
             overlay,
             AppOverlay::MainMenu(_)
@@ -4683,12 +5042,43 @@ fn main() {
                 SdlEvent::Quit => running = false,
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if modal_open {
+                        if in_chargen_name_row {
+                            let shift_down = window.key_down(SCANCODE_LSHIFT)
+                                || window.key_down(SCANCODE_RSHIFT);
+                            if scancode == SCANCODE_BACKSPACE {
+                                backspace_pressed = true;
+                            } else if let Some(ch) = scancode_to_ascii(scancode, shift_down) {
+                                if ch != ' '
+                                    || matches!(&overlay, AppOverlay::CharGen(cg) if cg.custom_name_editing)
+                                {
+                                    typed_chars.push(ch);
+                                } else if !repeat {
+                                    nav_accept = true;
+                                }
+                            } else {
+                                match scancode {
+                                    SCANCODE_UP => nav_up = true,
+                                    SCANCODE_DOWN => nav_down = true,
+                                    SCANCODE_LEFT if !repeat => nav_left = true,
+                                    SCANCODE_RIGHT if !repeat => nav_right = true,
+                                    SCANCODE_RETURN if !repeat => {
+                                        nav_accept = true;
+                                        return_pressed = true;
+                                    }
+                                    SCANCODE_ESCAPE if !repeat => nav_back = true,
+                                    _ => {}
+                                }
+                            }
+                        } else {
                         match scancode {
                             SCANCODE_UP | SCANCODE_W => nav_up = true,
                             SCANCODE_DOWN | SCANCODE_S => nav_down = true,
                             SCANCODE_LEFT | SCANCODE_A if !repeat => nav_left = true,
                             SCANCODE_RIGHT | SCANCODE_D if !repeat => nav_right = true,
-                            SCANCODE_RETURN if !repeat => nav_accept = true,
+                            SCANCODE_RETURN if !repeat => {
+                                nav_accept = true;
+                                return_pressed = true;
+                            }
                             SCANCODE_E if !repeat => {
                                 if in_vats {
                                     vats_execute = true;
@@ -4722,6 +5112,7 @@ fn main() {
                                 quick_load_pressed = true
                             }
                             _ => {}
+                        }
                         }
                     } else if !repeat {
                         match scancode {
@@ -5101,8 +5492,11 @@ fn main() {
                         );
                         overlay = AppOverlay::None;
                         crouch_toggled = false;
-                        intro_banner_timer = if args.no_intro { 0.0 } else { 0.65 };
+                        intro_banner_timer = if args.no_intro { 0.0 } else { 1.20 };
                         intro_dialogue_pending = !args.no_intro;
+                        scene_fade_timer = if args.no_intro { 0.35 } else { 1.20 };
+                        scene_fade_duration = scene_fade_timer;
+                        scene_fade_warm = !args.no_intro;
                         hint_strip_until = now + 10.0;
                         hint_dismissed_by_action = false;
                     }
@@ -5197,6 +5591,9 @@ fn main() {
                                 crouch_toggled = false;
                                 intro_banner_timer = 0.0;
                                 intro_dialogue_pending = false;
+                                scene_fade_timer = 0.35;
+                                scene_fade_duration = 0.35;
+                                scene_fade_warm = false;
                                 overlay = AppOverlay::None;
                                 toast_msg = Some((
                                     lang.pick("Game Loaded", "已读取存档").into(),
@@ -5276,6 +5673,10 @@ fn main() {
                 world_edid,
             } = active_world.as_mut().unwrap();
 
+        // Smooth scene cross-fade / clinic wake-up fade countdown
+        if scene_fade_timer > 0.0 {
+            scene_fade_timer = (scene_fade_timer - dt).max(0.0);
+        }
         // Automatic new-game intro fade -> open Doc Mitchell's authentic opening dialogue!
         if intro_banner_timer > 0.0 {
             intro_banner_timer = (intro_banner_timer - dt).max(0.0);
@@ -5500,6 +5901,10 @@ fn main() {
                     let outcome = sess.choose_selected_with_scripts(&esm, &mut rpg, hour);
                     if rpg.guided_stage > prev_stage {
                         trigger_autosave = true;
+                        scene_fade_timer = 0.35;
+                        scene_fade_duration = 0.35;
+                        scene_fade_warm = false;
+                        live_impacts.clear();
                     }
                     sync_scripted_actors(&scene.actors, runtimes, &rpg);
                     for sfx in &outcome.script_report.sounds {
@@ -5526,8 +5931,9 @@ fn main() {
                         if let Some(sfx) = ui_ok_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.72);
                         }
-                        next_overlay_override =
-                            Some(AppOverlay::CharGen(CharGenOverlayState::from_rpg(&rpg)));
+                        next_overlay_override = Some(AppOverlay::CharGen(
+                            CharGenOverlayState::from_rpg_with_lang(&rpg, lang),
+                        ));
                     } else if let Some(disc) = outcome.open_barter_discount {
                         audio.stop_voice();
                         if let Some(dc) = &mut dialogue_cam {
@@ -5615,7 +6021,7 @@ fn main() {
                             }
                         }
                     }
-                } else {
+                } else if cg.step == 1 {
                     // Step 2: 3 Tag Skills
                     if nav_back {
                         cg.step = 0;
@@ -5637,16 +6043,17 @@ fn main() {
                         if nav_right && cg.skill_selected < 6 {
                             cg.skill_selected += 7;
                         }
-                        if nav_accept {
+                        let tagged_now = cg.tag_skills.iter().filter(|&&b| b).count();
+                        let advance_step3 = nav_take_all || (return_pressed && tagged_now == 3);
+                        if nav_accept && !advance_step3 {
                             let idx = cg.skill_selected;
-                            let count = cg.tag_skills.iter().filter(|&&b| b).count();
                             if cg.tag_skills[idx] {
                                 cg.tag_skills[idx] = false;
                                 cg.status.clear();
                                 if let Some(sfx) = pipboy_tab_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.45);
                                 }
-                            } else if count < 3 {
+                            } else if tagged_now < 3 {
                                 cg.tag_skills[idx] = true;
                                 cg.status.clear();
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
@@ -5655,29 +6062,20 @@ fn main() {
                             } else {
                                 cg.status = lang
                                     .pick(
-                                        "3 Tag Skills already chosen! Press [X/R] to confirm.",
-                                        "已选满 3 项专长! 按 [X/R] 确认完成。",
+                                        "3 Tag Skills chosen! Press [Enter/X] for Name & Traits.",
+                                        "已选满 3 项专长! 按 [Enter/X] 进入姓名与特质设置。",
                                     )
                                     .to_string();
                             }
                         }
-                        if nav_take_all {
+                        if advance_step3 {
                             let count = cg.tag_skills.iter().filter(|&&b| b).count();
                             if count == 3 {
-                                rpg.apply_chargen(cg.special, cg.tag_skills);
-                                if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.8);
+                                cg.step = 2;
+                                cg.status.clear();
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.65);
                                 }
-                                toast_msg = Some((
-                                    lang
-                                        .pick(
-                                            "S.P.E.C.I.A.L. & Tag Skills Confirmed!",
-                                            "活力测试机配置完成! 属性与专长已生效",
-                                        )
-                                        .to_string(),
-                                    now + 3.0,
-                                ));
-                                close_overlay = true;
                             } else {
                                 cg.status = match lang {
                                     UiLang::En => {
@@ -5688,6 +6086,117 @@ fn main() {
                                     }
                                 };
                             }
+                        }
+                    }
+                } else {
+                    // Step 3: Courier Name (presets + custom typing) & up to 2 classic FNV Traits
+                    if backspace_pressed && (cg.step3_selected == 0 || cg.custom_name_editing) {
+                        cg.custom_name_editing = true;
+                        cg.name_preset_idx = 3;
+                        cg.courier_name.pop();
+                        cg.status.clear();
+                    } else if !typed_chars.is_empty() {
+                        if !cg.custom_name_editing {
+                            cg.custom_name_editing = true;
+                            cg.name_preset_idx = 3;
+                            cg.courier_name.clear();
+                        }
+                        for ch in typed_chars.drain(..) {
+                            if cg.courier_name.chars().count() < 24 {
+                                cg.courier_name.push(ch);
+                            }
+                        }
+                        cg.status.clear();
+                    } else if nav_back {
+                        if cg.custom_name_editing {
+                            cg.custom_name_editing = false;
+                        } else {
+                            cg.step = 1;
+                            cg.status.clear();
+                        }
+                    } else {
+                        if nav_up {
+                            cg.custom_name_editing = false;
+                            cg.step3_selected = if cg.step3_selected == 0 {
+                                6
+                            } else {
+                                cg.step3_selected - 1
+                            };
+                            cg.status.clear();
+                        }
+                        if nav_down {
+                            cg.custom_name_editing = false;
+                            cg.step3_selected = (cg.step3_selected + 1) % 7;
+                            cg.status.clear();
+                        }
+                        let confirm_now = nav_take_all || (return_pressed && !cg.custom_name_editing);
+                        if !confirm_now {
+                            if cg.step3_selected == 0 {
+                                if nav_left {
+                                    cg.cycle_name_preset(-1, lang);
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                    }
+                                }
+                                if nav_right {
+                                    cg.cycle_name_preset(1, lang);
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                    }
+                                }
+                                if nav_accept {
+                                    if cg.custom_name_editing {
+                                        cg.custom_name_editing = false;
+                                    } else {
+                                        cg.step3_selected = 1;
+                                    }
+                                }
+                            } else if nav_accept {
+                                let tid = (cg.step3_selected - 1).min(5);
+                                let count = cg.traits.iter().filter(|&&b| b).count();
+                                if cg.traits[tid] {
+                                    cg.traits[tid] = false;
+                                    cg.status.clear();
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                    }
+                                } else if count < 2 {
+                                    cg.traits[tid] = true;
+                                    cg.status.clear();
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                    }
+                                } else {
+                                    cg.status = lang
+                                        .pick(
+                                            "Max 2 Traits selected! Press [Enter/X] to confirm.",
+                                            "最多选择 2 项特质! 按 [Enter/X] 确认完成。",
+                                        )
+                                        .to_string();
+                                }
+                            }
+                        }
+
+                        if confirm_now {
+                            let chosen = cg.chosen_traits();
+                            rpg.apply_chargen_full(
+                                cg.special,
+                                cg.tag_skills,
+                                cg.courier_name.clone(),
+                                chosen,
+                            );
+                            if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                audio.play_vfs_wav(&vfs, sfx, 0.8);
+                            }
+                            let msg = if let Some(ww) = rpg.wild_wasteland_toast("chargen", lang.is_zh()) {
+                                ww.to_string()
+                            } else if lang.is_zh() {
+                                format!("信使档案「{}」建角完成！属性与特质已生效", rpg.courier_name)
+                            } else {
+                                format!("Courier '{}' Confirmed! S.P.E.C.I.A.L., Tags & Traits active", rpg.courier_name)
+                            };
+                            toast_msg = Some((msg, now + 3.4));
+                            close_overlay = true;
                         }
                     }
                 }
@@ -6119,6 +6628,21 @@ fn main() {
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.88);
                         if shot.hit {
+                            if let Some(rt) = runtimes.get(shot.actor_idx) {
+                                let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(16.0);
+                                let hit_pt = Vec3::new(
+                                    (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+                                    (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+                                    rt.world_aabb.min.z + h * shot.part.height_fraction(),
+                                );
+                                live_impacts.push((
+                                    hit_pt,
+                                    player.eye_pos().sub(hit_pt).normalize_or_z(),
+                                    ImpactKind::Blood,
+                                    0.32,
+                                    0.32,
+                                ));
+                            }
                             let label = if shot.crit {
                                 format!("VATS CRIT {} -{:.0}", shot.part.label(), shot.damage)
                             } else if shot.crippled_legs {
@@ -6925,6 +7449,10 @@ fn main() {
                     crouch_toggled = false;
                     intro_banner_timer = 0.0;
                     intro_dialogue_pending = false;
+                    scene_fade_timer = 0.35;
+                    scene_fade_duration = 0.35;
+                    scene_fade_warm = false;
+                    live_impacts.clear();
                     dialogue_cam = None;
                     overlay = AppOverlay::None;
                     toast_msg = Some((loaded_toast, now + 2.5));
@@ -6984,6 +7512,10 @@ fn main() {
                 overlay = AppOverlay::None;
                 crouch_toggled = false;
                 dialogue_cam = None;
+                scene_fade_timer = 0.35;
+                scene_fade_duration = 0.35;
+                scene_fade_warm = false;
+                live_impacts.clear();
                 toast_msg = Some((
                     lang.pick(
                         "Respawned at Doc Mitchell's House",
@@ -7049,6 +7581,10 @@ fn main() {
                             true,
                         );
                         trigger_autosave = true;
+                        scene_fade_timer = 0.35;
+                        scene_fade_duration = 0.35;
+                        scene_fade_warm = false;
+                        live_impacts.clear();
                     }
                 }
             }
@@ -7081,8 +7617,12 @@ fn main() {
                     *world_streamer = next_streamer;
                     actor_skin_bufs.clear();
                     live_tracers.clear();
+                    live_impacts.clear();
                     active_dynamites.clear();
                     active_explosions.clear();
+                    scene_fade_timer = 0.35;
+                    scene_fade_duration = 0.35;
+                    scene_fade_warm = false;
                     renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     renderer.set_viewmodel_weapon(
                         &vfs,
@@ -7345,7 +7885,7 @@ fn main() {
                     .unwrap_or((10.0, 0.45, 130.0, true, false));
 
                 if rpg.consume_equipped_shot(&esm) {
-                    fire_cooldown = cooldown;
+                    fire_cooldown = cooldown * rpg.fire_cooldown_multiplier(is_melee);
                     vm_anim.recoil = 1.0;
                     let cam = camera_from_player(&player, &scene, aim_fov);
 
@@ -7411,6 +7951,13 @@ fn main() {
                                     };
                                     live_tracers.push((muzzle_start, hit.hit_point, col, 0.16, 0.16));
                                 }
+                                live_impacts.push((
+                                    hit.hit_point,
+                                    cam.forward().scale(-1.0),
+                                    ImpactKind::Blood,
+                                    0.30,
+                                    0.30,
+                                ));
                                 let label = if hit.sneak_crit && hit.headshot {
                                     if lang.is_zh() {
                                         format!("潜行爆头 2.0x -{:.0}", hit.damage)
@@ -7487,6 +8034,13 @@ fn main() {
                                         0.16,
                                     ));
                                 }
+                                live_impacts.push((
+                                    hit_point,
+                                    cam.forward().scale(-1.0),
+                                    ImpactKind::Spark,
+                                    0.26,
+                                    0.26,
+                                ));
                                 if let Some(sfx) = glass_shatter_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.88);
                                 }
@@ -7513,15 +8067,27 @@ fn main() {
                                 ));
                                 toast_msg = Some((msg, now + 2.8));
                             }
-                            ShotOutcome::Miss { end_point } => {
+                            ShotOutcome::Miss {
+                                end_point,
+                                hit_surface,
+                            } => {
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
                                         end_point,
-                                        [1.0, 0.90, 0.48],
+                                        [1.0, 0.88, 0.42],
                                         0.12,
                                         0.12,
                                     ));
+                                    if hit_surface {
+                                        live_impacts.push((
+                                            end_point,
+                                            cam.forward().scale(-1.0),
+                                            ImpactKind::Spark,
+                                            0.24,
+                                            0.24,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -7632,8 +8198,12 @@ fn main() {
                                         *world_streamer = next_streamer;
                                         actor_skin_bufs.clear();
                                         live_tracers.clear();
+                                        live_impacts.clear();
                                         active_dynamites.clear();
                                         active_explosions.clear();
+                                        scene_fade_timer = 0.35;
+                                        scene_fade_duration = 0.35;
+                                        scene_fade_warm = false;
                                         renderer.upload_scene(
                                             scene,
                                             &vfs,
@@ -7780,8 +8350,9 @@ fn main() {
                             mouse_captured = false;
                             window.set_relative_mouse(false);
                             hint_dismissed_by_action = true;
-                            overlay =
-                                AppOverlay::CharGen(CharGenOverlayState::from_rpg(&rpg));
+                            overlay = AppOverlay::CharGen(
+                                CharGenOverlayState::from_rpg_with_lang(&rpg, lang),
+                            );
                         } else if act.is_campfire() {
                             if let Some(sfx) = ui_ok_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.72);
@@ -8076,7 +8647,9 @@ fn main() {
             );
             if !ai_events.tracers.is_empty() {
                 for tr in &ai_events.tracers {
-                    live_tracers.push((tr.start, tr.end, tr.color, 0.18, 0.18));
+                    live_tracers.push((tr.start, tr.end, tr.color, 0.16, 0.16));
+                    let imp_dir = tr.start.sub(tr.end).normalize_or_z();
+                    live_impacts.push((tr.end, imp_dir, ImpactKind::Spark, 0.20, 0.20));
                 }
                 if now - last_npc_gun_sfx > 0.12 {
                     if let Some(sfx) = npc_gunfire_wav.as_deref() {
@@ -8180,11 +8753,15 @@ fn main() {
             last_frame_sprinting = false;
         }
 
-        // Advance active tracer & explosion visual decay
+        // Advance active tracer, impact & explosion visual decay
         for tr in &mut live_tracers {
             tr.3 -= dt;
         }
         live_tracers.retain(|tr| tr.3 > 0.0);
+        for imp in &mut live_impacts {
+            imp.3 -= dt;
+        }
+        live_impacts.retain(|imp| imp.3 > 0.0);
         for ex in &mut active_explosions {
             ex.age += dt;
         }
@@ -8288,12 +8865,12 @@ fn main() {
                         "古德斯普林斯 · 米切尔医生的诊所",
                     )
                     .to_string(),
-                    (intro_banner_timer / 0.65).clamp(0.0, 1.0),
+                    (intro_banner_timer / 1.20).clamp(0.0, 1.0),
                 ))
             } else {
                 None
             };
-            let hud_state = if show_hud {
+            let mut hud_state = if show_hud {
                 Some(build_hud_state(
                     &esm,
                     scene,
@@ -8322,6 +8899,13 @@ fn main() {
             } else {
                 None
             };
+            if let Some(hs) = hud_state.as_mut() {
+                if scene_fade_timer > 0.0 {
+                    hs.scene_fade_alpha =
+                        (scene_fade_timer / scene_fade_duration.max(0.05)).clamp(0.0, 1.0);
+                    hs.scene_fade_warm = scene_fade_warm;
+                }
+            }
 
             let poses: Vec<ActorRenderPose> =
                 runtimes.iter().map(ActorRuntime::to_render_pose).collect();
@@ -8352,10 +8936,24 @@ fn main() {
                         alpha: ex.alpha(),
                     })
                     .collect(),
+                impacts: live_impacts
+                    .iter()
+                    .map(|&(pos, normal, kind, rem, max_life)| {
+                        let frac = (rem / max_life.max(0.01)).clamp(0.0, 1.0);
+                        ImpactVfx {
+                            pos,
+                            normal,
+                            kind,
+                            progress: 1.0 - frac,
+                            alpha: frac,
+                        }
+                    })
+                    .collect(),
             };
             let has_vfx = !vfx_frame.tracers.is_empty()
                 || !vfx_frame.dynamites.is_empty()
-                || !vfx_frame.explosions.is_empty();
+                || !vfx_frame.explosions.is_empty()
+                || !vfx_frame.impacts.is_empty();
             let params = RenderParams {
                 time_sec: elapsed,
                 hour,
@@ -8399,6 +8997,7 @@ fn main() {
         if return_to_main_menu {
             audio.stop_voice();
             live_tracers.clear();
+            live_impacts.clear();
             active_dynamites.clear();
             active_explosions.clear();
             renderer.clear_scene();

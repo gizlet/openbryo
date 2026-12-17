@@ -299,10 +299,22 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         "meshes\\characters\\_male\\locomotion\\mtidle.kf",
         "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf",
         "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf",
-        "meshes\\characters\\_male\\h2hattackleft.kf",
+        "meshes\\characters\\_male\\h2hattackleft_a.kf",
+        "meshes\\characters\\_male\\1hpattackright.kf",
+        "meshes\\characters\\_male\\2haattackright.kf",
+        "meshes\\characters\\_male\\2hrattackright.kf",
+        "meshes\\characters\\_male\\1hpaim.kf",
+        "meshes\\characters\\_male\\idleanims\\mt_hittorso.kf",
+        "meshes\\characters\\_male\\idleanims\\mt_hithead.kf",
+        "meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf",
+        "meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf",
+        "meshes\\characters\\_male\\2hadeath.kf",
+        "meshes\\characters\\_male\\idleanims\\deathpose1.kf",
         "meshes\\creatures\\nvgecko\\mtidle.kf",
         "meshes\\creatures\\nvgecko\\locomotion\\mtforward.kf",
         "meshes\\creatures\\nvgecko\\h2hattackleft.kf",
+        "meshes\\creatures\\nvgecko\\h2hattackright.kf",
+        "meshes\\creatures\\nvgecko\\idleanims\\hitreaction_torso.kf",
         "meshes\\creatures\\nvsecuritron\\mtidle.kf",
         "meshes\\creatures\\dog\\mtidle.kf",
     ] {
@@ -666,7 +678,14 @@ fn collect_scene_assets(
     for a in &scene.actors {
         speakers.insert((a.base_id, a.is_creature));
         if let Some(rig) = &a.skin_rig {
-            for kind in [ActorAnimKind::Idle, ActorAnimKind::Walk, ActorAnimKind::Attack] {
+            for kind in [
+                ActorAnimKind::Idle,
+                ActorAnimKind::Walk,
+                ActorAnimKind::Attack,
+                ActorAnimKind::RangedAttack,
+                ActorAnimKind::HitFlinch,
+                ActorAnimKind::Death,
+            ] {
                 for cand in
                     resolve_actor_kf_candidates(&rig.skeleton_path, a.is_creature, a.is_female, kind)
                 {

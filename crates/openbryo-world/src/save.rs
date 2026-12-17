@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, GUIDED_STAGE_TALK_DOC};
+use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Trait, GUIDED_STAGE_TALK_DOC};
 
 pub const SAVE_FORMAT_VERSION: u32 = 3;
 
@@ -35,6 +35,8 @@ pub struct SaveData {
     pub xp_next: u32,
     pub caps: u32,
     pub special: [u8; 7],
+    pub courier_name: String,
+    pub traits: Vec<u8>,
     pub tag_skills: [bool; 13],
     pub skill_points_spent: [u8; 13],
     pub perks: Vec<u8>,
@@ -148,6 +150,7 @@ impl SaveData {
         let mut broken_bottles: Vec<u32> = rpg.broken_bottles.iter().copied().collect();
         broken_bottles.sort_unstable();
         let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
+        let traits: Vec<u8> = rpg.traits.iter().map(|t| t.id()).collect();
 
         let quest_title = rpg
             .quests
@@ -178,6 +181,8 @@ impl SaveData {
             xp_next: rpg.xp_next,
             caps: rpg.caps,
             special: rpg.special,
+            courier_name: rpg.courier_name.clone(),
+            traits,
             tag_skills: rpg.tag_skills,
             skill_points_spent: rpg.skill_points_spent,
             perks,
@@ -292,6 +297,12 @@ impl SaveData {
             xp_next: self.xp_next.max(100),
             caps: self.caps,
             special: self.special,
+            courier_name: if self.courier_name.trim().is_empty() {
+                "Courier Six".to_string()
+            } else {
+                self.courier_name.clone()
+            },
+            traits: self.traits.iter().filter_map(|&id| Trait::from_id(id)).collect(),
             tag_skills: self.tag_skills,
             skill_points_spent: self.skill_points_spent,
             perks: self.perks.iter().filter_map(|&id| Perk::from_id(id)).collect(),
@@ -400,6 +411,16 @@ impl SaveData {
         );
         out.push_str("  \"special\": [");
         for (i, &v) in self.special.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&v.to_string());
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!("],\n  \"courier_name\": {},\n  \"traits\": [", json_str(&self.courier_name)),
+        );
+        for (i, &v) in self.traits.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -626,6 +647,15 @@ impl SaveData {
             }
         }
 
+        let mut traits = Vec::new();
+        if let Some(JsonVal::Array(a)) = map.get("traits") {
+            for item in a {
+                if let Some(v) = item.as_f64() {
+                    traits.push(v.clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+
         let mut perks = Vec::new();
         if let Some(JsonVal::Array(a)) = map.get("perks") {
             for item in a {
@@ -774,6 +804,8 @@ impl SaveData {
             xp_next: get_u32("xp_next", 200),
             caps: get_u32("caps", 50),
             special,
+            courier_name: get_str("courier_name", "Courier Six"),
+            traits,
             tag_skills,
             skill_points_spent,
             perks,
@@ -981,6 +1013,8 @@ pub struct SaveSlotSummary {
     pub slot: SaveSlotId,
     pub occupied: bool,
     pub location_name: String,
+    pub courier_name: String,
+    pub traits: Vec<u8>,
     pub cell_spec: String,
     pub quest_title: String,
     pub level: u32,
@@ -998,6 +1032,8 @@ impl SaveSlotSummary {
             slot,
             occupied: false,
             location_name: String::new(),
+            courier_name: String::new(),
+            traits: Vec::new(),
             cell_spec: String::new(),
             quest_title: String::new(),
             level: 1,
@@ -1066,6 +1102,12 @@ impl SaveManager {
                         slot,
                         occupied: true,
                         location_name: loc,
+                        courier_name: if sd.courier_name.trim().is_empty() {
+                            "Courier Six".to_string()
+                        } else {
+                            sd.courier_name
+                        },
+                        traits: sd.traits,
                         cell_spec: sd.cell_spec,
                         quest_title: sd.quest_title,
                         level: sd.level,
@@ -1744,5 +1786,41 @@ mod tests {
         assert!((loaded.render_scale - 0.85).abs() < 1e-3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_json_roundtrips_courier_name_and_traits_and_defaults_legacy_saves() {
+        let mut rpg = RpgState::default();
+        let mut tags = [false; 13];
+        tags[3] = true;
+        tags[5] = true;
+        tags[10] = true;
+        rpg.apply_chargen_full(
+            [6, 6, 6, 5, 6, 6, 5],
+            tags,
+            "莫哈韦游侠",
+            vec![Trait::WildWasteland, Trait::SmallFrame],
+        );
+
+        let sd = SaveData::from_runtime(
+            "Goodsprings",
+            "WastelandNV",
+            [-68600.0, 2400.0, 8450.0],
+            30.0,
+            0.0,
+            true,
+            18.8,
+            &rpg,
+        );
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("round-trip JSON");
+        assert_eq!(parsed.courier_name, "莫哈韦游侠");
+        assert_eq!(parsed.traits, vec![0, 5]);
+
+        // Legacy save missing `courier_name` and `traits` loads with safe defaults
+        let legacy = "{\"version\": 2, \"cell_spec\": \"Goodsprings\"}";
+        let legacy_parsed = SaveData::from_json(legacy).expect("legacy JSON");
+        assert_eq!(legacy_parsed.courier_name, "Courier Six");
+        assert!(legacy_parsed.traits.is_empty());
     }
 }

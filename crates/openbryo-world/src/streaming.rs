@@ -17,10 +17,11 @@ use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, collect_unique_nif_paths, compute_exterior_walk_spawn, emit_refr,
-    finalize_batches, finalize_stats, try_build_activator, try_build_container, try_build_terminal,
-    try_extract_point_light, ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance,
-    DoorInstance, NifCache, PointLight, Scene, SceneStats, TerminalInstance, WaterPlane,
-    WorldItemInstance,
+    finalize_batches, finalize_stats, populate_goodsprings_phase_b_elements,
+    populate_goodsprings_source_companions, try_build_activator, try_build_container,
+    try_build_terminal, try_extract_point_light, ActivatorInstance, BatchBuilder, BatchKey,
+    ContainerInstance, DoorInstance, NifCache, PointLight, Scene, SceneStats,
+    TargetBottleInstance, TerminalInstance, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::MeshBatch;
@@ -84,6 +85,7 @@ pub struct CellChunk {
     pub containers: Vec<ContainerInstance>,
     pub activators: Vec<ActivatorInstance>,
     pub terminals: Vec<TerminalInstance>,
+    pub target_bottles: Vec<TargetBottleInstance>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
     pub persistent_refrs: usize,
@@ -399,7 +401,25 @@ impl WorldStreamer {
         }
 
         let doors = build_door_instances(vfs, esm, &door_refrs);
-        let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
+        let mut actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
+        let mut target_bottles = Vec::new();
+        if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -18 && gy == 0 {
+            populate_goodsprings_phase_b_elements(
+                vfs,
+                esm,
+                &height_map,
+                &mut chunk_collider,
+                nif_cache,
+                &mut builders,
+                &mut world_items,
+                &mut world_aabb,
+                &mut activators,
+                &mut target_bottles,
+                &mut actors,
+            );
+        } else if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -16 && gy == -5 {
+            populate_goodsprings_source_companions(vfs, esm, &height_map, &mut actors);
+        }
         let batches = finalize_batches(builders, terrain_batches);
         let collider_tris: Vec<[Vec3; 3]> = chunk_collider
             .raw_triangles()
@@ -422,6 +442,7 @@ impl WorldStreamer {
             containers,
             activators,
             terminals,
+            target_bottles,
             refrs_total,
             refrs_rendered,
             persistent_refrs,
@@ -451,6 +472,7 @@ impl WorldStreamer {
         let mut containers = Vec::new();
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
+        let mut target_bottles = Vec::new();
         let mut water_height = None;
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
@@ -480,6 +502,7 @@ impl WorldStreamer {
             containers.extend(ch.containers.iter().cloned());
             activators.extend(ch.activators.iter().cloned());
             terminals.extend(ch.terminals.iter().cloned());
+            target_bottles.extend(ch.target_bottles.iter().cloned());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
             stats.persistent_refrs += ch.persistent_refrs;
@@ -541,7 +564,7 @@ impl WorldStreamer {
             containers,
             activators,
             terminals,
-            target_bottles: Vec::new(),
+            target_bottles,
             water,
             collider,
             default_camera,

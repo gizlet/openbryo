@@ -205,6 +205,60 @@ impl UiLang {
         }
     }
 
+    pub fn trait_name(self, id: u8) -> &'static str {
+        match (self, id) {
+            (Self::En, 0) => "Wild Wasteland",
+            (Self::En, 1) => "Trigger Discipline",
+            (Self::En, 2) => "Four Eyes",
+            (Self::En, 3) => "Good Natured",
+            (Self::En, 4) => "Heavy Handed",
+            (Self::En, 5) => "Small Frame",
+            (Self::Zh, 0) => "狂野废土",
+            (Self::Zh, 1) => "神枪手",
+            (Self::Zh, 2) => "四眼",
+            (Self::Zh, 3) => "心灵手巧",
+            (Self::Zh, 4) => "重手",
+            (Self::Zh, 5) => "轻巧身手",
+            _ => "?",
+        }
+    }
+
+    pub fn trait_short_effect(self, id: u8) -> &'static str {
+        match (self, id) {
+            (Self::En, 0) => "Mojave easter eggs & flavor",
+            (Self::En, 1) => "+20% Acc / -15% Fire Rate",
+            (Self::En, 2) => "+1 PER worn / -1 base PER",
+            (Self::En, 3) => "+5 Civic / -5 Combat",
+            (Self::En, 4) => "+20% Melee/Expl / -20% Crit",
+            (Self::En, 5) => "+1 AGI / -15 Carry Wt",
+            (Self::Zh, 0) => "解锁莫哈韦彩蛋与彩蛋台词",
+            (Self::Zh, 1) => "+20% 枪械命中 / -15% 射速",
+            (Self::Zh, 2) => "穿戴护具 +1 感知 / 基础 -1 感知",
+            (Self::Zh, 3) => "+5 辅助技能 / -5 战斗技能",
+            (Self::Zh, 4) => "+20% 近战爆炸 / -20% 暴击加成",
+            (Self::Zh, 5) => "+1 敏捷 / -15 最大负重",
+            _ => "",
+        }
+    }
+
+    pub fn trait_desc(self, id: u8) -> &'static str {
+        match (self, id) {
+            (Self::En, 0) => "Unlocks bizarre Mojave easter-egg encounters, toasts, and wasteland flavor lines across Chapter 1.",
+            (Self::En, 1) => "Careful aim grants +20% V.A.T.S. & firearm accuracy, at the cost of -15% firearm fire rate.",
+            (Self::En, 2) => "Gains +1 Perception while wearing eyewear or armor, but suffers -1 base Perception without gear.",
+            (Self::En, 3) => "+5 to Speech, Medicine, Repair, Science & Barter; -5 to Guns, Explosives, Melee, Unarmed & Energy.",
+            (Self::En, 4) => "+20% melee and explosive damage, but critical & headshot bonus multipliers are reduced by 20%.",
+            (Self::En, 5) => "Nimble frame grants +1 Agility (+Max AP & Guns/Sneak), but reduces max carry weight by 15 lbs.",
+            (Self::Zh, 0) => "解锁莫哈韦荒原的奇特彩蛋事件、隐藏提示与经典荒诞风味台词。",
+            (Self::Zh, 1) => "稳健控枪：V.A.T.S. 与枪械命中率 +20%，但枪械射速降低 15%。",
+            (Self::Zh, 2) => "佩戴眼镜或护甲时感知 +1，但未穿戴护具时基础感知 -1。",
+            (Self::Zh, 3) => "口才/医疗/修理/科学/交易各 +5，但枪械/爆炸/近战/徒手/能量各 -5。",
+            (Self::Zh, 4) => "近战与爆炸伤害 +20%，但暴击与爆头额外伤害倍率降低 20%。",
+            (Self::Zh, 5) => "身手敏捷：敏捷 +1（提升最大 AP 与枪械/潜行），但最大负重上限 -15。",
+            _ => "",
+        }
+    }
+
     pub fn radio_station_name(self, idx: u8) -> &'static str {
         match (self, idx) {
             (Self::En, 0) => "OFF",

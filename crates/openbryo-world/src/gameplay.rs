@@ -320,20 +320,21 @@ impl VatsSession {
         let rt = &runtimes[aidx];
         let actor = &scene.actors[aidx];
         let dist = rt.world_aabb.center().sub(cam_pos).length();
-        let perc = rpg.special[1];
+        let perc = rpg.effective_special()[1];
         let combat_skill = if self.is_melee {
             rpg.skill(Skill::MeleeWeapons)
         } else {
             rpg.skill(Skill::Guns)
         };
         let has_gunslinger = rpg.has_perk(Perk::Gunslinger);
+        let trait_acc_bonus = rpg.vats_accuracy_bonus(self.is_melee);
         let mut out = [VatsPartStat {
             part: VatsBodyPart::Torso,
             hit_chance: 50,
             projected_damage: 10.0,
         }; 5];
         for (i, &part) in VatsBodyPart::ALL.iter().enumerate() {
-            let hc = compute_vats_hit_chance_with_skills(
+            let base_hc = compute_vats_hit_chance_with_skills(
                 dist,
                 self.weapon_spread,
                 perc,
@@ -341,9 +342,15 @@ impl VatsSession {
                 has_gunslinger,
                 part,
                 self.is_melee,
-            );
+            ) as f32;
+            let hc = (base_hc + trait_acc_bonus).round().clamp(5.0, 95.0) as u8;
             let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
-            let dmg = base * part.damage_mult();
+            let part_mult = if part == VatsBodyPart::Head {
+                rpg.adjust_crit_multiplier(part.damage_mult())
+            } else {
+                part.damage_mult()
+            };
+            let dmg = base * part_mult;
             out[i] = VatsPartStat {
                 part,
                 hit_chance: hc,
@@ -498,9 +505,20 @@ impl VatsSession {
 
         if hit {
             let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
-            dmg = base * shot.part.damage_mult() * if crit { 1.5 } else { 1.0 };
+            let part_mult = if shot.part == VatsBodyPart::Head {
+                rpg.adjust_crit_multiplier(shot.part.damage_mult())
+            } else {
+                shot.part.damage_mult()
+            };
+            let crit_mult = if crit {
+                rpg.adjust_crit_multiplier(1.5)
+            } else {
+                1.0
+            };
+            dmg = base * part_mult * crit_mult;
             rt.hp = (rt.hp - dmg).max(0.0);
             rt.hurt_flash = 1.0;
+            rt.flinch_timer = 0.34;
             if shot.part == VatsBodyPart::Legs && rt.hp > 0.0 {
                 // Cripple stagger pauses enemy attack & lunge briefly
                 rt.attack_cooldown = rt.attack_cooldown.max(2.2);
@@ -509,6 +527,7 @@ impl VatsSession {
             if rt.hp <= 0.0 {
                 rt.state = ActorAiState::Dead;
                 rt.hostile = false;
+                rt.death_anim_time = 0.0;
                 killed = true;
                 rpg.dead_actors.insert(actor.form_id);
                 xp_awarded = 25;
@@ -1698,14 +1717,20 @@ pub fn detonate_dynamite(
             continue;
         }
         let falloff = (1.0 - 0.65 * (dist / radius.max(1.0))).clamp(0.35, 1.0);
-        let dmg = compute_damage(base_damage * falloff, actor.dt, false);
+        let dmg = compute_damage(
+            base_damage * rpg.explosive_damage_multiplier() * falloff,
+            actor.dt,
+            false,
+        );
         rt.hp = (rt.hp - dmg).max(0.0);
         rt.hostile = true;
         rt.hurt_flash = 1.0;
+        rt.flinch_timer = 0.40;
         let mut killed = false;
         if rt.hp <= 0.0 {
             rt.state = ActorAiState::Dead;
             rt.hostile = false;
+            rt.death_anim_time = 0.0;
             killed = true;
             rpg.dead_actors.insert(actor.form_id);
             xp_awarded = xp_awarded.saturating_add(25);

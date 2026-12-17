@@ -271,6 +271,74 @@ impl Skill {
     }
 }
 
+/// Classic Fallout: New Vegas Traits selectable during Doc Mitchell's opening evaluation
+/// (up to 2 traits, each pairing an iconic wasteland bonus with a genuine mechanical tradeoff).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Trait {
+    WildWasteland = 0,
+    TriggerDiscipline = 1,
+    FourEyes = 2,
+    GoodNatured = 3,
+    HeavyHanded = 4,
+    SmallFrame = 5,
+}
+
+impl Trait {
+    pub const COUNT: usize = 6;
+
+    pub const ALL: [Self; 6] = [
+        Self::WildWasteland,
+        Self::TriggerDiscipline,
+        Self::FourEyes,
+        Self::GoodNatured,
+        Self::HeavyHanded,
+        Self::SmallFrame,
+    ];
+
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::WildWasteland),
+            1 => Some(Self::TriggerDiscipline),
+            2 => Some(Self::FourEyes),
+            3 => Some(Self::GoodNatured),
+            4 => Some(Self::HeavyHanded),
+            5 => Some(Self::SmallFrame),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WildWasteland => "Wild Wasteland",
+            Self::TriggerDiscipline => "Trigger Discipline",
+            Self::FourEyes => "Four Eyes",
+            Self::GoodNatured => "Good Natured",
+            Self::HeavyHanded => "Heavy Handed",
+            Self::SmallFrame => "Small Frame",
+        }
+    }
+
+    pub const fn effect_summary(self) -> &'static str {
+        match self {
+            Self::WildWasteland => "Unlocks bizarre Mojave encounters & easter-egg flavor lines",
+            Self::TriggerDiscipline => "+20% V.A.T.S. & firearm accuracy, -15% fire rate",
+            Self::FourEyes => "+1 PER while wearing eyewear/armor, -1 base PER",
+            Self::GoodNatured => "+5 Speech/Med/Rep/Sci/Barter, -5 Combat skills",
+            Self::HeavyHanded => "+20% melee & explosive damage, -20% crit bonus",
+            Self::SmallFrame => "+1 AGI, -15 lbs max carry weight",
+        }
+    }
+}
+
+/// Classic Courier Six name presets shown in Doc Mitchell's medical chart (Step 3).
+pub const COURIER_NAME_PRESETS_EN: [&str; 3] = ["Courier Six", "Mojave Ranger", "Vegas Ghost"];
+pub const COURIER_NAME_PRESETS_ZH: [&str; 3] = ["六号信使", "莫哈韦游侠", "维加斯幽灵"];
+
 /// Starter Perks selectable on Level-Up, each wired to real mechanical effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -534,6 +602,10 @@ pub struct RpgState {
     pub xp_next: u32,
     pub caps: u32,
     pub special: [u8; 7],
+    /// Courier's chosen name on Doc Mitchell's medical chart (Step 3).
+    pub courier_name: String,
+    /// Up to 2 classic Fallout: New Vegas Traits selected during Doc Mitchell's evaluation.
+    pub traits: Vec<Trait>,
     /// 3 Tag Skills (`+15` bonus each) selected on the Vit-o-matic Vigor Tester.
     pub tag_skills: [bool; 13],
     /// Skill points spent on each of the 13 FNV skills during Level-Up.
@@ -619,6 +691,8 @@ impl Default for RpgState {
             xp_next: 200,
             caps: 50,
             special: [5, 5, 5, 5, 5, 5, 5],
+            courier_name: "Courier Six".to_string(),
+            traits: Vec::new(),
             tag_skills: [false; 13],
             skill_points_spent: [0; 13],
             perks: Vec::new(),
@@ -903,10 +977,59 @@ impl RpgState {
         self.remove_item(fid, 1)
     }
 
+    /// Effective S.P.E.C.I.A.L. including trait modifiers (`Four Eyes` PER & `Small Frame` AGI).
+    pub fn effective_special(&self) -> [u8; 7] {
+        let mut eff = self.special;
+        if self.has_trait(Trait::FourEyes) {
+            // +1 PER while wearing eyewear/armor; -1 base PER when unarmored.
+            if self.equipped_armor.is_some() {
+                eff[1] = eff[1].saturating_add(1).min(10);
+            } else {
+                eff[1] = eff[1].saturating_sub(1).max(1);
+            }
+        }
+        if self.has_trait(Trait::SmallFrame) {
+            eff[5] = eff[5].saturating_add(1).min(10);
+        }
+        eff
+    }
+
+    pub fn has_trait(&self, tr: Trait) -> bool {
+        self.traits.contains(&tr)
+    }
+
+    /// Wild Wasteland easter-egg toast line for iconic Chapter 1 Mojave beats (`None` if trait not picked).
+    pub fn wild_wasteland_toast(&self, event_key: &str, is_zh: bool) -> Option<&'static str> {
+        if !self.has_trait(Trait::WildWasteland) {
+            return None;
+        }
+        match (event_key, is_zh) {
+            ("chargen", true) => Some("[狂野废土] 脑中响起诡异的泰勒明琴声……莫哈韦不太正常！"),
+            ("chargen", false) => Some("[Wild Wasteland] Eerie theremin chimes echo... the Mojave awaits!"),
+            ("goodsprings", true) => Some("[狂野废土] 远处的风滚草似乎正带着警惕打量你……"),
+            ("goodsprings", false) => Some("[Wild Wasteland] A suspicious tumbleweed rolls past Goodsprings..."),
+            ("campfire", true) => Some("[狂野废土] 篝火旁似乎藏着一口老旧的冰箱……"),
+            ("campfire", false) => Some("[Wild Wasteland] Somewhere nearby, an old refrigerator hums..."),
+            ("gunfight", true) => Some("[狂野废土] 荒野西部决斗口哨响彻古德斯普林斯！"),
+            ("gunfight", false) => Some("[Wild Wasteland] A phantom spaghetti-western whistle echoes down Main St!"),
+            ("victory", true) => Some("[狂野废土] 恭喜，信使！莫哈韦传奇才刚刚开始！"),
+            ("victory", false) => Some("[Wild Wasteland] Legend of the Mojave: Doc's brain surgery worked!"),
+            _ => None,
+        }
+    }
+
     pub fn max_weight(&self) -> f32 {
-        150.0
-            + (self.special[0] as f32) * 10.0
+        let eff = self.effective_special();
+        let small_frame_penalty = if self.has_trait(Trait::SmallFrame) {
+            15.0
+        } else {
+            0.0
+        };
+        (150.0
+            + (eff[0] as f32) * 10.0
             + (self.perk_count(Perk::StrongBack) as f32) * 50.0
+            - small_frame_penalty)
+            .max(50.0)
     }
 
     pub fn carry_weight(&self, esm: &EsmIndex) -> f32 {
@@ -925,13 +1048,31 @@ impl RpgState {
         armor_dt + (self.perk_count(Perk::Toughness) as f32) * 3.0
     }
 
-    /// Effective skill value (`0..=100`) combining SPECIAL base + Tag (+15) + spent Level-Up points.
+    /// Effective skill value (`0..=100`) combining effective SPECIAL + Tag (+15) + Trait modifiers + spent points.
     pub fn skill(&self, skill: Skill) -> u8 {
-        let base = compute_base_skill(self.special, skill) as u16;
+        let eff = self.effective_special();
+        let base = compute_base_skill(eff, skill) as i32;
         let idx = skill.index();
         let tag = if self.tag_skills[idx] { 15 } else { 0 };
-        let spent = self.skill_points_spent[idx] as u16;
-        (base + tag + spent).min(100) as u8
+        let spent = self.skill_points_spent[idx] as i32;
+        let trait_delta = if self.has_trait(Trait::GoodNatured) {
+            match skill {
+                Skill::Speech
+                | Skill::Medicine
+                | Skill::Repair
+                | Skill::Science
+                | Skill::Barter => 5,
+                Skill::Guns
+                | Skill::Explosives
+                | Skill::MeleeWeapons
+                | Skill::Unarmed
+                | Skill::EnergyWeapons => -5,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (base + tag + spent + trait_delta).clamp(0, 100) as u8
     }
 
     /// Snapshot of all 13 effective FNV skill values (`0..=100`).
@@ -949,7 +1090,7 @@ impl RpgState {
             return Some(self.skill(sk));
         }
         if (5..=11).contains(&av_index) {
-            return Some(self.special[(av_index - 5) as usize]);
+            return Some(self.effective_special()[(av_index - 5) as usize]);
         }
         None
     }
@@ -966,16 +1107,17 @@ impl RpgState {
         self.pending_skill_points > 0 || self.pending_perks > 0
     }
 
-    /// Recompute Max HP and Max AP from Endurance, Agility, Level, and Perks (Life Giver).
+    /// Recompute Max HP and Max AP from effective Endurance, Agility, Level, and Perks (Life Giver).
     pub fn recompute_derived_vitals(&mut self) {
+        let eff = self.effective_special();
         let old_max_hp = self.max_hp;
         let old_max_ap = self.max_ap;
         let lvl_bonus = self.level.saturating_sub(1) as f32;
         let new_max_hp = 95.0
-            + (self.special[2] as f32) * 5.0
+            + (eff[2] as f32) * 5.0
             + lvl_bonus * 15.0
             + (self.perk_count(Perk::LifeGiver) as f32) * 30.0;
-        let new_max_ap = 65.0 + (self.special[5] as f32) * 4.0 + lvl_bonus * 5.0;
+        let new_max_ap = 65.0 + (eff[5] as f32) * 4.0 + lvl_bonus * 5.0;
         self.max_hp = new_max_hp;
         self.max_ap = new_max_ap;
         if new_max_hp > old_max_hp {
@@ -992,10 +1134,38 @@ impl RpgState {
 
     /// Apply Vit-o-matic Vigor Tester character creation (40 S.P.E.C.I.A.L. points + 3 Tag Skills).
     pub fn apply_chargen(&mut self, special: [u8; 7], tag_skills: [bool; 13]) {
+        let name = self.courier_name.clone();
+        let traits = self.traits.clone();
+        self.apply_chargen_full(special, tag_skills, name, traits);
+    }
+
+    /// Apply complete 3-step Doc Mitchell opening ritual:
+    /// 40 S.P.E.C.I.A.L. + 3 Tag Skills + Courier Name + up to 2 classic FNV Traits.
+    pub fn apply_chargen_full(
+        &mut self,
+        special: [u8; 7],
+        tag_skills: [bool; 13],
+        courier_name: impl Into<String>,
+        traits: Vec<Trait>,
+    ) {
         for (dst, &v) in self.special.iter_mut().zip(special.iter()) {
             *dst = v.clamp(1, 10);
         }
         self.tag_skills = tag_skills;
+        let cleaned = courier_name.into();
+        let trimmed = cleaned.trim();
+        self.courier_name = if trimmed.is_empty() {
+            "Courier Six".to_string()
+        } else {
+            trimmed.chars().take(24).collect()
+        };
+        let mut deduped = Vec::with_capacity(2);
+        for t in traits {
+            if !deduped.contains(&t) && deduped.len() < 2 {
+                deduped.push(t);
+            }
+        }
+        self.traits = deduped;
         self.char_created = true;
         self.special_tuned_at_clinic = true;
         self.recompute_derived_vitals();
@@ -1055,14 +1225,56 @@ impl RpgState {
         30.0 + (self.skill(Skill::Medicine) as f32) * 0.6
     }
 
-    /// Skill-scaled weapon damage multiplier (`Guns` for firearms, `Melee Weapons`/`Unarmed` for melee).
+    /// Skill-scaled weapon damage multiplier (`Guns` for firearms, `Melee Weapons`/`Unarmed` for melee),
+    /// plus `Heavy Handed` `+20%` melee damage bonus.
     pub fn weapon_damage_multiplier(&self, is_melee: bool) -> f32 {
         let sk = if is_melee {
             self.skill(Skill::MeleeWeapons).max(self.skill(Skill::Unarmed))
         } else {
             self.skill(Skill::Guns)
         };
-        0.80 + (sk as f32 / 100.0) * 0.60
+        let base = 0.80 + (sk as f32 / 100.0) * 0.60;
+        if is_melee && self.has_trait(Trait::HeavyHanded) {
+            base * 1.20
+        } else {
+            base
+        }
+    }
+
+    /// Explosive damage multiplier (`Heavy Handed`: `+20%`).
+    pub fn explosive_damage_multiplier(&self) -> f32 {
+        if self.has_trait(Trait::HeavyHanded) {
+            1.20
+        } else {
+            1.0
+        }
+    }
+
+    /// Fire cooldown multiplier (`Trigger Discipline`: `-15%` fire rate -> `1 / 0.85` cooldown on firearms).
+    pub fn fire_cooldown_multiplier(&self, is_melee: bool) -> f32 {
+        if !is_melee && self.has_trait(Trait::TriggerDiscipline) {
+            1.0 / 0.85
+        } else {
+            1.0
+        }
+    }
+
+    /// Bonus percentage points to V.A.T.S. & firearm accuracy (`Trigger Discipline`: `+20%`).
+    pub fn vats_accuracy_bonus(&self, is_melee: bool) -> f32 {
+        if !is_melee && self.has_trait(Trait::TriggerDiscipline) {
+            20.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Adjust a critical / headshot multiplier (`Heavy Handed`: `-20%` crit bonus, e.g. `1.5 -> 1.3`, `2.0 -> 1.8`).
+    pub fn adjust_crit_multiplier(&self, base_mult: f32) -> f32 {
+        if self.has_trait(Trait::HeavyHanded) {
+            (base_mult - 0.20).max(1.0)
+        } else {
+            base_mult
+        }
     }
 
     /// Equip weapon/armor or consume an Aid item.
@@ -3368,6 +3580,10 @@ pub struct ActorRuntime {
     pub home_pos: Vec3,
     pub yaw_rad: f32,
     pub death_pitch: f32,
+    /// Seconds elapsed since this actor died (drives one-shot `.kf` / articulated death collapse).
+    pub death_anim_time: f32,
+    /// Brief hit-flinch reaction timer (`> 0.0` triggers `.kf` hit-flinch animation).
+    pub flinch_timer: f32,
     pub attack_cooldown: f32,
     pub strafe_dir: f32,
     pub hurt_flash: f32,
@@ -3435,11 +3651,13 @@ impl ActorRuntime {
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
                     yaw_rad,
-                    death_pitch: if is_dead {
+                    death_pitch: if is_dead && a.skin_rig.is_none() {
                         std::f32::consts::FRAC_PI_2
                     } else {
                         0.0
                     },
+                    death_anim_time: if is_dead { 1.5 } else { 0.0 },
+                    flinch_timer: 0.0,
                     attack_cooldown: 0.35 + ((idx % 5) as f32) * 0.22,
                     strafe_dir: if idx % 2 == 0 { 1.0 } else { -1.0 },
                     hurt_flash: 0.0,
@@ -3607,6 +3825,9 @@ pub fn step_actors_ai(
         if rt.hurt_flash > 0.0 {
             rt.hurt_flash = (rt.hurt_flash - dt * 3.0).max(0.0);
         }
+        if rt.flinch_timer > 0.0 {
+            rt.flinch_timer = (rt.flinch_timer - dt).max(0.0);
+        }
         if rt.attack_cooldown > 0.0 {
             rt.attack_cooldown = (rt.attack_cooldown - dt).max(0.0);
         }
@@ -3615,7 +3836,8 @@ pub fn step_actors_ai(
             continue;
         }
         if rt.state == ActorAiState::Dead {
-            if rt.death_pitch < std::f32::consts::FRAC_PI_2 {
+            rt.death_anim_time += dt;
+            if actor.skin_rig.is_none() && rt.death_pitch < std::f32::consts::FRAC_PI_2 {
                 rt.death_pitch = (rt.death_pitch + dt * 4.5).min(std::f32::consts::FRAC_PI_2);
                 rt.update_aabb(actor);
             }
@@ -3856,9 +4078,11 @@ pub fn step_actors_ai(
         let dmg = compute_damage(raw_dmg, tgt_actor.dt, false);
         tgt_rt.hp = (tgt_rt.hp - dmg).max(0.0);
         tgt_rt.hurt_flash = 1.0;
+        tgt_rt.flinch_timer = 0.30;
         if tgt_rt.hp <= 0.0 {
             tgt_rt.state = ActorAiState::Dead;
             tgt_rt.hostile = false;
+            tgt_rt.death_anim_time = 0.0;
             events
                 .npc_kills
                 .push((tgt_idx, tgt_actor.form_id, tgt_actor.name.clone()));
@@ -3893,6 +4117,7 @@ pub enum ShotOutcome {
     },
     Miss {
         end_point: Vec3,
+        hit_surface: bool,
     },
 }
 
@@ -3926,10 +4151,8 @@ pub fn fire_hitscan_shot_ex(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> ShotOutcome {
-    let wall_dist = scene
-        .collider
-        .raycast_distance(origin, dir, max_range)
-        .unwrap_or(max_range);
+    let wall_hit = scene.collider.raycast_distance(origin, dir, max_range);
+    let wall_dist = wall_hit.unwrap_or(max_range);
 
     let mut best_actor: Option<(usize, f32)> = None;
     for (idx, rt) in runtimes.iter().enumerate() {
@@ -3975,6 +4198,7 @@ pub fn fire_hitscan_shot_ex(
     let Some((actor_idx, hit_t)) = best_actor else {
         return ShotOutcome::Miss {
             end_point: origin.add(dir.scale(wall_dist.min(1800.0))),
+            hit_surface: wall_hit.is_some(),
         };
     };
     let actor = &scene.actors[actor_idx];
@@ -3985,11 +4209,22 @@ pub fn fire_hitscan_shot_ex(
     let head_z_thresh = rt.world_aabb.max.z - aabb_h * 0.28;
     let headshot = hit_point.z >= head_z_thresh;
 
-    let base_out = compute_damage(base_dmg, actor.dt, headshot);
-    let dmg = if sneak_crit { base_out * 2.0 } else { base_out };
+    let base_body = compute_damage(base_dmg, actor.dt, false);
+    let head_mult = if headshot {
+        rpg.adjust_crit_multiplier(2.0)
+    } else {
+        1.0
+    };
+    let sneak_mult = if sneak_crit {
+        rpg.adjust_crit_multiplier(2.0)
+    } else {
+        1.0
+    };
+    let dmg = base_body * head_mult * sneak_mult;
     rt.hp = (rt.hp - dmg).max(0.0);
     rt.hostile = true;
     rt.hurt_flash = 1.0;
+    rt.flinch_timer = 0.34;
 
     let mut killed = false;
     let mut xp_awarded = 0;
@@ -3999,6 +4234,7 @@ pub fn fire_hitscan_shot_ex(
     if rt.hp <= 0.0 {
         rt.state = ActorAiState::Dead;
         rt.hostile = false;
+        rt.death_anim_time = 0.0;
         killed = true;
         rpg.dead_actors.insert(actor.form_id);
         xp_awarded = 25;
@@ -4519,5 +4755,93 @@ mod tests {
         assert_eq!(q.guided_stage, GUIDED_STAGE_CH1_COMPLETE);
         assert!(q.gunfight_victory);
         assert_eq!(q.caps, caps0 + 150);
+    }
+
+    #[test]
+    fn all_six_classic_fnv_traits_apply_real_mechanical_tradeoffs() {
+        let mut base = RpgState::default();
+        let tags = [false; 13];
+        base.apply_chargen_full([5, 5, 5, 5, 5, 5, 5], tags, "Courier Six", vec![]);
+
+        // 1. Wild Wasteland: unlocks Mojave easter-egg toasts
+        assert!(base.wild_wasteland_toast("chargen", false).is_none());
+        let mut ww = base.clone();
+        ww.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Vegas Ghost",
+            vec![Trait::WildWasteland],
+        );
+        assert_eq!(ww.courier_name, "Vegas Ghost");
+        assert!(ww.wild_wasteland_toast("chargen", false).is_some());
+        assert!(ww.wild_wasteland_toast("gunfight", true).is_some());
+
+        // 2. Trigger Discipline: +20% firearm VATS accuracy, -15% firearm fire rate
+        let mut td = base.clone();
+        td.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Courier Six",
+            vec![Trait::TriggerDiscipline],
+        );
+        assert!((td.vats_accuracy_bonus(false) - 20.0).abs() < 1e-4);
+        assert_eq!(td.vats_accuracy_bonus(true), 0.0);
+        assert!((td.fire_cooldown_multiplier(false) - (1.0 / 0.85)).abs() < 1e-4);
+        assert_eq!(td.fire_cooldown_multiplier(true), 1.0);
+
+        // 3. Four Eyes: +1 PER while wearing eyewear/armor, -1 base PER unequipped
+        let mut fe = base.clone();
+        fe.equipped_armor = None;
+        fe.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Courier Six",
+            vec![Trait::FourEyes],
+        );
+        assert_eq!(fe.effective_special()[1], 4);
+        fe.equipped_armor = Some(0x0012_3456);
+        assert_eq!(fe.effective_special()[1], 6);
+
+        // 4. Good Natured: +5 Speech/Med/Rep/Sci/Barter, -5 Guns/Expl/Melee/Unarmed/Energy
+        let mut gn = base.clone();
+        gn.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Courier Six",
+            vec![Trait::GoodNatured],
+        );
+        assert_eq!(gn.skill(Skill::Speech), base.skill(Skill::Speech) + 5);
+        assert_eq!(gn.skill(Skill::Medicine), base.skill(Skill::Medicine) + 5);
+        assert_eq!(gn.skill(Skill::Barter), base.skill(Skill::Barter) + 5);
+        assert_eq!(gn.skill(Skill::Guns), base.skill(Skill::Guns) - 5);
+        assert_eq!(gn.skill(Skill::Explosives), base.skill(Skill::Explosives) - 5);
+
+        // 5. Heavy Handed: +20% melee/explosive damage, -20% crit bonus
+        let mut hh = base.clone();
+        hh.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Courier Six",
+            vec![Trait::HeavyHanded],
+        );
+        assert!(
+            (hh.weapon_damage_multiplier(true) - base.weapon_damage_multiplier(true) * 1.20).abs()
+                < 1e-4
+        );
+        assert!((hh.explosive_damage_multiplier() - 1.20).abs() < 1e-4);
+        assert!((hh.adjust_crit_multiplier(1.5) - 1.3).abs() < 1e-4);
+        assert!((hh.adjust_crit_multiplier(2.0) - 1.8).abs() < 1e-4);
+
+        // 6. Small Frame: +1 AGI (and +4 Max AP), -15 max carry weight
+        let mut sf = base.clone();
+        sf.apply_chargen_full(
+            [5, 5, 5, 5, 5, 5, 5],
+            tags,
+            "Courier Six",
+            vec![Trait::SmallFrame],
+        );
+        assert_eq!(sf.effective_special()[5], 6);
+        assert!((sf.max_ap - (base.max_ap + 4.0)).abs() < 1e-3);
+        assert!((sf.max_weight() - (base.max_weight() - 15.0)).abs() < 1e-3);
     }
 }

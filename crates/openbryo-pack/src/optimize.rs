@@ -44,8 +44,8 @@ pub struct OptimizeStats {
 /// - Re-batch static geometry into larger spatial buckets (`4096u` architecture/terrain, `2048u` props)
 /// - Weld duplicate vertices on all static batches
 /// - Apply safe UV- & silhouette-preserving QEM decimation ONLY to exterior non-terrain static
-///   `Opaque`/`AlphaTest` batches (interiors, terrain heightfields, actors, doors, and world items
-///   remain crisp and untouched!)
+///   `Opaque` batches (foliage/plant/fence `AlphaTest` cutouts, interiors, terrain heightfields,
+///   actors, doors, and world items remain crisp and untouched!)
 pub fn optimize_scene(scene: &mut Scene, cfg: OptimizeConfig) -> OptimizeStats {
     let before_dc = scene.stats.draw_calls;
     let before_tris = scene.stats.total_triangles;
@@ -222,12 +222,15 @@ fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> 
 }
 
 fn optimize_batch(batch: &mut MeshBatch, is_interior: bool, lod_ratio: f32) {
+    // Foliage-safe QEM: ONLY decimate exterior non-terrain static `Opaque` rock/architecture/clutter
+    // batches! Skip `AlphaMode::AlphaTest(_)` cutouts so desert yucca plants, Joshua trees, scrub,
+    // and wire fences retain 100% lush leaves & silhouette cards.
     let can_decimate = !is_interior
         && lod_ratio < 0.995
         && batch.layer == 0
-        && matches!(batch.alpha_mode, AlphaMode::Opaque | AlphaMode::AlphaTest(_));
+        && matches!(batch.alpha_mode, AlphaMode::Opaque);
 
-    // 1. Weld duplicate vertices (smooth-normal weld on exterior static Opaque/AlphaTest meshes
+    // 1. Weld duplicate vertices (smooth-normal weld on exterior static Opaque meshes
     //    keeps >=50° sharp architectural corners split while unifying curved rock/prop manifolds).
     if can_decimate {
         weld_batch_vertices_smooth(batch);
@@ -235,7 +238,7 @@ fn optimize_batch(batch: &mut MeshBatch, is_interior: bool, lod_ratio: f32) {
         weld_batch_vertices(batch);
     }
 
-    // 2. Apply QEM decimation ONLY to exterior non-terrain static Opaque/AlphaTest batches.
+    // 2. Apply QEM decimation ONLY to exterior non-terrain static Opaque batches.
     // Terrain base has `layer == -1` and terrain splats have `AlphaMode::TerrainSplat`; keep them exact!
     if !can_decimate {
         return;
@@ -1094,5 +1097,31 @@ mod tests {
         let merged = rebatch_static(vec![b1, b2], false);
         assert_eq!(merged.len(), 1, "two batches inside same 4096u bucket should merge into 1 DC");
         assert_eq!(merged[0].indices.len() / 3, 16);
+    }
+
+    #[test]
+    fn qem_skips_alpha_test_foliage_while_decimating_opaque_rock() {
+        let mut foliage = make_bumpy_grid(12); // 288 tris
+        foliage.alpha_mode = AlphaMode::AlphaTest(128);
+        foliage.double_sided = true;
+        foliage.texture_path = Some("textures\\landscape\\trees\\nvyucca01.dds".into());
+        let foliage_orig_tris = foliage.indices.len() / 3;
+
+        let mut rock = make_bumpy_grid(12); // 288 tris
+        rock.alpha_mode = AlphaMode::Opaque;
+        let rock_orig_tris = rock.indices.len() / 3;
+
+        optimize_batch(&mut foliage, false, 0.65);
+        optimize_batch(&mut rock, false, 0.65);
+
+        assert_eq!(
+            foliage.indices.len() / 3,
+            foliage_orig_tris,
+            "AlphaTest foliage must keep 100% of its triangles through optimize_batch"
+        );
+        assert!(
+            rock.indices.len() / 3 < rock_orig_tris,
+            "Opaque rock batch should still decimate cleanly via QEM"
+        );
     }
 }
