@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::rpg::{InventoryItem, QuestProgress, RpgState, GUIDED_STAGE_TALK_DOC};
+use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, GUIDED_STAGE_TALK_DOC};
 
 pub const SAVE_FORMAT_VERSION: u32 = 2;
 
@@ -29,6 +29,13 @@ pub struct SaveData {
     pub xp_next: u32,
     pub caps: u32,
     pub special: [u8; 7],
+    pub tag_skills: [bool; 13],
+    pub skill_points_spent: [u8; 13],
+    pub perks: Vec<u8>,
+    pub pending_skill_points: u32,
+    pub pending_perks: u32,
+    pub char_created: bool,
+    pub passed_skill_checks: Vec<u32>,
     pub inventory: Vec<(u32, u32)>,
     pub equipped_weapon: Option<u32>,
     pub weapon_holstered: bool,
@@ -115,6 +122,10 @@ impl SaveData {
             .collect();
         script_locals.sort_unstable_by_key(|(o, idx, _)| (*o, *idx));
 
+        let mut passed_skill_checks: Vec<u32> = rpg.passed_skill_checks.iter().copied().collect();
+        passed_skill_checks.sort_unstable();
+        let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
+
         Self {
             version: SAVE_FORMAT_VERSION,
             cell_spec: cell_spec.to_string(),
@@ -133,6 +144,13 @@ impl SaveData {
             xp_next: rpg.xp_next,
             caps: rpg.caps,
             special: rpg.special,
+            tag_skills: rpg.tag_skills,
+            skill_points_spent: rpg.skill_points_spent,
+            perks,
+            pending_skill_points: rpg.pending_skill_points,
+            pending_perks: rpg.pending_perks,
+            char_created: rpg.char_created,
+            passed_skill_checks,
             inventory: rpg.inventory.iter().map(|i| (i.form_id, i.count)).collect(),
             equipped_weapon: rpg.equipped_weapon,
             weapon_holstered: rpg.weapon_holstered,
@@ -211,6 +229,17 @@ impl SaveData {
             xp_next: self.xp_next.max(100),
             caps: self.caps,
             special: self.special,
+            tag_skills: self.tag_skills,
+            skill_points_spent: self.skill_points_spent,
+            perks: self.perks.iter().filter_map(|&id| Perk::from_id(id)).collect(),
+            pending_skill_points: self.pending_skill_points,
+            pending_perks: self.pending_perks,
+            char_created: self.char_created,
+            passed_skill_checks: self
+                .passed_skill_checks
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>(),
             inventory: self
                 .inventory
                 .iter()
@@ -295,7 +324,36 @@ impl SaveData {
             }
             out.push_str(&v.to_string());
         }
-        out.push_str("],\n");
+        out.push_str("],\n  \"tag_skills\": [");
+        for (i, &b) in self.tag_skills.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(if b { "true" } else { "false" });
+        }
+        out.push_str("],\n  \"skill_points_spent\": [");
+        for (i, &v) in self.skill_points_spent.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&v.to_string());
+        }
+        out.push_str("],\n  \"perks\": [");
+        for (i, &v) in self.perks.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&v.to_string());
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "],\n  \"pending_skill_points\": {},\n  \"pending_perks\": {},\n  \"char_created\": {},\n",
+                self.pending_skill_points, self.pending_perks, self.char_created,
+            ),
+        );
+        write_u32_list(&mut out, "passed_skill_checks", &self.passed_skill_checks);
+        out.push_str(",\n");
 
         out.push_str("  \"equipped_weapon\": ");
         match self.equipped_weapon {
@@ -438,6 +496,38 @@ impl SaveData {
             }
         }
 
+        let mut tag_skills = [false; 13];
+        if let Some(JsonVal::Array(a)) = map.get("tag_skills") {
+            for (i, slot) in tag_skills.iter_mut().enumerate() {
+                if let Some(b) = a.get(i).and_then(JsonVal::as_bool) {
+                    *slot = b;
+                }
+            }
+        } else {
+            // Backward-compatible defaults for older saves without tag_skills
+            tag_skills[3] = true; // Guns
+            tag_skills[5] = true; // Medicine
+            tag_skills[10] = true; // Speech
+        }
+
+        let mut skill_points_spent = [0u8; 13];
+        if let Some(JsonVal::Array(a)) = map.get("skill_points_spent") {
+            for (i, slot) in skill_points_spent.iter_mut().enumerate() {
+                if let Some(v) = a.get(i).and_then(JsonVal::as_f64) {
+                    *slot = v.clamp(0.0, 100.0) as u8;
+                }
+            }
+        }
+
+        let mut perks = Vec::new();
+        if let Some(JsonVal::Array(a)) = map.get("perks") {
+            for item in a {
+                if let Some(v) = item.as_f64() {
+                    perks.push(v.clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+
         let parse_pairs = |k: &str| -> Vec<(u32, u32)> {
             let mut out = Vec::new();
             if let Some(JsonVal::Array(arr)) = map.get(k) {
@@ -558,6 +648,13 @@ impl SaveData {
             xp_next: get_u32("xp_next", 200),
             caps: get_u32("caps", 50),
             special,
+            tag_skills,
+            skill_points_spent,
+            perks,
+            pending_skill_points: get_u32("pending_skill_points", 0),
+            pending_perks: get_u32("pending_perks", 0),
+            char_created: get_bool("char_created", false),
+            passed_skill_checks: parse_u32s("passed_skill_checks"),
             inventory: parse_pairs("inventory"),
             equipped_weapon: get_opt_u32("equipped_weapon"),
             weapon_holstered: get_bool("weapon_holstered", false),
@@ -923,6 +1020,13 @@ mod tests {
         rpg.unlocked_refs.insert(0x0010_873f);
         rpg.disabled_refs.insert(0x0011_8354);
         rpg.script_locals.insert((0x0010_4eae, 4), 1.0);
+        rpg.tag_skills[crate::rpg::Skill::Explosives.index()] = true;
+        rpg.skill_points_spent[crate::rpg::Skill::Speech.index()] = 12;
+        rpg.perks.push(Perk::Toughness);
+        rpg.pending_skill_points = 5;
+        rpg.pending_perks = 1;
+        rpg.char_created = true;
+        rpg.passed_skill_checks.insert(0x0010_4c4b);
 
         let saved = SaveData::from_runtime(
             "GSDocMitchellHouse",
@@ -956,6 +1060,13 @@ mod tests {
         assert_eq!(loaded.unlocked_refs, vec![0x0010_873f]);
         assert_eq!(loaded.disabled_refs, vec![0x0011_8354]);
         assert_eq!(loaded.script_locals, vec![(0x0010_4eae, 4, 1.0)]);
+        assert!(loaded.tag_skills[crate::rpg::Skill::Explosives.index()]);
+        assert_eq!(loaded.skill_points_spent[crate::rpg::Skill::Speech.index()], 12);
+        assert_eq!(loaded.perks, vec![Perk::Toughness.id()]);
+        assert_eq!(loaded.pending_skill_points, 5);
+        assert_eq!(loaded.pending_perks, 1);
+        assert!(loaded.char_created);
+        assert_eq!(loaded.passed_skill_checks, vec![0x0010_4c4b]);
         assert!((loaded.pos[0] - 1234.5).abs() < 1e-2);
         assert!((loaded.hp - 92.5).abs() < 1e-2);
     }

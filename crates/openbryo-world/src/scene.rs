@@ -160,6 +160,26 @@ pub struct ContainerInstance {
     pub lock: Option<LockData>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ActivatorInstance {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub pos: Vec3,
+    pub aabb: Aabb,
+}
+
+impl ActivatorInstance {
+    pub fn is_vigor_tester(&self) -> bool {
+        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
+        low.contains("vigortester")
+            || low.contains("vigor tester")
+            || low.contains("vit-o-matic")
+            || low.contains("vitomatic")
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CameraSpawn {
     /// Eye-level position (feet = `pos.z - PLAYER_STAND_EYE` in Walk mode).
@@ -295,6 +315,7 @@ pub struct Scene {
     pub actors: Vec<ActorInstance>,
     pub world_items: Vec<WorldItemInstance>,
     pub containers: Vec<ContainerInstance>,
+    pub activators: Vec<ActivatorInstance>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -497,6 +518,7 @@ fn load_interior_scene(
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
+    let mut activators: Vec<ActivatorInstance> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
@@ -525,6 +547,9 @@ fn load_interior_scene(
             }
             if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
                 containers.push(cont);
+            }
+            if let Some(acti) = try_build_activator(esm, refr, aabb) {
+                activators.push(acti);
             }
         } else if refr.xtel.is_some() {
             // Even if door NIF failed, keep a fallback interact AABB around the door position.
@@ -671,6 +696,7 @@ fn load_interior_scene(
         actors,
         world_items,
         containers,
+        activators,
         water,
         collider,
         default_camera,
@@ -778,6 +804,7 @@ fn load_exterior_scene(
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
+    let mut activators: Vec<ActivatorInstance> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -809,6 +836,9 @@ fn load_exterior_scene(
             }
             if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
                 containers.push(cont);
+            }
+            if let Some(acti) = try_build_activator(esm, refr, aabb) {
+                activators.push(acti);
             }
             let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
             if p.x >= center_min_x
@@ -893,6 +923,7 @@ fn load_exterior_scene(
         actors,
         world_items,
         containers,
+        activators,
         water,
         collider,
         default_camera,
@@ -1204,6 +1235,34 @@ pub(crate) fn try_build_container(
         open_sound_path,
         initial_items,
         lock: refr.lock,
+    })
+}
+
+pub(crate) fn try_build_activator(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    aabb: Aabb,
+) -> Option<ActivatorInstance> {
+    let base = esm.base_objects.get(&refr.base_id)?;
+    if &base.sig != b"ACTI" {
+        return None;
+    }
+    let name = base.full_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let low = format!("{} {}", base.edid, name).to_ascii_lowercase();
+    // Skip invisible script triggers (e.g. VigorTesterTrigger / CouchTrigger)
+    if low.contains("trigger") {
+        return None;
+    }
+    Some(ActivatorInstance {
+        form_id: refr.form_id,
+        base_id: refr.base_id,
+        edid: base.edid.clone(),
+        name: name.to_string(),
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        aabb,
     })
 }
 

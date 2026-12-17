@@ -24,6 +24,7 @@ use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
 
+use crate::font::FontConfig;
 use crate::gl::*;
 use crate::hud::{HudRenderer, HudState, UiOverlay};
 use crate::shader::{BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS};
@@ -482,12 +483,16 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gl: Gl) -> Result<Self, String> {
+        Self::new_with_font(gl, &FontConfig::default())
+    }
+
+    pub fn new_with_font(gl: Gl, font_cfg: &FontConfig) -> Result<Self, String> {
         let world_opaque = WorldProgram::build(&gl, false)?;
         let world_alpha = WorldProgram::build(&gl, true)?;
         let sky_prog = SkyProgram::build(&gl)?;
         let water_prog = WaterProgram::build(&gl)?;
         let blit_prog = BlitProgram::build(&gl)?;
-        let hud = HudRenderer::new(&gl)?;
+        let hud = HudRenderer::new_with_font(&gl, font_cfg)?;
 
         let mut empty_vao = 0;
         unsafe {
@@ -543,6 +548,14 @@ impl Renderer {
             self.gl.info_string(GL_RENDERER),
             self.gl.info_string(GL_VERSION),
         )
+    }
+
+    pub fn hud_font_name(&self) -> &str {
+        self.hud.font_name()
+    }
+
+    pub fn hud_uses_ttf(&self) -> bool {
+        self.hud.is_ttf()
     }
 
     /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
@@ -917,7 +930,7 @@ impl Renderer {
     }
 
     /// Render a single crisp Fallout loading splash frame immediately before blocking on cell load.
-    pub fn render_loading_screen(&self, width: i32, height: i32, message: &str) {
+    pub fn render_loading_screen(&mut self, width: i32, height: i32, message: &str) {
         let w = width.max(1);
         let h = height.max(1);
         unsafe {
@@ -1730,6 +1743,8 @@ impl Renderer {
                 params.hud.map(|h| &h.overlay),
                 Some(
                     UiOverlay::Dialogue(_)
+                        | UiOverlay::CharGen(_)
+                        | UiOverlay::LevelUp(_)
                         | UiOverlay::PipBoy(_)
                         | UiOverlay::Loot(_)
                         | UiOverlay::Barter(_)

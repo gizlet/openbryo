@@ -23,6 +23,7 @@ use crate::obcell::write_scene_file;
 use crate::obidx::write_esm_index_file;
 use crate::obmsh::{write_mesh_pack, PackedMesh};
 use crate::obtex::write_texture_pack;
+use crate::obvox::{make_voice_pack_key, write_voice_pack, VoiceFormat};
 use crate::optimize::{optimize_scene, OptimizeConfig};
 use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
 
@@ -148,6 +149,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut needed_sfx: HashSet<String> = HashSet::new();
     let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
     let mut needed_kf_paths: HashSet<String> = HashSet::new();
+    let mut packed_speakers: HashSet<(u32, bool)> = HashSet::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
 
     for spec in &cfg.cells {
@@ -175,6 +177,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             &mut needed_sfx,
             &mut needed_weapon_ids,
             &mut needed_kf_paths,
+            &mut packed_speakers,
         );
 
         let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
@@ -274,6 +277,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let anim_count = packed_anims.len();
     let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
+    // 3c. Selectively pack matched Chapter 1 NPC voice-acting clips into `voices.obvox`.
+    let (voice_count, voices_bytes) =
+        pack_scene_voices(&vfs, &esm, &packed_speakers, &pack_dir.join("voices.obvox"))?;
+
     // 4. Parallel-decode DDS & encode full mip-chained ETC2 RGB8 / RGBA8 EAC textures.
     let t_tex = Instant::now();
     let mut tex_paths: Vec<String> = needed_textures.into_iter().collect();
@@ -368,13 +375,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         write_texture_pack(pack_dir.join("textures.obtex"), encoded_entries)? as u64;
     let textures_secs = t_tex.elapsed().as_secs_f64();
 
-    // 5. Copy/hardlink runtime audio and optional hybrid fallback files.
+    // 5. Copy/hardlink runtime audio (ambient + Mojave Music Radio) and optional hybrid fallback files.
     copy_ambient_music(&cfg.input, &cfg.output)?;
+    let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output)?;
 
     let mut sfx_extracted = 0usize;
     match cfg.mode {
         PackMode::Standalone => {
-            // Add standard UI/footstep/combat/weapon SFX used by openbryo-app.
+            // Add standard UI/Pip-Boy/V.A.T.S./Level-Up/footstep/combat/weapon SFX used by openbryo-app.
             for sfx_spec in [
                 "sound\\fx\\drs\\drs_woodlight_01_open.wav",
                 "sound\\fx\\fst\\wood\\run\\left\\fst_wood_run_01.wav",
@@ -387,6 +395,30 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 "sound\\fx\\ui\\lockpicking\\",
                 "sound\\fx\\ui\\items\\bottlecaps\\",
                 "sound\\fx\\phy\\impact\\flesh\\",
+                // Iconic Pip-Boy, UI, V.A.T.S., Level-Up, Quest, Stimpak, Radio SFX:
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_access_up.wav",
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_access_down.wav",
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_tab.wav",
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_select.wav",
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_highlight.wav",
+                "sound\\fx\\ui\\pipboy\\ui_pipboy_tuner.wav",
+                "sound\\fx\\ui\\pipboy\\static\\ui_static_c_01.wav",
+                "sound\\fx\\ui\\menu\\ui_menu_ok.wav",
+                "sound\\fx\\ui\\menu\\ui_menu_cancel.wav",
+                "sound\\fx\\ui\\menu\\ui_menu_prevnext.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_enter.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_exit.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_move.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_selecttarget.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_selecttargetpart.wav",
+                "sound\\fx\\ui\\vats\\ui_vats_cancel.wav",
+                "sound\\fx\\ui\\ui_levelup.wav",
+                "sound\\fx\\ui\\popup\\ui_popup_experienceup.wav",
+                "sound\\fx\\ui\\popup\\ui_popup_questcomplete.wav",
+                "sound\\fx\\ui\\popup\\ui_popup_questupdate.wav",
+                "sound\\fx\\npc\\human\\using\\stimpak\\npc_human_using_stimpak.wav",
+                "sound\\fx\\obj\\obj_radioknobturn_on.wav",
+                "sound\\fx\\obj\\obj_radioknobturn_off.wav",
             ] {
                 add_sound_path(&vfs, sfx_spec, &mut needed_sfx);
             }
@@ -448,9 +480,12 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         textures_bytes,
         meshes_bytes,
         anims_bytes,
+        voices_bytes,
         texture_count,
         mesh_count,
         anim_count,
+        voice_count,
+        radio_count,
         raw_input_bytes,
         packed_output_bytes: 0,
         cells: packed_cells,
@@ -541,6 +576,7 @@ fn collect_scene_assets(
     sfx: &mut HashSet<String>,
     weapon_ids: &mut HashSet<u32>,
     kf_paths: &mut HashSet<String>,
+    speakers: &mut HashSet<(u32, bool)>,
 ) {
     for b in &scene.batches {
         if let Some(p) = &b.texture_path {
@@ -548,6 +584,7 @@ fn collect_scene_assets(
         }
     }
     for a in &scene.actors {
+        speakers.insert((a.base_id, a.is_creature));
         if let Some(rig) = &a.skin_rig {
             for kind in [ActorAnimKind::Idle, ActorAnimKind::Walk, ActorAnimKind::Attack] {
                 for cand in
@@ -690,6 +727,249 @@ fn copy_ambient_music(input_dir: &Path, output_dir: &Path) -> Result<()> {
         hardlink_or_copy(&src, &dest)?;
     }
     Ok(())
+}
+
+/// Copy 3 iconic Mojave Music Radio `_mono.mp3` tracks (~6.8 MiB total) for Pip-Boy Radio playback.
+fn copy_mojave_radio_tracks(input_dir: &Path, output_dir: &Path) -> Result<usize> {
+    let preferred = [
+        "Sound/songs/radionv/MUS_Big_Iron_mono.mp3",
+        "Sound/songs/radionv/MUS_Jingle_Jangle_Jingle_mono.mp3",
+        "Sound/songs/radionv/MUS_Heartaches_by_the_Number_mono.mp3",
+        "Sound/songs/radionv/MUS_Lone_Star_mono.mp3",
+        "Sound/songs/radionv/MUS_Aint_That_A_Kick_In_the_Head_mono.mp3",
+    ];
+    let mut copied = 0usize;
+    for rel in preferred {
+        if copied >= 3 {
+            break;
+        }
+        if let Some(src) = find_case_insensitive_file(input_dir, rel) {
+            let dest = output_dir.join(rel);
+            hardlink_or_copy(&src, &dest)?;
+            copied += 1;
+        }
+    }
+    if copied == 0 {
+        // Fallback: first 3 mono/any mp3 files in Sound/songs/radionv/
+        if let Some(dir) = find_case_insensitive_dir(input_dir, "Sound/songs/radionv") {
+            let mut candidates: Vec<PathBuf> = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("mp3"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            candidates.sort();
+            for src in candidates.into_iter().take(3) {
+                if let Some(fname) = src.file_name() {
+                    let dest = output_dir.join("Sound/songs/radionv").join(fname);
+                    hardlink_or_copy(&src, &dest)?;
+                    copied += 1;
+                }
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn find_case_insensitive_dir(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let direct = cur.join(seg);
+        if direct.is_dir() {
+            cur = direct;
+            continue;
+        }
+        let found = fs::read_dir(&cur)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case(seg))
+                        .unwrap_or(false)
+            })?;
+        cur = found;
+    }
+    Some(cur)
+}
+
+fn find_case_insensitive_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let direct = root.join(rel);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let (fname, dirs) = parts.split_last()?;
+    let dir = if dirs.is_empty() {
+        root.to_path_buf()
+    } else {
+        find_case_insensitive_dir(root, &dirs.join("/"))?
+    };
+    fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case(fname))
+                    .unwrap_or(false)
+        })
+}
+
+/// Selectively pack matched voice-acting clips for NPCs present in the packed cells into `voices.obvox`.
+/// Prioritizes Goodsprings/Chapter 1 quests & greetings first and caps total voice payload at 26 MiB
+/// so `--mode standalone` stays lean (`< 165 MiB`).
+fn pack_scene_voices(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    packed_speakers: &HashSet<(u32, bool)>,
+    out_path: &Path,
+) -> Result<(usize, u64)> {
+    const VOICE_BUDGET_BYTES: usize = 26 * 1024 * 1024;
+    let dialogue = esm.dialogue();
+
+    // Resolve voice types for all packed speakers.
+    let mut speaker_vts: Vec<(u32, String)> = Vec::new();
+    let mut vt_set: HashSet<String> = HashSet::new();
+    for &(base_id, is_creature) in packed_speakers {
+        if let Some(vt) = esm.resolve_actor_voice_type(base_id, is_creature) {
+            let vt_low = vt.to_ascii_lowercase();
+            vt_set.insert(vt_low.clone());
+            speaker_vts.push((base_id, vt_low));
+        }
+    }
+    if vt_set.is_empty() {
+        let bytes = write_voice_pack(out_path, Vec::new())? as u64;
+        return Ok((0, bytes));
+    }
+
+    // Build single-pass O(1) voice lookup map across Fallout - Voices*.bsa for active voice types.
+    let voice_map = vfs.build_voice_lookup_map(&vt_set);
+    if voice_map.is_empty() {
+        let bytes = write_voice_pack(out_path, Vec::new())? as u64;
+        return Ok((0, bytes));
+    }
+
+    // Collect candidate `(priority, pack_key, vfs_path)` tuples.
+    // Priority 0: Goodsprings quests (`VCG*`, `VFreeformG*`, `VGS*`, `GS*`) & `GREETING`
+    // Priority 1: Other conversation (`dialogue_type == 0`) lines for packed speakers
+    let mut candidates: Vec<(u8, String, String)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for (base_id, vt_low) in &speaker_vts {
+        let Some(info_indices) = dialogue.speaker_infos.get(base_id) else {
+            continue;
+        };
+        for &idx in info_indices {
+            let info = &dialogue.infos[idx];
+            let Some(topic) = dialogue.topics.get(&info.dial_id) else {
+                continue;
+            };
+            let is_greeting = topic.edid.eq_ignore_ascii_case("GREETING");
+            if topic.dialogue_type != 0 && !is_greeting {
+                continue;
+            }
+            let quest_edid_low = esm
+                .quests
+                .get(&info.quest_id)
+                .map(|q| q.edid.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_ch1_quest = quest_edid_low.starts_with("vcg0")
+                || quest_edid_low.starts_with("vfreeformg")
+                || quest_edid_low.starts_with("vgs")
+                || quest_edid_low.starts_with("gs")
+                || quest_edid_low.contains("goodsprings");
+            let prio = if is_ch1_quest || is_greeting {
+                0
+            } else if vt_low == "maleuniquedocmitchell" {
+                0
+            } else {
+                1
+            };
+
+            let resp_count = info.responses.len().max(1);
+            for r_idx in 0..resp_count {
+                let rnum = info
+                    .response_numbers
+                    .get(r_idx)
+                    .copied()
+                    .filter(|&n| n > 0)
+                    .unwrap_or((r_idx + 1) as u8);
+                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
+                    if seen_keys.insert(key.clone()) {
+                        candidates.push((prio, key, vfs_path.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Also sweep Chapter 1 quests (`VCG01`, `VCG02`, `VFreeformGoodsprings`) for shared/untagged INFOs
+    // matching any packed speaker's voice type (e.g., Doc Mitchell intro lines without GetIsID CTDA).
+    for info in &dialogue.infos {
+        let Some(q) = esm.quests.get(&info.quest_id) else {
+            continue;
+        };
+        let qlow = q.edid.to_ascii_lowercase();
+        if !(qlow.starts_with("vcg01")
+            || qlow.starts_with("vcg02")
+            || qlow.starts_with("vfreeformgoodsprings")
+            || qlow.starts_with("vgs"))
+        {
+            continue;
+        }
+        let resp_count = info.responses.len().max(1);
+        for vt_low in &vt_set {
+            for r_idx in 0..resp_count {
+                let rnum = info
+                    .response_numbers
+                    .get(r_idx)
+                    .copied()
+                    .filter(|&n| n > 0)
+                    .unwrap_or((r_idx + 1) as u8);
+                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
+                    if seen_keys.insert(key.clone()) {
+                        candidates.push((0, key, vfs_path.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut entries: Vec<(String, VoiceFormat, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0usize;
+    for (_prio, key, vfs_path) in candidates {
+        if let Ok(raw) = vfs.read(&vfs_path) {
+            if total_bytes + raw.len() > VOICE_BUDGET_BYTES && !entries.is_empty() {
+                continue;
+            }
+            total_bytes += raw.len();
+            let fmt = VoiceFormat::from_path(&vfs_path);
+            entries.push((key, fmt, raw));
+        }
+    }
+
+    let count = entries.len();
+    let written = write_voice_pack(out_path, entries)? as u64;
+    Ok((count, written))
 }
 
 fn hardlink_or_copy(src: &Path, dest: &Path) -> Result<()> {

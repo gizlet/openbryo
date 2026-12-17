@@ -1,0 +1,331 @@
+//! O(1) indexed voice-acting audio archive (`voices.obvox`).
+//!
+//! File layout (little-endian):
+//! - Header (24 bytes):
+//!   - `magic: [u8; 8]` = `b"OBVOX01\0"`
+//!   - `version: u32`
+//!   - `entry_count: u32`
+//!   - `table_offset: u64`
+//! - Payload region: contiguous raw encoded voice payloads (8-byte aligned, typically Ogg Vorbis)
+//! - Sorted directory table at `table_offset`:
+//!   - `key: str` (`"{voice_type_lower}:{info_id:08x}:{response_num}"`)
+//!   - `offset: u64`
+//!   - `byte_len: u32`
+//!   - `format: u8` (`0 = OggVorbis`, `1 = Wav`, `2 = Mp3`)
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use openbryo_formats::{FormatError, Result};
+
+use crate::binio::{BinReader, BinWriter};
+use crate::PACK_SCHEMA_VERSION;
+
+const OBVOX_MAGIC: &[u8; 8] = b"OBVOX01\0";
+const HEADER_SIZE: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VoiceFormat {
+    OggVorbis = 0,
+    Wav = 1,
+    Mp3 = 2,
+}
+
+impl VoiceFormat {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::OggVorbis),
+            1 => Some(Self::Wav),
+            2 => Some(Self::Mp3),
+            _ => None,
+        }
+    }
+
+    pub fn from_path(path: &str) -> Self {
+        let low = path.to_ascii_lowercase();
+        if low.ends_with(".wav") {
+            Self::Wav
+        } else if low.ends_with(".mp3") {
+            Self::Mp3
+        } else {
+            Self::OggVorbis
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceEntryMeta {
+    pub offset: u64,
+    pub byte_len: u32,
+    pub format: VoiceFormat,
+}
+
+/// Build the canonical lookup key stored in `voices.obvox`.
+pub fn make_voice_pack_key(voice_type: &str, info_id: u32, response_num: u8) -> String {
+    format!(
+        "{}:{:08x}:{}",
+        voice_type.trim().to_ascii_lowercase(),
+        info_id,
+        response_num.max(1)
+    )
+}
+
+/// Write a collection of `(canonical_key, VoiceFormat, raw_audio_bytes)` into `voices.obvox`.
+/// Returns total written file bytes.
+pub fn write_voice_pack<P: AsRef<Path>>(
+    path: P,
+    mut entries: Vec<(String, VoiceFormat, Vec<u8>)>,
+) -> Result<usize> {
+    for (k, _, _) in &mut entries {
+        *k = k.trim().to_ascii_lowercase();
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut file = File::create(path.as_ref())?;
+    file.write_all(&[0u8; HEADER_SIZE])?;
+
+    let mut cur_offset = HEADER_SIZE as u64;
+    let mut table = BinWriter::with_capacity(entries.len() * 48);
+
+    for (key, fmt, payload) in &entries {
+        let pad = ((8 - (cur_offset % 8)) % 8) as usize;
+        if pad > 0 {
+            file.write_all(&[0u8; 8][..pad])?;
+            cur_offset += pad as u64;
+        }
+        let payload_offset = cur_offset;
+        file.write_all(payload)?;
+        cur_offset += payload.len() as u64;
+
+        table.write_str(key);
+        table.write_u64(payload_offset);
+        table.write_u32(payload.len() as u32);
+        table.write_u8(*fmt as u8);
+    }
+
+    let table_offset = cur_offset;
+    let table_bytes = table.as_bytes();
+    file.write_all(table_bytes)?;
+    let total_size = table_offset as usize + table_bytes.len();
+
+    let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
+    hdr.write_bytes(OBVOX_MAGIC);
+    hdr.write_u32(PACK_SCHEMA_VERSION);
+    hdr.write_u32(entries.len() as u32);
+    hdr.write_u64(table_offset);
+    write_all_at(&mut file, 0, hdr.as_bytes())?;
+
+    Ok(total_size)
+}
+
+/// Thread-safe O(1) random-access reader for `voices.obvox`.
+pub struct VoicePack {
+    path: PathBuf,
+    file: File,
+    entries: HashMap<String, VoiceEntryMeta>,
+}
+
+impl VoicePack {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < HEADER_SIZE as u64 {
+            return Err(FormatError::InvalidData("truncated .obvox header".into()));
+        }
+
+        let mut hdr = [0u8; HEADER_SIZE];
+        read_exact_at(&file, 0, &mut hdr)?;
+        let mut hr = BinReader::new(&hdr);
+        let magic = hr.read_array::<8>()?;
+        if &magic != OBVOX_MAGIC {
+            return Err(FormatError::InvalidData("bad .obvox magic".into()));
+        }
+        let version = hr.read_u32()?;
+        if version != PACK_SCHEMA_VERSION {
+            return Err(FormatError::Unsupported(format!(
+                "unsupported .obvox schema version {version}"
+            )));
+        }
+        let entry_count = hr.read_u32()? as usize;
+        let table_offset = hr.read_u64()?;
+        if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
+            return Err(FormatError::InvalidData(
+                "invalid .obvox table offset".into(),
+            ));
+        }
+
+        let table_len = (file_len - table_offset) as usize;
+        let mut table_buf = vec![0u8; table_len];
+        read_exact_at(&file, table_offset, &mut table_buf)?;
+
+        let mut tr = BinReader::new(&table_buf);
+        let mut entries = HashMap::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let key = tr.read_str()?;
+            let offset = tr.read_u64()?;
+            let byte_len = tr.read_u32()?;
+            let fmt_raw = tr.read_u8()?;
+            let format = VoiceFormat::from_u8(fmt_raw).ok_or_else(|| {
+                FormatError::InvalidData(format!("invalid VoiceFormat tag {fmt_raw}"))
+            })?;
+            entries.insert(
+                key,
+                VoiceEntryMeta {
+                    offset,
+                    byte_len,
+                    format,
+                },
+            );
+        }
+
+        Ok(Self {
+            path,
+            file,
+            entries,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(&key.trim().to_ascii_lowercase())
+    }
+
+    pub fn contains_voice(&self, voice_type: &str, info_id: u32, response_num: u8) -> bool {
+        let key = make_voice_pack_key(voice_type, info_id, response_num);
+        self.entries.contains_key(&key)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    pub fn read_key(&self, key: &str) -> Result<Option<(VoiceFormat, Vec<u8>)>> {
+        let norm = key.trim().to_ascii_lowercase();
+        let Some(&meta) = self.entries.get(&norm) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; meta.byte_len as usize];
+        read_exact_at(&self.file, meta.offset, &mut buf)?;
+        Ok(Some((meta.format, buf)))
+    }
+
+    pub fn read_voice(
+        &self,
+        voice_type: &str,
+        info_id: u32,
+        response_num: u8,
+    ) -> Result<Option<(VoiceFormat, Vec<u8>)>> {
+        let key = make_voice_pack_key(voice_type, info_id, response_num);
+        self.read_key(&key)
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(FormatError::InvalidData("unexpected EOF in .obvox".into()));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &mut File, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.write_at(buf, offset)?;
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_all_at(file: &mut File, offset: u64, buf: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(buf)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obvox_roundtrip_reads_entries_by_voice_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "openbryo_obvox_test_{}.obvox",
+            std::process::id()
+        ));
+        let k1 = make_voice_pack_key("MaleUniqueDocMitchell", 0x0010_4c1d, 1);
+        let k2 = make_voice_pack_key("FemaleAdult01Default", 0x0010_4e99, 2);
+        let p1 = b"OggS_fake_doc_voice_payload_12345".to_vec();
+        let p2 = b"RIFF_fake_wav_payload".to_vec();
+
+        let written = write_voice_pack(
+            &tmp,
+            vec![
+                (k1.clone(), VoiceFormat::OggVorbis, p1.clone()),
+                (k2.clone(), VoiceFormat::Wav, p2.clone()),
+            ],
+        )
+        .expect("write_voice_pack");
+        assert!(written > HEADER_SIZE);
+
+        let pack = VoicePack::open(&tmp).expect("open VoicePack");
+        assert_eq!(pack.len(), 2);
+        assert!(pack.contains_voice("maleuniquedocmitchell", 0x0010_4c1d, 1));
+        assert!(!pack.contains_voice("maleuniquedocmitchell", 0x0010_4c1d, 2));
+
+        let (f1, b1) = pack
+            .read_voice("MaleUniqueDocMitchell", 0x0010_4c1d, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1, VoiceFormat::OggVorbis);
+        assert_eq!(b1, p1);
+
+        let (f2, b2) = pack
+            .read_voice("FemaleAdult01Default", 0x0010_4e99, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2, VoiceFormat::Wav);
+        assert_eq!(b2, p2);
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

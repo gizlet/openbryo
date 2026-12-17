@@ -15,8 +15,8 @@ use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{ActorInstance, ActorSkinRig, SkinBatchRig};
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
-    CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight, Scene, SceneStats,
-    WaterPlane, WorldItemInstance,
+    ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight,
+    Scene, SceneStats, WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -162,6 +162,17 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
             w.write_u32(qty);
         }
         write_opt_lock(&mut w, c.lock);
+    }
+
+    // Activators (e.g. Vit-o-matic Vigor Tester)
+    w.write_u32(scene.activators.len() as u32);
+    for act in &scene.activators {
+        w.write_u32(act.form_id);
+        w.write_u32(act.base_id);
+        w.write_str(&act.edid);
+        w.write_str(&act.name);
+        w.write_vec3(act.pos);
+        w.write_aabb(&act.aabb);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -383,6 +394,25 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         });
     }
 
+    let act_len = r.read_u32()? as usize;
+    let mut activators = Vec::with_capacity(act_len);
+    for _ in 0..act_len {
+        let form_id = r.read_u32()?;
+        let base_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let name = r.read_str()?;
+        let pos = r.read_vec3()?;
+        let aabb = r.read_aabb()?;
+        activators.push(ActivatorInstance {
+            form_id,
+            base_id,
+            edid,
+            name,
+            pos,
+            aabb,
+        });
+    }
+
     let collider = read_collider(&mut r)?;
     let stats = read_stats(&mut r)?;
 
@@ -405,6 +435,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         actors,
         world_items,
         containers,
+        activators,
         water,
         collider,
         default_camera,
@@ -923,6 +954,17 @@ mod tests {
             actors: Vec::new(),
             world_items: Vec::new(),
             containers: Vec::new(),
+            activators: vec![ActivatorInstance {
+                form_id: 0x0010_4c13,
+                base_id: 0x0010_4c0a,
+                edid: "VCG01VigorTester".into(),
+                name: "Vit-o-matic Vigor Tester".into(),
+                pos: Vec3::new(1883.0, 1763.0, 7360.0),
+                aabb: Aabb {
+                    min: Vec3::new(1860.0, 1740.0, 7360.0),
+                    max: Vec3::new(1906.0, 1786.0, 7450.0),
+                },
+            }],
             water: None,
             collider,
             default_camera: CameraSpawn {
@@ -947,6 +989,8 @@ mod tests {
         assert_eq!(dec.doors.len(), 1);
         assert_eq!(dec.doors[0].dest_cell_name, "Goodsprings");
         assert_eq!(dec.doors[0].lock.unwrap().level, 50);
+        assert_eq!(dec.activators.len(), 1);
+        assert!(dec.activators[0].is_vigor_tester());
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);

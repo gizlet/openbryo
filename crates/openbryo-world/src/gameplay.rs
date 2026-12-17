@@ -6,7 +6,7 @@
 use openbryo_formats::esm::{EsmIndex, LockData};
 use openbryo_formats::math::Vec3;
 
-use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, RpgState};
+use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk, RpgState, Skill};
 use crate::scene::Scene;
 
 // ============================================================================
@@ -157,18 +157,35 @@ pub fn compute_vats_hit_chance(
     part: VatsBodyPart,
     is_melee: bool,
 ) -> u8 {
+    compute_vats_hit_chance_with_skills(dist, weapon_spread, perception, 25, false, part, is_melee)
+}
+
+/// Compute V.A.T.S. hit percentage (`5..=95`) including `Guns` / `MeleeWeapons` skill and `Gunslinger` perk.
+pub fn compute_vats_hit_chance_with_skills(
+    dist: f32,
+    weapon_spread: f32,
+    perception: u8,
+    combat_skill: u8,
+    has_gunslinger: bool,
+    part: VatsBodyPart,
+    is_melee: bool,
+) -> u8 {
     if is_melee {
+        let skill_bonus = (combat_skill as f32 - 20.0) * 0.15;
         let base = if dist <= 185.0 {
-            95.0 + part.hit_chance_mod() * 0.4
+            95.0 + part.hit_chance_mod() * 0.4 + skill_bonus
         } else {
-            (72.0 - (dist - 185.0) * 0.08 + part.hit_chance_mod()).max(5.0)
+            (72.0 - (dist - 185.0) * 0.08 + part.hit_chance_mod() + skill_bonus).max(5.0)
         };
         return base.round().clamp(5.0, 95.0) as u8;
     }
     let perc_bonus = (perception as f32 - 5.0) * 4.0;
+    let skill_bonus = (combat_skill as f32 - 25.0) * 0.25;
+    let perk_bonus = if has_gunslinger { 15.0 } else { 0.0 };
     let dist_penalty = (dist / 25.0).max(0.0);
     let spread_penalty = weapon_spread.clamp(0.0, 6.0) * 6.0;
-    let raw = 90.0 - dist_penalty + perc_bonus - spread_penalty + part.hit_chance_mod();
+    let raw = 90.0 - dist_penalty + perc_bonus + skill_bonus + perk_bonus - spread_penalty
+        + part.hit_chance_mod();
     raw.round().clamp(5.0, 95.0) as u8
 }
 
@@ -222,7 +239,7 @@ impl VatsSession {
         chosen.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let targets: Vec<usize> = chosen.into_iter().map(|(_, _, idx)| idx).collect();
 
-        let (weapon_name, weapon_base_dmg, weapon_spread, is_melee) = rpg
+        let (weapon_name, raw_base_dmg, weapon_spread, is_melee) = rpg
             .equipped_weapon
             .and_then(|wid| esm.weapons.get(&wid))
             .map(|w| {
@@ -234,6 +251,7 @@ impl VatsSession {
                 (name, w.base_damage.max(8) as f32, w.spread.max(w.min_spread), w.is_melee())
             })
             .unwrap_or_else(|| ("Unarmed".to_string(), 10.0, 0.0, true));
+        let weapon_base_dmg = raw_base_dmg * rpg.weapon_damage_multiplier(is_melee);
 
         let ap_cost_per_shot = weapon_vats_ap_cost(esm, rpg);
 
@@ -302,13 +320,27 @@ impl VatsSession {
         let actor = &scene.actors[aidx];
         let dist = rt.world_aabb.center().sub(cam_pos).length();
         let perc = rpg.special[1];
+        let combat_skill = if self.is_melee {
+            rpg.skill(Skill::MeleeWeapons)
+        } else {
+            rpg.skill(Skill::Guns)
+        };
+        let has_gunslinger = rpg.has_perk(Perk::Gunslinger);
         let mut out = [VatsPartStat {
             part: VatsBodyPart::Torso,
             hit_chance: 50,
             projected_damage: 10.0,
         }; 5];
         for (i, &part) in VatsBodyPart::ALL.iter().enumerate() {
-            let hc = compute_vats_hit_chance(dist, self.weapon_spread, perc, part, self.is_melee);
+            let hc = compute_vats_hit_chance_with_skills(
+                dist,
+                self.weapon_spread,
+                perc,
+                combat_skill,
+                has_gunslinger,
+                part,
+                self.is_melee,
+            );
             let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
             let dmg = base * part.damage_mult();
             out[i] = VatsPartStat {
@@ -566,18 +598,18 @@ impl BarterSession {
 
     pub fn buy_price(&self, esm: &EsmIndex, rpg: &RpgState, form_id: u32) -> u32 {
         let base = esm.item_value(form_id).max(1) as f32;
-        let cha = rpg.special[3] as f32;
-        let cha_factor = (1.18 - cha * 0.025).clamp(0.85, 1.15);
+        let barter = rpg.skill(Skill::Barter) as f32;
+        let barter_factor = (1.35 - barter * 0.0045).clamp(0.85, 1.35);
         let disc = (self.price_scale_pct as f32 / 100.0).clamp(0.5, 1.0);
-        (base * cha_factor * disc).round().max(1.0) as u32
+        (base * barter_factor * disc).round().max(1.0) as u32
     }
 
     pub fn sell_price(&self, esm: &EsmIndex, rpg: &RpgState, form_id: u32) -> u32 {
         let base = esm.item_value(form_id).max(1) as f32;
-        let cha = rpg.special[3] as f32;
-        let cha_factor = (0.55 + cha * 0.03).clamp(0.55, 0.85);
+        let barter = rpg.skill(Skill::Barter) as f32;
+        let barter_factor = (0.45 + barter * 0.0045).clamp(0.45, 0.90);
         let buy = self.buy_price(esm, rpg, form_id);
-        let sell = (base * cha_factor).round().max(1.0) as u32;
+        let sell = (base * barter_factor).round().max(1.0) as u32;
         sell.min(buy)
     }
 
@@ -852,6 +884,17 @@ pub enum LockpickOutcome {
     OutOfPins,
 }
 
+/// Minimum FNV `Lockpick` skill required to attempt a lock of the given `XLOC` level.
+pub fn required_lockpick_skill(lock_level: u8) -> u8 {
+    match lock_level {
+        0..=25 => 0,
+        26..=50 => 25,
+        51..=75 => 50,
+        76..=99 => 75,
+        _ => 100,
+    }
+}
+
 impl LockpickSession {
     pub fn open(
         target: LockpickTargetKind,
@@ -859,14 +902,27 @@ impl LockpickSession {
         target_name: &str,
         lock: LockData,
     ) -> Self {
+        Self::open_with_skill(target, ref_id, target_name, lock, 15)
+    }
+
+    /// Open a lockpicking session with sweet-spot width scaled by the player's `Lockpick` skill.
+    pub fn open_with_skill(
+        target: LockpickTargetKind,
+        ref_id: u32,
+        target_name: &str,
+        lock: LockData,
+        lockpick_skill: u8,
+    ) -> Self {
         let sweet_spot_deg = deterministic_sweet_spot(ref_id);
-        let sweet_half_width = match lock.level {
-            0..=25 => 22.0,
-            26..=50 => 17.0,
-            51..=75 => 13.0,
-            76..=99 => 10.0,
-            _ => 7.5,
+        let base_width = match lock.level {
+            0..=25 => 20.0,
+            26..=50 => 15.0,
+            51..=75 => 11.5,
+            76..=99 => 9.0,
+            _ => 7.0,
         };
+        let skill_bonus = ((lockpick_skill as f32 - 15.0).max(0.0) * 0.14).min(12.0);
+        let sweet_half_width = (base_width + skill_bonus).clamp(6.5, 32.0);
         Self {
             target,
             ref_id,
@@ -1131,5 +1187,44 @@ mod tests {
         assert!(unlocked, "expected lock to unlock inside sweet spot");
         assert!(rpg.unlocked_refs.contains(&0x0011_64c0));
         assert_eq!(rpg.xp, 15);
+    }
+
+    #[test]
+    fn skills_and_perks_scale_vats_barter_and_lockpick() {
+        let esm = test_esm();
+        // V.A.T.S. Guns + Gunslinger scaling
+        let low_guns =
+            compute_vats_hit_chance_with_skills(1200.0, 0.5, 5, 15, false, VatsBodyPart::Torso, false);
+        let high_guns =
+            compute_vats_hit_chance_with_skills(1200.0, 0.5, 5, 75, false, VatsBodyPart::Torso, false);
+        let with_perk =
+            compute_vats_hit_chance_with_skills(1200.0, 0.5, 5, 75, true, VatsBodyPart::Torso, false);
+        assert!(high_guns > low_guns);
+        assert!(with_perk > high_guns);
+
+        // Barter pricing improves with Barter skill
+        let mut rpg_low = RpgState::default();
+        let mut rpg_high = RpgState::default();
+        rpg_high.skill_points_spent[Skill::Barter.index()] = 60;
+        let sess = BarterSession::open(&esm, &mut rpg_low, 0x104c78, "Chet", 100);
+        let buy_low = sess.buy_price(&esm, &rpg_low, 0x0001_5169);
+        let buy_high = sess.buy_price(&esm, &rpg_high, 0x0001_5169);
+        let sell_low = sess.sell_price(&esm, &rpg_low, 0x0001_5169);
+        let sell_high = sess.sell_price(&esm, &rpg_high, 0x0001_5169);
+        assert!(buy_high < buy_low);
+        assert!(sell_high > sell_low);
+
+        // Lockpick sweet-spot widens with Lockpick skill & required skill tiers work
+        let lock = LockData {
+            level: 50,
+            key_form_id: None,
+            flags: 0,
+        };
+        assert_eq!(required_lockpick_skill(25), 0);
+        assert_eq!(required_lockpick_skill(50), 25);
+        assert_eq!(required_lockpick_skill(75), 50);
+        let s_low = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 15);
+        let s_high = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 75);
+        assert!(s_high.sweet_half_width > s_low.sweet_half_width);
     }
 }

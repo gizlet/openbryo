@@ -1,6 +1,7 @@
 mod m4_test;
 mod m5_test;
 mod pack_cli;
+mod phase_a_test;
 
 use std::collections::HashSet;
 use std::env;
@@ -15,14 +16,16 @@ use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
-use openbryo_gfx::audio::AudioEngine;
+use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation};
+use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CompassState, CrosshairTarget, DialogueUiState, EnemyBarState,
-    HitMarkerState, HudState, LockpickUiState, LootItemRow, LootUiState, PauseAction,
-    PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow, PipBoyTab, PipBoyUiState,
-    UiOverlay, VatsPartRow, VatsUiState,
+    BarterRow, BarterUiState, CharGenUiState, CompassState, CrosshairTarget, DialogueUiState,
+    EnemyBarState, HitMarkerState, HudState, LevelUpUiState, LockpickUiState, LootItemRow,
+    LootUiState, PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow,
+    PipBoyTab, PipBoyUiState, UiOverlay, VatsPartRow, VatsUiState,
 };
+use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
     should_distance_cull, Camera, MojaveEnvironment, RenderParams, Renderer, ViewmodelAnim,
 };
@@ -45,17 +48,20 @@ use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{reskin_actor_with_kf, ActorAnimKind, AnimLibrary};
 use openbryo_world::gameplay::{
-    BarterActionOutcome, BarterPane, BarterSession, LockpickOutcome, LockpickSession,
-    LockpickTargetKind, VatsBodyPart, VatsSession,
+    required_lockpick_skill, BarterActionOutcome, BarterPane, BarterSession, LockpickOutcome,
+    LockpickSession, LockpickTargetKind, VatsBodyPart, VatsSession,
 };
 use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
     PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
 use openbryo_world::rpg::{
-    collect_hostile_compass_bearings, fire_hitscan_shot, step_actors_ai, ActorAiState,
-    ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, RpgState, StimpakOutcome,
-    UseItemOutcome, WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_TALK_DOC,
+    collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
+    fire_hitscan_shot, step_actors_ai, ActorAiState, ActorRenderPose, ActorRuntime,
+    DialogueSession, ItemCategory, Perk, RpgState, Skill, StimpakOutcome, UseItemOutcome,
+    WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CLEAR_GECKOS,
+    GUIDED_STAGE_EXPLORE_MOJAVE, GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_SUNNY,
+    GUIDED_STAGE_TALK_DOC,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{
@@ -67,6 +73,7 @@ use openbryo_world::Vertex;
 const DOOR_INTERACT_REACH: f32 = 185.0;
 const ITEM_INTERACT_REACH: f32 = 175.0;
 const CONT_INTERACT_REACH: f32 = 185.0;
+const ACTIVATOR_INTERACT_REACH: f32 = 195.0;
 const ACTOR_INTERACT_REACH: f32 = 270.0;
 const ACTOR_AIM_REACH: f32 = 1800.0;
 
@@ -86,6 +93,9 @@ struct CliArgs {
     show_hud: bool,
     enable_audio: bool,
     no_intro: bool,
+    lang: UiLang,
+    font_path: Option<PathBuf>,
+    bitmap_font: bool,
     save_path: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     screenshot_ui: Option<String>,
@@ -97,6 +107,7 @@ struct CliArgs {
     test_rpg: bool,
     test_m4: bool,
     test_m5: bool,
+    test_phase_a: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -117,6 +128,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut show_hud = true;
     let mut enable_audio = true;
     let mut no_intro = false;
+    let mut lang = UiLang::detect_auto();
+    let mut font_path: Option<PathBuf> = None;
+    let mut bitmap_font = false;
     let mut save_path: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut screenshot_ui: Option<String> = None;
@@ -128,6 +142,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_rpg = false;
     let mut test_m4 = false;
     let mut test_m5 = false;
+    let mut test_phase_a = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -189,6 +204,15 @@ fn parse_args() -> Result<CliArgs, String> {
             "--no-hud" => show_hud = false,
             "--no-audio" => enable_audio = false,
             "--no-intro" => no_intro = true,
+            "--lang" => {
+                let v = args.next().ok_or("--lang requires zh|en|auto")?;
+                lang = UiLang::parse(&v);
+            }
+            "--font" => {
+                let v = args.next().ok_or("--font requires a TTF/OTF/TTC path")?;
+                font_path = Some(PathBuf::from(v));
+            }
+            "--bitmap-font" => bitmap_font = true,
             "--screenshot" => {
                 let v = args.next().ok_or("--screenshot requires a file path")?;
                 screenshot = Some(PathBuf::from(v));
@@ -216,6 +240,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-rpg" => test_rpg = true,
             "--test-m4" => test_m4 = true,
             "--test-m5" => test_m5 = true,
+            "--test-phase-a" => test_phase_a = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -242,6 +267,9 @@ fn parse_args() -> Result<CliArgs, String> {
         show_hud,
         enable_audio,
         no_intro,
+        lang,
+        font_path,
+        bitmap_font,
         save_path,
         screenshot,
         screenshot_ui,
@@ -253,6 +281,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_rpg,
         test_m4,
         test_m5,
+        test_phase_a,
         bench_pack,
         cam_override,
     })
@@ -299,6 +328,9 @@ fn print_usage() {
            --no-hud                Hide 2D bitmap HUD overlay\n\
            --no-audio              Disable SDL2 audio playback\n\
            --no-intro              Skip automatic Doc Mitchell opening dialogue sequence\n\
+           --lang <zh|en|auto>     UI language (auto detects $GIZLET_LANG/$LANG)\n\
+           --font <PATH>           Override TTF/OTF/TTC font for CJK & Latin HUD rendering\n\
+           --bitmap-font           Force embedded 8x8 ASCII bitmap HUD font\n\
            --max-tex <DIM>         Max texture dimension via DDS mip-skip (default: 512)\n\
            --compact-tex           Upload opaque textures as RGB565 (default)\n\
            --no-compact-tex        Upload all textures as RGBA8\n\
@@ -315,6 +347,7 @@ fn print_usage() {
            --test-rpg              Run automated M3 RPG, dialogue, combat, save/load & perf tests\n\
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
            --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
+           --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -369,6 +402,7 @@ enum LookHit {
     Door(usize),
     WorldItem(usize),
     Container(usize),
+    Activator(usize),
     Actor { index: usize, dist: f32 },
 }
 
@@ -406,6 +440,19 @@ fn compute_look_hit(
         if let Some(t) = cont.aabb.expanded(6.0).intersects_ray(origin, dir, CONT_INTERACT_REACH) {
             if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
                 best = Some((t, LookHit::Container(idx)));
+            }
+        }
+    }
+
+    // 3b. Activators (e.g. Vit-o-matic Vigor Tester in Doc Mitchell's House)
+    for (idx, act) in scene.activators.iter().enumerate() {
+        if let Some(t) = act
+            .aabb
+            .expanded(10.0)
+            .intersects_ray(origin, dir, ACTIVATOR_INTERACT_REACH)
+        {
+            if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
+                best = Some((t, LookHit::Activator(idx)));
             }
         }
     }
@@ -461,9 +508,133 @@ struct LootOverlayState {
     selected: usize,
 }
 
+#[derive(Clone, Debug)]
+struct CharGenOverlayState {
+    step: u8,
+    special: [u8; 7],
+    special_selected: usize,
+    tag_skills: [bool; 13],
+    skill_selected: usize,
+    status: String,
+}
+
+impl CharGenOverlayState {
+    fn from_rpg(rpg: &RpgState) -> Self {
+        let sum: u32 = rpg.special.iter().map(|&v| v as u32).sum();
+        let special = if sum <= 40 {
+            rpg.special
+        } else {
+            [5, 6, 5, 6, 6, 6, 6]
+        };
+        Self {
+            step: 0,
+            special,
+            special_selected: 0,
+            tag_skills: rpg.tag_skills,
+            skill_selected: 0,
+            status: String::new(),
+        }
+    }
+
+    fn points_remaining(&self) -> i32 {
+        let spent: i32 = self.special.iter().map(|&v| v as i32).sum();
+        40 - spent
+    }
+
+    fn preview_skills(&self, rpg: &RpgState) -> [u8; 13] {
+        let mut out = [0u8; 13];
+        for sk in Skill::ALL {
+            let idx = sk.index();
+            let base = compute_base_skill(self.special, sk) as u16;
+            let tag = if self.tag_skills[idx] { 15 } else { 0 };
+            let spent = rpg.skill_points_spent[idx] as u16;
+            out[idx] = (base + tag + spent).min(100) as u8;
+        }
+        out
+    }
+
+    fn to_ui(&self, rpg: &RpgState) -> CharGenUiState {
+        let lvl_bonus = rpg.level.saturating_sub(1) as f32;
+        let max_hp = 95.0
+            + (self.special[2] as f32) * 5.0
+            + lvl_bonus * 15.0
+            + (rpg.perk_count(Perk::LifeGiver) as f32) * 30.0;
+        let max_ap = 65.0 + (self.special[5] as f32) * 4.0 + lvl_bonus * 5.0;
+        let carry_wt = 150.0
+            + (self.special[0] as f32) * 10.0
+            + (rpg.perk_count(Perk::StrongBack) as f32) * 50.0;
+        CharGenUiState {
+            step: self.step,
+            special: self.special,
+            points_remaining: self.points_remaining(),
+            special_selected: self.special_selected,
+            tag_skills: self.tag_skills,
+            skill_values: self.preview_skills(rpg),
+            skill_selected: self.skill_selected,
+            max_hp_preview: max_hp,
+            max_ap_preview: max_ap,
+            carry_weight_preview: carry_wt,
+            status_line: self.status.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LevelUpOverlayState {
+    step: u8,
+    points_remaining: u32,
+    base_skills: [u8; 13],
+    added_skills: [u8; 13],
+    skill_selected: usize,
+    perk_selected: usize,
+    has_pending_perk: bool,
+    status: String,
+}
+
+impl LevelUpOverlayState {
+    fn from_rpg(rpg: &RpgState) -> Self {
+        Self {
+            step: if rpg.pending_skill_points > 0 { 0 } else { 1 },
+            points_remaining: rpg.pending_skill_points,
+            base_skills: rpg.all_skills(),
+            added_skills: [0; 13],
+            skill_selected: 0,
+            perk_selected: 0,
+            has_pending_perk: rpg.pending_perks > 0,
+            status: String::new(),
+        }
+    }
+
+    fn to_ui(&self, rpg: &RpgState) -> LevelUpUiState {
+        LevelUpUiState {
+            step: self.step,
+            new_level: rpg.level,
+            points_remaining: self.points_remaining,
+            base_skills: self.base_skills,
+            added_skills: self.added_skills,
+            skill_selected: self.skill_selected,
+            perk_selected: self.perk_selected,
+            owned_perks: rpg.perks.iter().map(|p| p.id()).collect(),
+            has_pending_perk: self.has_pending_perk,
+            status_line: self.status.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DialogueCamState {
+    saved_yaw: f32,
+    saved_pitch: f32,
+    saved_fov: f32,
+    actor_idx: usize,
+    restoring: bool,
+}
+
 enum AppOverlay {
     None,
     Dialogue(DialogueSession),
+    CharGen(CharGenOverlayState),
+    LevelUp(LevelUpOverlayState),
     PipBoy(PipBoyState),
     Loot(LootOverlayState),
     Vats {
@@ -699,10 +870,7 @@ fn build_barter_ui(
 }
 
 fn build_lockpick_ui(esm: &EsmIndex, rpg: &RpgState, lp: &LockpickSession) -> LockpickUiState {
-    let player_skill = (15u16
-        + (rpg.special[1] as u16) * 4
-        + (rpg.level.saturating_sub(1) as u16) * 3)
-        .min(100) as u8;
+    let player_skill = rpg.skill(Skill::Lockpick);
     LockpickUiState {
         target_name: lp.target_name.clone(),
         difficulty_label: lp.lock.difficulty_label().to_string(),
@@ -785,6 +953,14 @@ fn slew_angle_deg(current: f32, target: f32, alpha: f32) -> f32 {
     current + diff * alpha.clamp(0.0, 1.0)
 }
 
+/// Smoothly slew `current` angle in radians toward `target` (handling 2*pi wraparound).
+fn slew_angle_rad(current: f32, target: f32, alpha: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let pi = std::f32::consts::PI;
+    let diff = (target - current + pi).rem_euclid(tau) - pi;
+    current + diff * alpha.clamp(0.0, 1.0)
+}
+
 /// Load a scene and (when loading a raw exterior worldspace cell with `.esm` present) spin up a
 /// `WorldStreamer` so walking across exterior cell borders streams new Mojave cells seamlessly.
 #[allow(clippy::too_many_arguments)]
@@ -850,7 +1026,14 @@ fn filtered_inventory_ids(esm: &EsmIndex, rpg: &RpgState, cat_idx: usize) -> Vec
         .collect()
 }
 
-fn build_pipboy_ui(esm: &EsmIndex, rpg: &RpgState, pb: &PipBoyState) -> PipBoyUiState {
+fn build_pipboy_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    pb: &PipBoyState,
+    lang: UiLang,
+    radio_station: RadioStation,
+    radio_track: Option<String>,
+) -> PipBoyUiState {
     let item_ids = filtered_inventory_ids(esm, rpg, pb.item_cat_idx);
     let mut items = Vec::with_capacity(item_ids.len());
     for fid in item_ids {
@@ -939,12 +1122,28 @@ fn build_pipboy_ui(esm: &EsmIndex, rpg: &RpgState, pb: &PipBoyState) -> PipBoyUi
         })
         .collect();
 
+    let station_label = lang.radio_station_name(radio_station.as_u8());
+    let radio_row = match &radio_track {
+        Some(trk) if radio_station != RadioStation::Off => match lang {
+            UiLang::En => format!("Radio: {station_label} ({trk})"),
+            UiLang::Zh => format!("电台频道: {station_label} ({trk})"),
+        },
+        _ => match lang {
+            UiLang::En => format!("Radio: {station_label}"),
+            UiLang::Zh => format!("电台频道: {station_label}"),
+        },
+    };
     let mut data_actions = vec![
-        "Quick Save Game (F5)".to_string(),
-        "Quick Load Game (F9)".to_string(),
+        radio_row,
+        lang.pick("Quick Save Game (F5)", "快速存档 (F5)").to_string(),
+        lang.pick("Quick Load Game (F9)", "快速读档 (F9)").to_string(),
     ];
     for ft in FAST_TRAVEL_LOCATIONS {
-        data_actions.push(format!("Fast Travel: {}", ft.label));
+        let label = match lang {
+            UiLang::En => format!("Fast Travel: {}", ft.label),
+            UiLang::Zh => format!("快速旅行: {}", ft.label),
+        };
+        data_actions.push(label);
     }
 
     PipBoyUiState {
@@ -961,12 +1160,18 @@ fn build_pipboy_ui(esm: &EsmIndex, rpg: &RpgState, pb: &PipBoyState) -> PipBoyUi
         weight: rpg.carry_weight(esm),
         max_weight: rpg.max_weight(),
         special: rpg.special,
+        skills: rpg.all_skills(),
+        tag_skills: rpg.tag_skills,
+        perks: rpg.perks.iter().map(|p| p.id()).collect(),
+        pending_level_up: rpg.has_pending_level_up(),
         item_category_idx: pb.item_cat_idx,
         items,
         item_selected: pb.item_selected,
         quests,
         data_actions,
         data_selected: pb.data_selected,
+        radio_station: radio_station.as_u8(),
+        radio_track,
     }
 }
 
@@ -1004,6 +1209,55 @@ fn build_loot_ui(
     }
 }
 
+fn localized_objective_banner(
+    lang: UiLang,
+    rpg: &RpgState,
+    default_banner: String,
+    dist_m: Option<f32>,
+) -> String {
+    if !lang.is_zh() {
+        return default_banner;
+    }
+    let text = match rpg.guided_stage {
+        GUIDED_STAGE_TALK_DOC => "目标: 与米切尔医生交谈 / 使用活力测试机",
+        GUIDED_STAGE_LEAVE_CLINIC => "目标: 离开米切尔医生的诊所",
+        GUIDED_STAGE_MEET_SUNNY => "目标: 前往探矿者酒馆寻找桑妮·斯迈尔斯",
+        GUIDED_STAGE_CLEAR_GECKOS => "目标: 在古德斯普林斯水源地清理壁虎",
+        GUIDED_STAGE_EXPLORE_MOJAVE => "目标: 自由探索古德斯普林斯与莫哈韦",
+        _ => "目标: 探索莫哈韦废土",
+    };
+    if let Some(d) = dist_m {
+        format!("{text} ({:.0}m)", d)
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_choice_prompt_for_lang(
+    choice: &openbryo_world::rpg::DialogueChoice,
+    lang: UiLang,
+) -> String {
+    if let Some(sc) = choice.skill_check {
+        let sk_lbl = lang.actor_value_label(sc.av_index);
+        let tag = if sc.passed {
+            format!("[{sk_lbl} {}]", sc.required)
+        } else {
+            format!("[{sk_lbl} {}/{}]", sc.current, sc.required)
+        };
+        let rest = if choice.prompt.starts_with('[') {
+            choice
+                .prompt
+                .find(']')
+                .map(|idx| choice.prompt[idx + 1..].trim_start())
+                .unwrap_or(&choice.prompt)
+        } else {
+            choice.prompt.as_str()
+        };
+        return format!("{tag} {rest}");
+    }
+    choice.prompt.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_hud_state(
     esm: &EsmIndex,
@@ -1024,6 +1278,10 @@ fn build_hud_state(
     control_hint: Option<&str>,
     intro_banner: Option<(String, String, f32)>,
     overlay: &AppOverlay,
+    lang: UiLang,
+    radio_station: RadioStation,
+    radio_track: Option<String>,
+    voice_playing: bool,
 ) -> HudState {
     let clock = MojaveEnvironment::format_clock(hour);
     let telemetry = if !show_telemetry {
@@ -1038,11 +1296,11 @@ fn build_hud_state(
     };
 
     let stance_tag = if !player.walk_mode {
-        Some("[FLY]".to_string())
+        Some(lang.pick("[FLY]", "[自由视角]").to_string())
     } else if player.crouching {
-        Some("[SNEAK]".to_string())
+        Some(lang.pick("[SNEAK]", "[潜行]").to_string())
     } else if sprinting {
-        Some("[SPRINT]".to_string())
+        Some(lang.pick("[SPRINT]", "[冲刺]").to_string())
     } else {
         None
     };
@@ -1055,7 +1313,7 @@ fn build_hud_state(
                 (name, Some(clip), Some(res))
             }
         }
-        None => ("Unarmed".to_string(), None, None),
+        None => (lang.pick("Unarmed", "徒手").to_string(), None, None),
     };
 
     let waypoint = rpg.resolve_quest_waypoint(player.foot_pos, player.yaw_deg, scene, runtimes);
@@ -1067,7 +1325,12 @@ fn build_hud_state(
         waypoint_is_door: waypoint.target_kind == WaypointTargetKind::Door,
         hostile_rel_degs,
     };
-    let objective_banner = Some(waypoint.format_banner());
+    let objective_banner = Some(localized_objective_banner(
+        lang,
+        rpg,
+        waypoint.format_banner(),
+        waypoint.distance_meters,
+    ));
 
     let mut enemy_bar = None;
     let (target, prompt) = match look_hit {
@@ -1078,7 +1341,11 @@ fn build_hud_state(
         }
         LookHit::WorldItem(i) => (
             CrosshairTarget::Item,
-            Some(format!("[A/E] Take {}", scene.world_items[i].name)),
+            Some(format!(
+                "[A/E] {} {}",
+                lang.pick("Take", "拾取"),
+                scene.world_items[i].name
+            )),
         ),
         LookHit::Container(i) => {
             let c = &scene.containers[i];
@@ -1088,12 +1355,25 @@ fn build_hud_state(
                 Some(c.prompt_text_with_lock(unlocked)),
             )
         }
+        LookHit::Activator(i) => {
+            let act = &scene.activators[i];
+            let label = if act.is_vigor_tester() {
+                lang.pick(
+                    "[A/E] Use Vit-o-matic Vigor Tester",
+                    "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
+                )
+                .to_string()
+            } else {
+                format!("[A/E] {} {}", lang.pick("Use", "使用"), act.name)
+            };
+            (CrosshairTarget::Container, Some(label))
+        }
         LookHit::Actor { index, dist } => {
             let actor = &scene.actors[index];
             let rt = &runtimes[index];
             if rt.state == ActorAiState::Dead {
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[A/E] Loot {}", actor.name))
+                    Some(format!("[A/E] {} {}", lang.pick("Loot", "搜刮"), actor.name))
                 } else {
                     None
                 };
@@ -1108,7 +1388,7 @@ fn build_hud_state(
                 (CrosshairTarget::Hostile, None)
             } else {
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[A/E] Talk to {}", actor.name))
+                    Some(format!("[A/E] {} {}", lang.pick("Talk to", "对话"), actor.name))
                 } else {
                     Some(actor.name.clone())
                 };
@@ -1125,7 +1405,8 @@ fn build_hud_state(
             text: sess.current_text().to_string(),
             page_label: if sess.current_pages.len() > 1 {
                 Some(format!(
-                    "PAGE {}/{}",
+                    "{} {}/{}",
+                    lang.pick("PAGE", "页"),
                     sess.current_page + 1,
                     sess.current_pages.len()
                 ))
@@ -1133,10 +1414,29 @@ fn build_hud_state(
                 None
             },
             has_more_pages: sess.has_more_pages(),
-            choices: sess.choices.iter().map(|c| c.prompt.clone()).collect(),
+            choices: sess
+                .choices
+                .iter()
+                .map(|c| format_choice_prompt_for_lang(c, lang))
+                .collect(),
+            choice_skill_pass: sess
+                .choices
+                .iter()
+                .map(|c| c.skill_check.map(|sc| sc.passed))
+                .collect(),
             selected: sess.selected,
+            voice_playing,
         }),
-        AppOverlay::PipBoy(pb) => UiOverlay::PipBoy(build_pipboy_ui(esm, rpg, pb)),
+        AppOverlay::CharGen(cg) => UiOverlay::CharGen(cg.to_ui(rpg)),
+        AppOverlay::LevelUp(lu) => UiOverlay::LevelUp(lu.to_ui(rpg)),
+        AppOverlay::PipBoy(pb) => UiOverlay::PipBoy(build_pipboy_ui(
+            esm,
+            rpg,
+            pb,
+            lang,
+            radio_station,
+            radio_track,
+        )),
         AppOverlay::Loot(loot) => UiOverlay::Loot(build_loot_ui(esm, scene, rpg, loot)),
         AppOverlay::Vats { session, status } => {
             UiOverlay::Vats(build_vats_ui(esm, scene, player, rpg, runtimes, session, status))
@@ -1152,6 +1452,7 @@ fn build_hud_state(
                 selected: pm.selected,
                 show_controls: pm.show_controls,
                 walk_mode: player.walk_mode,
+                pending_level_up: rpg.has_pending_level_up(),
                 quest_title: qtitle.to_string(),
                 quest_objective: qobj,
                 status_line: pm.status.clone(),
@@ -1160,6 +1461,7 @@ fn build_hud_state(
     };
 
     HudState {
+        lang,
         telemetry,
         hp: rpg.hp,
         max_hp: rpg.max_hp,
@@ -2060,6 +2362,171 @@ fn find_ambient_music_mp3(data_dir: &Path) -> Option<PathBuf> {
     scan(&data_dir.join("Music"))
 }
 
+/// Discover Mojave Music Radio MP3 tracks under `Data/Sound/songs/radionv/` (case-insensitive).
+/// Prefers lightweight `_mono.mp3` tracks first (`Big Iron`, `Jingle Jangle Jingle`, `Heartaches...`).
+pub(crate) fn find_mojave_radio_mp3s(data_dir: &Path) -> Vec<PathBuf> {
+    fn find_dir_ci(root: &Path, rel: &str) -> Option<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for seg in rel.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            let direct = cur.join(seg);
+            if direct.is_dir() {
+                cur = direct;
+                continue;
+            }
+            cur = std::fs::read_dir(&cur)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.eq_ignore_ascii_case(seg))
+                            .unwrap_or(false)
+                })?;
+        }
+        Some(cur)
+    }
+
+    let Some(radio_dir) = find_dir_ci(data_dir, "Sound/songs/radionv")
+        .or_else(|| find_dir_ci(data_dir, "Sound/songs/mojave"))
+    else {
+        return Vec::new();
+    };
+
+    let mut mp3s: Vec<PathBuf> = std::fs::read_dir(&radio_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("mp3"))
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    mp3s.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let prio = if name.contains("big_iron") && name.contains("_mono") {
+            0
+        } else if name.contains("jingle_jangle") && name.contains("_mono") {
+            1
+        } else if name.contains("heartaches") && name.contains("_mono") {
+            2
+        } else if name.contains("_mono") {
+            3
+        } else {
+            4
+        };
+        (prio, name)
+    });
+
+    // Prefer mono tracks when present to avoid playing duplicate mono + stereo copies back-to-back.
+    let mono: Vec<PathBuf> = mp3s
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().contains("_mono"))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !mono.is_empty() {
+        mono
+    } else {
+        mp3s
+    }
+}
+
+fn apply_radio_station(
+    station: RadioStation,
+    ambient: Option<&Path>,
+    radio_tracks: &[PathBuf],
+    audio: &mut AudioEngine,
+) {
+    match station {
+        RadioStation::Off => audio.stop_music(),
+        RadioStation::Ambient => {
+            if let Some(p) = ambient {
+                audio.start_music_file(p, 0.22);
+            } else {
+                audio.stop_music();
+            }
+        }
+        RadioStation::MojaveRadio => {
+            if !radio_tracks.is_empty() {
+                audio.start_music_playlist(radio_tracks.to_vec(), 0.28);
+            } else if let Some(p) = ambient {
+                audio.start_music_file(p, 0.22);
+            } else {
+                audio.stop_music();
+            }
+        }
+    }
+}
+
+fn play_dialogue_voice_line(
+    sess: &DialogueSession,
+    esm: &EsmIndex,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    audio: &mut AudioEngine,
+) -> bool {
+    let Some((quest_id, dial_id, info_id, resp_num)) = sess.current_voice_line() else {
+        return false;
+    };
+    let Some(vt) = esm.resolve_actor_voice_type(sess.speaker_base_id, sess.speaker_is_creature)
+    else {
+        return false;
+    };
+    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
+        vpack
+            .read_voice(vt, info_id, resp_num)
+            .ok()
+            .flatten()
+            .map(|(_, b)| b)
+    } else {
+        None
+    }
+    .or_else(|| {
+        let hint = esm.quests.get(&quest_id).and_then(|q| {
+            esm.dialogue().topics.get(&dial_id).map(|t| {
+                openbryo_formats::esm::fnv_voice_rel_path(
+                    "falloutnv.esm",
+                    vt,
+                    &q.edid,
+                    &t.edid,
+                    info_id,
+                    resp_num,
+                )
+            })
+        });
+        vfs.find_voice_ogg(vt, info_id, resp_num, hint.as_deref())
+            .and_then(|p| vfs.read(&p).ok())
+    });
+
+    if let Some(bytes) = raw_bytes {
+        if let Ok(clip) = decode_audio_auto(&bytes) {
+            if !clip.samples.is_empty() {
+                audio.play_voice_clip(clip, 1.0);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Find a clean floor-level standing spawn directly in front of an actor's face — strictly on
 /// the same floor elevation (never on top of beds, chairs, or tables!) with zero capsule wall/prop
 /// intersection and unobstructed eye-level sightline.
@@ -2380,6 +2847,21 @@ fn main() {
         return;
     }
 
+    if args.test_phase_a {
+        if let Err(e) = phase_a_test::run_test_phase_a(
+            &args.data_dir,
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_path.as_deref(),
+        ) {
+            eprintln!("Phase A verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -2461,7 +2943,11 @@ fn main() {
             process::exit(1);
         }
     };
-    let mut renderer = match Renderer::new(gl) {
+    let font_cfg = FontConfig {
+        explicit_path: args.font_path.clone(),
+        force_bitmap: args.bitmap_font,
+    };
+    let mut renderer = match Renderer::new_with_font(gl, &font_cfg) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error initializing renderer: {e}");
@@ -2469,7 +2955,11 @@ fn main() {
         }
     };
     let (gl_renderer, gl_version) = renderer.gl_info();
-    println!("GL: {gl_renderer} | {gl_version}");
+    println!(
+        "GL: {gl_renderer} | {gl_version} | Font: {} | Lang: {}",
+        renderer.hud_font_name(),
+        args.lang.code()
+    );
 
     let t_up = Instant::now();
     renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
@@ -2581,29 +3071,144 @@ fn main() {
 
         let mut camera = camera_from_player(&player, &scene, 68.0);
         let look_hit = compute_look_hit(&camera, &scene, &runtimes, &rpg.picked_up_refs);
+        let mut shot_radio_station = RadioStation::Ambient;
+        let mut shot_radio_track: Option<String> = None;
+        let mut shot_voice_playing = false;
         let overlay = match args.screenshot_ui.as_deref() {
-            Some("dialogue") | Some("intro") => {
-                let target_actor = scene
+            Some("dialogue") | Some("intro") | Some("dialogue-closeup") => {
+                let is_closeup = args.screenshot_ui.as_deref() == Some("dialogue-closeup");
+                let target_idx = scene
                     .actors
                     .iter()
-                    .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
-                    .or_else(|| scene.actors.first());
-                if let Some(a) = target_actor {
-                    AppOverlay::Dialogue(
-                        DialogueSession::start(
-                            &esm,
-                            &rpg,
-                            a.base_id,
-                            &a.name,
-                            a.race_id,
+                    .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+                    .or_else(|| if scene.actors.is_empty() { None } else { Some(0) });
+                if let Some(aidx) = target_idx {
+                    let a = &scene.actors[aidx];
+                    if is_closeup {
+                        // Authentic close-up portrait framing: stand close, turn NPC directly
+                        // toward player, aim at face band with 42° FOV!
+                        if args.cam_override.is_none() {
+                            if let Some(close_p) =
+                                find_clean_actor_spawn(&scene, &runtimes, aidx, 108.0, false)
+                            {
+                                player = close_p;
+                            }
+                        }
+                        let tgt = compute_dialogue_camera_target(
+                            player.eye_pos(),
+                            runtimes[aidx].pos,
+                            runtimes[aidx].world_aabb,
                             a.is_creature,
-                            scene.cell_form_id,
-                        )
-                        .with_speaker_ref(a.form_id),
+                        );
+                        runtimes[aidx].yaw_rad = tgt.npc_yaw_rad;
+                        player.yaw_deg = tgt.cam_yaw_deg;
+                        player.pitch_deg = tgt.cam_pitch_deg;
+                        camera = camera_from_player(&player, &scene, tgt.cam_fov_deg);
+                        shot_voice_playing = true;
+                        // Give Courier Medicine 30 so Doc Mitchell's real [Medicine 30] check shines!
+                        rpg.skill_points_spent[Skill::Medicine.index()] = 20;
+                    }
+                    let mut sess = DialogueSession::start(
+                        &esm,
+                        &rpg,
+                        a.base_id,
+                        &a.name,
+                        a.race_id,
+                        a.is_creature,
+                        scene.cell_form_id,
                     )
+                    .with_speaker_ref(a.form_id);
+                    if is_closeup {
+                        // Advance to final greeting page so topic choices + skill-check tags are visible!
+                        while sess.has_more_pages() {
+                            sess.advance_page();
+                        }
+                        if !sess.choices.iter().any(|c| c.skill_check.is_some()) {
+                            let med_val = rpg.skill(Skill::Medicine);
+                            let sp_val = rpg.skill(Skill::Speech);
+                            sess.choices.insert(
+                                0,
+                                openbryo_world::rpg::DialogueChoice {
+                                    dial_id: 0,
+                                    info_idx: None,
+                                    info_form_id: Some(0x0015_ed5b),
+                                    prompt: "[Medicine 25] My head feels clear — good stitchwork, Doc."
+                                        .to_string(),
+                                    is_goodbye: false,
+                                    is_barter_shortcut: false,
+                                    guided_action: openbryo_world::rpg::GuidedDialogueAction::None,
+                                    skill_check: Some(openbryo_world::rpg::DialogueSkillCheck {
+                                        av_index: 37,
+                                        required: 25,
+                                        current: med_val,
+                                        passed: med_val >= 25,
+                                    }),
+                                },
+                            );
+                            sess.choices.insert(
+                                1,
+                                openbryo_world::rpg::DialogueChoice {
+                                    dial_id: 0,
+                                    info_idx: None,
+                                    info_form_id: Some(0x0010_7496),
+                                    prompt: format!(
+                                        "[Speech {sp_val}/30] Tell me who left me out in that grave."
+                                    ),
+                                    is_goodbye: false,
+                                    is_barter_shortcut: false,
+                                    guided_action: openbryo_world::rpg::GuidedDialogueAction::None,
+                                    skill_check: Some(openbryo_world::rpg::DialogueSkillCheck {
+                                        av_index: 43,
+                                        required: 30,
+                                        current: sp_val,
+                                        passed: sp_val >= 30,
+                                    }),
+                                },
+                            );
+                            sess.selected = 0;
+                        }
+                    }
+                    AppOverlay::Dialogue(sess)
                 } else {
                     AppOverlay::None
                 }
+            }
+            Some("vigor-tester") | Some("chargen") => {
+                let mut cg = CharGenOverlayState::from_rpg(&rpg);
+                cg.special = [6, 7, 6, 5, 7, 6, 3];
+                cg.special_selected = 4; // Highlight INT
+                AppOverlay::CharGen(cg)
+            }
+            Some("levelup") => {
+                let mut tags = [false; 13];
+                tags[Skill::Guns.index()] = true;
+                tags[Skill::Medicine.index()] = true;
+                tags[Skill::Speech.index()] = true;
+                rpg.apply_chargen([6, 7, 6, 5, 7, 6, 3], tags);
+                let _ = rpg.award_xp(rpg.xp_next);
+                let mut lu = LevelUpOverlayState::from_rpg(&rpg);
+                let spend = lu.points_remaining.min(5);
+                lu.added_skills[Skill::Guns.index()] = spend.min(3) as u8;
+                lu.added_skills[Skill::Speech.index()] = spend.saturating_sub(3) as u8;
+                lu.points_remaining = lu.points_remaining.saturating_sub(spend);
+                lu.skill_selected = Skill::Speech.index();
+                AppOverlay::LevelUp(lu)
+            }
+            Some("pipboy-radio") => {
+                shot_radio_station = RadioStation::MojaveRadio;
+                let tracks = find_mojave_radio_mp3s(&args.data_dir);
+                shot_radio_track = tracks
+                    .first()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(openbryo_gfx::audio::pretty_track_name)
+                    .or_else(|| Some("Big Iron".to_string()));
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Data,
+                    item_cat_idx: 0,
+                    item_selected: 0,
+                    data_selected: 0,
+                })
             }
             Some("pause") => AppOverlay::Pause(PauseMenuState::default()),
             Some("pause-controls") => AppOverlay::Pause(PauseMenuState {
@@ -2742,7 +3347,10 @@ fn main() {
         let shot_hint = if matches!(overlay, AppOverlay::None)
             && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
         {
-            Some("[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu")
+            Some(args.lang.pick(
+                "[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu",
+                "[A/E] 互动/对话  [B/Tab] 哔哔小子  [R1/V] V.A.T.S.  [Start] 菜单",
+            ))
         } else {
             None
         };
@@ -2766,6 +3374,10 @@ fn main() {
                 shot_hint,
                 None,
                 &overlay,
+                args.lang,
+                shot_radio_station,
+                shot_radio_track,
+                shot_voice_playing,
             ))
         } else {
             None
@@ -2808,16 +3420,30 @@ fn main() {
         }
     }
 
-    // Initialize non-blocking SDL2 audio
+    // Initialize non-blocking SDL2 audio (Ambient Explore + Mojave Music Radio playlist)
+    let ambient_music_path = find_ambient_music_mp3(&args.data_dir);
+    let mojave_radio_tracks = find_mojave_radio_mp3s(&args.data_dir);
+    let mut radio_station = if ambient_music_path.is_some() {
+        RadioStation::Ambient
+    } else if !mojave_radio_tracks.is_empty() {
+        RadioStation::MojaveRadio
+    } else {
+        RadioStation::Off
+    };
     let mut audio = if args.enable_audio {
         let mut eng = AudioEngine::try_open(&window);
         if eng.is_active() {
-            if let Some(music_path) = find_ambient_music_mp3(&args.data_dir) {
-                eng.start_music_file(&music_path, 0.22);
-                println!("Audio active (SDL2 44.1kHz stereo) | music: {}", music_path.display());
-            } else {
-                println!("Audio active (SDL2 44.1kHz stereo)");
-            }
+            apply_radio_station(
+                radio_station,
+                ambient_music_path.as_deref(),
+                &mojave_radio_tracks,
+                &mut eng,
+            );
+            println!(
+                "Audio active (SDL2 44.1kHz stereo) | radio={} tracks | station={:?}",
+                mojave_radio_tracks.len(),
+                radio_station
+            );
         }
         eng
     } else {
@@ -2842,6 +3468,7 @@ fn main() {
     let heal_wav = resolve_sfx_fallback(
         &vfs,
         &[
+            "sound\\fx\\npc\\human\\using\\stimpak\\npc_human_using_stimpak.wav",
             "sound\\fx\\ui\\health\\ui_health_chems_wearoff.wav",
             "sound\\fx\\ui\\items\\stimpak\\",
             "sound\\fx\\ui\\items\\",
@@ -2859,6 +3486,71 @@ fn main() {
         &[
             "sound\\fx\\ui\\items\\bottlecaps\\",
             "sound\\fx\\ui\\items\\generic\\ui_items_generic_up_01.wav",
+        ],
+    );
+    let pipboy_open_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_access_up.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_ok.wav",
+        ],
+    );
+    let pipboy_close_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_access_down.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_cancel.wav",
+        ],
+    );
+    let pipboy_tab_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_tab.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_prevnext.wav",
+        ],
+    );
+    let ui_ok_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\menu\\ui_menu_ok.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_select.wav",
+        ],
+    );
+    let vats_enter_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\vats\\ui_vats_enter.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_access_up.wav",
+        ],
+    );
+    let vats_exit_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\vats\\ui_vats_exit.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_access_down.wav",
+        ],
+    );
+    let vats_select_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\vats\\ui_vats_selecttargetpart.wav",
+            "sound\\fx\\ui\\vats\\ui_vats_selecttarget.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_ok.wav",
+        ],
+    );
+    let levelup_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\ui_levelup.wav",
+            "sound\\fx\\ui\\popup\\ui_popup_experienceup.wav",
+        ],
+    );
+    let radio_click_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\pipboy\\static\\ui_static_c_01.wav",
+            "sound\\fx\\obj\\obj_radioknobturn_on.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_tuner.wav",
         ],
     );
 
@@ -2915,6 +3607,7 @@ fn main() {
     let mut prev_r2_pressed = false;
     let mut mouse_rmb_held = false;
     let mut aim_fov = 68.0f32;
+    let mut dialogue_cam: Option<DialogueCamState> = None;
     let mut anim_accum = 0.0f32;
     let mut anim_clock = 0.0f32;
     let mut last_frame_sprinting = false;
@@ -3037,6 +3730,11 @@ fn main() {
                 }
                 SdlEvent::MouseMotion { xrel, yrel, state } if !modal_open => {
                     if mouse_captured || (state & 1) != 0 {
+                        if xrel.abs() > 1 || yrel.abs() > 1 {
+                            if dialogue_cam.map(|dc| dc.restoring).unwrap_or(false) {
+                                dialogue_cam = None;
+                            }
+                        }
                         player.yaw_deg += xrel as f32 * 0.18;
                         player.pitch_deg =
                             (player.pitch_deg - yrel as f32 * 0.18).clamp(-89.0, 89.0);
@@ -3140,10 +3838,11 @@ fn main() {
         if intro_dialogue_pending && intro_banner_timer <= 0.0 {
             intro_dialogue_pending = false;
             if matches!(overlay, AppOverlay::None) {
-                if let Some(doc_actor) = scene
+                if let Some((doc_idx, doc_actor)) = scene
                     .actors
                     .iter()
-                    .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+                    .enumerate()
+                    .find(|(_, a)| a.name.to_ascii_lowercase().contains("doc mitchell"))
                 {
                     let sess = DialogueSession::start(
                         &esm,
@@ -3155,6 +3854,14 @@ fn main() {
                         scene.cell_form_id,
                     )
                     .with_speaker_ref(doc_actor.form_id);
+                    play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
+                    dialogue_cam = Some(DialogueCamState {
+                        saved_yaw: player.yaw_deg,
+                        saved_pitch: player.pitch_deg,
+                        saved_fov: aim_fov,
+                        actor_idx: doc_idx,
+                        restoring: false,
+                    });
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
@@ -3198,6 +3905,9 @@ fn main() {
                 saved_capture_before_modal = mouse_captured;
                 mouse_captured = false;
                 window.set_relative_mouse(false);
+                if let Some(sfx) = vats_enter_wav.as_deref() {
+                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                }
                 hint_dismissed_by_action = true;
                 overlay = AppOverlay::Vats {
                     session: vats,
@@ -3232,6 +3942,9 @@ fn main() {
         if toggle_pipboy {
             match overlay {
                 AppOverlay::PipBoy(_) => {
+                    if let Some(sfx) = pipboy_close_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.65);
+                    }
                     overlay = AppOverlay::None;
                     if saved_capture_before_modal {
                         mouse_captured = true;
@@ -3239,6 +3952,13 @@ fn main() {
                     }
                 }
                 _ => {
+                    if let Some(sfx) = pipboy_open_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.65);
+                    }
+                    audio.stop_voice();
+                    if let Some(dc) = &mut dialogue_cam {
+                        dc.restoring = true;
+                    }
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
@@ -3275,7 +3995,27 @@ fn main() {
         let mut pending_unlock_door: Option<usize> = None;
         match &mut overlay {
             AppOverlay::Dialogue(sess) => {
+                // Authentic Fallout Dialogue Close-Up Camera + smooth NPC face-turn!
+                if let Some(dc) = dialogue_cam {
+                    if !dc.restoring && dc.actor_idx < runtimes.len() && dc.actor_idx < scene.actors.len() {
+                        let actor = &scene.actors[dc.actor_idx];
+                        let rt = &mut runtimes[dc.actor_idx];
+                        let tgt = compute_dialogue_camera_target(
+                            player.eye_pos(),
+                            rt.pos,
+                            rt.world_aabb,
+                            actor.is_creature,
+                        );
+                        rt.yaw_rad = slew_angle_rad(rt.yaw_rad, tgt.npc_yaw_rad, dt * 7.5);
+                        player.yaw_deg = slew_angle_deg(player.yaw_deg, tgt.cam_yaw_deg, dt * 7.5);
+                        player.pitch_deg = (player.pitch_deg
+                            + (tgt.cam_pitch_deg - player.pitch_deg) * (dt * 7.5).min(1.0))
+                        .clamp(-45.0, 45.0);
+                        aim_fov += (tgt.cam_fov_deg - aim_fov) * (dt * 7.5).min(1.0);
+                    }
+                }
                 if nav_back {
+                    audio.stop_voice();
                     finished_dialogue_speaker =
                         Some((sess.speaker_base_id, sess.speaker_name.clone()));
                     close_overlay = true;
@@ -3288,9 +4028,15 @@ fn main() {
                 } else if nav_down && !sess.choices.is_empty() {
                     sess.selected = (sess.selected + 1) % sess.choices.len();
                 } else if nav_accept {
+                    let prev_level = rpg.level;
                     let outcome = sess.choose_selected_with_scripts(&esm, &mut rpg, hour);
                     for sfx in &outcome.script_report.sounds {
                         audio.play_vfs_wav(&vfs, sfx, 0.78);
+                    }
+                    if rpg.level > prev_level {
+                        if let Some(sfx) = levelup_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.85);
+                        }
                     }
                     if let Some(msg) = outcome.script_report.messages.last() {
                         toast_msg = Some((msg.clone(), now + 3.2));
@@ -3300,7 +4046,21 @@ fn main() {
                             now + 2.4,
                         ));
                     }
-                    if let Some(disc) = outcome.open_barter_discount {
+                    if outcome.open_chargen {
+                        audio.stop_voice();
+                        if let Some(dc) = &mut dialogue_cam {
+                            dc.restoring = true;
+                        }
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.72);
+                        }
+                        next_overlay_override =
+                            Some(AppOverlay::CharGen(CharGenOverlayState::from_rpg(&rpg)));
+                    } else if let Some(disc) = outcome.open_barter_discount {
+                        audio.stop_voice();
+                        if let Some(dc) = &mut dialogue_cam {
+                            dc.restoring = true;
+                        }
                         let b = BarterSession::open(
                             &esm,
                             &mut rpg,
@@ -3313,8 +4073,262 @@ fn main() {
                             status: String::new(),
                         });
                     } else if outcome.closed {
+                        audio.stop_voice();
                         finished_dialogue_speaker =
                             Some((sess.speaker_base_id, sess.speaker_name.clone()));
+                        close_overlay = true;
+                    } else {
+                        // Play the voice line for the newly advanced page or topic response!
+                        audio.stop_voice();
+                        play_dialogue_voice_line(sess, &esm, packed.as_ref(), &vfs, &mut audio);
+                    }
+                }
+            }
+            AppOverlay::CharGen(cg) => {
+                if cg.step == 0 {
+                    if nav_back {
+                        close_overlay = true;
+                    } else {
+                        if nav_up {
+                            cg.special_selected = if cg.special_selected == 0 {
+                                6
+                            } else {
+                                cg.special_selected - 1
+                            };
+                            cg.status.clear();
+                        }
+                        if nav_down {
+                            cg.special_selected = (cg.special_selected + 1) % 7;
+                            cg.status.clear();
+                        }
+                        if nav_left {
+                            let v = &mut cg.special[cg.special_selected];
+                            if *v > 1 {
+                                *v -= 1;
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                            }
+                            cg.status.clear();
+                        }
+                        if nav_right {
+                            let rem = cg.points_remaining();
+                            let v = &mut cg.special[cg.special_selected];
+                            if rem > 0 && *v < 10 {
+                                *v += 1;
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                            }
+                            cg.status.clear();
+                        }
+                        if nav_accept {
+                            if cg.points_remaining() == 0 {
+                                cg.step = 1;
+                                cg.status.clear();
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                }
+                            } else {
+                                cg.status = match args.lang {
+                                    UiLang::En => format!(
+                                        "Spend all {} remaining S.P.E.C.I.A.L. points first!",
+                                        cg.points_remaining()
+                                    ),
+                                    UiLang::Zh => format!(
+                                        "请先分配完剩余的 {} 点基础属性!",
+                                        cg.points_remaining()
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    // Step 2: 3 Tag Skills
+                    if nav_back {
+                        cg.step = 0;
+                        cg.status.clear();
+                    } else {
+                        if nav_up {
+                            cg.skill_selected = if cg.skill_selected == 0 {
+                                12
+                            } else {
+                                cg.skill_selected - 1
+                            };
+                        }
+                        if nav_down {
+                            cg.skill_selected = (cg.skill_selected + 1) % 13;
+                        }
+                        if nav_left && cg.skill_selected >= 7 {
+                            cg.skill_selected -= 7;
+                        }
+                        if nav_right && cg.skill_selected < 6 {
+                            cg.skill_selected += 7;
+                        }
+                        if nav_accept {
+                            let idx = cg.skill_selected;
+                            let count = cg.tag_skills.iter().filter(|&&b| b).count();
+                            if cg.tag_skills[idx] {
+                                cg.tag_skills[idx] = false;
+                                cg.status.clear();
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                            } else if count < 3 {
+                                cg.tag_skills[idx] = true;
+                                cg.status.clear();
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                }
+                            } else {
+                                cg.status = args
+                                    .lang
+                                    .pick(
+                                        "3 Tag Skills already chosen! Press [X/R] to confirm.",
+                                        "已选满 3 项专长! 按 [X/R] 确认完成。",
+                                    )
+                                    .to_string();
+                            }
+                        }
+                        if nav_take_all {
+                            let count = cg.tag_skills.iter().filter(|&&b| b).count();
+                            if count == 3 {
+                                rpg.apply_chargen(cg.special, cg.tag_skills);
+                                if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.8);
+                                }
+                                toast_msg = Some((
+                                    args.lang
+                                        .pick(
+                                            "S.P.E.C.I.A.L. & Tag Skills Confirmed!",
+                                            "活力测试机配置完成! 属性与专长已生效",
+                                        )
+                                        .to_string(),
+                                    now + 3.0,
+                                ));
+                                close_overlay = true;
+                            } else {
+                                cg.status = match args.lang {
+                                    UiLang::En => {
+                                        format!("Select {} more Tag Skill(s) first.", 3 - count)
+                                    }
+                                    UiLang::Zh => {
+                                        format!("请再选择 {} 项专长技能。", 3 - count)
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            AppOverlay::LevelUp(lu) => {
+                if lu.step == 0 {
+                    if nav_back {
+                        close_overlay = true;
+                    } else {
+                        if nav_up {
+                            lu.skill_selected = if lu.skill_selected == 0 {
+                                12
+                            } else {
+                                lu.skill_selected - 1
+                            };
+                        }
+                        if nav_down {
+                            lu.skill_selected = (lu.skill_selected + 1) % 13;
+                        }
+                        if nav_left {
+                            let idx = lu.skill_selected;
+                            if lu.added_skills[idx] > 0 {
+                                lu.added_skills[idx] -= 1;
+                                lu.points_remaining += 1;
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                            }
+                        }
+                        if nav_right {
+                            let idx = lu.skill_selected;
+                            let cur = lu.base_skills[idx] as u16 + lu.added_skills[idx] as u16;
+                            if lu.points_remaining > 0 && cur < 100 {
+                                lu.added_skills[idx] += 1;
+                                lu.points_remaining -= 1;
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                            }
+                        }
+                        if nav_accept {
+                            if lu.points_remaining == 0 {
+                                if lu.has_pending_perk {
+                                    lu.step = 1;
+                                    lu.status.clear();
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                    }
+                                } else {
+                                    let _ = rpg.apply_level_up(lu.added_skills, None);
+                                    if let Some(sfx) =
+                                        levelup_wav.as_deref().or(ui_ok_wav.as_deref())
+                                    {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.8);
+                                    }
+                                    toast_msg = Some((
+                                        args.lang
+                                            .pick("Skill Points Applied!", "技能点数分配完成!")
+                                            .to_string(),
+                                        now + 2.6,
+                                    ));
+                                    close_overlay = true;
+                                }
+                            } else {
+                                lu.status = match args.lang {
+                                    UiLang::En => format!(
+                                        "Allocate {} remaining skill point(s) first.",
+                                        lu.points_remaining
+                                    ),
+                                    UiLang::Zh => format!(
+                                        "请先分配剩余的 {} 点技能点。",
+                                        lu.points_remaining
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                } else if nav_back {
+                    if rpg.pending_skill_points > 0 {
+                        lu.step = 0;
+                        lu.status.clear();
+                    } else {
+                        close_overlay = true;
+                    }
+                } else {
+                    if nav_up {
+                        lu.perk_selected = if lu.perk_selected == 0 {
+                            Perk::ALL.len() - 1
+                        } else {
+                            lu.perk_selected - 1
+                        };
+                    }
+                    if nav_down {
+                        lu.perk_selected = (lu.perk_selected + 1) % Perk::ALL.len();
+                    }
+                    if nav_accept {
+                        let chosen = Perk::ALL
+                            .get(lu.perk_selected)
+                            .copied()
+                            .unwrap_or(Perk::Toughness);
+                        let _ = rpg.apply_level_up(lu.added_skills, Some(chosen));
+                        if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                            audio.play_vfs_wav(&vfs, sfx, 0.85);
+                        }
+                        let pname = args.lang.perk_name(chosen.id());
+                        toast_msg = Some((
+                            match args.lang {
+                                UiLang::En => format!("Level-Up Complete! Perk: {pname}"),
+                                UiLang::Zh => format!("升级加点完成! 获得特长: {pname}"),
+                            },
+                            now + 3.0,
+                        ));
                         close_overlay = true;
                     }
                 }
@@ -3341,7 +4355,15 @@ fn main() {
                         };
                     }
                     match pb.tab {
-                        PipBoyTab::Stats => {}
+                        PipBoyTab::Stats => {
+                            if nav_accept && rpg.has_pending_level_up() {
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                }
+                                next_overlay_override =
+                                    Some(AppOverlay::LevelUp(LevelUpOverlayState::from_rpg(&rpg)));
+                            }
+                        }
                         PipBoyTab::Items => {
                             let n_cats = ItemCategory::ALL_TABS.len();
                             if nav_left {
@@ -3424,7 +4446,7 @@ fn main() {
                             }
                         }
                         PipBoyTab::Data => {
-                            let total_actions = 2 + FAST_TRAVEL_LOCATIONS.len();
+                            let total_actions = 3 + FAST_TRAVEL_LOCATIONS.len();
                             if nav_up {
                                 pb.data_selected = if pb.data_selected == 0 {
                                     total_actions - 1
@@ -3437,6 +4459,26 @@ fn main() {
                             }
                             if nav_accept {
                                 if pb.data_selected == 0 {
+                                    // Cycle Pip-Boy Radio: OFF -> Ambient Explore -> Mojave Music Radio
+                                    radio_station = radio_station.next();
+                                    if let Some(sfx) = radio_click_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.62);
+                                    }
+                                    apply_radio_station(
+                                        radio_station,
+                                        ambient_music_path.as_deref(),
+                                        &mojave_radio_tracks,
+                                        &mut audio,
+                                    );
+                                    let st_name = args.lang.radio_station_name(radio_station.as_u8());
+                                    toast_msg = Some((
+                                        format!(
+                                            "{}: {st_name}",
+                                            args.lang.pick("Radio", "电台")
+                                        ),
+                                        now + 2.4,
+                                    ));
+                                } else if pb.data_selected == 1 {
                                     let sd = SaveData::from_runtime(
                                         &current_cell,
                                         &args.world,
@@ -3456,7 +4498,7 @@ fn main() {
                                                 Some((format!("Save Failed: {e}"), now + 3.0))
                                         }
                                     }
-                                } else if pb.data_selected == 1 {
+                                } else if pb.data_selected == 2 {
                                     if let Ok(sd) = SaveData::read_from_file(&save_path) {
                                         pending_fast_travel = Some((
                                             sd.cell_spec.clone(),
@@ -3470,7 +4512,7 @@ fn main() {
                                         toast_msg = Some(("No Save Found".into(), now + 2.0));
                                     }
                                 } else if let Some(ft) =
-                                    FAST_TRAVEL_LOCATIONS.get(pb.data_selected - 2)
+                                    FAST_TRAVEL_LOCATIONS.get(pb.data_selected - 3)
                                 {
                                     pending_fast_travel = Some((
                                         ft.cell_spec.to_string(),
@@ -3597,6 +4639,9 @@ fn main() {
                             hitmarker =
                                 Some((label, shot.part == VatsBodyPart::Head || shot.crit, now + 0.7));
                             if let Some(lvl) = shot.level_up_toast {
+                                if let Some(sfx) = levelup_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                }
                                 toast_msg = Some((lvl, now + 3.2));
                             } else if let Some(qt) = shot.quest_toast {
                                 toast_msg = Some((qt, now + 3.2));
@@ -3639,8 +4684,8 @@ fn main() {
                             Ok(q) => {
                                 *status =
                                     format!("Queued {} ({}%)", q.part.label(), q.hit_chance);
-                                if let Some(sfx) = pickup_wav.as_deref() {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                if let Some(sfx) = vats_select_wav.as_deref().or(pickup_wav.as_deref()) {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.55);
                                 }
                             }
                             Err(msg) => *status = msg.to_string(),
@@ -3648,6 +4693,9 @@ fn main() {
                     }
                     if nav_back {
                         if !session.pop_last_shot() {
+                            if let Some(sfx) = vats_exit_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.65);
+                            }
                             close_overlay = true;
                         } else {
                             *status = "Removed queued shot".to_string();
@@ -3818,6 +4866,21 @@ fn main() {
                                 };
                                 toast_msg = Some((pm.status.clone(), now + 2.0));
                             }
+                            PauseAction::LevelUp => {
+                                if rpg.has_pending_level_up() {
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                    }
+                                    next_overlay_override = Some(AppOverlay::LevelUp(
+                                        LevelUpOverlayState::from_rpg(&rpg),
+                                    ));
+                                } else {
+                                    next_overlay_override = Some(AppOverlay::PipBoy(PipBoyState {
+                                        tab: PipBoyTab::Stats,
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
                             PauseAction::Quit => {
                                 running = false;
                             }
@@ -3831,10 +4894,22 @@ fn main() {
         if let Some(next_ov) = next_overlay_override {
             overlay = next_ov;
         } else if close_overlay {
+            if matches!(overlay, AppOverlay::Dialogue(_)) {
+                audio.stop_voice();
+                if let Some(dc) = &mut dialogue_cam {
+                    dc.restoring = true;
+                }
+            }
             overlay = AppOverlay::None;
             if let Some((base_id, spk_name)) = finished_dialogue_speaker {
+                let prev_lvl = rpg.level;
                 if let Some(qt) = rpg.on_talked_to_npc(base_id, &spk_name) {
                     toast_msg = Some((qt, now + 3.4));
+                }
+                if rpg.level > prev_lvl {
+                    if let Some(sfx) = levelup_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                    }
                 }
             }
             if saved_capture_before_modal {
@@ -4047,12 +5122,26 @@ fn main() {
                 hour = (hour + 4.0 * dt).rem_euclid(24.0);
             }
 
-            // Smooth Aim/Zoom (Right Mouse or Gamepad L2)
+            // Smooth Aim/Zoom (Right Mouse or Gamepad L2) + smooth post-dialogue FOV/angle restore
             let aiming =
                 mouse_rmb_held || window.controller_trigger(CONTROLLER_AXIS_TRIGGERLEFT) > 0.25;
             let target_aim = if aiming { 1.0 } else { 0.0 };
             vm_anim.aim_blend += (target_aim - vm_anim.aim_blend) * (dt * 12.0).min(1.0);
-            aim_fov = 68.0 - 18.0 * vm_anim.aim_blend;
+            if let Some(dc) = dialogue_cam {
+                if dc.restoring {
+                    player.yaw_deg = slew_angle_deg(player.yaw_deg, dc.saved_yaw, dt * 9.0);
+                    player.pitch_deg = (player.pitch_deg
+                        + (dc.saved_pitch - player.pitch_deg) * (dt * 9.0).min(1.0))
+                    .clamp(-89.0, 89.0);
+                    aim_fov += (dc.saved_fov - aim_fov) * (dt * 9.0).min(1.0);
+                    let dyaw = ((dc.saved_yaw - player.yaw_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+                    if dyaw < 0.5 && (dc.saved_pitch - player.pitch_deg).abs() < 0.5 && (dc.saved_fov - aim_fov).abs() < 0.5 {
+                        dialogue_cam = None;
+                    }
+                }
+            } else {
+                aim_fov = 68.0 - 18.0 * vm_anim.aim_blend;
+            }
 
             // Decay weapon & damage animations
             fire_cooldown = (fire_cooldown - dt).max(0.0);
@@ -4230,10 +5319,11 @@ fn main() {
                     audio.play_vfs_wav(&vfs, &shot_wav, 0.85);
 
                     let cam = camera_from_player(&player, &scene, aim_fov);
+                    let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
                     if let Some(hit) = fire_hitscan_shot(
                         cam.pos,
                         cam.forward(),
-                        base_dmg,
+                        scaled_dmg,
                         max_range,
                         &scene,
                         &mut runtimes,
@@ -4246,6 +5336,9 @@ fn main() {
                         };
                         hitmarker = Some((label, hit.headshot, now + 0.55));
                         if let Some(lvl) = hit.level_up_toast {
+                            if let Some(sfx) = levelup_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.85);
+                            }
                             toast_msg = Some((lvl, now + 3.2));
                         } else if let Some(qt) = hit.quest_toast {
                             toast_msg = Some((qt, now + 3.2));
@@ -4297,17 +5390,27 @@ fn main() {
                                         format!("{} Requires Key", door.name),
                                         now + 2.2,
                                     ));
+                                } else if rpg.skill(Skill::Lockpick)
+                                    < required_lockpick_skill(lock.level)
+                                {
+                                    let req = required_lockpick_skill(lock.level);
+                                    let cur = rpg.skill(Skill::Lockpick);
+                                    toast_msg = Some((
+                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        now + 2.4,
+                                    ));
                                 } else if rpg.bobby_pin_count(&esm) == 0 {
                                     toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
                                 } else {
                                     saved_capture_before_modal = mouse_captured;
                                     mouse_captured = false;
                                     window.set_relative_mouse(false);
-                                    overlay = AppOverlay::Lockpick(LockpickSession::open(
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
                                         LockpickTargetKind::Door(door_idx),
                                         door.form_id,
                                         &door.name,
                                         lock,
+                                        rpg.skill(Skill::Lockpick),
                                     ));
                                 }
                             }
@@ -4426,17 +5529,27 @@ fn main() {
                                         format!("{} Requires Key", cont.name),
                                         now + 2.2,
                                     ));
+                                } else if rpg.skill(Skill::Lockpick)
+                                    < required_lockpick_skill(lock.level)
+                                {
+                                    let req = required_lockpick_skill(lock.level);
+                                    let cur = rpg.skill(Skill::Lockpick);
+                                    toast_msg = Some((
+                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        now + 2.4,
+                                    ));
                                 } else if rpg.bobby_pin_count(&esm) == 0 {
                                     toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
                                 } else {
                                     saved_capture_before_modal = mouse_captured;
                                     mouse_captured = false;
                                     window.set_relative_mouse(false);
-                                    overlay = AppOverlay::Lockpick(LockpickSession::open(
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
                                         LockpickTargetKind::Container(idx),
                                         cont.form_id,
                                         &cont.name,
                                         lock,
+                                        rpg.skill(Skill::Lockpick),
                                     ));
                                 }
                             }
@@ -4456,6 +5569,22 @@ fn main() {
                                 source: LootSource::Container(idx),
                                 selected: 0,
                             });
+                        }
+                    }
+                    LookHit::Activator(idx) => {
+                        let act = &scene.activators[idx];
+                        if act.is_vigor_tester() {
+                            if let Some(sfx) = ui_ok_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            saved_capture_before_modal = mouse_captured;
+                            mouse_captured = false;
+                            window.set_relative_mouse(false);
+                            hint_dismissed_by_action = true;
+                            overlay =
+                                AppOverlay::CharGen(CharGenOverlayState::from_rpg(&rpg));
+                        } else {
+                            toast_msg = Some((format!("Activated {}", act.name), now + 2.0));
                         }
                     }
                     LookHit::Actor { index, dist } if dist <= ACTOR_INTERACT_REACH => {
@@ -4480,6 +5609,20 @@ fn main() {
                                 scene.cell_form_id,
                             )
                             .with_speaker_ref(actor.form_id);
+                            play_dialogue_voice_line(
+                                &sess,
+                                &esm,
+                                packed.as_ref(),
+                                &vfs,
+                                &mut audio,
+                            );
+                            dialogue_cam = Some(DialogueCamState {
+                                saved_yaw: player.yaw_deg,
+                                saved_pitch: player.pitch_deg,
+                                saved_fov: aim_fov,
+                                actor_idx: index,
+                                restoring: false,
+                            });
                             saved_capture_before_modal = mouse_captured;
                             mouse_captured = false;
                             window.set_relative_mouse(false);
@@ -4775,14 +5918,24 @@ fn main() {
         });
         let (dw, dh) = window.drawable_size();
         let active_hint = if !hint_dismissed_by_action && now < hint_strip_until {
-            Some("[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu")
+            Some(args.lang.pick(
+                "[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu",
+                "[A/E] 互动/对话  [B/Tab] 哔哔小子  [R1/V] V.A.T.S.  [Start] 菜单",
+            ))
         } else {
             None
         };
         let active_intro_banner = if intro_banner_timer > 0.0 {
             Some((
-                "AIN'T THAT A KICK IN THE HEAD".to_string(),
-                "Goodsprings - Doc Mitchell's House".to_string(),
+                args.lang
+                    .pick("AIN'T THAT A KICK IN THE HEAD", "当头一棒 · 莫哈韦序章")
+                    .to_string(),
+                args.lang
+                    .pick(
+                        "Goodsprings - Doc Mitchell's House",
+                        "古德斯普林斯 · 米切尔医生的诊所",
+                    )
+                    .to_string(),
                 (intro_banner_timer / 0.65).clamp(0.0, 1.0),
             ))
         } else {
@@ -4808,6 +5961,10 @@ fn main() {
                 active_hint,
                 active_intro_banner,
                 &overlay,
+                args.lang,
+                radio_station,
+                audio.current_music_track(),
+                audio.is_voice_playing(),
             ))
         } else {
             None

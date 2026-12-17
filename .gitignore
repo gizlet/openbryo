@@ -48,6 +48,10 @@ packeddata/
 *.OBCELL
 *.obmsh
 *.OBMSH
+*.obanim
+*.OBANIM
+*.obvox
+*.OBVOX
 
 # Screenshots & local captures
 *.ppm

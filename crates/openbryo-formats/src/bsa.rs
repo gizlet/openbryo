@@ -369,6 +369,116 @@ impl Vfs {
         }
         None
     }
+
+    /// Collect all VFS paths matching a normalized prefix and file extension (deduplicated & sorted).
+    pub fn list_with_prefix(&self, prefix: &str, ext: &str) -> Vec<String> {
+        let norm_prefix = normalize_vfs_path(prefix);
+        let ext_lower = ext.to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        for k in self.loose_files.keys() {
+            if k.starts_with(&norm_prefix) && k.ends_with(&ext_lower) {
+                seen.insert(k.clone());
+            }
+        }
+        for archive in &self.archives {
+            for k in archive.keys() {
+                if k.starts_with(&norm_prefix) && k.ends_with(&ext_lower) {
+                    seen.insert(k.to_string());
+                }
+            }
+        }
+        let mut out: Vec<String> = seen.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Resolve a Fallout: New Vegas voice `.ogg` entry for `(voice_type_edid, info_form_id, resp_num)`.
+    /// Tries the exact predicted path in O(1) first, then falls back to suffix match inside the
+    /// voice type's folder (`sound\voice\falloutnv.esm\<vt_lower>\..._<info_hex8>_<resp>.ogg`).
+    pub fn find_voice_ogg(
+        &self,
+        voice_type_edid: &str,
+        info_form_id: u32,
+        resp_num: u8,
+        exact_candidate: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cand) = exact_candidate {
+            let norm = normalize_vfs_path(cand);
+            if self.exists(&norm) {
+                return Some(norm);
+            }
+        }
+        let folder_prefix = format!(
+            "sound\\voice\\falloutnv.esm\\{}\\",
+            voice_type_edid.to_ascii_lowercase()
+        );
+        let suffix = format!("_{info_form_id:08x}_{resp_num}.ogg");
+        for k in self.loose_files.keys() {
+            if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
+                return Some(k.clone());
+            }
+        }
+        for archive in &self.archives {
+            for k in archive.keys() {
+                if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
+                    return Some(k.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Build a fast O(1) lookup table `(voicetype_lower, info_form_id, resp_num) -> vfs_path`
+    /// in a single scan over the given lowercase voice type folders (used by `openbryo pack`).
+    pub fn build_voice_lookup_map(
+        &self,
+        voice_types_lower: &std::collections::HashSet<String>,
+    ) -> HashMap<(String, u32, u8), String> {
+        let mut map = HashMap::new();
+        if voice_types_lower.is_empty() {
+            return map;
+        }
+        let mut consider = |k: &str| {
+            let Some(rest) = k.strip_prefix("sound\\voice\\falloutnv.esm\\") else {
+                return;
+            };
+            let Some((vt, fname)) = rest.split_once('\\') else {
+                return;
+            };
+            if !voice_types_lower.contains(vt) {
+                return;
+            }
+            let Some(stem) = fname.strip_suffix(".ogg") else {
+                return;
+            };
+            let Some((head, resp_str)) = stem.rsplit_once('_') else {
+                return;
+            };
+            let Ok(resp_num) = resp_str.parse::<u8>() else {
+                return;
+            };
+            let Some((_, hex8)) = head.rsplit_once('_') else {
+                return;
+            };
+            if hex8.len() != 8 {
+                return;
+            }
+            let Ok(info_id) = u32::from_str_radix(hex8, 16) else {
+                return;
+            };
+            map.entry((vt.to_string(), info_id, resp_num))
+                .or_insert_with(|| k.to_string());
+        };
+        for k in self.loose_files.keys() {
+            consider(k);
+        }
+        for archive in &self.archives {
+            for k in archive.keys() {
+                consider(k);
+            }
+        }
+        map
+    }
 }
 
 fn index_loose_dir(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) {

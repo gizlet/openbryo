@@ -125,6 +125,7 @@ pub struct Gl {
     pub ActiveTexture: unsafe extern "C" fn(GLenum),
     pub TexParameteri: unsafe extern "C" fn(GLenum, GLenum, GLint),
     pub TexImage2D: unsafe extern "C" fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void),
+    pub TexSubImage2D: unsafe extern "C" fn(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *const c_void),
     pub CompressedTexImage2D: unsafe extern "C" fn(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, *const c_void),
     pub GenerateMipmap: unsafe extern "C" fn(GLenum),
     pub DeleteTextures: unsafe extern "C" fn(GLsizei, *const GLuint),
@@ -232,6 +233,10 @@ impl Gl {
             TexImage2D: load_fn!(
                 TexImage2D,
                 unsafe extern "C" fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void)
+            ),
+            TexSubImage2D: load_fn!(
+                TexSubImage2D,
+                unsafe extern "C" fn(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *const c_void)
             ),
             CompressedTexImage2D: load_fn!(
                 CompressedTexImage2D,
