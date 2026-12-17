@@ -65,7 +65,7 @@ pub fn run_test_phase_a(
     println!("=== openbryo Phase A automated --test-phase-a verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game(esm);
+    let mut rpg = RpgState::new_game_with_test_kit(esm);
 
     // 1. Load GSDocMitchellHouse and verify Vit-o-matic Vigor Tester activator + Doc Mitchell close-up
     let doc_scene = load_scene_any(

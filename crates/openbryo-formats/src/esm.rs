@@ -163,6 +163,8 @@ pub struct NpcRecord {
     pub item_counts: Vec<(u32, i32)>,
     /// `SNAM` faction memberships `(faction_form_id, rank)`.
     pub factions: Vec<(u32, i8)>,
+    /// `PKID` ordered Radiant AI package FormIDs attached to this NPC.
+    pub packages: Vec<u32>,
 }
 
 impl NpcRecord {
@@ -188,6 +190,8 @@ pub struct CreaRecord {
     pub inventory: Vec<(u32, i32)>,
     /// `SNAM` faction memberships `(faction_form_id, rank)`.
     pub factions: Vec<(u32, i8)>,
+    /// `PKID` ordered Radiant AI package FormIDs attached to this creature (e.g. Victor, Cheyenne).
+    pub packages: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -454,12 +458,193 @@ impl Condition {
     }
 }
 
+/// Radiant AI `PACK` `PKDT[4]` package type constants (Bethesda Gamebryo / FNV).
+pub const PACK_TYPE_FIND: u8 = 0;
+pub const PACK_TYPE_FOLLOW: u8 = 1;
+pub const PACK_TYPE_ESCORT: u8 = 2;
+pub const PACK_TYPE_EAT: u8 = 3;
+pub const PACK_TYPE_SLEEP: u8 = 4;
+pub const PACK_TYPE_WANDER: u8 = 5;
+pub const PACK_TYPE_TRAVEL: u8 = 6;
+pub const PACK_TYPE_ACCOMPANY: u8 = 7;
+pub const PACK_TYPE_USE_ITEM_AT: u8 = 8;
+pub const PACK_TYPE_AMBUSH: u8 = 9;
+pub const PACK_TYPE_FLEE_NOT_COMBAT: u8 = 10;
+pub const PACK_TYPE_SANDBOX: u8 = 12;
+pub const PACK_TYPE_PATROL: u8 = 13;
+pub const PACK_TYPE_GUARD: u8 = 14;
+pub const PACK_TYPE_DIALOGUE: u8 = 15;
+
+/// `PACK` `PSDT` schedule subrecord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageSchedule {
+    pub month: i8,
+    pub day_of_week: i8,
+    pub date: u8,
+    /// `-1` = any hour; `0..=23` = start hour.
+    pub hour: i8,
+    /// Duration in game hours (`0` = any / indefinite when `hour < 0`, or 1+ hours).
+    pub duration: u8,
+}
+
+impl Default for PackageSchedule {
+    fn default() -> Self {
+        Self {
+            month: -1,
+            day_of_week: -1,
+            date: 0,
+            hour: -1,
+            duration: 0,
+        }
+    }
+}
+
+impl PackageSchedule {
+    /// Returns `true` if this package's time window is active at `game_hour` (`0.0..24.0`),
+    /// handling `-1` (always active) and midnight wraparound (e.g. `22:00` for `10h` -> `22..24` or `0..8`).
+    pub fn is_active_at_hour(&self, game_hour: f32) -> bool {
+        if self.hour < 0 || self.duration == 0 || self.duration >= 24 {
+            return true;
+        }
+        let h = game_hour.rem_euclid(24.0);
+        let start = (self.hour as f32).rem_euclid(24.0);
+        let dur = self.duration as f32;
+        let end = start + dur;
+        if end <= 24.0 {
+            h >= start && h < end
+        } else {
+            h >= start || h < (end - 24.0)
+        }
+    }
+}
+
+/// `PACK` `PLDT`/`PLD2` location subrecord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageLocation {
+    /// `0=NearRef, 1=InCell, 2=NearCurrentLoc, 3=NearEditorLoc, 4=ObjectID, 5=ObjectType, 6=NearLinkedRef`
+    pub loc_type: i32,
+    pub loc_id: u32,
+    pub radius: i32,
+}
+
+/// `PACK` `PTDT`/`PTD2` target subrecord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageTarget {
+    /// `0=SpecificRef, 1=ObjectID, 2=ObjectType, 3=LinkedRef`
+    pub target_type: i32,
+    pub target_id: u32,
+    pub count_or_dist: i32,
+}
+
+/// Bethesda Radiant AI `PACK` record (`EDID`, `PKDT`, `PSDT`, `PLDT`, `PTDT`, `CTDA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackageRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub flags: u32,
+    pub package_type: u8,
+    pub schedule: PackageSchedule,
+    pub location: Option<PackageLocation>,
+    pub target: Option<PackageTarget>,
+    pub conditions: Vec<Condition>,
+}
+
+/// Bethesda `MESG` message box & corner notification record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`, `INAM`, `TNAM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub title: String,
+    pub desc: String,
+    /// `DNAM`: bit 0 (`0x01`) = Modal MessageBox (vs corner toast), bit 1 (`0x02`) = Auto-display.
+    pub flags: u32,
+    pub buttons: Vec<String>,
+    pub icon_id: Option<u32>,
+    pub display_time: u32,
+}
+
+impl MessageRecord {
+    pub fn is_message_box(&self) -> bool {
+        (self.flags & 0x01) != 0
+    }
+
+    pub fn is_auto_display(&self) -> bool {
+        (self.flags & 0x02) != 0
+    }
+
+    /// Clean Bethesda control-binding macro placeholders (e.g. `&sUActnMenumode;`) into readable hints.
+    pub fn cleaned_desc(&self) -> String {
+        let mut s = self.desc.replace("\r\n", "\n");
+        let replacements = [
+            ("&sUActnMenumode;", "press [B / Tab]"),
+            ("&-sUActnMenumode;", "[B / Tab]"),
+            ("&sUActnUse;", "press [R2 / Click]"),
+            ("&sUActnBlock;", "hold [L2 / Right-Click]"),
+            ("&sUActnJump;", "press [Y / Space]"),
+            ("&sUActnSneak;", "press [L3 / Ctrl]"),
+            ("&sUActnVATS;", "press [R1 / V]"),
+            ("&sUActnGrab;", "press [A / E]"),
+            ("&sUActnActivate;", "press [A / E]"),
+            ("&sUActnToggleRun;", "hold [L1 / Shift]"),
+            ("&-sUActnForward;", "W"),
+            ("&-sUActnSldleft;", "A"),
+            ("&-sUActnBack;", "S"),
+            ("&-sUActnSldright;", "D"),
+        ];
+        for (pat, rep) in replacements {
+            if s.contains(pat) {
+                s = s.replace(pat, rep);
+            }
+        }
+        s.trim().to_string()
+    }
+}
+
+/// Single NavMesh triangle (`NVTR` 16-byte entry or `NVNM` triangle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavMeshTriangle {
+    pub verts: [u16; 3],
+    /// Neighbor triangle indices for edges `(v0-v1, v1-v2, v2-v0)`. `0xFFFF` = border edge.
+    /// When `(flags & (1 << edge)) != 0`, this value indexes into `NavMeshRecord::external_conns`.
+    pub neighbors: [u16; 3],
+    pub flags: u32,
+}
+
+impl NavMeshTriangle {
+    #[inline]
+    pub fn is_edge_external(&self, edge: usize) -> bool {
+        edge < 3 && (self.flags & (1u32 << edge)) != 0
+    }
+}
+
+/// Cross-cell NavMesh portal connection (`NVEX` 10-byte entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavMeshExtConn {
+    pub flags: u32,
+    pub target_navm_id: u32,
+    pub target_tri: u16,
+}
+
+/// Bethesda `NAVM` navigation mesh record inside interior & exterior `CELL` child groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavMeshRecord {
+    pub form_id: u32,
+    pub version: u32,
+    pub cell_id: u32,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<NavMeshTriangle>,
+    pub external_conns: Vec<NavMeshExtConn>,
+}
+
 /// Evaluation context for `CTDA` dialogue/quest conditions.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionContext {
     pub speaker_base_id: u32,
     pub speaker_race_id: Option<u32>,
     pub speaker_is_creature: bool,
+    pub speaker_is_female: bool,
+    pub speaker_voice_type_id: Option<u32>,
+    pub speaker_factions: Vec<u32>,
     pub current_cell_id: Option<u32>,
     pub quest_stages: HashMap<u32, i16>,
     pub completed_stages: std::collections::HashSet<(u32, i16)>,
@@ -480,8 +665,11 @@ pub const CTDA_GET_STAGE_DONE: u16 = 59;
 pub const CTDA_GET_IS_CREATURE: u16 = 64;
 pub const CTDA_GET_IN_CELL: u16 = 67;
 pub const CTDA_GET_IS_RACE: u16 = 69;
+pub const CTDA_GET_IS_SEX: u16 = 70;
+pub const CTDA_GET_IN_FACTION: u16 = 71;
 pub const CTDA_GET_IS_ID: u16 = 72;
 pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
+pub const CTDA_GET_IS_VOICE_TYPE: u16 = 427;
 
 /// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +785,25 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
         }
         CTDA_GET_IS_RACE => {
             if ctx.speaker_race_id == Some(cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IS_SEX => {
+            // param1: 0 = Male, 1 = Female
+            let matches = (cond.param1 == 1) == ctx.speaker_is_female;
+            if matches { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IN_FACTION => {
+            if ctx.speaker_factions.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IS_VOICE_TYPE => {
+            if ctx.speaker_voice_type_id == Some(cond.param1) {
                 1.0
             } else {
                 0.0
@@ -842,8 +1049,17 @@ pub struct PlacedRef {
     pub xtel: Option<DoorTeleport>,
     pub lock: Option<LockData>,
     pub owner_id: Option<u32>,
-    /// `XLKR` Linked Reference FormID (e.g. a `TERM` linked to a locked Safe `REFR`).
+    /// `XLKR` Linked Reference FormID (e.g. a `TERM` linked to a locked Safe `REFR`, or patrol chain link).
     pub linked_ref_id: Option<u32>,
+    /// `XPRD` Patrol marker idle wait time in seconds.
+    pub patrol_idle_secs: Option<f32>,
+    /// `XPPA` Marker flag indicating a patrol point.
+    pub is_patrol_point: bool,
+    /// `INAM` Patrol idle animation FormID (when present on a patrol marker).
+    pub patrol_idle_id: Option<u32>,
+    /// `XESP` Enable parent FormID + flags (`bit 0 = Set Enable State to Opposite of Parent`).
+    pub enable_parent_id: Option<u32>,
+    pub enable_parent_flags: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -855,6 +1071,9 @@ pub struct PlacedActor {
     pub pos: [f32; 3],
     pub rot: [f32; 3],
     pub scale: f32,
+    pub linked_ref_id: Option<u32>,
+    pub patrol_idle_secs: Option<f32>,
+    pub enable_parent_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -886,6 +1105,7 @@ pub struct CellContents {
     pub refrs: Vec<PlacedRef>,
     pub actors: Vec<PlacedActor>,
     pub land: Option<LandData>,
+    pub navmeshes: Vec<NavMeshRecord>,
 }
 
 /// Indexed ESM file supporting fast on-demand loading of individual cells and persistent world refs.
@@ -916,6 +1136,8 @@ pub struct EsmIndex {
     pub loading_screens: Vec<LoadingScreenRecord>,
     pub terminals: HashMap<u32, TerminalRecord>,
     pub factions: HashMap<u32, String>,
+    pub packages: HashMap<u32, PackageRecord>,
+    pub messages: HashMap<u32, MessageRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -958,6 +1180,8 @@ impl EsmIndex {
         let mut loading_screens = Vec::new();
         let mut terminals = HashMap::new();
         let mut factions = HashMap::new();
+        let mut packages = HashMap::new();
+        let mut messages = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -1045,6 +1269,12 @@ impl EsmIndex {
                 } else if &label == b"LSCR" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_loading_screens_buf(&data, &mut loading_screens)?;
+                } else if &label == b"PACK" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_packages_buf(&data, &mut packages)?;
+                } else if &label == b"MESG" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_messages_buf(&data, &mut messages)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -1113,6 +1343,8 @@ impl EsmIndex {
             loading_screens,
             terminals,
             factions,
+            packages,
+            messages,
             texture_sets,
             land_textures,
             interior_cells,
@@ -1195,6 +1427,8 @@ impl EsmIndex {
             loading_screens: Vec::new(),
             terminals: HashMap::new(),
             factions: HashMap::new(),
+            packages: HashMap::new(),
+            messages: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
@@ -1223,6 +1457,59 @@ impl EsmIndex {
     pub fn with_factions(mut self, factions: HashMap<u32, String>) -> Self {
         self.factions = factions;
         self
+    }
+
+    pub fn with_packages(mut self, packages: HashMap<u32, PackageRecord>) -> Self {
+        self.packages = packages;
+        self
+    }
+
+    pub fn with_messages(mut self, messages: HashMap<u32, MessageRecord>) -> Self {
+        self.messages = messages;
+        self
+    }
+
+    pub fn find_package_by_edid(&self, edid: &str) -> Option<&PackageRecord> {
+        self.packages
+            .values()
+            .find(|p| p.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_message_by_edid(&self, edid: &str) -> Option<&MessageRecord> {
+        self.messages
+            .values()
+            .find(|m| m.edid.eq_ignore_ascii_case(edid))
+    }
+
+    /// Resolve ordered `PKID` Radiant AI packages for an `NPC_` or `CREA`, following up to 3 `TPLT` hops.
+    pub fn resolve_actor_packages(&self, base_id: u32, is_creature: bool) -> Vec<u32> {
+        let mut cur = base_id;
+        for _ in 0..4 {
+            if is_creature {
+                let Some(c) = self.creatures.get(&cur) else {
+                    break;
+                };
+                if !c.packages.is_empty() {
+                    return c.packages.clone();
+                }
+                match c.template_id {
+                    Some(t) => cur = t,
+                    None => break,
+                }
+            } else {
+                let Some(n) = self.npcs.get(&cur) else {
+                    break;
+                };
+                if !n.packages.is_empty() {
+                    return n.packages.clone();
+                }
+                match n.template_id {
+                    Some(t) => cur = t,
+                    None => break,
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub fn find_terminal_by_edid(&self, edid: &str) -> Option<&TerminalRecord> {
@@ -2200,6 +2487,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut inventory = Vec::new();
         let mut item_counts = Vec::new();
         let mut factions = Vec::new();
+        let mut packages = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -2287,6 +2575,12 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                         factions.push((fid, rank));
                     }
                 }
+                b"PKID" if sub_data.len() >= 4 => {
+                    let pid = u32_le(&sub_data[0..4]);
+                    if pid != 0 {
+                        packages.push(pid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2312,6 +2606,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 inventory,
                 item_counts,
                 factions,
+                packages,
             },
         );
         Ok(())
@@ -2337,6 +2632,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut aggression = 0u8;
         let mut inventory = Vec::new();
         let mut factions = Vec::new();
+        let mut packages = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -2397,6 +2693,12 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         factions.push((fid, rank));
                     }
                 }
+                b"PKID" if sub_data.len() >= 4 => {
+                    let pid = u32_le(&sub_data[0..4]);
+                    if pid != 0 {
+                        packages.push(pid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2417,6 +2719,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 aggression,
                 inventory,
                 factions,
+                packages,
             },
         );
         Ok(())
@@ -3533,6 +3836,165 @@ fn parse_loading_screens_buf(buf: &[u8], out: &mut Vec<LoadingScreenRecord>) -> 
     })
 }
 
+fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"PACK" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut pk_flags = 0u32;
+        let mut package_type = PACK_TYPE_SANDBOX;
+        let mut schedule = PackageSchedule::default();
+        let mut location: Option<PackageLocation> = None;
+        let mut location_alt: Option<PackageLocation> = None;
+        let mut target: Option<PackageTarget> = None;
+        let mut conditions = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"PKDT" if sub_data.len() >= 5 => {
+                    pk_flags = u32_le(&sub_data[0..4]);
+                    package_type = sub_data[4];
+                }
+                b"PSDT" if sub_data.len() >= 5 => {
+                    let month = sub_data[0] as i8;
+                    let day_of_week = sub_data[1] as i8;
+                    let date = sub_data[2];
+                    let hour = sub_data[3] as i8;
+                    let dur_raw = if sub_data.len() >= 8 {
+                        i32_le(&sub_data[4..8])
+                    } else {
+                        sub_data[4] as i32
+                    };
+                    let duration = dur_raw.clamp(0, 255) as u8;
+                    schedule = PackageSchedule {
+                        month,
+                        day_of_week,
+                        date,
+                        hour,
+                        duration,
+                    };
+                }
+                b"PLDT" if sub_data.len() >= 12 => {
+                    location = Some(PackageLocation {
+                        loc_type: i32_le(&sub_data[0..4]),
+                        loc_id: u32_le(&sub_data[4..8]),
+                        radius: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PLD2" if sub_data.len() >= 12 => {
+                    location_alt = Some(PackageLocation {
+                        loc_type: i32_le(&sub_data[0..4]),
+                        loc_id: u32_le(&sub_data[4..8]),
+                        radius: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
+                    target = Some(PackageTarget {
+                        target_type: i32_le(&sub_data[0..4]),
+                        target_id: u32_le(&sub_data[4..8]),
+                        count_or_dist: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    let operator = sub_data[0];
+                    let comp_val = f32_le(&sub_data[4..8]);
+                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
+                    let param1 = u32_le(&sub_data[12..16]);
+                    let param2 = u32_le(&sub_data[16..20]);
+                    let run_on = if sub_data.len() >= 24 {
+                        u32_le(&sub_data[20..24])
+                    } else {
+                        0
+                    };
+                    conditions.push(Condition {
+                        operator,
+                        comp_val,
+                        func_id,
+                        param1,
+                        param2,
+                        run_on,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // If PLDT has loc_type 3/2 with no ref but PLD2 specifies a concrete ref (like SunnyMeetPlayer),
+        // prefer concrete location when location is None.
+        let final_loc = location.or(location_alt);
+        out.insert(
+            form_id,
+            PackageRecord {
+                form_id,
+                edid,
+                flags: pk_flags,
+                package_type,
+                schedule,
+                location: final_loc,
+                target,
+                conditions,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_messages_buf(buf: &[u8], out: &mut HashMap<u32, MessageRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"MESG" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut title = String::new();
+        let mut desc = String::new();
+        let mut dnam_flags = 0u32;
+        let mut buttons = Vec::new();
+        let mut icon_id = None;
+        let mut display_time = 0u32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if title.is_empty() => title = read_cstr(sub_data),
+                b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
+                b"DNAM" if sub_data.len() >= 4 => dnam_flags = u32_le(&sub_data[0..4]),
+                b"DNAM" if !sub_data.is_empty() => dnam_flags = sub_data[0] as u32,
+                b"INAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        icon_id = Some(id);
+                    }
+                }
+                b"TNAM" if sub_data.len() >= 4 => display_time = u32_le(&sub_data[0..4]),
+                b"ITXT" => {
+                    let label = read_cstr(sub_data);
+                    if !label.is_empty() {
+                        buttons.push(label);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            MessageRecord {
+                form_id,
+                edid,
+                title,
+                desc,
+                flags: dnam_flags,
+                buttons,
+                icon_id,
+                display_time,
+            },
+        );
+        Ok(())
+    })
+}
+
 fn parse_hairs_buf(buf: &[u8], out: &mut HashMap<u32, HairRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"HAIR" || (flags & REC_FLAG_DELETED) != 0 {
@@ -3886,6 +4348,12 @@ fn parse_cell_children_buf(
                     let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
                     out.land = Some(parse_land(form_id, &body));
                 }
+                b"NAVM" if xy_bounds.is_none() => {
+                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                    if let Some(navm) = parse_navm(form_id, &body) {
+                        out.navmeshes.push(navm);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3904,6 +4372,11 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
     let mut lock = None;
     let mut owner_id = None;
     let mut linked_ref_id = None;
+    let mut patrol_idle_secs = None;
+    let mut is_patrol_point = false;
+    let mut patrol_idle_id = None;
+    let mut enable_parent_id = None;
+    let mut enable_parent_flags = 0u8;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -3957,6 +4430,28 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                     linked_ref_id = Some(id);
                 }
             }
+            b"XPRD" if data.len() >= 4 => {
+                let s = f32_le(&data[0..4]);
+                if s.is_finite() && s >= 0.0 {
+                    patrol_idle_secs = Some(s);
+                }
+            }
+            b"XPPA" => {
+                is_patrol_point = true;
+            }
+            b"INAM" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    patrol_idle_id = Some(id);
+                }
+            }
+            b"XESP" if data.len() >= 5 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    enable_parent_id = Some(id);
+                    enable_parent_flags = data[4];
+                }
+            }
             b"XTEL" if data.len() >= 28 => {
                 let dest_door_ref_id = u32_le(&data[0..4]);
                 let dest_pos = [
@@ -4004,6 +4499,11 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         lock,
         owner_id,
         linked_ref_id,
+        patrol_idle_secs,
+        is_patrol_point,
+        patrol_idle_id,
+        enable_parent_id,
+        enable_parent_flags,
     })
 }
 
@@ -4012,6 +4512,9 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
     let mut base_id = None;
     let mut pos_rot = None;
     let mut scale = 1.0f32;
+    let mut linked_ref_id = None;
+    let mut patrol_idle_secs = None;
+    let mut enable_parent_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -4037,6 +4540,24 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
                     scale = s;
                 }
             }
+            b"XLKR" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    linked_ref_id = Some(id);
+                }
+            }
+            b"XPRD" if data.len() >= 4 => {
+                let s = f32_le(&data[0..4]);
+                if s.is_finite() && s >= 0.0 {
+                    patrol_idle_secs = Some(s);
+                }
+            }
+            b"XESP" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    enable_parent_id = Some(id);
+                }
+            }
             _ => {}
         }
     }
@@ -4051,6 +4572,136 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
         pos,
         rot,
         scale,
+        linked_ref_id,
+        patrol_idle_secs,
+        enable_parent_id,
+    })
+}
+
+/// Parse a Bethesda `NAVM` record (supports both native Fallout 3/NV split `NVER`/`DATA`/`NVVX`/`NVTR`/`NVEX`
+/// subrecords and monolithic `NVNM` format).
+fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
+    let mut version = 11u32;
+    let mut cell_id = 0u32;
+    let mut vertices: Vec<[f32; 3]> = Vec::new();
+    let mut triangles: Vec<NavMeshTriangle> = Vec::new();
+    let mut external_conns: Vec<NavMeshExtConn> = Vec::new();
+
+    for (sig, data) in SubrecordIter::new(body) {
+        match &sig {
+            b"NVER" if data.len() >= 4 => {
+                version = u32_le(&data[0..4]);
+            }
+            b"DATA" if data.len() >= 12 => {
+                cell_id = u32_le(&data[0..4]);
+            }
+            b"NVVX" => {
+                vertices.reserve(data.len() / 12);
+                for chunk in data.chunks_exact(12) {
+                    let x = f32_le(&chunk[0..4]);
+                    let y = f32_le(&chunk[4..8]);
+                    let z = f32_le(&chunk[8..12]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        vertices.push([x, y, z]);
+                    } else {
+                        vertices.push([0.0, 0.0, 0.0]);
+                    }
+                }
+            }
+            b"NVTR" => {
+                triangles.reserve(data.len() / 16);
+                for chunk in data.chunks_exact(16) {
+                    let v0 = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let v1 = u16::from_le_bytes([chunk[2], chunk[3]]);
+                    let v2 = u16::from_le_bytes([chunk[4], chunk[5]]);
+                    let n0 = u16::from_le_bytes([chunk[6], chunk[7]]);
+                    let n1 = u16::from_le_bytes([chunk[8], chunk[9]]);
+                    let n2 = u16::from_le_bytes([chunk[10], chunk[11]]);
+                    let flags = u32_le(&chunk[12..16]);
+                    triangles.push(NavMeshTriangle {
+                        verts: [v0, v1, v2],
+                        neighbors: [n0, n1, n2],
+                        flags,
+                    });
+                }
+            }
+            b"NVEX" => {
+                external_conns.reserve(data.len() / 10);
+                for chunk in data.chunks_exact(10) {
+                    let flags = u32_le(&chunk[0..4]);
+                    let target_navm_id = u32_le(&chunk[4..8]);
+                    let target_tri = u16::from_le_bytes([chunk[8], chunk[9]]);
+                    external_conns.push(NavMeshExtConn {
+                        flags,
+                        target_navm_id,
+                        target_tri,
+                    });
+                }
+            }
+            b"NVNM" if data.len() >= 16 => {
+                // Monolithic NVNM fallback: [version:u32][magic/unk:u32][world/cell:u32][cell_or_grid:u32][vcnt:u32][verts...][tcnt:u32][tris...]
+                // Also handles compact [version:u32][cell_id:u32][vcnt:u32][verts...][tcnt:u32][tris...]
+                let ver = u32_le(&data[0..4]);
+                version = ver;
+                let try_compact = |off: usize| -> Option<(u32, Vec<[f32; 3]>, Vec<NavMeshTriangle>)> {
+                    if off + 8 > data.len() {
+                        return None;
+                    }
+                    let cid = u32_le(&data[off..off + 4]);
+                    let vcnt = u32_le(&data[off + 4..off + 8]) as usize;
+                    let v_start = off + 8;
+                    let v_end = v_start.checked_add(vcnt.checked_mul(12)?)?;
+                    if v_end + 4 > data.len() {
+                        return None;
+                    }
+                    let tcnt = u32_le(&data[v_end..v_end + 4]) as usize;
+                    let t_start = v_end + 4;
+                    let t_end = t_start.checked_add(tcnt.checked_mul(16)?)?;
+                    if t_end > data.len() {
+                        return None;
+                    }
+                    let mut vs = Vec::with_capacity(vcnt);
+                    for c in data[v_start..v_end].chunks_exact(12) {
+                        vs.push([f32_le(&c[0..4]), f32_le(&c[4..8]), f32_le(&c[8..12])]);
+                    }
+                    let mut ts = Vec::with_capacity(tcnt);
+                    for c in data[t_start..t_end].chunks_exact(16) {
+                        ts.push(NavMeshTriangle {
+                            verts: [
+                                u16::from_le_bytes([c[0], c[1]]),
+                                u16::from_le_bytes([c[2], c[3]]),
+                                u16::from_le_bytes([c[4], c[5]]),
+                            ],
+                            neighbors: [
+                                u16::from_le_bytes([c[6], c[7]]),
+                                u16::from_le_bytes([c[8], c[9]]),
+                                u16::from_le_bytes([c[10], c[11]]),
+                            ],
+                            flags: u32_le(&c[12..16]),
+                        });
+                    }
+                    Some((cid, vs, ts))
+                };
+                if let Some((cid, vs, ts)) = try_compact(4).or_else(|| try_compact(12)) {
+                    cell_id = cid;
+                    vertices = vs;
+                    triangles = ts;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if vertices.is_empty() || triangles.is_empty() {
+        return None;
+    }
+    Some(NavMeshRecord {
+        form_id,
+        version,
+        cell_id,
+        vertices,
+        triangles,
+        external_conns,
     })
 }
 
@@ -5073,5 +5724,304 @@ mod tests {
         let contents = esm.load_cell_contents(cell.child_grup.unwrap()).unwrap();
         assert_eq!(contents.refrs[0].linked_ref_id, Some(0x0011_64c0));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_pack_navm_mesg_pkid_and_patrol_refr_parse_cleanly() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // PACK 1: Patrol with PKDT, PSDT (22:00 for 10h midnight wrap), PLDT, PTDT, CTDA
+        let mut pkdt = Vec::new();
+        pkdt.extend_from_slice(&0x0000_1000u32.to_le_bytes()); // flags
+        pkdt.push(PACK_TYPE_PATROL);
+        pkdt.extend_from_slice(&[0u8; 7]);
+        let mut psdt = Vec::new();
+        psdt.extend_from_slice(&[0xFFu8, 0xFF, 0x00, 22u8]); // month=-1, day=-1, date=0, hour=22
+        psdt.extend_from_slice(&10i32.to_le_bytes()); // dur=10
+        let mut pldt = Vec::new();
+        pldt.extend_from_slice(&0i32.to_le_bytes()); // NearRef
+        pldt.extend_from_slice(&0x0016_adc6u32.to_le_bytes());
+        pldt.extend_from_slice(&512i32.to_le_bytes());
+        let mut ptdt = Vec::new();
+        ptdt.extend_from_slice(&0i32.to_le_bytes()); // SpecificRef
+        ptdt.extend_from_slice(&0x0000_0014u32.to_le_bytes());
+        ptdt.extend_from_slice(&256i32.to_le_bytes());
+        let mut ctda = vec![0u8; 24];
+        ctda[0] = 0; // ==
+        ctda[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        ctda[8..10].copy_from_slice(&CTDA_GET_IS_VOICE_TYPE.to_le_bytes());
+        ctda[12..16].copy_from_slice(&0x0010_512eu32.to_le_bytes());
+        let pack_body = [
+            sub(b"EDID", b"VGSVictorCircuitPatrol\0"),
+            sub(b"PKDT", &pkdt),
+            sub(b"PSDT", &psdt),
+            sub(b"PLDT", &pldt),
+            sub(b"PTDT", &ptdt),
+            sub(b"CTDA", &ctda),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(
+            b"PACK",
+            0,
+            &rec(b"PACK", 0, 0x0016_addc, &pack_body),
+        ));
+
+        // MESG: Modal MessageBox with 2 buttons
+        let mesg_body = [
+            sub(b"EDID", b"CGTutorialPipboy\0"),
+            sub(b"FULL", b"Pip-Boy 3000\0"),
+            sub(b"DESC", b"To bring up your Pip-Boy, &sUActnMenumode;.\0"),
+            sub(b"DNAM", &0x01u32.to_le_bytes()),
+            sub(b"INAM", &0x0006_0c28u32.to_le_bytes()),
+            sub(b"TNAM", &10u32.to_le_bytes()),
+            sub(b"ITXT", b"Got it\0"),
+            sub(b"ITXT", b"More Help\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(
+            b"MESG",
+            0,
+            &rec(b"MESG", 0, 0x0009_871a, &mesg_body),
+        ));
+
+        // NPC_ with PKID
+        let npc_body = [
+            sub(b"EDID", b"DocMitchell\0"),
+            sub(b"FULL", b"Doc Mitchell\0"),
+            sub(b"PKID", &0x0016_addcu32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(
+            b"NPC_",
+            0,
+            &rec(b"NPC_", 0, 0x0010_4c0c, &npc_body),
+        ));
+
+        // CREA with PKID
+        let crea_body = [
+            sub(b"EDID", b"Victor\0"),
+            sub(b"FULL", b"Victor\0"),
+            sub(b"PKID", &0x0016_addcu32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(
+            b"CREA",
+            0,
+            &rec(b"CREA", 0, 0x0010_3dfd, &crea_body),
+        ));
+
+        // Interior CELL with patrol REFR (XLKR, XPRD, XPPA, INAM, XESP) + native FNV NAVM + NVNM NAVM
+        let pos_bytes: Vec<u8> = [100.0f32, 200.0, 50.0, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let patrol_refr = rec(
+            b"REFR",
+            0,
+            0x0016_adc6,
+            &[
+                sub(b"EDID", b"PatrolPt1\0"),
+                sub(b"NAME", &0x0000_0034u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes),
+                sub(b"XLKR", &0x0016_adc7u32.to_le_bytes()),
+                sub(b"XPRD", &3.5f32.to_le_bytes()),
+                sub(b"XPPA", &[]),
+                sub(b"INAM", &0x0007_1ee3u32.to_le_bytes()),
+                sub(b"XESP", &[0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]),
+            ]
+            .concat(),
+        );
+
+        let mut nav_data = Vec::new();
+        for v in [0x0010_3df9u32, 4, 2, 1, 0, 0] {
+            nav_data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut nvvx = Vec::new();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [100.0, 100.0, 0.0],
+            [0.0, 100.0, 0.0],
+        ] {
+            for c in p {
+                nvvx.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut nvtr = Vec::new();
+        // Tri 0: verts (0,1,2), neighbors (FFFF, 0[ext], 1), flags=0x0002 (edge 1 external)
+        for u in [0u16, 1, 2, 0xFFFF, 0, 1] {
+            nvtr.extend_from_slice(&u.to_le_bytes());
+        }
+        nvtr.extend_from_slice(&0x0002u32.to_le_bytes());
+        // Tri 1: verts (0,2,3), neighbors (0, FFFF, FFFF), flags=0
+        for u in [0u16, 2, 3, 0, 0xFFFF, 0xFFFF] {
+            nvtr.extend_from_slice(&u.to_le_bytes());
+        }
+        nvtr.extend_from_slice(&0u32.to_le_bytes());
+        let mut nvex = Vec::new();
+        nvex.extend_from_slice(&0u32.to_le_bytes());
+        nvex.extend_from_slice(&0x0017_7f71u32.to_le_bytes());
+        nvex.extend_from_slice(&42u16.to_le_bytes());
+        let navm_rec = rec(
+            b"NAVM",
+            0,
+            0x0010_8724,
+            &[
+                sub(b"NVER", &11u32.to_le_bytes()),
+                sub(b"DATA", &nav_data),
+                sub(b"NVVX", &nvvx),
+                sub(b"NVTR", &nvtr),
+                sub(b"NVEX", &nvex),
+            ]
+            .concat(),
+        );
+
+        let cell_rec = rec(
+            b"CELL",
+            0,
+            0x0010_3df9,
+            &[sub(b"EDID", b"GSDocMitchellHouse\0"), sub(b"DATA", &[1u8])].concat(),
+        );
+        let cell_ch = grup(
+            &0x0010_3df9u32.to_le_bytes(),
+            6,
+            &grup(
+                &0x0010_3df9u32.to_le_bytes(),
+                9,
+                &[patrol_refr, navm_rec].concat(),
+            ),
+        );
+        esm_bytes.extend_from_slice(&grup(b"CELL", 0, &[cell_rec, cell_ch].concat()));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "openbryo_esm_living_world_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        let pack = esm.find_package_by_edid("VGSVictorCircuitPatrol").unwrap();
+        assert_eq!(pack.package_type, PACK_TYPE_PATROL);
+        assert_eq!(pack.flags, 0x0000_1000);
+        assert_eq!(pack.schedule.hour, 22);
+        assert_eq!(pack.schedule.duration, 10);
+        assert!(pack.schedule.is_active_at_hour(23.5));
+        assert!(pack.schedule.is_active_at_hour(4.0));
+        assert!(!pack.schedule.is_active_at_hour(14.0));
+        assert_eq!(pack.location.unwrap().loc_id, 0x0016_adc6);
+        assert_eq!(pack.target.unwrap().target_id, 0x0000_0014);
+        assert_eq!(pack.conditions.len(), 1);
+        assert_eq!(pack.conditions[0].func_id, CTDA_GET_IS_VOICE_TYPE);
+
+        let mut ctx = ConditionContext {
+            speaker_voice_type_id: Some(0x0010_512e),
+            ..Default::default()
+        };
+        assert!(eval_conditions(&pack.conditions, &ctx, false));
+        ctx.speaker_voice_type_id = Some(0x0000_0001);
+        assert!(!eval_conditions(&pack.conditions, &ctx, false));
+
+        let mesg = esm.find_message_by_edid("CGTutorialPipboy").unwrap();
+        assert!(mesg.is_message_box());
+        assert_eq!(mesg.title, "Pip-Boy 3000");
+        assert_eq!(mesg.buttons, vec!["Got it", "More Help"]);
+        assert!(mesg.cleaned_desc().contains("[B / Tab]"));
+
+        assert_eq!(
+            esm.resolve_actor_packages(0x0010_4c0c, false),
+            vec![0x0016_addc]
+        );
+        assert_eq!(
+            esm.resolve_actor_packages(0x0010_3dfd, true),
+            vec![0x0016_addc]
+        );
+
+        let cell = esm.find_interior_cell("GSDocMitchellHouse").unwrap();
+        let contents = esm.load_cell_contents(cell.child_grup.unwrap()).unwrap();
+        assert_eq!(contents.refrs.len(), 1);
+        assert_eq!(contents.refrs[0].linked_ref_id, Some(0x0016_adc7));
+        assert_eq!(contents.refrs[0].patrol_idle_secs, Some(3.5));
+        assert!(contents.refrs[0].is_patrol_point);
+        assert_eq!(contents.refrs[0].patrol_idle_id, Some(0x0007_1ee3));
+        assert_eq!(contents.refrs[0].enable_parent_id, Some(0x0003_0201));
+
+        assert_eq!(contents.navmeshes.len(), 1);
+        let nav = &contents.navmeshes[0];
+        assert_eq!(nav.version, 11);
+        assert_eq!(nav.cell_id, 0x0010_3df9);
+        assert_eq!(nav.vertices.len(), 4);
+        assert_eq!(nav.triangles.len(), 2);
+        assert!(nav.triangles[0].is_edge_external(1));
+        assert_eq!(nav.external_conns.len(), 1);
+        assert_eq!(nav.external_conns[0].target_navm_id, 0x0017_7f71);
+        assert_eq!(nav.external_conns[0].target_tri, 42);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn real_fnv_esm_parses_goodsprings_packages_navm_and_mesg_if_present() {
+        let esm_path = Path::new("/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm");
+        if !esm_path.is_file() {
+            return;
+        }
+        let esm = EsmIndex::open(esm_path).expect("open real FalloutNV.esm");
+        assert!(esm.packages.len() > 3000, "expected >3000 PACK records");
+        assert!(esm.messages.len() > 800, "expected >800 MESG records");
+
+        // Verify Goodsprings actors have real PKIDs
+        for (edid, is_crea) in [
+            ("DocMitchell", false),
+            ("GSSunnySmiles", false),
+            ("GSTrudy", false),
+            ("GSEasyPete", false),
+            ("GSChet", false),
+            ("Victor", true),
+        ] {
+            let fid = if is_crea {
+                esm.creatures
+                    .values()
+                    .find(|c| c.edid.eq_ignore_ascii_case(edid))
+                    .map(|c| c.form_id)
+            } else {
+                esm.find_npc_by_edid(edid).map(|n| n.form_id)
+            }
+            .unwrap_or_else(|| panic!("missing actor {edid}"));
+            let pks = esm.resolve_actor_packages(fid, is_crea);
+            assert!(
+                !pks.is_empty(),
+                "expected non-empty PKID packages for {edid}"
+            );
+        }
+        let victor_patrol = esm
+            .find_package_by_edid("VGSVictorCircuitPatrol")
+            .expect("VGSVictorCircuitPatrol");
+        assert_eq!(victor_patrol.package_type, PACK_TYPE_PATROL);
+        assert!(esm.find_message_by_edid("CGTutorialPipboy").is_some());
+
+        // Verify real NAVM triangles load for all key Goodsprings interiors + exterior!
+        for cname in [
+            "GSDocMitchellHouse",
+            "GSProspectorSaloonInterior",
+            "GSGeneralStore",
+            "GSGasStation",
+        ] {
+            let cell = esm.find_interior_cell(cname).unwrap();
+            let contents = esm.load_cell_contents(cell.child_grup.unwrap()).unwrap();
+            let tri_count: usize = contents.navmeshes.iter().map(|n| n.triangles.len()).sum();
+            assert!(
+                tri_count >= 20,
+                "expected >=20 NAVM tris in {cname}, got {tri_count}"
+            );
+        }
+        let (_, gs_cell) = esm
+            .find_exterior_cell_by_edid("WastelandNV", "Goodsprings")
+            .unwrap();
+        let gs_contents = esm.load_cell_contents(gs_cell.child_grup.unwrap()).unwrap();
+        let gs_tris: usize = gs_contents.navmeshes.iter().map(|n| n.triangles.len()).sum();
+        assert!(
+            gs_tris >= 200,
+            "expected >=200 NAVM tris in Goodsprings exterior, got {gs_tris}"
+        );
     }
 }

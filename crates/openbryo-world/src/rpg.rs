@@ -633,6 +633,10 @@ pub struct RpgState {
     pub quests: Vec<QuestProgress>,
     /// Guided Goodsprings opening quest stage (`10 -> 20 -> 30 -> 40 -> 50`).
     pub guided_stage: u16,
+    /// Whether the Courier has received the Pip-Boy 3000 from Doc Mitchell (`false` on fresh New Game).
+    pub has_pipboy: bool,
+    /// User-selected tracked active quest FormID from the Pip-Boy DATA tab (`None` = auto follow guided stage).
+    pub tracked_quest_id: Option<u32>,
     /// Whether Doc Mitchell's starter kit grant toast has been shown.
     pub starter_kit_announced: bool,
     /// Whether the player ran the optional clinic S.P.E.C.I.A.L. vitals tune-up.
@@ -711,6 +715,8 @@ impl Default for RpgState {
             actor_loot: HashMap::new(),
             quests: Vec::new(),
             guided_stage: GUIDED_STAGE_TALK_DOC,
+            has_pipboy: true,
+            tracked_quest_id: None,
             starter_kit_announced: false,
             special_tuned_at_clinic: false,
             talked_to_npcs: HashSet::new(),
@@ -762,69 +768,21 @@ pub enum UseItemOutcome {
 }
 
 impl RpgState {
-    /// Initialize a new Courier save with authentic Goodsprings starter gear resolved from `EsmIndex`.
+    /// Initialize a fresh authentic Fallout: New Vegas Courier save:
+    /// wakes up **empty-handed** inside Doc Mitchell's clinic (`0` weapons, `has_pipboy = false`,
+    /// `0` caps) until Doc Mitchell hands over the Pip-Boy 3000 + starter gear, Sunny Smiles grants
+    /// the Varmint Rifle, and Easy Pete grants Dynamite.
     pub fn new_game(esm: &EsmIndex) -> Self {
         let mut s = Self::default();
-
-        // Starter weapons: 9mm Pistol (equipped) + Varmint Rifle in pack
-        let mut primary_weap: Option<u32> = None;
-        if let Some(pistol) = esm
-            .find_weapon_by_edid("WeapNV9mmPistol")
-            .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
-        {
-            s.add_item(esm, pistol.form_id, 1);
-            let clip = (pistol.clip_size as u32).max(8);
-            s.ammo_in_clip.insert(pistol.form_id, clip);
-            primary_weap = Some(pistol.form_id);
-            if let Some(ammo_id) = esm.resolve_weapon_ammo(pistol) {
-                s.add_item(esm, ammo_id, 52);
-            }
-        }
-        if let Some(rifle) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
-            s.add_item(esm, rifle.form_id, 1);
-            let clip = (rifle.clip_size as u32).max(5);
-            s.ammo_in_clip.insert(rifle.form_id, clip);
-            if primary_weap.is_none() {
-                primary_weap = Some(rifle.form_id);
-            }
-            if let Some(ammo_id) = esm.resolve_weapon_ammo(rifle) {
-                s.add_item(esm, ammo_id, 30);
-            }
-        }
-        s.equipped_weapon = primary_weap;
-        // Authentic clinic opening: start holstered so the Courier isn't aiming a pistol at Doc Mitchell.
+        s.caps = 0;
+        s.has_pipboy = false;
+        s.tracked_quest_id = None;
+        s.equipped_weapon = None;
+        s.equipped_armor = None;
         s.weapon_holstered = true;
         s.guided_stage = GUIDED_STAGE_TALK_DOC;
         s.starter_kit_announced = false;
         s.special_tuned_at_clinic = false;
-
-        // Starter armor: Armored Vault 21 Jumpsuit or Leather Armor + Vault 21 Jumpsuit
-        if let Some(armored) = esm
-            .find_armor_by_edid("MS03VaultSuit21Armored")
-            .or_else(|| esm.find_armor_by_edid("ArmorLeather"))
-        {
-            s.add_item(esm, armored.form_id, 1);
-            s.equipped_armor = Some(armored.form_id);
-        }
-        if let Some(suit) = esm.find_armor_by_edid("VaultSuit21") {
-            s.add_item(esm, suit.form_id, 1);
-            if s.equipped_armor.is_none() {
-                s.equipped_armor = Some(suit.form_id);
-            }
-        }
-
-        // Starter aid: 3 Stimpaks + 2 Purified Water + 5 Bobby Pins (for XLOC lockpicking!)
-        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-            s.add_item(esm, stim.form_id, 3);
-        }
-        if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
-            s.add_item(esm, water.form_id, 2);
-        }
-        let bobby_id = esm
-            .find_misc_by_edid("BobbyPin")
-            .map(|m| m.form_id)
-            .unwrap_or(BOBBY_PIN_FORM_ID);
-        s.add_item(esm, bobby_id, 5);
 
         // Seed runtime globals from FalloutNV.esm GLOB defaults
         for (&gid, glob) in &esm.globals {
@@ -882,6 +840,194 @@ impl RpgState {
         }
 
         s
+    }
+
+    /// Initialize a Courier state pre-equipped with the M3/M4/M5 combat test kit (Pip-Boy 3000,
+    /// 9mm Pistol, Varmint Rifle, armor, Stimpaks, Water, Bobby Pins, 50 Caps) for automated
+    /// regression tests that expect immediate combat weapons at spawn.
+    pub fn new_game_with_test_kit(esm: &EsmIndex) -> Self {
+        let mut s = Self::new_game(esm);
+        s.caps = 50;
+        s.has_pipboy = true;
+
+        let mut primary_weap: Option<u32> = None;
+        if let Some(pistol) = esm
+            .find_weapon_by_edid("WeapNV9mmPistol")
+            .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
+        {
+            s.add_item(esm, pistol.form_id, 1);
+            let clip = (pistol.clip_size as u32).max(8);
+            s.ammo_in_clip.insert(pistol.form_id, clip);
+            primary_weap = Some(pistol.form_id);
+            if let Some(ammo_id) = esm.resolve_weapon_ammo(pistol) {
+                s.add_item(esm, ammo_id, 52);
+            }
+        }
+        if let Some(rifle) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
+            s.add_item(esm, rifle.form_id, 1);
+            let clip = (rifle.clip_size as u32).max(5);
+            s.ammo_in_clip.insert(rifle.form_id, clip);
+            if primary_weap.is_none() {
+                primary_weap = Some(rifle.form_id);
+            }
+            if let Some(ammo_id) = esm.resolve_weapon_ammo(rifle) {
+                s.add_item(esm, ammo_id, 30);
+            }
+        }
+        s.equipped_weapon = primary_weap;
+        s.weapon_holstered = true;
+
+        if let Some(armored) = esm
+            .find_armor_by_edid("MS03VaultSuit21Armored")
+            .or_else(|| esm.find_armor_by_edid("ArmorLeather"))
+        {
+            s.add_item(esm, armored.form_id, 1);
+            s.equipped_armor = Some(armored.form_id);
+        }
+        if let Some(suit) = esm.find_armor_by_edid("VaultSuit21") {
+            s.add_item(esm, suit.form_id, 1);
+            if s.equipped_armor.is_none() {
+                s.equipped_armor = Some(suit.form_id);
+            }
+        }
+
+        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
+            s.add_item(esm, stim.form_id, 3);
+        }
+        if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
+            s.add_item(esm, water.form_id, 2);
+        }
+        let bobby_id = esm
+            .find_misc_by_edid("BobbyPin")
+            .map(|m| m.form_id)
+            .unwrap_or(BOBBY_PIN_FORM_ID);
+        s.add_item(esm, bobby_id, 5);
+        s
+    }
+
+    /// Authentic Doc Mitchell clinic handoff: restores Pip-Boy 3000, Vault 21 Jumpsuit,
+    /// 9mm Pistol + 24× 9mm rounds, 3× Stimpak, 2× Purified Water, 5× Bobby Pins, and 25 Caps.
+    /// Does NOT grant Varmint Rifle (Sunny Smiles) or Dynamite (Easy Pete).
+    /// Returns `true` the first time the kit is granted.
+    pub fn grant_doc_mitchell_starter_kit(&mut self, esm: &EsmIndex) -> bool {
+        if self.has_pipboy && self.starter_kit_announced {
+            return false;
+        }
+        self.has_pipboy = true;
+        self.starter_kit_announced = true;
+        self.caps = self.caps.saturating_add(25);
+
+        if let Some(suit) = esm
+            .find_armor_by_edid("VaultSuit21")
+            .or_else(|| esm.find_armor_by_edid("ArmorLeather"))
+        {
+            if self.item_count(suit.form_id) == 0 {
+                self.add_item(esm, suit.form_id, 1);
+            }
+            if self.equipped_armor.is_none() {
+                self.equipped_armor = Some(suit.form_id);
+            }
+        }
+
+        if let Some(pistol) = esm
+            .find_weapon_by_edid("WeapNV9mmPistol")
+            .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
+        {
+            if self.item_count(pistol.form_id) == 0 {
+                self.add_item(esm, pistol.form_id, 1);
+            }
+            let clip = (pistol.clip_size as u32).max(8);
+            self.ammo_in_clip.entry(pistol.form_id).or_insert(clip);
+            if let Some(ammo_id) = esm.resolve_weapon_ammo(pistol) {
+                self.add_item(esm, ammo_id, 24);
+            }
+            if self.equipped_weapon.is_none() {
+                self.equipped_weapon = Some(pistol.form_id);
+                self.weapon_holstered = true;
+            }
+        }
+
+        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
+            self.add_item(esm, stim.form_id, 3);
+        }
+        if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
+            self.add_item(esm, water.form_id, 2);
+        }
+        let bobby_id = esm
+            .find_misc_by_edid("BobbyPin")
+            .map(|m| m.form_id)
+            .unwrap_or(BOBBY_PIN_FORM_ID);
+        self.add_item(esm, bobby_id, 5);
+
+        if self.guided_stage <= GUIDED_STAGE_TALK_DOC {
+            self.guided_stage = GUIDED_STAGE_LEAVE_CLINIC;
+        }
+        if let Some(q) = self
+            .quests
+            .iter_mut()
+            .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
+        {
+            if q.stage < 50 && !q.completed {
+                q.stage = 50;
+                q.objective = "Leave Doc Mitchell's House into Goodsprings.".to_string();
+            }
+        }
+        true
+    }
+
+    /// Authentic Sunny Smiles (*Back in the Saddle*) reward: grants Varmint Rifle + 25× 5.56mm rounds.
+    /// Returns `true` the first time granted.
+    pub fn grant_sunny_varmint_rifle(&mut self, esm: &EsmIndex) -> bool {
+        let Some(rifle) = esm.find_weapon_by_edid("WeapNVVarmintRifle") else {
+            return false;
+        };
+        if self.item_count(rifle.form_id) > 0 {
+            return false;
+        }
+        self.add_item(esm, rifle.form_id, 1);
+        let clip = (rifle.clip_size as u32).max(5);
+        self.ammo_in_clip.insert(rifle.form_id, clip);
+        if let Some(ammo_id) = esm.resolve_weapon_ammo(rifle) {
+            self.add_item(esm, ammo_id, 25);
+        }
+        self.equipped_weapon = Some(rifle.form_id);
+        true
+    }
+
+    /// Count total weapons currently owned in `self.inventory`.
+    pub fn owned_weapon_count(&self, esm: &EsmIndex) -> usize {
+        self.inventory
+            .iter()
+            .filter(|it| it.count > 0 && esm.weapons.contains_key(&it.form_id))
+            .count()
+    }
+
+    /// Set the active tracked quest from the Pip-Boy DATA tab, updating HUD objective & compass.
+    pub fn set_tracked_quest(&mut self, quest_id: u32) -> Option<String> {
+        let q = self.quests.iter().find(|q| q.quest_id == quest_id)?;
+        self.tracked_quest_id = Some(quest_id);
+        Some(q.title.clone())
+    }
+
+    /// Returns the FormID of the currently tracked quest (explicit user choice, else auto active quest).
+    pub fn effective_tracked_quest_id(&self) -> Option<u32> {
+        if let Some(tid) = self.tracked_quest_id {
+            if self.quests.iter().any(|q| q.quest_id == tid) {
+                return Some(tid);
+            }
+        }
+        let target_edid = match self.guided_stage {
+            GUIDED_STAGE_TALK_DOC | GUIDED_STAGE_LEAVE_CLINIC => "VCG01",
+            GUIDED_STAGE_MEET_SUNNY | GUIDED_STAGE_CLEAR_GECKOS => "VCG02",
+            GUIDED_STAGE_MEET_RINGO | GUIDED_STAGE_RECRUIT_TOWN | GUIDED_STAGE_GUNFIGHT => "VMS16",
+            _ => "VMQ01",
+        };
+        self.quests
+            .iter()
+            .find(|q| q.edid.eq_ignore_ascii_case(target_edid))
+            .or_else(|| self.quests.iter().find(|q| !q.completed))
+            .or_else(|| self.quests.first())
+            .map(|q| q.quest_id)
     }
 
     pub fn item_category(&self, esm: &EsmIndex, form_id: u32) -> ItemCategory {
@@ -1533,6 +1679,7 @@ impl RpgState {
             return;
         }
         if low.contains("goodspringssource") || low.contains("-16,-5") || low.contains("(-16,-5)") {
+            self.has_pipboy = true;
             if self.guided_stage < GUIDED_STAGE_CLEAR_GECKOS {
                 self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
                 self.starter_kit_announced = true;
@@ -1547,6 +1694,7 @@ impl RpgState {
             }
         } else if low.contains("goodsprings") || low.contains("saloon") || low.contains("generalstore")
         {
+            self.has_pipboy = true;
             if self.guided_stage < GUIDED_STAGE_MEET_SUNNY {
                 self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
                 self.starter_kit_announced = true;
@@ -1563,9 +1711,20 @@ impl RpgState {
     }
 
     /// Human-readable active quest title & objective text for HUD and Pause menu.
-    pub fn active_guided_objective_text(&self, is_interior: bool, scene_name: &str) -> (&'static str, String) {
+    /// Honors the user's explicit `tracked_quest_id` selection from the Pip-Boy DATA tab.
+    pub fn active_guided_objective_text(&self, is_interior: bool, scene_name: &str) -> (String, String) {
+        if let Some(tid) = self.tracked_quest_id {
+            if let Some(q) = self.quests.iter().find(|q| q.quest_id == tid) {
+                let obj = if q.objective.trim().is_empty() {
+                    q.title.clone()
+                } else {
+                    q.objective.clone()
+                };
+                return (q.title.clone(), obj);
+            }
+        }
         let low = scene_name.to_ascii_lowercase();
-        match self.guided_stage {
+        let (title, obj) = match self.guided_stage {
             GUIDED_STAGE_TALK_DOC => (
                 "Ain't That a Kick in the Head",
                 "Talk to Doc Mitchell".to_string(),
@@ -1628,7 +1787,8 @@ impl RpgState {
                 "They Went That-a-Way",
                 "Explore Goodsprings & Mojave".to_string(),
             ),
-        }
+        };
+        (title.to_string(), obj)
     }
 
     /// Resolve the live 3D quest objective waypoint and compass bearing for the active guided stage.
@@ -1707,7 +1867,43 @@ impl RpgState {
                 .map(|d| d.aabb.center())
         };
 
-        match self.guided_stage {
+        let effective_stage = if let Some(tid) = self.tracked_quest_id {
+            if let Some(q) = self.quests.iter().find(|q| q.quest_id == tid) {
+                match q.edid.to_ascii_uppercase().as_str() {
+                    "VCG01" => {
+                        if self.has_pipboy {
+                            GUIDED_STAGE_LEAVE_CLINIC
+                        } else {
+                            GUIDED_STAGE_TALK_DOC
+                        }
+                    }
+                    "VCG02" => {
+                        if self.sunny_following {
+                            GUIDED_STAGE_CLEAR_GECKOS
+                        } else {
+                            GUIDED_STAGE_MEET_SUNNY
+                        }
+                    }
+                    "VMS16" => {
+                        if self.gunfight_started && !self.gunfight_victory {
+                            GUIDED_STAGE_GUNFIGHT
+                        } else if self.guided_stage >= GUIDED_STAGE_RECRUIT_TOWN {
+                            GUIDED_STAGE_RECRUIT_TOWN
+                        } else {
+                            GUIDED_STAGE_MEET_RINGO
+                        }
+                    }
+                    "VMQ01" => GUIDED_STAGE_CH1_COMPLETE,
+                    _ => self.guided_stage,
+                }
+            } else {
+                self.guided_stage
+            }
+        } else {
+            self.guided_stage
+        };
+
+        match effective_stage {
             GUIDED_STAGE_TALK_DOC => {
                 if let Some(pos) = find_living_actor("doc mitchell") {
                     make(
@@ -2339,9 +2535,9 @@ impl RpgState {
                 self.recruited_easy_pete = true;
                 let _ = self.award_xp(15);
                 if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
-                    self.add_item(esm, dyn_w.form_id, 4);
+                    self.add_item(esm, dyn_w.form_id, 5);
                 }
-                Ok("[Explosives 25] Easy Pete gave you 4x Dynamite! (+15 XP)".to_string())
+                Ok("[Explosives 25] Easy Pete gave you 5x Dynamite! (+15 XP)".to_string())
             }
             TownRecruitKind::Chet => {
                 if self.recruited_chet {
@@ -2447,6 +2643,9 @@ impl RpgState {
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
+            speaker_is_female: false,
+            speaker_voice_type_id: None,
+            speaker_factions: Vec::new(),
             current_cell_id,
             quest_stages,
             completed_stages,
@@ -2456,6 +2655,35 @@ impl RpgState {
             actor_values,
             item_counts,
         }
+    }
+
+    /// Build a `ConditionContext` populated with the actor's real `NPC_`/`CREA` gender,
+    /// `VTCK` voice type, and `SNAM` factions from `EsmIndex` (used by Radiant AI `PACK` & `HELLO` barks).
+    pub fn build_condition_context_for_actor(
+        &self,
+        esm: &EsmIndex,
+        speaker_base_id: u32,
+        speaker_race_id: Option<u32>,
+        speaker_is_creature: bool,
+        current_cell_id: Option<u32>,
+    ) -> ConditionContext {
+        let mut ctx = self.build_condition_context(
+            speaker_base_id,
+            speaker_race_id,
+            speaker_is_creature,
+            current_cell_id,
+        );
+        if speaker_is_creature {
+            if let Some(c) = esm.creatures.get(&speaker_base_id) {
+                ctx.speaker_voice_type_id = c.voice_type_id;
+                ctx.speaker_factions = c.factions.iter().map(|&(fid, _)| fid).collect();
+            }
+        } else if let Some(n) = esm.npcs.get(&speaker_base_id) {
+            ctx.speaker_is_female = n.is_female;
+            ctx.speaker_voice_type_id = n.voice_type_id;
+            ctx.speaker_factions = n.factions.iter().map(|&(fid, _)| fid).collect();
+        }
+        ctx
     }
 }
 
@@ -2509,6 +2737,7 @@ pub struct DialogueSelectOutcome {
     pub closed: bool,
     pub open_barter_discount: Option<i32>,
     pub open_chargen: bool,
+    pub granted_pipboy_kit: bool,
     pub skill_check_passed: bool,
     pub level_up_toast: Option<String>,
     pub script_report: ScriptExecReport,
@@ -2820,21 +3049,29 @@ impl DialogueSession {
                     closed: false,
                     open_barter_discount: None,
                     open_chargen: true,
+                    granted_pipboy_kit: false,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: report,
                 };
             }
             GuidedDialogueAction::AcceptStarterKit => {
+                let granted_now = rpg.grant_doc_mitchell_starter_kit(esm);
                 let toast = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
                 let mut report = ScriptExecReport::default();
-                if let Some(msg) = toast {
+                if granted_now {
+                    report.messages.push(
+                        "Received: Pip-Boy 3000, Vault 21 Jumpsuit, 9mm Pistol (24 rds), 3 Stimpaks, 25 Caps"
+                            .to_string(),
+                    );
+                } else if let Some(msg) = toast {
                     report.messages.push(msg);
                 }
                 return DialogueSelectOutcome {
                     closed: true,
                     open_barter_discount: None,
                     open_chargen: false,
+                    granted_pipboy_kit: granted_now,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: report,
@@ -2842,9 +3079,10 @@ impl DialogueSession {
             }
             GuidedDialogueAction::StartSunnyFollow => {
                 rpg.sunny_following = true;
+                let granted_rifle = rpg.grant_sunny_varmint_rifle(esm);
                 let _ = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
                 self.current_pages = vec![
-                    "Alright, stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
+                    "Alright, take this Varmint Rifle and stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
                         .to_string(),
                 ];
                 self.current_response_numbers = vec![1];
@@ -2852,6 +3090,11 @@ impl DialogueSession {
                 self.current_page = 0;
                 self.rebuild_choices(esm, rpg);
                 let mut report = ScriptExecReport::default();
+                if granted_rifle {
+                    report
+                        .messages
+                        .push("Received: Varmint Rifle + 25x 5.56mm Rounds".to_string());
+                }
                 report
                     .messages
                     .push("Sunny Smiles & Cheyenne are now following you!".to_string());
@@ -2859,6 +3102,7 @@ impl DialogueSession {
                     closed: false,
                     open_barter_discount: None,
                     open_chargen: false,
+                    granted_pipboy_kit: false,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: report,
@@ -2880,6 +3124,7 @@ impl DialogueSession {
                     closed: false,
                     open_barter_discount: None,
                     open_chargen: false,
+                    granted_pipboy_kit: false,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: report,
@@ -2923,6 +3168,7 @@ impl DialogueSession {
                     closed: false,
                     open_barter_discount: None,
                     open_chargen: false,
+                    granted_pipboy_kit: false,
                     skill_check_passed: passed,
                     level_up_toast: None,
                     script_report: report,
@@ -2936,6 +3182,7 @@ impl DialogueSession {
                     closed: true,
                     open_barter_discount: None,
                     open_chargen: false,
+                    granted_pipboy_kit: false,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: report,
@@ -3007,6 +3254,7 @@ impl DialogueSession {
                     closed: open_barter_discount.is_some(),
                     open_barter_discount,
                     open_chargen: false,
+                    granted_pipboy_kit: false,
                     skill_check_passed,
                     level_up_toast,
                     script_report: combined,
@@ -3561,6 +3809,8 @@ pub fn compute_stealth_state(
 pub enum ActorAiState {
     Inactive,
     Idle,
+    Walk,
+    Sit,
     Follow,
     Chase,
     Attack,
@@ -3781,7 +4031,7 @@ pub fn sync_scripted_actors(
     }
 }
 
-/// Advance all scene actors' AI (`Inactive` / `Idle` / `Follow` / `Chase` / `Attack` / `Dead`) for one frame.
+/// Advance all scene actors' combat/follow AI for one frame.
 /// Supports Companion Follow AI, Faction Allies vs Powder Gangers, and Ranged Gunfire with 3D tracers & LOS!
 pub fn step_actors_ai(
     dt: f32,
@@ -3790,6 +4040,20 @@ pub fn step_actors_ai(
     actors: &[ActorInstance],
     runtimes: &mut [ActorRuntime],
     collider: &SpatialCollider,
+) -> CombatTickEvents {
+    step_actors_ai_ex(dt, player_foot_pos, player_dt, actors, runtimes, collider, true)
+}
+
+/// Extended combat AI step allowing `RadiantAiState` to take over follower NavMesh pathfinding
+/// (`steer_followers = false`) while preserving combat, aggro, and ranged tracers.
+pub fn step_actors_ai_ex(
+    dt: f32,
+    player_foot_pos: Vec3,
+    player_dt: f32,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    collider: &SpatialCollider,
+    steer_followers: bool,
 ) -> CombatTickEvents {
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = CombatTickEvents::default();
@@ -3891,29 +4155,34 @@ pub fn step_actors_ai(
 
         let Some((target_dist, target)) = chosen_target else {
             if rt.following_player {
-                let to_p = player_foot_pos.sub(rt.pos);
-                let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
-                if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
-                    rt.state = ActorAiState::Follow;
-                    rt.yaw_rad = to_p.x.atan2(to_p.y);
-                    let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
-                    if step > 1e-3 && hdist > 1e-3 {
-                        let nx = to_p.x / hdist;
-                        let ny = to_p.y / hdist;
-                        let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
-                        let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
-                        let gz = collider
-                            .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
-                            .map(|(z, _)| z)
-                            .or_else(|| collider.terrain().sample(res.x, res.y))
-                            .unwrap_or(rt.pos.z);
-                        rt.pos = Vec3::new(res.x, res.y, gz);
-                        rt.update_aabb(actor);
+                if steer_followers {
+                    let to_p = player_foot_pos.sub(rt.pos);
+                    let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
+                    if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
+                        rt.state = ActorAiState::Follow;
+                        rt.yaw_rad = to_p.x.atan2(to_p.y);
+                        let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
+                        if step > 1e-3 && hdist > 1e-3 {
+                            let nx = to_p.x / hdist;
+                            let ny = to_p.y / hdist;
+                            let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
+                            let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                            let gz = collider
+                                .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
+                                .map(|(z, _)| z)
+                                .or_else(|| collider.terrain().sample(res.x, res.y))
+                                .unwrap_or(rt.pos.z);
+                            rt.pos = Vec3::new(res.x, res.y, gz);
+                            rt.update_aabb(actor);
+                        }
+                    } else {
+                        rt.state = ActorAiState::Idle;
                     }
-                } else {
-                    rt.state = ActorAiState::Idle;
                 }
-            } else if rt.state != ActorAiState::Idle {
+            } else if matches!(
+                rt.state,
+                ActorAiState::Chase | ActorAiState::Attack | ActorAiState::Follow
+            ) {
                 rt.state = ActorAiState::Idle;
             }
             continue;
@@ -4454,7 +4723,7 @@ mod tests {
             None,
         );
 
-        let mut rpg = RpgState::new_game(&esm);
+        let mut rpg = RpgState::new_game_with_test_kit(&esm);
         assert!(rpg.weapon_holstered);
         assert_eq!(rpg.equipped_weapon, Some(0x1001));
 
@@ -4486,14 +4755,29 @@ mod tests {
         rpg.hp = 60.0;
         let expected_heal = rpg.stimpak_heal_amount();
         assert!((expected_heal - 39.0).abs() < 1e-3);
-        assert_eq!(
-            rpg.quick_use_stimpak(&esm),
-            StimpakOutcome::Healed {
+        assert_eq!(rpg.quick_use_stimpak(&esm), StimpakOutcome::Healed {
                 amount: expected_heal,
                 remaining: 2
-            }
-        );
+            });
         assert!((rpg.hp - (60.0 + expected_heal)).abs() < 1e-3);
+
+        // Authentic zero-cheat New Game progression: 0 weapons -> Doc Mitchell -> Sunny Smiles!
+        let mut fresh = RpgState::new_game(&esm);
+        assert!(!fresh.has_pipboy);
+        assert_eq!(fresh.owned_weapon_count(&esm), 0);
+        assert_eq!(fresh.equipped_weapon, None);
+        assert_eq!(fresh.caps, 0);
+
+        assert!(fresh.grant_doc_mitchell_starter_kit(&esm));
+        assert!(fresh.has_pipboy);
+        assert_eq!(fresh.owned_weapon_count(&esm), 1);
+        assert_eq!(fresh.equipped_weapon, Some(0x1001));
+        assert_eq!(fresh.item_count(0x1002), 0, "Varmint Rifle must wait for Sunny Smiles");
+        assert_eq!(fresh.caps, 25);
+
+        assert!(fresh.grant_sunny_varmint_rifle(&esm));
+        assert_eq!(fresh.owned_weapon_count(&esm), 2);
+        assert_eq!(fresh.item_count(0x1002), 1);
     }
 
     #[test]
@@ -4667,6 +4951,8 @@ mod tests {
             activators: Vec::new(),
             terminals: Vec::new(),
             target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {

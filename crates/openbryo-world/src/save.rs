@@ -56,6 +56,8 @@ pub struct SaveData {
     pub talked_to_npcs: Vec<u32>,
     pub geckos_killed: u32,
     pub guided_stage: u16,
+    pub has_pipboy: bool,
+    pub tracked_quest_id: Option<u32>,
     pub starter_kit_announced: bool,
     pub special_tuned_at_clinic: bool,
     pub quests: Vec<(u32, String, String, i16, bool, String)>,
@@ -202,6 +204,8 @@ impl SaveData {
             talked_to_npcs,
             geckos_killed: rpg.geckos_killed,
             guided_stage: rpg.guided_stage,
+            has_pipboy: rpg.has_pipboy,
+            tracked_quest_id: rpg.tracked_quest_id,
             starter_kit_announced: rpg.starter_kit_announced,
             special_tuned_at_clinic: rpg.special_tuned_at_clinic,
             quests: rpg
@@ -340,6 +344,8 @@ impl SaveData {
                 })
                 .collect(),
             guided_stage: self.guided_stage,
+            has_pipboy: self.has_pipboy,
+            tracked_quest_id: self.tracked_quest_id,
             starter_kit_announced: self.starter_kit_announced,
             special_tuned_at_clinic: self.special_tuned_at_clinic,
             talked_to_npcs: self.talked_to_npcs.iter().copied().collect::<HashSet<_>>(),
@@ -465,13 +471,19 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
+                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"has_pipboy\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
                 self.weapon_holstered,
                 self.guided_stage,
+                self.has_pipboy,
                 self.starter_kit_announced,
                 self.special_tuned_at_clinic,
             ),
         );
+        out.push_str(",\n  \"tracked_quest_id\": ");
+        match self.tracked_quest_id {
+            Some(id) => out.push_str(&id.to_string()),
+            None => out.push_str("null"),
+        }
         out.push_str(",\n  \"equipped_armor\": ");
         match self.equipped_armor {
             Some(id) => out.push_str(&id.to_string()),
@@ -825,6 +837,8 @@ impl SaveData {
             talked_to_npcs: parse_u32s("talked_to_npcs"),
             geckos_killed: get_u32("geckos_killed", 0),
             guided_stage: get_u32("guided_stage", GUIDED_STAGE_TALK_DOC as u32) as u16,
+            has_pipboy: get_bool("has_pipboy", true),
+            tracked_quest_id: get_opt_u32("tracked_quest_id"),
             starter_kit_announced: get_bool("starter_kit_announced", false),
             special_tuned_at_clinic: get_bool("special_tuned_at_clinic", false),
             quests,
@@ -1651,6 +1665,8 @@ mod tests {
         rpg.pending_skill_points = 5;
         rpg.pending_perks = 1;
         rpg.char_created = true;
+        rpg.has_pipboy = false;
+        rpg.tracked_quest_id = Some(0x0010_4c1c);
         rpg.passed_skill_checks.insert(0x0010_4c4b);
 
         let saved = SaveData::from_runtime(
@@ -1665,6 +1681,13 @@ mod tests {
         );
         let json = saved.to_json();
         let loaded = SaveData::from_json(&json).expect("valid JSON");
+
+        assert_eq!(loaded.has_pipboy, false);
+        assert_eq!(loaded.tracked_quest_id, Some(0x0010_4c1c));
+        // Legacy save missing `has_pipboy` must default to `true`!
+        let legacy_json = json.replace("\"has_pipboy\": false,\n", "");
+        let legacy_loaded = SaveData::from_json(&legacy_json).expect("legacy JSON");
+        assert!(legacy_loaded.has_pipboy, "legacy saves must default has_pipboy=true");
 
         assert_eq!(loaded.cell_spec, "GSDocMitchellHouse");
         assert_eq!(loaded.caps, 137);

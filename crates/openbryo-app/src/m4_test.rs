@@ -58,7 +58,7 @@ pub fn run_test_m4(
     println!("=== openbryo M4 automated --test-m4 verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game(esm);
+    let mut rpg = RpgState::new_game_with_test_kit(esm);
 
     // ------------------------------------------------------------------------
     // 1. SCPT Bytecode Script VM + GLOB + real INFO SCDA Result Scripts

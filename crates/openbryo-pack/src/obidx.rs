@@ -12,9 +12,10 @@ use openbryo_formats::esm::{
     CompiledScript, Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo,
     DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
     HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord,
-    LoadingScreenRecord, MiscRecord, NpcRecord, QuestObjective, QuestRecord, QuestStage,
-    RaceGenderParts, RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem,
-    TerminalRecord, TextureSet, WeaponRecord, WorldMeta,
+    LoadingScreenRecord, MessageRecord, MiscRecord, NpcRecord, PackageLocation, PackageRecord,
+    PackageSchedule, PackageTarget, QuestObjective, QuestRecord, QuestStage, RaceGenderParts,
+    RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem, TerminalRecord, TextureSet,
+    WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -105,6 +106,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u32(fid);
             w.write_u8(rank as u8);
         }
+        write_u32_vec(&mut w, &r.packages);
     }
 
     // 5. Creatures
@@ -133,6 +135,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u32(fid);
             w.write_u8(rank as u8);
         }
+        write_u32_vec(&mut w, &r.packages);
     }
 
     // 6. Races
@@ -465,6 +468,67 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&esm.factions[&k]);
     }
 
+    // 30. Radiant AI Packages (`PACK`)
+    let pack_keys = sorted_keys(&esm.packages);
+    w.write_u32(pack_keys.len() as u32);
+    for k in pack_keys {
+        let p = &esm.packages[&k];
+        w.write_u32(p.form_id);
+        w.write_str(&p.edid);
+        w.write_u32(p.flags);
+        w.write_u8(p.package_type);
+        w.write_u8(p.schedule.month as u8);
+        w.write_u8(p.schedule.day_of_week as u8);
+        w.write_u8(p.schedule.date);
+        w.write_u8(p.schedule.hour as u8);
+        w.write_u8(p.schedule.duration);
+        match p.location {
+            Some(loc) => {
+                w.write_u8(1);
+                w.write_i32(loc.loc_type);
+                w.write_u32(loc.loc_id);
+                w.write_i32(loc.radius);
+            }
+            None => w.write_u8(0),
+        }
+        match p.target {
+            Some(tgt) => {
+                w.write_u8(1);
+                w.write_i32(tgt.target_type);
+                w.write_u32(tgt.target_id);
+                w.write_i32(tgt.count_or_dist);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_u32(p.conditions.len() as u32);
+        for c in &p.conditions {
+            w.write_u8(c.operator);
+            w.write_f32(c.comp_val);
+            w.write_u16(c.func_id);
+            w.write_u32(c.param1);
+            w.write_u32(c.param2);
+            w.write_u32(c.run_on);
+        }
+    }
+
+    // 31. Messages (`MESG`)
+    let mesg_keys = sorted_keys(&esm.messages);
+    w.write_u32(mesg_keys.len() as u32);
+    for k in mesg_keys {
+        let m = &esm.messages[&k];
+        w.write_u32(m.form_id);
+        w.write_str(&m.edid);
+        w.write_str(&m.title);
+        w.write_str(&m.desc);
+        w.write_u32(m.flags);
+        w.write_opt_u32(m.icon_id);
+        w.write_u32(m.display_time);
+        w.write_u32(m.buttons.len() as u32);
+        for b in &m.buttons {
+            w.write_str(b);
+        }
+    }
+
     w.into_bytes()
 }
 
@@ -595,6 +659,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let rank = r.read_u8()? as i8;
             factions.push((fid, rank));
         }
+        let packages = read_u32_vec(&mut r)?;
         npcs.insert(
             form_id,
             NpcRecord {
@@ -617,6 +682,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 inventory,
                 item_counts,
                 factions,
+                packages,
             },
         );
     }
@@ -649,6 +715,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let rank = r.read_u8()? as i8;
             factions.push((fid, rank));
         }
+        let packages = read_u32_vec(&mut r)?;
         creatures.insert(
             form_id,
             CreaRecord {
@@ -666,6 +733,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 aggression,
                 inventory,
                 factions,
+                packages,
             },
         );
     }
@@ -1219,6 +1287,97 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         factions.insert(fid, edid);
     }
 
+    // 30. Radiant AI Packages (`PACK`)
+    let pk_n = r.read_u32()? as usize;
+    let mut packages = HashMap::with_capacity(pk_n);
+    for _ in 0..pk_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let flags = r.read_u32()?;
+        let package_type = r.read_u8()?;
+        let schedule = PackageSchedule {
+            month: r.read_u8()? as i8,
+            day_of_week: r.read_u8()? as i8,
+            date: r.read_u8()?,
+            hour: r.read_u8()? as i8,
+            duration: r.read_u8()?,
+        };
+        let location = if r.read_u8()? != 0 {
+            Some(PackageLocation {
+                loc_type: r.read_i32()?,
+                loc_id: r.read_u32()?,
+                radius: r.read_i32()?,
+            })
+        } else {
+            None
+        };
+        let target = if r.read_u8()? != 0 {
+            Some(PackageTarget {
+                target_type: r.read_i32()?,
+                target_id: r.read_u32()?,
+                count_or_dist: r.read_i32()?,
+            })
+        } else {
+            None
+        };
+        let cn = r.read_u32()? as usize;
+        let mut conditions = Vec::with_capacity(cn);
+        for _ in 0..cn {
+            conditions.push(Condition {
+                operator: r.read_u8()?,
+                comp_val: r.read_f32()?,
+                func_id: r.read_u16()?,
+                param1: r.read_u32()?,
+                param2: r.read_u32()?,
+                run_on: r.read_u32()?,
+            });
+        }
+        packages.insert(
+            form_id,
+            PackageRecord {
+                form_id,
+                edid,
+                flags,
+                package_type,
+                schedule,
+                location,
+                target,
+                conditions,
+            },
+        );
+    }
+
+    // 31. Messages (`MESG`)
+    let mg_n = r.read_u32()? as usize;
+    let mut messages = HashMap::with_capacity(mg_n);
+    for _ in 0..mg_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let title = r.read_str()?;
+        let desc = r.read_str()?;
+        let flags = r.read_u32()?;
+        let icon_id = r.read_opt_u32()?;
+        let display_time = r.read_u32()?;
+        let bn = r.read_u32()? as usize;
+        let mut buttons = Vec::with_capacity(bn);
+        for _ in 0..bn {
+            buttons.push(r.read_str()?);
+        }
+        messages.insert(
+            form_id,
+            MessageRecord {
+                form_id,
+                edid,
+                title,
+                desc,
+                flags,
+                buttons,
+                icon_id,
+                display_time,
+            },
+        );
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1253,7 +1412,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_voice_types(voice_types)
     .with_loading_screens(loading_screens)
     .with_terminals(terminals)
-    .with_factions(factions))
+    .with_factions(factions)
+    .with_packages(packages)
+    .with_messages(messages))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1699,6 +1860,7 @@ mod tests {
                 inventory: Vec::new(),
                 item_counts: Vec::new(),
                 factions: vec![(0x0010_4c6e, 0)],
+                packages: vec![0x0016_8fac],
             },
         );
         let mut globals = HashMap::new();
@@ -1819,6 +1981,36 @@ mod tests {
         .with_factions(HashMap::from([(
             0x0010_4c6e,
             "GoodspringsFaction".to_string(),
+        )]))
+        .with_packages(HashMap::from([(
+            0x0016_8fac,
+            PackageRecord {
+                form_id: 0x0016_8fac,
+                edid: "GSChetStoreSandbox".into(),
+                flags: 0,
+                package_type: openbryo_formats::esm::PACK_TYPE_SANDBOX,
+                schedule: PackageSchedule::default(),
+                location: Some(PackageLocation {
+                    loc_type: 1,
+                    loc_id: 0x0010_57f1,
+                    radius: 512,
+                }),
+                target: None,
+                conditions: Vec::new(),
+            },
+        )]))
+        .with_messages(HashMap::from([(
+            0x0009_871a,
+            MessageRecord {
+                form_id: 0x0009_871a,
+                edid: "CGTutorialPipboy".into(),
+                title: "Pip-Boy".into(),
+                desc: "Press [B / Tab] to open your Pip-Boy.".into(),
+                flags: 1,
+                buttons: vec!["OK".into()],
+                icon_id: None,
+                display_time: 10,
+            },
         )]));
 
         let bytes = encode_esm_index(&esm);
@@ -1857,5 +2049,14 @@ mod tests {
         );
         assert_eq!(decoded.find_faction_edid(0x0010_4c6e), Some("GoodspringsFaction"));
         assert_eq!(decoded.npcs[&0x104C78].factions, vec![(0x0010_4c6e, 0)]);
+        assert_eq!(decoded.npcs[&0x104C78].packages, vec![0x0016_8fac]);
+        assert_eq!(
+            decoded.find_package_by_edid("GSChetStoreSandbox").unwrap().package_type,
+            openbryo_formats::esm::PACK_TYPE_SANDBOX
+        );
+        assert_eq!(
+            decoded.find_message_by_edid("CGTutorialPipboy").unwrap().title,
+            "Pip-Boy"
+        );
     }
 }

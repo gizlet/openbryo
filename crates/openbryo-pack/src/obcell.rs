@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use openbryo_formats::esm::LockData;
+use openbryo_formats::esm::{LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle};
 use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
@@ -18,7 +18,8 @@ use openbryo_world::actors::{
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight,
-    Scene, SceneStats, TargetBottleInstance, TerminalInstance, WaterPlane, WorldItemInstance,
+    Scene, SceneMarker, SceneStats, TargetBottleInstance, TerminalInstance, WaterPlane,
+    WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -202,6 +203,53 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_vec3(tb.pos);
         w.write_aabb(&tb.aabb);
         write_mesh_batches(&mut w, &tb.batches);
+    }
+
+    // NavMeshes (`NAVM`)
+    w.write_u32(scene.navmeshes.len() as u32);
+    for nav in &scene.navmeshes {
+        w.write_u32(nav.form_id);
+        w.write_u32(nav.version);
+        w.write_u32(nav.cell_id);
+        w.write_u32(nav.vertices.len() as u32);
+        for v in &nav.vertices {
+            w.write_f32x3(*v);
+        }
+        w.write_u32(nav.triangles.len() as u32);
+        for t in &nav.triangles {
+            w.write_u16(t.verts[0]);
+            w.write_u16(t.verts[1]);
+            w.write_u16(t.verts[2]);
+            w.write_u16(t.neighbors[0]);
+            w.write_u16(t.neighbors[1]);
+            w.write_u16(t.neighbors[2]);
+            w.write_u32(t.flags);
+        }
+        w.write_u32(nav.external_conns.len() as u32);
+        for ec in &nav.external_conns {
+            w.write_u32(ec.flags);
+            w.write_u32(ec.target_navm_id);
+            w.write_u16(ec.target_tri);
+        }
+    }
+
+    // Living World Markers & Furniture (`REFR` patrol chains, chairs, quest markers)
+    w.write_u32(scene.markers.len() as u32);
+    for mk in &scene.markers {
+        w.write_u32(mk.form_id);
+        w.write_str(&mk.edid);
+        w.write_vec3(mk.pos);
+        w.write_f32(mk.rot_z);
+        w.write_bool(mk.is_furniture);
+        w.write_opt_u32(mk.linked_ref_id);
+        match mk.patrol_idle_secs {
+            Some(s) => {
+                w.write_u8(1);
+                w.write_f32(s);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_bool(mk.is_patrol_point);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -476,6 +524,72 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         });
     }
 
+    let nav_len = r.read_u32()? as usize;
+    let mut navmeshes = Vec::with_capacity(nav_len);
+    for _ in 0..nav_len {
+        let form_id = r.read_u32()?;
+        let version = r.read_u32()?;
+        let cell_id = r.read_u32()?;
+        let vn = r.read_u32()? as usize;
+        let mut vertices = Vec::with_capacity(vn);
+        for _ in 0..vn {
+            vertices.push(r.read_f32x3()?);
+        }
+        let tn = r.read_u32()? as usize;
+        let mut triangles = Vec::with_capacity(tn);
+        for _ in 0..tn {
+            triangles.push(NavMeshTriangle {
+                verts: [r.read_u16()?, r.read_u16()?, r.read_u16()?],
+                neighbors: [r.read_u16()?, r.read_u16()?, r.read_u16()?],
+                flags: r.read_u32()?,
+            });
+        }
+        let en = r.read_u32()? as usize;
+        let mut external_conns = Vec::with_capacity(en);
+        for _ in 0..en {
+            external_conns.push(NavMeshExtConn {
+                flags: r.read_u32()?,
+                target_navm_id: r.read_u32()?,
+                target_tri: r.read_u16()?,
+            });
+        }
+        navmeshes.push(NavMeshRecord {
+            form_id,
+            version,
+            cell_id,
+            vertices,
+            triangles,
+            external_conns,
+        });
+    }
+
+    let mk_len = r.read_u32()? as usize;
+    let mut markers = Vec::with_capacity(mk_len);
+    for _ in 0..mk_len {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let pos = r.read_vec3()?;
+        let rot_z = r.read_f32()?;
+        let is_furniture = r.read_bool()?;
+        let linked_ref_id = r.read_opt_u32()?;
+        let patrol_idle_secs = if r.read_u8()? != 0 {
+            Some(r.read_f32()?)
+        } else {
+            None
+        };
+        let is_patrol_point = r.read_bool()?;
+        markers.push(SceneMarker {
+            form_id,
+            edid,
+            pos,
+            rot_z,
+            is_furniture,
+            linked_ref_id,
+            patrol_idle_secs,
+            is_patrol_point,
+        });
+    }
+
     let collider = read_collider(&mut r)?;
     let stats = read_stats(&mut r)?;
 
@@ -501,6 +615,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         activators,
         terminals,
         target_bottles,
+        navmeshes,
+        markers,
         water,
         collider,
         default_camera,
@@ -1045,6 +1161,28 @@ mod tests {
                 linked_ref_id: Some(0x0011_64c0),
             }],
             target_bottles: Vec::new(),
+            navmeshes: vec![NavMeshRecord {
+                form_id: 0x0010_8724,
+                version: 11,
+                cell_id: 0x100,
+                vertices: vec![[0.0, 0.0, 10.0], [100.0, 0.0, 10.0], [100.0, 100.0, 10.0]],
+                triangles: vec![NavMeshTriangle {
+                    verts: [0, 1, 2],
+                    neighbors: [0xFFFF, 0xFFFF, 0xFFFF],
+                    flags: 0,
+                }],
+                external_conns: Vec::new(),
+            }],
+            markers: vec![SceneMarker {
+                form_id: 0x0010_4c0e,
+                edid: "VCG01DocMarkerFaceTesterREF".into(),
+                pos: Vec3::new(50.0, 50.0, 10.0),
+                rot_z: 1.5,
+                is_furniture: false,
+                linked_ref_id: Some(0x0010_55b7),
+                patrol_idle_secs: Some(3.0),
+                is_patrol_point: true,
+            }],
             water: None,
             collider,
             default_camera: CameraSpawn {
@@ -1073,6 +1211,11 @@ mod tests {
         assert!(dec.activators[0].is_vigor_tester());
         assert_eq!(dec.terminals.len(), 1);
         assert_eq!(dec.terminals[0].linked_ref_id, Some(0x0011_64c0));
+        assert_eq!(dec.navmeshes.len(), 1);
+        assert_eq!(dec.navmeshes[0].triangles.len(), 1);
+        assert_eq!(dec.markers.len(), 1);
+        assert_eq!(dec.markers[0].edid, "VCG01DocMarkerFaceTesterREF");
+        assert_eq!(dec.markers[0].patrol_idle_secs, Some(3.0));
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);

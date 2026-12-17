@@ -1,6 +1,7 @@
 mod ch1_complete_test;
 mod frontend;
 mod frontend_test;
+mod living_world_test;
 mod m4_test;
 mod m5_test;
 mod pack_cli;
@@ -27,9 +28,9 @@ use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CharGenUiState, CompassState, CraftIngredientRow, CraftRecipeRow,
     CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState, HitMarkerState,
     HudState, LevelUpUiState, LockpickUiState, LootItemRow, LootUiState, MainMenuAction,
-    PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow, PipBoyTab,
-    PipBoyUiState, SaveLoadMode, SettingsRow, StealthHudState, TerminalUiState, UiOverlay,
-    VatsPartRow, VatsUiState,
+    MessageBoxUiState, PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow,
+    PipBoyTab, PipBoyUiState, SaveLoadMode, SettingsRow, StealthHudState, TerminalUiState,
+    UiOverlay, VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
@@ -45,8 +46,9 @@ use openbryo_gfx::sdl::{
     CONTROLLER_BUTTON_DPAD_UP, CONTROLLER_BUTTON_LEFTSHOULDER, CONTROLLER_BUTTON_LEFTSTICK,
     CONTROLLER_BUTTON_RIGHTSHOULDER, CONTROLLER_BUTTON_START, CONTROLLER_BUTTON_X,
     CONTROLLER_BUTTON_Y, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_A, SCANCODE_BACKSPACE,
-    SCANCODE_C, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_F5,
-    SCANCODE_F9, SCANCODE_H, SCANCODE_LCTRL, SCANCODE_LEFT, SCANCODE_LEFTBRACKET, SCANCODE_LSHIFT,
+    SCANCODE_C, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_F2,
+    SCANCODE_F5, SCANCODE_F9, SCANCODE_H, SCANCODE_J, SCANCODE_LCTRL, SCANCODE_LEFT,
+    SCANCODE_LEFTBRACKET, SCANCODE_LSHIFT,
     SCANCODE_M, SCANCODE_P, SCANCODE_Q, SCANCODE_R, SCANCODE_RCTRL, SCANCODE_RETURN,
     SCANCODE_RIGHT, SCANCODE_RIGHTBRACKET, SCANCODE_RSHIFT, SCANCODE_S, SCANCODE_SPACE,
     SCANCODE_TAB, SCANCODE_UP, SCANCODE_V, SCANCODE_W, SCANCODE_X,
@@ -67,13 +69,16 @@ use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
     PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
+use openbryo_world::radiant::{
+    pick_ambient_hello_bark, AmbientBarkEvent, DocClinicPhase, RadiantAiState,
+};
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
     compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_ex, step_actors_ai,
-    sync_scripted_actors, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession,
-    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait,
-    UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH,
-    FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
+    step_actors_ai_ex, sync_scripted_actors, ActorAiState, ActorRenderPose, ActorRuntime,
+    DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState,
+    StimpakOutcome, Trait, UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN,
+    COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
     GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_GUNFIGHT, GUIDED_STAGE_LEAVE_CLINIC,
     GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_MEET_SUNNY, GUIDED_STAGE_RECRUIT_TOWN,
     GUIDED_STAGE_TALK_DOC,
@@ -139,6 +144,7 @@ struct CliArgs {
     test_phase_b: bool,
     test_frontend: bool,
     test_ch1_complete: bool,
+    test_living_world: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -182,6 +188,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_phase_b = false;
     let mut test_frontend = false;
     let mut test_ch1_complete = false;
+    let mut test_living_world = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -291,6 +298,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-phase-b" => test_phase_b = true,
             "--test-frontend" => test_frontend = true,
             "--test-ch1-complete" => test_ch1_complete = true,
+            "--test-living-world" => test_living_world = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -340,6 +348,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_phase_b,
         test_frontend,
         test_ch1_complete,
+        test_living_world,
         bench_pack,
         cam_override,
     })
@@ -796,10 +805,96 @@ struct DialogueCamState {
     restoring: bool,
 }
 
+/// Modal Fallout `MESG` dialog box state (Pip-Boy grant, V.A.T.S. tip, tutorial boxes).
+#[derive(Clone, Debug)]
+pub(crate) struct MessageBoxState {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<String>,
+    pub selected: usize,
+}
+
+impl MessageBoxState {
+    fn to_ui(&self) -> MessageBoxUiState {
+        MessageBoxUiState {
+            title: self.title.clone(),
+            body: self.body.clone(),
+            buttons: self.buttons.clone(),
+            selected: self.selected,
+        }
+    }
+}
+
+/// Build the authentic Fallout `MESG` modal popup when Doc Mitchell hands over the Pip-Boy 3000
+/// & starter gear (resolving real `FalloutNV.esm` `MESG` records when present!).
+pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> MessageBoxState {
+    let esm_mesg = esm
+        .find_message_by_edid("CGTutorialPipboy")
+        .or_else(|| esm.find_message_by_edid("VTutorialPipboy"))
+        .or_else(|| {
+            esm.messages
+                .values()
+                .find(|m| m.edid.to_ascii_lowercase().contains("pipboy") && !m.desc.is_empty())
+        });
+
+    match lang {
+        UiLang::Zh => {
+            let esm_hint = esm_mesg
+                .and_then(|m| {
+                    let t = m.title.trim();
+                    if !t.is_empty() {
+                        Some(format!(" ({t})"))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            MessageBoxState {
+                title: format!("获得随身装备 · 哔哔小子 3000{esm_hint}"),
+                body: "米切尔医生将你的随身物品交还给了你：\n\
+                    · 哔哔小子 3000 (Pip-Boy 3000) 已佩戴\n\
+                    · 21号避难所连体服  · 9mm手枪 + 24发9mm弹药\n\
+                    · 治疗针 ×3  · 纯净水 ×2  · 发夹 ×5  · 25 瓶盖\n\n\
+                    操作提示：按 [B/Tab] 打开哔哔小子，[L1/R1] 切换状态·物品·任务(DATA)，按 [Select/J] 直达任务追踪。"
+                    .to_string(),
+                buttons: vec!["收下装备并继续".to_string()],
+                selected: 0,
+            }
+        }
+        UiLang::En => {
+            let title = esm_mesg
+                .map(|m| m.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "PIP-BOY 3000 & GEAR RESTORED".to_string());
+            let esm_line = esm_mesg
+                .map(|m| m.cleaned_desc())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| {
+                    "Doc Mitchell returned your Pip-Boy 3000 and personal belongings.".to_string()
+                });
+            let buttons = esm_mesg
+                .map(|m| m.buttons.clone())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| vec!["OK".to_string()]);
+            MessageBoxState {
+                title,
+                body: format!(
+                    "{esm_line}\n\n\
+                    Received: Pip-Boy 3000, Vault 21 Jumpsuit, 9mm Pistol (24 rds), 3x Stimpak, 2x Purified Water, 5x Bobby Pins, 25 Caps.\n\
+                    Controls: [B/Tab] Pip-Boy  [L1/R1] Stats/Items/Data  [Select/J] Quests."
+                ),
+                buttons,
+                selected: 0,
+            }
+        }
+    }
+}
+
 enum AppOverlay {
     None,
     MainMenu(MainMenuState),
     IntroCinematic(IntroCinematicState),
+    MessageBox(MessageBoxState),
     Dialogue(DialogueSession),
     CharGen(CharGenOverlayState),
     LevelUp(LevelUpOverlayState),
@@ -828,6 +923,7 @@ struct ActiveWorld {
     scene: Scene,
     world_streamer: Option<WorldStreamer>,
     runtimes: Vec<ActorRuntime>,
+    radiant: RadiantAiState,
     player: PlayerController,
     current_cell: String,
     world_edid: String,
@@ -1291,6 +1387,33 @@ fn apply_kf_animations(
     anim_time: f32,
     force_all: bool,
 ) {
+    apply_kf_animations_prioritized(
+        scene,
+        runtimes,
+        anim_lib,
+        vfs,
+        renderer,
+        skin_bufs,
+        cam_pos,
+        anim_time,
+        force_all,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_kf_animations_prioritized(
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    anim_lib: &mut AnimLibrary,
+    vfs: &Vfs,
+    renderer: &Renderer,
+    skin_bufs: &mut Vec<Vec<Vec<Vertex>>>,
+    cam_pos: Vec3,
+    anim_time: f32,
+    force_all: bool,
+    dialogue_actor_idx: Option<usize>,
+) {
     if skin_bufs.len() != scene.actors.len() {
         skin_bufs.clear();
         skin_bufs.resize_with(scene.actors.len(), Vec::new);
@@ -1298,9 +1421,10 @@ fn apply_kf_animations(
     #[cfg(target_os = "macos")]
     const MAX_ANIM_DIST_SQ: f32 = 1400.0 * 1400.0;
     #[cfg(not(target_os = "macos"))]
-    const MAX_ANIM_DIST_SQ: f32 = 750.0 * 750.0;
+    const MAX_ANIM_DIST_SQ: f32 = 900.0 * 900.0;
 
-    let mut candidates: Vec<(f32, usize)> = Vec::new();
+    // Tuple: (priority_tier: 0 = talking/moving actor, 1 = idle/seated, dist_sq, actor_idx)
+    let mut candidates: Vec<(u8, f32, usize)> = Vec::new();
     for (i, actor) in scene.actors.iter().enumerate() {
         let Some(rt) = runtimes.get(i) else {
             continue;
@@ -1316,14 +1440,22 @@ fn apply_kf_animations(
         if !force_all && d2 > MAX_ANIM_DIST_SQ {
             continue;
         }
-        candidates.push((d2, i));
+        let is_priority = dialogue_actor_idx == Some(i)
+            || matches!(
+                rt.state,
+                ActorAiState::Walk
+                    | ActorAiState::Follow
+                    | ActorAiState::Chase
+                    | ActorAiState::Attack
+            );
+        candidates.push((if is_priority { 0 } else { 1 }, d2, i));
     }
     if !force_all {
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         #[cfg(not(target_os = "macos"))]
-        candidates.truncate(2);
+        candidates.truncate(3);
     }
-    for (_, i) in candidates {
+    for (_, _, i) in candidates {
         let actor = &scene.actors[i];
         let rt = &mut runtimes[i];
         if rt.state == ActorAiState::Dead {
@@ -1365,7 +1497,8 @@ fn apply_kf_animations(
                 ActorAnimKind::RangedAttack
             }
             ActorAiState::Attack => ActorAnimKind::Attack,
-            ActorAiState::Chase | ActorAiState::Follow => ActorAnimKind::Walk,
+            ActorAiState::Walk | ActorAiState::Chase | ActorAiState::Follow => ActorAnimKind::Walk,
+            ActorAiState::Sit => ActorAnimKind::Sit,
             _ => ActorAnimKind::Idle,
         };
         if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
@@ -1544,13 +1677,19 @@ fn build_pipboy_ui(
         });
     }
 
+    let tracked_id = rpg.effective_tracked_quest_id();
     let quests = rpg
         .quests
         .iter()
-        .map(|q| PipBoyQuestRow {
-            title: q.title.clone(),
-            objective: q.objective.clone(),
-            completed: q.completed,
+        .map(|q| {
+            let (title, objective) = localized_quest_display(&q.edid, &q.title, &q.objective, lang);
+            PipBoyQuestRow {
+                quest_id: q.quest_id,
+                title,
+                objective,
+                completed: q.completed,
+                tracked: tracked_id == Some(q.quest_id),
+            }
         })
         .collect();
 
@@ -1646,31 +1785,98 @@ fn build_loot_ui(
     }
 }
 
+fn localized_quest_display(
+    edid: &str,
+    en_title: &str,
+    en_obj: &str,
+    lang: UiLang,
+) -> (String, String) {
+    if !lang.is_zh() {
+        return (en_title.to_string(), en_obj.to_string());
+    }
+    let zh_title = match edid.to_ascii_uppercase().as_str() {
+        "VCG01" => "当头一棒 (Ain't That a Kick in the Head)".to_string(),
+        "VCG02" => "重返正轨 (Back in the Saddle)".to_string(),
+        "VCG03" => "路边篝火 (By a Campfire on the Trail)".to_string(),
+        "VMS16" => "鬼镇枪战 (Ghost Town Gunfight)".to_string(),
+        "VMQ01" => "他们往那边去了 (They Went That-a-Way)".to_string(),
+        _ => en_title.to_string(),
+    };
+    let low = en_obj.to_ascii_lowercase();
+    let zh_obj = if low.contains("talk to doc mitchell") {
+        "与米切尔医生交谈，完成身体检查并取回随身装备。".to_string()
+    } else if low.contains("leave doc mitchell") {
+        "从诊所正门离开，踏入古德斯普林斯镇。".to_string()
+    } else if low.contains("meet sunny smiles") {
+        "前往探矿者酒馆寻找桑妮·斯迈尔斯。".to_string()
+    } else if low.contains("shoot 3 bottles") || low.contains("clear geckos") {
+        "在酒馆后院击碎靶瓶，或前往清泉水源地清理壁虎。".to_string()
+    } else if low.contains("ringo") {
+        "前往古德斯普林斯加油站见林戈，并联合镇民备战。".to_string()
+    } else if low.contains("primm") || low.contains("attacked you") || low.contains("shot you") {
+        "向古德斯普林斯镇民打听袭击你的枪手线索，沿15号公路南下前往普里姆。".to_string()
+    } else {
+        en_obj.to_string()
+    };
+    (zh_title, zh_obj)
+}
+
 fn localized_objective_banner(
     lang: UiLang,
     rpg: &RpgState,
     default_banner: String,
     dist_m: Option<f32>,
+    show_compact_hint: bool,
 ) -> String {
-    if !lang.is_zh() {
-        return default_banner;
-    }
-    let text = match rpg.guided_stage {
-        GUIDED_STAGE_TALK_DOC => "目标: 与米切尔医生交谈 / 使用活力测试机",
-        GUIDED_STAGE_LEAVE_CLINIC => "目标: 离开米切尔医生的诊所",
-        GUIDED_STAGE_MEET_SUNNY => "目标: 前往探矿者酒馆寻找桑妮·斯迈尔斯",
-        GUIDED_STAGE_CLEAR_GECKOS => "目标: 击碎靶瓶 / 在清泉水源地清理壁虎",
-        GUIDED_STAGE_MEET_RINGO => "目标: 前往清泉加油站见林戈 (鬼镇枪战)",
-        GUIDED_STAGE_RECRUIT_TOWN => "目标: 联合清泉镇居民备战 / 回报林戈开战",
-        GUIDED_STAGE_GUNFIGHT => "目标: 击退乔·科布与火药帮突袭！",
-        GUIDED_STAGE_CH1_COMPLETE => "目标: 清泉镇大捷！南下前往普里姆",
-        _ => "目标: 探索莫哈韦废土",
-    };
-    if let Some(d) = dist_m {
-        format!("{text} ({:.0}m)", d)
+    let base = if !lang.is_zh() {
+        default_banner
     } else {
-        text.to_string()
+        let text = if let Some(tid) = rpg.tracked_quest_id {
+            if let Some(q) = rpg.quests.iter().find(|q| q.quest_id == tid) {
+                match q.edid.to_ascii_uppercase().as_str() {
+                    "VCG01" => {
+                        if rpg.has_pipboy {
+                            "当前目标: 离开米切尔医生的诊所"
+                        } else {
+                            "当前目标: 跟随米切尔医生完成体检"
+                        }
+                    }
+                    "VCG02" => "当前目标: 前往探矿者酒馆找桑妮·斯迈尔斯",
+                    "VMS16" => "当前目标: 鬼镇枪战 · 联合镇民保卫古德斯普林斯",
+                    "VMQ01" => "当前目标: 追寻袭击者线索 (南下普里姆)",
+                    _ => "当前目标: 探索莫哈韦废土",
+                }
+            } else {
+                "当前目标: 探索莫哈韦废土"
+            }
+        } else {
+            match rpg.guided_stage {
+                GUIDED_STAGE_TALK_DOC => "当前目标: 跟随米切尔医生 / 完成体检",
+                GUIDED_STAGE_LEAVE_CLINIC => "当前目标: 离开米切尔医生的诊所",
+                GUIDED_STAGE_MEET_SUNNY => "当前目标: 前往探矿者酒馆找桑妮·斯迈尔斯",
+                GUIDED_STAGE_CLEAR_GECKOS => "当前目标: 击碎靶瓶 / 清理清泉水源地壁虎",
+                GUIDED_STAGE_MEET_RINGO => "当前目标: 前往清泉加油站见林戈 (鬼镇枪战)",
+                GUIDED_STAGE_RECRUIT_TOWN => "当前目标: 联合清泉镇民备战 / 回报林戈",
+                GUIDED_STAGE_GUNFIGHT => "当前目标: 击退乔·科布与火药帮突袭！",
+                GUIDED_STAGE_CH1_COMPLETE => "当前目标: 清泉镇大捷！南下前往普里姆",
+                _ => "当前目标: 探索莫哈韦废土",
+            }
+        };
+        if let Some(d) = dist_m {
+            format!("{text} ({:.0}m)", d)
+        } else {
+            text.to_string()
+        }
+    };
+    if !show_compact_hint {
+        return base;
     }
+    let suffix = if rpg.has_pipboy {
+        lang.pick(" | [B] Pip-Boy", " | [B] 哔哔小子")
+    } else {
+        lang.pick(" | [A] Talk", " | [A] 对话")
+    };
+    format!("{base}{suffix}")
 }
 
 fn format_choice_prompt_for_lang(
@@ -1785,6 +1991,7 @@ fn build_hud_state(
         rpg,
         waypoint.format_banner(),
         waypoint.distance_meters,
+        true,
     ));
 
     let mut enemy_bar = None;
@@ -1881,6 +2088,7 @@ fn build_hud_state(
         AppOverlay::None => UiOverlay::None,
         AppOverlay::MainMenu(mm) => UiOverlay::MainMenu(mm.to_ui(lang)),
         AppOverlay::IntroCinematic(intro) => UiOverlay::IntroCinematic(intro.to_ui(lang)),
+        AppOverlay::MessageBox(mb) => UiOverlay::MessageBox(mb.to_ui()),
         AppOverlay::Dialogue(sess) => UiOverlay::Dialogue(DialogueUiState {
             speaker: sess.speaker_name.clone(),
             text: sess.current_text().to_string(),
@@ -1965,6 +2173,8 @@ fn build_hud_state(
         objective_banner,
         control_hint: control_hint.map(ToString::to_string),
         intro_banner,
+        corner_notifications: Vec::new(),
+        ambient_subtitle: None,
         prompt,
         target,
         enemy_bar,
@@ -2309,7 +2519,7 @@ fn run_test_rpg(
 ) -> Result<(), String> {
     println!("=== openbryo M3 automated --test-rpg verification ===");
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game(esm);
+    let mut rpg = RpgState::new_game_with_test_kit(esm);
 
     // 1. Load Doc Mitchell's House
     let t_doc = Instant::now();
@@ -3016,6 +3226,41 @@ fn play_dialogue_voice_line(
     false
 }
 
+/// Play a friendly NPC's ambient `HELLO` voice bark `.ogg` from `voices.obvox` or VFS BSAs.
+fn play_ambient_bark_voice(
+    bark: &AmbientBarkEvent,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    audio: &mut AudioEngine,
+) -> bool {
+    let Some(vt) = bark.voice_type_edid.as_deref() else {
+        return false;
+    };
+    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
+        vpack
+            .read_voice(vt, bark.info_id, bark.response_num)
+            .ok()
+            .flatten()
+            .map(|(_, b)| b)
+    } else {
+        None
+    }
+    .or_else(|| {
+        vfs.find_voice_ogg(vt, bark.info_id, bark.response_num, bark.voice_hint.as_deref())
+            .and_then(|p| vfs.read(&p).ok())
+    });
+
+    if let Some(bytes) = raw_bytes {
+        if let Ok(clip) = decode_audio_auto(&bytes) {
+            if !clip.samples.is_empty() {
+                audio.play_voice_clip(clip, 0.82);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Find a clean floor-level standing spawn directly in front of an actor's face — strictly on
 /// the same floor elevation (never on top of beds, chairs, or tables!) with zero capsule wall/prop
 /// intersection and unobstructed eye-level sightline.
@@ -3044,10 +3289,13 @@ pub(crate) fn find_clean_actor_spawn(
         rt.world_aabb.center()
     };
 
-    // Humanoid idle poses face roughly along local `-X` (`(-cos(yaw), +sin(yaw))`) relative to
-    // refr yaw; probe that front cone first, then wider fan angles around the actor.
-    let face_x = -rt.yaw_rad.cos();
-    let face_y = rt.yaw_rad.sin();
+    // Creatures face local `+Y` (`(sin(yaw), cos(yaw))`), while humanoid idle poses face local `-X`
+    // (`(-cos(yaw), sin(yaw))`) relative to refr yaw; probe that front cone first, then wider fan angles.
+    let (face_x, face_y) = if scene.actors[idx].is_creature {
+        (rt.yaw_rad.sin(), rt.yaw_rad.cos())
+    } else {
+        (-rt.yaw_rad.cos(), rt.yaw_rad.sin())
+    };
     let base_angle = face_x.atan2(face_y);
     let angle_offsets_deg: &[f32] = &[
         0.0, 18.0, -18.0, 35.0, -35.0, 55.0, -55.0, 80.0, -80.0, 110.0, -110.0, 145.0, -145.0,
@@ -3392,6 +3640,19 @@ fn main() {
             args.save_path.as_deref(),
         ) {
             eprintln!("Chapter 1 Complete E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_living_world {
+        if let Err(e) = living_world_test::run_test_living_world(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Living World E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -3803,12 +4064,14 @@ fn main() {
             true,
         );
 
+        let radiant = RadiantAiState::new(&scene, &esm);
         Ok(ActiveWorld {
             current_cell: cell_spec.to_string(),
             world_edid: world_edid.to_string(),
             scene,
             world_streamer,
             runtimes,
+            radiant,
             player,
         })
     };
@@ -3861,7 +4124,180 @@ fn main() {
         let mut shot_vfx = WorldVfxFrame::default();
         let mut shot_viewmodel = ViewmodelAnim::default();
         let mut shot_stealth_override: Option<StealthHudState> = None;
+        let mut shot_ambient_subtitle: Option<(String, String)> = None;
+        let mut shot_corner_notifs: Vec<String> = Vec::new();
+        let mut shot_hide_telemetry = false;
         let overlay = match args.screenshot_ui.as_deref() {
+            Some("doc-escort") => {
+                // Authentic zero-cheat wake-up: empty hands, Doc Mitchell escorting along clinic NAVM!
+                rpg = RpgState::new_game(&esm);
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut doc_rad = RadiantAiState::new(scene, &esm);
+                doc_rad.set_doc_wait_for_player(false);
+                doc_rad.set_doc_clinic_phase(DocClinicPhase::ToVigorTester);
+                for _ in 0..38 {
+                    let ppos = player.foot_pos;
+                    doc_rad.step(0.05, hour, ppos, true, None, scene, &esm, &rpg, runtimes);
+                }
+                if let Some(didx) = doc_rad.doc_actor_idx() {
+                    runtimes[didx].state = ActorAiState::Walk;
+                    let dpos = runtimes[didx].pos;
+                    // Position camera cleanly behind/slightly angled so Doc is clearly visible mid-stride!
+                    if args.cam_override.is_none() {
+                        if let Some(clean_p) = find_clean_actor_spawn(scene, runtimes, didx, 155.0, false) {
+                            *player = clean_p;
+                        }
+                        let eye = player.eye_pos();
+                        let target_pt = Vec3::new(dpos.x, dpos.y, dpos.z + 78.0);
+                        let dir = target_pt.sub(eye).normalize_or_z();
+                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                        player.pitch_deg = dir.z.clamp(-0.6, 0.6).asin().to_degrees();
+                        camera = camera_from_player(player, scene, 66.0);
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        0.45,
+                        true,
+                    );
+                    look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
+                }
+                shot_hide_telemetry = true;
+                shot_corner_notifs.push(
+                    lang.pick(
+                        "Quest Started: Ain't That a Kick in the Head",
+                        "任务开始: 当头一棒 (跟随米切尔医生)",
+                    )
+                    .to_string(),
+                );
+                AppOverlay::None
+            }
+            Some("mesg-pipboy") => {
+                rpg = RpgState::new_game(&esm);
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                shot_hide_telemetry = true;
+                AppOverlay::MessageBox(build_pipboy_grant_messagebox(&esm, lang))
+            }
+            Some("living-npcs") => {
+                rpg = RpgState::new_game(&esm);
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                let mut gs_rad = RadiantAiState::new(scene, &esm);
+                let far_p = Vec3::new(-90000.0, 90000.0, 8800.0);
+                for _ in 0..85 {
+                    gs_rad.step(0.05, 13.0, far_p, true, None, scene, &esm, &rpg, runtimes);
+                }
+                // Frame Victor (rolling down Goodsprings street) from a sunlit front-3/4 vantage!
+                let focus_idx = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(i, a)| {
+                        runtimes[*i].is_alive_active()
+                            && (a.name.to_ascii_lowercase().contains("victor")
+                                || a.edid.to_ascii_lowercase().contains("victor"))
+                    })
+                    .or_else(|| {
+                        scene
+                            .actors
+                            .iter()
+                            .enumerate()
+                            .find(|(i, _)| runtimes[*i].state == ActorAiState::Walk)
+                    })
+                    .map(|(i, _)| i);
+                if let Some(fidx) = focus_idx {
+                    if args.cam_override.is_none() {
+                        // Position camera on the sunlit East/South-East side of Victor at ~260u so
+                        // sunlight illuminates Victor's iconic Cowboy screen face & Goodsprings behind!
+                        let vpos = runtimes[fidx].pos;
+                        let cam_x = vpos.x + 210.0;
+                        let cam_y = vpos.y - 165.0;
+                        let gz = scene
+                            .collider
+                            .ground_height_below(cam_x, cam_y, vpos.z + 180.0, 420.0)
+                            .map(|(z, _)| z)
+                            .or_else(|| scene.collider.terrain().sample(cam_x, cam_y))
+                            .unwrap_or(vpos.z);
+                        *player = PlayerController::spawn_grounded(
+                            Vec3::new(cam_x, cam_y, gz),
+                            0.0,
+                            0.0,
+                            true,
+                            true,
+                            &scene.collider,
+                        );
+                        // Head-track Victor slightly toward the approaching Courier!
+                        let eye = player.eye_pos();
+                        let a = &scene.actors[fidx];
+                        runtimes[fidx].yaw_rad = openbryo_world::radiant::actor_facing_yaw_rad(
+                            eye.x - vpos.x,
+                            eye.y - vpos.y,
+                            a.is_creature,
+                        );
+                        runtimes[fidx].update_aabb_public(a);
+                        let rt = &runtimes[fidx];
+                        let tgt = Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + a.local_height * 0.56);
+                        let dir = tgt.sub(eye).normalize_or_z();
+                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                        player.pitch_deg = dir.z.clamp(-0.5, 0.5).asin().to_degrees();
+                        camera = camera_from_player(player, scene, 66.0);
+                    }
+                    let bark = pick_ambient_hello_bark(
+                        fidx,
+                        &scene.actors[fidx],
+                        scene.cell_form_id,
+                        &esm,
+                        &rpg,
+                        13,
+                    );
+                    if let Some(b) = bark {
+                        shot_ambient_subtitle = Some((b.speaker_name, b.text));
+                    } else {
+                        shot_ambient_subtitle = Some((
+                            scene.actors[fidx].name.clone(),
+                            "Howdy, pardner! Mighty nice to see you up and about.".to_string(),
+                        ));
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        0.6,
+                        true,
+                    );
+                    look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
+                }
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("pipboy-quests") => {
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg.sync_guided_stage_for_cell("Goodsprings", "Goodsprings");
+                shot_radio_station = RadioStation::MojaveRadio;
+                shot_radio_track = Some("Big Iron".to_string());
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Data,
+                    item_cat_idx: 0,
+                    item_selected: 0,
+                    data_selected: 1.min(rpg.quests.len().saturating_sub(1)),
+                })
+            }
             Some("dialogue") | Some("dialogue-closeup") => {
                 let is_closeup = args.screenshot_ui.as_deref() == Some("dialogue-closeup");
                 let target_idx = args
@@ -4615,7 +5051,7 @@ fn main() {
                 60.0,
                 renderer.mem_stats.total_vram_mib(),
                 args.width,
-                true,
+                !shot_hide_telemetry,
                 false,
                 look_hit,
                 shot_hitmarker,
@@ -4633,8 +5069,16 @@ fn main() {
         } else {
             None
         };
-        if let (Some(hs), Some(st_ov)) = (hud_state.as_mut(), shot_stealth_override) {
-            hs.stealth = Some(st_ov);
+        if let Some(hs) = hud_state.as_mut() {
+            if let Some(st_ov) = shot_stealth_override {
+                hs.stealth = Some(st_ov);
+            }
+            if !shot_corner_notifs.is_empty() {
+                hs.corner_notifications = shot_corner_notifs;
+            }
+            if let Some(sub) = shot_ambient_subtitle {
+                hs.ambient_subtitle = Some(sub);
+            }
         }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
         let shot_hidden = combined_hidden_refs(&rpg);
@@ -4937,9 +5381,12 @@ fn main() {
     let mut fps_frames = 0u32;
     let mut current_fps = 60.0f64;
     let mut toast_msg: Option<(String, f64)> = None;
+    let mut corner_notifs: Vec<(String, f64)> = Vec::new();
+    let mut ambient_subtitle: Option<(String, String, f64)> = None;
     let mut play_time_secs = 0.0f64;
 
     let mut show_telemetry = true;
+    let mut show_compact_hint = true;
     let mut crouch_toggled = false;
     let mut menu_stick = MenuStickRepeater::default();
     let mut reload_hold_secs = 0.0f32;
@@ -4996,6 +5443,7 @@ fn main() {
         let mut jump_pressed = false;
         let mut toggle_walk = false;
         let mut toggle_pipboy = false;
+        let mut open_quests_tab = false;
         let mut toggle_pause = false;
         let mut toggle_crouch = false;
         let mut vats_pressed = false;
@@ -5118,6 +5566,11 @@ fn main() {
                         match scancode {
                             SCANCODE_ESCAPE => toggle_pause = true,
                             SCANCODE_TAB | SCANCODE_P => toggle_pipboy = true,
+                            SCANCODE_J => open_quests_tab = true,
+                            SCANCODE_F2 => {
+                                show_compact_hint = !show_compact_hint;
+                                show_telemetry = show_compact_hint;
+                            }
                             SCANCODE_V => vats_pressed = true,
                             SCANCODE_E => interact_pressed = true,
                             SCANCODE_SPACE => jump_pressed = true,
@@ -5225,15 +5678,9 @@ fn main() {
                             CONTROLLER_BUTTON_DPAD_DOWN => objective_hint_pressed = true,
                             CONTROLLER_BUTTON_START => toggle_pause = true,
                             CONTROLLER_BUTTON_BACK => {
-                                show_telemetry = !show_telemetry;
-                                toast_msg = Some((
-                                    if show_telemetry {
-                                        "Telemetry Bar: ON".into()
-                                    } else {
-                                        "Telemetry Bar: OFF".into()
-                                    },
-                                    now + 1.8,
-                                ));
+                                // Select alone opens Pip-Boy directly to Quests (DATA) tab!
+                                // (Select + Start held together is checked above and quits immediately.)
+                                open_quests_tab = true;
                             }
                             _ => {}
                         }
@@ -5574,10 +6021,12 @@ fn main() {
                                 );
                                 hour = sd.hour;
                                 play_time_secs = sd.play_time_secs as f64;
+                                let radiant = RadiantAiState::new(&next_scene, &esm);
                                 active_world = Some(ActiveWorld {
                                     scene: next_scene,
                                     world_streamer: next_streamer,
                                     runtimes,
+                                    radiant,
                                     player,
                                     current_cell: sd.cell_spec,
                                     world_edid: sd.world_edid,
@@ -5668,6 +6117,7 @@ fn main() {
                 scene,
                 world_streamer,
                 runtimes,
+                radiant,
                 player,
                 current_cell,
                 world_edid,
@@ -5785,10 +6235,10 @@ fn main() {
             }
         }
 
-        // Toggle Pip-Boy 3000 (`B` / `Tab` / `P`)
-        if toggle_pipboy {
+        // Toggle Pip-Boy 3000 (`B` / `Tab` / `P`) or open directly to Quests DATA tab (`Select` / `J`)
+        if toggle_pipboy || open_quests_tab {
             match overlay {
-                AppOverlay::PipBoy(_) => {
+                AppOverlay::PipBoy(_) if toggle_pipboy => {
                     if let Some(sfx) = pipboy_close_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.65);
                     }
@@ -5798,23 +6248,46 @@ fn main() {
                         window.set_relative_mouse(true);
                     }
                 }
+                AppOverlay::PipBoy(ref mut pb) if open_quests_tab => {
+                    pb.tab = PipBoyTab::Data;
+                }
                 AppOverlay::Pause(_)
                 | AppOverlay::Death(_)
                 | AppOverlay::SaveLoad(_)
-                | AppOverlay::Settings(_) => {}
+                | AppOverlay::Settings(_)
+                | AppOverlay::MessageBox(_) => {}
                 _ => {
-                    if let Some(sfx) = pipboy_open_wav.as_deref() {
-                        audio.play_vfs_wav(&vfs, sfx, 0.65);
+                    if !rpg.has_pipboy {
+                        let msg = lang
+                            .pick(
+                                "Collect your Pip-Boy from Doc Mitchell first.",
+                                "需要先从米切尔医生处取回哔哔小子",
+                            )
+                            .to_string();
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.55);
+                        }
+                        corner_notifs.push((msg.clone(), now + 3.4));
+                        toast_msg = Some((msg, now + 3.0));
+                    } else {
+                        if let Some(sfx) = pipboy_open_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.65);
+                        }
+                        audio.stop_voice();
+                        if let Some(dc) = &mut dialogue_cam {
+                            dc.restoring = true;
+                        }
+                        saved_capture_before_modal = mouse_captured;
+                        mouse_captured = false;
+                        window.set_relative_mouse(false);
+                        hint_dismissed_by_action = true;
+                        let mut pb = PipBoyState::default();
+                        if open_quests_tab {
+                            pb.tab = PipBoyTab::Data;
+                            pb.data_selected = 0;
+                        }
+                        overlay = AppOverlay::PipBoy(pb);
                     }
-                    audio.stop_voice();
-                    if let Some(dc) = &mut dialogue_cam {
-                        dc.restoring = true;
-                    }
-                    saved_capture_before_modal = mouse_captured;
-                    mouse_captured = false;
-                    window.set_relative_mouse(false);
-                    hint_dismissed_by_action = true;
-                    overlay = AppOverlay::PipBoy(PipBoyState::default());
                 }
             }
         }
@@ -5862,6 +6335,25 @@ fn main() {
         let mut next_overlay_override: Option<AppOverlay> = None;
         let mut pending_unlock_door: Option<usize> = None;
         match &mut overlay {
+            AppOverlay::MessageBox(mb) => {
+                let n = mb.buttons.len().max(1);
+                if (nav_left || nav_up) && n > 1 {
+                    mb.selected = if mb.selected == 0 { n - 1 } else { mb.selected - 1 };
+                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                    }
+                } else if (nav_right || nav_down) && n > 1 {
+                    mb.selected = (mb.selected + 1) % n;
+                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                    }
+                } else if nav_accept || nav_back {
+                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.68);
+                    }
+                    close_overlay = true;
+                }
+            }
             AppOverlay::Dialogue(sess) => {
                 // Authentic Fallout Dialogue Close-Up Camera + smooth NPC face-turn!
                 if let Some(dc) = dialogue_cam {
@@ -5916,14 +6408,33 @@ fn main() {
                         }
                     }
                     if let Some(msg) = outcome.script_report.messages.last() {
+                        corner_notifs.push((msg.clone(), now + 3.8));
                         toast_msg = Some((msg.clone(), now + 3.2));
                     } else if outcome.script_report.xp_awarded > 0 {
-                        toast_msg = Some((
-                            format!("+{} XP", outcome.script_report.xp_awarded),
-                            now + 2.4,
-                        ));
+                        let xpm = format!("+{} XP", outcome.script_report.xp_awarded);
+                        corner_notifs.push((xpm.clone(), now + 3.0));
+                        toast_msg = Some((xpm, now + 2.4));
                     }
-                    if outcome.open_chargen {
+                    if outcome.granted_pipboy_kit {
+                        audio.stop_voice();
+                        if let Some(dc) = &mut dialogue_cam {
+                            dc.restoring = true;
+                        }
+                        renderer.set_viewmodel_weapon(
+                            &vfs,
+                            tex_pack,
+                            mesh_pack,
+                            active_viewmodel_model(&esm, &rpg),
+                            args.max_tex,
+                            args.compact_tex,
+                        );
+                        if let Some(sfx) = quest_done_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                            audio.play_vfs_wav(&vfs, sfx, 0.80);
+                        }
+                        radiant.set_doc_clinic_phase(DocClinicPhase::ToFrontDoor);
+                        next_overlay_override =
+                            Some(AppOverlay::MessageBox(build_pipboy_grant_messagebox(&esm, lang)));
+                    } else if outcome.open_chargen {
                         audio.stop_voice();
                         if let Some(dc) = &mut dialogue_cam {
                             dc.restoring = true;
@@ -6426,100 +6937,120 @@ fn main() {
                             }
                         }
                         PipBoyTab::Data => {
-                            let total_actions = 3 + FAST_TRAVEL_LOCATIONS.len();
-                            if nav_up {
+                            let q_count = rpg.quests.len();
+                            let total_rows = q_count + 3 + FAST_TRAVEL_LOCATIONS.len();
+                            if pb.data_selected >= total_rows && total_rows > 0 {
+                                pb.data_selected = total_rows - 1;
+                            }
+                            if nav_up && total_rows > 0 {
                                 pb.data_selected = if pb.data_selected == 0 {
-                                    total_actions - 1
+                                    total_rows - 1
                                 } else {
                                     pb.data_selected - 1
                                 };
                             }
-                            if nav_down {
-                                pb.data_selected = (pb.data_selected + 1) % total_actions;
+                            if nav_down && total_rows > 0 {
+                                pb.data_selected = (pb.data_selected + 1) % total_rows;
                             }
-                            if nav_accept {
-                                if pb.data_selected == 0 {
-                                    // Cycle Pip-Boy Radio: OFF -> Ambient Explore -> Mojave Music Radio
-                                    radio_station = radio_station.next();
-                                    if let Some(sfx) = radio_click_wav.as_deref() {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.62);
-                                    }
-                                    apply_radio_station(
-                                        radio_station,
-                                        ambient_music_path.as_deref(),
-                                        &mojave_radio_tracks,
-                                        &mut audio,
-                                    );
-                                    let st_name = lang.radio_station_name(radio_station.as_u8());
-                                    toast_msg = Some((
-                                        format!(
-                                            "{}: {st_name}",
-                                            lang.pick("Radio", "电台")
-                                        ),
-                                        now + 2.4,
-                                    ));
-                                } else if pb.data_selected == 1 {
-                                    let (qtitle, _) = rpg
-                                        .active_guided_objective_text(scene.is_interior, &scene.name);
-                                    let sd = SaveData::from_runtime(
-                                        current_cell,
-                                        world_edid,
-                                        player.foot_pos.to_array(),
-                                        player.yaw_deg,
-                                        player.pitch_deg,
-                                        player.walk_mode,
-                                        hour,
-                                        &rpg,
-                                    )
-                                    .with_metadata(
-                                        SaveSlotId::Quicksave.label_en(),
-                                        scene.display_name.clone(),
-                                        qtitle,
-                                        play_time_secs as u64,
-                                        now_unix_secs(),
-                                    );
-                                    let res = SaveManager::save_to_slot(
-                                        &save_dir,
-                                        SaveSlotId::Quicksave,
-                                        &sd,
-                                    );
-                                    if args.save_path.is_some() {
-                                        let _ = sd.write_to_file(&save_path);
-                                    }
-                                    match res {
-                                        Ok(_) => {
-                                            toast_msg = Some((
-                                                lang.pick("Game Saved", "已快速存档").into(),
-                                                now + 2.2,
-                                            ))
+                            if nav_accept && total_rows > 0 {
+                                if pb.data_selected < q_count {
+                                    let qid = rpg.quests[pb.data_selected].quest_id;
+                                    if let Some(qtitle) = rpg.set_tracked_quest(qid) {
+                                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.58);
                                         }
-                                        Err(e) => {
-                                            toast_msg =
-                                                Some((format!("Save Failed: {e}"), now + 3.0))
-                                        }
+                                        let note = match lang {
+                                            UiLang::En => format!("Tracked Quest: {qtitle}"),
+                                            UiLang::Zh => format!("已追踪任务: {qtitle}"),
+                                        };
+                                        corner_notifs.push((note.clone(), now + 3.2));
+                                        toast_msg = Some((note, now + 2.4));
                                     }
-                                } else if pb.data_selected == 2 {
-                                    if let Some(latest) = SaveManager::latest_slot(&save_dir) {
-                                        pending_load_slot = Some(latest.slot);
-                                        close_overlay = true;
-                                    } else if save_path.is_file() {
-                                        pending_quick_load = true;
-                                        close_overlay = true;
-                                    } else {
+                                } else {
+                                    let act_idx = pb.data_selected - q_count;
+                                    if act_idx == 0 {
+                                        // Cycle Pip-Boy Radio: OFF -> Ambient Explore -> Mojave Music Radio
+                                        radio_station = radio_station.next();
+                                        if let Some(sfx) = radio_click_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.62);
+                                        }
+                                        apply_radio_station(
+                                            radio_station,
+                                            ambient_music_path.as_deref(),
+                                            &mojave_radio_tracks,
+                                            &mut audio,
+                                        );
+                                        let st_name = lang.radio_station_name(radio_station.as_u8());
                                         toast_msg = Some((
-                                            lang.pick("No Save Found", "未找到可用存档").into(),
-                                            now + 2.0,
+                                            format!(
+                                                "{}: {st_name}",
+                                                lang.pick("Radio", "电台")
+                                            ),
+                                            now + 2.4,
                                         ));
+                                    } else if act_idx == 1 {
+                                        let (qtitle, _) = rpg
+                                            .active_guided_objective_text(scene.is_interior, &scene.name);
+                                        let sd = SaveData::from_runtime(
+                                            current_cell,
+                                            world_edid,
+                                            player.foot_pos.to_array(),
+                                            player.yaw_deg,
+                                            player.pitch_deg,
+                                            player.walk_mode,
+                                            hour,
+                                            &rpg,
+                                        )
+                                        .with_metadata(
+                                            SaveSlotId::Quicksave.label_en(),
+                                            scene.display_name.clone(),
+                                            qtitle,
+                                            play_time_secs as u64,
+                                            now_unix_secs(),
+                                        );
+                                        let res = SaveManager::save_to_slot(
+                                            &save_dir,
+                                            SaveSlotId::Quicksave,
+                                            &sd,
+                                        );
+                                        if args.save_path.is_some() {
+                                            let _ = sd.write_to_file(&save_path);
+                                        }
+                                        match res {
+                                            Ok(_) => {
+                                                toast_msg = Some((
+                                                    lang.pick("Game Saved", "已快速存档").into(),
+                                                    now + 2.2,
+                                                ))
+                                            }
+                                            Err(e) => {
+                                                toast_msg =
+                                                    Some((format!("Save Failed: {e}"), now + 3.0))
+                                            }
+                                        }
+                                    } else if act_idx == 2 {
+                                        if let Some(latest) = SaveManager::latest_slot(&save_dir) {
+                                            pending_load_slot = Some(latest.slot);
+                                            close_overlay = true;
+                                        } else if save_path.is_file() {
+                                            pending_quick_load = true;
+                                            close_overlay = true;
+                                        } else {
+                                            toast_msg = Some((
+                                                lang.pick("No Save Found", "未找到可用存档").into(),
+                                                now + 2.0,
+                                            ));
+                                        }
+                                    } else if let Some(ft) =
+                                        FAST_TRAVEL_LOCATIONS.get(act_idx - 3)
+                                    {
+                                        pending_fast_travel = Some((
+                                            ft.cell_spec.to_string(),
+                                            ft.world_edid.to_string(),
+                                            ft.label.to_string(),
+                                        ));
+                                        close_overlay = true;
                                     }
-                                } else if let Some(ft) =
-                                    FAST_TRAVEL_LOCATIONS.get(pb.data_selected - 3)
-                                {
-                                    pending_fast_travel = Some((
-                                        ft.cell_spec.to_string(),
-                                        ft.world_edid.to_string(),
-                                        ft.label.to_string(),
-                                    ));
-                                    close_overlay = true;
                                 }
                             }
                         }
@@ -7405,6 +7936,7 @@ fn main() {
                 Ok((next_scene, next_streamer)) => {
                     *scene = next_scene;
                     *world_streamer = next_streamer;
+                    *radiant = RadiantAiState::new(scene, &esm);
                     actor_skin_bufs.clear();
                     renderer.upload_scene(
                         scene,
@@ -7486,6 +8018,7 @@ fn main() {
             ) {
                 *scene = doc_scene;
                 *world_streamer = None;
+                *radiant = RadiantAiState::new(scene, &esm);
                 actor_skin_bufs.clear();
                 *current_cell = "GSDocMitchellHouse".to_string();
                 renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
@@ -7556,6 +8089,7 @@ fn main() {
                     ) {
                         *scene = next_scene;
                         *world_streamer = next_streamer;
+                        *radiant = RadiantAiState::new(scene, &esm);
                         actor_skin_bufs.clear();
                         renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                         *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
@@ -7615,6 +8149,7 @@ fn main() {
                 Ok((next_scene, next_streamer)) => {
                     *scene = next_scene;
                     *world_streamer = next_streamer;
+                    *radiant = RadiantAiState::new(scene, &esm);
                     actor_skin_bufs.clear();
                     live_tracers.clear();
                     live_impacts.clear();
@@ -8159,6 +8694,36 @@ fn main() {
                             }
                         }
                         if !blocked_by_lock {
+                            // Authentic FNV clinic safeguard: if Courier tries to leave Doc Mitchell's
+                            // house before receiving the Pip-Boy & starter kit, Doc hands them over right
+                            // at the front door with the authentic MESG popup!
+                            if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
+                                && !rpg.has_pipboy
+                            {
+                                if rpg.grant_doc_mitchell_starter_kit(&esm) {
+                                    renderer.set_viewmodel_weapon(
+                                        &vfs,
+                                        tex_pack,
+                                        mesh_pack,
+                                        active_viewmodel_model(&esm, &rpg),
+                                        args.max_tex,
+                                        args.compact_tex,
+                                    );
+                                    if let Some(sfx) =
+                                        quest_done_wav.as_deref().or(ui_ok_wav.as_deref())
+                                    {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.80);
+                                    }
+                                    radiant.set_doc_clinic_phase(DocClinicPhase::ToFrontDoor);
+                                    saved_capture_before_modal = mouse_captured;
+                                    mouse_captured = false;
+                                    window.set_relative_mouse(false);
+                                    overlay = AppOverlay::MessageBox(
+                                        build_pipboy_grant_messagebox(&esm, lang),
+                                    );
+                                    continue;
+                                }
+                            }
                             if let Some(sfx) = door
                                 .open_sound_path
                                 .as_deref()
@@ -8196,6 +8761,7 @@ fn main() {
                                     Ok((next_scene, next_streamer)) => {
                                         *scene = next_scene;
                                         *world_streamer = next_streamer;
+                                        *radiant = RadiantAiState::new(scene, &esm);
                                         actor_skin_bufs.clear();
                                         live_tracers.clear();
                                         live_impacts.clear();
@@ -8561,6 +9127,7 @@ fn main() {
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
                             *scene = next_scene;
+                            *radiant = RadiantAiState::new(scene, &esm);
                             actor_skin_bufs.clear();
                             renderer.upload_scene(
                                 scene,
@@ -8603,6 +9170,7 @@ fn main() {
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
                             *scene = next_scene;
                             *world_streamer = Some(streamer);
+                            *radiant = RadiantAiState::new(scene, &esm);
                             actor_skin_bufs.clear();
                             renderer.upload_scene(
                                 scene,
@@ -8636,15 +9204,34 @@ fn main() {
             // Synchronize scripted Companion Follower & Ghost Town Gunfight Raid Actors
             sync_scripted_actors(&scene.actors, runtimes, &rpg);
 
-            // Step Hostile, Allied Ranged Gunfire & Companion Follow AI
-            let ai_events = step_actors_ai(
+            // Step Hostile, Allied Ranged Gunfire & fallback Companion Follow AI
+            let ai_events = step_actors_ai_ex(
                 dt,
                 player.foot_pos,
                 rpg.player_dt(&esm),
                 &scene.actors,
                 runtimes,
                 &scene.collider,
+                radiant.navmesh.is_empty(),
             );
+
+            // Step Radiant AI (`PACK` schedules, `NAVM` A* pathing, Doc Mitchell clinic escort,
+            // Victor patrol circuit, Goodsprings Sandbox/Furniture, head-tracking, HELLO barks)
+            let radiant_events = radiant.step(
+                dt,
+                hour,
+                player.foot_pos,
+                modal_open || audio.is_voice_playing(),
+                None,
+                scene,
+                &esm,
+                &rpg,
+                runtimes,
+            );
+            for bark in radiant_events.barks {
+                play_ambient_bark_voice(&bark, packed.as_ref(), &vfs, &mut audio);
+                ambient_subtitle = Some((bark.speaker_name, bark.text, now + 3.8));
+            }
             if !ai_events.tracers.is_empty() {
                 for tr in &ai_events.tracers {
                     live_tracers.push((tr.start, tr.end, tr.color, 0.16, 0.16));
@@ -8810,10 +9397,14 @@ fn main() {
             #[cfg(target_os = "macos")]
             let anim_step = 1.0 / 24.0;
             #[cfg(not(target_os = "macos"))]
-            let anim_step = 1.0 / 12.0;
+            let anim_step = 1.0 / 15.0;
             if anim_accum >= anim_step {
                 anim_accum = 0.0;
-                apply_kf_animations(
+                let talk_idx = dialogue_cam
+                    .as_ref()
+                    .filter(|dc| !dc.restoring)
+                    .map(|dc| dc.actor_idx);
+                apply_kf_animations_prioritized(
                     scene,
                     runtimes,
                     &mut anim_lib,
@@ -8823,6 +9414,7 @@ fn main() {
                     player.eye_pos(),
                     anim_clock,
                     false,
+                    talk_idx,
                 );
             }
         }
@@ -8900,6 +9492,35 @@ fn main() {
                 None
             };
             if let Some(hs) = hud_state.as_mut() {
+                if !show_compact_hint {
+                    let wp = rpg.resolve_quest_waypoint(
+                        player.foot_pos,
+                        player.yaw_deg,
+                        scene,
+                        runtimes,
+                    );
+                    hs.objective_banner = Some(localized_objective_banner(
+                        lang,
+                        &rpg,
+                        wp.format_banner(),
+                        wp.distance_meters,
+                        false,
+                    ));
+                }
+                corner_notifs.retain(|(_, until)| now < *until);
+                hs.corner_notifications = corner_notifs
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .map(|(m, _)| m.clone())
+                    .collect();
+                hs.ambient_subtitle = ambient_subtitle.as_ref().and_then(|(spk, txt, until)| {
+                    if now < *until {
+                        Some((spk.clone(), txt.clone()))
+                    } else {
+                        None
+                    }
+                });
                 if scene_fade_timer > 0.0 {
                     hs.scene_fade_alpha =
                         (scene_fade_timer / scene_fade_duration.max(0.05)).clamp(0.0, 1.0);
