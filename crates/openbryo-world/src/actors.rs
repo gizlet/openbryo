@@ -192,6 +192,7 @@ impl ActorInstance {
 pub enum ActorAnimKind {
     Idle,
     Walk,
+    Sit,
     Attack,
     RangedAttack,
     HitFlinch,
@@ -226,6 +227,12 @@ pub fn resolve_actor_kf_candidates(
                     ]
                 }
             }
+            ActorAnimKind::Sit => vec![
+                "meshes\\characters\\_male\\idleanims\\chair_idle.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\chairidle.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\1stp_chairdynamicidle.kf".to_string(),
+                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
+            ],
             ActorAnimKind::Attack => vec![
                 "meshes\\characters\\_male\\h2hattackleft_a.kf".to_string(),
                 "meshes\\characters\\_male\\1hpattackright.kf".to_string(),
@@ -251,7 +258,7 @@ pub fn resolve_actor_kf_candidates(
         }
     } else if !base_dir.is_empty() {
         match kind {
-            ActorAnimKind::Idle => vec![
+            ActorAnimKind::Idle | ActorAnimKind::Sit => vec![
                 format!("{base_dir}\\mtidle.kf"),
                 format!("{base_dir}\\locomotion\\mtidle.kf"),
             ],

@@ -100,9 +100,20 @@ pub struct PipBoyItemRow {
 
 #[derive(Clone, Debug)]
 pub struct PipBoyQuestRow {
+    pub quest_id: u32,
     pub title: String,
     pub objective: String,
     pub completed: bool,
+    pub tracked: bool,
+}
+
+/// Authentic Fallout `MESG` modal message box (Pip-Boy received, V.A.T.S. tip, quest intro, etc.).
+#[derive(Clone, Debug)]
+pub struct MessageBoxUiState {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<String>,
+    pub selected: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -522,6 +533,7 @@ pub enum UiOverlay {
     None,
     MainMenu(MainMenuUiState),
     IntroCinematic(IntroCinematicUiState),
+    MessageBox(MessageBoxUiState),
     Dialogue(DialogueUiState),
     CharGen(CharGenUiState),
     LevelUp(LevelUpUiState),
@@ -559,6 +571,10 @@ pub struct HudState {
     pub objective_banner: Option<String>,
     pub control_hint: Option<String>,
     pub intro_banner: Option<(String, String, f32)>,
+    /// Authentic Fallout top-left notification queue (quest updates, item grants, system toasts).
+    pub corner_notifications: Vec<String>,
+    /// Non-intrusive bottom-center ambient NPC `HELLO` voice bark subtitle `(speaker, line)`.
+    pub ambient_subtitle: Option<(String, String)>,
     pub prompt: Option<String>,
     pub target: CrosshairTarget,
     pub enemy_bar: Option<EnemyBarState>,
@@ -593,6 +609,8 @@ impl Default for HudState {
             objective_banner: None,
             control_hint: None,
             intro_banner: None,
+            corner_notifications: Vec::new(),
+            ambient_subtitle: None,
             prompt: None,
             target: CrosshairTarget::None,
             enemy_bar: None,
@@ -893,6 +911,7 @@ impl HudRenderer {
                             | UiOverlay::CharGen(_)
                             | UiOverlay::LevelUp(_)
                             | UiOverlay::Dialogue(_)
+                            | UiOverlay::MessageBox(_)
                             | UiOverlay::SaveLoad(_)
                             | UiOverlay::Settings(_)
                             | UiOverlay::Death(_)
@@ -913,14 +932,15 @@ impl HudRenderer {
                     telemetry_bottom = by + bh;
                 }
 
-                // 2. Active Objective Banner (top-right, stacks cleanly under telemetry on narrow screens)
+                // 2. Active Objective & Compact Hint Strip (top-right, stacks cleanly under telemetry on narrow screens)
                 let mut right_stack_bottom = 8.0 * s;
                 if !modal_open {
                     if let Some(obj) = state.objective_banner.as_deref() {
                         if !obj.is_empty() {
                             let pad_x = 8.0 * s;
                             let pad_y = 4.0 * s;
-                            let txt = cv.truncate(obj, s, w - 36.0 * s);
+                            let max_obj_w = (w - 24.0 * s).min(460.0 * s);
+                            let txt = cv.truncate(obj, s, max_obj_w - pad_x * 2.0);
                             let tw = cv.measure(&txt, s);
                             let th = cv.text_h(s);
                             let bw = tw + pad_x * 2.0;
@@ -932,15 +952,45 @@ impl HudRenderer {
                                 8.0 * s
                             };
                             cv.panel(bx, by, bw, bh, 1.5 * s, COL_BG, COL_AMBER);
-                            cv.text_shadow(bx + pad_x, by + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
+                            cv.rect(bx, by, (3.0 * s).max(2.0), bh, COL_AMBER_BRIGHT);
+                            cv.text_shadow(bx + pad_x + 2.0 * s, by + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
                             right_stack_bottom = by + bh;
                         }
                     }
                 }
 
+                // 2b. Authentic Fallout Top-Left Corner Notification Queue (up to 3 stacked items)
+                let mut left_notif_bottom = telemetry_bottom;
+                if !modal_open && !state.corner_notifications.is_empty() {
+                    let max_nw = (w * 0.48).min(300.0 * s);
+                    let pad_x = 8.0 * s;
+                    let pad_y = 4.0 * s;
+                    let th = cv.text_h(s);
+                    let mut ny = if telemetry_right > 0.0 {
+                        telemetry_bottom + 5.0 * s
+                    } else {
+                        8.0 * s
+                    };
+                    for note in state.corner_notifications.iter().take(3) {
+                        if note.is_empty() {
+                            continue;
+                        }
+                        let txt = cv.truncate(note, s, max_nw - pad_x * 2.0 - 4.0 * s);
+                        let tw = cv.measure(&txt, s);
+                        let bw = (tw + pad_x * 2.0 + 4.0 * s).min(max_nw);
+                        let bh = th + pad_y * 2.0;
+                        let bx = 10.0 * s;
+                        cv.panel(bx, ny, bw, bh, 1.2 * s, COL_BG, COL_AMBER);
+                        cv.rect(bx, ny, (3.0 * s).max(2.0), bh, COL_AMBER_BRIGHT);
+                        cv.text_shadow(bx + pad_x + 3.0 * s, ny + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
+                        ny += bh + 4.0 * s;
+                    }
+                    left_notif_bottom = ny;
+                }
+
                 // 3. Active in-game HUD elements
                 if !modal_open {
-                    let top_clear_y = telemetry_bottom.max(right_stack_bottom);
+                    let top_clear_y = left_notif_bottom.max(right_stack_bottom);
                     draw_ingame_hud(&mut cv, w, h, s, state, top_clear_y);
                 }
 
@@ -952,6 +1002,7 @@ impl HudRenderer {
                             UiOverlay::CharGen(_)
                                 | UiOverlay::LevelUp(_)
                                 | UiOverlay::Dialogue(_)
+                                | UiOverlay::MessageBox(_)
                                 | UiOverlay::SaveLoad(_)
                                 | UiOverlay::Settings(_)
                                 | UiOverlay::Death(_)
@@ -985,6 +1036,7 @@ impl HudRenderer {
                     | UiOverlay::Loading(_)
                     | UiOverlay::MainMenu(_)
                     | UiOverlay::IntroCinematic(_) => {}
+                    UiOverlay::MessageBox(mb) => draw_messagebox_overlay(&mut cv, w, h, s, lang, mb),
                     UiOverlay::Dialogue(dlg) => draw_dialogue_overlay(&mut cv, w, h, s, lang, dlg),
                     UiOverlay::CharGen(cg) => draw_chargen_overlay(&mut cv, w, h, s, lang, cg),
                     UiOverlay::LevelUp(lu) => draw_levelup_overlay(&mut cv, w, h, s, lang, lu),
@@ -1262,8 +1314,11 @@ fn draw_ingame_hud(
     }
     let ap_bar_y = br_y + th + 7.0 * s;
     cv.bar(br_x + 8.0 * s, ap_bar_y, br_w - 16.0 * s, 6.0 * s, ap_frac, COL_AMBER);
-    let ammo_str = if state.weapon_holstered && state.weapon_name != "Unarmed" {
+    let is_unarmed = state.weapon_name == "Unarmed" || state.weapon_name == "徒手";
+    let ammo_str = if state.weapon_holstered && !is_unarmed {
         lang.pick("HOLSTER", "收枪").to_string()
+    } else if is_unarmed {
+        lang.pick("EMPTY", "空手").to_string()
     } else {
         match (state.ammo_clip, state.ammo_reserve) {
             (Some(clip), Some(res)) => format!("{clip}/{res}"),
@@ -1327,6 +1382,45 @@ fn draw_ingame_hud(
             let by = (bottom_center_top - bh - 6.0 * s).floor();
             cv.panel(bx, by, bw, bh, 1.5 * s, COL_BG, p_border);
             cv.text_shadow(bx + pad_x, by + pad_y, s, &txt, p_text, COL_SHADOW);
+            bottom_center_top = by;
+        }
+    }
+
+    // 7b. Non-intrusive bottom-center ambient NPC `HELLO` voice bark subtitle
+    if let Some((speaker, line)) = &state.ambient_subtitle {
+        if !line.is_empty() {
+            let line_h = cv.line_h(s);
+            let pad_x = 12.0 * s;
+            let pad_y = 5.0 * s;
+            let max_box_w = (w - 44.0 * s).min(460.0 * s);
+            let full = if speaker.is_empty() {
+                format!("\"{line}\"")
+            } else {
+                format!("{speaker}: \"{line}\"")
+            };
+            let wrapped: Vec<String> = cv
+                .wrap(&full, s, max_box_w - pad_x * 2.0)
+                .into_iter()
+                .take(2)
+                .collect();
+            if !wrapped.is_empty() {
+                let text_w = wrapped
+                    .iter()
+                    .map(|l| cv.measure(l, s))
+                    .fold(0.0f32, f32::max);
+                let bw = (text_w + pad_x * 2.0).min(max_box_w);
+                let bh = (wrapped.len() as f32) * line_h + pad_y * 2.0 - 2.0 * s;
+                let bx = ((w - bw) * 0.5).floor();
+                let by = (bottom_center_top - bh - 6.0 * s).floor();
+                cv.panel(bx, by, bw, bh, 1.2 * s, [12, 9, 5, 212], COL_AMBER_DIM);
+                for (li, row) in wrapped.iter().enumerate() {
+                    let rw = cv.measure(row, s);
+                    let rx = (bx + (bw - rw) * 0.5).floor();
+                    let ry = by + pad_y + (li as f32) * line_h;
+                    let col = if li == 0 { COL_AMBER_BRIGHT } else { COL_AMBER };
+                    cv.text_shadow(rx, ry, s, row, col, COL_SHADOW);
+                }
+            }
         }
     }
 
@@ -2146,23 +2240,36 @@ fn draw_pipboy_overlay(
     let hdr_y = py + 8.0 * s;
     cv.text_shadow(px + pad_x, hdr_y, s, "PIP-BOY 3000", COL_AMBER_BRIGHT, COL_SHADOW);
 
+    // Unmistakable [L1] / [R1] tab strip with active tab brightly highlighted!
+    let r1_lbl = "[R1]";
+    let l1_lbl = "[L1]";
+    let r1_w = cv.measure(r1_lbl, s) + 6.0 * s;
+    let l1_w = cv.measure(l1_lbl, s) + 6.0 * s;
     let tabs = [
-        (PipBoyTab::Stats, lang.pick("[1] STATS", "[1] 状态")),
-        (PipBoyTab::Items, lang.pick("[2] ITEMS", "[2] 物品")),
-        (PipBoyTab::Data, lang.pick("[3] DATA", "[3] 数据")),
+        (PipBoyTab::Stats, lang.pick("1 STATS", "1 状态")),
+        (PipBoyTab::Items, lang.pick("2 ITEMS", "2 物品")),
+        (PipBoyTab::Data, lang.pick("3 QUESTS/DATA", "3 任务(DATA)")),
     ];
     let mut tx = px + pw - pad_x;
+    tx -= r1_w;
+    cv.text_shadow(tx + 3.0 * s, hdr_y, s, r1_lbl, COL_AMBER, COL_SHADOW);
+    tx -= 4.0 * s;
     for (tab, label) in tabs.iter().rev() {
-        let tw = cv.measure(label, s) + 10.0 * s;
+        let tw = cv.measure(label, s) + 12.0 * s;
         tx -= tw + 4.0 * s;
         let active = pb.tab == *tab;
         if active {
-            cv.rect(tx, hdr_y - 2.0 * s, tw, th + 5.0 * s, COL_AMBER);
-            cv.text(tx + 5.0 * s, hdr_y, s, label, COL_DARK_TEXT);
+            cv.rect(tx, hdr_y - 3.0 * s, tw, th + 6.0 * s, COL_AMBER);
+            cv.rect(tx, hdr_y - 4.5 * s, tw, (2.0 * s).max(1.5), COL_AMBER_BRIGHT);
+            cv.text(tx + 6.0 * s, hdr_y, s, label, COL_DARK_TEXT);
         } else {
             cv.panel(tx, hdr_y - 2.0 * s, tw, th + 5.0 * s, 1.0 * s, COL_BG, COL_AMBER_DIM);
-            cv.text_shadow(tx + 5.0 * s, hdr_y, s, label, COL_AMBER, COL_SHADOW);
+            cv.text_shadow(tx + 6.0 * s, hdr_y, s, label, COL_AMBER, COL_SHADOW);
         }
+    }
+    tx -= l1_w + 2.0 * s;
+    if tx > px + pad_x + cv.measure("PIP-BOY 3000", s) + 6.0 * s {
+        cv.text_shadow(tx + 3.0 * s, hdr_y, s, l1_lbl, COL_AMBER, COL_SHADOW);
     }
 
     let content_top = py + th + 16.0 * s;
@@ -2368,9 +2475,9 @@ fn draw_pipboy_overlay(
         }
         PipBoyTab::Data => {
             let inner_w = pw - pad_x * 2.0;
-            let mut y = content_top + 4.0 * s;
+            let mut y = content_top + 3.0 * s;
 
-            // Pip-Boy Radio Tuner Banner (OFF / Ambient Explore / Mojave Music Radio)
+            // Compact Pip-Boy Radio Tuner Banner across top
             let station_name = lang.radio_station_name(pb.radio_station);
             let radio_line = match &pb.radio_track {
                 Some(trk) if pb.radio_station != 0 => format!(
@@ -2381,7 +2488,7 @@ fn draw_pipboy_overlay(
                 ),
                 _ => format!("{}: {}", lang.pick("RADIO", "电台"), station_name),
             };
-            let radio_h = th + 10.0 * s;
+            let radio_h = th + 8.0 * s;
             let radio_edge = if pb.radio_station == 2 { COL_GREEN } else { COL_AMBER };
             cv.panel(px + pad_x, y, inner_w, radio_h, 1.0 * s, [24, 18, 10, 220], radio_edge);
             let radio_col = if pb.radio_station == 2 {
@@ -2391,45 +2498,155 @@ fn draw_pipboy_overlay(
             } else {
                 COL_AMBER_DIM
             };
-            cv.text_shadow(px + pad_x + 8.0 * s, y + 5.0 * s, s, &cv.truncate(&radio_line, s, inner_w - 16.0 * s), radio_col, COL_SHADOW);
+            cv.text_shadow(
+                px + pad_x + 8.0 * s,
+                y + 4.0 * s,
+                s,
+                &cv.truncate(&radio_line, s, inner_w - 16.0 * s),
+                radio_col,
+                COL_SHADOW,
+            );
             y += radio_h + 7.0 * s;
 
-            // Active Quests
-            cv.text_shadow(px + pad_x, y, s, lang.pick("ACTIVE QUESTS", "当前任务"), COL_AMBER_BRIGHT, COL_SHADOW);
-            y += line_h + 1.0 * s;
+            // Two-column layout: Left = Unified selectable Quests + Radio/Save/Fast-Travel list,
+            // Right = Selected Quest details & active tracking indicator!
+            let list_h = (footer_y - y - 7.0 * s).max(60.0 * s);
+            let left_w = ((pw - pad_x * 3.0) * 0.56).floor();
+            let right_x = px + pad_x * 2.0 + left_w;
+            let right_w = pw - (right_x - px) - pad_x;
+            cv.rect(right_x - 6.0 * s, y, (1.0 * s).max(1.0), list_h, COL_AMBER_DIM);
 
-            for q in pb.quests.iter().take(2) {
-                let tag = if q.completed { lang.pick("[DONE] ", "[完成] ") } else { "[*] " };
-                let title = cv.truncate(&format!("{tag}{}", q.title), s, inner_w);
-                let tcol = if q.completed { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
-                cv.text_shadow(px + pad_x, y, s, &title, tcol, COL_SHADOW);
-                y += line_h;
-                let obj = cv.truncate(&format!("    {}", q.objective), s, inner_w);
-                cv.text_shadow(px + pad_x, y, s, &obj, COL_AMBER, COL_SHADOW);
-                y += line_h + 2.0 * s;
-            }
+            cv.text_shadow(
+                px + pad_x,
+                y,
+                s,
+                lang.pick("QUESTS & PIP-BOY DATA", "任务追踪 · 电台与快速旅行"),
+                COL_AMBER_BRIGHT,
+                COL_SHADOW,
+            );
+            let rows_top = y + line_h + 3.0 * s;
+            let rows_h = (footer_y - rows_top - 6.0 * s).max(40.0 * s);
+            let avail_rows = ((rows_h / row_h).floor() as usize).clamp(4, 14);
 
-            cv.rect(px + pad_x, y, inner_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
-            y += 6.0 * s;
-            cv.text_shadow(px + pad_x, y, s, lang.pick("RADIO, SAVE / LOAD & FAST TRAVEL", "电台切换 · 存档与快速旅行"), COL_AMBER_BRIGHT, COL_SHADOW);
-            y += line_h + 2.0 * s;
-
-            let avail_rows = (((footer_y - y - 6.0 * s) / row_h).floor() as usize).clamp(3, 8);
-            let scroll = if pb.data_selected >= avail_rows {
-                pb.data_selected + 1 - avail_rows
+            let total_rows = pb.quests.len() + pb.data_actions.len();
+            let sel_idx = pb.data_selected.min(total_rows.saturating_sub(1));
+            let scroll = if sel_idx >= avail_rows {
+                sel_idx + 1 - avail_rows
             } else {
                 0
             };
-            for (vi, idx) in (scroll..(scroll + avail_rows).min(pb.data_actions.len())).enumerate() {
-                let ry = y + (vi as f32) * row_h;
-                let is_sel = idx == pb.data_selected;
-                let prefix = if is_sel { "> " } else { "  " };
-                let label = cv.truncate(&format!("{prefix}{}", pb.data_actions[idx]), s, inner_w - 4.0 * s);
-                if is_sel {
-                    cv.rect(px + pad_x - 2.0 * s, ry - 1.0 * s, inner_w + 4.0 * s, row_h - 1.0 * s, COL_AMBER);
-                    cv.text(px + pad_x, ry + 1.5 * s, s, &label, COL_DARK_TEXT);
+
+            for (vi, idx) in (scroll..(scroll + avail_rows).min(total_rows)).enumerate() {
+                let ry = rows_top + (vi as f32) * row_h;
+                let is_sel = idx == sel_idx;
+                if idx < pb.quests.len() {
+                    let q = &pb.quests[idx];
+                    let badge = if q.tracked {
+                        lang.pick("▶ ", "▶ ")
+                    } else if q.completed {
+                        lang.pick("[✓] ", "[完] ")
+                    } else {
+                        "  "
+                    };
+                    let label = cv.truncate(&format!("{badge}{}", q.title), s, left_w - 4.0 * s);
+                    if is_sel {
+                        cv.rect(px + pad_x - 2.0 * s, ry - 1.0 * s, left_w + 2.0 * s, row_h - 1.0 * s, COL_AMBER);
+                        cv.text(px + pad_x, ry + 1.5 * s, s, &label, COL_DARK_TEXT);
+                    } else {
+                        let col = if q.tracked {
+                            COL_GREEN_TEXT
+                        } else if q.completed {
+                            COL_AMBER_DIM
+                        } else {
+                            COL_AMBER_BRIGHT
+                        };
+                        cv.text_shadow(px + pad_x, ry + 1.5 * s, s, &label, col, COL_SHADOW);
+                    }
                 } else {
-                    cv.text_shadow(px + pad_x, ry + 1.5 * s, s, &label, COL_AMBER_BRIGHT, COL_SHADOW);
+                    let act_i = idx - pb.quests.len();
+                    let prefix = if is_sel { "> " } else { "· " };
+                    let label = cv.truncate(&format!("{prefix}{}", pb.data_actions[act_i]), s, left_w - 4.0 * s);
+                    if is_sel {
+                        cv.rect(px + pad_x - 2.0 * s, ry - 1.0 * s, left_w + 2.0 * s, row_h - 1.0 * s, COL_AMBER);
+                        cv.text(px + pad_x, ry + 1.5 * s, s, &label, COL_DARK_TEXT);
+                    } else {
+                        cv.text_shadow(px + pad_x, ry + 1.5 * s, s, &label, COL_AMBER, COL_SHADOW);
+                    }
+                }
+            }
+
+            // Right detail pane: selected quest objective & active-tracking status!
+            let mut dy = y;
+            if sel_idx < pb.quests.len() {
+                let q = &pb.quests[sel_idx];
+                let status_badge = if q.tracked {
+                    (lang.pick("[▶ TRACKED QUEST]", "[▶ 当前追踪任务]"), COL_GREEN_TEXT)
+                } else if q.completed {
+                    (lang.pick("[COMPLETED]", "[已完成]"), COL_AMBER_DIM)
+                } else {
+                    (lang.pick("[ACTIVE QUEST]", "[进行中任务]"), COL_AMBER_BRIGHT)
+                };
+                cv.text_shadow(right_x, dy, s, status_badge.0, status_badge.1, COL_SHADOW);
+                dy += line_h + 2.0 * s;
+
+                for line in cv.wrap(&q.title, s, right_w).into_iter().take(2) {
+                    cv.text_shadow(right_x, dy, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
+                    dy += line_h;
+                }
+                cv.rect(right_x, dy + 2.0 * s, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                dy += 8.0 * s;
+
+                cv.text_shadow(right_x, dy, s, lang.pick("OBJECTIVE:", "当前目标:"), COL_AMBER_DIM, COL_SHADOW);
+                dy += line_h + 1.0 * s;
+                for line in cv.wrap(&q.objective, s, right_w).into_iter().take(5) {
+                    if dy + th < footer_y - line_h - 10.0 * s {
+                        cv.text_shadow(right_x, dy, s, &line, COL_AMBER, COL_SHADOW);
+                        dy += line_h + 1.0 * s;
+                    }
+                }
+
+                let hint = if q.tracked {
+                    lang.pick("Active on HUD & Compass", "已在顶部与指南针高亮追踪")
+                } else {
+                    lang.pick("[A/Enter] Track This Quest", "[A/Enter] 设为当前追踪任务")
+                };
+                cv.text_shadow(
+                    right_x,
+                    footer_y - th - 10.0 * s,
+                    s,
+                    &cv.truncate(hint, s, right_w),
+                    if q.tracked { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT },
+                    COL_SHADOW,
+                );
+            } else {
+                // Highlighting a Radio / Save / Fast Travel action: show active tracked quest summary
+                cv.text_shadow(right_x, dy, s, lang.pick("TRACKED QUEST", "当前追踪任务"), COL_GREEN_TEXT, COL_SHADOW);
+                dy += line_h + 2.0 * s;
+                if let Some(tq) = pb.quests.iter().find(|q| q.tracked).or_else(|| pb.quests.first()) {
+                    for line in cv.wrap(&tq.title, s, right_w).into_iter().take(2) {
+                        cv.text_shadow(right_x, dy, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
+                        dy += line_h;
+                    }
+                    dy += 3.0 * s;
+                    for line in cv.wrap(&tq.objective, s, right_w).into_iter().take(3) {
+                        cv.text_shadow(right_x, dy, s, &line, COL_AMBER, COL_SHADOW);
+                        dy += line_h;
+                    }
+                }
+                if let Some(act_name) = pb.data_actions.get(sel_idx.saturating_sub(pb.quests.len())) {
+                    let act_y = footer_y - th * 2.0 - 16.0 * s;
+                    if act_y > dy + 4.0 * s {
+                        cv.rect(right_x, act_y - 6.0 * s, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                        cv.text_shadow(right_x, act_y, s, &cv.truncate(act_name, s, right_w), COL_AMBER_BRIGHT, COL_SHADOW);
+                        cv.text_shadow(
+                            right_x,
+                            act_y + line_h + 1.0 * s,
+                            s,
+                            lang.pick("[A/Enter] Execute", "[A/Enter] 确认执行"),
+                            COL_GREEN_TEXT,
+                            COL_SHADOW,
+                        );
+                    }
                 }
             }
         }
@@ -2437,28 +2654,166 @@ fn draw_pipboy_overlay(
 
     let legend = match pb.tab {
         PipBoyTab::Items => lang.pick(
-            "[L1/R1/1-3] Tab  [L/R] Cat  [UP/DN] Move  [A/Enter] Use  [B/Tab] Close",
-            "[L1/R1/1-3] 切页  [左右] 分类  [上下] 选择  [A/Enter] 使用/装备  [B/Tab] 关闭",
+            "[L1/R1] Tabs: STATS·ITEMS·DATA  [L/R] Cat  [A] Use  [B] Close",
+            "[L1/R1] 切换: 状态·物品·任务(DATA)  [左右] 分类  [A] 装备  [B] 关闭",
         ),
         PipBoyTab::Data => lang.pick(
-            "[L1/R1/1-3] Tab  [UP/DN] Select  [A/Enter] Activate  [B/Tab] Close",
-            "[L1/R1/1-3] 切页  [上下] 选择  [A/Enter] 执行/调台  [B/Tab] 关闭",
+            "[L1/R1] Tabs: STATS·ITEMS·DATA  [UP/DN] Move  [A] Track/Run  [B] Close",
+            "[L1/R1] 切换: 状态·物品·任务(DATA)  [上下] 选择  [A] 追踪/执行  [B] 关闭",
         ),
         PipBoyTab::Stats => {
             if pb.pending_level_up {
                 lang.pick(
-                    "[L1/R1/1-3] Tab  [A/Enter] Level Up!  [F5] Save  [B/Tab] Close",
-                    "[L1/R1/1-3] 切页  [A/Enter] 升级加点!  [F5] 存档  [B/Tab] 关闭",
+                    "[L1/R1] Tabs: STATS·ITEMS·DATA  [A] Level Up!  [B] Close",
+                    "[L1/R1] 切换: 状态·物品·任务(DATA)  [A] 升级加点!  [B] 关闭",
                 )
             } else {
                 lang.pick(
-                    "[L1/R1/1-3] Tab  [F5] Quick Save  [F9] Quick Load  [B/Tab] Close",
-                    "[L1/R1/1-3] 切页  [F5] 快速存档  [F9] 快速读档  [B/Tab] 关闭",
+                    "[L1/R1] Tabs: STATS·ITEMS·DATA  [F5] Save  [B] Close",
+                    "[L1/R1] 切换: 状态·物品·任务(DATA)  [F5] 存档  [B] 关闭",
                 )
             }
         }
     };
-    cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(legend, s, pw - pad_x * 2.0), COL_AMBER_DIM, COL_SHADOW);
+    cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(legend, s, pw - pad_x * 2.0), COL_AMBER, COL_SHADOW);
+}
+
+fn draw_messagebox_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    mb: &MessageBoxUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let pad_x = 16.0 * s;
+
+    let pw = (w - 56.0 * s).min(460.0 * s);
+    let inner_w = pw - pad_x * 2.0;
+
+    let mut wrapped_lines: Vec<String> = Vec::new();
+    for para in mb.body.split('\n') {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            wrapped_lines.push(String::new());
+        } else {
+            wrapped_lines.extend(cv.wrap(trimmed, s, inner_w));
+        }
+    }
+    let max_body_lines = 10usize;
+    wrapped_lines.truncate(max_body_lines);
+
+    let default_ok = lang.pick("OK", "确定").to_string();
+    let buttons: Vec<&str> = if mb.buttons.is_empty() {
+        vec![default_ok.as_str()]
+    } else {
+        mb.buttons.iter().map(String::as_str).collect()
+    };
+
+    let body_h = (wrapped_lines.len().max(1) as f32) * (line_h + 2.0 * s);
+    let btn_row_h = th + 12.0 * s;
+    let ph = (th + 24.0 * s + body_h + 22.0 * s + btn_row_h + th + 18.0 * s)
+        .min(h - 36.0 * s)
+        .max(150.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER_BRIGHT);
+
+    // Header title strip
+    let title_str = if mb.title.trim().is_empty() {
+        lang.pick("SYSTEM MESSAGE", "莫哈韦提示")
+    } else {
+        mb.title.as_str()
+    };
+    let hdr_y = py + 11.0 * s;
+    let title_clipped = cv.truncate(title_str, s, inner_w);
+    let title_w = cv.measure(&title_clipped, s);
+    cv.text_shadow(
+        (px + (pw - title_w) * 0.5).floor(),
+        hdr_y,
+        s,
+        &title_clipped,
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+    let sep_y = hdr_y + th + 8.0 * s;
+    cv.rect(px + 10.0 * s, sep_y, pw - 20.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+
+    // Body text lines
+    let mut y = sep_y + 10.0 * s;
+    let footer_y = py + ph - th - 9.0 * s;
+    let btn_y = footer_y - btn_row_h - 10.0 * s;
+    for line in &wrapped_lines {
+        if y + th > btn_y - 6.0 * s {
+            break;
+        }
+        if !line.is_empty() {
+            cv.text_shadow(px + pad_x, y, s, line, COL_AMBER, COL_SHADOW);
+        }
+        y += line_h + 2.0 * s;
+    }
+
+    // Selectable ITXT button bar (centered horizontal buttons)
+    let sel = mb.selected.min(buttons.len().saturating_sub(1));
+    let btn_gap = 10.0 * s;
+    let btn_widths: Vec<f32> = buttons
+        .iter()
+        .map(|b| (cv.measure(b, s) + 28.0 * s).clamp(76.0 * s, inner_w * 0.85))
+        .collect();
+    let total_bw: f32 = btn_widths.iter().sum::<f32>()
+        + btn_gap * (buttons.len().saturating_sub(1) as f32);
+    let mut bx = (px + (pw - total_bw.min(inner_w)) * 0.5).floor();
+    for (bi, (label, &bw)) in buttons.iter().zip(btn_widths.iter()).enumerate() {
+        let is_sel = bi == sel;
+        let clipped = cv.truncate(label, s, bw - 12.0 * s);
+        let lw = cv.measure(&clipped, s);
+        if is_sel {
+            cv.rect(bx, btn_y, bw, btn_row_h, COL_AMBER);
+            cv.panel(bx, btn_y, bw, btn_row_h, 1.5 * s, COL_AMBER, COL_AMBER_BRIGHT);
+            cv.text(
+                (bx + (bw - lw) * 0.5).floor(),
+                btn_y + (btn_row_h - th) * 0.5,
+                s,
+                &clipped,
+                COL_DARK_TEXT,
+            );
+        } else {
+            cv.panel(bx, btn_y, bw, btn_row_h, 1.2 * s, COL_BG, COL_AMBER_DIM);
+            cv.text_shadow(
+                (bx + (bw - lw) * 0.5).floor(),
+                btn_y + (btn_row_h - th) * 0.5,
+                s,
+                &clipped,
+                COL_AMBER_BRIGHT,
+                COL_SHADOW,
+            );
+        }
+        bx += bw + btn_gap;
+    }
+
+    // Footer legend
+    cv.rect(px + 10.0 * s, footer_y - 5.0 * s, pw - 20.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    let legend = if buttons.len() > 1 {
+        lang.pick(
+            "[LEFT/RIGHT] Select   [A/Enter] Confirm",
+            "[左右] 选择按钮   [A/Enter] 确认",
+        )
+    } else {
+        lang.pick("[A/Enter] Continue", "[A/Enter] 确认继续")
+    };
+    let lw = cv.measure(legend, s);
+    cv.text_shadow(
+        (px + (pw - lw) * 0.5).floor(),
+        footer_y,
+        s,
+        legend,
+        COL_AMBER_DIM,
+        COL_SHADOW,
+    );
 }
 
 fn draw_loot_overlay(
@@ -4671,9 +5026,27 @@ mod tests {
         let mut cv = HudCanvas::new(&mut font);
         let hud_state = HudState {
             stealth: Some(StealthHudState::Hidden),
+            ambient_subtitle: Some(("Sunny Smiles".into(), "Hey there, welcome to Goodsprings!".into())),
+            corner_notifications: vec!["Pip-Boy 3000 Added".into()],
             ..Default::default()
         };
         draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &hud_state, 20.0);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_messagebox_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::Zh,
+            &MessageBoxUiState {
+                title: "哔哔小子 3000 已装备".into(),
+                body: "米切尔医生将你的随身装备归还给了你。按 [B] 打开哔哔小子，按 [L1/R1] 切换状态、物品与任务。".into(),
+                buttons: vec!["确定".into()],
+                selected: 0,
+            },
+        );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
     }
 }

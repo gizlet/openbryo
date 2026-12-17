@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::bsa::Vfs;
-use openbryo_formats::esm::{CellLighting, DoorOwner, EsmIndex, LockData, PlacedActor, PlacedRef};
+use openbryo_formats::esm::{
+    CellLighting, DoorOwner, EsmIndex, LockData, NavMeshRecord, PlacedActor, PlacedRef,
+};
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
 use openbryo_formats::{FormatError, Result};
@@ -223,6 +225,21 @@ pub struct TargetBottleInstance {
     pub batches: Vec<MeshBatch>,
 }
 
+/// Living World marker or furniture reference (`REFR` patrol point, `FURN` chair/bed, or named quest marker)
+/// stored on `Scene` (and serialized into `.obcell`) for data-driven Radiant AI in both Raw & Packed modes.
+#[derive(Clone, Debug)]
+pub struct SceneMarker {
+    pub form_id: u32,
+    pub edid: String,
+    pub pos: Vec3,
+    pub rot_z: f32,
+    /// `true` when base object is a `FURN` (chair, stool, couch, bed, bar lean marker).
+    pub is_furniture: bool,
+    pub linked_ref_id: Option<u32>,
+    pub patrol_idle_secs: Option<f32>,
+    pub is_patrol_point: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CameraSpawn {
     /// Eye-level position (feet = `pos.z - PLAYER_STAND_EYE` in Walk mode).
@@ -361,6 +378,8 @@ pub struct Scene {
     pub activators: Vec<ActivatorInstance>,
     pub terminals: Vec<TerminalInstance>,
     pub target_bottles: Vec<TargetBottleInstance>,
+    pub navmeshes: Vec<NavMeshRecord>,
+    pub markers: Vec<SceneMarker>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -565,12 +584,16 @@ fn load_interior_scene(
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
     let mut terminals: Vec<TerminalInstance> = Vec::new();
+    let mut markers: Vec<SceneMarker> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
             if let Some(cam) = try_marker_spawn(esm, refr) {
                 coc_spawn = Some(cam);
             }
+        }
+        if let Some(mk) = try_extract_scene_marker(esm, refr) {
+            markers.push(mk);
         }
         if let Some(pl) = try_extract_point_light(esm, refr, idx) {
             point_lights.push(pl);
@@ -627,6 +650,9 @@ fn load_interior_scene(
                     pos: [-336.8, -171.0, 3456.0],
                     rot: [0.0, 0.0, 0.0],
                     scale: 1.0,
+                    linked_ref_id: None,
+                    patrol_idle_secs: None,
+                    enable_parent_id: None,
                 });
             }
         }
@@ -766,6 +792,8 @@ fn load_interior_scene(
         activators,
         terminals,
         target_bottles: Vec::new(),
+        navmeshes: contents.navmeshes,
+        markers,
         water,
         collider,
         default_camera,
@@ -804,8 +832,10 @@ fn load_exterior_scene(
     let mut terrain_batches = Vec::new();
     let mut all_refrs: Vec<PlacedRef> = Vec::new();
     let mut all_actors: Vec<PlacedActor> = Vec::new();
+    let mut all_navmeshes: Vec<NavMeshRecord> = Vec::new();
     let mut seen_form_ids: HashSet<u32> = HashSet::new();
     let mut seen_actor_ids: HashSet<u32> = HashSet::new();
+    let mut seen_navm_ids: HashSet<u32> = HashSet::new();
     let mut water_height: Option<f32> = None;
     let mut center_cell_form_id: Option<u32> = None;
 
@@ -843,6 +873,11 @@ fn load_exterior_scene(
                     all_actors.push(actor);
                 }
             }
+            for navm in contents.navmeshes {
+                if seen_navm_ids.insert(navm.form_id) {
+                    all_navmeshes.push(navm);
+                }
+            }
         }
     }
 
@@ -854,8 +889,44 @@ fn load_exterior_scene(
             all_refrs.push(refr);
         }
     }
+    let mut seen_base_ids: HashSet<u32> = HashSet::new();
     for actor in persistent.actors {
         if seen_actor_ids.insert(actor.form_id) {
+            seen_base_ids.insert(actor.base_id);
+            all_actors.push(actor);
+        }
+    }
+
+    // Authentic Gamebryo low-process patrol placement: persistent actors staged in an adjacent
+    // border cell whose active `PACK_TYPE_PATROL` `PLDT` target marker lies inside the loaded
+    // cell grid (e.g., Victor `GSVictorRef` at (-18,-2) running `VGSVictorCircuitPatrol` through
+    // Goodsprings (-18,0) via `0x0016adc6`) enter the scene at their in-grid patrol waypoint!
+    let refr_pos_by_id: HashMap<u32, [f32; 3]> = all_refrs
+        .iter()
+        .map(|r| (r.form_id, r.pos))
+        .collect();
+    let border_persistent = esm.load_persistent_in_bounds(
+        world,
+        min_x - CELL_SIZE,
+        max_x + CELL_SIZE,
+        min_y - CELL_SIZE,
+        max_y + CELL_SIZE,
+    )?;
+    for mut actor in border_persistent.actors {
+        if seen_actor_ids.contains(&actor.form_id) || seen_base_ids.contains(&actor.base_id) {
+            continue;
+        }
+        let patrol_start = esm
+            .resolve_actor_packages(actor.base_id, actor.is_creature)
+            .into_iter()
+            .filter_map(|pid| esm.packages.get(&pid))
+            .find(|p| p.package_type == openbryo_formats::esm::PACK_TYPE_PATROL)
+            .and_then(|p| p.location)
+            .and_then(|loc| refr_pos_by_id.get(&loc.loc_id).copied());
+        if let Some(start_pos) = patrol_start {
+            actor.pos = start_pos;
+            seen_actor_ids.insert(actor.form_id);
+            seen_base_ids.insert(actor.base_id);
             all_actors.push(actor);
         }
     }
@@ -876,6 +947,7 @@ fn load_exterior_scene(
     let mut activators: Vec<ActivatorInstance> = Vec::new();
     let mut terminals: Vec<TerminalInstance> = Vec::new();
     let mut target_bottles: Vec<TargetBottleInstance> = Vec::new();
+    let mut markers: Vec<SceneMarker> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -886,6 +958,9 @@ fn load_exterior_scene(
     let mut center_pts: Vec<Vec3> = Vec::new();
 
     for (idx, refr) in all_refrs.iter().enumerate() {
+        if let Some(mk) = try_extract_scene_marker(esm, refr) {
+            markers.push(mk);
+        }
         if let Some(pl) = try_extract_point_light(esm, refr, idx) {
             point_lights.push(pl);
         }
@@ -1024,6 +1099,8 @@ fn load_exterior_scene(
         activators,
         terminals,
         target_bottles,
+        navmeshes: all_navmeshes,
+        markers,
         water,
         collider,
         default_camera,
@@ -1516,6 +1593,11 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
             lock: None,
             owner_id: None,
             linked_ref_id: None,
+            patrol_idle_secs: None,
+            is_patrol_point: false,
+            patrol_idle_id: None,
+            enable_parent_id: None,
+            enable_parent_flags: 0,
         };
         if let Some(aabb) = emit_refr(
             vfs,
@@ -1566,6 +1648,9 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
                     pos: [x, y, gz],
                     rot: [0.0, 0.0, yaw],
                     scale: 1.0,
+                    linked_ref_id: None,
+                    patrol_idle_secs: None,
+                    enable_parent_id: None,
                 },
                 role,
                 hp_override,
@@ -1594,6 +1679,9 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
                     pos: [x, y, gz],
                     rot: [0.0, 0.0, yaw],
                     scale: 1.0,
+                    linked_ref_id: None,
+                    patrol_idle_secs: None,
+                    enable_parent_id: None,
                 },
                 role,
                 Some(120.0),
@@ -1741,6 +1829,9 @@ pub(crate) fn populate_goodsprings_source_companions(
             pos: [sx, sy, gz],
             rot: [0.0, 0.0, 0.0],
             scale: 1.0,
+            linked_ref_id: None,
+            patrol_idle_secs: None,
+            enable_parent_id: None,
         });
     }
     if let Some(dog) = esm
@@ -1756,6 +1847,9 @@ pub(crate) fn populate_goodsprings_source_companions(
             pos: [sx + 75.0, sy - 40.0, gz],
             rot: [0.0, 0.0, 0.0],
             scale: 1.0,
+            linked_ref_id: None,
+            patrol_idle_secs: None,
+            enable_parent_id: None,
         });
     }
     let mut built = build_actor_instances(vfs, esm, &placed_list, height_map);
@@ -2147,4 +2241,33 @@ fn is_marker_model_path(model_path: &str) -> bool {
         || model_path.contains("editormarker")
         || model_path.starts_with("meshes\\markers\\")
         || model_path.contains("\\collisionmarker")
+}
+
+/// Extract a Living World `SceneMarker` if `refr` is a `FURN` (chair/bed/bar lean),
+/// a patrol point (`XPRD`/`XPPA`/`XLKR`), or a named marker (`!edid.is_empty()`).
+pub(crate) fn try_extract_scene_marker(esm: &EsmIndex, refr: &PlacedRef) -> Option<SceneMarker> {
+    if refr.is_map_marker {
+        return None;
+    }
+    let is_furniture = esm
+        .base_objects
+        .get(&refr.base_id)
+        .map(|b| &b.sig == b"FURN")
+        .unwrap_or(false);
+    let is_patrol = refr.is_patrol_point || refr.patrol_idle_secs.is_some();
+    let has_link = refr.linked_ref_id.is_some();
+    let has_edid = !refr.edid.is_empty();
+    if !(is_furniture || is_patrol || has_link || has_edid) {
+        return None;
+    }
+    Some(SceneMarker {
+        form_id: refr.form_id,
+        edid: refr.edid.clone(),
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        rot_z: refr.rot[2],
+        is_furniture,
+        linked_ref_id: refr.linked_ref_id,
+        patrol_idle_secs: refr.patrol_idle_secs,
+        is_patrol_point: is_patrol,
+    })
 }

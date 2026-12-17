@@ -153,7 +153,7 @@ pub fn run_test_frontend(
         return Err("MainMenu without saves should default to NewGame".into());
     }
 
-    let mut rpg = RpgState::new_game(esm);
+    let mut rpg = RpgState::new_game_with_test_kit(esm);
     rpg.level = 2;
     rpg.caps = 188;
     rpg.hp = 96.0;

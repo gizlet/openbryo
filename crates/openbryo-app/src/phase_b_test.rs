@@ -133,7 +133,7 @@ pub fn run_test_phase_b(
     println!("=== openbryo Phase B automated --test-phase-b verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game(esm);
+    let mut rpg = RpgState::new_game_with_test_kit(esm);
 
     // 1. Verify all 8 Chapter 1 Goodsprings locations load & Fast Travel includes Gas Station + Schoolhouse
     let required_cells = [

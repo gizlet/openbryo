@@ -316,7 +316,12 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         "meshes\\creatures\\nvgecko\\h2hattackright.kf",
         "meshes\\creatures\\nvgecko\\idleanims\\hitreaction_torso.kf",
         "meshes\\creatures\\nvsecuritron\\mtidle.kf",
+        "meshes\\creatures\\nvsecuritron\\locomotion\\mtforward.kf",
+        "meshes\\creatures\\nvsecuritron\\mtforward.kf",
         "meshes\\creatures\\dog\\mtidle.kf",
+        "meshes\\creatures\\dog\\locomotion\\mtforward.kf",
+        "meshes\\characters\\_male\\idleanims\\chair_idle.kf",
+        "meshes\\characters\\_male\\idleanims\\1stp_chairdynamicidle.kf",
     ] {
         let norm = normalize_vfs_path(baseline);
         if vfs.exists(&norm) {
@@ -681,6 +686,7 @@ fn collect_scene_assets(
             for kind in [
                 ActorAnimKind::Idle,
                 ActorAnimKind::Walk,
+                ActorAnimKind::Sit,
                 ActorAnimKind::Attack,
                 ActorAnimKind::RangedAttack,
                 ActorAnimKind::HitFlinch,
@@ -1001,7 +1007,8 @@ fn pack_scene_voices(
             let Some(topic) = dialogue.topics.get(&info.dial_id) else {
                 continue;
             };
-            let is_greeting = topic.edid.eq_ignore_ascii_case("GREETING");
+            let is_greeting = topic.edid.eq_ignore_ascii_case("GREETING")
+                || topic.edid.eq_ignore_ascii_case("HELLO");
             if topic.dialogue_type != 0 && !is_greeting {
                 continue;
             }
@@ -1071,6 +1078,40 @@ fn pack_scene_voices(
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
                     if seen_keys.insert(key.clone()) {
                         candidates.push((0, key, vfs_path.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include up to 6 ambient `HELLO` voice barks per packed voice type so approaching
+    // Goodsprings townsfolk triggers authentic voiced `HELLO` barks in Standalone mode!
+    let mut hello_per_vt: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (&dial_id, topic) in &dialogue.topics {
+        if !topic.edid.eq_ignore_ascii_case("HELLO") {
+            continue;
+        }
+        let Some(indices) = dialogue.topic_infos.get(&dial_id) else {
+            continue;
+        };
+        for &idx in indices {
+            let info = &dialogue.infos[idx];
+            let rnum = info
+                .response_numbers
+                .first()
+                .copied()
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            for vt_low in &vt_set {
+                if *hello_per_vt.get(vt_low).unwrap_or(&0) >= 6 {
+                    continue;
+                }
+                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
+                    if seen_keys.insert(key.clone()) {
+                        candidates.push((0, key, vfs_path.clone()));
+                        *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;
                     }
                 }
             }
