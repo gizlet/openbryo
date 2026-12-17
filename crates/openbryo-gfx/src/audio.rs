@@ -1,9 +1,10 @@
-//! Pure-Rust SDL2 audio mixer with zero-dependency WAV PCM decoding and streaming MP3 playback.
+//! Pure-Rust SDL2 audio mixer with zero-dependency WAV PCM decoding, pure-Rust Ogg Vorbis
+//! voice-acting playback (`lewton`), and streaming MP3 / Mojave Radio playlist playback.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+use std::io::{BufReader, Cursor};
+use std::path::{Path, PathBuf};
 
 use openbryo_formats::bsa::Vfs;
 
@@ -123,6 +124,57 @@ pub fn decode_wav_pcm(bytes: &[u8]) -> Result<AudioClip, String> {
     Ok(AudioClip { samples })
 }
 
+/// Pure-Rust Ogg Vorbis decoder (`lewton`) normalizing Fallout New Vegas `.ogg` voice clips
+/// to `OUTPUT_SAMPLE_RATE` stereo `i16`.
+pub fn decode_ogg_vorbis(bytes: &[u8]) -> Result<AudioClip, String> {
+    if bytes.len() < 4 || &bytes[0..4] != b"OggS" {
+        return Err("invalid OggS header".into());
+    }
+    let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(bytes))
+        .map_err(|e| format!("ogg vorbis header error: {e}"))?;
+    let sample_rate = reader.ident_hdr.audio_sample_rate.max(8000);
+    let channels = (reader.ident_hdr.audio_channels as usize).max(1);
+
+    let mut src_stereo: Vec<i16> = Vec::new();
+    while let Some(pck) = reader
+        .read_dec_packet_itl()
+        .map_err(|e| format!("ogg vorbis decode error: {e}"))?
+    {
+        if pck.is_empty() {
+            continue;
+        }
+        if channels == 1 {
+            src_stereo.reserve(pck.len() * 2);
+            for s in pck {
+                src_stereo.push(s);
+                src_stereo.push(s);
+            }
+        } else {
+            let frames = pck.len() / channels;
+            src_stereo.reserve(frames * 2);
+            for f in 0..frames {
+                let o = f * channels;
+                src_stereo.push(pck[o]);
+                src_stereo.push(pck[o + 1]);
+            }
+        }
+    }
+
+    let samples = resample_stereo(&src_stereo, sample_rate, OUTPUT_SAMPLE_RATE);
+    Ok(AudioClip { samples })
+}
+
+/// Auto-detect and decode Ogg Vorbis (`OggS`) or WAV (`RIFF`) voice/SFX bytes into 44.1 kHz stereo PCM.
+pub fn decode_audio_auto(bytes: &[u8]) -> Result<AudioClip, String> {
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        decode_ogg_vorbis(bytes)
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"RIFF" {
+        decode_wav_pcm(bytes)
+    } else {
+        Err("unrecognized audio header (expected OggS or RIFF)".into())
+    }
+}
+
 /// Linear-interpolation stereo resampler (`interleaved [L, R, L, R, ...]`).
 pub fn resample_stereo(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
     let src_frames = src.len() / 2;
@@ -156,7 +208,31 @@ struct ActiveVoice {
     gain: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RadioStation {
+    Off = 0,
+    #[default]
+    Ambient = 1,
+    MojaveRadio = 2,
+}
+
+impl RadioStation {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Ambient,
+            Self::Ambient => Self::MojaveRadio,
+            Self::MojaveRadio => Self::Off,
+        }
+    }
+}
+
 struct MusicStream {
+    tracks: Vec<PathBuf>,
+    track_idx: usize,
     reader: nanomp3::Reader<BufReader<File>, i16>,
     sample_rate: u32,
     channels: usize,
@@ -166,29 +242,70 @@ struct MusicStream {
 }
 
 impl MusicStream {
-    fn open(path: &Path, gain: f32) -> Option<Self> {
+    fn open_single(path: &Path) -> Option<(nanomp3::Reader<BufReader<File>, i16>, u32, usize)> {
         let file = File::open(path).ok()?;
         let reader = nanomp3::Reader::<_, i16>::new(BufReader::new(file)).ok()?;
         let sample_rate = reader.sample_rate().max(8000);
         let channels = reader.channels()?.num() as usize;
-        Some(Self {
-            reader,
-            sample_rate,
-            channels: channels.clamp(1, 2),
-            pending: Vec::new(),
-            pending_pos: 0,
-            gain,
-        })
+        Some((reader, sample_rate, channels.clamp(1, 2)))
     }
 
-    fn mix_into(&mut self, accum: &mut [i32]) {
+    fn open_playlist(tracks: Vec<PathBuf>, gain: f32) -> Option<Self> {
+        let tracks: Vec<PathBuf> = tracks.into_iter().filter(|p| p.is_file()).collect();
+        if tracks.is_empty() {
+            return None;
+        }
+        for (idx, p) in tracks.iter().enumerate() {
+            if let Some((reader, sample_rate, channels)) = Self::open_single(p) {
+                return Some(Self {
+                    tracks,
+                    track_idx: idx,
+                    reader,
+                    sample_rate,
+                    channels,
+                    pending: Vec::new(),
+                    pending_pos: 0,
+                    gain,
+                });
+            }
+        }
+        None
+    }
+
+    fn current_track_name(&self) -> Option<String> {
+        let path = self.tracks.get(self.track_idx)?;
+        let stem = path.file_stem()?.to_str()?;
+        Some(pretty_track_name(stem))
+    }
+
+    fn advance_track(&mut self) -> bool {
+        if self.tracks.len() <= 1 {
+            return self.reader.seek(0).is_ok();
+        }
+        for step in 1..=self.tracks.len() {
+            let next_idx = (self.track_idx + step) % self.tracks.len();
+            if let Some((reader, sr, ch)) = Self::open_single(&self.tracks[next_idx]) {
+                self.track_idx = next_idx;
+                self.reader = reader;
+                self.sample_rate = sr;
+                self.channels = ch;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mix_into(&mut self, accum: &mut [i32], duck_factor: f32) {
         let mut out_idx = 0usize;
+        let eff_gain = self.gain * duck_factor;
         while out_idx < accum.len() {
             if self.pending_pos >= self.pending.len() {
                 let mut raw = [0i16; 4096];
                 let n = match self.reader.read(&mut raw) {
                     Ok(0) => {
-                        let _ = self.reader.seek(0);
+                        if !self.advance_track() {
+                            break;
+                        }
                         match self.reader.read(&mut raw) {
                             Ok(m) if m > 0 => m,
                             _ => break,
@@ -215,7 +332,7 @@ impl MusicStream {
             }
             let avail = (self.pending.len() - self.pending_pos).min(accum.len() - out_idx);
             for k in 0..avail {
-                let s = (self.pending[self.pending_pos + k] as f32 * self.gain) as i32;
+                let s = (self.pending[self.pending_pos + k] as f32 * eff_gain) as i32;
                 accum[out_idx + k] += s;
             }
             self.pending_pos += avail;
@@ -224,12 +341,27 @@ impl MusicStream {
     }
 }
 
+pub fn pretty_track_name(stem: &str) -> String {
+    let mut s = stem.to_string();
+    for prefix in ["MUS_", "mus_LOC_", "mus_"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix("_mono") {
+        s = rest.to_string();
+    }
+    s.replace('_', " ")
+}
+
 /// Non-blocking SDL2 software mixer. Gracefully acts as a no-op if disabled or headless.
 pub struct AudioEngine {
     device: Option<u32>,
     muted: bool,
     clip_cache: HashMap<String, Option<AudioClip>>,
     voices: Vec<ActiveVoice>,
+    dialogue_voice: Option<ActiveVoice>,
     music: Option<MusicStream>,
 }
 
@@ -240,6 +372,7 @@ impl AudioEngine {
             muted: false,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
+            dialogue_voice: None,
             music: None,
         }
     }
@@ -251,6 +384,7 @@ impl AudioEngine {
             muted: false,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
+            dialogue_voice: None,
             music: None,
         }
     }
@@ -277,7 +411,44 @@ impl AudioEngine {
         if self.device.is_none() {
             return;
         }
-        self.music = MusicStream::open(path, gain.clamp(0.0, 1.0));
+        self.music = MusicStream::open_playlist(vec![path.to_path_buf()], gain.clamp(0.0, 1.0));
+    }
+
+    /// Start looping a playlist of MP3 tracks (e.g. Mojave Music Radio).
+    pub fn start_music_playlist(&mut self, paths: Vec<PathBuf>, gain: f32) {
+        if self.device.is_none() {
+            return;
+        }
+        self.music = MusicStream::open_playlist(paths, gain.clamp(0.0, 1.0));
+    }
+
+    pub fn stop_music(&mut self) {
+        self.music = None;
+    }
+
+    pub fn current_music_track(&self) -> Option<String> {
+        self.music.as_ref().and_then(MusicStream::current_track_name)
+    }
+
+    /// Play a decoded NPC dialogue voice clip on the dedicated voice channel (stops any previous line).
+    pub fn play_voice_clip(&mut self, clip: AudioClip, gain: f32) {
+        if self.device.is_none() || self.muted || clip.samples.is_empty() {
+            return;
+        }
+        self.dialogue_voice = Some(ActiveVoice {
+            samples: clip.samples,
+            cursor: 0,
+            gain: gain.clamp(0.0, 1.5),
+        });
+    }
+
+    /// Stop any active NPC dialogue voice line immediately (e.g. on page advance or dialogue exit).
+    pub fn stop_voice(&mut self) {
+        self.dialogue_voice = None;
+    }
+
+    pub fn is_voice_playing(&self) -> bool {
+        self.dialogue_voice.is_some()
     }
 
     /// Play a one-shot `.wav` clip from the VFS (cached after first decode).
@@ -310,12 +481,13 @@ impl AudioEngine {
         };
         if self.muted {
             self.voices.clear();
+            self.dialogue_voice = None;
             return;
         }
 
         // Fill up to ~160 ms of queued audio without blocking.
         while window.queued_audio_bytes(dev) < TARGET_QUEUED_BYTES {
-            if self.voices.is_empty() && self.music.is_none() {
+            if self.voices.is_empty() && self.dialogue_voice.is_none() && self.music.is_none() {
                 break;
             }
             let buf = self.mix_chunk(MIX_FRAMES_PER_CHUNK);
@@ -330,8 +502,20 @@ impl AudioEngine {
         let total = frames * OUTPUT_CHANNELS;
         let mut accum = vec![0i32; total];
 
+        let duck = if self.dialogue_voice.is_some() { 0.35 } else { 1.0 };
         if let Some(music) = &mut self.music {
-            music.mix_into(&mut accum);
+            music.mix_into(&mut accum, duck);
+        }
+
+        if let Some(dv) = &mut self.dialogue_voice {
+            let avail = (dv.samples.len().saturating_sub(dv.cursor)).min(total);
+            for i in 0..avail {
+                accum[i] += (dv.samples[dv.cursor + i] as f32 * dv.gain) as i32;
+            }
+            dv.cursor += avail;
+            if dv.cursor >= dv.samples.len() {
+                self.dialogue_voice = None;
+            }
         }
 
         self.voices.retain_mut(|v| {
@@ -411,5 +595,27 @@ mod tests {
         assert_eq!(mixed.len(), 16);
         assert_eq!(mixed[0], i16::MAX);
         assert!(eng.voices.is_empty());
+    }
+
+    #[test]
+    fn voice_channel_replaces_without_overlap_and_rejects_bad_ogg() {
+        let mut eng = AudioEngine::disabled();
+        eng.dialogue_voice = Some(ActiveVoice {
+            samples: vec![4000; 32],
+            cursor: 0,
+            gain: 1.0,
+        });
+        assert!(eng.is_voice_playing());
+        // Replacing stops old clip immediately
+        eng.dialogue_voice = Some(ActiveVoice {
+            samples: vec![1200; 16],
+            cursor: 0,
+            gain: 1.0,
+        });
+        let mixed = eng.mix_chunk(8);
+        assert_eq!(mixed[0], 1200);
+        assert!(!eng.is_voice_playing());
+        assert!(decode_ogg_vorbis(b"not_ogg").is_err());
+        assert_eq!(pretty_track_name("MUS_Big_Iron_mono"), "Big Iron");
     }
 }

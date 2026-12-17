@@ -17,9 +17,9 @@ use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, collect_unique_nif_paths, compute_exterior_walk_spawn, emit_refr,
-    finalize_batches, finalize_stats, try_build_container, try_extract_point_light, BatchBuilder,
-    BatchKey, ContainerInstance, DoorInstance, NifCache, PointLight, Scene, SceneStats, WaterPlane,
-    WorldItemInstance,
+    finalize_batches, finalize_stats, try_build_activator, try_build_container,
+    try_extract_point_light, ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance,
+    DoorInstance, NifCache, PointLight, Scene, SceneStats, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::MeshBatch;
@@ -81,6 +81,7 @@ pub struct CellChunk {
     pub actors: Vec<ActorInstance>,
     pub world_items: Vec<WorldItemInstance>,
     pub containers: Vec<ContainerInstance>,
+    pub activators: Vec<ActivatorInstance>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
     pub persistent_refrs: usize,
@@ -352,6 +353,7 @@ impl WorldStreamer {
         let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
         let mut world_items = Vec::new();
         let mut containers = Vec::new();
+        let mut activators = Vec::new();
         let mut refrs_rendered = 0usize;
 
         for (i, refr) in all_refrs.iter().enumerate() {
@@ -376,6 +378,9 @@ impl WorldStreamer {
                 }
                 if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
                     containers.push(cont);
+                }
+                if let Some(acti) = try_build_activator(esm, refr, aabb) {
+                    activators.push(acti);
                 }
             } else if refr.xtel.is_some() {
                 let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
@@ -409,6 +414,7 @@ impl WorldStreamer {
             actors,
             world_items,
             containers,
+            activators,
             refrs_total,
             refrs_rendered,
             persistent_refrs,
@@ -436,6 +442,7 @@ impl WorldStreamer {
         let mut actors = Vec::new();
         let mut world_items = Vec::new();
         let mut containers = Vec::new();
+        let mut activators = Vec::new();
         let mut water_height = None;
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
@@ -463,6 +470,7 @@ impl WorldStreamer {
             actors.extend(ch.actors.iter().cloned());
             world_items.extend(ch.world_items.iter().cloned());
             containers.extend(ch.containers.iter().cloned());
+            activators.extend(ch.activators.iter().cloned());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
             stats.persistent_refrs += ch.persistent_refrs;
@@ -522,6 +530,7 @@ impl WorldStreamer {
             actors,
             world_items,
             containers,
+            activators,
             water,
             collider,
             default_camera,

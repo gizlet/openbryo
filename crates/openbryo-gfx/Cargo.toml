@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+fontdue.workspace = true
+lewton.workspace = true
 nanomp3.workspace = true
 openbryo-formats.workspace = true
 openbryo-world.workspace = true

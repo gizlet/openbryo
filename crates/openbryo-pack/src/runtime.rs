@@ -13,6 +13,7 @@ use crate::obcell::read_scene_file;
 use crate::obidx::read_esm_index_file;
 use crate::obmsh::MeshPack;
 use crate::obtex::TexturePack;
+use crate::obvox::VoicePack;
 use crate::PACK_DIR_NAME;
 
 /// Handle to an opened `<data_dir>/.openbryo/` packed dataset.
@@ -23,6 +24,7 @@ pub struct PackedDataset {
     textures: Option<TexturePack>,
     meshes: Option<MeshPack>,
     anims: Option<AnimPack>,
+    voices: Option<VoicePack>,
 }
 
 impl PackedDataset {
@@ -58,6 +60,13 @@ impl PackedDataset {
             None
         };
 
+        let vox_path = pack_dir.join("voices.obvox");
+        let voices = if vox_path.is_file() {
+            Some(VoicePack::open(&vox_path)?)
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             data_dir,
             pack_dir,
@@ -65,6 +74,7 @@ impl PackedDataset {
             textures,
             meshes,
             anims,
+            voices,
         }))
     }
 
@@ -86,6 +96,10 @@ impl PackedDataset {
 
     pub fn anims(&self) -> Option<&AnimPack> {
         self.anims.as_ref()
+    }
+
+    pub fn voices(&self) -> Option<&VoicePack> {
+        self.voices.as_ref()
     }
 
     pub fn populate_anim_library(&self, lib: &mut AnimLibrary) {

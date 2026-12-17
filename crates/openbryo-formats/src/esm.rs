@@ -152,6 +152,7 @@ pub struct NpcRecord {
     /// `AIDT[8..12]` merchant services bitmask (Weapons/Armor/Alcohol/Books/Food/Chems/Stimpaks/Misc).
     pub services: u32,
     pub race_id: Option<u32>,
+    pub voice_type_id: Option<u32>,
     pub template_id: Option<u32>,
     pub hair_id: Option<u32>,
     pub hair_color: Option<[u8; 3]>,
@@ -175,6 +176,7 @@ pub struct CreaRecord {
     pub full_name: String,
     pub skeleton_model: Option<String>,
     pub model_parts: Vec<String>,
+    pub voice_type_id: Option<u32>,
     pub template_id: Option<u32>,
     pub base_scale: f32,
     pub level: i16,
@@ -352,6 +354,8 @@ pub struct Condition {
     pub func_id: u16,
     pub param1: u32,
     pub param2: u32,
+    /// `CTDA[20..24]` run-on target (`0 = Subject`, `1 = Target/Player`, `2 = Reference`).
+    pub run_on: u32,
 }
 
 impl Condition {
@@ -405,6 +409,100 @@ pub const CTDA_GET_IN_CELL: u16 = 67;
 pub const CTDA_GET_IS_RACE: u16 = 69;
 pub const CTDA_GET_IS_ID: u16 = 72;
 pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
+
+/// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkillCheckCond {
+    /// FNV Actor Value index (`5..=11` for S.P.E.C.I.A.L., `32` or `34..=45` for the 13 skills).
+    pub av_index: u32,
+    /// Threshold value (e.g. `25` for `[Explosives 25]`).
+    pub threshold: u8,
+    /// `true` when this `INFO` is the pass branch (`>=` or `>`), `false` when it is the fail branch (`<` or `<=`).
+    pub is_pass_branch: bool,
+}
+
+/// Returns `true` if `av_index` is one of FNV's 13 playable skills (`32`, `34..=45`).
+#[inline]
+pub fn is_fnv_skill_av(av_index: u32) -> bool {
+    av_index == 32 || (34..=45).contains(&av_index)
+}
+
+/// Returns `true` if `av_index` is one of FNV's 7 S.P.E.C.I.A.L. attributes (`5..=11`).
+#[inline]
+pub fn is_fnv_special_av(av_index: u32) -> bool {
+    (5..=11).contains(&av_index)
+}
+
+/// Extract a skill or S.P.E.C.I.A.L. check from an `INFO`'s `CTDA` condition list.
+/// When an `INFO` checks both a pass condition (`Speech >= 30`) and an exclusion condition
+/// (`Medicine < 30`), prefers the pass branch (`>=` / `>`) and prefers Skills over S.P.E.C.I.A.L.
+pub fn extract_skill_check(conditions: &[Condition]) -> Option<SkillCheckCond> {
+    let mut best: Option<(u8, SkillCheckCond)> = None;
+    for c in conditions {
+        if c.func_id != CTDA_GET_ACTOR_VALUE {
+            continue;
+        }
+        let is_skill = is_fnv_skill_av(c.param1);
+        let is_special = is_fnv_special_av(c.param1);
+        if !is_skill && !is_special {
+            continue;
+        }
+        if !c.comp_val.is_finite() || c.comp_val < 1.0 || c.comp_val > 100.0 {
+            continue;
+        }
+        let cmp = c.cmp_op();
+        let is_pass_branch = match cmp {
+            2 | 3 => true,  // > or >=
+            4 | 5 => false, // < or <=
+            _ => continue,
+        };
+        let threshold = c.comp_val.round().clamp(1.0, 100.0) as u8;
+        // Priority: pass+skill (4) > pass+special (3) > fail+skill (2) > fail+special (1)
+        let prio = (if is_pass_branch { 2 } else { 0 }) + (if is_skill { 2 } else { 1 });
+        let cand = SkillCheckCond {
+            av_index: c.param1,
+            threshold,
+            is_pass_branch,
+        };
+        if best.map(|(bp, _)| prio > bp).unwrap_or(true) {
+            best = Some((prio, cand));
+        }
+    }
+    best.map(|(_, sc)| sc)
+}
+
+/// Canonical O(1) lookup key for `voices.obvox`: `"{voicetype_lower}:{info_id:08x}:{resp_num}"`.
+pub fn fnv_voice_key(voice_type_edid: &str, info_form_id: u32, resp_num: u8) -> String {
+    format!(
+        "{}:{:08x}:{}",
+        voice_type_edid.to_ascii_lowercase(),
+        info_form_id,
+        resp_num
+    )
+}
+
+/// Build the authentic Fallout: New Vegas voice `.ogg` relative path inside `Fallout - Voices1.bsa`
+/// following Bethesda GECK's 25-character `quest_topic` filename prefix truncation rule.
+pub fn fnv_voice_rel_path(
+    plugin_lower: &str,
+    voice_type_edid: &str,
+    quest_edid: &str,
+    dial_edid: &str,
+    info_form_id: u32,
+    resp_num: u8,
+) -> String {
+    let vt = voice_type_edid.to_ascii_lowercase();
+    let q = quest_edid.to_ascii_lowercase();
+    let d = dial_edid.to_ascii_lowercase();
+    let prefix = if q.len() + d.len() > 25 {
+        let q_take = q.len().min(10);
+        let d_take = d.len().min(25usize.saturating_sub(q_take));
+        format!("{}_{}", &q[..q_take], &d[..d_take])
+    } else {
+        format!("{q}_{d}")
+    };
+    format!("sound\\voice\\{plugin_lower}\\{vt}\\{prefix}_{info_form_id:08x}_{resp_num}.ogg")
+}
 
 /// Evaluate a single `CTDA` condition. Returns `Some(bool)` for supported functions,
 /// or `None` for unknown/untracked engine functions so callers can decide strict vs lenient handling.
@@ -534,6 +632,8 @@ pub struct DialogueInfo {
     pub quest_id: u32,
     pub prompt_override: Option<String>,
     pub responses: Vec<String>,
+    /// 1-based response indices from `TRDT[12]` aligned 1:1 with `responses` (maps to `..._<n>.ogg`).
+    pub response_numbers: Vec<u8>,
     pub conditions: Vec<Condition>,
     pub linked_topics: Vec<u32>,
     pub speaker_id: Option<u32>,
@@ -737,6 +837,7 @@ pub struct EsmIndex {
     pub quests: HashMap<u32, QuestRecord>,
     pub globals: HashMap<u32, GlobalRecord>,
     pub scripts: HashMap<u32, ScriptRecord>,
+    pub voice_types: HashMap<u32, String>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -775,6 +876,7 @@ impl EsmIndex {
         let mut quests = HashMap::new();
         let mut globals = HashMap::new();
         let mut scripts = HashMap::new();
+        let mut voice_types = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -852,6 +954,9 @@ impl EsmIndex {
                 } else if &label == b"SCPT" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_scripts_buf(&data, &mut scripts)?;
+                } else if &label == b"VTYP" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_voice_types_buf(&data, &mut voice_types)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -916,6 +1021,7 @@ impl EsmIndex {
             quests,
             globals,
             scripts,
+            voice_types,
             texture_sets,
             land_textures,
             interior_cells,
@@ -994,6 +1100,7 @@ impl EsmIndex {
             quests,
             globals,
             scripts,
+            voice_types: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
@@ -1002,6 +1109,37 @@ impl EsmIndex {
             dial_grup,
             dialogue_cache,
         }
+    }
+
+    pub fn with_voice_types(mut self, voice_types: HashMap<u32, String>) -> Self {
+        self.voice_types = voice_types;
+        self
+    }
+
+    /// Resolve the `VTYP` Voice Type EDID (e.g. `"MaleUniqueDocMitchell"`, `"RobotVictor"`)
+    /// for an `NPC_` or `CREA` base FormID, following up to 3 `TPLT` template hops.
+    pub fn resolve_actor_voice_type(&self, base_id: u32, is_creature: bool) -> Option<&str> {
+        let mut cur = base_id;
+        for _ in 0..4 {
+            if is_creature {
+                let c = self.creatures.get(&cur)?;
+                if let Some(vt) = c.voice_type_id {
+                    if let Some(edid) = self.voice_types.get(&vt) {
+                        return Some(edid.as_str());
+                    }
+                }
+                cur = c.template_id?;
+            } else {
+                let n = self.npcs.get(&cur)?;
+                if let Some(vt) = n.voice_type_id {
+                    if let Some(edid) = self.voice_types.get(&vt) {
+                        return Some(edid.as_str());
+                    }
+                }
+                cur = n.template_id?;
+            }
+        }
+        None
     }
 
     /// Lazily load and cache the full `DIAL` + child `INFO` dialogue database on first access.
@@ -1928,6 +2066,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut aggression = 0u8;
         let mut services = 0u32;
         let mut race_id = None;
+        let mut voice_type_id = None;
         let mut template_id = None;
         let mut hair_id = None;
         let mut hair_color = None;
@@ -1963,6 +2102,12 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
                         race_id = Some(id);
+                    }
+                }
+                b"VTCK" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        voice_type_id = Some(id);
                     }
                 }
                 b"TPLT" if sub_data.len() >= 4 => {
@@ -2025,6 +2170,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 aggression,
                 services,
                 race_id,
+                voice_type_id,
                 template_id,
                 hair_id,
                 hair_color,
@@ -2049,6 +2195,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut full_name = String::new();
         let mut skeleton_model = None;
         let mut model_parts = Vec::new();
+        let mut voice_type_id = None;
         let mut template_id = None;
         let mut base_scale = 1.0f32;
         let mut level = 1i16;
@@ -2072,6 +2219,12 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         if !part.is_empty() {
                             model_parts.push(String::from_utf8_lossy(part).into_owned());
                         }
+                    }
+                }
+                b"VTCK" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        voice_type_id = Some(id);
                     }
                 }
                 b"TPLT" if sub_data.len() >= 4 => {
@@ -2114,6 +2267,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 full_name,
                 skeleton_model,
                 model_parts,
+                voice_type_id,
                 template_id,
                 base_scale,
                 level,
@@ -2861,6 +3015,8 @@ fn parse_topic_info_children(
         let mut quest_id = 0u32;
         let mut prompt_override = None;
         let mut responses = Vec::new();
+        let mut response_numbers = Vec::new();
+        let mut pending_resp_num: Option<u8> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
         let mut speaker_ids = Vec::new();
@@ -2880,10 +3036,20 @@ fn parse_topic_info_children(
                         prompt_override = Some(s);
                     }
                 }
+                b"TRDT" if sub_data.len() >= 13 => {
+                    let rn = sub_data[12];
+                    if rn > 0 {
+                        pending_resp_num = Some(rn);
+                    }
+                }
                 b"NAM1" => {
                     let s = read_cstr(sub_data);
+                    let rnum = pending_resp_num
+                        .take()
+                        .unwrap_or((responses.len() + 1).min(255) as u8);
                     if !s.is_empty() {
                         responses.push(s);
+                        response_numbers.push(rnum);
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -2924,12 +3090,18 @@ fn parse_topic_info_children(
                     let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
                     let param1 = u32_le(&sub_data[12..16]);
                     let param2 = u32_le(&sub_data[16..20]);
+                    let run_on = if sub_data.len() >= 24 {
+                        u32_le(&sub_data[20..24])
+                    } else {
+                        0
+                    };
                     let cond = Condition {
                         operator,
                         comp_val,
                         func_id,
                         param1,
                         param2,
+                        run_on,
                     };
                     if func_id == CTDA_GET_IS_ID
                         && cond.cmp_op() == 0
@@ -2969,6 +3141,7 @@ fn parse_topic_info_children(
             quest_id,
             prompt_override,
             responses,
+            response_numbers,
             conditions,
             linked_topics,
             speaker_id: primary_speaker,
@@ -2977,6 +3150,25 @@ fn parse_topic_info_children(
         db.topic_infos.entry(dial_id).or_default().push(idx);
         for spk in speaker_ids {
             db.speaker_infos.entry(spk).or_default().push(idx);
+        }
+        Ok(())
+    })
+}
+
+fn parse_voice_types_buf(buf: &[u8], out: &mut HashMap<u32, String>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"VTYP" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            if &sub_sig == b"EDID" {
+                let edid = read_cstr(sub_data);
+                if !edid.is_empty() {
+                    out.insert(form_id, edid);
+                }
+                break;
+            }
         }
         Ok(())
     })
@@ -4410,5 +4602,83 @@ mod tests {
         assert_eq!(contents.refrs[0].owner_id, Some(0x3003));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_vtyp_voice_path_and_ctda_skill_check_extraction() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+        esm_bytes.extend_from_slice(&grup(
+            b"VTYP",
+            0,
+            &rec(b"VTYP", 0, 0x0010_512f, &sub(b"EDID", b"MaleUniqueDocMitchell\0")),
+        ));
+        let npc_body = [
+            sub(b"EDID", b"DocMitchell\0"),
+            sub(b"FULL", b"Doc Mitchell\0"),
+            sub(b"VTCK", &0x0010_512fu32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"NPC_", 0, &rec(b"NPC_", 0, 0x0010_4c0c, &npc_body)));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_vtyp_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+        assert_eq!(
+            esm.resolve_actor_voice_type(0x0010_4c0c, false),
+            Some("MaleUniqueDocMitchell")
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        // Verify Bethesda GECK 25-char truncation rule matches real FalloutNV Voices1.bsa layout
+        assert_eq!(
+            fnv_voice_rel_path(
+                "falloutnv.esm",
+                "FemaleAdult01Default",
+                "VCG02",
+                "VCG02GSSunnySmilesTopic001",
+                0x0010_b753,
+                1
+            ),
+            "sound\\voice\\falloutnv.esm\\femaleadult01default\\vcg02_vcg02gssunnysmilesto_0010b753_1.ogg"
+        );
+        assert_eq!(
+            fnv_voice_rel_path(
+                "falloutnv.esm",
+                "MaleUniqueDocMitchell",
+                "VFreeformGoodsprings",
+                "GREETING",
+                0x0015_ed5d,
+                1
+            ),
+            "sound\\voice\\falloutnv.esm\\maleuniquedocmitchell\\vfreeformg_greeting_0015ed5d_1.ogg"
+        );
+
+        // Verify CTDA skill check extraction prefers pass branch over exclusion fail branch
+        let c_speech_pass = Condition {
+            operator: 3 << 5, // >=
+            comp_val: 30.0,
+            func_id: CTDA_GET_ACTOR_VALUE,
+            param1: 43, // Speech
+            param2: 0,
+            run_on: 1,
+        };
+        let c_med_fail = Condition {
+            operator: 4 << 5, // <
+            comp_val: 30.0,
+            func_id: CTDA_GET_ACTOR_VALUE,
+            param1: 37, // Medicine
+            param2: 0,
+            run_on: 1,
+        };
+        let sc = extract_skill_check(&[c_med_fail, c_speech_pass]).unwrap();
+        assert_eq!(sc.av_index, 43);
+        assert_eq!(sc.threshold, 30);
+        assert!(sc.is_pass_branch);
+
+        let sc_fail_only = extract_skill_check(&[c_med_fail]).unwrap();
+        assert_eq!(sc_fail_only.av_index, 37);
+        assert_eq!(sc_fail_only.threshold, 30);
+        assert!(!sc_fail_only.is_pass_branch);
     }
 }

@@ -85,6 +85,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.services);
         w.write_opt_u32(r.race_id);
         w.write_opt_u32(r.template_id);
+        w.write_opt_u32(r.voice_type_id);
         w.write_opt_u32(r.hair_id);
         match r.hair_color {
             Some(c) => {
@@ -114,6 +115,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_str(p);
         }
         w.write_opt_u32(r.template_id);
+        w.write_opt_u32(r.voice_type_id);
         w.write_f32(r.base_scale);
         w.write_i16(r.level);
         w.write_u16(r.health);
@@ -408,6 +410,14 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
     // 25. Full DialogueDatabase
     write_dialogue_db(&mut w, dialogue);
 
+    // 26. VoiceTypes (`VTYP`)
+    let vtyp_keys = sorted_keys(&esm.voice_types);
+    w.write_u32(vtyp_keys.len() as u32);
+    for k in vtyp_keys {
+        w.write_u32(k);
+        w.write_str(&esm.voice_types[&k]);
+    }
+
     w.into_bytes()
 }
 
@@ -519,6 +529,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let services = r.read_u32()?;
         let race_id = r.read_opt_u32()?;
         let template_id = r.read_opt_u32()?;
+        let voice_type_id = r.read_opt_u32()?;
         let hair_id = r.read_opt_u32()?;
         let hair_color = if r.read_u8()? != 0 {
             Some(r.read_array::<3>()?)
@@ -543,6 +554,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 services,
                 race_id,
                 template_id,
+                voice_type_id,
                 hair_id,
                 hair_color,
                 eyes_id,
@@ -568,6 +580,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             model_parts.push(r.read_str()?);
         }
         let template_id = r.read_opt_u32()?;
+        let voice_type_id = r.read_opt_u32()?;
         let base_scale = r.read_f32()?;
         let level = r.read_i16()?;
         let health = r.read_u16()?;
@@ -583,6 +596,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 skeleton_model,
                 model_parts,
                 template_id,
+                voice_type_id,
                 base_scale,
                 level,
                 health,
@@ -1079,6 +1093,15 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     // 25. DialogueDatabase
     let dialogue = read_dialogue_db(&mut r)?;
 
+    // 26. VoiceTypes (`VTYP`)
+    let vn = r.read_u32()? as usize;
+    let mut voice_types = HashMap::with_capacity(vn);
+    for _ in 0..vn {
+        let fid = r.read_u32()?;
+        let edid = r.read_str()?;
+        voice_types.insert(fid, edid);
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1109,7 +1132,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         door_owners,
         dial_grup,
         Some(dialogue),
-    ))
+    )
+    .with_voice_types(voice_types))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1318,6 +1342,8 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
         for resp in &info.responses {
             w.write_str(resp);
         }
+        w.write_u32(info.response_numbers.len() as u32);
+        w.write_bytes(&info.response_numbers);
         w.write_u32(info.conditions.len() as u32);
         for c in &info.conditions {
             w.write_u8(c.operator);
@@ -1325,6 +1351,7 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
             w.write_u16(c.func_id);
             w.write_u32(c.param1);
             w.write_u32(c.param2);
+            w.write_u32(c.run_on);
         }
         write_u32_vec(w, &info.linked_topics);
         w.write_opt_u32(info.speaker_id);
@@ -1382,6 +1409,8 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         for _ in 0..rn {
             responses.push(r.read_str()?);
         }
+        let rnum_len = r.read_u32()? as usize;
+        let response_numbers = r.read_slice(rnum_len)?.to_vec();
         let cn = r.read_u32()? as usize;
         let mut conditions = Vec::with_capacity(cn);
         for _ in 0..cn {
@@ -1391,6 +1420,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
                 func_id: r.read_u16()?,
                 param1: r.read_u32()?,
                 param2: r.read_u32()?,
+                run_on: r.read_u32()?,
             });
         }
         let linked_topics = read_u32_vec(r)?;
@@ -1410,6 +1440,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
             quest_id,
             prompt_override,
             responses,
+            response_numbers,
             conditions,
             linked_topics,
             speaker_id,
@@ -1506,12 +1537,14 @@ mod tests {
             quest_id: 0x5000,
             prompt_override: Some("Hello Doc!".into()),
             responses: vec!["Welcome back to Goodsprings.".into()],
+            response_numbers: vec![1],
             conditions: vec![Condition {
                 operator: 0,
                 comp_val: 1.0,
                 func_id: 72,
                 param1: 0x104C0C,
                 param2: 0,
+                run_on: 0,
             }],
             linked_topics: vec![0xD002],
             speaker_id: Some(0x104C0C),
@@ -1537,6 +1570,7 @@ mod tests {
                 services: 0x047F,
                 race_id: None,
                 template_id: None,
+                voice_type_id: Some(0x0010_512d),
                 hair_id: None,
                 hair_color: None,
                 eyes_id: None,
@@ -1634,12 +1668,20 @@ mod tests {
             door_owners,
             Some(ByteSpan { offset: 999, len: 2048 }),
             Some(dlg),
-        );
+        )
+        .with_voice_types(HashMap::from([(
+            0x0010_512d,
+            "MaleAdult04".to_string(),
+        )]));
 
         let bytes = encode_esm_index(&esm);
         let decoded = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
 
         assert_eq!(decoded.base_objects.len(), 1);
+        assert_eq!(
+            decoded.resolve_actor_voice_type(0x104C78, false),
+            Some("MaleAdult04")
+        );
         assert_eq!(decoded.base_objects[&0x1234].edid, "TestHouse");
         assert_eq!(decoded.weapons[&0x2000].clip_size, 13);
         assert_eq!(decoded.door_owners[&0xAAAA], DoorOwner::Interior { cell_idx: 0 });

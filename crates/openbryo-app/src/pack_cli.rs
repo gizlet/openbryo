@@ -60,11 +60,12 @@ pub fn run_pack_subcommand(args: &[String]) {
         raw_mib, packed_mib, size_saved_pct
     );
     println!(
-        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB",
+        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB | voices.obvox={:.2} MiB",
         mib(m.index_bytes),
         mib(m.textures_bytes),
         mib(m.meshes_bytes),
         mib(m.anims_bytes),
+        mib(m.voices_bytes),
     );
     println!();
     println!(
@@ -125,11 +126,14 @@ pub fn run_pack_subcommand(args: &[String]) {
         }
     );
     println!(
-        "Viewmodel meshes:   {} packed ({:.2} MiB) | KF anims: {} packed ({:.2} MiB) | SFX extracted: {}",
+        "Viewmodel meshes:   {} packed ({:.2} MiB) | KF anims: {} packed ({:.2} MiB) | Voices: {} clips ({:.2} MiB) | Radio: {} tracks | SFX: {}",
         m.mesh_count,
         mib(m.meshes_bytes),
         m.anim_count,
         mib(m.anims_bytes),
+        m.voice_count,
+        mib(m.voices_bytes),
+        m.radio_count,
         report.sfx_extracted
     );
     println!(

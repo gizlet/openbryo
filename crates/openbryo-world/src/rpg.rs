@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
-    eval_conditions, strip_dialogue_stage_tags, ConditionContext, DialogueInfo, EsmIndex,
+    eval_conditions, extract_skill_check, strip_dialogue_stage_tags, ConditionContext,
+    DialogueInfo, EsmIndex,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
@@ -135,6 +136,277 @@ pub const SPECIAL_NAMES: [&str; 7] = [
     "Luck",
 ];
 
+pub const SPECIAL_SHORT_NAMES: [&str; 7] = ["STR", "PER", "END", "CHA", "INT", "AGI", "LCK"];
+
+/// All 13 playable Fallout: New Vegas skills mapped to their exact `FalloutNV.esm` Actor Value
+/// indices (`32`, `34..=45`) and governing S.P.E.C.I.A.L. attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Skill {
+    Barter = 0,
+    EnergyWeapons = 1,
+    Explosives = 2,
+    Guns = 3,
+    Lockpick = 4,
+    Medicine = 5,
+    MeleeWeapons = 6,
+    Repair = 7,
+    Science = 8,
+    Sneak = 9,
+    Speech = 10,
+    Survival = 11,
+    Unarmed = 12,
+}
+
+impl Skill {
+    pub const COUNT: usize = 13;
+
+    pub const ALL: [Self; 13] = [
+        Self::Barter,
+        Self::EnergyWeapons,
+        Self::Explosives,
+        Self::Guns,
+        Self::Lockpick,
+        Self::Medicine,
+        Self::MeleeWeapons,
+        Self::Repair,
+        Self::Science,
+        Self::Sneak,
+        Self::Speech,
+        Self::Survival,
+        Self::Unarmed,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        if idx < Self::ALL.len() {
+            Some(Self::ALL[idx])
+        } else {
+            None
+        }
+    }
+
+    /// Exact `FalloutNV.esm` `CTDA` `GetActorValue` (`func_id == 14`) index.
+    pub const fn av_index(self) -> u32 {
+        match self {
+            Self::Barter => 32,
+            Self::EnergyWeapons => 34,
+            Self::Explosives => 35,
+            Self::Lockpick => 36,
+            Self::Medicine => 37,
+            Self::MeleeWeapons => 38,
+            Self::Repair => 39,
+            Self::Science => 40,
+            Self::Guns => 41,
+            Self::Sneak => 42,
+            Self::Speech => 43,
+            Self::Survival => 44,
+            Self::Unarmed => 45,
+        }
+    }
+
+    pub const fn from_av_index(av: u32) -> Option<Self> {
+        match av {
+            32 => Some(Self::Barter),
+            34 => Some(Self::EnergyWeapons),
+            35 => Some(Self::Explosives),
+            36 => Some(Self::Lockpick),
+            37 => Some(Self::Medicine),
+            38 => Some(Self::MeleeWeapons),
+            39 => Some(Self::Repair),
+            40 => Some(Self::Science),
+            41 => Some(Self::Guns),
+            42 => Some(Self::Sneak),
+            43 => Some(Self::Speech),
+            44 => Some(Self::Survival),
+            45 => Some(Self::Unarmed),
+            _ => None,
+        }
+    }
+
+    /// Governing S.P.E.C.I.A.L. index (`0=STR, 1=PER, 2=END, 3=CHA, 4=INT, 5=AGI, 6=LCK`).
+    pub const fn governing_special(self) -> usize {
+        match self {
+            Self::Barter => 3,        // CHA
+            Self::EnergyWeapons => 1, // PER
+            Self::Explosives => 1,    // PER
+            Self::Guns => 5,          // AGI
+            Self::Lockpick => 1,      // PER
+            Self::Medicine => 4,      // INT
+            Self::MeleeWeapons => 0,  // STR
+            Self::Repair => 4,        // INT
+            Self::Science => 4,       // INT
+            Self::Sneak => 5,         // AGI
+            Self::Speech => 3,        // CHA
+            Self::Survival => 2,      // END
+            Self::Unarmed => 2,       // END
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Barter => "Barter",
+            Self::EnergyWeapons => "Energy Weapons",
+            Self::Explosives => "Explosives",
+            Self::Guns => "Guns",
+            Self::Lockpick => "Lockpick",
+            Self::Medicine => "Medicine",
+            Self::MeleeWeapons => "Melee Weapons",
+            Self::Repair => "Repair",
+            Self::Science => "Science",
+            Self::Sneak => "Sneak",
+            Self::Speech => "Speech",
+            Self::Survival => "Survival",
+            Self::Unarmed => "Unarmed",
+        }
+    }
+}
+
+/// Starter Perks selectable on Level-Up, each wired to real mechanical effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Perk {
+    Toughness = 0,
+    IntenseTraining = 1,
+    SwiftLearner = 2,
+    Gunslinger = 3,
+    Educated = 4,
+    LifeGiver = 5,
+    StrongBack = 6,
+}
+
+impl Perk {
+    pub const ALL: [Self; 7] = [
+        Self::Toughness,
+        Self::IntenseTraining,
+        Self::SwiftLearner,
+        Self::Gunslinger,
+        Self::Educated,
+        Self::LifeGiver,
+        Self::StrongBack,
+    ];
+
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Toughness),
+            1 => Some(Self::IntenseTraining),
+            2 => Some(Self::SwiftLearner),
+            3 => Some(Self::Gunslinger),
+            4 => Some(Self::Educated),
+            5 => Some(Self::LifeGiver),
+            6 => Some(Self::StrongBack),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Toughness => "Toughness",
+            Self::IntenseTraining => "Intense Training",
+            Self::SwiftLearner => "Swift Learner",
+            Self::Gunslinger => "Gunslinger",
+            Self::Educated => "Educated",
+            Self::LifeGiver => "Life Giver",
+            Self::StrongBack => "Strong Back",
+        }
+    }
+
+    pub const fn effect_summary(self) -> &'static str {
+        match self {
+            Self::Toughness => "+3 Damage Threshold (DT)",
+            Self::IntenseTraining => "+1 to lowest S.P.E.C.I.A.L. attribute",
+            Self::SwiftLearner => "+15% XP from all sources",
+            Self::Gunslinger => "+15% V.A.T.S. hit chance",
+            Self::Educated => "+2 Skill points per level-up",
+            Self::LifeGiver => "+30 Max Health immediately",
+            Self::StrongBack => "+50 lbs Carry Weight",
+        }
+    }
+}
+
+/// Authentic Fallout: New Vegas base skill formula:
+/// `2 + 2 * governing_SPECIAL + (LUCK + 1) / 2`.
+#[inline]
+pub fn compute_base_skill(special: [u8; 7], skill: Skill) -> u8 {
+    let gov = special[skill.governing_special()].clamp(1, 10) as u16;
+    let luck = special[6].clamp(1, 10) as u16;
+    (2 + 2 * gov + (luck + 1) / 2).min(100) as u8
+}
+
+/// Resolve an English display name for any FNV skill or S.P.E.C.I.A.L. Actor Value index.
+pub fn actor_value_name_en(av_index: u32) -> &'static str {
+    if let Some(sk) = Skill::from_av_index(av_index) {
+        return sk.name();
+    }
+    match av_index {
+        5 => "Strength",
+        6 => "Perception",
+        7 => "Endurance",
+        8 => "Charisma",
+        9 => "Intelligence",
+        10 => "Agility",
+        11 => "Luck",
+        _ => "Skill",
+    }
+}
+
+/// Authentic Fallout close-up dialogue camera framing and NPC face-turn yaw target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogueCameraTarget {
+    pub cam_yaw_deg: f32,
+    pub cam_pitch_deg: f32,
+    pub cam_fov_deg: f32,
+    pub npc_yaw_rad: f32,
+}
+
+/// Compute close-up dialogue camera `(yaw, pitch, fov=42°)` and NPC face-turn yaw (`rad`).
+/// Aims squarely at the NPC's upper-chest / face band (`~0.81 * height` for humanoids) so the
+/// face sits cleanly in the open center viewport window between the top subtitle panel and bottom
+/// topic list, while smoothly turning the NPC toward the player.
+pub fn compute_dialogue_camera_target(
+    player_eye: Vec3,
+    actor_pos: Vec3,
+    actor_aabb: Aabb,
+    is_creature: bool,
+) -> DialogueCameraTarget {
+    let h = (actor_aabb.max.z - actor_aabb.min.z).max(24.0);
+    let face_frac = if is_creature { 0.68 } else { 0.81 };
+    let target_pt = Vec3::new(
+        (actor_aabb.min.x + actor_aabb.max.x) * 0.5,
+        (actor_aabb.min.y + actor_aabb.max.y) * 0.5,
+        actor_aabb.min.z + h * face_frac,
+    );
+    let dir = target_pt.sub(player_eye).normalize_or_z();
+    let cam_yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+    let cam_pitch_deg = dir.z.clamp(-0.75, 0.75).asin().to_degrees().clamp(-32.0, 26.0);
+
+    let dx = player_eye.x - actor_pos.x;
+    let dy = player_eye.y - actor_pos.y;
+    let npc_yaw_rad = if dx * dx + dy * dy < 1e-4 {
+        0.0
+    } else if is_creature {
+        dx.atan2(dy)
+    } else {
+        // Humanoid idle skeletons face local `-X` (`(-cos(yaw), +sin(yaw))` under `from_refr_euler`).
+        dy.atan2(-dx)
+    };
+
+    DialogueCameraTarget {
+        cam_yaw_deg,
+        cam_pitch_deg,
+        cam_fov_deg: 42.0,
+        npc_yaw_rad,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemCategory {
     All,
@@ -242,6 +514,20 @@ pub struct RpgState {
     pub xp_next: u32,
     pub caps: u32,
     pub special: [u8; 7],
+    /// 3 Tag Skills (`+15` bonus each) selected on the Vit-o-matic Vigor Tester.
+    pub tag_skills: [bool; 13],
+    /// Skill points spent on each of the 13 FNV skills during Level-Up.
+    pub skill_points_spent: [u8; 13],
+    /// Unlocked starter Perks.
+    pub perks: Vec<Perk>,
+    /// Unspent skill points granted on Level-Up.
+    pub pending_skill_points: u32,
+    /// Unspent perk selections granted on Level-Up.
+    pub pending_perks: u32,
+    /// True once the player confirms S.P.E.C.I.A.L. & Tag Skills on the Vit-o-matic Vigor Tester.
+    pub char_created: bool,
+    /// Dialogue skill-check `INFO` FormIDs that have already awarded first-pass `+15 XP`.
+    pub passed_skill_checks: HashSet<u32>,
     pub inventory: Vec<InventoryItem>,
     pub equipped_weapon: Option<u32>,
     /// True when the player's equipped weapon is holstered (starts true in Doc Mitchell's clinic).
@@ -295,6 +581,13 @@ impl Default for RpgState {
             xp_next: 200,
             caps: 50,
             special: [5, 5, 5, 5, 5, 5, 5],
+            tag_skills: [false; 13],
+            skill_points_spent: [0; 13],
+            perks: Vec::new(),
+            pending_skill_points: 0,
+            pending_perks: 0,
+            char_created: false,
+            passed_skill_checks: HashSet::new(),
             inventory: Vec::new(),
             equipped_weapon: None,
             weapon_holstered: false,
@@ -552,7 +845,9 @@ impl RpgState {
     }
 
     pub fn max_weight(&self) -> f32 {
-        150.0 + (self.special[0] as f32) * 10.0
+        150.0
+            + (self.special[0] as f32) * 10.0
+            + (self.perk_count(Perk::StrongBack) as f32) * 50.0
     }
 
     pub fn carry_weight(&self, esm: &EsmIndex) -> f32 {
@@ -563,10 +858,152 @@ impl RpgState {
     }
 
     pub fn player_dt(&self, esm: &EsmIndex) -> f32 {
-        self.equipped_armor
+        let armor_dt = self
+            .equipped_armor
             .and_then(|id| esm.armors.get(&id))
             .map(|a| a.dt)
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        armor_dt + (self.perk_count(Perk::Toughness) as f32) * 3.0
+    }
+
+    /// Effective skill value (`0..=100`) combining SPECIAL base + Tag (+15) + spent Level-Up points.
+    pub fn skill(&self, skill: Skill) -> u8 {
+        let base = compute_base_skill(self.special, skill) as u16;
+        let idx = skill.index();
+        let tag = if self.tag_skills[idx] { 15 } else { 0 };
+        let spent = self.skill_points_spent[idx] as u16;
+        (base + tag + spent).min(100) as u8
+    }
+
+    /// Snapshot of all 13 effective FNV skill values (`0..=100`).
+    pub fn all_skills(&self) -> [u8; 13] {
+        let mut out = [0u8; 13];
+        for s in Skill::ALL {
+            out[s.index()] = self.skill(s);
+        }
+        out
+    }
+
+    /// Read any FNV S.P.E.C.I.A.L. (`5..=11`) or Skill (`32, 34..=45`) Actor Value.
+    pub fn actor_value(&self, av_index: u32) -> Option<u8> {
+        if let Some(sk) = Skill::from_av_index(av_index) {
+            return Some(self.skill(sk));
+        }
+        if (5..=11).contains(&av_index) {
+            return Some(self.special[(av_index - 5) as usize]);
+        }
+        None
+    }
+
+    pub fn has_perk(&self, perk: Perk) -> bool {
+        self.perks.contains(&perk)
+    }
+
+    pub fn perk_count(&self, perk: Perk) -> u32 {
+        self.perks.iter().filter(|&&p| p == perk).count() as u32
+    }
+
+    pub fn has_pending_level_up(&self) -> bool {
+        self.pending_skill_points > 0 || self.pending_perks > 0
+    }
+
+    /// Recompute Max HP and Max AP from Endurance, Agility, Level, and Perks (Life Giver).
+    pub fn recompute_derived_vitals(&mut self) {
+        let old_max_hp = self.max_hp;
+        let old_max_ap = self.max_ap;
+        let lvl_bonus = self.level.saturating_sub(1) as f32;
+        let new_max_hp = 95.0
+            + (self.special[2] as f32) * 5.0
+            + lvl_bonus * 15.0
+            + (self.perk_count(Perk::LifeGiver) as f32) * 30.0;
+        let new_max_ap = 65.0 + (self.special[5] as f32) * 4.0 + lvl_bonus * 5.0;
+        self.max_hp = new_max_hp;
+        self.max_ap = new_max_ap;
+        if new_max_hp > old_max_hp {
+            self.hp = (self.hp + (new_max_hp - old_max_hp)).min(self.max_hp);
+        } else {
+            self.hp = self.hp.min(self.max_hp);
+        }
+        if new_max_ap > old_max_ap {
+            self.ap = (self.ap + (new_max_ap - old_max_ap)).min(self.max_ap);
+        } else {
+            self.ap = self.ap.min(self.max_ap);
+        }
+    }
+
+    /// Apply Vit-o-matic Vigor Tester character creation (40 S.P.E.C.I.A.L. points + 3 Tag Skills).
+    pub fn apply_chargen(&mut self, special: [u8; 7], tag_skills: [bool; 13]) {
+        for (dst, &v) in self.special.iter_mut().zip(special.iter()) {
+            *dst = v.clamp(1, 10);
+        }
+        self.tag_skills = tag_skills;
+        self.char_created = true;
+        self.special_tuned_at_clinic = true;
+        self.recompute_derived_vitals();
+        self.hp = self.max_hp;
+        self.ap = self.max_ap;
+    }
+
+    /// Apply Level-Up skill point allocations and optional chosen Perk.
+    pub fn apply_level_up(
+        &mut self,
+        added_skills: [u8; 13],
+        chosen_perk: Option<Perk>,
+    ) -> Result<(), String> {
+        let total_spent: u32 = added_skills.iter().map(|&v| v as u32).sum();
+        if total_spent > self.pending_skill_points {
+            return Err(format!(
+                "spent {total_spent} skill points, only {} available",
+                self.pending_skill_points
+            ));
+        }
+        for (i, &add) in added_skills.iter().enumerate() {
+            if add > 0 {
+                let sk = Skill::ALL[i];
+                let cur = self.skill(sk);
+                let room = 100u8.saturating_sub(cur);
+                let actual = add.min(room);
+                self.skill_points_spent[i] = self.skill_points_spent[i].saturating_add(actual);
+            }
+        }
+        self.pending_skill_points = self.pending_skill_points.saturating_sub(total_spent);
+
+        if let Some(perk) = chosen_perk {
+            if self.pending_perks == 0 {
+                return Err("no pending perk point available".into());
+            }
+            self.perks.push(perk);
+            self.pending_perks -= 1;
+            if perk == Perk::IntenseTraining {
+                // Boost the lowest S.P.E.C.I.A.L. attribute below 10 by +1.
+                if let Some((idx, _)) = self
+                    .special
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v < 10)
+                    .min_by_key(|&(_, &v)| v)
+                {
+                    self.special[idx] = (self.special[idx] + 1).min(10);
+                }
+            }
+            self.recompute_derived_vitals();
+        }
+        Ok(())
+    }
+
+    /// Medicine-scaled Stimpak healing: `30 + Medicine * 0.6` HP.
+    pub fn stimpak_heal_amount(&self) -> f32 {
+        30.0 + (self.skill(Skill::Medicine) as f32) * 0.6
+    }
+
+    /// Skill-scaled weapon damage multiplier (`Guns` for firearms, `Melee Weapons`/`Unarmed` for melee).
+    pub fn weapon_damage_multiplier(&self, is_melee: bool) -> f32 {
+        let sk = if is_melee {
+            self.skill(Skill::MeleeWeapons).max(self.skill(Skill::Unarmed))
+        } else {
+            self.skill(Skill::Guns)
+        };
+        0.80 + (sk as f32 / 100.0) * 0.60
     }
 
     /// Equip weapon/armor or consume an Aid item.
@@ -606,7 +1043,11 @@ impl RpgState {
             return UseItemOutcome::EquippedArmor(name);
         }
         if let Some(alch) = esm.alchs.get(&form_id) {
-            let heal = if alch.heal_hp > 0.0 {
+            let is_stimpak = alch.edid.to_ascii_lowercase().contains("stimpak")
+                || alch.full_name.to_ascii_lowercase().contains("stimpak");
+            let heal = if is_stimpak {
+                self.stimpak_heal_amount()
+            } else if alch.heal_hp > 0.0 {
                 alch.heal_hp
             } else {
                 15.0
@@ -1104,22 +1545,34 @@ impl RpgState {
         }
     }
 
-    /// Award XP and handle level-up progression. Returns toast message if leveled up.
+    /// Award XP (scaled by Swift Learner perk) and handle level-up progression.
+    /// Grants `10 + INT / 2` (+2 per Educated rank) skill points and 1 Perk point per level.
     pub fn award_xp(&mut self, amount: u32) -> Option<String> {
-        self.xp = self.xp.saturating_add(amount);
+        let swift = self.perk_count(Perk::SwiftLearner);
+        let scaled = if swift > 0 {
+            ((amount as f32) * (1.0 + 0.15 * swift as f32)).round() as u32
+        } else {
+            amount
+        };
+        self.xp = self.xp.saturating_add(scaled);
         let mut leveled = false;
         while self.xp >= self.xp_next {
             self.xp -= self.xp_next;
             self.level += 1;
             self.xp_next = self.level * 200;
-            self.max_hp += 15.0;
-            self.max_ap += 5.0;
+            let skill_pts = 10 + (self.special[4] as u32) / 2 + self.perk_count(Perk::Educated) * 2;
+            self.pending_skill_points = self.pending_skill_points.saturating_add(skill_pts);
+            self.pending_perks = self.pending_perks.saturating_add(1);
+            self.recompute_derived_vitals();
             self.hp = self.max_hp;
             self.ap = self.max_ap;
             leveled = true;
         }
         if leveled {
-            Some(format!("LEVEL UP! Level {}", self.level))
+            Some(format!(
+                "LEVEL UP! Lv.{} - Open Pip-Boy [B] to allocate",
+                self.level
+            ))
         } else {
             None
         }
@@ -1293,6 +1746,9 @@ impl RpgState {
         for (i, &val) in self.special.iter().enumerate() {
             actor_values.insert(5 + i as u32, val as f32);
         }
+        for sk in Skill::ALL {
+            actor_values.insert(sk.av_index(), self.skill(sk) as f32);
+        }
         ConditionContext {
             speaker_base_id,
             speaker_race_id,
@@ -1316,12 +1772,34 @@ pub enum GuidedDialogueAction {
     AcceptStarterKit,
 }
 
+/// Real `FalloutNV.esm` `CTDA` skill/S.P.E.C.I.A.L. check badge attached to a dialogue choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogueSkillCheck {
+    pub av_index: u32,
+    pub required: u8,
+    pub current: u8,
+    pub passed: bool,
+}
+
+impl DialogueSkillCheck {
+    pub fn format_tag_en(&self) -> String {
+        let name = actor_value_name_en(self.av_index);
+        if self.passed {
+            format!("[{name} {}]", self.required)
+        } else {
+            format!("[{name} {}/{}]", self.current, self.required)
+        }
+    }
+}
+
 /// Selectable player dialogue option in `DialogueSession`.
 #[derive(Clone, Debug)]
 pub struct DialogueChoice {
     pub dial_id: u32,
     pub info_idx: Option<usize>,
+    pub info_form_id: Option<u32>,
     pub prompt: String,
+    pub skill_check: Option<DialogueSkillCheck>,
     pub is_goodbye: bool,
     pub is_barter_shortcut: bool,
     pub guided_action: GuidedDialogueAction,
@@ -1332,6 +1810,9 @@ pub struct DialogueChoice {
 pub struct DialogueSelectOutcome {
     pub closed: bool,
     pub open_barter_discount: Option<i32>,
+    pub open_chargen: bool,
+    pub skill_check_passed: bool,
+    pub level_up_toast: Option<String>,
     pub script_report: ScriptExecReport,
 }
 
@@ -1346,6 +1827,10 @@ pub struct DialogueSession {
     pub speaker_is_merchant: bool,
     pub cell_form_id: Option<u32>,
     pub current_pages: Vec<String>,
+    pub current_response_numbers: Vec<u8>,
+    pub current_info_id: Option<u32>,
+    pub current_quest_id: u32,
+    pub current_dial_id: u32,
     pub current_page: usize,
     pub current_linked: Vec<u32>,
     pub choices: Vec<DialogueChoice>,
@@ -1372,6 +1857,10 @@ impl DialogueSession {
         );
 
         let mut greeting_pages = Vec::new();
+        let mut greeting_resp_nums = Vec::new();
+        let mut greeting_info_id = None;
+        let mut greeting_quest_id = 0u32;
+        let mut greeting_dial_id = 0u32;
         let mut greeting_linked = Vec::new();
         let is_doc_intro = speaker_name.to_ascii_lowercase().contains("doc mitchell")
             && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC;
@@ -1431,12 +1920,21 @@ impl DialogueSession {
             }
 
             if let Some((_, info)) = best {
-                greeting_pages = info
-                    .responses
-                    .iter()
-                    .map(|r| strip_dialogue_stage_tags(r))
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                for (i, r) in info.responses.iter().enumerate() {
+                    let cleaned = strip_dialogue_stage_tags(r);
+                    if !cleaned.is_empty() {
+                        greeting_pages.push(cleaned);
+                        let rn = info
+                            .response_numbers
+                            .get(i)
+                            .copied()
+                            .unwrap_or((i + 1).min(255) as u8);
+                        greeting_resp_nums.push(rn);
+                    }
+                }
+                greeting_info_id = Some(info.form_id);
+                greeting_quest_id = info.quest_id;
+                greeting_dial_id = info.dial_id;
                 greeting_linked = info.linked_topics.clone();
             }
         }
@@ -1469,6 +1967,10 @@ impl DialogueSession {
             speaker_is_merchant,
             cell_form_id,
             current_pages: greeting_pages,
+            current_response_numbers: greeting_resp_nums,
+            current_info_id: greeting_info_id,
+            current_quest_id: greeting_quest_id,
+            current_dial_id: greeting_dial_id,
             current_page: 0,
             current_linked: greeting_linked,
             choices: Vec::new(),
@@ -1482,6 +1984,18 @@ impl DialogueSession {
     pub fn with_speaker_ref(mut self, ref_id: u32) -> Self {
         self.speaker_ref_id = ref_id;
         self
+    }
+
+    /// Voice line coordinates `(quest_id, dial_id, info_form_id, response_num_1based)` for the
+    /// currently displayed dialogue page (used for `voices.obvox` / `Fallout - Voices1.bsa` playback).
+    pub fn current_voice_line(&self) -> Option<(u32, u32, u32, u8)> {
+        let info_id = self.current_info_id?;
+        let rnum = self
+            .current_response_numbers
+            .get(self.current_page)
+            .copied()
+            .unwrap_or((self.current_page + 1).min(255) as u8);
+        Some((self.current_quest_id, self.current_dial_id, info_id, rnum))
     }
 
     pub fn current_text(&self) -> &str {
@@ -1520,14 +2034,26 @@ impl DialogueSession {
         if let Some(idx) = choice.info_idx {
             if let Some(info) = db.infos.get(idx) {
                 self.visited_dials.insert(choice.dial_id);
-                let pages: Vec<String> = info
-                    .responses
-                    .iter()
-                    .map(|r| strip_dialogue_stage_tags(r))
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let mut pages = Vec::new();
+                let mut rnums = Vec::new();
+                for (i, r) in info.responses.iter().enumerate() {
+                    let cleaned = strip_dialogue_stage_tags(r);
+                    if !cleaned.is_empty() {
+                        pages.push(cleaned);
+                        rnums.push(
+                            info.response_numbers
+                                .get(i)
+                                .copied()
+                                .unwrap_or((i + 1).min(255) as u8),
+                        );
+                    }
+                }
                 if !pages.is_empty() {
                     self.current_pages = pages;
+                    self.current_response_numbers = rnums;
+                    self.current_info_id = Some(info.form_id);
+                    self.current_quest_id = info.quest_id;
+                    self.current_dial_id = info.dial_id;
                     self.current_page = 0;
                 }
                 self.current_linked = info.linked_topics.clone();
@@ -1539,7 +2065,8 @@ impl DialogueSession {
     }
 
     /// Choose the currently highlighted topic and execute its compiled `INFO` `SCDA` result scripts
-    /// against `rpg` (handling `ShowBarterMenu`, healing, quest stages, XP, items/caps, unlocks).
+    /// against `rpg` (handling `ShowBarterMenu`, healing, quest stages, XP, items/caps, unlocks,
+    /// and first-pass `+15 XP` dialogue skill checks).
     pub fn choose_selected_with_scripts(
         &mut self,
         esm: &EsmIndex,
@@ -1566,7 +2093,7 @@ impl DialogueSession {
             return DialogueSelectOutcome {
                 closed: true,
                 open_barter_discount: Some(0),
-                script_report: ScriptExecReport::default(),
+                ..Default::default()
             };
         }
         match choice.guided_action {
@@ -1574,23 +2101,29 @@ impl DialogueSession {
                 if !rpg.special_tuned_at_clinic {
                     rpg.special[1] = (rpg.special[1] + 1).min(10); // Perception
                     rpg.special[5] = (rpg.special[5] + 1).min(10); // Agility
+                    rpg.recompute_derived_vitals();
                     rpg.hp = rpg.max_hp;
                     rpg.ap = rpg.max_ap;
                     rpg.special_tuned_at_clinic = true;
                 }
                 self.current_pages = vec![
-                    "Vitals look sharp! Perception and Agility are dialed in (+1 PER, +1 AGI). Grab your Pip-Boy 3000 and starter kit whenever you're ready to head outside."
+                    "Step over to the Vit-o-matic Vigor Tester to dial in your S.P.E.C.I.A.L. attributes and Tag Skills. Grab your Pip-Boy 3000 whenever you're ready to head outside."
                         .to_string(),
                 ];
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
                 self.current_page = 0;
                 self.rebuild_choices(esm, rpg);
                 let mut report = ScriptExecReport::default();
                 report
                     .messages
-                    .push("Vitals Checked: +1 PER, +1 AGI".to_string());
+                    .push("Vit-o-matic Vigor Tester Ready".to_string());
                 return DialogueSelectOutcome {
                     closed: false,
                     open_barter_discount: None,
+                    open_chargen: true,
+                    skill_check_passed: false,
+                    level_up_toast: None,
                     script_report: report,
                 };
             }
@@ -1603,6 +2136,9 @@ impl DialogueSession {
                 return DialogueSelectOutcome {
                     closed: true,
                     open_barter_discount: None,
+                    open_chargen: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
                     script_report: report,
                 };
             }
@@ -1626,15 +2162,42 @@ impl DialogueSession {
                     combined.merge(rep);
                 }
 
+                // Award +15 XP on first successful dialogue skill check!
+                let mut skill_check_passed = false;
+                let mut level_up_toast = None;
+                if let Some(sc) = choice.skill_check {
+                    if sc.passed {
+                        skill_check_passed = true;
+                        if rpg.passed_skill_checks.insert(info.form_id) {
+                            combined.xp_awarded = combined.xp_awarded.saturating_add(15);
+                            level_up_toast = rpg.award_xp(15);
+                            let tag = sc.format_tag_en();
+                            combined.messages.push(format!("Skill Check Passed {tag} (+15 XP)"));
+                        }
+                    }
+                }
+
                 self.visited_dials.insert(choice.dial_id);
-                let pages: Vec<String> = info
-                    .responses
-                    .iter()
-                    .map(|r| strip_dialogue_stage_tags(r))
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let mut pages = Vec::new();
+                let mut rnums = Vec::new();
+                for (i, r) in info.responses.iter().enumerate() {
+                    let cleaned = strip_dialogue_stage_tags(r);
+                    if !cleaned.is_empty() {
+                        pages.push(cleaned);
+                        rnums.push(
+                            info.response_numbers
+                                .get(i)
+                                .copied()
+                                .unwrap_or((i + 1).min(255) as u8),
+                        );
+                    }
+                }
                 if !pages.is_empty() {
                     self.current_pages = pages;
+                    self.current_response_numbers = rnums;
+                    self.current_info_id = Some(info.form_id);
+                    self.current_quest_id = info.quest_id;
+                    self.current_dial_id = info.dial_id;
                     self.current_page = 0;
                 }
                 self.current_linked = info.linked_topics.clone();
@@ -1644,6 +2207,9 @@ impl DialogueSession {
                 return DialogueSelectOutcome {
                     closed: open_barter_discount.is_some(),
                     open_barter_discount,
+                    open_chargen: false,
+                    skill_check_passed,
+                    level_up_toast,
                     script_report: combined,
                 };
             }
@@ -1665,9 +2231,22 @@ impl DialogueSession {
 
         let mut choices = Vec::new();
         let mut seen_prompts: HashSet<String> = HashSet::new();
+        let mut seen_skill_avs: HashSet<u32> = HashSet::new();
+
+        let make_skill_check = |info: &DialogueInfo| -> Option<DialogueSkillCheck> {
+            let cond = extract_skill_check(&info.conditions)?;
+            let current = rpg.actor_value(cond.av_index).unwrap_or(15);
+            let passed = current >= cond.threshold;
+            Some(DialogueSkillCheck {
+                av_index: cond.av_index,
+                required: cond.threshold,
+                current,
+                passed,
+            })
+        };
 
         // Helper to resolve the best matching INFO for a topic & current speaker
-        let pick_info_for_topic = |dial_id: u32| -> Option<(usize, String)> {
+        let pick_info_for_topic = |dial_id: u32| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
             let topic = db.topics.get(&dial_id)?;
             if topic.dialogue_type != 0 || topic.form_id < 0x100 {
                 return None;
@@ -1678,10 +2257,9 @@ impl DialogueSession {
                 return None;
             }
             let info_list = db.topic_infos.get(&dial_id)?;
-            let mut best: Option<(i32, usize, String)> = None;
+            let mut best: Option<(i32, usize, u32, String, Option<DialogueSkillCheck>)> = None;
             for &idx in info_list {
                 let info = &db.infos[idx];
-                // Must match this speaker (either explicitly GetIsID == speaker or generic)
                 if let Some(spk) = info.speaker_id {
                     if spk != self.speaker_base_id {
                         continue;
@@ -1700,29 +2278,59 @@ impl DialogueSession {
                     || prompt.starts_with("VCG")
                     || prompt.starts_with("VFreeform")
                     || prompt.starts_with("VMS")
-                    || prompt == "<Doc Outro>"
+                    || prompt.starts_with('<')
                 {
                     continue;
                 }
                 let ok = eval_conditions(&info.conditions, &ctx, true);
+                let sc = make_skill_check(info);
+                let prompt = if let Some(s) = sc {
+                    if !prompt.starts_with('[') {
+                        let sk_name = actor_value_name_en(s.av_index);
+                        if s.passed {
+                            format!("[{sk_name} {}] {prompt}", s.required)
+                        } else {
+                            format!("[{sk_name} {}/{}] {prompt}", s.current, s.required)
+                        }
+                    } else {
+                        prompt
+                    }
+                } else {
+                    prompt
+                };
                 let mut score = if ok { 100 } else { 0 };
+                // Prefer the exact matching pass/fail skill branch for the player's current skill!
+                if let Some(cond) = extract_skill_check(&info.conditions) {
+                    let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
+                    let player_passes = cur >= cond.threshold;
+                    if cond.is_pass_branch == player_passes {
+                        score += 45;
+                    } else {
+                        score -= 35;
+                    }
+                }
                 score -= (info.conditions.len() as i32) * 3;
-                if best.as_ref().map(|(bs, _, _)| score > *bs).unwrap_or(true) {
-                    best = Some((score, idx, prompt));
+                if best.as_ref().map(|(bs, _, _, _, _)| score > *bs).unwrap_or(true) {
+                    best = Some((score, idx, info.form_id, prompt, sc));
                 }
             }
-            best.map(|(_, idx, p)| (idx, p))
+            best.map(|(_, idx, fid, p, sc)| (idx, fid, p, sc))
         };
 
         // 1. Linked follow-up topics (`TCLT`) from the current response first
         for &dial_id in &self.current_linked {
-            if let Some((info_idx, prompt)) = pick_info_for_topic(dial_id) {
+            if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                 let key = prompt.to_ascii_lowercase();
                 if seen_prompts.insert(key) {
+                    if let Some(s) = sc {
+                        seen_skill_avs.insert(s.av_index);
+                    }
                     choices.push(DialogueChoice {
                         dial_id,
                         info_idx: Some(info_idx),
+                        info_form_id: Some(info_fid),
                         prompt,
+                        skill_check: sc,
                         is_goodbye: false,
                         is_barter_shortcut: false,
                         guided_action: GuidedDialogueAction::None,
@@ -1774,16 +2382,21 @@ impl DialogueSession {
             candidate_dials.sort_by_key(|&id| (self.visited_dials.contains(&id), id));
 
             for dial_id in candidate_dials {
-                if choices.len() >= 5 {
+                if choices.len() >= 4 {
                     break;
                 }
-                if let Some((info_idx, prompt)) = pick_info_for_topic(dial_id) {
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
+                        if let Some(s) = sc {
+                            seen_skill_avs.insert(s.av_index);
+                        }
                         choices.push(DialogueChoice {
                             dial_id,
                             info_idx: Some(info_idx),
+                            info_form_id: Some(info_fid),
                             prompt,
+                            skill_check: sc,
                             is_goodbye: false,
                             is_barter_shortcut: false,
                             guided_action: GuidedDialogueAction::None,
@@ -1791,18 +2404,108 @@ impl DialogueSession {
                     }
                 }
             }
+
+            // 2b. Surface authentic FalloutNV.esm CTDA skill-check topics (e.g. Easy Pete's
+            // [Explosives 25], Chet's [Barter 25], Doc Mitchell's [Medicine 30]/[Speech 30],
+            // Trudy's [Speech 25]/[Barter 20]) selecting the player's matching pass or fail branch!
+            let mut skill_candidates: HashMap<u32, (i32, usize, u32, u32, String, DialogueSkillCheck)> =
+                HashMap::new();
+            for &idx in indices {
+                let info = &db.infos[idx];
+                let Some(cond) = extract_skill_check(&info.conditions) else {
+                    continue;
+                };
+                if seen_skill_avs.contains(&cond.av_index) {
+                    continue;
+                }
+                let Some(topic) = db.topics.get(&info.dial_id) else {
+                    continue;
+                };
+                if topic.dialogue_type != 0 || topic.edid.eq_ignore_ascii_case("GREETING") {
+                    continue;
+                }
+                let prompt = info
+                    .prompt_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&topic.full_name)
+                    .trim()
+                    .to_string();
+                if prompt.is_empty()
+                    || prompt.starts_with("VCG")
+                    || prompt.starts_with("VFreeform")
+                    || prompt.starts_with("VMS")
+                    || prompt.starts_with('<')
+                {
+                    continue;
+                }
+                let current = rpg.actor_value(cond.av_index).unwrap_or(15);
+                let passed = current >= cond.threshold;
+                let sc = DialogueSkillCheck {
+                    av_index: cond.av_index,
+                    required: cond.threshold,
+                    current,
+                    passed,
+                };
+                // Strongly prefer exact pass/fail branch match for player's current skill level.
+                let mut score = if cond.is_pass_branch == passed { 100 } else { 10 };
+                if !self.visited_dials.contains(&info.dial_id) {
+                    score += 20;
+                }
+                if cond.is_pass_branch {
+                    score += 5;
+                }
+                let entry = skill_candidates.get(&cond.av_index);
+                if entry.map(|e| score > e.0).unwrap_or(true) {
+                    skill_candidates.insert(
+                        cond.av_index,
+                        (score, idx, info.dial_id, info.form_id, prompt, sc),
+                    );
+                }
+            }
+            let mut sorted_sc: Vec<_> = skill_candidates.into_iter().collect();
+            sorted_sc.sort_by_key(|(av, _)| *av);
+            for (av, (_, info_idx, dial_id, info_fid, prompt, sc)) in sorted_sc.into_iter().take(2) {
+                let prompt = if !prompt.starts_with('[') {
+                    let sk_name = actor_value_name_en(sc.av_index);
+                    if sc.passed {
+                        format!("[{sk_name} {}] {prompt}", sc.required)
+                    } else {
+                        format!("[{sk_name} {}/{}] {prompt}", sc.current, sc.required)
+                    }
+                } else {
+                    prompt
+                };
+                let key = prompt.to_ascii_lowercase();
+                if seen_prompts.insert(key) {
+                    seen_skill_avs.insert(av);
+                    choices.push(DialogueChoice {
+                        dial_id,
+                        info_idx: Some(info_idx),
+                        info_form_id: Some(info_fid),
+                        prompt,
+                        skill_check: Some(sc),
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::None,
+                    });
+                }
+            }
         }
 
         // During Doc Mitchell's opening clinic sequence, surface clear guided choices right alongside
-        // his authentic FalloutNV.esm topics so players can tune vitals and claim the Pip-Boy 3000.
+        // his authentic FalloutNV.esm topics so players can open the Vit-o-matic Vigor Tester and
+        // claim the Pip-Boy 3000.
         if self.speaker_name.to_ascii_lowercase().contains("doc mitchell")
             && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
         {
-            if !rpg.special_tuned_at_clinic {
+            if !rpg.char_created {
                 choices.push(DialogueChoice {
                     dial_id: 0,
                     info_idx: None,
-                    prompt: "[Vitals] Check S.P.E.C.I.A.L. (+1 PER, +1 AGI)".to_string(),
+                    info_form_id: None,
+                    prompt: "[Check Vitals / S.P.E.C.I.A.L.] Vit-o-matic Vigor Tester".to_string(),
+                    skill_check: None,
                     is_goodbye: false,
                     is_barter_shortcut: false,
                     guided_action: GuidedDialogueAction::TuneSpecial,
@@ -1811,8 +2514,10 @@ impl DialogueSession {
             choices.push(DialogueChoice {
                 dial_id: 0,
                 info_idx: None,
+                info_form_id: None,
                 prompt: "[Ready] Take Pip-Boy 3000 & starter gear, head to Goodsprings."
                     .to_string(),
+                skill_check: None,
                 is_goodbye: false,
                 is_barter_shortcut: false,
                 guided_action: GuidedDialogueAction::AcceptStarterKit,
@@ -1832,7 +2537,9 @@ impl DialogueSession {
                     DialogueChoice {
                         dial_id: 0,
                         info_idx: None,
+                        info_form_id: None,
                         prompt: "[Barter] Let's see what you have for sale.".to_string(),
+                        skill_check: None,
                         is_goodbye: false,
                         is_barter_shortcut: true,
                         guided_action: GuidedDialogueAction::None,
@@ -1845,7 +2552,9 @@ impl DialogueSession {
         choices.push(DialogueChoice {
             dial_id: 0,
             info_idx: None,
+            info_form_id: None,
             prompt: "[Goodbye]".to_string(),
+            skill_check: None,
             is_goodbye: true,
             is_barter_shortcut: false,
             guided_action: GuidedDialogueAction::None,
@@ -2360,16 +3069,88 @@ mod tests {
         assert_eq!(w3, Some(0x1001));
         assert_eq!(n3, "9mm Pistol");
 
-        // Quick-use Stimpak
+        // Quick-use Stimpak (Medicine-scaled: 30 + Medicine * 0.6; at default Medicine 15 => 39.0 HP)
         assert_eq!(rpg.quick_use_stimpak(&esm), StimpakOutcome::AlreadyFull);
         rpg.hp = 60.0;
+        let expected_heal = rpg.stimpak_heal_amount();
+        assert!((expected_heal - 39.0).abs() < 1e-3);
         assert_eq!(
             rpg.quick_use_stimpak(&esm),
             StimpakOutcome::Healed {
-                amount: 30.0,
+                amount: expected_heal,
                 remaining: 2
             }
         );
-        assert!((rpg.hp - 90.0).abs() < 1e-3);
+        assert!((rpg.hp - (60.0 + expected_heal)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fnv_13_skills_tag_skills_level_up_perks_and_dialogue_camera_work() {
+        let mut rpg = RpgState::default();
+        // Default SPECIAL all 5: base skill = 2 + 2*5 + (5+1)/2 = 15
+        for sk in Skill::ALL {
+            assert_eq!(rpg.skill(sk), 15);
+        }
+
+        // Apply Vigor Tester: 40 SPECIAL pts (e.g. STR=6, PER=7, END=6, CHA=4, INT=8, AGI=5, LCK=4) + 3 tags
+        let mut tags = [false; 13];
+        tags[Skill::Guns.index()] = true;
+        tags[Skill::Explosives.index()] = true;
+        tags[Skill::Speech.index()] = true;
+        rpg.apply_chargen([6, 7, 6, 4, 8, 5, 4], tags);
+        assert!(rpg.char_created);
+        // LUCK=4 => (4+1)/2 = 2
+        // Explosives (PER=7, tagged): 2 + 14 + 2 + 15 = 33
+        assert_eq!(rpg.skill(Skill::Explosives), 33);
+        // Guns (AGI=5, tagged): 2 + 10 + 2 + 15 = 29
+        assert_eq!(rpg.skill(Skill::Guns), 29);
+        // Medicine (INT=8, untagged): 2 + 16 + 2 = 20
+        assert_eq!(rpg.skill(Skill::Medicine), 20);
+        // Max HP with END=6: 95 + 30 = 125
+        assert!((rpg.max_hp - 125.0).abs() < 1e-3);
+
+        // Level up: INT=8 => 10 + 4 = 14 skill points + 1 perk
+        let toast = rpg.award_xp(210);
+        assert!(toast.is_some());
+        assert_eq!(rpg.level, 2);
+        assert_eq!(rpg.pending_skill_points, 14);
+        assert_eq!(rpg.pending_perks, 1);
+
+        // Spend 10 pts in Lockpick + 4 pts in Speech, choose LifeGiver (+30 Max HP)
+        let mut add = [0u8; 13];
+        add[Skill::Lockpick.index()] = 10;
+        add[Skill::Speech.index()] = 4;
+        let hp_before = rpg.max_hp;
+        let lock_before = rpg.skill(Skill::Lockpick);
+        rpg.apply_level_up(add, Some(Perk::LifeGiver)).unwrap();
+        assert_eq!(rpg.pending_skill_points, 0);
+        assert_eq!(rpg.pending_perks, 0);
+        assert_eq!(rpg.skill(Skill::Lockpick), lock_before + 10);
+        assert!((rpg.max_hp - (hp_before + 30.0)).abs() < 1e-3);
+
+        // Verify Swift Learner (+15% XP) + Toughness (+3 DT) + Strong Back (+50 carry) + Educated (+2 pts)
+        rpg.pending_perks = 4;
+        rpg.apply_level_up([0; 13], Some(Perk::SwiftLearner)).unwrap();
+        rpg.apply_level_up([0; 13], Some(Perk::Toughness)).unwrap();
+        rpg.apply_level_up([0; 13], Some(Perk::StrongBack)).unwrap();
+        rpg.apply_level_up([0; 13], Some(Perk::Educated)).unwrap();
+        let xp0 = rpg.xp;
+        let _ = rpg.award_xp(100);
+        assert_eq!(rpg.xp - xp0, 115);
+        assert!((rpg.max_weight() - (150.0 + 60.0 + 50.0)).abs() < 1e-3);
+
+        // Verify dialogue close-up camera calculation & humanoid face-turn
+        let player_eye = Vec3::new(100.0, 200.0, 110.0);
+        let npc_pos = Vec3::new(220.0, 200.0, 0.0);
+        let npc_aabb = Aabb {
+            min: Vec3::new(200.0, 180.0, 0.0),
+            max: Vec3::new(240.0, 220.0, 128.0),
+        };
+        let cam = compute_dialogue_camera_target(player_eye, npc_pos, npc_aabb, false);
+        assert!((cam.cam_fov_deg - 42.0).abs() < 1e-3);
+        // Player is west (-X) of NPC, so camera yaw should face east (~90 deg)
+        assert!((cam.cam_yaw_deg - 90.0).abs() < 2.0);
+        // Humanoid local -X points toward (-cos(yaw), sin(yaw)); for (-1, 0), yaw = 0.0
+        assert!(cam.npc_yaw_rad.abs() < 1e-3);
     }
 }
