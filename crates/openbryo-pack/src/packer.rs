@@ -35,6 +35,30 @@ pub const DEFAULT_PACK_CELLS: &[&str] = &[
     "GoodspringsSource",
 ];
 
+/// Original Fallout: New Vegas front-end, Main Title, Intro Slide, and Loading Screen textures
+/// packed into `textures.obtex` so standalone handheld builds display authentic FNV artwork.
+pub const FRONTEND_BACKDROP_TEXTURES: &[&str] = &[
+    "textures\\interface\\main\\main_background.dds",
+    "textures\\interface\\loading\\loading_desktop01.dds",
+    "textures\\interface\\loading\\loading_desktop02.dds",
+    "textures\\interface\\loading\\loading_desktop03.dds",
+    "textures\\interface\\loading\\loading_desktop04.dds",
+    "textures\\interface\\loading\\loading_desktop05.dds",
+    "textures\\interface\\loading\\loading_desktop06.dds",
+    "textures\\clutter\\endslidestart\\endscrn_gs01.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_goodsprings.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_strip.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_ncr.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_legion.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_wasteland.dds",
+    "textures\\interface\\icons\\message icons\\glow_message_vaultboy_powder_gang.dds",
+];
+
+fn is_fullscreen_backdrop_tex(norm_path: &str) -> bool {
+    norm_path.starts_with("textures\\interface\\main\\main_background")
+        || norm_path.starts_with("textures\\interface\\loading\\loading_")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackMode {
     /// Writes `.openbryo/` + hardlinks/copies minimal fallback runtime files (`FalloutNV.esm`,
@@ -281,6 +305,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let (voice_count, voices_bytes) =
         pack_scene_voices(&vfs, &esm, &packed_speakers, &pack_dir.join("voices.obvox"))?;
 
+    // 3d. Add front-end Main Title, Intro Cinematic, and Loading Screen artwork textures.
+    for &ui_tex in FRONTEND_BACKDROP_TEXTURES {
+        let norm = normalize_vfs_path(ui_tex);
+        if vfs.exists(&norm) {
+            needed_textures.insert(norm);
+        }
+    }
+
     // 4. Parallel-decode DDS & encode full mip-chained ETC2 RGB8 / RGBA8 EAC textures.
     let t_tex = Instant::now();
     let mut tex_paths: Vec<String> = needed_textures.into_iter().collect();
@@ -308,7 +340,13 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             };
         };
         let raw_len = raw.len() as u64;
-        let Ok(img) = decode_dds(&raw, cfg.max_tex) else {
+        let is_backdrop = is_fullscreen_backdrop_tex(p);
+        let eff_max_tex = if is_backdrop {
+            cfg.max_tex.max(1024)
+        } else {
+            cfg.max_tex
+        };
+        let Ok(img) = decode_dds(&raw, eff_max_tex) else {
             return TexJobOut {
                 path: p.to_string(),
                 raw_dds_len: raw_len,
@@ -317,7 +355,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             };
         };
         let rgba_len = (img.width as u64) * (img.height as u64) * 4;
-        let enc = encode_etc2_mipchain(&img.rgba, img.width, img.height, img.has_alpha);
+        // Fullscreen UI backdrops are composited opaque with our own vignette scrim, so RGB8_ETC2
+        // keeps them razor-sharp at 1024x512 for half the size (~349 KiB each).
+        let encode_alpha = if is_backdrop { false } else { img.has_alpha };
+        let enc = encode_etc2_mipchain(&img.rgba, img.width, img.height, encode_alpha);
         TexJobOut {
             path: p.to_string(),
             raw_dds_len: raw_len,
@@ -375,8 +416,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         write_texture_pack(pack_dir.join("textures.obtex"), encoded_entries)? as u64;
     let textures_secs = t_tex.elapsed().as_secs_f64();
 
-    // 5. Copy/hardlink runtime audio (ambient + Mojave Music Radio) and optional hybrid fallback files.
+    // 5. Copy/hardlink runtime audio (ambient + front-end themes + Mojave Music Radio) and optional hybrid fallback files.
     copy_ambient_music(&cfg.input, &cfg.output)?;
+    let frontend_music_count = copy_frontend_music(&cfg.input, &cfg.output)?;
     let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output)?;
 
     let mut sfx_extracted = 0usize;
@@ -486,6 +528,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         anim_count,
         voice_count,
         radio_count,
+        loading_screen_count: esm.loading_screens.len(),
+        frontend_music_count,
         raw_input_bytes,
         packed_output_bytes: 0,
         cells: packed_cells,
@@ -721,12 +765,28 @@ fn add_sound_path(vfs: &Vfs, spec: &str, out: &mut HashSet<String>) {
 
 fn copy_ambient_music(input_dir: &Path, output_dir: &Path) -> Result<()> {
     let rel = "Music/LOC/DesertExploration/mus_LOC_DesExpl_Day_1Low.mp3";
-    let src = input_dir.join(rel);
-    if src.is_file() {
+    if let Some(src) = find_case_insensitive_file(input_dir, rel) {
         let dest = output_dir.join(rel);
         hardlink_or_copy(&src, &dest)?;
     }
     Ok(())
+}
+
+/// Copy front-end special music tracks (`MainTitle.mp3` and `mus_endgameslideshow.mp3`)
+/// into `<output>/Music/Special/`.
+fn copy_frontend_music(input_dir: &Path, output_dir: &Path) -> Result<usize> {
+    let mut copied = 0usize;
+    for rel in [
+        "Music/Special/MainTitle.mp3",
+        "Music/Special/mus_endgameslideshow.mp3",
+    ] {
+        if let Some(src) = find_case_insensitive_file(input_dir, rel) {
+            let dest = output_dir.join(rel);
+            hardlink_or_copy(&src, &dest)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// Copy 3 iconic Mojave Music Radio `_mono.mp3` tracks (~6.8 MiB total) for Pip-Boy Radio playback.

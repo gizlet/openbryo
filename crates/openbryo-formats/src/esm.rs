@@ -336,6 +336,16 @@ pub struct QuestObjective {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadingScreenRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// Normalized VFS texture path under `textures\...` (from `ICON`).
+    pub icon: String,
+    /// Loading screen lore/gameplay tip text (from `DESC`).
+    pub desc: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct QuestRecord {
     pub form_id: u32,
@@ -838,6 +848,7 @@ pub struct EsmIndex {
     pub globals: HashMap<u32, GlobalRecord>,
     pub scripts: HashMap<u32, ScriptRecord>,
     pub voice_types: HashMap<u32, String>,
+    pub loading_screens: Vec<LoadingScreenRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -877,6 +888,7 @@ impl EsmIndex {
         let mut globals = HashMap::new();
         let mut scripts = HashMap::new();
         let mut voice_types = HashMap::new();
+        let mut loading_screens = Vec::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -957,6 +969,9 @@ impl EsmIndex {
                 } else if &label == b"VTYP" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_voice_types_buf(&data, &mut voice_types)?;
+                } else if &label == b"LSCR" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_loading_screens_buf(&data, &mut loading_screens)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -1022,6 +1037,7 @@ impl EsmIndex {
             globals,
             scripts,
             voice_types,
+            loading_screens,
             texture_sets,
             land_textures,
             interior_cells,
@@ -1101,6 +1117,7 @@ impl EsmIndex {
             globals,
             scripts,
             voice_types: HashMap::new(),
+            loading_screens: Vec::new(),
             texture_sets,
             land_textures,
             interior_cells,
@@ -1113,6 +1130,11 @@ impl EsmIndex {
 
     pub fn with_voice_types(mut self, voice_types: HashMap<u32, String>) -> Self {
         self.voice_types = voice_types;
+        self
+    }
+
+    pub fn with_loading_screens(mut self, loading_screens: Vec<LoadingScreenRecord>) -> Self {
+        self.loading_screens = loading_screens;
         self
     }
 
@@ -3273,6 +3295,42 @@ fn parse_scripts_buf(buf: &[u8], out: &mut HashMap<u32, ScriptRecord>) -> Result
     })
 }
 
+fn parse_loading_screens_buf(buf: &[u8], out: &mut Vec<LoadingScreenRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"LSCR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut icon = String::new();
+        let mut desc = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"ICON" if icon.is_empty() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        icon = ensure_textures_prefix(&s);
+                    }
+                }
+                b"DESC" if desc.is_empty() => {
+                    desc = read_cstr(sub_data).trim().to_string();
+                }
+                _ => {}
+            }
+        }
+        if !desc.is_empty() || !icon.is_empty() {
+            out.push(LoadingScreenRecord {
+                form_id,
+                edid,
+                icon,
+                desc,
+            });
+        }
+        Ok(())
+    })
+}
+
 fn parse_hairs_buf(buf: &[u8], out: &mut HashMap<u32, HairRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"HAIR" || (flags & REC_FLAG_DELETED) != 0 {
@@ -4680,5 +4738,50 @@ mod tests {
         assert_eq!(sc_fail_only.av_index, 37);
         assert_eq!(sc_fail_only.threshold, 30);
         assert!(!sc_fail_only.is_pass_branch);
+    }
+
+    #[test]
+    fn esm_lscr_loading_screens_parse_desc_and_normalized_icon() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+        let lscr1 = rec(
+            b"LSCR",
+            0,
+            0x0016_6d93,
+            &[
+                sub(b"EDID", b"MojaveLoadScreen01\0"),
+                sub(b"ICON", b"Interface\\Loading\\loading_desktop01.dds\0"),
+                sub(
+                    b"DESC",
+                    b"Use V.A.T.S. to target specific body parts in combat.\0",
+                ),
+            ]
+            .concat(),
+        );
+        let lscr_deleted = rec(
+            b"LSCR",
+            REC_FLAG_DELETED,
+            0x0016_6d94,
+            &[
+                sub(b"EDID", b"DeletedTip\0"),
+                sub(b"DESC", b"Should be skipped.\0"),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"LSCR", 0, &[lscr1, lscr_deleted].concat()));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_lscr_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(esm.loading_screens.len(), 1);
+        assert_eq!(esm.loading_screens[0].form_id, 0x0016_6d93);
+        assert_eq!(esm.loading_screens[0].edid, "MojaveLoadScreen01");
+        assert_eq!(
+            esm.loading_screens[0].icon,
+            "textures\\interface\\loading\\loading_desktop01.dds"
+        );
+        assert!(esm.loading_screens[0].desc.contains("V.A.T.S."));
     }
 }

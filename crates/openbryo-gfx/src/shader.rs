@@ -487,6 +487,57 @@ void main() {
 }
 "#;
 
+const BACKDROP_VS_BODY: &str = r#"
+out vec2 v_screen_uv;
+void main() {
+    vec2 pos = vec2(
+        (gl_VertexID == 1) ? 3.0 : -1.0,
+        (gl_VertexID == 2) ? 3.0 : -1.0
+    );
+    // Screen UV with (0,0) at top-left and (1,1) at bottom-right to match top-down DDS rows.
+    v_screen_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+const BACKDROP_FS_BODY: &str = r#"
+in vec2 v_screen_uv;
+
+uniform sampler2D u_tex;
+uniform vec2 u_uv_scale;
+uniform vec2 u_uv_offset;
+uniform float u_darken;
+uniform float u_vignette;
+uniform float u_has_tex;
+
+out vec4 o_color;
+
+void main() {
+    vec3 rgb;
+    if (u_has_tex > 0.5) {
+        vec2 uv = clamp(v_screen_uv * u_uv_scale + u_uv_offset, vec2(0.001), vec2(0.999));
+        rgb = texture(u_tex, uv).rgb;
+    } else {
+        // Warm Mojave amber atmospheric fallback gradient when no texture is available
+        float grad = clamp(v_screen_uv.y, 0.0, 1.0);
+        vec3 top_col = vec3(0.08, 0.05, 0.03);
+        vec3 mid_col = vec3(0.24, 0.14, 0.05);
+        vec3 bot_col = vec3(0.05, 0.03, 0.02);
+        rgb = (grad < 0.55)
+            ? mix(top_col, mid_col, grad / 0.55)
+            : mix(mid_col, bot_col, (grad - 0.55) / 0.45);
+    }
+
+    // Subtle radial vignette + gentle bottom scrim so amber UI text stays crisp on bright art
+    vec2 centered = (v_screen_uv - vec2(0.5)) * 2.0;
+    float radial = smoothstep(0.35, 1.45, length(centered));
+    float bottom_scrim = smoothstep(0.58, 1.0, v_screen_uv.y) * 0.42;
+    float scrim = clamp(u_darken + (radial * 0.48 + bottom_scrim) * u_vignette, 0.0, 0.92);
+    vec3 final_rgb = mix(rgb, vec3(0.04, 0.028, 0.014), scrim);
+    o_color = vec4(final_rgb, 1.0);
+}
+"#;
+
 pub struct WorldProgram {
     pub program: GLuint,
     pub u_view_proj: GLint,
@@ -639,6 +690,33 @@ impl BlitProgram {
         Ok(Self {
             program,
             u_tex: gl.uniform_location(program, "u_tex"),
+        })
+    }
+}
+
+pub struct BackdropProgram {
+    pub program: GLuint,
+    pub u_tex: GLint,
+    pub u_uv_scale: GLint,
+    pub u_uv_offset: GLint,
+    pub u_darken: GLint,
+    pub u_vignette: GLint,
+    pub u_has_tex: GLint,
+}
+
+impl BackdropProgram {
+    pub fn build(gl: &Gl) -> Result<Self, String> {
+        let vs = format!("{SHADER_HEADER_VS}{BACKDROP_VS_BODY}");
+        let fs = format!("{SHADER_HEADER_FS}{BACKDROP_FS_BODY}");
+        let program = link_program(gl, &vs, &fs)?;
+        Ok(Self {
+            program,
+            u_tex: gl.uniform_location(program, "u_tex"),
+            u_uv_scale: gl.uniform_location(program, "u_uv_scale"),
+            u_uv_offset: gl.uniform_location(program, "u_uv_offset"),
+            u_darken: gl.uniform_location(program, "u_darken"),
+            u_vignette: gl.uniform_location(program, "u_vignette"),
+            u_has_tex: gl.uniform_location(program, "u_has_tex"),
         })
     }
 }
