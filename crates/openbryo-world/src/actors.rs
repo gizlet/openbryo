@@ -145,11 +145,57 @@ pub struct ActorInstance {
     pub skin_rig: Option<ActorSkinRig>,
 }
 
+impl ActorInstance {
+    /// Returns `true` when this humanoid actor has non-empty clothing/armor torso geometry
+    /// (verifying that Powder Gangers & NPCs wear actual outfits rather than bare underwear meshes).
+    pub fn has_dressed_armor_mesh(&self) -> bool {
+        if self.is_creature {
+            return true;
+        }
+        let mut armor_tris = 0usize;
+        for b in &self.batches {
+            let tris = b.indices.len() / 3;
+            if tris == 0 {
+                continue;
+            }
+            let Some(tex) = b.texture_path.as_deref() else {
+                continue;
+            };
+            let low = tex.to_ascii_lowercase();
+            let is_bare_skin = low.contains("upperbodymale")
+                || low.contains("upperbodyfemale")
+                || low.contains("headhuman")
+                || low.contains("headfemale")
+                || low.contains("handmale")
+                || low.contains("handfemale")
+                || low.contains("eye")
+                || low.contains("hair")
+                || low.contains("powdergang04");
+            let is_clothing = low.contains("armor\\")
+                || low.contains("armor/")
+                || low.contains("outfit")
+                || low.contains("powdergang")
+                || low.contains("clothes")
+                || low.contains("jumpsuit")
+                || low.contains("duster")
+                || low.contains("ncr")
+                || low.contains("vault");
+            if is_clothing && !is_bare_skin {
+                armor_tris += tris;
+            }
+        }
+        armor_tris > 120
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActorAnimKind {
     Idle,
     Walk,
     Attack,
+    RangedAttack,
+    HitFlinch,
+    Death,
 }
 
 /// Resolve ordered candidate `.kf` VFS paths for an actor's skeleton & motion state.
@@ -181,8 +227,26 @@ pub fn resolve_actor_kf_candidates(
                 }
             }
             ActorAnimKind::Attack => vec![
-                "meshes\\characters\\_male\\h2hattackleft.kf".to_string(),
+                "meshes\\characters\\_male\\h2hattackleft_a.kf".to_string(),
+                "meshes\\characters\\_male\\1hpattackright.kf".to_string(),
                 "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
+            ],
+            ActorAnimKind::RangedAttack => vec![
+                "meshes\\characters\\_male\\1hpattackright.kf".to_string(),
+                "meshes\\characters\\_male\\2haattackright.kf".to_string(),
+                "meshes\\characters\\_male\\2hrattackright.kf".to_string(),
+                "meshes\\characters\\_male\\1hpaim.kf".to_string(),
+                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
+            ],
+            ActorAnimKind::HitFlinch => vec![
+                "meshes\\characters\\_male\\idleanims\\mt_hittorso.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\mt_hithead.kf".to_string(),
+            ],
+            ActorAnimKind::Death => vec![
+                "meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf".to_string(),
+                "meshes\\characters\\_male\\2hadeath.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\deathpose1.kf".to_string(),
             ],
         }
     } else if !base_dir.is_empty() {
@@ -197,11 +261,19 @@ pub fn resolve_actor_kf_candidates(
                 format!("{base_dir}\\mtforward.kf"),
                 format!("{base_dir}\\mtidle.kf"),
             ],
-            ActorAnimKind::Attack => vec![
+            ActorAnimKind::Attack | ActorAnimKind::RangedAttack => vec![
                 format!("{base_dir}\\h2hattackleft.kf"),
                 format!("{base_dir}\\h2hattackright.kf"),
                 format!("{base_dir}\\h2hattackpower.kf"),
                 format!("{base_dir}\\mtidle.kf"),
+            ],
+            ActorAnimKind::HitFlinch => vec![
+                format!("{base_dir}\\idleanims\\hitreaction_torso.kf"),
+                format!("{base_dir}\\idleanims\\hitreaction_head.kf"),
+            ],
+            ActorAnimKind::Death => vec![
+                format!("{base_dir}\\idleanims\\mt_knockdownfaceup.kf"),
+                format!("{base_dir}\\death.kf"),
             ],
         }
     } else {
@@ -260,14 +332,54 @@ pub fn reskin_actor_with_kf(
     time: f32,
     out_batches: &mut Vec<Vec<Vertex>>,
 ) -> (usize, f32) {
+    reskin_actor_with_kf_mode(actor, clip, time, true, out_batches)
+}
+
+/// Re-skin all vertex batches of `actor` on CPU using `clip` at `time` (seconds), optionally clamping
+/// one-shot clips (`looping = false`) for combat/flinch/death animations.
+pub fn reskin_actor_with_kf_mode(
+    actor: &ActorInstance,
+    clip: &KfClip,
+    time: f32,
+    looping: bool,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
     let Some(rig) = actor.skin_rig.as_ref() else {
         return (0, 0.0);
     };
-    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf(clip, time);
+    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf_mode(clip, time, looping);
     if animated_bones == 0 {
         return (0, 0.0);
     }
+    let disp = reskin_actor_with_bone_map(actor, rig, &posed_bones, out_batches);
+    (animated_bones, disp)
+}
 
+/// Re-skin `actor` into an articulated skeletal death collapse (`progress` in `0.0..=1.0`).
+pub fn reskin_actor_death_collapse(
+    actor: &ActorInstance,
+    progress: f32,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return (0, 0.0);
+    };
+    let (posed_bones, moved) = rig
+        .skeleton
+        .evaluate_death_collapse(progress, actor.is_creature);
+    if moved == 0 {
+        return (0, 0.0);
+    }
+    let disp = reskin_actor_with_bone_map(actor, rig, &posed_bones, out_batches);
+    (moved, disp)
+}
+
+fn reskin_actor_with_bone_map(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_bones: &HashMap<String, Transform>,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> f32 {
     if out_batches.len() != actor.batches.len() {
         out_batches.clear();
         for b in &actor.batches {
@@ -345,7 +457,7 @@ pub fn reskin_actor_with_kf(
         }
     }
 
-    (animated_bones, max_disp_sq.sqrt())
+    max_disp_sq.sqrt()
 }
 
 struct SkeletonCache {
@@ -582,6 +694,15 @@ fn build_npc(
         }
     });
 
+    let name = if !npc.full_name.is_empty() {
+        npc.full_name.clone()
+    } else if !npc.edid.is_empty() {
+        npc.edid.clone()
+    } else {
+        "NPC".to_string()
+    };
+    let faction = classify_npc_faction(esm, &npc, &name);
+
     // Collect equipped ARMO records from CNTO (resolving LVLI leveled lists up to 3 levels deep).
     let mut worn_armors: Vec<&ArmorRecord> = Vec::new();
     let mut occupied_slots = 0u32;
@@ -594,6 +715,49 @@ fn build_npc(
             }
             occupied_slots |= armor.biped_flags;
             worn_armors.push(armor);
+        }
+    }
+
+    // Ensure every Powder Ganger & Joe Cobb wears a real full blue-denim NCRCF prison uniform
+    // (`ArmorNVPGSoldier` / `ArmorNVPGPlain` / `ArmorNVPGGuardArmor`). Vanilla `ArmorNVPGSimple`
+    // (`powdergang04.nif`) is only a shirtless bandolier + underwear mesh!
+    if faction == FactionGroup::PowderGangers {
+        let is_bare_pg = |a: &ArmorRecord| -> bool {
+            let ed = a.edid.to_ascii_lowercase();
+            let mp = a
+                .male_model
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ed.contains("pgsimple") || mp.contains("powdergang04")
+        };
+        let had_bare = worn_armors.iter().any(|a| is_bare_pg(a));
+        if had_bare {
+            worn_armors.retain(|a| !is_bare_pg(a));
+        }
+        let has_dressed_upper = worn_armors
+            .iter()
+            .any(|a| (a.biped_flags & BMDT_UPPER_BODY) != 0);
+        if !has_dressed_upper {
+            let is_joe = npc.edid.to_ascii_lowercase().contains("joecobb")
+                || name.to_ascii_lowercase().contains("joe cobb");
+            let preferred_edids: &[&str] = if is_joe {
+                &["ArmorNVPGGuardArmor", "ArmorNVPGSoldier", "ArmorNVPGPlain"]
+            } else {
+                match (placed.form_id as usize) % 3 {
+                    0 => &["ArmorNVPGSoldier", "ArmorNVPGPlain", "ArmorNVPGGuardArmor"],
+                    1 => &["ArmorNVPGPlain", "ArmorNVPGGuardArmor", "ArmorNVPGSoldier"],
+                    _ => &["ArmorNVPGGuardArmor", "ArmorNVPGSoldier", "ArmorNVPGPlain"],
+                }
+            };
+            if let Some(uniform) = preferred_edids.iter().find_map(|edid| {
+                esm.armors
+                    .values()
+                    .find(|a| a.edid.eq_ignore_ascii_case(edid))
+            }) {
+                occupied_slots |= uniform.biped_flags | BMDT_UPPER_BODY;
+                worn_armors.push(uniform);
+            }
         }
     }
 
@@ -855,17 +1019,9 @@ fn build_npc(
     let world_aabb = transform_aabb(&local_aabb, &transform);
     let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(60.0, 180.0);
     let triangle_count: usize = local_batches.iter().map(|(b, _)| b.indices.len() / 3).sum();
-    let name = if !npc.full_name.is_empty() {
-        npc.full_name.clone()
-    } else if !npc.edid.is_empty() {
-        npc.edid.clone()
-    } else {
-        "NPC".to_string()
-    };
     let max_hp = (npc.base_health as f32).clamp(40.0, 350.0);
     let armor_dt: f32 = worn_armors.iter().map(|a| a.dt).sum::<f32>().clamp(0.0, 30.0);
     let hostile_by_default = is_npc_hostile(&npc);
-    let faction = classify_npc_faction(esm, &npc, &name);
     let has_ranged_weapon = npc_has_ranged_weapon(esm, &npc, faction, &name);
     let mut loot_items = resolve_actor_loot(esm, &npc.item_counts);
     if faction == FactionGroup::PowderGangers {

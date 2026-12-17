@@ -1393,7 +1393,7 @@ pub(crate) fn try_build_terminal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_goodsprings_phase_b_elements(
+pub(crate) fn populate_goodsprings_phase_b_elements(
     vfs: &Vfs,
     esm: &EsmIndex,
     height_map: &TerrainHeightMap,
@@ -1722,7 +1722,7 @@ fn populate_goodsprings_phase_b_elements(
     actors.extend(built);
 }
 
-fn populate_goodsprings_source_companions(
+pub(crate) fn populate_goodsprings_source_companions(
     vfs: &Vfs,
     esm: &EsmIndex,
     height_map: &TerrainHeightMap,

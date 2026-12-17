@@ -316,11 +316,746 @@ pub struct ExplosionVfx {
     pub alpha: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImpactKind {
+    Spark,
+    Blood,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImpactVfx {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub kind: ImpactKind,
+    /// Normalized lifetime progress (`0.0` = instant of hit, `1.0` = dissipated).
+    pub progress: f32,
+    pub alpha: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldVfxFrame {
     pub tracers: Vec<TracerVfx>,
     pub dynamites: Vec<DynamiteVfx>,
     pub explosions: Vec<ExplosionVfx>,
+    pub impacts: Vec<ImpactVfx>,
+}
+
+/// World-space XY coordinates of the New Vegas Strip / Lucky 38 Tower in `WastelandNV`
+/// (approx exterior grid `(-4, 24)` -> `~30° NNE` from Goodsprings `(-18, 0)`).
+pub const LUCKY38_WORLD_XY: [f32; 2] = [-16384.0, 98304.0];
+
+/// Compute compass bearing in degrees `[0, 360)` (`0 = North +Y`, `90 = East +X`)
+/// from an exterior world XY position toward the Lucky 38 Tower on the New Vegas Strip.
+pub fn compute_lucky38_bearing_deg(cam_x: f32, cam_y: f32) -> f32 {
+    let dx = LUCKY38_WORLD_XY[0] - cam_x;
+    let dy = LUCKY38_WORLD_XY[1] - cam_y;
+    if dx * dx + dy * dy < 1.0 {
+        return 30.0;
+    }
+    dx.atan2(dy).to_degrees().rem_euclid(360.0)
+}
+
+/// Build the static exterior **Mojave Distant Skyline** mesh (1 opaque indexed draw call,
+/// guaranteed `< 2,500` triangles): 360° dual-ridge desert mountains smoothly blended into
+/// the Mojave horizon fog across dawn/day/sunset/night, plus the iconic **New Vegas Strip
+/// & glowing Lucky 38 Casino Tower** silhouette at `lucky38_bearing_deg` (~NNE from Goodsprings).
+pub fn build_mojave_skyline_mesh(
+    env: &MojaveEnvironment,
+    lucky38_bearing_deg: f32,
+) -> (Vec<Vertex>, Vec<u32>) {
+    let mut verts: Vec<Vertex> = Vec::with_capacity(1400);
+    let mut indices: Vec<u32> = Vec::with_capacity(4800);
+
+    // `world_opaque` scales `u_unlit` RGB by `1.45`, so divide non-emissive skyline colors by `1.45`
+    // for exact 1:1 color matching against the sky dome and terrain horizon fog!
+    let to_u8 = |c: [f32; 3]| -> [u8; 4] {
+        [
+            ((c[0] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((c[1] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((c[2] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ]
+    };
+    let to_u8_alpha = |c: [f32; 3], a: u8| -> [u8; 4] {
+        [
+            ((c[0] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((c[1] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((c[2] / 1.45).clamp(0.0, 1.0) * 255.0).round() as u8,
+            a,
+        ]
+    };
+    // Emissive neon lights keep full HDR `1.45x` brightness so Lucky 38 beacons glow vividly!
+    let to_u8_emissive = |c: [f32; 3]| -> [u8; 4] {
+        [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ]
+    };
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let u = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * u,
+            a[1] + (b[1] - a[1]) * u,
+            a[2] + (b[2] - a[2]) * u,
+        ]
+    };
+    let mk_vert = |pos: Vec3, col: [u8; 4]| -> Vertex {
+        Vertex {
+            pos: pos.to_array(),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            color: col,
+        }
+    };
+    let push_quad = |verts: &mut Vec<Vertex>,
+                     indices: &mut Vec<u32>,
+                     p0: Vec3,
+                     p1: Vec3,
+                     p2: Vec3,
+                     p3: Vec3,
+                     c0: [u8; 4],
+                     c1: [u8; 4],
+                     c2: [u8; 4],
+                     c3: [u8; 4]| {
+        let base = verts.len() as u32;
+        verts.push(mk_vert(p0, c0));
+        verts.push(mk_vert(p1, c1));
+        verts.push(mk_vert(p2, c2));
+        verts.push(mk_vert(p3, c3));
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    let horiz_pt = |bearing_deg: f32, elev_deg: f32, r: f32| -> Vec3 {
+        let b = bearing_deg.to_radians();
+        let e = elev_deg.to_radians();
+        Vec3::new(b.sin() * r, b.cos() * r, e.tan() * r)
+    };
+
+    let angle_diff = |a: f32, b: f32| -> f32 {
+        let mut d = (a - b + 180.0).rem_euclid(360.0) - 180.0;
+        if d <= -180.0 {
+            d += 360.0;
+        }
+        d
+    };
+
+    let sunset_warmth =
+        (1.0 - (env.sun_dir.z * 2.8).abs()).clamp(0.0, 1.0) * (1.0 - env.night_factor * 0.65);
+    let neon_glow = (env.night_factor * 0.95 + sunset_warmth * 0.78).clamp(0.18, 1.0);
+    let sun_az_deg = env.sun_dir.x.atan2(env.sun_dir.y).to_degrees().rem_euclid(360.0);
+
+    // Horizon palette smoothly driven by `env.fog_color`, `env.sky_horizon`, and `env.ground_color`
+    let floor_col = lerp3(env.ground_color, env.fog_color, 0.35);
+    let far_base_col = lerp3(env.sky_horizon, env.fog_color, 0.55);
+    let far_ridge_tint = if env.night_factor > 0.5 {
+        [0.08, 0.09, 0.17]
+    } else {
+        lerp3([0.38, 0.23, 0.27], [0.46, 0.34, 0.28], 1.0 - sunset_warmth)
+    };
+    let far_peak_base = lerp3(far_ridge_tint, env.sky_horizon, 0.36);
+
+    let near_base_col = lerp3(env.ground_color, env.fog_color, 0.28);
+    let near_ridge_tint = if env.night_factor > 0.5 {
+        [0.05, 0.06, 0.12]
+    } else {
+        lerp3([0.24, 0.14, 0.16], [0.36, 0.24, 0.18], 1.0 - sunset_warmth)
+    };
+    let near_peak_base = lerp3(near_ridge_tint, env.fog_color, 0.18);
+
+    // 1. Outer Far Mojave Mountain Ring + Lower Desert Floor Skirt (144 segs -> 576 tris)
+    let segs: usize = 144;
+    let r_far = 14000.0f32;
+    let far_ring_start = verts.len() as u32;
+    for i in 0..=segs {
+        let deg = (i as f32 / segs as f32) * 360.0;
+        let rad = deg.to_radians();
+        let d_strip = angle_diff(deg, lucky38_bearing_deg).abs();
+        let valley_dip = 1.0 - 0.72 * (-(d_strip * d_strip) / (2.0 * 11.5 * 11.5)).exp();
+        let ridge1 = 1.0 - (rad * 4.0 + 0.5).sin().abs();
+        let ridge2 = 1.0 - (rad * 11.0 - 0.9).cos().abs();
+        let h_raw = 3.2
+            + 2.6 * ridge1
+            + 1.7 * (rad * 2.0 + 0.4).sin()
+            + 1.25 * ridge2
+            + 0.72 * (rad * 19.0 - 0.3).cos()
+            + 0.36 * (rad * 33.0 + 1.4).sin();
+        let peak_elev = (h_raw.max(1.5) * valley_dip).clamp(1.0, 9.8);
+
+        let sun_align = (angle_diff(deg, sun_az_deg).to_radians().cos() * 0.5 + 0.5).powf(2.0);
+        let rim = lerp3(
+            far_peak_base,
+            env.sun_color,
+            (0.28 * sunset_warmth + 0.08) * sun_align,
+        );
+
+        verts.push(mk_vert(horiz_pt(deg, -22.0, r_far), to_u8(floor_col)));
+        verts.push(mk_vert(horiz_pt(deg, -0.4, r_far), to_u8(far_base_col)));
+        verts.push(mk_vert(horiz_pt(deg, peak_elev, r_far), to_u8(rim)));
+    }
+    for i in 0..segs {
+        let a = far_ring_start + (i as u32) * 3;
+        let b = a + 3;
+        indices.extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
+        indices.extend_from_slice(&[a + 1, b + 1, b + 2, a + 1, b + 2, a + 2]);
+    }
+
+    // 2. Soft Feathered New Vegas Strip Neon Horizon Glow (smooth alpha=0 rim -> ZERO hard arc!)
+    {
+        let r_glow = 13200.0f32;
+        let glow_a = ((0.30 + 0.42 * neon_glow) * 255.0).clamp(0.0, 195.0) as u8;
+        let glow_rgb = [1.0, 0.76, 0.34];
+        let c_idx = verts.len() as u32;
+        verts.push(mk_vert(
+            horiz_pt(lucky38_bearing_deg, 1.0, r_glow),
+            to_u8_alpha(glow_rgb, glow_a),
+        ));
+        let fan_segs = 20usize;
+        for k in 0..=fan_segs {
+            let frac = (k as f32 / fan_segs as f32) * std::f32::consts::PI;
+            let ang_off = frac.cos() * 14.5;
+            let elev = -0.6 + frac.sin() * (5.2 + 2.8 * neon_glow);
+            verts.push(mk_vert(
+                horiz_pt(lucky38_bearing_deg + ang_off, elev, r_glow),
+                to_u8_alpha([1.0, 0.62, 0.26], 0),
+            ));
+        }
+        for k in 0..fan_segs {
+            indices.extend_from_slice(&[c_idx, c_idx + 1 + k as u32, c_idx + 2 + k as u32]);
+        }
+    }
+
+    // 3. Inner Near Mojave Foothill Mesas (112 segs -> 224 tris, craggy desert mesas opening for the Strip)
+    let near_segs: usize = 112;
+    let r_near = 12400.0f32;
+    let near_ring_start = verts.len() as u32;
+    for i in 0..=near_segs {
+        let deg = (i as f32 / near_segs as f32) * 360.0;
+        let rad = deg.to_radians();
+        let d_strip = angle_diff(deg, lucky38_bearing_deg).abs();
+        let valley_open = 1.0 - 0.86 * (-(d_strip * d_strip) / (2.0 * 9.8 * 9.8)).exp();
+        let mesa = 1.0 - (rad * 6.0 - 0.4).sin().abs();
+        let h_raw = 2.0
+            + 1.45 * mesa
+            + 0.95 * (rad * 3.0 + 1.8).sin()
+            + 0.55 * (rad * 15.0 + 0.9).sin()
+            + 0.28 * (rad * 27.0 - 1.2).cos();
+        let elev = (h_raw.max(0.6) * valley_open).clamp(0.15, 5.4);
+
+        let sun_align = (angle_diff(deg, sun_az_deg).to_radians().cos() * 0.5 + 0.5).powf(2.0);
+        let peak_col = lerp3(near_peak_base, env.sun_color, 0.14 * sunset_warmth * sun_align);
+
+        verts.push(mk_vert(horiz_pt(deg, -2.5, r_near), to_u8(near_base_col)));
+        verts.push(mk_vert(horiz_pt(deg, elev, r_near), to_u8(peak_col)));
+    }
+    for i in 0..near_segs {
+        let a = near_ring_start + (i as u32) * 2;
+        let b = a + 2;
+        indices.extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
+    }
+
+    // 4. Flanking New Vegas Strip Casino Skyline Silhouettes + Neon Window Bands
+    let r_strip = 11800.0f32;
+    let tower_dark = if env.night_factor > 0.5 {
+        [0.09, 0.08, 0.14]
+    } else {
+        lerp3([0.24, 0.17, 0.21], env.fog_color, 0.30)
+    };
+    let tower_lit = lerp3(tower_dark, [0.55, 0.38, 0.30], 0.35 * sunset_warmth);
+    let neon_gold = to_u8_emissive(lerp3([0.85, 0.70, 0.40], [1.0, 0.88, 0.44], neon_glow));
+    let neon_amber = to_u8_emissive(lerp3([0.88, 0.56, 0.26], [1.0, 0.66, 0.22], neon_glow));
+    let neon_teal = to_u8_emissive(lerp3([0.48, 0.75, 0.78], [0.30, 0.94, 0.90], neon_glow));
+    let beacon_red = to_u8_emissive([1.0, 0.24, 0.16]);
+
+    let mut add_tower_band = |bearing: f32,
+                              r: f32,
+                              e0: f32,
+                              e1: f32,
+                              hw0: f32,
+                              hw1: f32,
+                              c_bot: [u8; 4],
+                              c_top: [u8; 4]| {
+        push_quad(
+            &mut verts,
+            &mut indices,
+            horiz_pt(bearing - hw0, e0, r),
+            horiz_pt(bearing + hw0, e0, r),
+            horiz_pt(bearing + hw1, e1, r),
+            horiz_pt(bearing - hw1, e1, r),
+            c_bot,
+            c_bot,
+            c_top,
+            c_top,
+        );
+    };
+
+    let strip_buildings: [(f32, f32, f32, [u8; 4]); 6] = [
+        (-5.2, 0.62, 3.0, neon_amber), // Ultra-Luxe wing
+        (-3.6, 0.75, 4.3, neon_gold),  // Ultra-Luxe main tower
+        (-2.0, 0.58, 3.8, neon_amber), // Gomorrah West
+        (2.1, 0.82, 4.7, neon_teal),   // The Tops wide neon marquee tower
+        (3.8, 0.62, 3.6, neon_gold),   // Vault 21 / High Roller
+        (5.3, 0.54, 2.7, neon_amber),  // Freeside edge tower
+    ];
+    let c_tbase = to_u8(lerp3(tower_dark, near_base_col, 0.35));
+    let c_ttop = to_u8(tower_lit);
+    for (off, hw, h_deg, accent) in strip_buildings {
+        let b = lucky38_bearing_deg + off;
+        add_tower_band(b, r_strip, -0.3, h_deg, hw, hw * 0.92, c_tbase, c_ttop);
+        let band_h = 0.26;
+        add_tower_band(
+            b,
+            r_strip - 20.0,
+            h_deg * 0.76,
+            h_deg * 0.76 + band_h,
+            hw * 0.82,
+            hw * 0.82,
+            accent,
+            accent,
+        );
+        add_tower_band(
+            b,
+            r_strip - 20.0,
+            h_deg * 0.48,
+            h_deg * 0.48 + band_h * 0.8,
+            hw * 0.76,
+            hw * 0.76,
+            neon_gold,
+            neon_gold,
+        );
+    }
+
+    // 5. THE ICONIC LUCKY 38 CASINO TOWER (dead-center at `lucky38_bearing_deg`)
+    let r_l38 = 11500.0f32;
+    let b0 = lucky38_bearing_deg;
+    let c_l38_bot = to_u8(lerp3(tower_dark, near_base_col, 0.22));
+    let c_l38_mid = to_u8(lerp3(tower_dark, [0.46, 0.34, 0.32], 0.40));
+    let c_l38_rim = to_u8(lerp3(
+        [0.38, 0.30, 0.32],
+        env.sun_color,
+        0.28 * sunset_warmth + 0.10,
+    ));
+
+    // Base podium & flared concrete shaft
+    add_tower_band(b0, r_l38, -0.35, 1.8, 1.05, 0.62, c_l38_bot, c_l38_mid);
+    add_tower_band(b0, r_l38, 1.8, 6.7, 0.56, 0.36, c_l38_mid, c_l38_rim);
+    // Glowing vertical elevator/neon spine up the Lucky 38 shaft
+    add_tower_band(b0, r_l38 - 18.0, 1.4, 6.5, 0.09, 0.07, neon_amber, neon_gold);
+    // Cantilevered lower under-bowl of the Lucky 38 flying-saucer deck
+    add_tower_band(b0, r_l38 - 8.0, 6.7, 7.35, 0.44, 1.45, c_l38_mid, c_l38_rim);
+    // Iconic glowing 360° golden saucer cocktail-lounge window band
+    add_tower_band(b0, r_l38 - 22.0, 7.35, 7.82, 1.48, 1.50, neon_gold, neon_gold);
+    // Upper saucer cap & penthouse rotunda
+    add_tower_band(b0, r_l38 - 8.0, 7.82, 8.35, 1.44, 0.72, c_l38_rim, c_l38_mid);
+    add_tower_band(b0, r_l38 - 8.0, 8.35, 9.25, 0.66, 0.54, c_l38_mid, c_l38_rim);
+    // Penthouse warm amber crown windows
+    add_tower_band(b0, r_l38 - 22.0, 8.55, 8.92, 0.56, 0.52, neon_amber, neon_gold);
+    // Slender broadcast antenna spire rising high into the Mojave sunset sky
+    add_tower_band(b0, r_l38 - 8.0, 9.25, 11.45, 0.16, 0.04, c_l38_rim, neon_gold);
+    // Glowing warm crimson-amber aviation beacon diamond at the spire tip
+    add_tower_band(b0, r_l38 - 26.0, 11.35, 11.68, 0.14, 0.24, beacon_red, neon_gold);
+    add_tower_band(b0, r_l38 - 26.0, 11.68, 12.00, 0.24, 0.04, neon_gold, beacon_red);
+
+    (verts, indices)
+}
+
+/// Pure CPU geometry builder for the single-draw-call `draw_world_vfx` pass
+/// (thin golden-amber tracers, impact sparks, crimson blood hit bursts, flying dynamite & explosions).
+pub fn build_world_vfx_vertices(
+    cam_pos: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    vfx: &WorldVfxFrame,
+) -> Vec<Vertex> {
+    let mut verts: Vec<Vertex> = Vec::with_capacity(512);
+    let push_grad_quad = |verts: &mut Vec<Vertex>,
+                          p0: Vec3,
+                          p1: Vec3,
+                          p2: Vec3,
+                          p3: Vec3,
+                          c_start: [u8; 4],
+                          c_end: [u8; 4]| {
+        let v = |p: Vec3, c: [u8; 4]| Vertex {
+            pos: p.to_array(),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            color: c,
+        };
+        verts.extend_from_slice(&[
+            v(p0, c_start),
+            v(p1, c_start),
+            v(p2, c_end),
+            v(p0, c_start),
+            v(p2, c_end),
+            v(p3, c_end),
+        ]);
+    };
+    let push_octa = |verts: &mut Vec<Vertex>, center: Vec3, r: f32, col: [u8; 4]| {
+        let top = center.add(Vec3::new(0.0, 0.0, r));
+        let bot = center.add(Vec3::new(0.0, 0.0, -r));
+        let ring = [
+            center.add(Vec3::new(r, 0.0, 0.0)),
+            center.add(Vec3::new(0.0, r, 0.0)),
+            center.add(Vec3::new(-r, 0.0, 0.0)),
+            center.add(Vec3::new(0.0, -r, 0.0)),
+        ];
+        let mk = |p: Vec3| Vertex {
+            pos: p.to_array(),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            color: col,
+        };
+        for k in 0..4 {
+            let a = ring[k];
+            let b = ring[(k + 1) % 4];
+            verts.extend_from_slice(&[mk(top), mk(a), mk(b)]);
+            verts.extend_from_slice(&[mk(bot), mk(b), mk(a)]);
+        }
+    };
+    let push_radial_glow = |verts: &mut Vec<Vertex>,
+                            center: Vec3,
+                            radius: f32,
+                            segs: usize,
+                            center_col: [u8; 4],
+                            edge_col: [u8; 4],
+                            right: Vec3,
+                            up: Vec3| {
+        let vc = Vertex {
+            pos: center.to_array(),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            color: center_col,
+        };
+        for k in 0..segs {
+            let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            let p0 = center
+                .add(right.scale(a0.cos() * radius))
+                .add(up.scale(a0.sin() * radius));
+            let p1 = center
+                .add(right.scale(a1.cos() * radius))
+                .add(up.scale(a1.sin() * radius));
+            let v0 = Vertex {
+                pos: p0.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: edge_col,
+            };
+            let v1 = Vertex {
+                pos: p1.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: edge_col,
+            };
+            verts.extend_from_slice(&[vc, v0, v1]);
+        }
+    };
+
+    // 1. Crisp thin golden-amber gunfire tracers (width ~2.5u) + compact muzzle flash
+    for tr in &vfx.tracers {
+        let a_f = tr.alpha.clamp(0.0, 1.0);
+        let a = (a_f * 245.0) as u8;
+        if a < 4 {
+            continue;
+        }
+        let dir = tr.end.sub(tr.start);
+        let len = dir.length();
+        if len < 1.0 {
+            continue;
+        }
+        let fwd = dir.scale(1.0 / len);
+        let to_cam = cam_pos.sub(tr.start.add(tr.end).scale(0.5)).normalize_or_z();
+        let side = fwd.cross(to_cam).normalize_or_z();
+
+        let r_col = (tr.color[0].clamp(0.0, 1.0) * 255.0) as u8;
+        let g_col = (tr.color[1].clamp(0.0, 1.0) * 220.0) as u8;
+        let b_col = (tr.color[2].clamp(0.0, 1.0) * 140.0) as u8;
+
+        // Tapered leading bullet streak (eliminates giant thick white bars)
+        let bolt_start = if len > 180.0 {
+            let tail_frac = (1.0 - a_f) * 0.45;
+            tr.start.add(fwd.scale(len * tail_frac))
+        } else {
+            tr.start
+        };
+        let half_w = 1.25;
+        let tail_col = [r_col, g_col, b_col, (a as f32 * 0.16) as u8];
+        let head_col = [r_col, g_col, b_col, (a as f32 * 0.90) as u8];
+        push_grad_quad(
+            &mut verts,
+            bolt_start.sub(side.scale(half_w * 0.65)),
+            bolt_start.add(side.scale(half_w * 0.65)),
+            tr.end.add(side.scale(half_w)),
+            tr.end.sub(side.scale(half_w)),
+            tail_col,
+            head_col,
+        );
+        // Razor-thin hot golden-white core (~1.0u wide)
+        let c_hw = 0.50;
+        let core_tail = [255, 224, 125, (a as f32 * 0.22) as u8];
+        let core_head = [255, 248, 205, a];
+        push_grad_quad(
+            &mut verts,
+            bolt_start.sub(side.scale(c_hw * 0.55)),
+            bolt_start.add(side.scale(c_hw * 0.55)),
+            tr.end.add(side.scale(c_hw)),
+            tr.end.sub(side.scale(c_hw)),
+            core_tail,
+            core_head,
+        );
+        // Compact feathered radial muzzle flash at origin (only for distant/mid-range gun barrels)
+        let cam_to_muzzle = tr.start.sub(cam_pos).length();
+        if a_f > 0.30 && cam_to_muzzle > 55.0 {
+            let mr = 9.0 * a_f;
+            let ma = (a_f * 205.0) as u8;
+            push_radial_glow(
+                &mut verts,
+                tr.start,
+                mr,
+                10,
+                [255, 205, 85, ma],
+                [255, 110, 18, 0],
+                cam_right,
+                cam_up,
+            );
+            push_radial_glow(
+                &mut verts,
+                tr.start,
+                mr * 0.40,
+                8,
+                [255, 248, 215, ma],
+                [255, 190, 58, 0],
+                cam_right,
+                cam_up,
+            );
+        }
+    }
+
+    // 2. Impact sparks (wall/ground/bottle ricochet) & crimson blood hit bursts
+    for imp in &vfx.impacts {
+        let a = imp.alpha.clamp(0.0, 1.0);
+        if a < 0.02 {
+            continue;
+        }
+        let p = imp.progress.clamp(0.0, 1.0);
+        match imp.kind {
+            ImpactKind::Spark => {
+                let core_r = (9.5 + p * 8.0) * (1.0 - p * 0.45);
+                push_radial_glow(
+                    &mut verts,
+                    imp.pos,
+                    core_r,
+                    10,
+                    [255, 242, 165, (a * 245.0) as u8],
+                    [255, 125, 22, 0],
+                    cam_right,
+                    cam_up,
+                );
+                let bias = imp
+                    .normal
+                    .normalize_or_z()
+                    .scale(0.55)
+                    .add(Vec3::new(0.0, 0.0, 0.30));
+                for sk in 0..8usize {
+                    let ang = (sk as f32 / 8.0) * std::f32::consts::TAU + 0.37;
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    let dir_v = cam_right
+                        .scale(ca)
+                        .add(cam_up.scale(sa))
+                        .add(bias)
+                        .normalize_or_z();
+                    let perp_v = dir_v
+                        .cross(cam_pos.sub(imp.pos).normalize_or_z())
+                        .normalize_or_z();
+                    let inner_d = 3.0 + p * (10.0 + (sk % 3) as f32 * 5.0);
+                    let outer_d = inner_d + (14.0 + (sk % 4) as f32 * 5.5) * (1.0 - p * 0.35);
+                    let p_in = imp.pos.add(dir_v.scale(inner_d));
+                    let p_out = imp.pos.add(dir_v.scale(outer_d));
+                    let hw = 1.35 * (1.0 - p * 0.35);
+                    let c_hot = [255, 232, 118, (a * 245.0) as u8];
+                    let c_tip = [255, 112, 18, 0];
+                    let mk = |pt: Vec3, col: [u8; 4]| Vertex {
+                        pos: pt.to_array(),
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [0.5, 0.5],
+                        color: col,
+                    };
+                    verts.extend_from_slice(&[
+                        mk(p_in.sub(perp_v.scale(hw)), c_hot),
+                        mk(p_in.add(perp_v.scale(hw)), c_hot),
+                        mk(p_out, c_tip),
+                    ]);
+                }
+            }
+            ImpactKind::Blood => {
+                let base_r = 14.0 + p * 22.0;
+                let puff_offsets = [
+                    Vec3::ZERO,
+                    cam_right.scale(base_r * 0.46).add(cam_up.scale(base_r * 0.28)),
+                    cam_right.scale(-base_r * 0.42).add(cam_up.scale(-base_r * 0.18)),
+                ];
+                for (pi, off) in puff_offsets.iter().enumerate() {
+                    let r = base_r * if pi == 0 { 1.10 } else { 0.82 };
+                    let ca = (a * if pi == 0 { 242.0 } else { 205.0 }) as u8;
+                    push_radial_glow(
+                        &mut verts,
+                        imp.pos.add(*off),
+                        r,
+                        10,
+                        [188, 16, 16, ca],
+                        [112, 6, 6, 0],
+                        cam_right,
+                        cam_up,
+                    );
+                }
+                for dk in 0..8usize {
+                    let ang = (dk as f32 / 8.0) * std::f32::consts::TAU + 0.51;
+                    let spread = 15.0 + p * (26.0 + (dk % 3) as f32 * 9.0);
+                    let drop_pos = imp
+                        .pos
+                        .add(cam_right.scale(ang.cos() * spread))
+                        .add(cam_up.scale(ang.sin() * spread * 0.85 - p * p * 12.0));
+                    let dr = (4.0 + (dk % 2) as f32 * 1.4) * (1.0 - p * 0.35);
+                    push_radial_glow(
+                        &mut verts,
+                        drop_pos,
+                        dr,
+                        6,
+                        [165, 12, 12, (a * 245.0) as u8],
+                        [98, 5, 5, 0],
+                        cam_right,
+                        cam_up,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Flying dynamite sticks + glowing fuse sparks
+    for d in &vfx.dynamites {
+        push_octa(&mut verts, d.pos, 7.0, [220, 48, 30, 245]);
+        let spark_r = 12.0 + (d.fuse_frac * 24.0).sin().abs() * 7.0;
+        push_radial_glow(
+            &mut verts,
+            d.pos.add(Vec3::new(0.0, 0.0, 9.0)),
+            spark_r,
+            10,
+            [255, 245, 165, 245],
+            [255, 130, 25, 0],
+            cam_right,
+            cam_up,
+        );
+    }
+
+    // 4. Expanding 3D Dynamite fireballs (feathered radial flame clouds + hot core + flying embers + shockwave ring)
+    for exp in &vfx.explosions {
+        let a = exp.alpha.clamp(0.0, 1.0);
+        if a < 0.02 {
+            continue;
+        }
+        let r_outer = (exp.radius * 0.72).max(38.0);
+        let r_mid = r_outer * 0.68;
+        let r_core = r_outer * 0.40;
+        let center = exp.pos.add(Vec3::new(0.0, 0.0, r_outer * 0.34));
+
+        let ring_r = exp.radius * (0.48 + 0.55 * exp.progress.clamp(0.0, 1.0));
+        let ring_w = 28.0;
+        let segs = 16usize;
+        for k in 0..segs {
+            let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            let in_r = (ring_r - ring_w).max(8.0);
+            let p0 = exp.pos.add(Vec3::new(a0.cos() * in_r, a0.sin() * in_r, 6.0));
+            let p1 = exp.pos.add(Vec3::new(a0.cos() * ring_r, a0.sin() * ring_r, 6.0));
+            let p2 = exp.pos.add(Vec3::new(a1.cos() * ring_r, a1.sin() * ring_r, 6.0));
+            let p3 = exp.pos.add(Vec3::new(a1.cos() * in_r, a1.sin() * in_r, 6.0));
+            let mk = |pt: Vec3, col: [u8; 4]| Vertex {
+                pos: pt.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: col,
+            };
+            let c_in = [255, 130, 28, (a * 145.0) as u8];
+            let c_out = [220, 55, 10, 0];
+            verts.extend_from_slice(&[
+                mk(p0, c_in),
+                mk(p1, c_out),
+                mk(p2, c_out),
+                mk(p0, c_in),
+                mk(p2, c_out),
+                mk(p3, c_in),
+            ]);
+        }
+
+        push_radial_glow(
+            &mut verts,
+            center,
+            r_outer * 1.38,
+            18,
+            [255, 72, 12, (a * 165.0) as u8],
+            [190, 22, 0, 0],
+            cam_right,
+            cam_up,
+        );
+        let lobes = [
+            (Vec3::new(0.0, 0.0, r_core * 0.65), r_mid * 0.95, [255, 118, 18, (a * 195.0) as u8]),
+            (cam_right.scale(r_core * 0.72).add(Vec3::new(0.0, 0.0, r_core * 0.18)), r_mid * 0.85, [255, 102, 15, (a * 185.0) as u8]),
+            (cam_right.scale(-r_core * 0.68).add(Vec3::new(0.0, 0.0, r_core * 0.25)), r_mid * 0.88, [255, 110, 18, (a * 185.0) as u8]),
+            (cam_right.scale(r_core * 0.35).add(Vec3::new(0.0, 0.0, -r_core * 0.35)), r_mid * 0.78, [255, 148, 28, (a * 190.0) as u8]),
+            (cam_right.scale(-r_core * 0.38).add(Vec3::new(0.0, 0.0, -r_core * 0.28)), r_mid * 0.76, [255, 142, 24, (a * 190.0) as u8]),
+        ];
+        for (off, rad, c_col) in lobes {
+            push_radial_glow(
+                &mut verts,
+                center.add(off),
+                rad,
+                14,
+                c_col,
+                [230, 40, 4, 0],
+                cam_right,
+                cam_up,
+            );
+        }
+        push_radial_glow(
+            &mut verts,
+            center,
+            r_core * 1.15,
+            14,
+            [255, 252, 220, (a * 245.0) as u8],
+            [255, 185, 42, 0],
+            cam_right,
+            cam_up,
+        );
+        for sk in 0..12usize {
+            let ang = (sk as f32 / 12.0) * std::f32::consts::TAU + 0.23;
+            let ca = ang.cos();
+            let sa = ang.sin();
+            let dir_v = cam_right.scale(ca).add(cam_up.scale(sa * 0.88 + 0.22));
+            let perp_v = cam_right.scale(-sa).add(cam_up.scale(ca));
+            let inner_d = r_core * (0.75 + (sk % 3) as f32 * 0.25);
+            let outer_d = r_outer * (1.15 + (sk % 4) as f32 * 0.18);
+            let p_in = center.add(dir_v.scale(inner_d));
+            let p_out = center.add(dir_v.scale(outer_d));
+            let hw = 2.6;
+            let mk = |pt: Vec3, col: [u8; 4]| Vertex {
+                pos: pt.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: col,
+            };
+            let c_hot = [255, 235, 125, (a * 225.0) as u8];
+            let c_tip = [255, 85, 15, 0];
+            verts.extend_from_slice(&[
+                mk(p_in.sub(perp_v.scale(hw)), c_hot),
+                mk(p_in.add(perp_v.scale(hw)), c_hot),
+                mk(p_out, c_tip),
+            ]);
+        }
+    }
+
+    verts
 }
 
 pub struct RenderParams<'a> {
@@ -552,6 +1287,10 @@ pub struct Renderer {
     empty_vao: GLuint,
     vfx_vao: GLuint,
     vfx_vbo: GLuint,
+    skyline_vao: GLuint,
+    skyline_vbo: GLuint,
+    skyline_ebo: GLuint,
+    skyline_cache: std::cell::Cell<(GLsizei, f32, f32)>,
     white_tex: GLuint,
     missing_tex: GLuint,
     textures: HashMap<String, CachedTexture>,
@@ -584,6 +1323,9 @@ impl Renderer {
         let mut empty_vao = 0;
         let mut vfx_vao = 0;
         let mut vfx_vbo = 0;
+        let mut skyline_vao = 0;
+        let mut skyline_vbo = 0;
+        let mut skyline_ebo = 0;
         unsafe {
             (gl.GenVertexArrays)(1, &mut empty_vao);
             (gl.GenVertexArrays)(1, &mut vfx_vao);
@@ -591,6 +1333,20 @@ impl Renderer {
             (gl.BindVertexArray)(vfx_vao);
             (gl.BindBuffer)(GL_ARRAY_BUFFER, vfx_vbo);
             let stride = size_of::<Vertex>() as GLsizei;
+            (gl.EnableVertexAttribArray)(0);
+            (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, 0 as *const c_void);
+            (gl.EnableVertexAttribArray)(1);
+            (gl.VertexAttribPointer)(1, 3, GL_FLOAT, GL_FALSE, stride, 12 as *const c_void);
+            (gl.EnableVertexAttribArray)(2);
+            (gl.VertexAttribPointer)(2, 2, GL_FLOAT, GL_FALSE, stride, 24 as *const c_void);
+            (gl.EnableVertexAttribArray)(3);
+            (gl.VertexAttribPointer)(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, 32 as *const c_void);
+            (gl.GenVertexArrays)(1, &mut skyline_vao);
+            (gl.GenBuffers)(1, &mut skyline_vbo);
+            (gl.GenBuffers)(1, &mut skyline_ebo);
+            (gl.BindVertexArray)(skyline_vao);
+            (gl.BindBuffer)(GL_ARRAY_BUFFER, skyline_vbo);
+            (gl.BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, skyline_ebo);
             (gl.EnableVertexAttribArray)(0);
             (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, 0 as *const c_void);
             (gl.EnableVertexAttribArray)(1);
@@ -623,6 +1379,10 @@ impl Renderer {
             empty_vao,
             vfx_vao,
             vfx_vbo,
+            skyline_vao,
+            skyline_vbo,
+            skyline_ebo,
+            skyline_cache: std::cell::Cell::new((0, -100.0, -1000.0)),
             white_tex,
             missing_tex,
             textures: HashMap::new(),
@@ -1973,9 +2733,10 @@ impl Renderer {
             }
             (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-            // Sky pass for exteriors.
+            // Sky pass + Mojave Distant Skyline (Lucky 38 Tower & mountain silhouettes) for exteriors.
             if !self.lighting.is_interior {
                 self.draw_sky(camera, aspect, &env);
+                self.draw_mojave_skyline(camera, aspect, params.hour, &env, &mut stats);
             }
 
             // Bind opaque shader (ZERO `discard` -> keeps Mali-G31 hardware Early-Z active!)
@@ -2225,272 +2986,14 @@ impl Renderer {
         vfx: &WorldVfxFrame,
         stats: &mut FrameStats,
     ) {
-        if vfx.tracers.is_empty() && vfx.dynamites.is_empty() && vfx.explosions.is_empty() {
+        if vfx.tracers.is_empty()
+            && vfx.dynamites.is_empty()
+            && vfx.explosions.is_empty()
+            && vfx.impacts.is_empty()
+        {
             return;
         }
-        let mut verts: Vec<Vertex> = Vec::with_capacity(512);
-        let push_quad = |verts: &mut Vec<Vertex>, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, col: [u8; 4]| {
-            let v = |p: Vec3| Vertex {
-                pos: p.to_array(),
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.5, 0.5],
-                color: col,
-            };
-            verts.extend_from_slice(&[v(p0), v(p1), v(p2), v(p0), v(p2), v(p3)]);
-        };
-        let push_octa = |verts: &mut Vec<Vertex>, center: Vec3, r: f32, col: [u8; 4]| {
-            let top = center.add(Vec3::new(0.0, 0.0, r));
-            let bot = center.add(Vec3::new(0.0, 0.0, -r));
-            let ring = [
-                center.add(Vec3::new(r, 0.0, 0.0)),
-                center.add(Vec3::new(0.0, r, 0.0)),
-                center.add(Vec3::new(-r, 0.0, 0.0)),
-                center.add(Vec3::new(0.0, -r, 0.0)),
-            ];
-            let mk = |p: Vec3| Vertex {
-                pos: p.to_array(),
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.5, 0.5],
-                color: col,
-            };
-            for k in 0..4 {
-                let a = ring[k];
-                let b = ring[(k + 1) % 4];
-                verts.extend_from_slice(&[mk(top), mk(a), mk(b)]);
-                verts.extend_from_slice(&[mk(bot), mk(b), mk(a)]);
-            }
-        };
-
-        let push_radial_glow = |verts: &mut Vec<Vertex>,
-                                center: Vec3,
-                                radius: f32,
-                                segs: usize,
-                                center_col: [u8; 4],
-                                edge_col: [u8; 4],
-                                right: Vec3,
-                                up: Vec3| {
-            let vc = Vertex {
-                pos: center.to_array(),
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.5, 0.5],
-                color: center_col,
-            };
-            for k in 0..segs {
-                let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
-                let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                let p0 = center
-                    .add(right.scale(a0.cos() * radius))
-                    .add(up.scale(a0.sin() * radius));
-                let p1 = center
-                    .add(right.scale(a1.cos() * radius))
-                    .add(up.scale(a1.sin() * radius));
-                let v0 = Vertex {
-                    pos: p0.to_array(),
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 0.5],
-                    color: edge_col,
-                };
-                let v1 = Vertex {
-                    pos: p1.to_array(),
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 0.5],
-                    color: edge_col,
-                };
-                verts.extend_from_slice(&[vc, v0, v1]);
-            }
-        };
-
-        let cam_right = camera.right();
-        let cam_up = camera.up();
-
-        // 1. Gunfire glowing tracers + feathered radial muzzle flash bursts
-        for tr in &vfx.tracers {
-            let a = (tr.alpha.clamp(0.0, 1.0) * 255.0) as u8;
-            if a < 4 {
-                continue;
-            }
-            let dir = tr.end.sub(tr.start);
-            let len = dir.length();
-            if len < 1.0 {
-                continue;
-            }
-            let fwd = dir.scale(1.0 / len);
-            let to_cam = camera.pos.sub(tr.start.add(tr.end).scale(0.5)).normalize_or_z();
-            let side = fwd.cross(to_cam).normalize_or_z();
-            let half_w = 2.4;
-            let col = [
-                (tr.color[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (tr.color[1].clamp(0.0, 1.0) * 255.0) as u8,
-                (tr.color[2].clamp(0.0, 1.0) * 255.0) as u8,
-                a,
-            ];
-            let s0 = tr.start.sub(side.scale(half_w));
-            let s1 = tr.start.add(side.scale(half_w));
-            let e1 = tr.end.add(side.scale(half_w * 0.55));
-            let e0 = tr.end.sub(side.scale(half_w * 0.55));
-            push_quad(&mut verts, s0, s1, e1, e0, col);
-            // Bright core streak
-            let core_col = [255, 250, 210, a];
-            let c_hw = 1.0;
-            push_quad(
-                &mut verts,
-                tr.start.sub(side.scale(c_hw)),
-                tr.start.add(side.scale(c_hw)),
-                tr.end.add(side.scale(c_hw * 0.45)),
-                tr.end.sub(side.scale(c_hw * 0.45)),
-                core_col,
-            );
-            // Feathered round muzzle flash glow + star spikes (zero hard square edges!)
-            let mr = 18.0 * tr.alpha.clamp(0.25, 1.0);
-            push_radial_glow(
-                &mut verts,
-                tr.start,
-                mr,
-                10,
-                [255, 235, 150, a],
-                [255, 140, 35, 0],
-                cam_right,
-                cam_up,
-            );
-            push_radial_glow(
-                &mut verts,
-                tr.start,
-                mr * 0.48,
-                8,
-                [255, 255, 235, a],
-                [255, 210, 90, 0],
-                cam_right,
-                cam_up,
-            );
-        }
-
-        // 2. Flying dynamite sticks + glowing fuse sparks
-        for d in &vfx.dynamites {
-            push_octa(&mut verts, d.pos, 7.0, [220, 48, 30, 245]);
-            let spark_r = 12.0 + (d.fuse_frac * 24.0).sin().abs() * 7.0;
-            push_radial_glow(
-                &mut verts,
-                d.pos.add(Vec3::new(0.0, 0.0, 9.0)),
-                spark_r,
-                10,
-                [255, 245, 165, 245],
-                [255, 130, 25, 0],
-                cam_right,
-                cam_up,
-            );
-        }
-
-        // 3. Expanding 3D Dynamite fireballs (feathered radial flame clouds + hot core + flying embers + shockwave ring)
-        for exp in &vfx.explosions {
-            let a = exp.alpha.clamp(0.0, 1.0);
-            if a < 0.02 {
-                continue;
-            }
-            let r_outer = (exp.radius * 0.72).max(38.0);
-            let r_mid = r_outer * 0.68;
-            let r_core = r_outer * 0.40;
-            let center = exp.pos.add(Vec3::new(0.0, 0.0, r_outer * 0.34));
-
-            // Ground blast shockwave ring (feathered alpha ring)
-            let ring_r = exp.radius * (0.48 + 0.55 * exp.progress.clamp(0.0, 1.0));
-            let ring_w = 28.0;
-            let segs = 16usize;
-            for k in 0..segs {
-                let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
-                let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                let in_r = (ring_r - ring_w).max(8.0);
-                let p0 = exp.pos.add(Vec3::new(a0.cos() * in_r, a0.sin() * in_r, 6.0));
-                let p1 = exp.pos.add(Vec3::new(a0.cos() * ring_r, a0.sin() * ring_r, 6.0));
-                let p2 = exp.pos.add(Vec3::new(a1.cos() * ring_r, a1.sin() * ring_r, 6.0));
-                let p3 = exp.pos.add(Vec3::new(a1.cos() * in_r, a1.sin() * in_r, 6.0));
-                let mk = |p: Vec3, col: [u8; 4]| Vertex {
-                    pos: p.to_array(),
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 0.5],
-                    color: col,
-                };
-                let c_in = [255, 130, 28, (a * 145.0) as u8];
-                let c_out = [220, 55, 10, 0];
-                verts.extend_from_slice(&[
-                    mk(p0, c_in),
-                    mk(p1, c_out),
-                    mk(p2, c_out),
-                    mk(p0, c_in),
-                    mk(p2, c_out),
-                    mk(p3, c_in),
-                ]);
-            }
-
-            // Outer fiery red-orange radial heat halo (smoothly fades to alpha=0 — zero square edges!)
-            push_radial_glow(
-                &mut verts,
-                center,
-                r_outer * 1.38,
-                18,
-                [255, 72, 12, (a * 165.0) as u8],
-                [190, 22, 0, 0],
-                cam_right,
-                cam_up,
-            );
-            // Billowing flame lobes offset around core for organic fireball silhouette
-            let lobes = [
-                (Vec3::new(0.0, 0.0, r_core * 0.65), r_mid * 0.95, [255, 118, 18, (a * 195.0) as u8]),
-                (cam_right.scale(r_core * 0.72).add(Vec3::new(0.0, 0.0, r_core * 0.18)), r_mid * 0.85, [255, 102, 15, (a * 185.0) as u8]),
-                (cam_right.scale(-r_core * 0.68).add(Vec3::new(0.0, 0.0, r_core * 0.25)), r_mid * 0.88, [255, 110, 18, (a * 185.0) as u8]),
-                (cam_right.scale(r_core * 0.35).add(Vec3::new(0.0, 0.0, -r_core * 0.35)), r_mid * 0.78, [255, 148, 28, (a * 190.0) as u8]),
-                (cam_right.scale(-r_core * 0.38).add(Vec3::new(0.0, 0.0, -r_core * 0.28)), r_mid * 0.76, [255, 142, 24, (a * 190.0) as u8]),
-            ];
-            for (off, rad, c_col) in lobes {
-                push_radial_glow(
-                    &mut verts,
-                    center.add(off),
-                    rad,
-                    14,
-                    c_col,
-                    [230, 40, 4, 0],
-                    cam_right,
-                    cam_up,
-                );
-            }
-            // Blazing golden-white central flash core
-            push_radial_glow(
-                &mut verts,
-                center,
-                r_core * 1.15,
-                14,
-                [255, 252, 220, (a * 245.0) as u8],
-                [255, 185, 42, 0],
-                cam_right,
-                cam_up,
-            );
-            // 12 outward flying fiery spark streaks!
-            for sk in 0..12usize {
-                let ang = (sk as f32 / 12.0) * std::f32::consts::TAU + 0.23;
-                let ca = ang.cos();
-                let sa = ang.sin();
-                let dir_v = cam_right.scale(ca).add(cam_up.scale(sa * 0.88 + 0.22));
-                let perp_v = cam_right.scale(-sa).add(cam_up.scale(ca));
-                let inner_d = r_core * (0.75 + (sk % 3) as f32 * 0.25);
-                let outer_d = r_outer * (1.15 + (sk % 4) as f32 * 0.18);
-                let p_in = center.add(dir_v.scale(inner_d));
-                let p_out = center.add(dir_v.scale(outer_d));
-                let hw = 2.6;
-                let mk = |p: Vec3, col: [u8; 4]| Vertex {
-                    pos: p.to_array(),
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 0.5],
-                    color: col,
-                };
-                let c_hot = [255, 235, 125, (a * 225.0) as u8];
-                let c_tip = [255, 85, 15, 0];
-                verts.extend_from_slice(&[
-                    mk(p_in.sub(perp_v.scale(hw)), c_hot),
-                    mk(p_in.add(perp_v.scale(hw)), c_hot),
-                    mk(p_out, c_tip),
-                ]);
-            }
-        }
-
+        let verts = build_world_vfx_vertices(camera.pos, camera.right(), camera.up(), vfx);
         if verts.is_empty() {
             return;
         }
@@ -2506,7 +3009,7 @@ impl Renderer {
         (self.gl.Uniform1f)(self.world_alpha.u_unlit, 1.0);
         (self.gl.Disable)(GL_CULL_FACE);
         (self.gl.Enable)(GL_BLEND);
-        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE);
+        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         (self.gl.DepthMask)(GL_FALSE);
         (self.gl.BindTexture)(GL_TEXTURE_2D, self.white_tex);
 
@@ -2657,7 +3160,8 @@ impl Renderer {
         (self.gl.Disable)(GL_DEPTH_TEST);
         (self.gl.DepthMask)(GL_FALSE);
         (self.gl.Disable)(GL_CULL_FACE);
-        (self.gl.Disable)(GL_BLEND);
+        (self.gl.Enable)(GL_BLEND);
+        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
         (self.gl.UseProgram)(self.sky_prog.program);
         (self.gl.Uniform3f)(self.sky_prog.u_cam_forward, fwd.x, fwd.y, fwd.z);
@@ -2706,6 +3210,86 @@ impl Renderer {
         (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
         (self.gl.DepthMask)(GL_TRUE);
         (self.gl.Enable)(GL_DEPTH_TEST);
+    }
+
+    unsafe fn draw_mojave_skyline(
+        &self,
+        camera: &Camera,
+        aspect: f32,
+        hour: f32,
+        env: &MojaveEnvironment,
+        stats: &mut FrameStats,
+    ) {
+        let bearing = compute_lucky38_bearing_deg(camera.pos.x, camera.pos.y);
+        let hour_norm = hour.rem_euclid(24.0);
+        let (mut index_count, cached_hour, cached_bearing) = self.skyline_cache.get();
+        let needs_rebuild = index_count == 0
+            || (hour_norm - cached_hour).abs() > 0.03
+            || (bearing - cached_bearing).abs() > 0.5;
+        if needs_rebuild {
+            let (verts, indices) = build_mojave_skyline_mesh(env, bearing);
+            index_count = indices.len() as GLsizei;
+            self.skyline_cache.set((index_count, hour_norm, bearing));
+            (self.gl.BindVertexArray)(self.skyline_vao);
+            (self.gl.BindBuffer)(GL_ARRAY_BUFFER, self.skyline_vbo);
+            (self.gl.BufferData)(
+                GL_ARRAY_BUFFER,
+                (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
+                verts.as_ptr() as *const c_void,
+                GL_STATIC_DRAW,
+            );
+            (self.gl.BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, self.skyline_ebo);
+            (self.gl.BufferData)(
+                GL_ELEMENT_ARRAY_BUFFER,
+                (indices.len() * size_of::<u32>()) as GLsizeiptr,
+                indices.as_ptr() as *const c_void,
+                GL_STATIC_DRAW,
+            );
+            (self.gl.BindVertexArray)(0);
+        }
+        if index_count <= 0 {
+            return;
+        }
+
+        let sky_view = Mat4::look_at(Vec3::ZERO, camera.forward(), Vec3::Z);
+        let sky_proj = Mat4::perspective(camera.fov_y_deg.to_radians(), aspect, 50.0, 25000.0);
+        let sky_vp = sky_proj.mul(&sky_view);
+
+        (self.gl.Disable)(GL_DEPTH_TEST);
+        (self.gl.DepthMask)(GL_FALSE);
+        (self.gl.Disable)(GL_CULL_FACE);
+        (self.gl.Enable)(GL_BLEND);
+        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        (self.gl.UseProgram)(self.world_opaque.program);
+        (self.gl.UniformMatrix4fv)(self.world_opaque.u_view_proj, 1, GL_FALSE, sky_vp.c.as_ptr());
+        (self.gl.UniformMatrix4fv)(
+            self.world_opaque.u_model,
+            1,
+            GL_FALSE,
+            Mat4::IDENTITY.c.as_ptr(),
+        );
+        (self.gl.Uniform3f)(self.world_opaque.u_cam_pos, 0.0, 0.0, 0.0);
+        (self.gl.Uniform2f)(self.world_opaque.u_fog_range, 1.0e9, 2.0e9);
+        (self.gl.Uniform1f)(self.world_opaque.u_unlit, 1.0);
+        (self.gl.Uniform1i)(self.world_opaque.u_tex, 0);
+        (self.gl.ActiveTexture)(GL_TEXTURE0);
+        (self.gl.BindTexture)(GL_TEXTURE_2D, self.white_tex);
+
+        (self.gl.BindVertexArray)(self.skyline_vao);
+        (self.gl.DrawElements)(
+            GL_TRIANGLES,
+            index_count,
+            GL_UNSIGNED_INT,
+            std::ptr::null(),
+        );
+        (self.gl.BindVertexArray)(0);
+
+        (self.gl.Disable)(GL_BLEND);
+        (self.gl.DepthMask)(GL_TRUE);
+        (self.gl.Enable)(GL_DEPTH_TEST);
+        stats.draw_calls += 1;
+        stats.triangles += (index_count as usize) / 3;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2952,6 +3536,9 @@ impl Drop for Renderer {
             (self.gl.DeleteTextures)(1, &self.missing_tex);
             (self.gl.DeleteBuffers)(1, &self.vfx_vbo);
             (self.gl.DeleteVertexArrays)(1, &self.vfx_vao);
+            (self.gl.DeleteBuffers)(1, &self.skyline_vbo);
+            (self.gl.DeleteBuffers)(1, &self.skyline_ebo);
+            (self.gl.DeleteVertexArrays)(1, &self.skyline_vao);
             (self.gl.DeleteVertexArrays)(1, &self.empty_vao);
             (self.gl.DeleteProgram)(self.world_opaque.program);
             (self.gl.DeleteProgram)(self.world_alpha.program);
@@ -3230,5 +3817,79 @@ mod tests {
             assert!(off[0] >= 0.0 && off[1] >= 0.0);
             assert!(off[0] + sc[0] <= 1.001 && off[1] + sc[1] <= 1.001);
         }
+    }
+
+    #[test]
+    fn mojave_skyline_lucky38_bearing_and_triangle_budget() {
+        let gs_bearing = compute_lucky38_bearing_deg(-71680.0, 2048.0);
+        assert!(
+            (20.0..=45.0).contains(&gs_bearing),
+            "Lucky 38 bearing from Goodsprings should be NNE (~30 deg), got {gs_bearing}"
+        );
+        let cem_bearing = compute_lucky38_bearing_deg(-63000.0, 14000.0);
+        assert!(
+            (20.0..=45.0).contains(&cem_bearing),
+            "Lucky 38 bearing from Cemetery should be NNE, got {cem_bearing}"
+        );
+
+        for hour in [6.0f32, 12.5, 18.8, 23.0] {
+            let env = MojaveEnvironment::from_hour(hour);
+            let (verts, indices) = build_mojave_skyline_mesh(&env, gs_bearing);
+            let tris = indices.len() / 3;
+            assert!(
+                tris > 400 && tris < 2500,
+                "skyline tris={tris} must fit <2500 budget"
+            );
+            assert!(
+                verts.iter().all(|v| v.pos.iter().all(|c| c.is_finite())),
+                "all skyline vertices must be finite at hour {hour}"
+            );
+            assert!(
+                indices.iter().all(|&i| (i as usize) < verts.len()),
+                "all skyline indices must be in bounds"
+            );
+        }
+    }
+
+    #[test]
+    fn world_vfx_emits_thin_tracers_sparks_and_blood_in_single_batch() {
+        let vfx = WorldVfxFrame {
+            tracers: vec![TracerVfx {
+                start: Vec3::new(0.0, 0.0, 60.0),
+                end: Vec3::new(0.0, 420.0, 62.0),
+                color: [1.0, 0.85, 0.4],
+                alpha: 0.9,
+            }],
+            dynamites: Vec::new(),
+            explosions: Vec::new(),
+            impacts: vec![
+                ImpactVfx {
+                    pos: Vec3::new(15.0, 320.0, 58.0),
+                    normal: Vec3::new(0.0, -1.0, 0.1),
+                    kind: ImpactKind::Spark,
+                    progress: 0.25,
+                    alpha: 0.85,
+                },
+                ImpactVfx {
+                    pos: Vec3::new(-18.0, 260.0, 74.0),
+                    normal: Vec3::new(0.0, -1.0, 0.0),
+                    kind: ImpactKind::Blood,
+                    progress: 0.35,
+                    alpha: 0.9,
+                },
+            ],
+        };
+        let verts = build_world_vfx_vertices(Vec3::ZERO, Vec3::X, Vec3::Z, &vfx);
+        assert_eq!(verts.len() % 3, 0);
+        assert!(
+            verts.len() >= 180,
+            "expected tracer + spark + blood verts, got {}",
+            verts.len()
+        );
+        assert!(verts.iter().all(|v| v.pos.iter().all(|c| c.is_finite())));
+        assert!(
+            verts.iter().any(|v| v.color[0] > 120 && v.color[1] < 30 && v.color[2] < 30),
+            "blood burst must emit rich crimson vertices"
+        );
     }
 }

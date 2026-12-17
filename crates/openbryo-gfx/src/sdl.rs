@@ -115,6 +115,24 @@ pub const SCANCODE_LSHIFT: usize = 225;
 pub const SCANCODE_RCTRL: usize = 228;
 pub const SCANCODE_RSHIFT: usize = 229;
 
+/// Map an SDL2 USB-HID scancode + shift flag to a printable ASCII character for custom name entry
+/// without requiring any extra SDL2 `dlsym` symbols on ARM64 Linux.
+pub fn scancode_to_ascii(scancode: usize, shift: bool) -> Option<char> {
+    match scancode {
+        4..=29 => {
+            let base = if shift { b'A' } else { b'a' };
+            Some((base + (scancode as u8 - 4)) as char)
+        }
+        30..=38 => Some((b'1' + (scancode as u8 - 30)) as char),
+        39 => Some('0'),
+        44 => Some(' '),
+        45 => Some(if shift { '_' } else { '-' }),
+        52 => Some('\''),
+        55 => Some('.'),
+        _ => None,
+    }
+}
+
 // GameController axes & buttons
 pub const CONTROLLER_AXIS_LEFTX: c_int = 0;
 pub const CONTROLLER_AXIS_LEFTY: c_int = 1;

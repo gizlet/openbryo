@@ -108,6 +108,8 @@ pub struct PipBoyQuestRow {
 #[derive(Clone, Debug)]
 pub struct PipBoyUiState {
     pub tab: PipBoyTab,
+    pub courier_name: String,
+    pub traits: Vec<u8>,
     pub hp: f32,
     pub max_hp: f32,
     pub ap: f32,
@@ -136,7 +138,7 @@ pub struct PipBoyUiState {
 
 #[derive(Clone, Debug)]
 pub struct CharGenUiState {
-    /// `0` = S.P.E.C.I.A.L. allocation (40 pts), `1` = 3 Tag Skills.
+    /// `0` = S.P.E.C.I.A.L. allocation (40 pts), `1` = 3 Tag Skills, `2` = Courier Name & 2 Traits.
     pub step: u8,
     pub special: [u8; 7],
     pub points_remaining: i32,
@@ -144,6 +146,12 @@ pub struct CharGenUiState {
     pub tag_skills: [bool; 13],
     pub skill_values: [u8; 13],
     pub skill_selected: usize,
+    pub courier_name: String,
+    pub name_preset_idx: usize,
+    pub custom_name_editing: bool,
+    pub traits: [bool; 6],
+    /// `0` = Courier Name row, `1..=6` = 6 classic FNV Traits.
+    pub step3_selected: usize,
     pub max_hp_preview: f32,
     pub max_ap_preview: f32,
     pub carry_weight_preview: f32,
@@ -351,6 +359,8 @@ pub struct SaveSlotUiRow {
     pub slot_label: String,
     pub occupied: bool,
     pub writable: bool,
+    pub courier_name: String,
+    pub traits: Vec<u8>,
     pub location_name: String,
     pub quest_title: String,
     pub level: u32,
@@ -554,6 +564,10 @@ pub struct HudState {
     pub enemy_bar: Option<EnemyBarState>,
     pub hitmarker: Option<HitMarkerState>,
     pub damage_flash: f32,
+    /// Fullscreen cross-fade alpha (`0.0` = clear, `1.0` = black) for scene transitions & clinic wake-up.
+    pub scene_fade_alpha: f32,
+    /// When true, renders the Doc Mitchell clinic wake-up warm vignette & opening eyelids effect.
+    pub scene_fade_warm: bool,
     pub toast: Option<String>,
     pub overlay: UiOverlay,
 }
@@ -584,6 +598,8 @@ impl Default for HudState {
             enemy_bar: None,
             hitmarker: None,
             damage_flash: 0.0,
+            scene_fade_alpha: 0.0,
+            scene_fade_warm: false,
             toast: None,
             overlay: UiOverlay::None,
         }
@@ -983,6 +999,25 @@ impl HudRenderer {
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
                     UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
+                }
+
+                // 6. Smooth scene transition / clinic wake-up fade overlay (same single HUD draw call!)
+                if state.scene_fade_alpha > 0.005 {
+                    let a = state.scene_fade_alpha.clamp(0.0, 1.0);
+                    if state.scene_fade_warm {
+                        // Warm sepia-black wake-up vignette + slowly parting eyelids
+                        let veil_a = (a * 238.0) as u8;
+                        cv.rect(0.0, 0.0, w, h, [14, 10, 6, veil_a]);
+                        let lid_h = (h * 0.44 * a * a).min(h * 0.48);
+                        if lid_h > 1.0 {
+                            let lid_a = (a.sqrt() * 255.0).min(255.0) as u8;
+                            cv.rect(0.0, 0.0, w, lid_h, [4, 3, 2, lid_a]);
+                            cv.rect(0.0, h - lid_h, w, lid_h, [4, 3, 2, lid_a]);
+                        }
+                    } else {
+                        let fade_a = (a * 255.0) as u8;
+                        cv.rect(0.0, 0.0, w, h, [0, 0, 0, fade_a]);
+                    }
                 }
 
                 cv.verts
@@ -1534,6 +1569,7 @@ fn draw_dialogue_overlay(
 /// Vit-o-matic Vigor Tester (`UiOverlay::CharGen`):
 /// Step 1: Allocate 40 S.P.E.C.I.A.L. points with live HP/AP/Carry Weight/Skills preview.
 /// Step 2: Select 3 Tag Skills (+15 each) from all 13 FNV skills.
+/// Step 3: Choose Courier Name (presets + custom typing) & up to 2 classic FNV Traits.
 fn draw_chargen_overlay(
     cv: &mut HudCanvas<'_>,
     w: f32,
@@ -1548,41 +1584,51 @@ fn draw_chargen_overlay(
     let pad = 12.0 * s;
 
     let pw = (w - 20.0 * s).min(616.0 * s);
-    let ph = (h - 20.0 * s).min(368.0 * s);
+    let ph = (h - 20.0 * s).min(384.0 * s);
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
     cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
 
     // Header
     let hdr_y = py + 8.0 * s;
-    let title = if cg.step == 0 {
-        lang.pick(
-            "VIT-O-MATIC VIGOR TESTER  [1/2 S.P.E.C.I.A.L.]",
-            "活力测试机 · [第 1/2 步: S.P.E.C.I.A.L. 属性]",
-        )
-    } else {
-        lang.pick(
-            "VIT-O-MATIC VIGOR TESTER  [2/2 TAG SKILLS]",
-            "活力测试机 · [第 2/2 步: 专长技能 (+15)]",
-        )
+    let title = match cg.step {
+        0 => lang.pick(
+            "VIT-O-MATIC VIGOR TESTER  [1/3 S.P.E.C.I.A.L.]",
+            "活力测试机 · [第 1/3 步: S.P.E.C.I.A.L. 属性]",
+        ),
+        1 => lang.pick(
+            "VIT-O-MATIC VIGOR TESTER  [2/3 TAG SKILLS]",
+            "活力测试机 · [第 2/3 步: 专长技能 (+15)]",
+        ),
+        _ => lang.pick(
+            "DOC MITCHELL CHART  [3/3 NAME & TRAITS]",
+            "米切尔医生病历 · [第 3/3 步: 信使姓名与特质]",
+        ),
     };
-    let right_badge = if cg.step == 0 {
-        match lang {
+    let traits_count = cg.traits.iter().filter(|&&b| b).count();
+    let right_badge = match cg.step {
+        0 => match lang {
             UiLang::En => format!("POINTS LEFT: {}", cg.points_remaining),
             UiLang::Zh => format!("剩余点数: {}", cg.points_remaining),
+        },
+        1 => {
+            let tagged = cg.tag_skills.iter().filter(|&&b| b).count();
+            match lang {
+                UiLang::En => format!("TAGGED: {tagged}/3"),
+                UiLang::Zh => format!("已选专长: {tagged}/3"),
+            }
         }
-    } else {
-        let tagged = cg.tag_skills.iter().filter(|&&b| b).count();
-        match lang {
-            UiLang::En => format!("TAGGED: {tagged}/3"),
-            UiLang::Zh => format!("已选专长: {tagged}/3"),
-        }
+        _ => match lang {
+            UiLang::En => format!("TRAITS: {traits_count}/2"),
+            UiLang::Zh => format!("已选特质: {traits_count}/2"),
+        },
     };
     let rw = cv.measure(&right_badge, s);
     let tclip = cv.truncate(title, s, (pw - pad * 2.0 - rw - 10.0 * s).max(80.0 * s));
     cv.text_shadow(px + pad, hdr_y, s, &tclip, COL_AMBER_BRIGHT, COL_SHADOW);
     let bcol = if (cg.step == 0 && cg.points_remaining == 0)
         || (cg.step == 1 && cg.tag_skills.iter().filter(|&&b| b).count() == 3)
+        || (cg.step >= 2 && traits_count > 0)
     {
         COL_GREEN_TEXT
     } else {
@@ -1679,7 +1725,7 @@ fn draw_chargen_overlay(
                 cv.text_shadow(sx, sy, s, &cv.truncate(&sline, s, half_rw), COL_AMBER, COL_SHADOW);
             }
         }
-    } else {
+    } else if cg.step == 1 {
         // Step 2: All 13 FNV Skills in 2 neat columns (7 left + 6 right) -> ZERO clipping at 640x480!
         let gap = 12.0 * s;
         let col_w = ((pw - pad * 2.0 - gap) * 0.5).floor();
@@ -1725,12 +1771,167 @@ fn draw_chargen_overlay(
         let tagged_count = cg.tag_skills.iter().filter(|&&b| b).count();
         let ready = tagged_count == 3;
         let c_txt = if ready {
-            lang.pick("[X/Enter] CONFIRM & START!", "[X/Enter] 确认建角并生效!")
+            lang.pick("[X/Enter] NEXT: NAME & TRAITS ->", "[X/Enter] 下一步: 姓名与特质 ->")
         } else {
             lang.pick("Pick 3 Tag Skills (+15 each)", "请选择 3 项专长技能 (每项 +15)")
         };
         let c_col = if ready { COL_GREEN_TEXT } else { COL_AMBER_DIM };
         cv.text_shadow(right_x + 2.0 * s, confirm_y + 2.0 * s, s, &cv.truncate(c_txt, s, col_w), c_col, COL_SHADOW);
+    } else {
+        // Step 3: Courier Name selector (presets + custom typing) & up to 2 classic FNV Traits!
+        let left_w = ((pw - pad * 3.0) * 0.51).floor();
+        let right_x = px + pad * 2.0 + left_w;
+        let right_w = (px + pw - pad - right_x).max(110.0 * s);
+        cv.rect(
+            right_x - 6.0 * s,
+            content_top,
+            (1.0 * s).max(1.0),
+            footer_y - content_top - 8.0 * s,
+            COL_AMBER_DIM,
+        );
+
+        let avail_h = (footer_y - content_top - 22.0 * s).max(130.0 * s);
+        let row_h = (avail_h / 7.5).clamp(th + 5.0 * s, 32.0 * s);
+
+        // Row 0: Courier Name row
+        let name_y = content_top + 4.0 * s;
+        let name_sel = cg.step3_selected == 0;
+        let disp_name = if cg.custom_name_editing {
+            format!("{}_", cg.courier_name)
+        } else {
+            cg.courier_name.clone()
+        };
+        let name_label = match lang {
+            UiLang::En => format!("NAME: < {} >", disp_name),
+            UiLang::Zh => format!("信使姓名: < {} >", disp_name),
+        };
+        let nclip = cv.truncate(&name_label, s, left_w - 4.0 * s);
+        if name_sel {
+            cv.rect(px + pad - 3.0 * s, name_y - 1.5 * s, left_w + 4.0 * s, row_h + 2.0 * s, COL_AMBER);
+            cv.text(px + pad + 1.0 * s, name_y + 3.0 * s, s, &nclip, COL_DARK_TEXT);
+        } else {
+            cv.panel(px + pad - 3.0 * s, name_y - 1.5 * s, left_w + 4.0 * s, row_h + 2.0 * s, 1.0 * s, [24, 18, 10, 175], COL_AMBER_DIM);
+            cv.text_shadow(px + pad + 1.0 * s, name_y + 3.0 * s, s, &nclip, COL_AMBER_BRIGHT, COL_SHADOW);
+        }
+
+        // Section divider between Name row and the 6 Traits
+        let traits_top = name_y + row_h + 8.0 * s;
+        cv.rect(px + pad - 2.0 * s, traits_top - 4.0 * s, left_w + 2.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+        for tid in 0..6u8 {
+            let ry = traits_top + (tid as f32) * row_h;
+            let is_sel = cg.step3_selected == (tid as usize + 1);
+            let picked = cg.traits[tid as usize];
+            let mark = if picked { "[*]" } else { "[ ]" };
+            let tname = lang.trait_name(tid);
+            let badge = if picked {
+                lang.pick("ACTIVE", "已选")
+            } else {
+                ""
+            };
+            let bw = if badge.is_empty() { 0.0 } else { cv.measure(badge, s) + 6.0 * s };
+            let lbl = format!("{mark} {tname}");
+            let lclip = cv.truncate(&lbl, s, (left_w - bw - 6.0 * s).max(60.0 * s));
+
+            if is_sel {
+                cv.rect(px + pad - 3.0 * s, ry - 1.5 * s, left_w + 4.0 * s, row_h - 3.0 * s, COL_AMBER);
+                cv.text(px + pad + 1.0 * s, ry + 2.0 * s, s, &lclip, COL_DARK_TEXT);
+                if !badge.is_empty() {
+                    cv.text(px + pad + left_w - bw + 2.0 * s, ry + 2.0 * s, s, badge, COL_DARK_TEXT);
+                }
+            } else {
+                let col = if picked { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+                cv.text_shadow(px + pad + 1.0 * s, ry + 2.0 * s, s, &lclip, col, COL_SHADOW);
+                if !badge.is_empty() {
+                    cv.text_shadow(px + pad + left_w - bw + 2.0 * s, ry + 2.0 * s, s, badge, COL_GREEN_TEXT, COL_SHADOW);
+                }
+            }
+        }
+
+        // Right column: Selected Name / Trait details + Active Traits summary + Confirm prompt
+        let mut ry = content_top + 4.0 * s;
+        if cg.step3_selected == 0 {
+            cv.text_shadow(right_x, ry, s, lang.pick("COURIER RECORD", "信使医疗档案"), COL_AMBER_BRIGHT, COL_SHADOW);
+            ry += line_h + 2.0 * s;
+            let mode_txt = if cg.custom_name_editing {
+                lang.pick("MODE: CUSTOM (TYPE ON KEYBOARD)", "模式: 自定义（直接键盘输入）")
+            } else {
+                lang.pick("MODE: PRESET (< LEFT / RIGHT >)", "模式: 经典预设（方向左右切换）")
+            };
+            cv.text_shadow(right_x, ry, s, &cv.truncate(mode_txt, s, right_w), COL_GREEN_TEXT, COL_SHADOW);
+            ry += line_h + 3.0 * s;
+            let hint = lang.pick(
+                "Presets: Courier Six, Mojave Ranger, Vegas Ghost, or Custom. Press Left/Right to switch, or type letters directly.",
+                "可选预设：六号信使、莫哈韦游侠、维加斯幽灵，或选择自定义后直接用键盘输入名字。",
+            );
+            for line in cv.wrap(hint, s, right_w).into_iter().take(4) {
+                cv.text_shadow(right_x, ry, s, &line, COL_AMBER, COL_SHADOW);
+                ry += line_h;
+            }
+        } else {
+            let tid = (cg.step3_selected - 1).min(5) as u8;
+            let picked = cg.traits[tid as usize];
+            let hdr = format!(
+                "{}  {}",
+                lang.trait_name(tid),
+                if picked {
+                    lang.pick("[SELECTED]", "[已启用]")
+                } else {
+                    lang.pick("[OPTIONAL]", "[可选]")
+                }
+            );
+            let hcol = if picked { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+            cv.text_shadow(right_x, ry, s, &cv.truncate(&hdr, s, right_w), hcol, COL_SHADOW);
+            ry += line_h + 2.0 * s;
+            for line in cv.wrap(lang.trait_desc(tid), s, right_w).into_iter().take(5) {
+                cv.text_shadow(right_x, ry, s, &line, COL_AMBER, COL_SHADOW);
+                ry += line_h;
+            }
+        }
+
+        // Active Traits & Confirm summary block in lower right
+        let summary_y = (ry + 6.0 * s).max(content_top + 116.0 * s);
+        if summary_y + line_h * 3.0 < footer_y - 12.0 * s {
+            let mut sy = summary_y;
+            cv.rect(right_x, sy, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+            sy += 6.0 * s;
+            cv.text_shadow(
+                right_x,
+                sy,
+                s,
+                lang.pick("ACTIVE TRAITS (UP TO 2)", "已选特质与效果 (最多 2 项)"),
+                COL_GREEN_TEXT,
+                COL_SHADOW,
+            );
+            sy += line_h + 2.0 * s;
+            let mut shown = 0usize;
+            for tid in 0..6u8 {
+                if cg.traits[tid as usize] && sy + th < footer_y - 34.0 * s {
+                    let tline = format!("* {}: {}", lang.trait_name(tid), lang.trait_short_effect(tid));
+                    cv.text_shadow(right_x, sy, s, &cv.truncate(&tline, s, right_w), COL_AMBER_BRIGHT, COL_SHADOW);
+                    sy += line_h + 1.0 * s;
+                    shown += 1;
+                }
+            }
+            if shown == 0 && sy + th < footer_y - 34.0 * s {
+                cv.text_shadow(
+                    right_x,
+                    sy,
+                    s,
+                    lang.pick("None selected (standard Courier)", "未选择特质（标准莫哈韦信使）"),
+                    COL_AMBER_DIM,
+                    COL_SHADOW,
+                );
+            }
+        }
+
+        // Bottom-right highlighted confirm callout
+        let confirm_y = footer_y - th - 26.0 * s;
+        if confirm_y > content_top + 96.0 * s {
+            let c_txt = lang.pick("[Enter/X] CONFIRM & BEGIN!", "[Enter/X] 确认档案并开始冒险!");
+            cv.panel(right_x - 2.0 * s, confirm_y - 2.0 * s, right_w + 2.0 * s, th + 8.0 * s, 1.0 * s, [18, 38, 18, 220], COL_GREEN);
+            cv.text_shadow(right_x + 4.0 * s, confirm_y + 2.0 * s, s, &cv.truncate(c_txt, s, right_w - 8.0 * s), COL_GREEN_TEXT, COL_SHADOW);
+        }
     }
 
     // Status message just above footer line
@@ -1740,16 +1941,19 @@ fn draw_chargen_overlay(
         cv.text_shadow(px + pad, st_y, s, &sclip, COL_GREEN_TEXT, COL_SHADOW);
     }
 
-    let foot = if cg.step == 0 {
-        lang.pick(
+    let foot = match cg.step {
+        0 => lang.pick(
             "[UP/DN] Stat  [L/R] Adjust  [A/Enter] Next: Tag Skills  [B/Esc] Close",
             "[上下] 选属性  [左右] 增减点数  [A/Enter] 下一步: 专长  [B/Esc] 关闭",
-        )
-    } else {
-        lang.pick(
-            "[UP/DN/L/R] Skill  [A/Space] Toggle Tag  [X/Enter] Confirm  [B] Back",
-            "[方向键] 选技能  [A/Space] 勾选专长  [X/Enter] 确认完成  [B] 上一步",
-        )
+        ),
+        1 => lang.pick(
+            "[UP/DN/L/R] Skill  [A/Space] Toggle Tag  [X/Enter] Next: Traits  [B] Back",
+            "[方向键] 选技能  [A/空格] 勾选专长  [X/Enter] 下一步: 特质  [B] 上一步",
+        ),
+        _ => lang.pick(
+            "[UP/DN] Row  [L/R] Name Preset  [A/Space] Toggle Trait  [Enter] Confirm  [B] Back",
+            "[上下] 选择  [左右] 切换姓名  [A/空格] 勾选特质  [Enter] 确认建角  [B] 上一步",
+        ),
     };
     let fclip = cv.truncate(foot, s, pw - pad * 2.0);
     cv.text_shadow(px + pad, footer_y, s, &fclip, COL_AMBER_DIM, COL_SHADOW);
@@ -1974,7 +2178,12 @@ fn draw_pipboy_overlay(
             cv.rect(right_x - 6.0 * s, content_top, (1.0 * s).max(1.0), footer_y - content_top - 8.0 * s, COL_AMBER_DIM);
 
             let mut y = content_top + 4.0 * s;
-            cv.text_shadow(px + pad_x, y, s, lang.pick("COURIER STATUS", "信使状态"), COL_AMBER_BRIGHT, COL_SHADOW);
+            let courier_hdr = if pb.courier_name.is_empty() {
+                lang.pick("COURIER STATUS", "信使状态").to_string()
+            } else {
+                format!("{}: {}", lang.pick("COURIER", "信使"), pb.courier_name)
+            };
+            cv.text_shadow(px + pad_x, y, s, &cv.truncate(&courier_hdr, s, left_w), COL_AMBER_BRIGHT, COL_SHADOW);
             y += line_h + 2.0 * s;
 
             let hp_line = format!("{}: {:.0} / {:.0}", lang.pick("HP", "生命"), pb.hp.ceil(), pb.max_hp);
@@ -2049,11 +2258,17 @@ fn draw_pipboy_overlay(
                         cv.text_shadow(sx, r_y, s, &cv.truncate(&sline, s, half_rw), scol, COL_SHADOW);
                     }
                 }
-                let perk_y = sy + 3.0 * line_h + 2.0 * s;
-                if !pb.perks.is_empty() && perk_y + th < footer_y - 5.0 * s {
+                let mut extra_y = sy + 3.0 * line_h + 2.0 * s;
+                if !pb.traits.is_empty() && extra_y + th < footer_y - 5.0 * s {
+                    let tnames: Vec<&str> = pb.traits.iter().map(|&id| lang.trait_name(id)).collect();
+                    let tline = format!("{}: {}", lang.pick("Traits", "特质"), tnames.join(", "));
+                    cv.text_shadow(right_x, extra_y, s, &cv.truncate(&tline, s, right_w), COL_GREEN_TEXT, COL_SHADOW);
+                    extra_y += line_h;
+                }
+                if !pb.perks.is_empty() && extra_y + th < footer_y - 5.0 * s {
                     let pnames: Vec<&str> = pb.perks.iter().map(|&id| lang.perk_name(id)).collect();
                     let pline = format!("{}: {}", lang.pick("Perks", "特长"), pnames.join(", "));
-                    cv.text_shadow(right_x, perk_y, s, &cv.truncate(&pline, s, right_w), COL_AMBER_BRIGHT, COL_SHADOW);
+                    cv.text_shadow(right_x, extra_y, s, &cv.truncate(&pline, s, right_w), COL_AMBER_BRIGHT, COL_SHADOW);
                 }
             }
         }
@@ -3729,6 +3944,18 @@ fn draw_saveload_overlay(
         y += 4.0 * s;
 
         if sel.occupied {
+            if !sel.courier_name.is_empty() {
+                let cname = format!("{}: {}", lang.pick("COURIER", "信使"), sel.courier_name);
+                cv.text_shadow(rx, y, s, &cv.truncate(&cname, s, rw), COL_GREEN_TEXT, COL_SHADOW);
+                y += line_h;
+                if !sel.traits.is_empty() {
+                    let tnames: Vec<&str> = sel.traits.iter().map(|&id| lang.trait_name(id)).collect();
+                    let tline = format!("{}: {}", lang.pick("TRAITS", "特质"), tnames.join(", "));
+                    cv.text_shadow(rx, y, s, &cv.truncate(&tline, s, rw), COL_AMBER, COL_SHADOW);
+                    y += line_h;
+                }
+                y += 2.0 * s;
+            }
             cv.text_shadow(rx, y, s, lang.pick("LOCATION", "位置"), COL_AMBER_DIM, COL_SHADOW);
             y += line_h;
             for l in cv.wrap(&sel.location_name, s, rw).into_iter().take(2) {
@@ -4256,6 +4483,8 @@ mod tests {
                 slot_label: "AUTOSAVE".into(),
                 occupied: true,
                 writable: false,
+                courier_name: "Courier Six".into(),
+                traits: vec![0, 1],
                 location_name: "Goodsprings".into(),
                 quest_title: "Back in the Saddle".into(),
                 level: 2,
