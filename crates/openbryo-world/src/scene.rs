@@ -9,7 +9,7 @@ use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
 use openbryo_formats::{FormatError, Result};
 
-use crate::actors::{build_actor_instances, ActorInstance};
+use crate::actors::{build_actor_instances, ActorInstance, ActorRaidRole};
 use crate::physics::{SpatialCollider, PLAYER_STAND_EYE};
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::{AlphaMode, MeshBatch, Vertex};
@@ -178,6 +178,49 @@ impl ActivatorInstance {
             || low.contains("vit-o-matic")
             || low.contains("vitomatic")
     }
+
+    pub fn is_campfire(&self) -> bool {
+        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
+        low.contains("campfire")
+    }
+
+    /// Returns the `FalloutNV.esm` `ALCH` EDID harvested from this forage plant, if any.
+    pub fn forage_herb_alch_edid(&self) -> Option<&'static str> {
+        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
+        if low.contains("xander") {
+            Some("XanderRoot")
+        } else if low.contains("broc") {
+            Some("BrocFlower")
+        } else {
+            None
+        }
+    }
+}
+
+/// Interactive `TERM` computer terminal placed in a cell (e.g. Goodsprings Schoolhouse Terminal).
+#[derive(Clone, Debug)]
+pub struct TerminalInstance {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub pos: Vec3,
+    pub aabb: Aabb,
+    /// `DNAM[0]`: `0=Very Easy, 1=Easy, 2=Average, 3=Hard, 4=Very Hard`.
+    pub difficulty: u8,
+    pub unlocked_by_default: bool,
+    /// Optional `XLKR` linked reference FormID (e.g. Goodsprings Schoolhouse Safe `0x001164C0`).
+    pub linked_ref_id: Option<u32>,
+}
+
+/// Shootable target bottle placed behind Prospector Saloon for Sunny Smiles' tutorial.
+#[derive(Clone, Debug)]
+pub struct TargetBottleInstance {
+    pub form_id: u32,
+    pub name: String,
+    pub pos: Vec3,
+    pub aabb: Aabb,
+    pub batches: Vec<MeshBatch>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -316,6 +359,8 @@ pub struct Scene {
     pub world_items: Vec<WorldItemInstance>,
     pub containers: Vec<ContainerInstance>,
     pub activators: Vec<ActivatorInstance>,
+    pub terminals: Vec<TerminalInstance>,
+    pub target_bottles: Vec<TargetBottleInstance>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -519,6 +564,7 @@ fn load_interior_scene(
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
+    let mut terminals: Vec<TerminalInstance> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
@@ -551,6 +597,9 @@ fn load_interior_scene(
             if let Some(acti) = try_build_activator(esm, refr, aabb) {
                 activators.push(acti);
             }
+            if let Some(term) = try_build_terminal(esm, refr, aabb) {
+                terminals.push(term);
+            }
         } else if refr.xtel.is_some() {
             // Even if door NIF failed, keep a fallback interact AABB around the door position.
             let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
@@ -564,7 +613,25 @@ fn load_interior_scene(
 
     let doors = build_door_instances(vfs, esm, &door_refrs);
     let empty_terrain = TerrainHeightMap::default();
-    let actors = build_actor_instances(vfs, esm, &contents.actors, &empty_terrain);
+    let mut interior_actors = contents.actors;
+    // Materialize Trudy behind the Prospector Saloon bar (initially disabled by FNV intro script).
+    if cell.edid.eq_ignore_ascii_case("GSProspectorSaloonInterior") {
+        if let Some(trudy) = esm.find_npc_by_edid("GSTrudy") {
+            let already = interior_actors.iter().any(|a| a.base_id == trudy.form_id);
+            if !already {
+                interior_actors.push(PlacedActor {
+                    form_id: 0x0010_4c6d,
+                    is_creature: false,
+                    edid: "TrudyRef".to_string(),
+                    base_id: trudy.form_id,
+                    pos: [-336.8, -171.0, 3456.0],
+                    rot: [0.0, 0.0, 0.0],
+                    scale: 1.0,
+                });
+            }
+        }
+    }
+    let actors = build_actor_instances(vfs, esm, &interior_actors, &empty_terrain);
 
     let batches = finalize_batches(builders, Vec::new());
 
@@ -697,6 +764,8 @@ fn load_interior_scene(
         world_items,
         containers,
         activators,
+        terminals,
+        target_bottles: Vec::new(),
         water,
         collider,
         default_camera,
@@ -805,6 +874,8 @@ fn load_exterior_scene(
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
+    let mut terminals: Vec<TerminalInstance> = Vec::new();
+    let mut target_bottles: Vec<TargetBottleInstance> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -840,6 +911,9 @@ fn load_exterior_scene(
             if let Some(acti) = try_build_activator(esm, refr, aabb) {
                 activators.push(acti);
             }
+            if let Some(term) = try_build_terminal(esm, refr, aabb) {
+                terminals.push(term);
+            }
             let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
             if p.x >= center_min_x
                 && p.x <= center_max_x
@@ -869,9 +943,33 @@ fn load_exterior_scene(
     }
 
     let doors = build_door_instances(vfs, esm, &door_refrs);
-    let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
+    let mut actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
 
     collider.set_terrain(height_map.clone());
+
+    // Populate Chapter 1 Goodsprings & Goodsprings Source scripted elements:
+    // - 3 Sunset Sarsaparilla target bottles behind Prospector Saloon (VCG02BottleMarkerREF)
+    // - Goodsprings backyard campfire + Xander Root / Broc Flower foraging spots (if not already present)
+    // - Scripted Companion (Sunny Smiles + Cheyenne) and Ghost Town Gunfight Raid Cast (Joe Cobb +
+    //   3 Powder Gangers vs Sunny Smiles, Trudy, Ringo) baked straight into the scene!
+    if world_edid.eq_ignore_ascii_case("WastelandNV") && cx == -18 && cy == 0 {
+        populate_goodsprings_phase_b_elements(
+            vfs,
+            esm,
+            &height_map,
+            &mut collider,
+            nif_cache,
+            &mut builders,
+            &mut world_items,
+            &mut world_aabb,
+            &mut activators,
+            &mut target_bottles,
+            &mut actors,
+        );
+    } else if world_edid.eq_ignore_ascii_case("WastelandNV") && cx == -16 && cy == -5 {
+        populate_goodsprings_source_companions(vfs, esm, &height_map, &mut actors);
+    }
+
     let batches = finalize_batches(builders, terrain_batches);
 
     let water = water_height.map(|wh| WaterPlane {
@@ -924,6 +1022,8 @@ fn load_exterior_scene(
         world_items,
         containers,
         activators,
+        terminals,
+        target_bottles,
         water,
         collider,
         default_camera,
@@ -1264,6 +1364,411 @@ pub(crate) fn try_build_activator(
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
         aabb,
     })
+}
+
+pub(crate) fn try_build_terminal(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    aabb: Aabb,
+) -> Option<TerminalInstance> {
+    let term = esm.terminals.get(&refr.base_id)?;
+    let name = if !term.full_name.trim().is_empty() {
+        term.full_name.trim().to_string()
+    } else if !term.edid.is_empty() {
+        term.edid.clone()
+    } else {
+        "Terminal".to_string()
+    };
+    Some(TerminalInstance {
+        form_id: refr.form_id,
+        base_id: refr.base_id,
+        edid: term.edid.clone(),
+        name,
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        aabb,
+        difficulty: term.difficulty,
+        unlocked_by_default: term.is_unlocked_by_default(),
+        linked_ref_id: refr.linked_ref_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_goodsprings_phase_b_elements(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    height_map: &TerrainHeightMap,
+    collider: &mut SpatialCollider,
+    nif_cache: &mut NifCache,
+    builders: &mut HashMap<BatchKey, BatchBuilder>,
+    world_items: &mut Vec<WorldItemInstance>,
+    world_aabb: &mut Aabb,
+    activators: &mut Vec<ActivatorInstance>,
+    target_bottles: &mut Vec<TargetBottleInstance>,
+    actors: &mut Vec<ActorInstance>,
+) {
+    let sample_ground = |x: f32, y: f32, fallback: f32, col: &SpatialCollider| -> f32 {
+        col.ground_height_below(x, y, fallback + 260.0, 900.0)
+            .map(|(z, _)| z)
+            .or_else(|| height_map.sample(x, y))
+            .unwrap_or(fallback)
+    };
+
+    // 1. Place 3 shootable Sunset Sarsaparilla target bottles behind Prospector Saloon
+    //    right at VCG02BottleMarkerREF (-68279.2, 5117.5, 8390.2) on the backyard fence line.
+    if let Some(ss) = esm.find_alch_by_edid("SSBottleFull") {
+        if let Some(model_path) = ss.model.as_deref() {
+            nif_cache.preload_parallel(vfs, &[model_path.to_string()]);
+            if let Some(Some(nif)) = nif_cache.get(model_path).cloned() {
+                let bottle_positions = [
+                    (-68312.0f32, 5117.5f32, 8452.0f32, 0x00F1_B001u32),
+                    (-68279.2f32, 5117.5f32, 8452.0f32, 0x00F1_B002u32),
+                    (-68246.4f32, 5117.5f32, 8452.0f32, 0x00F1_B003u32),
+                ];
+                for (bx, by, default_z, fid) in bottle_positions {
+                    let gz = sample_ground(bx, by, 8390.0, collider);
+                    let bz = (gz + 62.0).max(default_z);
+                    let xf = Transform {
+                        translation: Vec3::new(bx, by, bz),
+                        rotation: Mat3::IDENTITY,
+                        scale: 1.55,
+                    };
+                    let mut b_batches = Vec::new();
+                    let mut b_aabb = Aabb::EMPTY;
+                    for mesh in &nif.meshes {
+                        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                            continue;
+                        }
+                        let alpha_mode = match mesh.alpha_mode {
+                            NifAlphaMode::Opaque => AlphaMode::Opaque,
+                            NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                            NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                            NifAlphaMode::Additive => AlphaMode::Additive,
+                        };
+                        let mut verts = Vec::with_capacity(mesh.positions.len());
+                        let mut sub_aabb = Aabb::EMPTY;
+                        for i in 0..mesh.positions.len() {
+                            let wp = xf.transform_point(mesh.positions[i]);
+                            let wn = xf.transform_normal(mesh.normals[i]);
+                            sub_aabb.expand(wp);
+                            b_aabb.expand(wp);
+                            verts.push(Vertex {
+                                pos: wp.to_array(),
+                                normal: wn.to_array(),
+                                uv: mesh.uvs[i].to_array(),
+                                color: mesh.colors[i],
+                            });
+                        }
+                        b_batches.push(MeshBatch {
+                            vertices: verts,
+                            indices: mesh.indices.clone(),
+                            texture_path: mesh.diffuse_texture.clone(),
+                            alpha_mode,
+                            double_sided: mesh.double_sided,
+                            unlit: mesh.unlit,
+                            layer: 0,
+                            aabb: sub_aabb,
+                            max_draw_dist: SMALL_CLUTTER_DRAW_DIST,
+                        });
+                    }
+                    if !b_batches.is_empty() && b_aabb.is_valid() {
+                        target_bottles.push(TargetBottleInstance {
+                            form_id: fid,
+                            name: "Sunset Sarsaparilla Bottle".to_string(),
+                            pos: Vec3::new(bx, by, bz),
+                            aabb: b_aabb,
+                            batches: b_batches,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Ensure Goodsprings town has a Campfire + Broc Flower + Xander Root near Prospector Saloon backyard
+    let has_campfire = activators.iter().any(|a| a.is_campfire());
+    let has_broc = activators
+        .iter()
+        .any(|a| a.forage_herb_alch_edid() == Some("BrocFlower"));
+    let has_xander = activators
+        .iter()
+        .any(|a| a.forage_herb_alch_edid() == Some("XanderRoot"));
+    let mut spawn_static_acti = |edid: &str, synth_fid: u32, px: f32, py: f32, fallback_z: f32| {
+        let Some(base) = esm
+            .base_objects
+            .values()
+            .find(|b| b.edid.eq_ignore_ascii_case(edid))
+        else {
+            return;
+        };
+        if let Some(m) = base.model.as_deref() {
+            nif_cache.preload_parallel(vfs, &[m.to_string()]);
+        }
+        let gz = sample_ground(px, py, fallback_z, collider);
+        let refr = PlacedRef {
+            form_id: synth_fid,
+            edid: edid.to_string(),
+            base_id: base.form_id,
+            pos: [px, py, gz],
+            rot: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            is_map_marker: false,
+            xtel: None,
+            lock: None,
+            owner_id: None,
+            linked_ref_id: None,
+        };
+        if let Some(aabb) = emit_refr(
+            vfs,
+            esm,
+            &refr,
+            true,
+            nif_cache,
+            builders,
+            world_items,
+            collider,
+            world_aabb,
+        ) {
+            if let Some(acti) = try_build_activator(esm, &refr, aabb) {
+                activators.push(acti);
+            }
+        }
+    };
+
+    if !has_campfire {
+        spawn_static_acti("CampfireCrafting01", 0x00F1_C001, -68540.0, 5240.0, 8395.0);
+    }
+    if !has_broc {
+        spawn_static_acti("BrocFlowerPlant", 0x00F1_C002, -68650.0, 5070.0, 8395.0);
+    }
+    if !has_xander {
+        spawn_static_acti("XanderRootPlant", 0x00F1_C003, -68720.0, 5150.0, 8395.0);
+    }
+
+    // 3. Bake Sunny Smiles companion + Ghost Town Gunfight defenders & Powder Ganger raid wave
+    //    into Goodsprings so Standalone Packed mode has 100% real FNV actors with zero BSAs!
+    let mut extras: Vec<(PlacedActor, ActorRaidRole, Option<f32>)> = Vec::new();
+    let push_npc = |extras: &mut Vec<(PlacedActor, ActorRaidRole, Option<f32>)>,
+                    edid: &str,
+                    fid: u32,
+                    x: f32,
+                    y: f32,
+                    yaw: f32,
+                    role: ActorRaidRole,
+                    hp_override: Option<f32>| {
+        if let Some(npc) = esm.find_npc_by_edid(edid) {
+            let gz = sample_ground(x, y, 8360.0, collider);
+            extras.push((
+                PlacedActor {
+                    form_id: fid,
+                    is_creature: false,
+                    edid: edid.to_string(),
+                    base_id: npc.form_id,
+                    pos: [x, y, gz],
+                    rot: [0.0, 0.0, yaw],
+                    scale: 1.0,
+                },
+                role,
+                hp_override,
+            ));
+        }
+    };
+    let push_crea = |extras: &mut Vec<(PlacedActor, ActorRaidRole, Option<f32>)>,
+                     edid: &str,
+                     fid: u32,
+                     x: f32,
+                     y: f32,
+                     yaw: f32,
+                     role: ActorRaidRole| {
+        if let Some(crea) = esm
+            .creatures
+            .values()
+            .find(|c| c.edid.eq_ignore_ascii_case(edid) || c.full_name.eq_ignore_ascii_case("Cheyenne"))
+        {
+            let gz = sample_ground(x, y, 8360.0, collider);
+            extras.push((
+                PlacedActor {
+                    form_id: fid,
+                    is_creature: true,
+                    edid: crea.edid.clone(),
+                    base_id: crea.form_id,
+                    pos: [x, y, gz],
+                    rot: [0.0, 0.0, yaw],
+                    scale: 1.0,
+                },
+                role,
+                Some(120.0),
+            ));
+        }
+    };
+
+    // Companion Sunny Smiles & Cheyenne behind Prospector Saloon (active during Back in the Saddle)
+    push_npc(
+        &mut extras,
+        "GSSunnySmiles",
+        0x00F1_A001,
+        -68315.1,
+        5420.0,
+        std::f32::consts::PI,
+        ActorRaidRole::CompanionFollower,
+        Some(160.0),
+    );
+    push_crea(
+        &mut extras,
+        "GSCheyenne",
+        0x00F1_A002,
+        -68395.0,
+        5440.0,
+        std::f32::consts::PI,
+        ActorRaidRole::CompanionFollower,
+    );
+
+    // Ghost Town Gunfight Defenders on Goodsprings main street (clear sightline south of wagon!)
+    push_npc(
+        &mut extras,
+        "GSSunnySmiles",
+        0x00F1_D001,
+        -68850.0,
+        2540.0,
+        std::f32::consts::PI,
+        ActorRaidRole::RaidDefender,
+        Some(180.0),
+    );
+    push_npc(
+        &mut extras,
+        "GSTrudy",
+        0x00F1_D002,
+        -68480.0,
+        2560.0,
+        std::f32::consts::PI,
+        ActorRaidRole::RaidDefender,
+        Some(160.0),
+    );
+    push_npc(
+        &mut extras,
+        "GSRingo",
+        0x00F1_D003,
+        -68990.0,
+        2620.0,
+        std::f32::consts::PI,
+        ActorRaidRole::RaidDefender,
+        Some(160.0),
+    );
+
+    // Ghost Town Gunfight Attackers: Joe Cobb + 3 Powder Gangers advancing up Goodsprings street
+    push_npc(
+        &mut extras,
+        "GSJoeCobb",
+        0x00F1_E001,
+        -68660.0,
+        2040.0,
+        0.0,
+        ActorRaidRole::RaidAttacker,
+        Some(110.0),
+    );
+    push_npc(
+        &mut extras,
+        "GoodspringsPowderGangerHM",
+        0x00F1_E002,
+        -68380.0,
+        1920.0,
+        0.0,
+        ActorRaidRole::RaidAttacker,
+        Some(75.0),
+    );
+    push_npc(
+        &mut extras,
+        "GoodspringsPowderGangerCM",
+        0x00F1_E003,
+        -68940.0,
+        1940.0,
+        0.0,
+        ActorRaidRole::RaidAttacker,
+        Some(75.0),
+    );
+    push_npc(
+        &mut extras,
+        "GoodspringsPowderGangerAAMTemplate",
+        0x00F1_E004,
+        -68590.0,
+        1790.0,
+        0.0,
+        ActorRaidRole::RaidAttacker,
+        Some(75.0),
+    );
+
+    let placed_list: Vec<PlacedActor> = extras.iter().map(|(p, _, _)| p.clone()).collect();
+    let mut built = build_actor_instances(vfs, esm, &placed_list, height_map);
+    for inst in &mut built {
+        if let Some((_, role, hp_ov)) = extras.iter().find(|(p, _, _)| p.form_id == inst.form_id) {
+            inst.raid_role = *role;
+            if let Some(hp) = hp_ov {
+                inst.max_hp = *hp;
+            }
+            if *role == ActorRaidRole::RaidAttacker {
+                inst.hostile_by_default = true;
+                inst.has_ranged_weapon = true;
+                inst.faction = crate::actors::FactionGroup::PowderGangers;
+            } else if *role == ActorRaidRole::RaidDefender
+                || *role == ActorRaidRole::CompanionFollower
+            {
+                inst.hostile_by_default = false;
+                inst.faction = crate::actors::FactionGroup::PlayerAllies;
+                if !inst.is_creature {
+                    inst.has_ranged_weapon = true;
+                }
+            }
+        }
+    }
+    actors.extend(built);
+}
+
+fn populate_goodsprings_source_companions(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    height_map: &TerrainHeightMap,
+    actors: &mut Vec<ActorInstance>,
+) {
+    let mut placed_list = Vec::new();
+    let sx = -63520.0f32;
+    let sy = -19680.0f32;
+    let gz = height_map.sample(sx, sy).unwrap_or(6380.0);
+    if let Some(sunny) = esm.find_npc_by_edid("GSSunnySmiles") {
+        placed_list.push(PlacedActor {
+            form_id: 0x00F1_A011,
+            is_creature: false,
+            edid: "GSSunnySmiles".to_string(),
+            base_id: sunny.form_id,
+            pos: [sx, sy, gz],
+            rot: [0.0, 0.0, 0.0],
+            scale: 1.0,
+        });
+    }
+    if let Some(dog) = esm
+        .creatures
+        .values()
+        .find(|c| c.full_name.eq_ignore_ascii_case("Cheyenne") || c.edid.to_ascii_lowercase().contains("cheyenne"))
+    {
+        placed_list.push(PlacedActor {
+            form_id: 0x00F1_A012,
+            is_creature: true,
+            edid: dog.edid.clone(),
+            base_id: dog.form_id,
+            pos: [sx + 75.0, sy - 40.0, gz],
+            rot: [0.0, 0.0, 0.0],
+            scale: 1.0,
+        });
+    }
+    let mut built = build_actor_instances(vfs, esm, &placed_list, height_map);
+    for inst in &mut built {
+        inst.raid_role = ActorRaidRole::CompanionFollower;
+        inst.hostile_by_default = false;
+        inst.faction = crate::actors::FactionGroup::PlayerAllies;
+        if !inst.is_creature {
+            inst.has_ranged_weapon = true;
+            inst.max_hp = 160.0;
+        }
+    }
+    actors.extend(built);
 }
 
 fn is_skyline_or_building_model(sig: &[u8; 4], model_path: &str) -> bool {

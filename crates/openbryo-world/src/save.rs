@@ -61,6 +61,19 @@ pub struct SaveData {
     pub unlocked_refs: Vec<u32>,
     pub disabled_refs: Vec<u32>,
     pub script_locals: Vec<(u32, u16, f32)>,
+    pub hacked_terminals: Vec<u32>,
+    pub broken_bottles: Vec<u32>,
+    pub bottles_shot: u32,
+    pub campfire_crafted: bool,
+    pub sunny_following: bool,
+    pub recruited_easy_pete: bool,
+    pub recruited_chet: bool,
+    pub recruited_doc_mitchell: bool,
+    pub recruited_trudy: bool,
+    pub powder_gangers_killed: u32,
+    pub joe_cobb_killed: bool,
+    pub gunfight_started: bool,
+    pub gunfight_victory: bool,
 }
 
 impl SaveData {
@@ -130,6 +143,10 @@ impl SaveData {
 
         let mut passed_skill_checks: Vec<u32> = rpg.passed_skill_checks.iter().copied().collect();
         passed_skill_checks.sort_unstable();
+        let mut hacked_terminals: Vec<u32> = rpg.hacked_terminals.iter().copied().collect();
+        hacked_terminals.sort_unstable();
+        let mut broken_bottles: Vec<u32> = rpg.broken_bottles.iter().copied().collect();
+        broken_bottles.sort_unstable();
         let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
 
         let quest_title = rpg
@@ -200,6 +217,19 @@ impl SaveData {
             unlocked_refs,
             disabled_refs,
             script_locals,
+            hacked_terminals,
+            broken_bottles,
+            bottles_shot: rpg.bottles_shot,
+            campfire_crafted: rpg.campfire_crafted,
+            sunny_following: rpg.sunny_following,
+            recruited_easy_pete: rpg.recruited_easy_pete,
+            recruited_chet: rpg.recruited_chet,
+            recruited_doc_mitchell: rpg.recruited_doc_mitchell,
+            recruited_trudy: rpg.recruited_trudy,
+            powder_gangers_killed: rpg.powder_gangers_killed,
+            joe_cobb_killed: rpg.joe_cobb_killed,
+            gunfight_started: rpg.gunfight_started,
+            gunfight_victory: rpg.gunfight_victory,
         }
     }
 
@@ -314,6 +344,19 @@ impl SaveData {
             reputations: HashMap::new(),
             merchant_caps: HashMap::new(),
             merchant_stock: HashMap::new(),
+            hacked_terminals: self.hacked_terminals.iter().copied().collect::<HashSet<_>>(),
+            broken_bottles: self.broken_bottles.iter().copied().collect::<HashSet<_>>(),
+            bottles_shot: self.bottles_shot,
+            campfire_crafted: self.campfire_crafted,
+            sunny_following: self.sunny_following,
+            recruited_easy_pete: self.recruited_easy_pete,
+            recruited_chet: self.recruited_chet,
+            recruited_doc_mitchell: self.recruited_doc_mitchell,
+            recruited_trudy: self.recruited_trudy,
+            powder_gangers_killed: self.powder_gangers_killed,
+            joe_cobb_killed: self.joe_cobb_killed,
+            gunfight_started: self.gunfight_started,
+            gunfight_victory: self.gunfight_victory,
         }
     }
 
@@ -474,7 +517,27 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:.4}]"));
         }
-        out.push_str("]\n}\n");
+        out.push_str("],\n");
+        write_u32_list(&mut out, "hacked_terminals", &self.hacked_terminals);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "broken_bottles", &self.broken_bottles);
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {}\n}}\n",
+                self.bottles_shot,
+                self.campfire_crafted,
+                self.sunny_following,
+                self.recruited_easy_pete,
+                self.recruited_chet,
+                self.recruited_doc_mitchell,
+                self.recruited_trudy,
+                self.powder_gangers_killed,
+                self.joe_cobb_killed,
+                self.gunfight_started,
+                self.gunfight_victory,
+            ),
+        );
         out
     }
 
@@ -737,6 +800,19 @@ impl SaveData {
             unlocked_refs: parse_u32s("unlocked_refs"),
             disabled_refs: parse_u32s("disabled_refs"),
             script_locals,
+            hacked_terminals: parse_u32s("hacked_terminals"),
+            broken_bottles: parse_u32s("broken_bottles"),
+            bottles_shot: get_u32("bottles_shot", 0),
+            campfire_crafted: get_bool("campfire_crafted", false),
+            sunny_following: get_bool("sunny_following", false),
+            recruited_easy_pete: get_bool("recruited_easy_pete", false),
+            recruited_chet: get_bool("recruited_chet", false),
+            recruited_doc_mitchell: get_bool("recruited_doc_mitchell", false),
+            recruited_trudy: get_bool("recruited_trudy", false),
+            powder_gangers_killed: get_u32("powder_gangers_killed", 0),
+            joe_cobb_killed: get_bool("joe_cobb_killed", false),
+            gunfight_started: get_bool("gunfight_started", false),
+            gunfight_victory: get_bool("gunfight_victory", false),
         })
     }
 

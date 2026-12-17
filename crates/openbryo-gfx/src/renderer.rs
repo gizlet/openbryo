@@ -294,6 +294,35 @@ pub struct ViewmodelAnim {
     pub muzzle_flash: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TracerVfx {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub color: [f32; 3],
+    pub alpha: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DynamiteVfx {
+    pub pos: Vec3,
+    pub fuse_frac: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExplosionVfx {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub progress: f32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WorldVfxFrame {
+    pub tracers: Vec<TracerVfx>,
+    pub dynamites: Vec<DynamiteVfx>,
+    pub explosions: Vec<ExplosionVfx>,
+}
+
 pub struct RenderParams<'a> {
     pub time_sec: f32,
     pub hour: f32,
@@ -302,6 +331,7 @@ pub struct RenderParams<'a> {
     pub actor_poses: &'a [ActorRenderPose],
     pub hidden_refs: &'a HashSet<u32>,
     pub viewmodel: ViewmodelAnim,
+    pub vfx: Option<&'a WorldVfxFrame>,
     pub hud: Option<&'a HudState>,
 }
 
@@ -520,6 +550,8 @@ pub struct Renderer {
     backdrop_prog: BackdropProgram,
     hud: HudRenderer,
     empty_vao: GLuint,
+    vfx_vao: GLuint,
+    vfx_vbo: GLuint,
     white_tex: GLuint,
     missing_tex: GLuint,
     textures: HashMap<String, CachedTexture>,
@@ -550,8 +582,24 @@ impl Renderer {
         let hud = HudRenderer::new_with_font(&gl, font_cfg)?;
 
         let mut empty_vao = 0;
+        let mut vfx_vao = 0;
+        let mut vfx_vbo = 0;
         unsafe {
             (gl.GenVertexArrays)(1, &mut empty_vao);
+            (gl.GenVertexArrays)(1, &mut vfx_vao);
+            (gl.GenBuffers)(1, &mut vfx_vbo);
+            (gl.BindVertexArray)(vfx_vao);
+            (gl.BindBuffer)(GL_ARRAY_BUFFER, vfx_vbo);
+            let stride = size_of::<Vertex>() as GLsizei;
+            (gl.EnableVertexAttribArray)(0);
+            (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, 0 as *const c_void);
+            (gl.EnableVertexAttribArray)(1);
+            (gl.VertexAttribPointer)(1, 3, GL_FLOAT, GL_FALSE, stride, 12 as *const c_void);
+            (gl.EnableVertexAttribArray)(2);
+            (gl.VertexAttribPointer)(2, 2, GL_FLOAT, GL_FALSE, stride, 24 as *const c_void);
+            (gl.EnableVertexAttribArray)(3);
+            (gl.VertexAttribPointer)(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, 32 as *const c_void);
+            (gl.BindVertexArray)(0);
             (gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
             (gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
             (gl.Enable)(GL_DEPTH_TEST);
@@ -573,6 +621,8 @@ impl Renderer {
             backdrop_prog,
             hud,
             empty_vao,
+            vfx_vao,
+            vfx_vbo,
             white_tex,
             missing_tex,
             textures: HashMap::new(),
@@ -685,6 +735,13 @@ impl Renderer {
                 }
             }
         }
+        for tb in &scene.target_bottles {
+            for b in &tb.batches {
+                if let Some(p) = &b.texture_path {
+                    needed.insert(p.clone());
+                }
+            }
+        }
         self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
 
         // 2. Upload static world batches
@@ -787,6 +844,44 @@ impl Renderer {
                 self.world_items.push(GpuWorldItem {
                     form_id: item.form_id,
                     aabb: item.aabb,
+                    batches: gpu_batches,
+                });
+            }
+        }
+        // 4b. Upload shootable target bottles into world_items so hidden_refs hides shattered bottles automatically
+        for tb in &scene.target_bottles {
+            let mut gpu_batches = Vec::with_capacity(tb.batches.len());
+            for batch in &tb.batches {
+                if batch.indices.is_empty() || batch.vertices.is_empty() {
+                    continue;
+                }
+                let texture = match batch.texture_path.as_deref() {
+                    Some(path) => {
+                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                    }
+                    None => self.white_tex,
+                };
+                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
+                    + batch.indices.len() * size_of::<u32>();
+                gpu_batches.push(GpuBatch {
+                    vao,
+                    vbo,
+                    ebo,
+                    vertex_count: batch.vertices.len(),
+                    index_count: batch.indices.len() as GLsizei,
+                    texture,
+                    alpha_mode: batch.alpha_mode,
+                    double_sided: batch.double_sided,
+                    unlit: batch.unlit,
+                    aabb: batch.aabb,
+                    max_draw_dist: batch.max_draw_dist,
+                });
+            }
+            if !gpu_batches.is_empty() {
+                self.world_items.push(GpuWorldItem {
+                    form_id: tb.form_id,
+                    aabb: tb.aabb,
                     batches: gpu_batches,
                 });
             }
@@ -1768,7 +1863,7 @@ impl Renderer {
             &mut light_rel_rad,
             &mut light_col_int,
         );
-        // Inject transient warm muzzle-flash point light when firing!
+        // Inject transient warm muzzle-flash & active Dynamite explosion dynamic point lights!
         if params.viewmodel.muzzle_flash > 0.02 {
             let slot = if active_lights < MAX_POINT_LIGHTS {
                 let s = active_lights;
@@ -1787,19 +1882,45 @@ impl Renderer {
             light_col_int[slot * 4 + 2] = 0.30;
             light_col_int[slot * 4 + 3] = 2.6 * params.viewmodel.muzzle_flash.clamp(0.0, 1.0);
         }
+        if let Some(vfx) = params.vfx {
+            for exp in &vfx.explosions {
+                if exp.alpha <= 0.02 {
+                    continue;
+                }
+                let slot = if active_lights < MAX_POINT_LIGHTS {
+                    let s = active_lights;
+                    active_lights += 1;
+                    s
+                } else {
+                    MAX_POINT_LIGHTS - 1
+                };
+                let rel = exp.pos.sub(camera.pos);
+                light_rel_rad[slot * 4] = rel.x;
+                light_rel_rad[slot * 4 + 1] = rel.y;
+                light_rel_rad[slot * 4 + 2] = rel.z;
+                light_rel_rad[slot * 4 + 3] = (exp.radius * 2.6).max(650.0);
+                light_col_int[slot * 4] = 1.0;
+                light_col_int[slot * 4 + 1] = 0.56;
+                light_col_int[slot * 4 + 2] = 0.14;
+                light_col_int[slot * 4 + 3] = 3.8 * exp.alpha.clamp(0.0, 1.0);
+            }
+        }
 
         let mut stats = FrameStats {
             active_point_lights: active_lights,
             ..Default::default()
         };
 
-        // Precompute visible actor model matrices using live AI poses (or static idle fallback).
+        // Precompute visible actor model matrices using live AI poses (skipping Inactive scripted actors).
         let visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = self
             .actors
             .iter()
             .enumerate()
             .filter_map(|(i, a)| {
                 let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
+                    if !pose.visible {
+                        return None;
+                    }
                     (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
                 } else {
                     (actor_idle_model_matrix(a, time_sec), a.aabb)
@@ -2057,6 +2178,11 @@ impl Renderer {
                 self.draw_batch(&self.world_alpha, b, &mut stats);
             }
 
+            // Pass 5b: Single-draw-call additive 3D World VFX (gunfire tracers, muzzle flashes, thrown dynamite & 3D explosion fireballs)
+            if let Some(vfx) = params.vfx {
+                self.draw_world_vfx(camera, vfx, &mut stats);
+            }
+
             // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane; hidden behind modal UI)
             let modal_open = matches!(
                 params.hud.map(|h| &h.overlay),
@@ -2070,6 +2196,8 @@ impl Renderer {
                         | UiOverlay::Loot(_)
                         | UiOverlay::Barter(_)
                         | UiOverlay::Lockpick(_)
+                        | UiOverlay::Terminal(_)
+                        | UiOverlay::Craft(_)
                         | UiOverlay::Pause(_)
                         | UiOverlay::SaveLoad(_)
                         | UiOverlay::Settings(_)
@@ -2089,6 +2217,312 @@ impl Renderer {
         }
 
         stats
+    }
+
+    unsafe fn draw_world_vfx(
+        &self,
+        camera: &Camera,
+        vfx: &WorldVfxFrame,
+        stats: &mut FrameStats,
+    ) {
+        if vfx.tracers.is_empty() && vfx.dynamites.is_empty() && vfx.explosions.is_empty() {
+            return;
+        }
+        let mut verts: Vec<Vertex> = Vec::with_capacity(512);
+        let push_quad = |verts: &mut Vec<Vertex>, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, col: [u8; 4]| {
+            let v = |p: Vec3| Vertex {
+                pos: p.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: col,
+            };
+            verts.extend_from_slice(&[v(p0), v(p1), v(p2), v(p0), v(p2), v(p3)]);
+        };
+        let push_octa = |verts: &mut Vec<Vertex>, center: Vec3, r: f32, col: [u8; 4]| {
+            let top = center.add(Vec3::new(0.0, 0.0, r));
+            let bot = center.add(Vec3::new(0.0, 0.0, -r));
+            let ring = [
+                center.add(Vec3::new(r, 0.0, 0.0)),
+                center.add(Vec3::new(0.0, r, 0.0)),
+                center.add(Vec3::new(-r, 0.0, 0.0)),
+                center.add(Vec3::new(0.0, -r, 0.0)),
+            ];
+            let mk = |p: Vec3| Vertex {
+                pos: p.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: col,
+            };
+            for k in 0..4 {
+                let a = ring[k];
+                let b = ring[(k + 1) % 4];
+                verts.extend_from_slice(&[mk(top), mk(a), mk(b)]);
+                verts.extend_from_slice(&[mk(bot), mk(b), mk(a)]);
+            }
+        };
+
+        let push_radial_glow = |verts: &mut Vec<Vertex>,
+                                center: Vec3,
+                                radius: f32,
+                                segs: usize,
+                                center_col: [u8; 4],
+                                edge_col: [u8; 4],
+                                right: Vec3,
+                                up: Vec3| {
+            let vc = Vertex {
+                pos: center.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: center_col,
+            };
+            for k in 0..segs {
+                let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let p0 = center
+                    .add(right.scale(a0.cos() * radius))
+                    .add(up.scale(a0.sin() * radius));
+                let p1 = center
+                    .add(right.scale(a1.cos() * radius))
+                    .add(up.scale(a1.sin() * radius));
+                let v0 = Vertex {
+                    pos: p0.to_array(),
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    color: edge_col,
+                };
+                let v1 = Vertex {
+                    pos: p1.to_array(),
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    color: edge_col,
+                };
+                verts.extend_from_slice(&[vc, v0, v1]);
+            }
+        };
+
+        let cam_right = camera.right();
+        let cam_up = camera.up();
+
+        // 1. Gunfire glowing tracers + feathered radial muzzle flash bursts
+        for tr in &vfx.tracers {
+            let a = (tr.alpha.clamp(0.0, 1.0) * 255.0) as u8;
+            if a < 4 {
+                continue;
+            }
+            let dir = tr.end.sub(tr.start);
+            let len = dir.length();
+            if len < 1.0 {
+                continue;
+            }
+            let fwd = dir.scale(1.0 / len);
+            let to_cam = camera.pos.sub(tr.start.add(tr.end).scale(0.5)).normalize_or_z();
+            let side = fwd.cross(to_cam).normalize_or_z();
+            let half_w = 2.4;
+            let col = [
+                (tr.color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (tr.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (tr.color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                a,
+            ];
+            let s0 = tr.start.sub(side.scale(half_w));
+            let s1 = tr.start.add(side.scale(half_w));
+            let e1 = tr.end.add(side.scale(half_w * 0.55));
+            let e0 = tr.end.sub(side.scale(half_w * 0.55));
+            push_quad(&mut verts, s0, s1, e1, e0, col);
+            // Bright core streak
+            let core_col = [255, 250, 210, a];
+            let c_hw = 1.0;
+            push_quad(
+                &mut verts,
+                tr.start.sub(side.scale(c_hw)),
+                tr.start.add(side.scale(c_hw)),
+                tr.end.add(side.scale(c_hw * 0.45)),
+                tr.end.sub(side.scale(c_hw * 0.45)),
+                core_col,
+            );
+            // Feathered round muzzle flash glow + star spikes (zero hard square edges!)
+            let mr = 18.0 * tr.alpha.clamp(0.25, 1.0);
+            push_radial_glow(
+                &mut verts,
+                tr.start,
+                mr,
+                10,
+                [255, 235, 150, a],
+                [255, 140, 35, 0],
+                cam_right,
+                cam_up,
+            );
+            push_radial_glow(
+                &mut verts,
+                tr.start,
+                mr * 0.48,
+                8,
+                [255, 255, 235, a],
+                [255, 210, 90, 0],
+                cam_right,
+                cam_up,
+            );
+        }
+
+        // 2. Flying dynamite sticks + glowing fuse sparks
+        for d in &vfx.dynamites {
+            push_octa(&mut verts, d.pos, 7.0, [220, 48, 30, 245]);
+            let spark_r = 12.0 + (d.fuse_frac * 24.0).sin().abs() * 7.0;
+            push_radial_glow(
+                &mut verts,
+                d.pos.add(Vec3::new(0.0, 0.0, 9.0)),
+                spark_r,
+                10,
+                [255, 245, 165, 245],
+                [255, 130, 25, 0],
+                cam_right,
+                cam_up,
+            );
+        }
+
+        // 3. Expanding 3D Dynamite fireballs (feathered radial flame clouds + hot core + flying embers + shockwave ring)
+        for exp in &vfx.explosions {
+            let a = exp.alpha.clamp(0.0, 1.0);
+            if a < 0.02 {
+                continue;
+            }
+            let r_outer = (exp.radius * 0.72).max(38.0);
+            let r_mid = r_outer * 0.68;
+            let r_core = r_outer * 0.40;
+            let center = exp.pos.add(Vec3::new(0.0, 0.0, r_outer * 0.34));
+
+            // Ground blast shockwave ring (feathered alpha ring)
+            let ring_r = exp.radius * (0.48 + 0.55 * exp.progress.clamp(0.0, 1.0));
+            let ring_w = 28.0;
+            let segs = 16usize;
+            for k in 0..segs {
+                let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let in_r = (ring_r - ring_w).max(8.0);
+                let p0 = exp.pos.add(Vec3::new(a0.cos() * in_r, a0.sin() * in_r, 6.0));
+                let p1 = exp.pos.add(Vec3::new(a0.cos() * ring_r, a0.sin() * ring_r, 6.0));
+                let p2 = exp.pos.add(Vec3::new(a1.cos() * ring_r, a1.sin() * ring_r, 6.0));
+                let p3 = exp.pos.add(Vec3::new(a1.cos() * in_r, a1.sin() * in_r, 6.0));
+                let mk = |p: Vec3, col: [u8; 4]| Vertex {
+                    pos: p.to_array(),
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    color: col,
+                };
+                let c_in = [255, 130, 28, (a * 145.0) as u8];
+                let c_out = [220, 55, 10, 0];
+                verts.extend_from_slice(&[
+                    mk(p0, c_in),
+                    mk(p1, c_out),
+                    mk(p2, c_out),
+                    mk(p0, c_in),
+                    mk(p2, c_out),
+                    mk(p3, c_in),
+                ]);
+            }
+
+            // Outer fiery red-orange radial heat halo (smoothly fades to alpha=0 — zero square edges!)
+            push_radial_glow(
+                &mut verts,
+                center,
+                r_outer * 1.38,
+                18,
+                [255, 72, 12, (a * 165.0) as u8],
+                [190, 22, 0, 0],
+                cam_right,
+                cam_up,
+            );
+            // Billowing flame lobes offset around core for organic fireball silhouette
+            let lobes = [
+                (Vec3::new(0.0, 0.0, r_core * 0.65), r_mid * 0.95, [255, 118, 18, (a * 195.0) as u8]),
+                (cam_right.scale(r_core * 0.72).add(Vec3::new(0.0, 0.0, r_core * 0.18)), r_mid * 0.85, [255, 102, 15, (a * 185.0) as u8]),
+                (cam_right.scale(-r_core * 0.68).add(Vec3::new(0.0, 0.0, r_core * 0.25)), r_mid * 0.88, [255, 110, 18, (a * 185.0) as u8]),
+                (cam_right.scale(r_core * 0.35).add(Vec3::new(0.0, 0.0, -r_core * 0.35)), r_mid * 0.78, [255, 148, 28, (a * 190.0) as u8]),
+                (cam_right.scale(-r_core * 0.38).add(Vec3::new(0.0, 0.0, -r_core * 0.28)), r_mid * 0.76, [255, 142, 24, (a * 190.0) as u8]),
+            ];
+            for (off, rad, c_col) in lobes {
+                push_radial_glow(
+                    &mut verts,
+                    center.add(off),
+                    rad,
+                    14,
+                    c_col,
+                    [230, 40, 4, 0],
+                    cam_right,
+                    cam_up,
+                );
+            }
+            // Blazing golden-white central flash core
+            push_radial_glow(
+                &mut verts,
+                center,
+                r_core * 1.15,
+                14,
+                [255, 252, 220, (a * 245.0) as u8],
+                [255, 185, 42, 0],
+                cam_right,
+                cam_up,
+            );
+            // 12 outward flying fiery spark streaks!
+            for sk in 0..12usize {
+                let ang = (sk as f32 / 12.0) * std::f32::consts::TAU + 0.23;
+                let ca = ang.cos();
+                let sa = ang.sin();
+                let dir_v = cam_right.scale(ca).add(cam_up.scale(sa * 0.88 + 0.22));
+                let perp_v = cam_right.scale(-sa).add(cam_up.scale(ca));
+                let inner_d = r_core * (0.75 + (sk % 3) as f32 * 0.25);
+                let outer_d = r_outer * (1.15 + (sk % 4) as f32 * 0.18);
+                let p_in = center.add(dir_v.scale(inner_d));
+                let p_out = center.add(dir_v.scale(outer_d));
+                let hw = 2.6;
+                let mk = |p: Vec3, col: [u8; 4]| Vertex {
+                    pos: p.to_array(),
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    color: col,
+                };
+                let c_hot = [255, 235, 125, (a * 225.0) as u8];
+                let c_tip = [255, 85, 15, 0];
+                verts.extend_from_slice(&[
+                    mk(p_in.sub(perp_v.scale(hw)), c_hot),
+                    mk(p_in.add(perp_v.scale(hw)), c_hot),
+                    mk(p_out, c_tip),
+                ]);
+            }
+        }
+
+        if verts.is_empty() {
+            return;
+        }
+
+        (self.gl.UseProgram)(self.world_alpha.program);
+        (self.gl.UniformMatrix4fv)(
+            self.world_alpha.u_model,
+            1,
+            GL_FALSE,
+            Mat4::IDENTITY.c.as_ptr(),
+        );
+        (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
+        (self.gl.Uniform1f)(self.world_alpha.u_unlit, 1.0);
+        (self.gl.Disable)(GL_CULL_FACE);
+        (self.gl.Enable)(GL_BLEND);
+        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE);
+        (self.gl.DepthMask)(GL_FALSE);
+        (self.gl.BindTexture)(GL_TEXTURE_2D, self.white_tex);
+
+        (self.gl.BindVertexArray)(self.vfx_vao);
+        (self.gl.BindBuffer)(GL_ARRAY_BUFFER, self.vfx_vbo);
+        (self.gl.BufferData)(
+            GL_ARRAY_BUFFER,
+            (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
+            verts.as_ptr() as *const c_void,
+            GL_DYNAMIC_DRAW,
+        );
+        (self.gl.DrawArrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
+        (self.gl.BindVertexArray)(0);
+
+        stats.draw_calls += 1;
+        stats.triangles += verts.len() / 3;
     }
 
     unsafe fn draw_viewmodel(
@@ -2516,6 +2950,8 @@ impl Drop for Renderer {
         unsafe {
             (self.gl.DeleteTextures)(1, &self.white_tex);
             (self.gl.DeleteTextures)(1, &self.missing_tex);
+            (self.gl.DeleteBuffers)(1, &self.vfx_vbo);
+            (self.gl.DeleteVertexArrays)(1, &self.vfx_vao);
             (self.gl.DeleteVertexArrays)(1, &self.empty_vao);
             (self.gl.DeleteProgram)(self.world_opaque.program);
             (self.gl.DeleteProgram)(self.world_alpha.program);

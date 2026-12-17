@@ -3,11 +3,12 @@
 //! - Barter / Merchant Trading (`AIDT` services + `CONT` vendor chests)
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
-use openbryo_formats::esm::{EsmIndex, LockData};
+use openbryo_formats::esm::{EsmIndex, LockData, TerminalRecord};
 use openbryo_formats::math::Vec3;
 
+use crate::actors::ActorInstance;
 use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk, RpgState, Skill};
-use crate::scene::Scene;
+use crate::scene::{Scene, TerminalInstance};
 
 // ============================================================================
 // 1. V.A.T.S. (Vault-Tec Assisted Targeting System)
@@ -204,7 +205,7 @@ impl VatsSession {
         let mut any_candidates: Vec<(bool, f32, usize)> = Vec::new();
 
         for (idx, rt) in runtimes.iter().enumerate() {
-            if rt.state == ActorAiState::Dead || rt.hp <= 0.0 {
+            if !rt.is_alive_active() {
                 continue;
             }
             let center = rt.world_aabb.center();
@@ -445,7 +446,7 @@ impl VatsSession {
         self.exec_timer = VATS_SHOT_INTERVAL_SECS;
 
         // Skip shots on already-dead targets cleanly
-        if shot.actor_idx >= runtimes.len() || runtimes[shot.actor_idx].state == ActorAiState::Dead {
+        if shot.actor_idx >= runtimes.len() || !runtimes[shot.actor_idx].is_alive_active() {
             let done = self.exec_index >= self.queued.len();
             if done {
                 self.executing = false;
@@ -820,6 +821,7 @@ pub fn ensure_merchant_initialized(
             ("Ammo556mm", 25),
             ("ArmorLeather", 1),
             ("WeapNVVarmintRifle", 1),
+            ("WeapNVDynamite", 4),
             ("WaterPurified", 4),
             ("SunsetSarsaparilla", 4),
         ]
@@ -1029,6 +1031,718 @@ pub fn deterministic_sweet_spot(ref_id: u32) -> f32 {
     ((x % 145) as f32) - 72.0
 }
 
+// ============================================================================
+// 4. ROBCO Industries Termlink Computer Hacking (`TERM`)
+// ============================================================================
+
+const WORDS_5: &[&str] = &[
+    "VAULT", "LASER", "RADAR", "MOJAV", "SALVO", "GHOST", "STEEL", "POWER", "SPARK", "CRYPT",
+    "LOCKS", "GUARD", "ROBOT", "SHIFT", "BRAIN", "SOLAR", "CRATE", "STORM", "PATCH", "ENTRY",
+];
+const WORDS_6: &[&str] = &[
+    "MOJAVE", "DESERT", "PIPBOY", "SIERRA", "RANGER", "SAFETY", "ACCESS", "CIPHER", "SYSTEM",
+    "MEMORY", "SECURE", "MATRIX", "TARGET", "SIGNAL", "PLASMA", "LOCKED",
+];
+const WORDS_7: &[&str] = &[
+    "NUCLEAR", "FALLOUT", "ROBCOOS", "SECURON", "COURIER", "TERMLNK", "PASSKEY", "COMMAND",
+    "DEFENSE", "PROGRAM", "CIRCUIT", "ARCHIVE", "NETWORK", "REACTOR",
+];
+
+/// Compute authentic Fallout Termlink positional likeness (`0..=min(a.len(), b.len())`).
+pub fn word_likeness(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .filter(|(ca, cb)| ca.eq_ignore_ascii_case(cb))
+        .count()
+}
+
+/// Minimum `Science` skill required for a `TERM` `DNAM[0]` lock difficulty.
+pub fn required_science_skill(difficulty: u8) -> u8 {
+    match difficulty {
+        0 => 0,
+        1 => 25,
+        2 => 50,
+        3 => 75,
+        4 => 100,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalGuessOutcome {
+    Wrong { likeness: usize, word_len: usize, attempts_left: u8 },
+    Unlocked { xp_awarded: u32, linked_safe_unlocked: bool },
+    LockedOut,
+    AlreadyUnlocked,
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalHackSession {
+    pub terminal_ref_id: u32,
+    pub terminal_base_id: u32,
+    pub terminal_name: String,
+    pub difficulty: u8,
+    pub required_science: u8,
+    pub player_science: u8,
+    pub linked_ref_id: Option<u32>,
+    pub attempts_left: u8,
+    pub max_attempts: u8,
+    pub words: Vec<String>,
+    pub password_idx: usize,
+    pub tried: Vec<bool>,
+    pub selected: usize,
+    pub history: Vec<(String, usize, usize)>,
+    pub unlocked: bool,
+    pub locked_out: bool,
+    pub header_desc: String,
+    pub entries: Vec<(String, String)>,
+    pub selected_entry: usize,
+    pub active_entry_body: Option<String>,
+    pub safe_unlocked: bool,
+    pub status_line: String,
+}
+
+impl TerminalHackSession {
+    pub fn open(
+        term_inst: &TerminalInstance,
+        term_rec: Option<&TerminalRecord>,
+        rpg: &RpgState,
+    ) -> Self {
+        let player_science = rpg.skill(Skill::Science);
+        let difficulty = term_rec.map(|r| r.difficulty).unwrap_or(term_inst.difficulty);
+        let required_science = required_science_skill(difficulty);
+        let already_unlocked = term_inst.unlocked_by_default
+            || term_rec.map(|r| r.is_unlocked_by_default()).unwrap_or(false)
+            || rpg.hacked_terminals.contains(&term_inst.form_id);
+
+        let bank: &[&str] = match difficulty {
+            0 | 1 => WORDS_5,
+            2 => WORDS_6,
+            _ => WORDS_7,
+        };
+        // Higher Science trims dud candidate words for authentic RPG progression!
+        let base_count: usize = match difficulty {
+            0 => 6,
+            1 => 8,
+            2 => 9,
+            _ => 10,
+        };
+        let science_trim = ((player_science.saturating_sub(required_science)) / 25) as usize;
+        let word_count = base_count.saturating_sub(science_trim).clamp(4, bank.len());
+
+        // Deterministic shuffle from terminal_ref_id
+        let mut seed = term_inst.form_id ^ 0x9E37_79B9;
+        let mut indices: Vec<usize> = (0..bank.len()).collect();
+        for i in (1..indices.len()).rev() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let j = ((seed >> 16) as usize) % (i + 1);
+            indices.swap(i, j);
+        }
+        let words: Vec<String> = indices
+            .into_iter()
+            .take(word_count)
+            .map(|idx| bank[idx].to_string())
+            .collect();
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let password_idx = ((seed >> 16) as usize) % words.len().max(1);
+
+        let header_desc = term_rec
+            .map(|r| r.desc.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                "ROBCO INDUSTRIES UNIFIED OPERATING SYSTEM\nCOPYRIGHT 2075-2077 ROBCO INDUSTRIES"
+                    .to_string()
+            });
+        let mut entries: Vec<(String, String)> = term_rec
+            .map(|r| {
+                r.items
+                    .iter()
+                    .filter(|it| !it.label.trim().is_empty())
+                    .map(|it| {
+                        let body = if !it.result_text.trim().is_empty() {
+                            it.result_text.trim().to_string()
+                        } else {
+                            "Command executed successfully.".to_string()
+                        };
+                        (it.label.trim().to_string(), body)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            if term_inst.linked_ref_id.is_some() {
+                entries.push((
+                    "Disengage Safe Lock".to_string(),
+                    "Clearance granted. Linked security safe unlocked!".to_string(),
+                ));
+            }
+            entries.push((
+                "System Status Log".to_string(),
+                "Goodsprings Schoolhouse Terminal — All subsystems nominal.".to_string(),
+            ));
+        }
+
+        let safe_unlocked = term_inst
+            .linked_ref_id
+            .map(|lid| rpg.unlocked_refs.contains(&lid))
+            .unwrap_or(false);
+
+        Self {
+            terminal_ref_id: term_inst.form_id,
+            terminal_base_id: term_inst.base_id,
+            terminal_name: term_inst.name.clone(),
+            difficulty,
+            required_science,
+            player_science,
+            linked_ref_id: term_inst.linked_ref_id,
+            attempts_left: 4,
+            max_attempts: 4,
+            tried: vec![false; words.len()],
+            words,
+            password_idx,
+            selected: 0,
+            history: Vec::new(),
+            unlocked: already_unlocked,
+            locked_out: false,
+            header_desc,
+            entries,
+            selected_entry: 0,
+            active_entry_body: None,
+            safe_unlocked,
+            status_line: if already_unlocked {
+                "ACCESS GRANTED — Select a terminal command.".to_string()
+            } else {
+                "ENTER PASSWORD NOW".to_string()
+            },
+        }
+    }
+
+    pub fn password(&self) -> &str {
+        self.words
+            .get(self.password_idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.unlocked {
+            if self.entries.is_empty() {
+                return;
+            }
+            let n = self.entries.len() as i32;
+            self.selected_entry = (self.selected_entry as i32 + delta).rem_euclid(n) as usize;
+        } else if !self.locked_out && !self.words.is_empty() {
+            let n = self.words.len() as i32;
+            self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
+        }
+    }
+
+    /// Submit the currently selected candidate password word.
+    pub fn submit_guess(&mut self, rpg: &mut RpgState) -> TerminalGuessOutcome {
+        if self.unlocked {
+            return TerminalGuessOutcome::AlreadyUnlocked;
+        }
+        if self.locked_out || self.words.is_empty() {
+            return TerminalGuessOutcome::LockedOut;
+        }
+        let idx = self.selected.min(self.words.len() - 1);
+        let guess = self.words[idx].clone();
+        let target = self.password().to_string();
+        let likeness = word_likeness(&guess, &target);
+        let wlen = target.len();
+        self.tried[idx] = true;
+        self.history.push((guess.clone(), likeness, wlen));
+
+        if idx == self.password_idx || likeness == wlen {
+            self.unlocked = true;
+            let first_hack = rpg.hacked_terminals.insert(self.terminal_ref_id);
+            let xp = if first_hack {
+                let _ = rpg.award_xp(25);
+                25
+            } else {
+                0
+            };
+            let mut linked_safe_unlocked = false;
+            if let Some(lid) = self.linked_ref_id {
+                if rpg.unlocked_refs.insert(lid) {
+                    linked_safe_unlocked = true;
+                }
+                self.safe_unlocked = true;
+            }
+            self.status_line = if linked_safe_unlocked {
+                format!("EXACT MATCH! Access Granted (+{xp} XP) — Linked Safe Unlocked!")
+            } else if xp > 0 {
+                format!("EXACT MATCH! Access Granted (+{xp} XP)")
+            } else {
+                "EXACT MATCH! Access Granted.".to_string()
+            };
+            TerminalGuessOutcome::Unlocked {
+                xp_awarded: xp,
+                linked_safe_unlocked,
+            }
+        } else {
+            self.attempts_left = self.attempts_left.saturating_sub(1);
+            if self.attempts_left == 0 {
+                self.locked_out = true;
+                self.status_line = "TERMINAL LOCKED — Exit and retry.".to_string();
+                TerminalGuessOutcome::LockedOut
+            } else {
+                self.status_line = format!(
+                    "Entry denied. Likeness={likeness}/{wlen} ({} left)",
+                    self.attempts_left
+                );
+                TerminalGuessOutcome::Wrong {
+                    likeness,
+                    word_len: wlen,
+                    attempts_left: self.attempts_left,
+                }
+            }
+        }
+    }
+
+    /// Execute the selected menu entry once the terminal is unlocked (e.g. Disengage Safe Lock).
+    pub fn activate_entry(&mut self, rpg: &mut RpgState) -> Option<String> {
+        if !self.unlocked || self.entries.is_empty() {
+            return None;
+        }
+        let (label, body) = self.entries[self.selected_entry.min(self.entries.len() - 1)].clone();
+        self.active_entry_body = Some(body.clone());
+        let llow = label.to_ascii_lowercase();
+        if (llow.contains("unlock") || llow.contains("disengage") || llow.contains("safe"))
+            && self.linked_ref_id.is_some()
+        {
+            if let Some(lid) = self.linked_ref_id {
+                rpg.unlocked_refs.insert(lid);
+                self.safe_unlocked = true;
+                self.status_line = "Linked Safe Unlocked!".to_string();
+                return Some("Linked Safe Unlocked!".to_string());
+            }
+        }
+        self.status_line = label;
+        Some(body)
+    }
+}
+
+// ============================================================================
+// 5. Campfire Crafting (`By a Campfire on the Trail` — `UiOverlay::Craft`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct CraftIngredient {
+    pub edid: &'static str,
+    pub name_en: &'static str,
+    pub name_zh: &'static str,
+    pub qty: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CraftRecipe {
+    pub id: &'static str,
+    pub output_edid: &'static str,
+    pub name_en: &'static str,
+    pub name_zh: &'static str,
+    pub effect_en: &'static str,
+    pub effect_zh: &'static str,
+    pub output_qty: u32,
+    pub req_survival: u8,
+    pub ingredients: &'static [CraftIngredient],
+}
+
+pub const CRAFT_RECIPES: &[CraftRecipe] = &[
+    CraftRecipe {
+        id: "healing_powder",
+        output_edid: "NVHealingPowder",
+        name_en: "Healing Powder",
+        name_zh: "治疗粉",
+        effect_en: "Restores 36 HP",
+        effect_zh: "恢复 36 点生命",
+        output_qty: 1,
+        req_survival: 0,
+        ingredients: &[
+            CraftIngredient {
+                edid: "BrocFlower",
+                name_en: "Broc Flower",
+                name_zh: "布罗克花",
+                qty: 1,
+            },
+            CraftIngredient {
+                edid: "XanderRoot",
+                name_en: "Xander Root",
+                name_zh: "仙德根",
+                qty: 1,
+            },
+        ],
+    },
+    CraftRecipe {
+        id: "gecko_steak",
+        output_edid: "NVGeckoSteak",
+        name_en: "Gecko Steak",
+        name_zh: "烤壁虎肉排",
+        effect_en: "Restores 45 HP",
+        effect_zh: "恢复 45 点生命",
+        output_qty: 1,
+        req_survival: 0,
+        ingredients: &[CraftIngredient {
+            edid: "NVGeckoMeat",
+            name_en: "Gecko Meat",
+            name_zh: "壁虎肉",
+            qty: 1,
+        }],
+    },
+    CraftRecipe {
+        id: "purified_water",
+        output_edid: "WaterPurified",
+        name_en: "Purified Water",
+        name_zh: "净化水",
+        effect_en: "Restores 20 HP (Rad-Free)",
+        effect_zh: "恢复 20 点生命 (无辐射)",
+        output_qty: 1,
+        req_survival: 0,
+        ingredients: &[CraftIngredient {
+            edid: "WaterUnpurified",
+            name_en: "Dirty Water",
+            name_zh: "脏水",
+            qty: 1,
+        }],
+    },
+    CraftRecipe {
+        id: "wasteland_omelet",
+        output_edid: "WastelandOmeletNV",
+        name_en: "Wasteland Omelet",
+        name_zh: "废土煎蛋卷",
+        effect_en: "Restores 60 HP",
+        effect_zh: "恢复 60 点生命",
+        output_qty: 1,
+        req_survival: 15,
+        ingredients: &[
+            CraftIngredient {
+                edid: "NVGeckoMeat",
+                name_en: "Gecko Meat",
+                name_zh: "壁虎肉",
+                qty: 1,
+            },
+            CraftIngredient {
+                edid: "BrocFlower",
+                name_en: "Broc Flower",
+                name_zh: "布罗克花",
+                qty: 1,
+            },
+        ],
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CraftOutcome {
+    Crafted {
+        item_name: String,
+        quest_completed: bool,
+        toast: String,
+    },
+    MissingIngredients(String),
+    SurvivalTooLow { required: u8, current: u8 },
+}
+
+#[derive(Clone, Debug)]
+pub struct CampfireCraftSession {
+    pub selected: usize,
+    pub status_line: String,
+}
+
+impl Default for CampfireCraftSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CampfireCraftSession {
+    pub fn new() -> Self {
+        Self {
+            selected: 0,
+            status_line: String::new(),
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        let n = CRAFT_RECIPES.len() as i32;
+        self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
+    }
+
+    pub fn ingredient_have(esm: &EsmIndex, rpg: &RpgState, edid: &str) -> u32 {
+        esm.find_alch_by_edid(edid)
+            .map(|a| rpg.item_count(a.form_id))
+            .or_else(|| esm.find_misc_by_edid(edid).map(|m| rpg.item_count(m.form_id)))
+            .unwrap_or(0)
+    }
+
+    pub fn can_craft(esm: &EsmIndex, rpg: &RpgState, recipe: &CraftRecipe) -> bool {
+        if rpg.skill(Skill::Survival) < recipe.req_survival {
+            return false;
+        }
+        recipe
+            .ingredients
+            .iter()
+            .all(|ing| Self::ingredient_have(esm, rpg, ing.edid) >= ing.qty)
+    }
+
+    pub fn craft_selected(&mut self, esm: &EsmIndex, rpg: &mut RpgState) -> CraftOutcome {
+        let recipe = &CRAFT_RECIPES[self.selected.min(CRAFT_RECIPES.len() - 1)];
+        let surv = rpg.skill(Skill::Survival);
+        if surv < recipe.req_survival {
+            let msg = format!("Requires Survival {} (current: {surv})", recipe.req_survival);
+            self.status_line = msg;
+            return CraftOutcome::SurvivalTooLow {
+                required: recipe.req_survival,
+                current: surv,
+            };
+        }
+        let mut resolved_inputs: Vec<(u32, u32)> = Vec::new();
+        for ing in recipe.ingredients {
+            let fid = esm
+                .find_alch_by_edid(ing.edid)
+                .map(|a| a.form_id)
+                .or_else(|| esm.find_misc_by_edid(ing.edid).map(|m| m.form_id));
+            let Some(fid) = fid else {
+                let msg = format!("Missing {}", ing.name_en);
+                self.status_line = msg.clone();
+                return CraftOutcome::MissingIngredients(msg);
+            };
+            let have = rpg.item_count(fid);
+            if have < ing.qty {
+                let msg = format!("Need {}x {} (have {have})", ing.qty, ing.name_en);
+                self.status_line = msg.clone();
+                return CraftOutcome::MissingIngredients(msg);
+            }
+            resolved_inputs.push((fid, ing.qty));
+        }
+
+        for (fid, qty) in resolved_inputs {
+            rpg.remove_item(fid, qty);
+        }
+        let out_id = esm
+            .find_alch_by_edid(recipe.output_edid)
+            .map(|a| a.form_id)
+            .or_else(|| esm.find_alch_by_edid("Stimpak").map(|a| a.form_id));
+        if let Some(fid) = out_id {
+            rpg.add_item(esm, fid, recipe.output_qty);
+        }
+        let was_crafted = rpg.campfire_crafted;
+        let toast = rpg.on_campfire_crafted(esm, recipe.name_en);
+        self.status_line = toast.clone();
+        CraftOutcome::Crafted {
+            item_name: recipe.name_en.to_string(),
+            quest_completed: !was_crafted && rpg.campfire_crafted,
+            toast,
+        }
+    }
+}
+
+// ============================================================================
+// 6. Throwable Dynamite Ballistics & Area-of-Effect Explosion (`WeapNVDynamite`)
+// ============================================================================
+
+pub const DYNAMITE_FUSE_SECS: f32 = 1.8;
+pub const DYNAMITE_BLAST_RADIUS: f32 = 320.0;
+pub const DYNAMITE_BASE_DAMAGE: f32 = 80.0;
+const DYNAMITE_GRAVITY: f32 = -680.0;
+
+#[derive(Clone, Debug)]
+pub struct ActiveDynamite {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub fuse_remaining: f32,
+    pub radius: f32,
+    pub base_damage: f32,
+    pub bounced: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExplosionEffect {
+    pub pos: Vec3,
+    pub max_radius: f32,
+    pub age: f32,
+    pub duration: f32,
+}
+
+impl ExplosionEffect {
+    pub fn progress(&self) -> f32 {
+        (self.age / self.duration.max(0.01)).clamp(0.0, 1.0)
+    }
+
+    pub fn current_radius(&self) -> f32 {
+        let p = self.progress();
+        // Fast fiery expansion, lingering glow
+        let curve = 1.0 - (1.0 - p).powi(3);
+        self.max_radius * (0.18 + 0.82 * curve)
+    }
+
+    pub fn alpha(&self) -> f32 {
+        (1.0 - self.progress()).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DynamiteDetonation {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub hits: Vec<(usize, String, f32, bool)>,
+    pub bottles_shattered: Vec<(u32, String)>,
+    pub xp_awarded: u32,
+    pub level_up_toast: Option<String>,
+    pub quest_toast: Option<String>,
+}
+
+/// Spawn a thrown stick of Dynamite with ballistic upward arc scaled by Explosives skill!
+pub fn throw_dynamite(eye_pos: Vec3, aim_dir: Vec3, explosives_skill: u8) -> ActiveDynamite {
+    let dir = aim_dir.normalize_or_z();
+    let launch_pos = eye_pos.add(dir.scale(26.0));
+    let vel = Vec3::new(
+        dir.x * 500.0,
+        dir.y * 500.0,
+        dir.z * 500.0 + 165.0,
+    );
+    let skill_mult = 1.0 + (explosives_skill.min(100) as f32) * 0.005;
+    ActiveDynamite {
+        pos: launch_pos,
+        vel,
+        fuse_remaining: DYNAMITE_FUSE_SECS,
+        radius: DYNAMITE_BLAST_RADIUS,
+        base_damage: DYNAMITE_BASE_DAMAGE * skill_mult,
+        bounced: false,
+    }
+}
+
+/// Advance all flying dynamite sticks with gravity, `SpatialCollider` bounce, fuse countdown,
+/// and AOE splash detonation!
+pub fn step_dynamite_projectiles(
+    dt: f32,
+    dynamites: &mut Vec<ActiveDynamite>,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<DynamiteDetonation> {
+    let dt = dt.clamp(0.0001, 0.05);
+    let mut detonations = Vec::new();
+    let mut i = 0;
+    while i < dynamites.len() {
+        let d = &mut dynamites[i];
+        d.fuse_remaining -= dt;
+        d.vel.z += DYNAMITE_GRAVITY * dt;
+        let step_vec = d.vel.scale(dt);
+        let step_len = step_vec.length();
+        if step_len > 1e-4 {
+            let dir = step_vec.scale(1.0 / step_len);
+            if let Some(hit_t) = scene.collider.raycast_distance(d.pos, dir, step_len + 6.0) {
+                let travel = (hit_t - 4.0).max(0.0);
+                d.pos = d.pos.add(dir.scale(travel));
+                // Bounce with damped horizontal dirt friction & vertical restitution
+                d.vel.x *= 0.26;
+                d.vel.y *= 0.26;
+                d.vel.z = (-d.vel.z * 0.28).max(0.0);
+                d.bounced = true;
+            } else {
+                let next_pos = d.pos.add(step_vec);
+                // Also clamp above terrain heightfield
+                if let Some(tz) = scene.collider.terrain().sample(next_pos.x, next_pos.y) {
+                    if next_pos.z <= tz + 4.0 {
+                        d.pos = Vec3::new(next_pos.x, next_pos.y, tz + 4.0);
+                        d.vel.x *= 0.26;
+                        d.vel.y *= 0.26;
+                        d.vel.z = (-d.vel.z * 0.28).max(0.0);
+                        d.bounced = true;
+                    } else {
+                        d.pos = next_pos;
+                    }
+                } else {
+                    d.pos = next_pos;
+                }
+            }
+        }
+
+        if d.fuse_remaining <= 0.0 {
+            let det = detonate_dynamite(d.pos, d.radius, d.base_damage, scene, actors, runtimes, rpg);
+            detonations.push(det);
+            dynamites.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    detonations
+}
+
+pub fn detonate_dynamite(
+    blast_pos: Vec3,
+    radius: f32,
+    base_damage: f32,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> DynamiteDetonation {
+    let mut hits = Vec::new();
+    let mut xp_awarded = 0u32;
+    let mut level_up_toast = None;
+    let mut quest_toast = None;
+
+    for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
+        if !rt.is_alive_active() {
+            continue;
+        }
+        // Protect friendly Goodsprings allies from accidental player splash during the street battle
+        if actor.faction == crate::actors::FactionGroup::PlayerAllies && !rt.hostile {
+            continue;
+        }
+        let center = rt.world_aabb.center();
+        let dist = center.sub(blast_pos).length();
+        if dist > radius {
+            continue;
+        }
+        let falloff = (1.0 - 0.65 * (dist / radius.max(1.0))).clamp(0.35, 1.0);
+        let dmg = compute_damage(base_damage * falloff, actor.dt, false);
+        rt.hp = (rt.hp - dmg).max(0.0);
+        rt.hostile = true;
+        rt.hurt_flash = 1.0;
+        let mut killed = false;
+        if rt.hp <= 0.0 {
+            rt.state = ActorAiState::Dead;
+            rt.hostile = false;
+            killed = true;
+            rpg.dead_actors.insert(actor.form_id);
+            xp_awarded = xp_awarded.saturating_add(25);
+            if let Some(lu) = rpg.award_xp(25) {
+                level_up_toast = Some(lu);
+            }
+            if let Some(qt) = rpg.on_actor_killed(&actor.name) {
+                quest_toast = Some(qt);
+            }
+        }
+        hits.push((idx, actor.name.clone(), dmg, killed));
+    }
+
+    // Dynamite blast also shatters nearby Sunset Sarsaparilla target bottles!
+    let mut bottles_shattered = Vec::new();
+    for b in &scene.target_bottles {
+        if rpg.broken_bottles.contains(&b.form_id) {
+            continue;
+        }
+        if b.pos.sub(blast_pos).length() <= radius {
+            if let Some(toast) = rpg.on_bottle_shattered(b.form_id) {
+                bottles_shattered.push((b.form_id, toast));
+            }
+        }
+    }
+
+    DynamiteDetonation {
+        pos: blast_pos,
+        radius,
+        hits,
+        bottles_shattered,
+        xp_awarded,
+        level_up_toast,
+        quest_toast,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1940,258 @@ mod tests {
         let s_low = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 15);
         let s_high = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 75);
         assert!(s_high.sweet_half_width > s_low.sweet_half_width);
+    }
+
+    #[test]
+    fn terminal_hacking_likeness_unlocks_and_frees_linked_safe() {
+        assert_eq!(word_likeness("VAULT", "VAULT"), 5);
+        assert_eq!(word_likeness("VAULT", "FAULT"), 4);
+        assert_eq!(word_likeness("POWER", "GHOST"), 0);
+
+        use openbryo_formats::esm::{TerminalMenuItem, TerminalRecord};
+        use openbryo_formats::math::Aabb;
+        let inst = TerminalInstance {
+            form_id: 0x0011_a30a,
+            base_id: 0x0006_4b87,
+            edid: "DefaultUnlockTermDESK1Easy".into(),
+            name: "Terminal".into(),
+            pos: Vec3::ZERO,
+            aabb: Aabb::EMPTY,
+            difficulty: 1,
+            unlocked_by_default: false,
+            linked_ref_id: Some(0x0011_64c0),
+        };
+        let rec = TerminalRecord {
+            form_id: 0x0006_4b87,
+            edid: "DefaultUnlockTermDESK1Easy".into(),
+            full_name: "Terminal".into(),
+            desc: "SoftLock Solutions, Inc".into(),
+            difficulty: 1,
+            flags: 0,
+            items: vec![TerminalMenuItem {
+                label: "Disengage Lock".into(),
+                result_text: "Clearance granted, Unlocking...".into(),
+                note_id: None,
+            }],
+        };
+
+        let mut rpg = RpgState::default();
+        let mut sess = TerminalHackSession::open(&inst, Some(&rec), &rpg);
+        assert_eq!(sess.attempts_left, 4);
+        assert!(!sess.unlocked);
+
+        // Wrong guess decrements attempts and returns accurate likeness
+        let wrong_idx = (sess.password_idx + 1) % sess.words.len();
+        sess.selected = wrong_idx;
+        let wrong = sess.submit_guess(&mut rpg);
+        match wrong {
+            TerminalGuessOutcome::Wrong { attempts_left, .. } => assert_eq!(attempts_left, 3),
+            other => panic!("expected Wrong, got {other:?}"),
+        }
+
+        // Correct password unlocks terminal (+25 XP), records hacked_terminals, and unlocks linked safe!
+        sess.selected = sess.password_idx;
+        let ok = sess.submit_guess(&mut rpg);
+        assert_eq!(
+            ok,
+            TerminalGuessOutcome::Unlocked {
+                xp_awarded: 25,
+                linked_safe_unlocked: true
+            }
+        );
+        assert!(sess.unlocked);
+        assert!(rpg.hacked_terminals.contains(&0x0011_a30a));
+        assert!(rpg.unlocked_refs.contains(&0x0011_64c0));
+        assert_eq!(rpg.xp, 25);
+    }
+
+    #[test]
+    fn campfire_crafting_makes_healing_powder_and_completes_quest() {
+        let mut alchs = HashMap::new();
+        for (fid, edid, name, heal) in [
+            (0x0013_b2ba, "BrocFlower", "Broc Flower", 2.0),
+            (0x0013_b2b9, "XanderRoot", "Xander Root", 2.0),
+            (0x0013_6a1d, "NVHealingPowder", "Healing Powder", 36.0),
+            (0x0011_b9ae, "NVGeckoMeat", "Gecko Meat", 5.0),
+            (0x000e_2f65, "NVGeckoSteak", "Gecko Steak", 45.0),
+        ] {
+            alchs.insert(
+                fid,
+                AlchRecord {
+                    form_id: fid,
+                    edid: edid.into(),
+                    full_name: name.into(),
+                    model: None,
+                    weight: 0.2,
+                    value: 10,
+                    heal_hp: heal,
+                    rad_delta: 0.0,
+                },
+            );
+        }
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            alchs,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        rpg.add_item(&esm, 0x0013_b2ba, 1);
+        rpg.add_item(&esm, 0x0013_b2b9, 1);
+
+        let mut craft = CampfireCraftSession::new();
+        assert!(CampfireCraftSession::can_craft(&esm, &rpg, &CRAFT_RECIPES[0]));
+        let res = craft.craft_selected(&esm, &mut rpg);
+        match res {
+            CraftOutcome::Crafted {
+                item_name,
+                quest_completed,
+                ..
+            } => {
+                assert_eq!(item_name, "Healing Powder");
+                assert!(quest_completed);
+            }
+            other => panic!("expected Crafted, got {other:?}"),
+        }
+        assert!(rpg.campfire_crafted);
+        assert_eq!(rpg.item_count(0x0013_6a1d), 1);
+        assert_eq!(rpg.item_count(0x0013_b2ba), 0);
+        assert_eq!(rpg.xp, 50);
+    }
+
+    #[test]
+    fn dynamite_ballistic_arc_bounces_and_deals_aoe_splash_damage() {
+        use openbryo_formats::math::{Aabb, Mat3, Transform};
+        use crate::actors::{ActorRaidRole, FactionGroup};
+        use crate::physics::SpatialCollider;
+        use crate::scene::{CameraSpawn, SceneStats};
+
+        let mut collider = SpatialCollider::default();
+        collider.add_triangle(
+            Vec3::new(-500.0, -500.0, 0.0),
+            Vec3::new(500.0, -500.0, 0.0),
+            Vec3::new(500.0, 500.0, 0.0),
+        );
+        collider.add_triangle(
+            Vec3::new(-500.0, -500.0, 0.0),
+            Vec3::new(500.0, 500.0, 0.0),
+            Vec3::new(-500.0, 500.0, 0.0),
+        );
+        let raider = ActorInstance {
+            form_id: 0x00F1_E002,
+            base_id: 0x0015_F312,
+            race_id: None,
+            name: "Powder Ganger".into(),
+            edid: "GoodspringsPowderGangerHM".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 65.0,
+            attack_damage: 10.0,
+            dt: 2.0,
+            hostile_by_default: true,
+            faction: FactionGroup::PowderGangers,
+            has_ranged_weapon: true,
+            raid_role: ActorRaidRole::Normal,
+            loot_items: Vec::new(),
+            transform: Transform {
+                translation: Vec3::new(0.0, 420.0, 0.0),
+                rotation: Mat3::IDENTITY,
+                scale: 1.0,
+            },
+            local_aabb: Aabb {
+                min: Vec3::new(-20.0, -20.0, 0.0),
+                max: Vec3::new(20.0, 20.0, 120.0),
+            },
+            local_height: 120.0,
+            aabb: Aabb {
+                min: Vec3::new(-20.0, 400.0, 0.0),
+                max: Vec3::new(20.0, 440.0, 120.0),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+        };
+        let scene = Scene {
+            name: "Test".into(),
+            display_name: "Test".into(),
+            cell_form_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.5; 3],
+            fog_color: [0.5; 3],
+            fog_near: 1000.0,
+            fog_far: 5000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: vec![raider],
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            target_bottles: Vec::new(),
+            water: None,
+            collider,
+            default_camera: CameraSpawn {
+                pos: Vec3::new(0.0, 0.0, 100.0),
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+        let mut rpg = RpgState::default();
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dyns = vec![throw_dynamite(
+            Vec3::new(0.0, 0.0, 100.0),
+            Vec3::new(0.0, 1.0, -0.15),
+            25,
+        )];
+        let mut dets = Vec::new();
+        for _ in 0..80 {
+            dets.extend(step_dynamite_projectiles(
+                0.03,
+                &mut dyns,
+                &scene,
+                &scene.actors,
+                &mut runtimes,
+                &mut rpg,
+            ));
+            if !dets.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(dets.len(), 1);
+        assert!(!dets[0].hits.is_empty(), "dynamite AOE should hit nearby Powder Ganger");
+        assert!(runtimes[0].hp < 65.0);
     }
 }

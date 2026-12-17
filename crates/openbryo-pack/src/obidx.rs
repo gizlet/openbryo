@@ -13,8 +13,8 @@ use openbryo_formats::esm::{
     DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
     HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord,
     LoadingScreenRecord, MiscRecord, NpcRecord, QuestObjective, QuestRecord, QuestStage,
-    RaceGenderParts, RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TextureSet, WeaponRecord,
-    WorldMeta,
+    RaceGenderParts, RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem,
+    TerminalRecord, TextureSet, WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -100,6 +100,11 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_str(r.skeleton_model.as_deref());
         write_u32_vec(&mut w, &r.inventory);
         write_u32_i32_vec(&mut w, &r.item_counts);
+        w.write_u32(r.factions.len() as u32);
+        for &(fid, rank) in &r.factions {
+            w.write_u32(fid);
+            w.write_u8(rank as u8);
+        }
     }
 
     // 5. Creatures
@@ -123,6 +128,11 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_i16(r.attack_damage);
         w.write_u8(r.aggression);
         write_u32_i32_vec(&mut w, &r.inventory);
+        w.write_u32(r.factions.len() as u32);
+        for &(fid, rank) in &r.factions {
+            w.write_u32(fid);
+            w.write_u8(rank as u8);
+        }
     }
 
     // 6. Races
@@ -428,6 +438,33 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&ls.desc);
     }
 
+    // 28. Terminals (`TERM`)
+    let term_keys = sorted_keys(&esm.terminals);
+    w.write_u32(term_keys.len() as u32);
+    for k in term_keys {
+        let t = &esm.terminals[&k];
+        w.write_u32(t.form_id);
+        w.write_str(&t.edid);
+        w.write_str(&t.full_name);
+        w.write_str(&t.desc);
+        w.write_u8(t.difficulty);
+        w.write_u8(t.flags);
+        w.write_u32(t.items.len() as u32);
+        for it in &t.items {
+            w.write_str(&it.label);
+            w.write_str(&it.result_text);
+            w.write_opt_u32(it.note_id);
+        }
+    }
+
+    // 29. Factions (`FACT`)
+    let fact_keys = sorted_keys(&esm.factions);
+    w.write_u32(fact_keys.len() as u32);
+    for k in fact_keys {
+        w.write_u32(k);
+        w.write_str(&esm.factions[&k]);
+    }
+
     w.into_bytes()
 }
 
@@ -551,6 +588,13 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let skeleton_model = r.read_opt_str()?;
         let inventory = read_u32_vec(&mut r)?;
         let item_counts = read_u32_i32_vec(&mut r)?;
+        let fn_len = r.read_u32()? as usize;
+        let mut factions = Vec::with_capacity(fn_len);
+        for _ in 0..fn_len {
+            let fid = r.read_u32()?;
+            let rank = r.read_u8()? as i8;
+            factions.push((fid, rank));
+        }
         npcs.insert(
             form_id,
             NpcRecord {
@@ -572,6 +616,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 skeleton_model,
                 inventory,
                 item_counts,
+                factions,
             },
         );
     }
@@ -597,6 +642,13 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let attack_damage = r.read_i16()?;
         let aggression = r.read_u8()?;
         let inventory = read_u32_i32_vec(&mut r)?;
+        let fn_len = r.read_u32()? as usize;
+        let mut factions = Vec::with_capacity(fn_len);
+        for _ in 0..fn_len {
+            let fid = r.read_u32()?;
+            let rank = r.read_u8()? as i8;
+            factions.push((fid, rank));
+        }
         creatures.insert(
             form_id,
             CreaRecord {
@@ -613,6 +665,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 attack_damage,
                 aggression,
                 inventory,
+                factions,
             },
         );
     }
@@ -1124,6 +1177,48 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         });
     }
 
+    // 28. Terminals (`TERM`)
+    let tn = r.read_u32()? as usize;
+    let mut terminals = HashMap::with_capacity(tn);
+    for _ in 0..tn {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let desc = r.read_str()?;
+        let difficulty = r.read_u8()?;
+        let flags = r.read_u8()?;
+        let inum = r.read_u32()? as usize;
+        let mut items = Vec::with_capacity(inum);
+        for _ in 0..inum {
+            items.push(TerminalMenuItem {
+                label: r.read_str()?,
+                result_text: r.read_str()?,
+                note_id: r.read_opt_u32()?,
+            });
+        }
+        terminals.insert(
+            form_id,
+            TerminalRecord {
+                form_id,
+                edid,
+                full_name,
+                desc,
+                difficulty,
+                flags,
+                items,
+            },
+        );
+    }
+
+    // 29. Factions (`FACT`)
+    let fac_n = r.read_u32()? as usize;
+    let mut factions = HashMap::with_capacity(fac_n);
+    for _ in 0..fac_n {
+        let fid = r.read_u32()?;
+        let edid = r.read_str()?;
+        factions.insert(fid, edid);
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1156,7 +1251,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         Some(dialogue),
     )
     .with_voice_types(voice_types)
-    .with_loading_screens(loading_screens))
+    .with_loading_screens(loading_screens)
+    .with_terminals(terminals)
+    .with_factions(factions))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1601,6 +1698,7 @@ mod tests {
                 skeleton_model: None,
                 inventory: Vec::new(),
                 item_counts: Vec::new(),
+                factions: vec![(0x0010_4c6e, 0)],
             },
         );
         let mut globals = HashMap::new();
@@ -1701,7 +1799,27 @@ mod tests {
             edid: "EnclaveLoadScreen01".into(),
             icon: "textures\\interface\\loading\\loading_desktop01.dds".into(),
             desc: "War never changes in the Mojave Wasteland.".into(),
-        }]);
+        }])
+        .with_terminals(HashMap::from([(
+            0x0006_4b87,
+            TerminalRecord {
+                form_id: 0x0006_4b87,
+                edid: "DefaultUnlockTermDESK1Easy".into(),
+                full_name: "Terminal".into(),
+                desc: "SoftLock Solutions, Inc".into(),
+                difficulty: 1,
+                flags: 0,
+                items: vec![TerminalMenuItem {
+                    label: "Disengage Lock".into(),
+                    result_text: "Unlocking...".into(),
+                    note_id: None,
+                }],
+            },
+        )]))
+        .with_factions(HashMap::from([(
+            0x0010_4c6e,
+            "GoodspringsFaction".to_string(),
+        )]));
 
         let bytes = encode_esm_index(&esm);
         let decoded = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
@@ -1733,5 +1851,11 @@ mod tests {
         assert_eq!(decoded.scripts[&0x4001].edid, "NightQuestScript");
         assert_eq!(dd.speaker_infos[&0x104C0C], vec![0]);
         assert_eq!(dd.topic_infos[&0xD001], vec![0]);
+        assert_eq!(
+            decoded.find_terminal_by_edid("DefaultUnlockTermDESK1Easy").unwrap().difficulty,
+            1
+        );
+        assert_eq!(decoded.find_faction_edid(0x0010_4c6e), Some("GoodspringsFaction"));
+        assert_eq!(decoded.npcs[&0x104C78].factions, vec![(0x0010_4c6e, 0)]);
     }
 }

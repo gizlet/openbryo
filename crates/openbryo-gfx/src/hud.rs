@@ -26,6 +26,12 @@ const COL_RED: [u8; 4] = [235, 72, 58, 245];
 const COL_RED_BRIGHT: [u8; 4] = [255, 118, 102, 255];
 const COL_GREEN: [u8; 4] = [120, 255, 148, 250];
 const COL_GREEN_TEXT: [u8; 4] = [176, 255, 192, 255];
+const COL_TERM_BG: [u8; 4] = [6, 18, 9, 244];
+const COL_TERM_PANEL: [u8; 4] = [10, 28, 14, 232];
+const COL_TERM_GREEN: [u8; 4] = [78, 255, 128, 250];
+const COL_TERM_BRIGHT: [u8; 4] = [182, 255, 198, 255];
+const COL_TERM_DIM: [u8; 4] = [44, 142, 72, 224];
+const COL_TERM_DARK: [u8; 4] = [8, 26, 12, 255];
 const COL_SHADOW: [u8; 4] = [8, 6, 3, 235];
 const COL_DARK_TEXT: [u8; 4] = [18, 12, 6, 255];
 
@@ -47,10 +53,18 @@ pub struct EnemyBarState {
     pub hostile: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StealthHudState {
+    Hidden,
+    Caution,
+    Danger,
+}
+
 #[derive(Clone, Debug)]
 pub struct HitMarkerState {
     pub label: String,
     pub headshot: bool,
+    pub sneak_crit: bool,
     pub alpha: f32,
 }
 
@@ -446,6 +460,52 @@ pub struct PauseUiState {
     pub status_line: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct TerminalUiState {
+    pub terminal_name: String,
+    pub difficulty_label: String,
+    pub player_science: u8,
+    pub required_science: u8,
+    pub attempts_left: u8,
+    pub max_attempts: u8,
+    pub words: Vec<String>,
+    pub tried: Vec<bool>,
+    pub selected: usize,
+    pub history: Vec<(String, usize, usize)>,
+    pub unlocked: bool,
+    pub locked_out: bool,
+    pub header_desc: String,
+    pub entries: Vec<String>,
+    pub selected_entry: usize,
+    pub active_entry_body: Option<String>,
+    pub safe_unlocked: bool,
+    pub status_line: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CraftIngredientRow {
+    pub name: String,
+    pub have: u32,
+    pub need: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CraftRecipeRow {
+    pub name: String,
+    pub effect: String,
+    pub req_survival: u8,
+    pub craftable: bool,
+    pub ingredients: Vec<CraftIngredientRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CraftUiState {
+    pub survival_skill: u8,
+    pub recipes: Vec<CraftRecipeRow>,
+    pub selected: usize,
+    pub status_line: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
@@ -460,6 +520,8 @@ pub enum UiOverlay {
     Vats(VatsUiState),
     Barter(BarterUiState),
     Lockpick(LockpickUiState),
+    Terminal(TerminalUiState),
+    Craft(CraftUiState),
     Pause(PauseUiState),
     SaveLoad(SaveLoadUiState),
     Settings(SettingsUiState),
@@ -480,6 +542,7 @@ pub struct HudState {
     pub weapon_name: String,
     pub weapon_holstered: bool,
     pub stance_tag: Option<String>,
+    pub stealth: Option<StealthHudState>,
     pub ammo_clip: Option<u32>,
     pub ammo_reserve: Option<u32>,
     pub compass: CompassState,
@@ -509,6 +572,7 @@ impl Default for HudState {
             weapon_name: "Unarmed".to_string(),
             weapon_holstered: false,
             stance_tag: None,
+            stealth: None,
             ammo_clip: None,
             ammo_reserve: None,
             compass: CompassState::default(),
@@ -913,6 +977,8 @@ impl HudRenderer {
                     UiOverlay::Vats(vats) => draw_vats_overlay(&mut cv, w, h, s, lang, vats, telemetry_bottom),
                     UiOverlay::Barter(barter) => draw_barter_overlay(&mut cv, w, h, s, lang, barter),
                     UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut cv, w, h, s, lang, lp),
+                    UiOverlay::Terminal(term) => draw_terminal_overlay(&mut cv, w, h, s, lang, term),
+                    UiOverlay::Craft(craft) => draw_craft_overlay(&mut cv, w, h, s, lang, craft),
                     UiOverlay::Pause(pause) => draw_pause_overlay(&mut cv, w, h, s, lang, pause),
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
@@ -1009,11 +1075,43 @@ fn draw_ingame_hud(
         cv.rect(cx - 1.0, cy - 1.0, 2.0, 2.0, ret_col);
     }
 
+    // 1b. Authentic Fallout Stealth / Sneak indicator right above the crosshair
+    if let Some(st) = state.stealth {
+        let (label, col, border_col) = match st {
+            StealthHudState::Hidden => (
+                lang.pick("[ HIDDEN ]", "[ 隐藏 ]"),
+                COL_GREEN_TEXT,
+                COL_GREEN,
+            ),
+            StealthHudState::Caution => (
+                lang.pick("[ CAUTION ]", "[ 注意 ]"),
+                COL_AMBER_BRIGHT,
+                COL_AMBER,
+            ),
+            StealthHudState::Danger => (
+                lang.pick("[ DANGER ]", "[ 危险 ]"),
+                COL_RED_BRIGHT,
+                COL_RED,
+            ),
+        };
+        let tw = cv.measure(label, s);
+        let pad_x = 8.0 * s;
+        let pad_y = 3.0 * s;
+        let bw = tw + pad_x * 2.0;
+        let bh = th + pad_y * 2.0;
+        let bx = (cx - bw * 0.5).floor();
+        let by = (cy - gap - arm_len - bh - 10.0 * s).floor();
+        cv.panel(bx, by, bw, bh, 1.2 * s, [10, 8, 5, 196], border_col);
+        cv.text_shadow(bx + pad_x, by + pad_y, s, label, col, COL_SHADOW);
+    }
+
     // 2. Hitmarker flash & floating damage number
     if let Some(hm) = &state.hitmarker {
         if hm.alpha > 0.02 {
             let a = (hm.alpha.clamp(0.0, 1.0) * 255.0) as u8;
-            let hc = if hm.headshot {
+            let hc = if hm.sneak_crit {
+                [255, 210, 66, a]
+            } else if hm.headshot {
                 [255, 88, 72, a]
             } else {
                 [255, 232, 130, a]
@@ -1026,9 +1124,14 @@ fn draw_ingame_hud(
             cv.rect(cx + d, cy + d + t - 2.0, t, 2.0, hc);
 
             let tw = cv.measure(&hm.label, s);
+            let hm_y = if state.stealth.is_some() {
+                (cy + gap + arm_len + 10.0 * s).floor()
+            } else {
+                (cy - 22.0 * s - th * 0.4).floor()
+            };
             cv.text_shadow(
                 (cx - tw * 0.5).floor(),
-                (cy - 22.0 * s - th * 0.4).floor(),
+                hm_y,
                 s,
                 &hm.label,
                 hc,
@@ -2651,6 +2754,376 @@ fn draw_lockpick_overlay(
     cv.text_shadow(px + pad, footer_y, s, &cv.truncate(hint, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
 }
 
+fn draw_terminal_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    term: &TerminalUiState,
+) {
+    let th = cv.text_h(s);
+    let lh = cv.line_h(s);
+    let rh = cv.row_h(s);
+
+    // Subtle green-tinted CRT backdrop dim
+    cv.rect(0.0, 0.0, w, h, [2, 10, 4, 178]);
+
+    let pw = (w * 0.88).min(620.0 * s).max(520.0_f32.min(w - 16.0));
+    let ph = (h * 0.84).min(420.0 * s).max(340.0_f32.min(h - 16.0));
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+
+    // Outer & inner ROBCO green phosphor CRT border
+    cv.panel(px, py, pw, ph, (2.0 * s).max(2.0), COL_TERM_BG, COL_TERM_GREEN);
+    let ins = 4.0 * s;
+    cv.panel(
+        px + ins,
+        py + ins,
+        pw - ins * 2.0,
+        ph - ins * 2.0,
+        (1.0 * s).max(1.0),
+        [0, 0, 0, 0],
+        COL_TERM_DIM,
+    );
+
+    // Subtle CRT scanlines every 6px for iconic Termlink authenticity (very few quads)
+    let mut sy = py + 12.0 * s;
+    while sy < py + ph - 12.0 * s {
+        cv.rect(px + ins + 2.0, sy, pw - ins * 2.0 - 4.0, 1.0, [24, 96, 40, 26]);
+        sy += (6.0 * s).max(5.0);
+    }
+
+    let inner_x = px + 14.0 * s;
+    let inner_w = pw - 28.0 * s;
+    let mut y = py + 12.0 * s;
+
+    // Header banner
+    let header_title = lang.pick(
+        "ROBCO INDUSTRIES (TM) TERMLINK PROTOCOL",
+        "罗科工业 (TM) TERMLINK 终端协议",
+    );
+    cv.text_shadow(inner_x, y, s, &cv.truncate(header_title, s, inner_w), COL_TERM_BRIGHT, COL_SHADOW);
+    let sci_str = match lang {
+        UiLang::En => format!("SCI {}/{} [{}]", term.player_science, term.required_science, term.difficulty_label),
+        UiLang::Zh => format!("科学 {}/{} [{}]", term.player_science, term.required_science, term.difficulty_label),
+    };
+    let sci_w = cv.measure(&sci_str, s);
+    if inner_x + inner_w - sci_w > inner_x + cv.measure(header_title, s) + 8.0 * s {
+        cv.text_shadow(inner_x + inner_w - sci_w, y, s, &sci_str, COL_TERM_GREEN, COL_SHADOW);
+    }
+    y += lh + 2.0 * s;
+    cv.rect(inner_x, y, inner_w, 1.5 * s, COL_TERM_DIM);
+    y += 6.0 * s;
+
+    let footer_h = lh + 10.0 * s;
+    let status_h = lh + 10.0 * s;
+    let content_bottom = py + ph - footer_h - status_h - 14.0 * s;
+
+    if !term.unlocked {
+        // Attempts remaining row with glowing green blocks
+        let att_label = match lang {
+            UiLang::En => format!("ATTEMPTS LEFT ({}):", term.attempts_left),
+            UiLang::Zh => format!("剩余尝试次数 ({}):", term.attempts_left),
+        };
+        cv.text_shadow(inner_x, y, s, &att_label, COL_TERM_GREEN, COL_SHADOW);
+        let mut bx = inner_x + cv.measure(&att_label, s) + 10.0 * s;
+        let sq = (th * 0.78).max(9.0);
+        for i in 0..term.max_attempts {
+            let col = if i < term.attempts_left {
+                COL_TERM_BRIGHT
+            } else {
+                [18, 56, 28, 180]
+            };
+            cv.rect(bx, y + (th - sq) * 0.5, sq, sq, col);
+            bx += sq + 5.0 * s;
+        }
+        y += lh + 6.0 * s;
+
+        let left_w = (inner_w * 0.56).floor();
+        let right_x = inner_x + left_w + 10.0 * s;
+        let right_w = (inner_w - left_w - 10.0 * s).max(80.0);
+        let box_h = (content_bottom - y).max(80.0);
+
+        // Left pane: 2-column memory hex dump + candidate passwords
+        cv.panel(inner_x, y, left_w, box_h, 1.0 * s, COL_TERM_PANEL, COL_TERM_DIM);
+        let col_w = ((left_w - 16.0 * s) * 0.5).floor();
+        let rows_per_col = ((term.words.len() + 1) / 2).max(1);
+        for (i, word) in term.words.iter().enumerate() {
+            let col_idx = i / rows_per_col;
+            let row_idx = i % rows_per_col;
+            let rx = inner_x + 8.0 * s + (col_idx as f32) * col_w;
+            let ry = y + 8.0 * s + (row_idx as f32) * (rh + 3.0 * s);
+            if ry + rh > y + box_h - 4.0 * s {
+                continue;
+            }
+            let addr = 0xF940u32 + (i as u32) * 0x18;
+            let is_sel = i == term.selected;
+            let is_tried = term.tried.get(i).copied().unwrap_or(false);
+            let row_txt = if is_tried {
+                format!("0x{addr:04X}  .....")
+            } else {
+                format!("0x{addr:04X}  {word}")
+            };
+            let tr = cv.truncate(&row_txt, s, col_w - 6.0 * s);
+            if is_sel {
+                cv.rect(rx - 3.0 * s, ry - 1.0 * s, col_w - 2.0 * s, rh, COL_TERM_GREEN);
+                cv.text(rx, ry + 2.0 * s, s, &tr, COL_TERM_DARK);
+            } else {
+                let col = if is_tried { COL_TERM_DIM } else { COL_TERM_BRIGHT };
+                cv.text_shadow(rx, ry + 2.0 * s, s, &tr, col, COL_SHADOW);
+            }
+        }
+
+        // Right pane: Termlink Likeness log
+        cv.panel(right_x, y, right_w, box_h, 1.0 * s, COL_TERM_PANEL, COL_TERM_DIM);
+        let mut ly = y + 8.0 * s;
+        let log_hdr = lang.pick("> TERMLINK LOG", "> 终端匹配记录");
+        cv.text_shadow(right_x + 8.0 * s, ly, s, log_hdr, COL_TERM_GREEN, COL_SHADOW);
+        ly += lh + 4.0 * s;
+        if term.history.is_empty() {
+            let hint = lang.pick(
+                "Select a password and check Likeness (exact letter position matches).",
+                "选择候选密码，根据匹配度 (相同位置字母数) 推理出正确口令。",
+            );
+            for line in cv.wrap(hint, s, right_w - 16.0 * s).into_iter().take(4) {
+                cv.text_shadow(right_x + 8.0 * s, ly, s, &line, COL_TERM_DIM, COL_SHADOW);
+                ly += lh;
+            }
+        } else {
+            for (guess, likeness, wlen) in term.history.iter().rev().take(4).rev() {
+                if ly + lh * 2.0 > y + box_h - 4.0 * s {
+                    break;
+                }
+                let g_line = format!("> {guess}");
+                let l_line = match lang {
+                    UiLang::En => format!("  Likeness={likeness}/{wlen}"),
+                    UiLang::Zh => format!("  匹配度={likeness}/{wlen}"),
+                };
+                cv.text_shadow(right_x + 8.0 * s, ly, s, &g_line, COL_TERM_BRIGHT, COL_SHADOW);
+                ly += lh;
+                cv.text_shadow(right_x + 8.0 * s, ly, s, &l_line, COL_TERM_GREEN, COL_SHADOW);
+                ly += lh + 3.0 * s;
+            }
+        }
+    } else {
+        // Unlocked mode: real TERM DESC + selectable ITXT menu + Safe Unlocked badge!
+        let box_h = (content_bottom - y).max(80.0);
+        cv.panel(inner_x, y, inner_w, box_h, 1.0 * s, COL_TERM_PANEL, COL_TERM_DIM);
+        let mut ly = y + 8.0 * s;
+        let access_hdr = if term.safe_unlocked {
+            lang.pick("ACCESS GRANTED  [LINKED SAFE UNLOCKED]", "权限已获取  [关联保险箱已解锁]")
+        } else {
+            lang.pick("ACCESS GRANTED — ROBCO TERMINAL READY", "权限已获取 — 罗科终端已就绪")
+        };
+        cv.text_shadow(inner_x + 10.0 * s, ly, s, &cv.truncate(access_hdr, s, inner_w - 20.0 * s), COL_TERM_BRIGHT, COL_SHADOW);
+        ly += lh + 4.0 * s;
+
+        for line in cv.wrap(&term.header_desc, s, inner_w - 20.0 * s).into_iter().take(3) {
+            cv.text_shadow(inner_x + 10.0 * s, ly, s, &line, COL_TERM_GREEN, COL_SHADOW);
+            ly += lh;
+        }
+        ly += 6.0 * s;
+        cv.rect(inner_x + 10.0 * s, ly, inner_w - 20.0 * s, 1.0, COL_TERM_DIM);
+        ly += 8.0 * s;
+
+        for (i, entry) in term.entries.iter().enumerate() {
+            if ly + rh > y + box_h - 46.0 * s {
+                break;
+            }
+            let is_sel = i == term.selected_entry;
+            let txt = format!("> {entry}");
+            let tr = cv.truncate(&txt, s, inner_w - 28.0 * s);
+            if is_sel {
+                cv.rect(inner_x + 10.0 * s, ly, inner_w - 20.0 * s, rh, COL_TERM_GREEN);
+                cv.text(inner_x + 14.0 * s, ly + 2.0 * s, s, &tr, COL_TERM_DARK);
+            } else {
+                cv.text_shadow(inner_x + 14.0 * s, ly + 2.0 * s, s, &tr, COL_TERM_BRIGHT, COL_SHADOW);
+            }
+            ly += rh + 3.0 * s;
+        }
+
+        if let Some(body) = &term.active_entry_body {
+            ly += 4.0 * s;
+            for line in cv.wrap(body, s, inner_w - 24.0 * s).into_iter().take(3) {
+                if ly + lh <= y + box_h - 4.0 * s {
+                    cv.text_shadow(inner_x + 12.0 * s, ly, s, &line, COL_TERM_BRIGHT, COL_SHADOW);
+                    ly += lh;
+                }
+            }
+        }
+    }
+
+    // Status line bar
+    let st_y = py + ph - footer_h - status_h - 8.0 * s;
+    cv.panel(inner_x, st_y, inner_w, status_h, 1.0 * s, [8, 26, 12, 235], COL_TERM_GREEN);
+    let st_txt = format!("> {}", term.status_line);
+    cv.text_shadow(
+        inner_x + 8.0 * s,
+        st_y + 4.0 * s,
+        s,
+        &cv.truncate(&st_txt, s, inner_w - 16.0 * s),
+        COL_TERM_BRIGHT,
+        COL_SHADOW,
+    );
+
+    // Footer controls
+    let foot_y = py + ph - footer_h - 4.0 * s;
+    let foot = if term.unlocked {
+        lang.pick(
+            "[Up/Down] Select Command   [A/Enter/E] Run   [B/Esc] Exit Terminal",
+            "[↑↓] 选择指令   [A/Enter/E] 执行   [B/Esc] 退出终端",
+        )
+    } else {
+        lang.pick(
+            "[Up/Down] Pick Word   [A/Enter/E] Submit Guess   [B/Esc] Exit",
+            "[↑↓] 选择密码   [A/Enter/E] 提交测试   [B/Esc] 退出终端",
+        )
+    };
+    let ft = cv.truncate(foot, s, inner_w);
+    let fw = cv.measure(&ft, s);
+    cv.text_shadow((px + (pw - fw) * 0.5).floor(), foot_y + 2.0 * s, s, &ft, COL_TERM_DIM, COL_SHADOW);
+}
+
+fn draw_craft_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    craft: &CraftUiState,
+) {
+    let lh = cv.line_h(s);
+    let rh = cv.row_h(s);
+
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+
+    let pw = (w * 0.88).min(610.0 * s).max(520.0_f32.min(w - 16.0));
+    let ph = (h * 0.80).min(395.0 * s).max(320.0_f32.min(h - 16.0));
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER_BRIGHT);
+
+    let inner_x = px + 14.0 * s;
+    let inner_w = pw - 28.0 * s;
+    let mut y = py + 12.0 * s;
+
+    let title = lang.pick("CAMPFIRE CRAFTING", "篝火制作 · 废土生存");
+    cv.text_shadow(inner_x, y, s, title, COL_AMBER_BRIGHT, COL_SHADOW);
+    let surv = match lang {
+        UiLang::En => format!("SURVIVAL: {}", craft.survival_skill),
+        UiLang::Zh => format!("生存技能: {}", craft.survival_skill),
+    };
+    let sw = cv.measure(&surv, s);
+    cv.text_shadow(inner_x + inner_w - sw, y, s, &surv, COL_AMBER, COL_SHADOW);
+    y += lh + 4.0 * s;
+    cv.rect(inner_x, y, inner_w, 1.5 * s, COL_AMBER_DIM);
+    y += 8.0 * s;
+
+    let footer_h = lh + 10.0 * s;
+    let status_h = lh + 10.0 * s;
+    let content_h = (py + ph - footer_h - status_h - 18.0 * s - y).max(80.0);
+
+    let left_w = (inner_w * 0.52).floor();
+    let right_x = inner_x + left_w + 10.0 * s;
+    let right_w = (inner_w - left_w - 10.0 * s).max(90.0);
+
+    // Left pane: Recipes list
+    cv.panel(inner_x, y, left_w, content_h, 1.2 * s, COL_BG, COL_AMBER_DIM);
+    let mut ry = y + 8.0 * s;
+    for (i, rec) in craft.recipes.iter().enumerate() {
+        if ry + rh > y + content_h - 4.0 * s {
+            break;
+        }
+        let is_sel = i == craft.selected;
+        let badge = if rec.craftable { "[+] " } else { "[ ] " };
+        let line = format!("{badge}{}", rec.name);
+        let tr = cv.truncate(&line, s, left_w - 16.0 * s);
+        if is_sel {
+            cv.rect(inner_x + 6.0 * s, ry, left_w - 12.0 * s, rh, COL_AMBER);
+            cv.text(inner_x + 10.0 * s, ry + 2.0 * s, s, &tr, COL_DARK_TEXT);
+        } else {
+            let col = if rec.craftable { COL_GREEN_TEXT } else { COL_AMBER_DIM };
+            cv.text_shadow(inner_x + 10.0 * s, ry + 2.0 * s, s, &tr, col, COL_SHADOW);
+        }
+        ry += rh + 4.0 * s;
+    }
+
+    // Right pane: Selected recipe details & ingredients
+    cv.panel(right_x, y, right_w, content_h, 1.2 * s, COL_BG, COL_AMBER_DIM);
+    if let Some(rec) = craft.recipes.get(craft.selected) {
+        let mut dy = y + 8.0 * s;
+        let name_tr = cv.truncate(&rec.name, s, right_w - 16.0 * s);
+        cv.text_shadow(right_x + 8.0 * s, dy, s, &name_tr, COL_AMBER_BRIGHT, COL_SHADOW);
+        dy += lh + 3.0 * s;
+
+        let eff_tr = cv.truncate(&rec.effect, s, right_w - 16.0 * s);
+        cv.text_shadow(right_x + 8.0 * s, dy, s, &eff_tr, COL_GREEN_TEXT, COL_SHADOW);
+        dy += lh + 3.0 * s;
+
+        let req_str = match lang {
+            UiLang::En => format!("Req. Survival: {}", rec.req_survival),
+            UiLang::Zh => format!("需要生存: {}", rec.req_survival),
+        };
+        let req_col = if craft.survival_skill >= rec.req_survival {
+            COL_AMBER
+        } else {
+            COL_RED_BRIGHT
+        };
+        cv.text_shadow(right_x + 8.0 * s, dy, s, &req_str, req_col, COL_SHADOW);
+        dy += lh + 6.0 * s;
+        cv.rect(right_x + 8.0 * s, dy, right_w - 16.0 * s, 1.0, COL_AMBER_DIM);
+        dy += 6.0 * s;
+
+        let ing_hdr = lang.pick("INGREDIENTS:", "所需材料:");
+        cv.text_shadow(right_x + 8.0 * s, dy, s, ing_hdr, COL_AMBER, COL_SHADOW);
+        dy += lh + 3.0 * s;
+
+        for ing in &rec.ingredients {
+            if dy + lh > y + content_h - 4.0 * s {
+                break;
+            }
+            let ok = ing.have >= ing.need;
+            let row_txt = format!("{}  ({}/{})", ing.name, ing.have, ing.need);
+            let tr = cv.truncate(&row_txt, s, right_w - 16.0 * s);
+            let col = if ok { COL_GREEN_TEXT } else { COL_RED_BRIGHT };
+            cv.text_shadow(right_x + 10.0 * s, dy, s, &tr, col, COL_SHADOW);
+            dy += lh + 2.0 * s;
+        }
+    }
+
+    // Status line
+    let st_y = py + ph - footer_h - status_h - 8.0 * s;
+    let st_msg = if craft.status_line.is_empty() {
+        lang.pick(
+            "Select a recipe and press [A/Enter/E] to craft at the campfire.",
+            "选择配方后按 [A/Enter/E] 在篝火旁制作物品。",
+        )
+    } else {
+        craft.status_line.as_str()
+    };
+    cv.panel(inner_x, st_y, inner_w, status_h, 1.0 * s, COL_BG, COL_AMBER);
+    cv.text_shadow(
+        inner_x + 8.0 * s,
+        st_y + 4.0 * s,
+        s,
+        &cv.truncate(st_msg, s, inner_w - 16.0 * s),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+
+    // Footer hint
+    let foot_y = py + ph - footer_h - 4.0 * s;
+    let foot = lang.pick(
+        "[Up/Down] Select Recipe   [A/Enter/E] Craft   [B/Esc] Leave Campfire",
+        "[↑↓] 选择配方   [A/Enter/E] 制作   [B/Esc] 离开篝火",
+    );
+    let ft = cv.truncate(foot, s, inner_w);
+    let fw = cv.measure(&ft, s);
+    cv.text_shadow((px + (pw - fw) * 0.5).floor(), foot_y + 2.0 * s, s, &ft, COL_AMBER_DIM, COL_SHADOW);
+}
+
 fn draw_pause_overlay(
     cv: &mut HudCanvas<'_>,
     w: f32,
@@ -3905,5 +4378,73 @@ mod tests {
         draw_compass_bar(&mut cv, 18.0, 430.0, 190.0, 1.0, UiLang::En, &compass);
         assert!(!cv.verts.is_empty());
         assert_eq!(cv.verts.len() % 6, 0);
+    }
+
+    #[test]
+    fn phase_b_terminal_craft_and_stealth_overlays_emit_single_draw_call_triangles() {
+        let mut font = FontAtlas::bitmap_only();
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_terminal_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &TerminalUiState {
+                terminal_name: "Schoolhouse Terminal".into(),
+                difficulty_label: "Easy".into(),
+                player_science: 30,
+                required_science: 25,
+                attempts_left: 3,
+                max_attempts: 4,
+                words: vec!["VAULT".into(), "LASER".into(), "GHOST".into(), "POWER".into()],
+                tried: vec![true, false, false, false],
+                selected: 1,
+                history: vec![("VAULT".into(), 2, 5)],
+                unlocked: false,
+                locked_out: false,
+                header_desc: "SoftLock Solutions".into(),
+                entries: vec!["Disengage Lock".into()],
+                selected_entry: 0,
+                active_entry_body: None,
+                safe_unlocked: false,
+                status_line: "Entry denied. Likeness=2/5".into(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_craft_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &CraftUiState {
+                survival_skill: 25,
+                recipes: vec![CraftRecipeRow {
+                    name: "Healing Powder".into(),
+                    effect: "Restores 36 HP".into(),
+                    req_survival: 0,
+                    craftable: true,
+                    ingredients: vec![
+                        CraftIngredientRow { name: "Broc Flower".into(), have: 1, need: 1 },
+                        CraftIngredientRow { name: "Xander Root".into(), have: 1, need: 1 },
+                    ],
+                }],
+                selected: 0,
+                status_line: String::new(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        let hud_state = HudState {
+            stealth: Some(StealthHudState::Hidden),
+            ..Default::default()
+        };
+        draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &hud_state, 20.0);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
     }
 }
