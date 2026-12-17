@@ -1,4 +1,5 @@
 pub mod actors;
+pub mod director;
 pub mod gameplay;
 pub mod navmesh;
 pub mod physics;

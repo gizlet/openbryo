@@ -7,6 +7,7 @@ mod m5_test;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
+mod script_director_test;
 
 use std::collections::HashSet;
 use std::env;
@@ -29,8 +30,8 @@ use openbryo_gfx::hud::{
     CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState, HitMarkerState,
     HudState, LevelUpUiState, LockpickUiState, LootItemRow, LootUiState, MainMenuAction,
     MessageBoxUiState, PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow,
-    PipBoyTab, PipBoyUiState, SaveLoadMode, SettingsRow, StealthHudState, TerminalUiState,
-    UiOverlay, VatsPartRow, VatsUiState,
+    PipBoyReputationRow, PipBoyTab, PipBoyUiState, ReputationBannerUi, SaveLoadMode, SettingsRow,
+    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
@@ -58,6 +59,9 @@ use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
     reskin_actor_death_collapse, reskin_actor_with_kf_mode, ActorAnimKind, AnimLibrary,
+};
+use openbryo_world::director::{
+    collect_reputation_standings, ReputationBannerEvent, SceneSpeechStartEvent, ScriptDirector,
 };
 use openbryo_world::gameplay::{
     required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
@@ -145,6 +149,7 @@ struct CliArgs {
     test_frontend: bool,
     test_ch1_complete: bool,
     test_living_world: bool,
+    test_script_director: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -189,6 +194,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_frontend = false;
     let mut test_ch1_complete = false;
     let mut test_living_world = false;
+    let mut test_script_director = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -299,6 +305,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-frontend" => test_frontend = true,
             "--test-ch1-complete" => test_ch1_complete = true,
             "--test-living-world" => test_living_world = true,
+            "--test-script-director" => test_script_director = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -349,6 +356,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_frontend,
         test_ch1_complete,
         test_living_world,
+        test_script_director,
         bench_pack,
         cam_override,
     })
@@ -420,6 +428,9 @@ fn print_usage() {
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
            --test-phase-b          Run automated Phase B Goodsprings Coverage, Terminal, Stealth, Campfire & Ghost Town Gunfight tests\n\
            --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
+          --test-ch1-complete     Run automated Chapter 1 Complete E2E verification\n\
+          --test-living-world     Run automated Living World NAVM, Radiant AI, MESG & Progression tests\n\
+          --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -917,6 +928,64 @@ enum AppOverlay {
     Death(DeathOverlayState),
 }
 
+/// Build a `MessageBoxState` directly from a real `FalloutNV.esm` `MESG` FormID triggered by
+/// an `SCDA` `ShowMessage` opcode (with localized fallback title/buttons).
+pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) -> MessageBoxState {
+    if let Some(m) = esm.messages.get(&mesg_id) {
+        let title = if !m.title.trim().is_empty() {
+            m.title.trim().to_string()
+        } else {
+            lang.pick("Notice", "提示").to_string()
+        };
+        let desc = m.cleaned_desc();
+        let body = if !desc.is_empty() {
+            desc
+        } else {
+            m.edid.clone()
+        };
+        let buttons = if !m.buttons.is_empty() {
+            m.buttons.clone()
+        } else {
+            vec![lang.pick("OK", "确定").to_string()]
+        };
+        MessageBoxState {
+            title,
+            body,
+            buttons,
+            selected: 0,
+        }
+    } else {
+        MessageBoxState {
+            title: lang.pick("Mojave Notice", "莫哈韦提示").to_string(),
+            body: format!("Message 0x{mesg_id:08x}"),
+            buttons: vec![lang.pick("OK", "确定").to_string()],
+            selected: 0,
+        }
+    }
+}
+
+fn rep_banner_to_ui(ev: &ReputationBannerEvent, lang: UiLang, alpha: f32) -> ReputationBannerUi {
+    ReputationBannerUi {
+        faction_name: if lang.is_zh() {
+            ev.faction_name_zh.clone()
+        } else {
+            ev.faction_name_en.clone()
+        },
+        delta_label: if lang.is_zh() {
+            ev.delta_label_zh.to_string()
+        } else {
+            ev.delta_label_en.to_string()
+        },
+        standing_title: if lang.is_zh() {
+            ev.title_zh.to_string()
+        } else {
+            ev.title_en.to_string()
+        },
+        is_positive: ev.is_positive,
+        alpha,
+    }
+}
+
 /// Active loaded 3D world state (lazily created ONLY after leaving the Main Title Screen,
 /// keeping boot-to-title instant `< 0.5s` on handheld hardware!).
 struct ActiveWorld {
@@ -924,6 +993,7 @@ struct ActiveWorld {
     world_streamer: Option<WorldStreamer>,
     runtimes: Vec<ActorRuntime>,
     radiant: RadiantAiState,
+    director: ScriptDirector,
     player: PlayerController,
     current_cell: String,
     world_edid: String,
@@ -1720,6 +1790,24 @@ fn build_pipboy_ui(
         data_actions.push(label);
     }
 
+    let reputations: Vec<PipBoyReputationRow> = collect_reputation_standings(esm, rpg)
+        .into_iter()
+        .map(|s| PipBoyReputationRow {
+            faction_name: if lang.is_zh() {
+                s.faction_name_zh
+            } else {
+                s.faction_name_en
+            },
+            title: if lang.is_zh() {
+                s.title_zh.to_string()
+            } else {
+                s.title_en.to_string()
+            },
+            is_positive: s.fame_tier > 0,
+            is_negative: s.infamy_tier > 0,
+        })
+        .collect();
+
     PipBoyUiState {
         tab: pb.tab,
         courier_name: rpg.courier_name.clone(),
@@ -1746,6 +1834,7 @@ fn build_pipboy_ui(
         quests,
         data_actions,
         data_selected: pb.data_selected,
+        reputations,
         radio_station: radio_station.as_u8(),
         radio_track,
     }
@@ -2175,6 +2264,7 @@ fn build_hud_state(
         intro_banner,
         corner_notifications: Vec::new(),
         ambient_subtitle: None,
+        reputation_banner: None,
         prompt,
         target,
         enemy_bar,
@@ -3261,6 +3351,47 @@ fn play_ambient_bark_voice(
     false
 }
 
+/// Play a multi-NPC `Say` / `SayTo` / `StartConversation` scene voice clip `.ogg` from
+/// `voices.obvox` or VFS BSAs.
+fn play_scene_speech_voice(
+    ev: &SceneSpeechStartEvent,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    audio: &mut AudioEngine,
+) -> bool {
+    let Some(vt) = ev.voice_type.as_deref() else {
+        return false;
+    };
+    let hint = if !ev.quest_edid.is_empty() {
+        Some(ev.quest_edid.as_str())
+    } else {
+        None
+    };
+    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
+        vpack
+            .read_voice(vt, ev.info_form_id, ev.response_num)
+            .ok()
+            .flatten()
+            .map(|(_, b)| b)
+    } else {
+        None
+    }
+    .or_else(|| {
+        vfs.find_voice_ogg(vt, ev.info_form_id, ev.response_num, hint)
+            .and_then(|p| vfs.read(&p).ok())
+    });
+
+    if let Some(bytes) = raw_bytes {
+        if let Ok(clip) = decode_audio_auto(&bytes) {
+            if !clip.samples.is_empty() {
+                audio.play_voice_clip(clip, 0.90);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Find a clean floor-level standing spawn directly in front of an actor's face — strictly on
 /// the same floor elevation (never on top of beds, chairs, or tables!) with zero capsule wall/prop
 /// intersection and unobstructed eye-level sightline.
@@ -3658,6 +3789,19 @@ fn main() {
         return;
     }
 
+    if args.test_script_director {
+        if let Err(e) = script_director_test::run_test_script_director(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Script Director E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -3899,6 +4043,7 @@ fn main() {
     }
 
     // Helper closure-style builder for loading a 3D cell into `ActiveWorld` & uploading to GPU
+    let is_screenshot_mode = args.screenshot.is_some();
     let load_cell_into_active = |cell_spec: &str,
                                  world_edid: &str,
                                  rpg_st: &mut RpgState,
@@ -4064,7 +4209,19 @@ fn main() {
             true,
         );
 
-        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut director = ScriptDirector::new();
+        if !is_screenshot_mode {
+            let _ = director.on_enter_cell(
+                &scene,
+                &esm,
+                rpg_st,
+                &mut radiant,
+                &mut runtimes,
+                player.foot_pos,
+                args.hour,
+            );
+        }
         Ok(ActiveWorld {
             current_cell: cell_spec.to_string(),
             world_edid: world_edid.to_string(),
@@ -4072,6 +4229,7 @@ fn main() {
             world_streamer,
             runtimes,
             radiant,
+            director,
             player,
         })
     };
@@ -4125,6 +4283,7 @@ fn main() {
         let mut shot_viewmodel = ViewmodelAnim::default();
         let mut shot_stealth_override: Option<StealthHudState> = None;
         let mut shot_ambient_subtitle: Option<(String, String)> = None;
+        let mut shot_reputation_banner: Option<ReputationBannerUi> = None;
         let mut shot_corner_notifs: Vec<String> = Vec::new();
         let mut shot_hide_telemetry = false;
         let overlay = match args.screenshot_ui.as_deref() {
@@ -5028,6 +5187,311 @@ fn main() {
                     AppOverlay::None
                 }
             }
+            Some("saloon-cobb-trudy") => {
+                // Iconic Prospector Saloon Joe Cobb vs. Trudy multi-NPC `SayTo` confrontation
+                // triggered live by stepping through the real `XPRM` `GSJoeCobbTriggerRef`!
+                rpg = RpgState::new_game(&esm);
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut saloon_rad = RadiantAiState::new(scene, &esm);
+                let mut saloon_dir = ScriptDirector::new();
+                let _ = saloon_dir.on_enter_cell(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    &mut saloon_rad,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                if let Some(trig) = scene
+                    .triggers
+                    .iter()
+                    .find(|t| t.edid.to_ascii_lowercase().contains("joecobb"))
+                {
+                    let _ = saloon_dir.step(
+                        0.1,
+                        hour,
+                        trig.pos,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        &mut saloon_rad,
+                        runtimes,
+                    );
+                }
+                for _ in 0..16 {
+                    let _ = saloon_dir.step(
+                        0.05,
+                        hour,
+                        player.foot_pos,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        &mut saloon_rad,
+                        runtimes,
+                    );
+                }
+                let cobb_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| a.name.to_ascii_lowercase().contains("joe cobb"));
+                let trudy_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| a.name.to_ascii_lowercase().contains("trudy"));
+                if let (Some(ci), Some(ti)) = (cobb_idx, trudy_idx) {
+                    let cpos = runtimes[ci].pos;
+                    let tpos = runtimes[ti].pos;
+                    let mid = Vec3::new(
+                        (cpos.x + tpos.x) * 0.5,
+                        (cpos.y + tpos.y) * 0.5,
+                        (cpos.z + tpos.z) * 0.5,
+                    );
+                    let line_dir = Vec3::new(tpos.x - cpos.x, tpos.y - cpos.y, 0.0).normalize_or_z();
+                    let side = Vec3::new(-line_dir.y, line_dir.x, 0.0).normalize_or_z();
+                    if args.cam_override.is_none() {
+                        // Pick the side with unobstructed line of sight to both speakers.
+                        let mut best_eye = Vec3::new(
+                            mid.x + side.x * 134.0,
+                            mid.y + side.y * 134.0,
+                            mid.z + 84.0,
+                        );
+                        let alt_eye = Vec3::new(
+                            mid.x - side.x * 134.0,
+                            mid.y - side.y * 134.0,
+                            mid.z + 84.0,
+                        );
+                        let mid_chest = Vec3::new(mid.x, mid.y, mid.z + 68.0);
+                        let d_best = mid_chest.sub(best_eye);
+                        let d_alt = mid_chest.sub(alt_eye);
+                        let best_blocked = scene
+                            .collider
+                            .raycast_distance(best_eye, d_best.normalize_or_z(), d_best.length())
+                            .map(|h| h + 16.0 < d_best.length())
+                            .unwrap_or(false);
+                        let alt_blocked = scene
+                            .collider
+                            .raycast_distance(alt_eye, d_alt.normalize_or_z(), d_alt.length())
+                            .map(|h| h + 16.0 < d_alt.length())
+                            .unwrap_or(false);
+                        if best_blocked && !alt_blocked {
+                            best_eye = alt_eye;
+                        }
+                        let look = mid_chest.sub(best_eye).normalize_or_z();
+                        camera.pos = best_eye;
+                        camera.yaw_deg = look.x.atan2(look.y).to_degrees().rem_euclid(360.0);
+                        camera.pitch_deg = look.z.clamp(-0.6, 0.6).asin().to_degrees();
+                        camera.fov_y_deg = 64.0;
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        camera.pos,
+                        0.65,
+                        true,
+                    );
+                }
+                if let Some((spk, txt)) = saloon_dir.active_subtitle() {
+                    shot_ambient_subtitle = Some((spk.to_string(), txt.to_string()));
+                } else {
+                    shot_ambient_subtitle = Some((
+                        "Joe Cobb".to_string(),
+                        "Look, I'm only gonna ask one more time. Hand over Ringo, or I'll burn this town to the ground.".to_string(),
+                    ));
+                }
+                shot_voice_playing = true;
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                shot_corner_notifs.push(
+                    lang.pick(
+                        "Saloon: Cobb vs. Trudy",
+                        "酒吧事件：科布与特鲁迪对峙",
+                    )
+                    .to_string(),
+                );
+                AppOverlay::None
+            }
+            Some("reputation-banner") => {
+                // Good Route victory in sunlit Goodsprings with authentic Fallout Reputation Banner!
+                rpg = RpgState::new_game(&esm);
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                let _ = rpg.begin_ghost_town_gunfight(&esm);
+                let _ = rpg.on_actor_killed("Joe Cobb");
+                for _ in 0..8 {
+                    let _ = rpg.on_actor_killed("Powder Ganger");
+                }
+                let banner = openbryo_world::director::apply_faction_reputation(
+                    &esm,
+                    &mut rpg,
+                    openbryo_world::director::REPU_GOODSPRINGS_ID,
+                    true,
+                    15.0,
+                );
+                let _ = openbryo_world::director::apply_faction_reputation(
+                    &esm,
+                    &mut rpg,
+                    openbryo_world::director::REPU_POWDER_GANGERS_ID,
+                    false,
+                    30.0,
+                );
+                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                if args.cam_override.is_none() {
+                    // Clean Goodsprings main street vantage framing Prospector Saloon neon + Mojave hills
+                    let eye = Vec3::new(-68725.0, 2945.0, 8545.0);
+                    camera.pos = eye;
+                    camera.yaw_deg = 57.0;
+                    camera.pitch_deg = -6.0;
+                    camera.fov_y_deg = 66.0;
+                }
+                look_hit = LookHit::None;
+                shot_reputation_banner = Some(rep_banner_to_ui(&banner, lang, 1.0));
+                shot_corner_notifs.push(
+                    lang.pick(
+                        "Quest Completed: Ghost Town Gunfight (+250 XP)",
+                        "任务完成：鬼镇枪战 (+250 XP)",
+                    )
+                    .to_string(),
+                );
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("evil-route-joe-cobb") => {
+                // Evil Route (*Run Goodsprings Run*) dialogue with Joe Cobb!
+                rpg = RpgState::new_game(&esm);
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg.saloon_argument_seen = true;
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let cobb_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| a.name.to_ascii_lowercase().contains("joe cobb"))
+                    .unwrap_or(0);
+                if cobb_idx < scene.actors.len() {
+                    let actor = &scene.actors[cobb_idx];
+                    if args.cam_override.is_none() {
+                        if let Some(clean_p) =
+                            find_clean_actor_spawn(scene, runtimes, cobb_idx, 128.0, false)
+                        {
+                            *player = clean_p;
+                        }
+                        let tgt = compute_dialogue_camera_target(
+                            player.eye_pos(),
+                            runtimes[cobb_idx].pos,
+                            runtimes[cobb_idx].world_aabb,
+                            actor.is_creature,
+                        );
+                        runtimes[cobb_idx].yaw_rad = tgt.npc_yaw_rad;
+                        player.yaw_deg = tgt.cam_yaw_deg;
+                        player.pitch_deg = tgt.cam_pitch_deg;
+                        camera = camera_from_player(player, scene, tgt.cam_fov_deg);
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        camera.pos,
+                        0.4,
+                        true,
+                    );
+                    let mut sess = DialogueSession::start(
+                        &esm,
+                        &rpg,
+                        actor.base_id,
+                        &actor.name,
+                        actor.race_id,
+                        actor.is_creature,
+                        scene.cell_form_id,
+                    )
+                    .with_speaker_ref(actor.form_id);
+                    if let Some(idx) = sess.choices.iter().position(|c| {
+                        c.guided_action == openbryo_world::rpg::GuidedDialogueAction::AcceptRunGoodspringsRun
+                    }) {
+                        sess.selected = idx;
+                    }
+                    shot_voice_playing = true;
+                    shot_hide_telemetry = true;
+                    AppOverlay::Dialogue(sess)
+                } else {
+                    AppOverlay::None
+                }
+            }
+            Some("trigger-tutorial-mesg") => {
+                // Live `XPRM` Trigger Volume firing an authentic multi-button `FalloutNV.esm` `MESG`
+                // (`VCG01CasualHardcoreMessage` / tutorial trigger wired to `GetButtonPressed`)!
+                rpg = RpgState::new_game(&esm);
+                let mut trig_rad = RadiantAiState::new(scene, &esm);
+                let mut trig_dir = ScriptDirector::new();
+                let _ = trig_dir.on_enter_cell(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    &mut trig_rad,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                for trig in &scene.triggers {
+                    let _ = trig_dir.step(
+                        0.1,
+                        hour,
+                        trig.pos,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        &mut trig_rad,
+                        runtimes,
+                    );
+                }
+                // Prefer the iconic Doc Mitchell exit-trigger multi-button `VCG01CasualHardcoreMessage`
+                // (0x0011e661) if no other MESG fired on initial stage 0.
+                let mesg_id = trig_dir
+                    .pop_pending_mesg()
+                    .or_else(|| {
+                        const VCG01_HARDCORE_MESG: u32 = 0x0011_E661;
+                        esm.messages
+                            .contains_key(&VCG01_HARDCORE_MESG)
+                            .then_some(VCG01_HARDCORE_MESG)
+                    })
+                    .or_else(|| {
+                        esm.messages
+                            .values()
+                            .find(|m| {
+                                let e = m.edid.to_ascii_lowercase();
+                                e.contains("vcg01") && !m.cleaned_desc().is_empty()
+                            })
+                            .map(|m| m.form_id)
+                    })
+                    .unwrap_or(0x0011_E661);
+                shot_hide_telemetry = true;
+                let mb = build_mesg_from_esm(&esm, mesg_id, lang);
+                AppOverlay::MessageBox(mb)
+            }
             _ => AppOverlay::None,
         };
         let shot_hint = if matches!(overlay, AppOverlay::None)
@@ -5078,6 +5542,9 @@ fn main() {
             }
             if let Some(sub) = shot_ambient_subtitle {
                 hs.ambient_subtitle = Some(sub);
+            }
+            if let Some(rb) = shot_reputation_banner {
+                hs.reputation_banner = Some(rb);
             }
         }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
@@ -5383,6 +5850,7 @@ fn main() {
     let mut toast_msg: Option<(String, f64)> = None;
     let mut corner_notifs: Vec<(String, f64)> = Vec::new();
     let mut ambient_subtitle: Option<(String, String, f64)> = None;
+    let mut reputation_banner: Option<(ReputationBannerEvent, f64)> = None;
     let mut play_time_secs = 0.0f64;
 
     let mut show_telemetry = true;
@@ -6021,12 +6489,31 @@ fn main() {
                                 );
                                 hour = sd.hour;
                                 play_time_secs = sd.play_time_secs as f64;
-                                let radiant = RadiantAiState::new(&next_scene, &esm);
+                                let mut radiant = RadiantAiState::new(&next_scene, &esm);
+                                let mut director = ScriptDirector::new();
+                                let dir_init = director.on_enter_cell(
+                                    &next_scene,
+                                    &esm,
+                                    &mut rpg,
+                                    &mut radiant,
+                                    &mut runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
+                                for sp in dir_init.speech_starts {
+                                    play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                                    ambient_subtitle = Some((
+                                        sp.speaker_name,
+                                        sp.text,
+                                        now + sp.duration_secs as f64,
+                                    ));
+                                }
                                 active_world = Some(ActiveWorld {
                                     scene: next_scene,
                                     world_streamer: next_streamer,
                                     runtimes,
                                     radiant,
+                                    director,
                                     player,
                                     current_cell: sd.cell_spec,
                                     world_edid: sd.world_edid,
@@ -6118,6 +6605,7 @@ fn main() {
                 world_streamer,
                 runtimes,
                 radiant,
+                director,
                 player,
                 current_cell,
                 world_edid,
@@ -6351,6 +6839,7 @@ fn main() {
                     if let Some(sfx) = ui_ok_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.68);
                     }
+                    director.notify_mesg_button(mb.selected as i32);
                     close_overlay = true;
                 }
             }
@@ -6401,6 +6890,13 @@ fn main() {
                     sync_scripted_actors(&scene.actors, runtimes, &rpg);
                     for sfx in &outcome.script_report.sounds {
                         audio.play_vfs_wav(&vfs, sfx, 0.78);
+                    }
+                    for d in &outcome.script_report.reputation_changes {
+                        let ev = openbryo_world::director::build_reputation_banner(&esm, d);
+                        reputation_banner = Some((ev, now + 4.5));
+                    }
+                    for rb in rpg.pending_reputation_banners.drain(..) {
+                        reputation_banner = Some((rb, now + 4.5));
                     }
                     if rpg.level > prev_level {
                         if let Some(sfx) = levelup_wav.as_deref() {
@@ -7191,6 +7687,38 @@ fn main() {
                             if shot.quest_toast.is_some() {
                                 trigger_autosave = true;
                             }
+                            if let Some(act) = scene.actors.get(shot.actor_idx) {
+                                let _ = director.on_hit(
+                                    act.form_id,
+                                    act.base_id,
+                                    openbryo_world::script::PLAYER_REF_ID,
+                                    rpg.equipped_weapon,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
+                                if shot.killed {
+                                    let _ = director.on_death(
+                                        act.form_id,
+                                        act.base_id,
+                                        openbryo_world::script::PLAYER_REF_ID,
+                                        scene,
+                                        &esm,
+                                        &mut rpg,
+                                        radiant,
+                                        runtimes,
+                                        player.foot_pos,
+                                        hour,
+                                    );
+                                }
+                            }
+                            for rb in rpg.pending_reputation_banners.drain(..) {
+                                reputation_banner = Some((rb, now + 4.5));
+                            }
                             if let Some(lvl) = shot.level_up_toast {
                                 if let Some(sfx) = levelup_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.85);
@@ -7978,6 +8506,19 @@ fn main() {
                     play_time_secs = sd.play_time_secs as f64;
                     *current_cell = sd.cell_spec;
                     *world_edid = sd.world_edid;
+                    let dir_load = director.on_enter_cell(
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    for sp in dir_load.speech_starts {
+                        play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                        ambient_subtitle = Some((sp.speaker_name, sp.text, now + sp.duration_secs as f64));
+                    }
                     crouch_toggled = false;
                     intro_banner_timer = 0.0;
                     intro_dialogue_pending = false;
@@ -8041,6 +8582,15 @@ fn main() {
                     player.eye_pos(),
                     anim_clock,
                     true,
+                );
+                let _ = director.on_enter_cell(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    radiant,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
                 );
                 overlay = AppOverlay::None;
                 crouch_toggled = false;
@@ -8114,6 +8664,23 @@ fn main() {
                             anim_clock,
                             true,
                         );
+                        let dir_unlock = director.on_enter_cell(
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
+                        for sp in dir_unlock.speech_starts {
+                            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                            ambient_subtitle = Some((
+                                sp.speaker_name,
+                                sp.text,
+                                now + sp.duration_secs as f64,
+                            ));
+                        }
                         trigger_autosave = true;
                         scene_fade_timer = 0.35;
                         scene_fade_duration = 0.35;
@@ -8190,6 +8757,23 @@ fn main() {
                         anim_clock,
                         true,
                     );
+                    let dir_ft = director.on_enter_cell(
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    for sp in dir_ft.speech_starts {
+                        play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                        ambient_subtitle = Some((
+                            sp.speaker_name,
+                            sp.text,
+                            now + sp.duration_secs as f64,
+                        ));
+                    }
                     if let Some(qt) = rpg.on_entered_cell(&scene.display_name) {
                         toast_msg = Some((qt, now + 3.0));
                     } else {
@@ -8528,6 +9112,57 @@ fn main() {
                                 if hit.quest_toast.is_some() {
                                     trigger_autosave = true;
                                 }
+                                if let Some(act) = scene.actors.get(hit.actor_idx) {
+                                    let dir_hit = director.on_hit(
+                                        act.form_id,
+                                        act.base_id,
+                                        openbryo_world::script::PLAYER_REF_ID,
+                                        rpg.equipped_weapon,
+                                        scene,
+                                        &esm,
+                                        &mut rpg,
+                                        radiant,
+                                        runtimes,
+                                        player.foot_pos,
+                                        hour,
+                                    );
+                                    for rb in dir_hit.reputation_banners {
+                                        reputation_banner = Some((rb, now + 4.5));
+                                    }
+                                    if hit.killed {
+                                        let dir_death = director.on_death(
+                                            act.form_id,
+                                            act.base_id,
+                                            openbryo_world::script::PLAYER_REF_ID,
+                                            scene,
+                                            &esm,
+                                            &mut rpg,
+                                            radiant,
+                                            runtimes,
+                                            player.foot_pos,
+                                            hour,
+                                        );
+                                        for rb in dir_death.reputation_banners {
+                                            reputation_banner = Some((rb, now + 4.5));
+                                        }
+                                        for sp in dir_death.speech_starts {
+                                            play_scene_speech_voice(
+                                                &sp,
+                                                packed.as_ref(),
+                                                &vfs,
+                                                &mut audio,
+                                            );
+                                            ambient_subtitle = Some((
+                                                sp.speaker_name,
+                                                sp.text,
+                                                now + sp.duration_secs as f64,
+                                            ));
+                                        }
+                                    }
+                                }
+                                for rb in rpg.pending_reputation_banners.drain(..) {
+                                    reputation_banner = Some((rb, now + 4.5));
+                                }
                                 if let Some(lvl) = hit.level_up_toast {
                                     if let Some(sfx) = levelup_wav.as_deref() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.85);
@@ -8800,6 +9435,28 @@ fn main() {
                                             anim_clock,
                                             true,
                                         );
+                                        let dir_door = director.on_enter_cell(
+                                            scene,
+                                            &esm,
+                                            &mut rpg,
+                                            radiant,
+                                            runtimes,
+                                            player.foot_pos,
+                                            hour,
+                                        );
+                                        for sp in dir_door.speech_starts {
+                                            play_scene_speech_voice(
+                                                &sp,
+                                                packed.as_ref(),
+                                                &vfs,
+                                                &mut audio,
+                                            );
+                                            ambient_subtitle = Some((
+                                                sp.speaker_name,
+                                                sp.text,
+                                                now + sp.duration_secs as f64,
+                                            ));
+                                        }
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         if let Some(qt) = rpg.on_entered_cell(&scene.display_name) {
                                             toast_msg = Some((qt, now + 3.0));
@@ -8945,7 +9602,37 @@ fn main() {
                                 now + 2.2,
                             ));
                         } else {
-                            toast_msg = Some((format!("Activated {}", act.name), now + 2.0));
+                            let act_fid = act.form_id;
+                            let act_bid = act.base_id;
+                            let act_name = act.name.clone();
+                            let dir_act = director.on_activate(
+                                act_fid,
+                                act_bid,
+                                openbryo_world::script::PLAYER_REF_ID,
+                                scene,
+                                &esm,
+                                &mut rpg,
+                                radiant,
+                                runtimes,
+                                player.foot_pos,
+                                hour,
+                            );
+                            for rb in dir_act.reputation_banners {
+                                reputation_banner = Some((rb, now + 4.5));
+                            }
+                            for sp in dir_act.speech_starts {
+                                play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                                ambient_subtitle = Some((
+                                    sp.speaker_name,
+                                    sp.text,
+                                    now + sp.duration_secs as f64,
+                                ));
+                            }
+                            if let Some(m) = dir_act.toasts.last() {
+                                toast_msg = Some((m.clone(), now + 2.6));
+                            } else {
+                                toast_msg = Some((format!("Activated {act_name}"), now + 2.0));
+                            }
                         }
                     }
                     LookHit::Terminal(idx) => {
@@ -9229,8 +9916,54 @@ fn main() {
                 runtimes,
             );
             for bark in radiant_events.barks {
-                play_ambient_bark_voice(&bark, packed.as_ref(), &vfs, &mut audio);
-                ambient_subtitle = Some((bark.speaker_name, bark.text, now + 3.8));
+                if director.active_subtitle().is_none() {
+                    play_ambient_bark_voice(&bark, packed.as_ref(), &vfs, &mut audio);
+                    ambient_subtitle = Some((bark.speaker_name, bark.text, now + 3.8));
+                }
+            }
+
+            // Step live Bethesda `SCDA` Script Director (`XPRM` TriggerVolumes, 4 Hz `GameMode`,
+            // multi-NPC `Say`/`SayTo`/`StartConversation` scenes, `REPU` banners & `MESG` queue)
+            let dir_out = director.step(
+                dt,
+                hour,
+                player.foot_pos,
+                scene,
+                &esm,
+                &mut rpg,
+                radiant,
+                runtimes,
+            );
+            for sp in dir_out.speech_starts {
+                play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                ambient_subtitle = Some((
+                    sp.speaker_name,
+                    sp.text,
+                    now + sp.duration_secs as f64,
+                ));
+            }
+            for sfx in dir_out.sounds {
+                audio.play_vfs_wav(&vfs, &sfx, 0.78);
+            }
+            for rb in dir_out.reputation_banners {
+                reputation_banner = Some((rb, now + 4.8));
+            }
+            for rb in rpg.pending_reputation_banners.drain(..) {
+                reputation_banner = Some((rb, now + 4.8));
+            }
+            for msg in dir_out.toasts {
+                corner_notifs.push((msg.clone(), now + 3.6));
+                if toast_msg.is_none() {
+                    toast_msg = Some((msg, now + 2.8));
+                }
+            }
+            if matches!(overlay, AppOverlay::None) {
+                if let Some(mesg_id) = director.pop_pending_mesg() {
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang));
+                }
             }
             if !ai_events.tracers.is_empty() {
                 for tr in &ai_events.tracers {
@@ -9245,14 +9978,34 @@ fn main() {
                     last_npc_gun_sfx = now;
                 }
             }
-            for (_, fid, name) in ai_events.npc_kills {
+            for (ai_idx, fid, name) in ai_events.npc_kills {
                 rpg.dead_actors.insert(fid);
+                if let Some(act) = scene.actors.get(ai_idx) {
+                    let dir_d = director.on_death(
+                        act.form_id,
+                        act.base_id,
+                        0,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    for rb in dir_d.reputation_banners {
+                        reputation_banner = Some((rb, now + 4.8));
+                    }
+                }
                 if let Some(qt) = rpg.on_actor_killed(&name) {
                     if let Some(sfx) = quest_done_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.88);
                     }
                     toast_msg = Some((qt, now + 4.5));
                     trigger_autosave = true;
+                }
+                for rb in rpg.pending_reputation_banners.drain(..) {
+                    reputation_banner = Some((rb, now + 4.8));
                 }
             }
             if ai_events.player_damage_taken > 0.0 {
@@ -9514,9 +10267,23 @@ fn main() {
                     .take(3)
                     .map(|(m, _)| m.clone())
                     .collect();
-                hs.ambient_subtitle = ambient_subtitle.as_ref().and_then(|(spk, txt, until)| {
+                hs.ambient_subtitle = director
+                    .active_subtitle()
+                    .map(|(spk, txt)| (spk.to_string(), txt.to_string()))
+                    .or_else(|| {
+                        ambient_subtitle.as_ref().and_then(|(spk, txt, until)| {
+                            if now < *until {
+                                Some((spk.clone(), txt.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                hs.reputation_banner = reputation_banner.as_ref().and_then(|(ev, until)| {
                     if now < *until {
-                        Some((spk.clone(), txt.clone()))
+                        let rem = (*until - now) as f32;
+                        let alpha = (rem / 0.8).clamp(0.0, 1.0);
+                        Some(rep_banner_to_ui(ev, lang, alpha))
                     } else {
                         None
                     }

@@ -1007,9 +1007,13 @@ fn pack_scene_voices(
             let Some(topic) = dialogue.topics.get(&info.dial_id) else {
                 continue;
             };
-            let is_greeting = topic.edid.eq_ignore_ascii_case("GREETING")
-                || topic.edid.eq_ignore_ascii_case("HELLO");
-            if topic.dialogue_type != 0 && !is_greeting {
+            let topic_low = topic.edid.to_ascii_lowercase();
+            let is_greeting = topic_low == "greeting" || topic_low == "hello";
+            let is_gs_scene_conv = topic.dialogue_type == 1
+                && (topic_low.starts_with("gs")
+                    || topic_low.starts_with("vcg")
+                    || topic_low.starts_with("vms16"));
+            if topic.dialogue_type != 0 && !is_greeting && !is_gs_scene_conv {
                 continue;
             }
             let quest_edid_low = esm
