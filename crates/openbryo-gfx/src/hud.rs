@@ -123,6 +123,76 @@ pub struct LootUiState {
     pub selected: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct VatsPartRow {
+    pub label: String,
+    pub hit_chance: u8,
+    pub damage: f32,
+    pub mult_label: String,
+    pub queued_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct VatsUiState {
+    pub target_name: String,
+    pub target_idx: usize,
+    pub target_count: usize,
+    pub distance: f32,
+    pub target_hp: f32,
+    pub target_max_hp: f32,
+    pub projected_damage: f32,
+    pub parts: Vec<VatsPartRow>,
+    pub selected_part: usize,
+    pub queued_labels: Vec<String>,
+    pub executing_idx: Option<usize>,
+    pub ap_current: f32,
+    pub ap_remaining: f32,
+    pub ap_max: f32,
+    pub ap_cost: f32,
+    pub weapon_name: String,
+    pub ammo_label: String,
+    pub status_line: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarterRow {
+    pub name: String,
+    pub count: u32,
+    pub price: u32,
+    pub weight: f32,
+    pub affordable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarterUiState {
+    pub merchant_name: String,
+    pub discount_pct: i32,
+    pub player_caps: u32,
+    pub merchant_caps: u32,
+    /// `0` = Player (SELL), `1` = Merchant (BUY).
+    pub active_pane: u8,
+    pub player_rows: Vec<BarterRow>,
+    pub player_selected: usize,
+    pub merchant_rows: Vec<BarterRow>,
+    pub merchant_selected: usize,
+    pub status_line: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LockpickUiState {
+    pub target_name: String,
+    pub difficulty_label: String,
+    pub lock_level: u8,
+    pub player_skill: u8,
+    pub bobby_pins: u32,
+    pub pin_angle_deg: f32,
+    pub cylinder_turn: f32,
+    pub pin_stress: f32,
+    pub binding: bool,
+    pub unlocked: bool,
+    pub status_line: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
@@ -130,6 +200,9 @@ pub enum UiOverlay {
     Dialogue(DialogueUiState),
     PipBoy(PipBoyUiState),
     Loot(LootUiState),
+    Vats(VatsUiState),
+    Barter(BarterUiState),
+    Lockpick(LockpickUiState),
     Loading(String),
 }
 
@@ -287,10 +360,12 @@ impl HudRenderer {
 
         let modal_open = !matches!(state.overlay, UiOverlay::None);
 
-        // 1. Top-left compact telemetry bar (hidden only during Pip-Boy full terminal)
+        // 1. Top-left compact telemetry bar (hidden behind full-frame Pip-Boy & Barter terminals)
         let mut telemetry_right = 0.0f32;
         let mut telemetry_bottom = 8.0 * s;
-        if !state.telemetry.is_empty() && !matches!(state.overlay, UiOverlay::PipBoy(_)) {
+        if !state.telemetry.is_empty()
+            && !matches!(state.overlay, UiOverlay::PipBoy(_) | UiOverlay::Barter(_))
+        {
             let pad_x = 8.0 * s;
             let pad_y = 5.0 * s;
             let max_chars = (((w - 24.0 * s) / (8.0 * s)) as usize).max(12);
@@ -334,12 +409,15 @@ impl HudRenderer {
             }
         }
 
-        // 4. Modal overlays (Dialogue / Pip-Boy 3000 / Loot)
+        // 4. Modal overlays (Dialogue / Pip-Boy 3000 / Loot / V.A.T.S. / Barter / Lockpick)
         match &state.overlay {
             UiOverlay::None | UiOverlay::Loading(_) => {}
             UiOverlay::Dialogue(dlg) => draw_dialogue_overlay(&mut verts, w, h, s, dlg),
             UiOverlay::PipBoy(pb) => draw_pipboy_overlay(&mut verts, w, h, s, pb),
             UiOverlay::Loot(loot) => draw_loot_overlay(&mut verts, w, h, s, loot),
+            UiOverlay::Vats(vats) => draw_vats_overlay(&mut verts, w, h, s, vats, telemetry_bottom),
+            UiOverlay::Barter(barter) => draw_barter_overlay(&mut verts, w, h, s, barter),
+            UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut verts, w, h, s, lp),
         }
 
         self.flush(gl, w, h, &verts);
@@ -1050,6 +1128,588 @@ fn draw_loot_overlay(
     push_text_shadow(verts, px + pad_x, footer_y, s, &hint, COL_AMBER_DIM, COL_SHADOW);
 }
 
+fn draw_vats_overlay(
+    verts: &mut Vec<HudVertex>,
+    w: f32,
+    h: f32,
+    s: f32,
+    vats: &VatsUiState,
+    telemetry_bottom: f32,
+) {
+    // Subtle Vault-Tec green/amber outer targeting frame (keeps the 3D target brightly visible)
+    let edge = (2.0 * s).max(2.0);
+    let frame_col = [110, 230, 130, 170];
+    let brk = 18.0 * s;
+    let m = 6.0 * s;
+    // 4 outer targeting corner brackets
+    push_rect(verts, m, m, brk, edge, frame_col);
+    push_rect(verts, m, m, edge, brk, frame_col);
+    push_rect(verts, w - m - brk, m, brk, edge, frame_col);
+    push_rect(verts, w - m - edge, m, edge, brk, frame_col);
+    push_rect(verts, m, h - m - edge, brk, edge, frame_col);
+    push_rect(verts, m, h - m - brk, edge, brk, frame_col);
+    push_rect(verts, w - m - brk, h - m - edge, brk, edge, frame_col);
+    push_rect(verts, w - m - edge, h - m - brk, edge, brk, frame_col);
+
+    // Center targeting reticle brackets framed squarely on the aimed target
+    let cx = (w * 0.50).floor();
+    let cy = (h * 0.50).floor();
+    let r = 34.0 * s;
+    let bl = 10.0 * s;
+    let rcol = if vats.executing_idx.is_some() {
+        COL_RED_BRIGHT
+    } else {
+        COL_GREEN
+    };
+    push_rect(verts, cx - r, cy - r, bl, edge, rcol);
+    push_rect(verts, cx - r, cy - r, edge, bl, rcol);
+    push_rect(verts, cx + r - bl, cy - r, bl, edge, rcol);
+    push_rect(verts, cx + r - edge, cy - r, edge, bl, rcol);
+    push_rect(verts, cx - r, cy + r - edge, bl, edge, rcol);
+    push_rect(verts, cx - r, cy + r - bl, edge, bl, rcol);
+    push_rect(verts, cx + r - bl, cy + r - edge, bl, edge, rcol);
+    push_rect(verts, cx + r - edge, cy + r - bl, edge, bl, rcol);
+
+    // Top-center Target Header + HP Bar with projected damage preview
+    let hdr_w = (320.0 * s).min(w - 28.0 * s);
+    let hdr_h = 38.0 * s;
+    let hdr_x = ((w - hdr_w) * 0.5).floor();
+    let hdr_y = (telemetry_bottom + 6.0 * s).floor();
+    push_double_panel(verts, hdr_x, hdr_y, hdr_w, hdr_h, s, COL_BG_MODAL, COL_GREEN);
+
+    let idx_tag = if vats.target_count > 1 {
+        format!(" [{}/{}]", vats.target_idx + 1, vats.target_count)
+    } else {
+        String::new()
+    };
+    let left_hdr = format!("V.A.T.S. {}{}", vats.target_name.to_ascii_uppercase(), idx_tag);
+    let right_hdr = format!("{:.0}u", vats.distance);
+    let max_hdr_ch = (((hdr_w - 16.0 * s) / (8.0 * s)) as usize).max(12);
+    let left_clip = truncate_str(&left_hdr, max_hdr_ch.saturating_sub(right_hdr.len() + 2).max(8));
+    push_text_shadow(verts, hdr_x + 8.0 * s, hdr_y + 7.0 * s, s, &left_clip, COL_GREEN_TEXT, COL_SHADOW);
+    let rw = measure_text(&right_hdr, s);
+    push_text_shadow(verts, hdr_x + hdr_w - 8.0 * s - rw, hdr_y + 7.0 * s, s, &right_hdr, COL_AMBER_BRIGHT, COL_SHADOW);
+
+    // HP bar with projected queued-shot damage highlighted in bright amber
+    let hp_x = hdr_x + 8.0 * s;
+    let hp_y = hdr_y + 20.0 * s;
+    let hp_max = vats.target_max_hp.max(1.0);
+    let cur_frac = (vats.target_hp / hp_max).clamp(0.0, 1.0);
+    let after_hp = (vats.target_hp - vats.projected_damage).max(0.0);
+    let after_frac = (after_hp / hp_max).clamp(0.0, 1.0);
+    let dmg_tag = if vats.projected_damage > 0.5 {
+        if after_hp <= 0.01 {
+            format!(" -{:.0} KILL!", vats.projected_damage)
+        } else {
+            format!(" -{:.0} DMG", vats.projected_damage)
+        }
+    } else {
+        format!(" {:.0}/{:.0}", vats.target_hp.ceil(), hp_max)
+    };
+    let dmg_w = measure_text(&dmg_tag, s);
+    let bar_w = (hdr_w - 18.0 * s - dmg_w).max(60.0 * s);
+    push_rect(verts, hp_x, hp_y + 1.0 * s, bar_w, 8.0 * s, COL_BAR_TRACK);
+    let cur_w = (bar_w * cur_frac).floor();
+    let aft_w = (bar_w * after_frac).floor();
+    if cur_w > aft_w {
+        push_rect(verts, hp_x + aft_w, hp_y + 1.0 * s, cur_w - aft_w, 8.0 * s, COL_AMBER_BRIGHT);
+    }
+    if aft_w > 0.5 {
+        push_rect(verts, hp_x, hp_y + 1.0 * s, aft_w, 8.0 * s, COL_RED);
+    }
+    let tag_col = if vats.projected_damage > 0.5 && after_hp <= 0.01 {
+        COL_GREEN_TEXT
+    } else {
+        COL_AMBER_BRIGHT
+    };
+    push_text_shadow(verts, hp_x + bar_w + 2.0 * s, hp_y + 1.0 * s, s, &dmg_tag, tag_col, COL_SHADOW);
+
+    // Right-side Body Part Targeting Panel
+    let bp_w = (224.0 * s).min(w * 0.44);
+    let bp_h = 138.0 * s;
+    let bp_x = (w - bp_w - 12.0 * s).floor();
+    let bp_y = (hdr_y + hdr_h + 10.0 * s).floor();
+    push_double_panel(verts, bp_x, bp_y, bp_w, bp_h, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 9.0 * s;
+    push_text_shadow(verts, bp_x + pad, bp_y + 7.0 * s, s, "BODY PARTS", COL_GREEN_TEXT, COL_SHADOW);
+    let cost_s = format!("{:.0} AP/SHOT", vats.ap_cost);
+    let cw = measure_text(&cost_s, s);
+    push_text_shadow(verts, bp_x + bp_w - pad - cw, bp_y + 7.0 * s, s, &cost_s, COL_AMBER, COL_SHADOW);
+    push_rect(verts, bp_x + 7.0 * s, bp_y + 19.0 * s, bp_w - 14.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    let row_h = 17.0 * s;
+    let row_y0 = bp_y + 24.0 * s;
+    let bp_max_ch = (((bp_w - pad * 2.0) / (8.0 * s)) as usize).max(14);
+    for (i, part) in vats.parts.iter().take(5).enumerate() {
+        let ry = row_y0 + (i as f32) * row_h;
+        let is_sel = i == vats.selected_part;
+        let qtag = if part.queued_count > 0 {
+            format!(" x{}", part.queued_count)
+        } else {
+            String::new()
+        };
+        let left = format!("{}{}", part.label, qtag);
+        let right = format!("{:>2}% {}", part.hit_chance, part.mult_label);
+        let left_clip = truncate_str(&left, bp_max_ch.saturating_sub(right.len() + 1).max(6));
+        let rw = measure_text(&right, s);
+        if is_sel {
+            push_rect(verts, bp_x + 7.0 * s, ry - 1.5 * s, bp_w - 14.0 * s, row_h - 1.5 * s, COL_AMBER);
+            push_text(verts, bp_x + pad, ry + 2.0 * s, s, &left_clip, COL_DARK_TEXT);
+            push_text(verts, bp_x + bp_w - pad - rw, ry + 2.0 * s, s, &right, COL_DARK_TEXT);
+        } else {
+            let pct_col = if part.hit_chance >= 70 {
+                COL_GREEN_TEXT
+            } else if part.hit_chance >= 40 {
+                COL_AMBER_BRIGHT
+            } else {
+                COL_RED_BRIGHT
+            };
+            push_text_shadow(verts, bp_x + pad, ry + 2.0 * s, s, &left_clip, COL_AMBER_BRIGHT, COL_SHADOW);
+            push_text_shadow(verts, bp_x + bp_w - pad - rw, ry + 2.0 * s, s, &right, pct_col, COL_SHADOW);
+        }
+    }
+
+    // Selected body part detail footer inside panel
+    if let Some(sel) = vats.parts.get(vats.selected_part) {
+        let dy = bp_y + bp_h - 18.0 * s;
+        push_rect(verts, bp_x + 7.0 * s, dy - 4.0 * s, bp_w - 14.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        let det = format!("EST DMG {:.0}   HIT {}%", sel.damage, sel.hit_chance);
+        let det_clip = truncate_str(&det, bp_max_ch);
+        push_text_shadow(verts, bp_x + pad, dy, s, &det_clip, COL_AMBER_BRIGHT, COL_SHADOW);
+    }
+
+    // Bottom bar area: left = Queued Shots strip, right = AP & Weapon status
+    let foot_h = 18.0 * s;
+    let foot_y = (h - foot_h - 6.0 * s).floor();
+    let bot_h = 46.0 * s;
+    let bot_y = (foot_y - bot_h - 6.0 * s).floor();
+
+    // Bottom-left Queued Shots panel
+    let q_w = ((w - 30.0 * s) * 0.56).floor();
+    let q_x = 12.0 * s;
+    push_panel(verts, q_x, bot_y, q_w, bot_h, 1.5 * s, COL_BG_MODAL, COL_GREEN);
+    let q_max_ch = (((q_w - 16.0 * s) / (8.0 * s)) as usize).max(14);
+    let q_hdr = if let Some(ei) = vats.executing_idx {
+        format!("EXECUTING V.A.T.S. SHOT {}/{}", ei + 1, vats.queued_labels.len())
+    } else if !vats.status_line.is_empty() {
+        vats.status_line.clone()
+    } else {
+        format!("QUEUED SHOTS ({})", vats.queued_labels.len())
+    };
+    let q_hdr_clip = truncate_str(&q_hdr, q_max_ch);
+    push_text_shadow(verts, q_x + 8.0 * s, bot_y + 7.0 * s, s, &q_hdr_clip, COL_GREEN_TEXT, COL_SHADOW);
+
+    if vats.queued_labels.is_empty() {
+        let empty = truncate_str("Press [Enter/A] to queue shots", q_max_ch);
+        push_text_shadow(verts, q_x + 8.0 * s, bot_y + 23.0 * s, s, &empty, COL_AMBER_DIM, COL_SHADOW);
+    } else {
+        let mut chip_x = q_x + 8.0 * s;
+        let chip_y = bot_y + 22.0 * s;
+        let chip_limit = q_x + q_w - 8.0 * s;
+        for (i, lbl) in vats.queued_labels.iter().enumerate() {
+            let chip = format!("[{}:{}]", i + 1, lbl);
+            let cw = measure_text(&chip, s) + 6.0 * s;
+            if chip_x + cw > chip_limit {
+                break;
+            }
+            let active = vats.executing_idx == Some(i);
+            let bg = if active { COL_GREEN } else { COL_AMBER };
+            push_rect(verts, chip_x, chip_y - 2.0 * s, cw, 13.0 * s, bg);
+            push_text(verts, chip_x + 3.0 * s, chip_y + 0.5 * s, s, &chip, COL_DARK_TEXT);
+            chip_x += cw + 4.0 * s;
+        }
+    }
+
+    // Bottom-right AP & Weapon panel
+    let ap_w = (w - q_x - q_w - 18.0 * s).max(140.0 * s);
+    let ap_x = q_x + q_w + 6.0 * s;
+    push_panel(verts, ap_x, bot_y, ap_w, bot_h, 1.5 * s, COL_BG_MODAL, COL_AMBER);
+    let ap_max_ch = (((ap_w - 16.0 * s) / (8.0 * s)) as usize).max(12);
+    let committed = (vats.ap_current - vats.ap_remaining).max(0.0);
+    let ap_hdr = if committed > 0.5 {
+        format!("AP {:.0}/{:.0} (-{:.0})", vats.ap_remaining.floor(), vats.ap_max, committed.ceil())
+    } else {
+        format!("AP {:.0}/{:.0}", vats.ap_current.floor(), vats.ap_max)
+    };
+    push_text_shadow(
+        verts,
+        ap_x + 8.0 * s,
+        bot_y + 6.0 * s,
+        s,
+        &truncate_str(&ap_hdr, ap_max_ch),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+    // Dual-layer AP bar (green = free after queue, amber = committed, dark = empty)
+    let ap_bar_w = ap_w - 16.0 * s;
+    let ap_max = vats.ap_max.max(1.0);
+    let cur_ap_w = (ap_bar_w * (vats.ap_current / ap_max).clamp(0.0, 1.0)).floor();
+    let rem_ap_w = (ap_bar_w * (vats.ap_remaining / ap_max).clamp(0.0, 1.0)).floor();
+    push_rect(verts, ap_x + 8.0 * s, bot_y + 18.0 * s, ap_bar_w, 7.0 * s, COL_BAR_TRACK);
+    if cur_ap_w > rem_ap_w {
+        push_rect(verts, ap_x + 8.0 * s + rem_ap_w, bot_y + 18.0 * s, cur_ap_w - rem_ap_w, 7.0 * s, COL_AMBER_BRIGHT);
+    }
+    if rem_ap_w > 0.5 {
+        push_rect(verts, ap_x + 8.0 * s, bot_y + 18.0 * s, rem_ap_w, 7.0 * s, COL_GREEN);
+    }
+    let weap_line = format!("{}  {}", vats.weapon_name, vats.ammo_label);
+    push_text_shadow(
+        verts,
+        ap_x + 8.0 * s,
+        bot_y + 30.0 * s,
+        s,
+        &truncate_str(&weap_line, ap_max_ch),
+        COL_AMBER,
+        COL_SHADOW,
+    );
+
+    // Bottom full-width controls bar
+    let foot_w = w - 24.0 * s;
+    push_panel(verts, 12.0 * s, foot_y, foot_w, foot_h, 1.0 * s, COL_BG_MODAL, COL_AMBER_DIM);
+    let foot_ch = (((foot_w - 12.0 * s) / (8.0 * s)) as usize).max(20);
+    let hint = if vats.executing_idx.is_some() {
+        "Executing V.A.T.S. sequence..."
+    } else {
+        "[UP/DN] Part  [L/R] Target  [Enter/A] Queue  [E/X/R2] Fire  [Bksp/B] Exit"
+    };
+    let hclip = truncate_str(hint, foot_ch);
+    let hw = measure_text(&hclip, s);
+    push_text_shadow(
+        verts,
+        ((w - hw) * 0.5).floor(),
+        foot_y + 5.0 * s,
+        s,
+        &hclip,
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+}
+
+fn draw_barter_overlay(
+    verts: &mut Vec<HudVertex>,
+    w: f32,
+    h: f32,
+    s: f32,
+    barter: &BarterUiState,
+) {
+    push_rect(verts, 0.0, 0.0, w, h, COL_DIM);
+
+    let pw = (w - 20.0 * s).min(612.0 * s);
+    let ph = (h - 24.0 * s).min(326.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    push_double_panel(verts, px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 10.0 * s;
+    let hdr_y = py + 8.0 * s;
+    let disc_tag = if barter.discount_pct > 0 {
+        format!(" (-{}%)", barter.discount_pct)
+    } else {
+        String::new()
+    };
+    let title = format!("BARTER: {}{}", barter.merchant_name.to_ascii_uppercase(), disc_tag);
+    let caps_str = format!("YOU {}c  |  VENDOR {}c", barter.player_caps, barter.merchant_caps);
+    let max_hdr = (((pw - pad * 2.0) / (8.0 * s)) as usize).max(20);
+    let title_clip = truncate_str(&title, max_hdr.saturating_sub(caps_str.len() + 2).max(10));
+    push_text_shadow(verts, px + pad, hdr_y, s, &title_clip, COL_AMBER_BRIGHT, COL_SHADOW);
+    let cw = measure_text(&caps_str, s);
+    push_text_shadow(verts, px + pw - pad - cw, hdr_y, s, &caps_str, COL_GREEN_TEXT, COL_SHADOW);
+
+    let div_y = py + 22.0 * s;
+    push_rect(verts, px + 8.0 * s, div_y, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+
+    let footer_y = py + ph - 16.0 * s;
+    let status_y = footer_y - 16.0 * s;
+    push_rect(verts, px + 8.0 * s, status_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    // Dual panes
+    let gap = 10.0 * s;
+    let pane_w = ((pw - pad * 2.0 - gap) * 0.5).floor();
+    let left_x = px + pad;
+    let right_x = left_x + pane_w + gap;
+    let tab_y = div_y + 5.0 * s;
+    let list_y = tab_y + 16.0 * s;
+    let list_h = (status_y - list_y - 8.0 * s).max(40.0 * s);
+
+    // Center vertical divider
+    push_rect(verts, left_x + pane_w + gap * 0.5, div_y + 3.0 * s, (1.0 * s).max(1.0), status_y - div_y - 8.0 * s, COL_AMBER_DIM);
+
+    let draw_pane = |verts: &mut Vec<HudVertex>,
+                     x: f32,
+                     header: &str,
+                     rows: &[BarterRow],
+                     selected: usize,
+                     active: bool,
+                     empty_msg: &str| {
+        let max_ch = ((pane_w / (8.0 * s)) as usize).max(12);
+        let hclip = truncate_str(header, max_ch);
+        if active {
+            push_rect(verts, x, tab_y - 2.0 * s, pane_w, 13.0 * s, COL_AMBER);
+            push_text(verts, x + 4.0 * s, tab_y + 0.5 * s, s, &hclip, COL_DARK_TEXT);
+        } else {
+            push_panel(verts, x, tab_y - 2.0 * s, pane_w, 13.0 * s, 1.0 * s, COL_BG, COL_AMBER_DIM);
+            push_text_shadow(verts, x + 4.0 * s, tab_y + 0.5 * s, s, &hclip, COL_AMBER_DIM, COL_SHADOW);
+        }
+
+        let row_h = 14.0 * s;
+        let max_rows = ((list_h / row_h).floor() as usize).clamp(3, 14);
+        if rows.is_empty() {
+            push_text_shadow(verts, x + 4.0 * s, list_y + 6.0 * s, s, empty_msg, COL_AMBER_DIM, COL_SHADOW);
+            return;
+        }
+        let scroll = if selected >= max_rows {
+            selected + 1 - max_rows
+        } else {
+            0
+        };
+        for (vi, idx) in (scroll..(scroll + max_rows).min(rows.len())).enumerate() {
+            let row = &rows[idx];
+            let ry = list_y + (vi as f32) * row_h;
+            let is_sel = active && idx == selected;
+            let qty = if row.count > 1 {
+                format!(" ({})", row.count)
+            } else {
+                String::new()
+            };
+            let price = format!("{}c", row.price);
+            let name_max = max_ch.saturating_sub(price.len() + 2).max(5);
+            let left = truncate_str(&format!("{}{}", row.name, qty), name_max);
+            let pr_w = measure_text(&price, s);
+            if is_sel {
+                push_rect(verts, x, ry - 1.5 * s, pane_w, row_h - 1.0 * s, COL_AMBER);
+                push_text(verts, x + 3.0 * s, ry + 1.5 * s, s, &left, COL_DARK_TEXT);
+                push_text(verts, x + pane_w - 3.0 * s - pr_w, ry + 1.5 * s, s, &price, COL_DARK_TEXT);
+            } else {
+                let ncol = if active { COL_AMBER_BRIGHT } else { COL_AMBER };
+                let pcol = if row.affordable { COL_GREEN_TEXT } else { COL_RED_BRIGHT };
+                push_text_shadow(verts, x + 3.0 * s, ry + 1.5 * s, s, &left, ncol, COL_SHADOW);
+                push_text_shadow(verts, x + pane_w - 3.0 * s - pr_w, ry + 1.5 * s, s, &price, pcol, COL_SHADOW);
+            }
+        }
+    };
+
+    draw_pane(
+        verts,
+        left_x,
+        "YOUR ITEMS (SELL)",
+        &barter.player_rows,
+        barter.player_selected,
+        barter.active_pane == 0,
+        "(No sellable items)",
+    );
+    draw_pane(
+        verts,
+        right_x,
+        "MERCHANT STOCK (BUY)",
+        &barter.merchant_rows,
+        barter.merchant_selected,
+        barter.active_pane == 1,
+        "(Out of stock)",
+    );
+
+    // Status & footer
+    let st_clip = truncate_str(&barter.status_line, max_hdr);
+    push_text_shadow(verts, px + pad, status_y, s, &st_clip, COL_AMBER_BRIGHT, COL_SHADOW);
+    let hint = truncate_str("[L/R/L1/R1] Pane  [UP/DN] Select  [Enter/A] Trade  [Esc/B] Close", max_hdr);
+    push_text_shadow(verts, px + pad, footer_y, s, &hint, COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_lockpick_overlay(
+    verts: &mut Vec<HudVertex>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lp: &LockpickUiState,
+) {
+    push_rect(verts, 0.0, 0.0, w, h, COL_DIM);
+
+    let pw = (w - 28.0 * s).min(450.0 * s);
+    let ph = (h - 28.0 * s).min(276.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    push_double_panel(verts, px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 12.0 * s;
+    let max_ch = (((pw - pad * 2.0) / (8.0 * s)) as usize).max(20);
+    let diff = format!("[{}]", lp.difficulty_label.to_ascii_uppercase());
+    let title = format!("LOCKPICK: {}", lp.target_name.to_ascii_uppercase());
+    let tclip = truncate_str(&title, max_ch.saturating_sub(diff.len() + 2).max(10));
+    push_text_shadow(verts, px + pad, py + 9.0 * s, s, &tclip, COL_AMBER_BRIGHT, COL_SHADOW);
+    let dw = measure_text(&diff, s);
+    let diff_col = if lp.unlocked { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+    push_text_shadow(verts, px + pw - pad - dw, py + 9.0 * s, s, &diff, diff_col, COL_SHADOW);
+    push_rect(verts, px + 8.0 * s, py + 23.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+
+    // Left visual lock cylinder
+    let cx = px + pw * 0.30;
+    let cy = py + ph * 0.54;
+    let outer_r = 66.0 * s;
+    let inner_r = 42.0 * s;
+    let ring_col = if lp.unlocked {
+        COL_GREEN
+    } else if lp.binding {
+        COL_RED_BRIGHT
+    } else {
+        COL_AMBER
+    };
+    push_circle_ring(verts, cx, cy, outer_r, 3.0 * s, 32, ring_col);
+    push_circle_ring(verts, cx, cy, inner_r, 2.0 * s, 28, COL_AMBER_DIM);
+
+    // Angle tick marks around the top semi-circle (-90..+90 deg)
+    for deg in (-90..=90).step_by(30) {
+        let rad = (deg as f32).to_radians();
+        let dir_x = rad.sin();
+        let dir_y = -rad.cos();
+        let r0 = outer_r - 7.0 * s;
+        let r1 = outer_r - 1.5 * s;
+        push_thick_line(
+            verts,
+            cx + dir_x * r0,
+            cy + dir_y * r0,
+            cx + dir_x * r1,
+            cy + dir_y * r1,
+            (1.5 * s).max(1.5),
+            COL_AMBER_DIM,
+        );
+    }
+
+    // Rotating keyhole slot inside inner cylinder (rotates 0..90 deg clockwise as cylinder_turn 0..1)
+    let turn_rad = (lp.cylinder_turn.clamp(0.0, 1.0) * 90.0).to_radians();
+    let kx = turn_rad.sin();
+    let ky = -turn_rad.cos();
+    push_thick_line(
+        verts,
+        cx - kx * 18.0 * s,
+        cy - ky * 18.0 * s,
+        cx + kx * 22.0 * s,
+        cy + ky * 22.0 * s,
+        5.5 * s,
+        COL_BAR_TRACK,
+    );
+    push_thick_line(
+        verts,
+        cx - kx * 16.0 * s,
+        cy - ky * 16.0 * s,
+        cx + kx * 20.0 * s,
+        cy + ky * 20.0 * s,
+        2.5 * s,
+        ring_col,
+    );
+
+    // Tension wrench blade extending downward-right from keyhole bottom
+    let wx0 = cx - kx * 14.0 * s;
+    let wy0 = cy - ky * 14.0 * s;
+    let w_rad = turn_rad + 145.0_f32.to_radians();
+    push_thick_line(
+        verts,
+        wx0,
+        wy0,
+        wx0 + w_rad.sin() * 44.0 * s,
+        wy0 - w_rad.cos() * 44.0 * s,
+        3.0 * s,
+        COL_AMBER_DIM,
+    );
+
+    // Bobby-pin needle pointing at `pin_angle_deg` (with slight vibration when binding!)
+    let jitter = if lp.binding {
+        ((lp.pin_stress * 37.0).sin()) * 3.0
+    } else {
+        0.0
+    };
+    let pin_rad = (lp.pin_angle_deg + jitter).to_radians();
+    let px_dir = pin_rad.sin();
+    let py_dir = -pin_rad.cos();
+    let pin_col = if lp.binding {
+        COL_RED_BRIGHT
+    } else if lp.unlocked {
+        COL_GREEN_TEXT
+    } else {
+        COL_AMBER_BRIGHT
+    };
+    push_thick_line(
+        verts,
+        cx,
+        cy,
+        cx + px_dir * (outer_r + 6.0 * s),
+        cy + py_dir * (outer_r + 6.0 * s),
+        2.5 * s,
+        pin_col,
+    );
+    // Pin tip cap
+    push_rect(
+        verts,
+        cx + px_dir * (outer_r + 6.0 * s) - 2.5 * s,
+        cy + py_dir * (outer_r + 6.0 * s) - 2.5 * s,
+        5.0 * s,
+        5.0 * s,
+        pin_col,
+    );
+
+    // Right info column
+    let rx = px + pw * 0.56;
+    let rw = px + pw - pad - rx;
+    let rch = ((rw / (8.0 * s)) as usize).max(12);
+    let mut y = py + 34.0 * s;
+    let lines = [
+        format!("LOCK LVL:  {}", lp.lock_level),
+        format!("SKILL:     {}", lp.player_skill),
+        format!("BOBBY PIN: {}", lp.bobby_pins),
+        format!("PIN ANGLE: {:+.0} DEG", lp.pin_angle_deg),
+    ];
+    for line in &lines {
+        push_text_shadow(verts, rx, y, s, &truncate_str(line, rch), COL_AMBER_BRIGHT, COL_SHADOW);
+        y += 15.0 * s;
+    }
+
+    y += 6.0 * s;
+    let turn_pct = (lp.cylinder_turn * 100.0).round() as u32;
+    let turn_lbl = format!("CYLINDER TURN: {turn_pct}%");
+    push_text_shadow(verts, rx, y, s, &truncate_str(&turn_lbl, rch), COL_AMBER, COL_SHADOW);
+    push_bar(
+        verts,
+        rx,
+        y + 11.0 * s,
+        rw,
+        8.0 * s,
+        lp.cylinder_turn,
+        if lp.unlocked || lp.cylinder_turn > 0.85 {
+            COL_GREEN
+        } else {
+            COL_AMBER
+        },
+    );
+    y += 28.0 * s;
+
+    let stress_lbl = if lp.binding {
+        "PIN STRESS: BINDING!"
+    } else {
+        "PIN STRESS"
+    };
+    let scol = if lp.binding { COL_RED_BRIGHT } else { COL_AMBER_DIM };
+    push_text_shadow(verts, rx, y, s, &truncate_str(stress_lbl, rch), scol, COL_SHADOW);
+    push_bar(verts, rx, y + 11.0 * s, rw, 7.0 * s, lp.pin_stress, COL_RED);
+    y += 26.0 * s;
+
+    for sline in wrap_text(&lp.status_line, rch).into_iter().take(2) {
+        let col = if lp.unlocked {
+            COL_GREEN_TEXT
+        } else if lp.binding {
+            COL_RED_BRIGHT
+        } else {
+            COL_AMBER_BRIGHT
+        };
+        push_text_shadow(verts, rx, y, s, &sline, col, COL_SHADOW);
+        y += 11.0 * s;
+    }
+
+    // Footer hint
+    let footer_y = py + ph - 17.0 * s;
+    push_rect(verts, px + 8.0 * s, footer_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    let hint = truncate_str("[A/D] Pin Angle  [W/Space/R2] Turn  [Esc/B] Exit", max_ch);
+    push_text_shadow(verts, px + pad, footer_y, s, &hint, COL_AMBER_DIM, COL_SHADOW);
+}
+
 fn draw_loading_overlay(verts: &mut Vec<HudVertex>, w: f32, h: f32, s: f32, msg: &str) {
     push_rect(verts, 0.0, 0.0, w, h, [12, 9, 6, 240]);
     let pad_x = 18.0 * s;
@@ -1185,6 +1845,59 @@ fn push_rect(out: &mut Vec<HudVertex>, x: f32, y: f32, w: f32, h: f32, color: [u
     let u = 124.0 / ATLAS_W as f32;
     let v = 44.0 / ATLAS_H as f32;
     push_quad(out, x, y, x + w, y + h, u, v, u, v, color);
+}
+
+fn push_thick_line(
+    out: &mut Vec<HudVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.25 {
+        return;
+    }
+    let half = thickness * 0.5;
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    let u = 124.0 / ATLAS_W as f32;
+    let v = 44.0 / ATLAS_H as f32;
+    let p0 = HudVertex { pos: [x0 + nx, y0 + ny], uv: [u, v], color };
+    let p1 = HudVertex { pos: [x1 + nx, y1 + ny], uv: [u, v], color };
+    let p2 = HudVertex { pos: [x1 - nx, y1 - ny], uv: [u, v], color };
+    let p3 = HudVertex { pos: [x0 - nx, y0 - ny], uv: [u, v], color };
+    out.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
+}
+
+fn push_circle_ring(
+    out: &mut Vec<HudVertex>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    segments: usize,
+    color: [u8; 4],
+) {
+    let n = segments.max(8);
+    let step = std::f32::consts::TAU / (n as f32);
+    for i in 0..n {
+        let a0 = (i as f32) * step;
+        let a1 = ((i + 1) as f32) * step;
+        push_thick_line(
+            out,
+            cx + a0.cos() * radius,
+            cy + a0.sin() * radius,
+            cx + a1.cos() * radius,
+            cy + a1.sin() * radius,
+            thickness,
+            color,
+        );
+    }
 }
 
 fn push_text_shadow(

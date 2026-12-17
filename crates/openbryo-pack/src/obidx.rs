@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, ByteSpan, CellLighting, CellMeta,
-    Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
-    EsmIndex, EyesRecord, FormListRecord, HairRecord, HeadPartRecord, LandTexture,
-    LeveledCreatureRecord, LeveledItemRecord, LightRecord, MiscRecord, NpcRecord, QuestObjective,
-    QuestRecord, QuestStage, RaceGenderParts, RaceRecord, SoundRecord, TextureSet, WeaponRecord,
-    WorldMeta,
+    CompiledScript, Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo,
+    DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
+    HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord, MiscRecord,
+    NpcRecord, QuestObjective, QuestRecord, QuestStage, RaceGenderParts, RaceRecord, ScriptRecord,
+    ScriptVar, SoundRecord, TextureSet, WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -82,6 +82,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_i16(r.level);
         w.write_i32(r.base_health);
         w.write_u8(r.aggression);
+        w.write_u32(r.services);
         w.write_opt_u32(r.race_id);
         w.write_opt_u32(r.template_id);
         w.write_opt_u32(r.hair_id);
@@ -315,6 +316,38 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         }
     }
 
+    // 19b. Globals
+    let keys = sorted_keys(&esm.globals);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.globals[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_u8(r.value_type);
+        w.write_f32(r.value);
+    }
+
+    // 19c. Scripts
+    let keys = sorted_keys(&esm.scripts);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let r = &esm.scripts[&k];
+        w.write_u32(r.form_id);
+        w.write_str(&r.edid);
+        w.write_u32(r.script_type);
+        w.write_u32(r.ref_count);
+        w.write_u32(r.var_count);
+        w.write_u32(r.bytecode.len() as u32);
+        w.write_bytes(&r.bytecode);
+        w.write_u32(r.vars.len() as u32);
+        for v in &r.vars {
+            w.write_u32(v.index);
+            w.write_u8(v.var_type);
+            w.write_str(&v.name);
+        }
+        write_u32_vec(&mut w, &r.refs);
+    }
+
     // 20. TextureSets
     let keys = sorted_keys(&esm.texture_sets);
     w.write_u32(keys.len() as u32);
@@ -483,6 +516,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let level = r.read_i16()?;
         let base_health = r.read_i32()?;
         let aggression = r.read_u8()?;
+        let services = r.read_u32()?;
         let race_id = r.read_opt_u32()?;
         let template_id = r.read_opt_u32()?;
         let hair_id = r.read_opt_u32()?;
@@ -506,6 +540,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 level,
                 base_health,
                 aggression,
+                services,
                 race_id,
                 template_id,
                 hair_id,
@@ -896,6 +931,61 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         );
     }
 
+    // 19b. Globals
+    let n = r.read_u32()? as usize;
+    let mut globals = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let value_type = r.read_u8()?;
+        let value = r.read_f32()?;
+        globals.insert(
+            form_id,
+            GlobalRecord {
+                form_id,
+                edid,
+                value_type,
+                value,
+            },
+        );
+    }
+
+    // 19c. Scripts
+    let n = r.read_u32()? as usize;
+    let mut scripts = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let script_type = r.read_u32()?;
+        let ref_count = r.read_u32()?;
+        let var_count = r.read_u32()?;
+        let bc_len = r.read_u32()? as usize;
+        let bytecode = r.read_slice(bc_len)?.to_vec();
+        let vn = r.read_u32()? as usize;
+        let mut vars = Vec::with_capacity(vn);
+        for _ in 0..vn {
+            vars.push(ScriptVar {
+                index: r.read_u32()?,
+                var_type: r.read_u8()?,
+                name: r.read_str()?,
+            });
+        }
+        let refs = read_u32_vec(&mut r)?;
+        scripts.insert(
+            form_id,
+            ScriptRecord {
+                form_id,
+                edid,
+                script_type,
+                ref_count,
+                var_count,
+                bytecode,
+                vars,
+                refs,
+            },
+        );
+    }
+
     // 20. TextureSets
     let n = r.read_u32()? as usize;
     let mut texture_sets = HashMap::with_capacity(n);
@@ -1010,6 +1100,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         leveled_items,
         leveled_creatures,
         quests,
+        globals,
+        scripts,
         texture_sets,
         land_textures,
         interior_cells,
@@ -1236,6 +1328,12 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
         }
         write_u32_vec(w, &info.linked_topics);
         w.write_opt_u32(info.speaker_id);
+        w.write_u32(info.result_scripts.len() as u32);
+        for rs in &info.result_scripts {
+            w.write_u32(rs.bytecode.len() as u32);
+            w.write_bytes(&rs.bytecode);
+            write_u32_vec(w, &rs.refs);
+        }
     }
 
     let spk_keys = sorted_keys(&db.speaker_infos);
@@ -1297,6 +1395,14 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         }
         let linked_topics = read_u32_vec(r)?;
         let speaker_id = r.read_opt_u32()?;
+        let rsn = r.read_u32()? as usize;
+        let mut result_scripts = Vec::with_capacity(rsn);
+        for _ in 0..rsn {
+            let blen = r.read_u32()? as usize;
+            let bytecode = r.read_slice(blen)?.to_vec();
+            let refs = read_u32_vec(r)?;
+            result_scripts.push(CompiledScript { bytecode, refs });
+        }
         topic_infos.entry(dial_id).or_default().push(idx);
         infos.push(DialogueInfo {
             form_id,
@@ -1307,6 +1413,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
             conditions,
             linked_topics,
             speaker_id,
+            result_scripts,
         });
     }
 
@@ -1408,16 +1515,72 @@ mod tests {
             }],
             linked_topics: vec![0xD002],
             speaker_id: Some(0x104C0C),
+            result_scripts: vec![CompiledScript {
+                bytecode: vec![0x1E, 0x00, 0x00, 0x00],
+                refs: vec![0x0000_000F],
+            }],
         });
         dlg.speaker_infos.insert(0x104C0C, vec![0]);
         dlg.topic_infos.insert(0xD001, vec![0]);
+
+        let mut npcs = HashMap::new();
+        npcs.insert(
+            0x104C78,
+            NpcRecord {
+                form_id: 0x104C78,
+                edid: "GSChet".into(),
+                full_name: "Chet".into(),
+                is_female: false,
+                level: 5,
+                base_health: 120,
+                aggression: 0,
+                services: 0x047F,
+                race_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+            },
+        );
+        let mut globals = HashMap::new();
+        globals.insert(
+            0x3001,
+            GlobalRecord {
+                form_id: 0x3001,
+                edid: "VNight".into(),
+                value_type: b's',
+                value: 1.0,
+            },
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            0x4001,
+            ScriptRecord {
+                form_id: 0x4001,
+                edid: "NightQuestScript".into(),
+                script_type: 1,
+                ref_count: 1,
+                var_count: 1,
+                bytecode: vec![0x1D, 0x00, 0x00, 0x00],
+                vars: vec![ScriptVar {
+                    index: 1,
+                    var_type: 1,
+                    name: "flag".into(),
+                }],
+                refs: vec![0x3001],
+            },
+        );
 
         let esm = EsmIndex::from_parts(
             PathBuf::from("FalloutNV.esm"),
             base_objects,
             HashMap::new(),
             HashMap::new(),
-            HashMap::new(),
+            npcs,
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -1433,6 +1596,8 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
+            globals,
+            scripts,
             HashMap::new(),
             HashMap::new(),
             vec![CellMeta {
@@ -1483,6 +1648,11 @@ mod tests {
         assert_eq!(dd.topics.len(), 1);
         assert_eq!(dd.infos.len(), 1);
         assert_eq!(dd.infos[0].responses[0], "Welcome back to Goodsprings.");
+        assert_eq!(dd.infos[0].result_scripts.len(), 1);
+        assert_eq!(dd.infos[0].result_scripts[0].refs, vec![0x0000_000F]);
+        assert!(decoded.npcs[&0x104C78].is_merchant());
+        assert_eq!(decoded.globals[&0x3001].edid, "VNight");
+        assert_eq!(decoded.scripts[&0x4001].edid, "NightQuestScript");
         assert_eq!(dd.speaker_infos[&0x104C0C], vec![0]);
         assert_eq!(dd.topic_infos[&0xD001], vec![0]);
     }

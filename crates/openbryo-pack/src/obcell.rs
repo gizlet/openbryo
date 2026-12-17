@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use openbryo_formats::esm::LockData;
+use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
-use openbryo_world::actors::ActorInstance;
+use openbryo_world::actors::{ActorInstance, ActorSkinRig, SkinBatchRig};
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight, Scene, SceneStats,
@@ -101,6 +103,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         }
         w.write_str(&d.dest_cell_name);
         w.write_opt_str(d.open_sound_path.as_deref());
+        write_opt_lock(&mut w, d.lock);
     }
 
     // Pre-skinned actor instances
@@ -112,6 +115,8 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_str(&a.name);
         w.write_str(&a.edid);
         w.write_bool(a.is_creature);
+        w.write_bool(a.is_female);
+        w.write_u32(a.services);
         w.write_f32(a.max_hp);
         w.write_f32(a.attack_damage);
         w.write_f32(a.dt);
@@ -128,6 +133,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_u32(a.triangle_count as u32);
         w.write_f32(a.phase);
         write_mesh_batches(&mut w, &a.batches);
+        write_opt_skin_rig(&mut w, a.skin_rig.as_ref());
     }
 
     // Loose pickable world items
@@ -155,6 +161,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
             w.write_u32(fid);
             w.write_u32(qty);
         }
+        write_opt_lock(&mut w, c.lock);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -261,6 +268,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         };
         let dest_cell_name = r.read_str()?;
         let open_sound_path = r.read_opt_str()?;
+        let lock = read_opt_lock(&mut r)?;
         doors.push(DoorInstance {
             form_id,
             name,
@@ -272,6 +280,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             dest_target,
             dest_cell_name,
             open_sound_path,
+            lock,
         });
     }
 
@@ -284,6 +293,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let name = r.read_str()?;
         let edid = r.read_str()?;
         let is_creature = r.read_bool()?;
+        let is_female = r.read_bool()?;
+        let services = r.read_u32()?;
         let max_hp = r.read_f32()?;
         let attack_damage = r.read_f32()?;
         let dt = r.read_f32()?;
@@ -300,6 +311,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let triangle_count = r.read_u32()? as usize;
         let phase = r.read_f32()?;
         let abatches = read_mesh_batches(&mut r)?;
+        let skin_rig = read_opt_skin_rig(&mut r)?;
         actors.push(ActorInstance {
             form_id,
             base_id,
@@ -307,6 +319,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             name,
             edid,
             is_creature,
+            is_female,
+            services,
             max_hp,
             attack_damage,
             dt,
@@ -319,6 +333,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             triangle_count,
             phase,
             batches: abatches,
+            skin_rig,
         });
     }
 
@@ -355,6 +370,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         for _ in 0..ilen {
             initial_items.push((r.read_u32()?, r.read_u32()?));
         }
+        let lock = read_opt_lock(&mut r)?;
         containers.push(ContainerInstance {
             form_id,
             base_id,
@@ -363,6 +379,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             aabb,
             open_sound_path,
             initial_items,
+            lock,
         });
     }
 
@@ -398,6 +415,149 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
 pub fn read_scene_file<P: AsRef<Path>>(path: P) -> Result<Scene> {
     let bytes = fs::read(path.as_ref())?;
     decode_scene(&bytes)
+}
+
+fn write_opt_lock(w: &mut BinWriter, lock: Option<LockData>) {
+    match lock {
+        Some(l) => {
+            w.write_u8(1);
+            w.write_u8(l.level);
+            w.write_opt_u32(l.key_form_id);
+            w.write_u8(l.flags);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn read_opt_lock(r: &mut BinReader<'_>) -> Result<Option<LockData>> {
+    if r.read_u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(LockData {
+        level: r.read_u8()?,
+        key_form_id: r.read_opt_u32()?,
+        flags: r.read_u8()?,
+    }))
+}
+
+fn write_opt_skin_rig(w: &mut BinWriter, rig: Option<&ActorSkinRig>) {
+    let Some(rig) = rig else {
+        w.write_u8(0);
+        return;
+    };
+    w.write_u8(1);
+    w.write_str(&rig.skeleton_path);
+    w.write_opt_u32(rig.skeleton.root_idx.map(|i| i as u32));
+    w.write_u32(rig.skeleton.nodes.len() as u32);
+    for node in &rig.skeleton.nodes {
+        w.write_str(&node.name_lower);
+        w.write_transform(&node.local_xform);
+        w.write_u32(node.children.len() as u32);
+        for &ch in &node.children {
+            w.write_u32(ch as u32);
+        }
+    }
+    w.write_u32(rig.batch_rigs.len() as u32);
+    for br in &rig.batch_rigs {
+        w.write_u32(br.bones.len() as u32);
+        for (bname, inv_bind) in &br.bones {
+            w.write_str(bname);
+            w.write_transform(inv_bind);
+        }
+        let vn = br.src_positions.len();
+        w.write_u32(vn as u32);
+        for i in 0..vn {
+            let p = br.src_positions[i];
+            let n = br.src_normals[i];
+            let bi = br.bone_indices[i];
+            let bw = br.bone_weights[i];
+            w.write_f32(p[0]);
+            w.write_f32(p[1]);
+            w.write_f32(p[2]);
+            w.write_i8((n[0] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            w.write_i8((n[1] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            w.write_i8((n[2] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            for b in bi {
+                w.write_u16(b);
+            }
+            w.write_bytes(&bw);
+        }
+    }
+}
+
+fn read_opt_skin_rig(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> {
+    if r.read_u8()? == 0 {
+        return Ok(None);
+    }
+    let skeleton_path = r.read_str()?;
+    let root_idx = r.read_opt_u32()?.map(|i| i as usize);
+    let nn = r.read_u32()? as usize;
+    let mut nodes = Vec::with_capacity(nn);
+    for _ in 0..nn {
+        let name_lower = r.read_str()?;
+        let local_xform = r.read_transform()?;
+        let cn = r.read_u32()? as usize;
+        let mut children = Vec::with_capacity(cn);
+        for _ in 0..cn {
+            children.push(r.read_u32()? as usize);
+        }
+        nodes.push(SkeletonNode {
+            name_lower,
+            local_xform,
+            children,
+        });
+    }
+    let skeleton = NifSkeleton::from_nodes(nodes, root_idx);
+
+    let bn = r.read_u32()? as usize;
+    let mut batch_rigs = Vec::with_capacity(bn);
+    for _ in 0..bn {
+        let bone_n = r.read_u32()? as usize;
+        let mut bones = Vec::with_capacity(bone_n);
+        for _ in 0..bone_n {
+            let bname = r.read_str()?;
+            let inv_bind = r.read_transform()?;
+            bones.push((bname, inv_bind));
+        }
+        let vn = r.read_u32()? as usize;
+        // Per vertex: 12 (pos) + 3 (snorm8 normal) + 8 (4*u16 bone idx) + 4 (4*u8 weight) = 27 bytes
+        let vbytes = r.read_slice(vn * 27)?;
+        let mut src_positions = Vec::with_capacity(vn);
+        let mut src_normals = Vec::with_capacity(vn);
+        let mut bone_indices = Vec::with_capacity(vn);
+        let mut bone_weights = Vec::with_capacity(vn);
+        for ch in vbytes.chunks_exact(27) {
+            let px = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            let py = f32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+            let pz = f32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]);
+            let nx = (ch[12] as i8) as f32 / 127.0;
+            let ny = (ch[13] as i8) as f32 / 127.0;
+            let nz = (ch[14] as i8) as f32 / 127.0;
+            let bi = [
+                u16::from_le_bytes([ch[15], ch[16]]),
+                u16::from_le_bytes([ch[17], ch[18]]),
+                u16::from_le_bytes([ch[19], ch[20]]),
+                u16::from_le_bytes([ch[21], ch[22]]),
+            ];
+            let bw = [ch[23], ch[24], ch[25], ch[26]];
+            src_positions.push([px, py, pz]);
+            src_normals.push([nx, ny, nz]);
+            bone_indices.push(bi);
+            bone_weights.push(bw);
+        }
+        batch_rigs.push(SkinBatchRig {
+            bones,
+            src_positions,
+            src_normals,
+            bone_indices,
+            bone_weights,
+        });
+    }
+    Ok(Some(ActorSkinRig {
+        skeleton_path,
+        skeleton,
+        batch_rigs,
+    }))
 }
 
 pub(crate) fn write_mesh_batches(w: &mut BinWriter, batches: &[MeshBatch]) {
@@ -754,6 +914,11 @@ mod tests {
                 }),
                 dest_cell_name: "Goodsprings".into(),
                 open_sound_path: Some("sound\\fx\\drs\\open.wav".into()),
+                lock: Some(LockData {
+                    level: 50,
+                    key_form_id: None,
+                    flags: 0,
+                }),
             }],
             actors: Vec::new(),
             world_items: Vec::new(),
@@ -781,6 +946,7 @@ mod tests {
         assert_eq!(dec.batches[0].indices, vec![0, 1, 2]);
         assert_eq!(dec.doors.len(), 1);
         assert_eq!(dec.doors[0].dest_cell_name, "Goodsprings");
+        assert_eq!(dec.doors[0].lock.unwrap().level, 50);
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::bsa::Vfs;
-use openbryo_formats::esm::{CellLighting, DoorOwner, EsmIndex, PlacedActor, PlacedRef};
+use openbryo_formats::esm::{CellLighting, DoorOwner, EsmIndex, LockData, PlacedActor, PlacedRef};
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
 use openbryo_formats::{FormatError, Result};
@@ -157,6 +157,7 @@ pub struct ContainerInstance {
     pub aabb: Aabb,
     pub open_sound_path: Option<String>,
     pub initial_items: Vec<(u32, u32)>,
+    pub lock: Option<LockData>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +206,7 @@ pub struct DoorInstance {
     pub dest_target: Option<DoorCellTarget>,
     pub dest_cell_name: String,
     pub open_sound_path: Option<String>,
+    pub lock: Option<LockData>,
 }
 
 impl DoorInstance {
@@ -214,6 +216,30 @@ impl DoorInstance {
         } else {
             format!("[E] Open {} -> {}", self.name, self.dest_cell_name)
         }
+    }
+
+    pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
+        if !unlocked {
+            if let Some(lock) = self.lock {
+                if lock.is_locked() {
+                    return format!("[E] Unlock {} [{}]", self.name, lock.difficulty_label());
+                }
+            }
+        }
+        self.prompt_text()
+    }
+}
+
+impl ContainerInstance {
+    pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
+        if !unlocked {
+            if let Some(lock) = self.lock {
+                if lock.is_locked() {
+                    return format!("[E] Unlock {} [{}]", self.name, lock.difficulty_label());
+                }
+            }
+        }
+        format!("[E] Search {}", self.name)
     }
 }
 
@@ -293,24 +319,24 @@ impl CellTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BatchKey {
-    chunk_x: i32,
-    chunk_y: i32,
-    lod_tier: u8,
-    texture: Option<String>,
-    alpha_mode: AlphaMode,
-    double_sided: bool,
-    unlit: bool,
+pub(crate) struct BatchKey {
+    pub chunk_x: i32,
+    pub chunk_y: i32,
+    pub lod_tier: u8,
+    pub texture: Option<String>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub unlit: bool,
 }
 
-struct BatchBuilder {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    aabb: Aabb,
+pub(crate) struct BatchBuilder {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub aabb: Aabb,
 }
 
 impl BatchBuilder {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -874,7 +900,7 @@ fn load_exterior_scene(
     })
 }
 
-fn compute_exterior_walk_spawn(
+pub(crate) fn compute_exterior_walk_spawn(
     cx: i32,
     cy: i32,
     building_pts: &[Vec3],
@@ -980,7 +1006,7 @@ fn try_marker_spawn(esm: &EsmIndex, refr: &PlacedRef) -> Option<CameraSpawn> {
     })
 }
 
-fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usize) -> Option<PointLight> {
+pub(crate) fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usize) -> Option<PointLight> {
     let lrec = esm.lights.get(&refr.base_id)?;
     if lrec.is_off_by_default() || lrec.radius < 16.0 {
         return None;
@@ -998,7 +1024,7 @@ fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usize) -> Opti
     })
 }
 
-fn build_door_instances(
+pub(crate) fn build_door_instances(
     vfs: &Vfs,
     esm: &EsmIndex,
     door_refrs: &[(&PlacedRef, Aabb)],
@@ -1096,6 +1122,7 @@ fn build_door_instances(
             dest_target,
             dest_cell_name,
             open_sound_path,
+            lock: refr.lock,
         });
     }
     out
@@ -1111,7 +1138,7 @@ fn resolve_sound_wav_path(vfs: &Vfs, sound_path: &str) -> Option<String> {
     None
 }
 
-fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> Vec<String> {
+pub(crate) fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for refr in refrs {
@@ -1138,7 +1165,7 @@ fn is_pickable_item_sig(sig: &[u8; 4]) -> bool {
     matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK")
 }
 
-fn try_build_container(
+pub(crate) fn try_build_container(
     vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
@@ -1176,6 +1203,7 @@ fn try_build_container(
         aabb,
         open_sound_path,
         initial_items,
+        lock: refr.lock,
     })
 }
 
@@ -1205,7 +1233,7 @@ fn is_small_foliage_or_clutter(model_path: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_refr(
+pub(crate) fn emit_refr(
     _vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
@@ -1451,7 +1479,7 @@ fn should_collide_base(sig: &[u8; 4], model_path: &str) -> bool {
         || model_path.contains("\\trash\\"))
 }
 
-fn finalize_batches(
+pub(crate) fn finalize_batches(
     builders: HashMap<BatchKey, BatchBuilder>,
     mut terrain_batches: Vec<MeshBatch>,
 ) -> Vec<MeshBatch> {
@@ -1496,7 +1524,7 @@ fn finalize_batches(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_stats(
+pub(crate) fn finalize_stats(
     batches: &[MeshBatch],
     actors: &[ActorInstance],
     world_items: &[WorldItemInstance],

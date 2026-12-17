@@ -1,8 +1,11 @@
 pub mod actors;
+pub mod gameplay;
 pub mod physics;
 pub mod rpg;
 pub mod save;
 pub mod scene;
+pub mod script;
+pub mod streaming;
 pub mod terrain;
 
 use openbryo_formats::math::Aabb;

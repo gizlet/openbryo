@@ -70,6 +70,77 @@ impl LightRecord {
 }
 
 #[derive(Clone, Debug)]
+pub struct GlobalRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// `'s'` = short, `'l'` = long, `'f'` = float.
+    pub value_type: u8,
+    pub value: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptVar {
+    pub index: u32,
+    /// `0` = float, `1` = int/short/ref.
+    pub var_type: u8,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub script_type: u32,
+    pub ref_count: u32,
+    pub var_count: u32,
+    pub bytecode: Vec<u8>,
+    pub vars: Vec<ScriptVar>,
+    pub refs: Vec<u32>,
+}
+
+/// Compiled `SCDA` bytecode block + 1-based `SCRO` FormID reference table (used by `INFO` result scripts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledScript {
+    pub bytecode: Vec<u8>,
+    pub refs: Vec<u32>,
+}
+
+/// `REFR` `XLOC` lock metadata for locked doors and containers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockData {
+    /// `0` = unlocked, `1..=25` = Very Easy, `26..=50` = Easy, `51..=75` = Average,
+    /// `76..=99` = Hard, `100` = Very Hard, `255` = Requires Key.
+    pub level: u8,
+    pub key_form_id: Option<u32>,
+    pub flags: u8,
+}
+
+impl LockData {
+    pub fn is_locked(&self) -> bool {
+        self.level > 0
+    }
+
+    pub fn requires_key(&self) -> bool {
+        self.level >= 250
+    }
+
+    pub fn difficulty_label(&self) -> &'static str {
+        match self.level {
+            0 => "Unlocked",
+            1..=25 => "Very Easy",
+            26..=50 => "Easy",
+            51..=75 => "Average",
+            76..=99 => "Hard",
+            100..=249 => "Very Hard",
+            _ => "Requires Key",
+        }
+    }
+}
+
+/// Merchant barter service flags bitmask (`NPC_` `AIDT[8..12]`).
+pub const AIDT_SERVICE_BARTER_MASK: u32 = 0x0000_07FF;
+
+#[derive(Clone, Debug)]
 pub struct NpcRecord {
     pub form_id: u32,
     pub edid: String,
@@ -78,6 +149,8 @@ pub struct NpcRecord {
     pub level: i16,
     pub base_health: i32,
     pub aggression: u8,
+    /// `AIDT[8..12]` merchant services bitmask (Weapons/Armor/Alcohol/Books/Food/Chems/Stimpaks/Misc).
+    pub services: u32,
     pub race_id: Option<u32>,
     pub template_id: Option<u32>,
     pub hair_id: Option<u32>,
@@ -87,6 +160,12 @@ pub struct NpcRecord {
     pub skeleton_model: Option<String>,
     pub inventory: Vec<u32>,
     pub item_counts: Vec<(u32, i32)>,
+}
+
+impl NpcRecord {
+    pub fn is_merchant(&self) -> bool {
+        (self.services & AIDT_SERVICE_BARTER_MASK) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -458,6 +537,8 @@ pub struct DialogueInfo {
     pub conditions: Vec<Condition>,
     pub linked_topics: Vec<u32>,
     pub speaker_id: Option<u32>,
+    /// Compiled Begin/End `SCDA` result scripts executed when the player selects this dialogue choice.
+    pub result_scripts: Vec<CompiledScript>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -586,6 +667,8 @@ pub struct PlacedRef {
     pub scale: f32,
     pub is_map_marker: bool,
     pub xtel: Option<DoorTeleport>,
+    pub lock: Option<LockData>,
+    pub owner_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -652,6 +735,8 @@ pub struct EsmIndex {
     pub leveled_items: HashMap<u32, LeveledItemRecord>,
     pub leveled_creatures: HashMap<u32, LeveledCreatureRecord>,
     pub quests: HashMap<u32, QuestRecord>,
+    pub globals: HashMap<u32, GlobalRecord>,
+    pub scripts: HashMap<u32, ScriptRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -688,6 +773,8 @@ impl EsmIndex {
         let mut leveled_items = HashMap::new();
         let mut leveled_creatures = HashMap::new();
         let mut quests = HashMap::new();
+        let mut globals = HashMap::new();
+        let mut scripts = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -759,6 +846,12 @@ impl EsmIndex {
                 } else if &label == b"QUST" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_quests_buf(&data, &mut quests)?;
+                } else if &label == b"GLOB" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_globals_buf(&data, &mut globals)?;
+                } else if &label == b"SCPT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_scripts_buf(&data, &mut scripts)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -821,6 +914,8 @@ impl EsmIndex {
             leveled_items,
             leveled_creatures,
             quests,
+            globals,
+            scripts,
             texture_sets,
             land_textures,
             interior_cells,
@@ -862,6 +957,8 @@ impl EsmIndex {
         leveled_items: HashMap<u32, LeveledItemRecord>,
         leveled_creatures: HashMap<u32, LeveledCreatureRecord>,
         quests: HashMap<u32, QuestRecord>,
+        globals: HashMap<u32, GlobalRecord>,
+        scripts: HashMap<u32, ScriptRecord>,
         texture_sets: HashMap<u32, TextureSet>,
         land_textures: HashMap<u32, LandTexture>,
         interior_cells: Vec<CellMeta>,
@@ -895,6 +992,8 @@ impl EsmIndex {
             leveled_items,
             leveled_creatures,
             quests,
+            globals,
+            scripts,
             texture_sets,
             land_textures,
             interior_cells,
@@ -1010,6 +1109,30 @@ impl EsmIndex {
         self.quests
             .values()
             .find(|q| q.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_global_by_edid(&self, edid: &str) -> Option<&GlobalRecord> {
+        self.globals
+            .values()
+            .find(|g| g.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_script_by_edid(&self, edid: &str) -> Option<&ScriptRecord> {
+        self.scripts
+            .values()
+            .find(|s| s.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_container_by_edid(&self, edid: &str) -> Option<&ContRecord> {
+        self.containers
+            .values()
+            .find(|c| c.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_npc_by_edid(&self, edid: &str) -> Option<&NpcRecord> {
+        self.npcs
+            .values()
+            .find(|n| n.edid.eq_ignore_ascii_case(edid))
     }
 
     pub fn item_display_name(&self, form_id: u32) -> String {
@@ -1803,6 +1926,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut level = 1i16;
         let mut base_health = 50i32;
         let mut aggression = 0u8;
+        let mut services = 0u32;
         let mut race_id = None;
         let mut template_id = None;
         let mut hair_id = None;
@@ -1831,6 +1955,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 }
                 b"AIDT" if !sub_data.is_empty() => {
                     aggression = sub_data[0];
+                    if sub_data.len() >= 12 {
+                        services = u32_le(&sub_data[8..12]);
+                    }
                 }
                 b"RNAM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
@@ -1896,6 +2023,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 level,
                 base_health,
                 aggression,
+                services,
                 race_id,
                 template_id,
                 hair_id,
@@ -2737,6 +2865,9 @@ fn parse_topic_info_children(
         let mut linked_topics = Vec::new();
         let mut speaker_ids = Vec::new();
         let mut speaker_override = None;
+        let mut result_scripts: Vec<CompiledScript> = Vec::new();
+        let mut cur_scda: Option<Vec<u8>> = None;
+        let mut cur_scro: Vec<u32> = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -2767,6 +2898,26 @@ fn parse_topic_info_children(
                         speaker_override = Some(id);
                     }
                 }
+                b"SCHR" | b"NEXT" => {
+                    if let Some(bytecode) = cur_scda.take() {
+                        if !bytecode.is_empty() {
+                            result_scripts.push(CompiledScript {
+                                bytecode,
+                                refs: std::mem::take(&mut cur_scro),
+                            });
+                        } else {
+                            cur_scro.clear();
+                        }
+                    } else {
+                        cur_scro.clear();
+                    }
+                }
+                b"SCDA" if !sub_data.is_empty() => {
+                    cur_scda = Some(sub_data.to_vec());
+                }
+                b"SCRO" if sub_data.len() >= 4 => {
+                    cur_scro.push(u32_le(&sub_data[0..4]));
+                }
                 b"CTDA" if sub_data.len() >= 20 => {
                     let operator = sub_data[0];
                     let comp_val = f32_le(&sub_data[4..8]);
@@ -2793,6 +2944,14 @@ fn parse_topic_info_children(
                 _ => {}
             }
         }
+        if let Some(bytecode) = cur_scda.take() {
+            if !bytecode.is_empty() {
+                result_scripts.push(CompiledScript {
+                    bytecode,
+                    refs: cur_scro,
+                });
+            }
+        }
 
         if responses.is_empty() {
             return Ok(());
@@ -2813,11 +2972,111 @@ fn parse_topic_info_children(
             conditions,
             linked_topics,
             speaker_id: primary_speaker,
+            result_scripts,
         });
         db.topic_infos.entry(dial_id).or_default().push(idx);
         for spk in speaker_ids {
             db.speaker_infos.entry(spk).or_default().push(idx);
         }
+        Ok(())
+    })
+}
+
+fn parse_globals_buf(buf: &[u8], out: &mut HashMap<u32, GlobalRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"GLOB" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut value_type = b'f';
+        let mut value = 0.0f32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FNAM" if !sub_data.is_empty() => value_type = sub_data[0],
+                b"FLTV" if sub_data.len() >= 4 => {
+                    let v = f32_le(&sub_data[0..4]);
+                    if v.is_finite() {
+                        value = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            GlobalRecord {
+                form_id,
+                edid,
+                value_type,
+                value,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_scripts_buf(buf: &[u8], out: &mut HashMap<u32, ScriptRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"SCPT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut ref_count = 0u32;
+        let mut var_count = 0u32;
+        let mut script_type = 0u32;
+        let mut bytecode = Vec::new();
+        let mut vars = Vec::new();
+        let mut pending_var: Option<(u32, u8)> = None;
+        let mut refs = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"SCHR" if sub_data.len() >= 20 => {
+                    ref_count = u32_le(&sub_data[4..8]);
+                    var_count = u32_le(&sub_data[12..16]);
+                    script_type = u32_le(&sub_data[16..20]);
+                }
+                b"SCDA" => {
+                    bytecode = sub_data.to_vec();
+                }
+                b"SLSD" if sub_data.len() >= 17 => {
+                    let idx = u32_le(&sub_data[0..4]);
+                    let vtype = sub_data[16];
+                    pending_var = Some((idx, vtype));
+                }
+                b"SCVR" => {
+                    let name = read_cstr(sub_data);
+                    if let Some((index, var_type)) = pending_var.take() {
+                        vars.push(ScriptVar {
+                            index,
+                            var_type,
+                            name,
+                        });
+                    }
+                }
+                b"SCRO" if sub_data.len() >= 4 => {
+                    refs.push(u32_le(&sub_data[0..4]));
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ScriptRecord {
+                form_id,
+                edid,
+                script_type,
+                ref_count,
+                var_count,
+                bytecode,
+                vars,
+                refs,
+            },
+        );
         Ok(())
     })
 }
@@ -3190,6 +3449,8 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
     let mut scale = 1.0f32;
     let mut is_map_marker = false;
     let mut xtel = None;
+    let mut lock = None;
+    let mut owner_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -3216,6 +3477,27 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                 }
             }
             b"XMRK" => is_map_marker = true,
+            b"XLOC" if !data.is_empty() => {
+                let level = data[0];
+                let key_form_id = if data.len() >= 8 {
+                    let k = u32_le(&data[4..8]);
+                    if k != 0 { Some(k) } else { None }
+                } else {
+                    None
+                };
+                let flags = if data.len() >= 9 { data[8] } else { 0 };
+                lock = Some(LockData {
+                    level,
+                    key_form_id,
+                    flags,
+                });
+            }
+            b"XOWN" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    owner_id = Some(id);
+                }
+            }
             b"XTEL" if data.len() >= 28 => {
                 let dest_door_ref_id = u32_le(&data[0..4]);
                 let dest_pos = [
@@ -3260,6 +3542,8 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         scale,
         is_map_marker,
         xtel,
+        lock,
+        owner_id,
     })
 }
 
@@ -3988,6 +4272,142 @@ mod tests {
         assert!(eval_conditions(&info.conditions, &ctx, true));
         ctx.speaker_base_id = 0x9999;
         assert!(!eval_conditions(&info.conditions, &ctx, true));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_parses_m4_glob_scpt_info_scripts_xloc_and_aidt_services() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // GLOB
+        let glob_body = [
+            sub(b"EDID", b"VNight\0"),
+            sub(b"FNAM", b"s"),
+            sub(b"FLTV", &1.0f32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"GLOB", 0, &rec(b"GLOB", 0, 0x3001, &glob_body)));
+
+        // SCPT
+        let mut schr = vec![0u8; 20];
+        schr[4..8].copy_from_slice(&1u32.to_le_bytes()); // ref_count
+        schr[8..12].copy_from_slice(&4u32.to_le_bytes()); // compiled_size
+        schr[12..16].copy_from_slice(&1u32.to_le_bytes()); // var_count
+        let mut slsd = vec![0u8; 24];
+        slsd[0..4].copy_from_slice(&1u32.to_le_bytes());
+        slsd[16] = 1; // int
+        let scpt_body = [
+            sub(b"EDID", b"TestScript\0"),
+            sub(b"SCHR", &schr),
+            sub(b"SCDA", &[0x1d, 0x00, 0x00, 0x00]),
+            sub(b"SLSD", &slsd),
+            sub(b"SCVR", b"bDone\0"),
+            sub(b"SCRO", &0x3001u32.to_le_bytes()),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"SCPT", 0, &rec(b"SCPT", 0, 0x3002, &scpt_body)));
+
+        // NPC_ with AIDT merchant services (0x047f at bytes 8..12)
+        let mut aidt = vec![0u8; 20];
+        aidt[0] = 1; // aggression
+        aidt[8..12].copy_from_slice(&0x0000_047fu32.to_le_bytes());
+        let npc_body = [
+            sub(b"EDID", b"GSChet\0"),
+            sub(b"FULL", b"Chet\0"),
+            sub(b"AIDT", &aidt),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"NPC_", 0, &rec(b"NPC_", 0, 0x3003, &npc_body)));
+
+        // DIAL/INFO with two compiled result scripts (Begin + End separated by SCHR)
+        let info_body = [
+            sub(b"NAM1", b"Sure, take a look.\0"),
+            sub(b"SCHR", &schr),
+            sub(b"SCDA", &[0x73, 0x11, 0x02, 0x00, 0x00, 0x00]), // ShowBarterMenu
+            sub(b"SCRO", &0x14u32.to_le_bytes()),
+            sub(b"NEXT", &[]),
+            sub(b"SCHR", &schr),
+            sub(b"SCDA", &[0x77, 0x11, 0x07, 0x00, 0x01, 0x00, 0x6e, 0x19, 0x00, 0x00, 0x00]), // RewardXP 25
+            sub(b"SCRO", &0x3003u32.to_le_bytes()),
+        ]
+        .concat();
+        let dial_rec = rec(
+            b"DIAL",
+            0,
+            0x3010,
+            &[sub(b"EDID", b"BarterTopic\0"), sub(b"FULL", b"Trade\0"), sub(b"DATA", &[0u8, 2u8])]
+                .concat(),
+        );
+        let dial_ch = grup(&0x3010u32.to_le_bytes(), 7, &rec(b"INFO", 0, 0x3011, &info_body));
+        esm_bytes.extend_from_slice(&grup(b"DIAL", 0, &[dial_rec, dial_ch].concat()));
+
+        // Interior CELL with locked REFR (XLOC level=50, key=0x9999, XOWN=0x3003)
+        let mut xloc = vec![0u8; 20];
+        xloc[0] = 50;
+        xloc[4..8].copy_from_slice(&0x9999u32.to_le_bytes());
+        xloc[8] = 0x04;
+        let pos_bytes: Vec<u8> = [10.0f32, 20.0, 30.0, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let locked_refr = rec(
+            b"REFR",
+            0,
+            0x3021,
+            &[
+                sub(b"NAME", &0x100u32.to_le_bytes()),
+                sub(b"DATA", &pos_bytes),
+                sub(b"XLOC", &xloc),
+                sub(b"XOWN", &0x3003u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+        let cell_rec = rec(
+            b"CELL",
+            0,
+            0x3020,
+            &[sub(b"EDID", b"LockRoom\0"), sub(b"DATA", &[1u8])].concat(),
+        );
+        let cell_ch = grup(
+            &0x3020u32.to_le_bytes(),
+            6,
+            &grup(&0x3020u32.to_le_bytes(), 8, &locked_refr),
+        );
+        esm_bytes.extend_from_slice(&grup(b"CELL", 0, &[cell_rec, cell_ch].concat()));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_m4_test_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        let g = esm.find_global_by_edid("VNight").unwrap();
+        assert_eq!(g.value_type, b's');
+        assert!((g.value - 1.0).abs() < 1e-4);
+
+        let sc = esm.find_script_by_edid("TestScript").unwrap();
+        assert_eq!(sc.bytecode, vec![0x1d, 0x00, 0x00, 0x00]);
+        assert_eq!(sc.vars.len(), 1);
+        assert_eq!(sc.vars[0].name, "bDone");
+        assert_eq!(sc.refs, vec![0x3001]);
+
+        let chet = esm.find_npc_by_edid("GSChet").unwrap();
+        assert!(chet.is_merchant());
+        assert_eq!(chet.services, 0x047f);
+
+        let dlg = esm.dialogue();
+        assert_eq!(dlg.infos.len(), 1);
+        assert_eq!(dlg.infos[0].result_scripts.len(), 2);
+        assert_eq!(dlg.infos[0].result_scripts[0].refs, vec![0x14]);
+        assert_eq!(dlg.infos[0].result_scripts[1].refs, vec![0x3003]);
+
+        let cmeta = esm.find_interior_cell("LockRoom").unwrap();
+        let contents = esm.load_cell_contents(cmeta.child_grup.unwrap()).unwrap();
+        let lock = contents.refrs[0].lock.unwrap();
+        assert_eq!(lock.level, 50);
+        assert_eq!(lock.key_form_id, Some(0x9999));
+        assert_eq!(lock.difficulty_label(), "Easy");
+        assert_eq!(contents.refrs[0].owner_id, Some(0x3003));
 
         let _ = std::fs::remove_file(&tmp);
     }

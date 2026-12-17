@@ -4,6 +4,7 @@
 pub mod binio;
 pub mod etc2;
 pub mod manifest;
+pub mod obanim;
 pub mod obcell;
 pub mod obidx;
 pub mod obmsh;
@@ -12,5 +13,5 @@ pub mod optimize;
 pub mod packer;
 pub mod runtime;
 
-pub const PACK_SCHEMA_VERSION: u32 = 1;
+pub const PACK_SCHEMA_VERSION: u32 = 2;
 pub const PACK_DIR_NAME: &str = ".openbryo";

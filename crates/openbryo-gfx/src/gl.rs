@@ -12,6 +12,7 @@ pub type GLint = c_int;
 pub type GLuint = c_uint;
 pub type GLsizei = c_int;
 pub type GLfloat = f32;
+pub type GLintptr = isize;
 pub type GLsizeiptr = isize;
 
 pub const GL_FALSE: GLboolean = 0;
@@ -66,6 +67,7 @@ pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
 
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
@@ -110,6 +112,7 @@ pub struct Gl {
     pub GenBuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub BindBuffer: unsafe extern "C" fn(GLenum, GLuint),
     pub BufferData: unsafe extern "C" fn(GLenum, GLsizeiptr, *const c_void, GLenum),
+    pub BufferSubData: unsafe extern "C" fn(GLenum, GLintptr, GLsizeiptr, *const c_void),
     pub DeleteBuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub EnableVertexAttribArray: unsafe extern "C" fn(GLuint),
     pub VertexAttribPointer: unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
@@ -204,6 +207,10 @@ impl Gl {
             BufferData: load_fn!(
                 BufferData,
                 unsafe extern "C" fn(GLenum, GLsizeiptr, *const c_void, GLenum)
+            ),
+            BufferSubData: load_fn!(
+                BufferSubData,
+                unsafe extern "C" fn(GLenum, GLintptr, GLsizeiptr, *const c_void)
             ),
             DeleteBuffers: load_fn!(DeleteBuffers, unsafe extern "C" fn(GLsizei, *const GLuint)),
             EnableVertexAttribArray: load_fn!(EnableVertexAttribArray, unsafe extern "C" fn(GLuint)),

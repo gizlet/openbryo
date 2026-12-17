@@ -11,6 +11,9 @@ use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use crate::actors::ActorInstance;
 use crate::physics::SpatialCollider;
 use crate::scene::{ContainerInstance, Scene};
+use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
+
+pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
 pub const SPECIAL_NAMES: [&str; 7] = [
     "Strength",
@@ -140,6 +143,26 @@ pub struct RpgState {
     pub quests: Vec<QuestProgress>,
     pub talked_to_npcs: HashSet<u32>,
     pub geckos_killed: u32,
+    /// Runtime `GLOB` values modified by `SCDA` scripts (falls back to `EsmIndex::globals`).
+    pub globals: HashMap<u32, f32>,
+    /// Door/container `REFR` FormIDs unlocked via lockpicking or `Unlock` script opcode.
+    pub unlocked_refs: HashSet<u32>,
+    /// `REFR` FormIDs disabled via `Disable`/`MarkForDelete` script opcodes.
+    pub disabled_refs: HashSet<u32>,
+    /// Persistent script local variables keyed by `(owner_form_id, var_index)`.
+    pub script_locals: HashMap<(u32, u16), f32>,
+    /// Completed quest stages `(quest_id, stage)`.
+    pub completed_stages: HashSet<(u32, i16)>,
+    /// Displayed & completed quest objectives `(quest_id, obj_index)`.
+    pub displayed_objectives: HashSet<(u32, i32)>,
+    pub completed_objectives: HashSet<(u32, i32)>,
+    /// Collected notes (`AddNote` / `GetHasNote`).
+    pub notes: HashSet<u32>,
+    /// Faction reputations `(fame, infamy)` keyed by `REPU` FormID.
+    pub reputations: HashMap<u32, (f32, f32)>,
+    /// Persistent merchant caps & trading stock keyed by merchant `NPC_` base FormID.
+    pub merchant_caps: HashMap<u32, u32>,
+    pub merchant_stock: HashMap<u32, Vec<InventoryItem>>,
 }
 
 impl Default for RpgState {
@@ -165,6 +188,17 @@ impl Default for RpgState {
             quests: Vec::new(),
             talked_to_npcs: HashSet::new(),
             geckos_killed: 0,
+            globals: HashMap::new(),
+            unlocked_refs: HashSet::new(),
+            disabled_refs: HashSet::new(),
+            script_locals: HashMap::new(),
+            completed_stages: HashSet::new(),
+            displayed_objectives: HashSet::new(),
+            completed_objectives: HashSet::new(),
+            notes: HashSet::new(),
+            reputations: HashMap::new(),
+            merchant_caps: HashMap::new(),
+            merchant_stock: HashMap::new(),
         }
     }
 }
@@ -226,12 +260,22 @@ impl RpgState {
             }
         }
 
-        // Starter aid: 3 Stimpaks + 2 Purified Water
+        // Starter aid: 3 Stimpaks + 2 Purified Water + 5 Bobby Pins (for XLOC lockpicking!)
         if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
             s.add_item(esm, stim.form_id, 3);
         }
         if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
             s.add_item(esm, water.form_id, 2);
+        }
+        let bobby_id = esm
+            .find_misc_by_edid("BobbyPin")
+            .map(|m| m.form_id)
+            .unwrap_or(BOBBY_PIN_FORM_ID);
+        s.add_item(esm, bobby_id, 5);
+
+        // Seed runtime globals from FalloutNV.esm GLOB defaults
+        for (&gid, glob) in &esm.globals {
+            s.globals.insert(gid, glob.value);
         }
 
         // Starter Goodsprings quests resolved from FalloutNV.esm QUST records
@@ -361,6 +405,29 @@ impl RpgState {
             .find(|it| it.form_id == form_id)
             .map(|it| it.count)
             .unwrap_or(0)
+    }
+
+    pub fn get_global(&self, esm: &EsmIndex, form_id: u32) -> f32 {
+        if let Some(&v) = self.globals.get(&form_id) {
+            return v;
+        }
+        esm.globals.get(&form_id).map(|g| g.value).unwrap_or(0.0)
+    }
+
+    pub fn bobby_pin_form_id(&self, esm: &EsmIndex) -> u32 {
+        esm.find_misc_by_edid("BobbyPin")
+            .map(|m| m.form_id)
+            .unwrap_or(BOBBY_PIN_FORM_ID)
+    }
+
+    pub fn bobby_pin_count(&self, esm: &EsmIndex) -> u32 {
+        let fid = self.bobby_pin_form_id(esm);
+        self.item_count(fid)
+    }
+
+    pub fn consume_bobby_pin(&mut self, esm: &EsmIndex) -> bool {
+        let fid = self.bobby_pin_form_id(esm);
+        self.remove_item(fid, 1)
     }
 
     pub fn max_weight(&self) -> f32 {
@@ -619,7 +686,7 @@ impl RpgState {
     ) -> ConditionContext {
         let mut quest_stages = HashMap::new();
         let mut running_quests = HashSet::new();
-        let mut completed_stages = HashSet::new();
+        let mut completed_stages = self.completed_stages.clone();
         for q in &self.quests {
             quest_stages.insert(q.quest_id, q.stage);
             if !q.completed {
@@ -648,7 +715,7 @@ impl RpgState {
             completed_stages,
             running_quests,
             dead_actors: self.dead_actors.clone(),
-            globals: HashMap::new(),
+            globals: self.globals.clone(),
             actor_values,
             item_counts,
         }
@@ -662,15 +729,26 @@ pub struct DialogueChoice {
     pub info_idx: Option<usize>,
     pub prompt: String,
     pub is_goodbye: bool,
+    pub is_barter_shortcut: bool,
+}
+
+/// Result of selecting a dialogue option (includes any `SCDA` result-script side effects).
+#[derive(Clone, Debug, Default)]
+pub struct DialogueSelectOutcome {
+    pub closed: bool,
+    pub open_barter_discount: Option<i32>,
+    pub script_report: ScriptExecReport,
 }
 
 /// Active branching dialogue conversation driven directly by `FalloutNV.esm` `DIAL`/`INFO` records.
 #[derive(Clone, Debug)]
 pub struct DialogueSession {
     pub speaker_name: String,
+    pub speaker_ref_id: u32,
     pub speaker_base_id: u32,
     pub speaker_race_id: Option<u32>,
     pub speaker_is_creature: bool,
+    pub speaker_is_merchant: bool,
     pub cell_form_id: Option<u32>,
     pub current_pages: Vec<String>,
     pub current_page: usize,
@@ -763,11 +841,19 @@ impl DialogueSession {
             ));
         }
 
+        let speaker_is_merchant = esm
+            .npcs
+            .get(&speaker_base_id)
+            .map(|n| n.is_merchant())
+            .unwrap_or(false);
+
         let mut session = Self {
             speaker_name: speaker_name.to_string(),
+            speaker_ref_id: speaker_base_id,
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
+            speaker_is_merchant,
             cell_form_id,
             current_pages: greeting_pages,
             current_page: 0,
@@ -778,6 +864,11 @@ impl DialogueSession {
         };
         session.rebuild_choices(esm, rpg);
         session
+    }
+
+    pub fn with_speaker_ref(mut self, ref_id: u32) -> Self {
+        self.speaker_ref_id = ref_id;
+        self
     }
 
     pub fn current_text(&self) -> &str {
@@ -800,7 +891,7 @@ impl DialogueSession {
         }
     }
 
-    /// Choose the currently highlighted topic. Returns `true` if the conversation should close (`[Goodbye]`).
+    /// Choose the currently highlighted topic (legacy non-mutating wrapper).
     pub fn choose_selected(&mut self, esm: &EsmIndex, rpg: &RpgState) -> bool {
         if self.has_more_pages() {
             self.current_page += 1;
@@ -809,7 +900,7 @@ impl DialogueSession {
         let Some(choice) = self.choices.get(self.selected).cloned() else {
             return true;
         };
-        if choice.is_goodbye {
+        if choice.is_goodbye || choice.is_barter_shortcut {
             return true;
         }
         let db = esm.dialogue();
@@ -832,6 +923,83 @@ impl DialogueSession {
             }
         }
         true
+    }
+
+    /// Choose the currently highlighted topic and execute its compiled `INFO` `SCDA` result scripts
+    /// against `rpg` (handling `ShowBarterMenu`, healing, quest stages, XP, items/caps, unlocks).
+    pub fn choose_selected_with_scripts(
+        &mut self,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        current_hour: f32,
+    ) -> DialogueSelectOutcome {
+        if self.has_more_pages() {
+            self.current_page += 1;
+            return DialogueSelectOutcome::default();
+        }
+        let Some(choice) = self.choices.get(self.selected).cloned() else {
+            return DialogueSelectOutcome {
+                closed: true,
+                ..Default::default()
+            };
+        };
+        if choice.is_goodbye {
+            return DialogueSelectOutcome {
+                closed: true,
+                ..Default::default()
+            };
+        }
+        if choice.is_barter_shortcut {
+            return DialogueSelectOutcome {
+                closed: true,
+                open_barter_discount: Some(0),
+                script_report: ScriptExecReport::default(),
+            };
+        }
+        let db = esm.dialogue();
+        if let Some(idx) = choice.info_idx {
+            if let Some(info) = db.infos.get(idx) {
+                let mut combined = ScriptExecReport::default();
+                let ctx = ScriptContext {
+                    owner_id: info.form_id,
+                    self_ref_id: self.speaker_ref_id,
+                    self_base_id: self.speaker_base_id,
+                    current_cell_id: self.cell_form_id,
+                    current_hour,
+                    block_filter: None,
+                    rng_seed: info.form_id ^ 0xA5A5_1234,
+                };
+                for compiled in &info.result_scripts {
+                    let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
+                    combined.merge(rep);
+                }
+
+                self.visited_dials.insert(choice.dial_id);
+                let pages: Vec<String> = info
+                    .responses
+                    .iter()
+                    .map(|r| strip_dialogue_stage_tags(r))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !pages.is_empty() {
+                    self.current_pages = pages;
+                    self.current_page = 0;
+                }
+                self.current_linked = info.linked_topics.clone();
+                self.rebuild_choices(esm, rpg);
+
+                let open_barter_discount = combined.open_barter_discount;
+                return DialogueSelectOutcome {
+                    closed: open_barter_discount.is_some(),
+                    open_barter_discount,
+                    script_report: combined,
+                };
+            }
+        }
+        DialogueSelectOutcome {
+            closed: true,
+            ..Default::default()
+        }
     }
 
     fn rebuild_choices(&mut self, esm: &EsmIndex, rpg: &RpgState) {
@@ -904,6 +1072,7 @@ impl DialogueSession {
                         info_idx: Some(info_idx),
                         prompt,
                         is_goodbye: false,
+                        is_barter_shortcut: false,
                     });
                 }
             }
@@ -963,9 +1132,31 @@ impl DialogueSession {
                             info_idx: Some(info_idx),
                             prompt,
                             is_goodbye: false,
+                            is_barter_shortcut: false,
                         });
                     }
                 }
+            }
+        }
+
+        // If this NPC is a merchant (`AIDT` barter services) and no choice triggers `ShowBarterMenu`,
+        // surface a clean `[Barter]` topic so the player can always trade with merchants.
+        if self.speaker_is_merchant {
+            let has_barter = choices.iter().any(|c| {
+                let p = c.prompt.to_ascii_lowercase();
+                p.contains("for sale") || p.contains("barter") || p.contains("supplies")
+            });
+            if !has_barter {
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        prompt: "[Barter] Let's see what you have for sale.".to_string(),
+                        is_goodbye: false,
+                        is_barter_shortcut: true,
+                    },
+                );
             }
         }
 
@@ -975,6 +1166,7 @@ impl DialogueSession {
             info_idx: None,
             prompt: "[Goodbye]".to_string(),
             is_goodbye: true,
+            is_barter_shortcut: false,
         });
 
         self.choices = choices;
@@ -1005,6 +1197,7 @@ pub struct ActorRuntime {
     pub attack_cooldown: f32,
     pub hurt_flash: f32,
     pub world_aabb: Aabb,
+    pub kf_animated: bool,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -1015,6 +1208,7 @@ pub struct ActorRenderPose {
     pub death_pitch: f32,
     pub alive: bool,
     pub world_aabb: Aabb,
+    pub kf_animated: bool,
 }
 
 impl ActorRuntime {
@@ -1047,6 +1241,7 @@ impl ActorRuntime {
                     attack_cooldown: 0.4,
                     hurt_flash: 0.0,
                     world_aabb: a.aabb,
+                    kf_animated: false,
                 }
             })
             .collect()
@@ -1059,6 +1254,7 @@ impl ActorRuntime {
             death_pitch: self.death_pitch,
             alive: self.state != ActorAiState::Dead,
             world_aabb: self.world_aabb,
+            kf_animated: self.kf_animated,
         }
     }
 
