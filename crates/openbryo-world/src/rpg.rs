@@ -681,6 +681,17 @@ pub struct RpgState {
     pub joe_cobb_killed: bool,
     pub gunfight_started: bool,
     pub gunfight_victory: bool,
+    /// PR #13: Live Script Director & Evil Route (*Run Goodsprings Run*, `VMS16b`) progress.
+    pub saloon_argument_seen: bool,
+    pub evil_route_started: bool,
+    pub ringo_killed: bool,
+    pub shakedown_chet_done: bool,
+    pub shakedown_doc_done: bool,
+    pub evil_raid_started: bool,
+    pub evil_raid_victory: bool,
+    pub goodsprings_defenders_killed: u32,
+    /// Transient queue of Fallout top-left Reputation Gained/Lost banners emitted by quest/script actions.
+    pub pending_reputation_banners: Vec<crate::director::ReputationBannerEvent>,
 }
 
 impl Default for RpgState {
@@ -745,6 +756,15 @@ impl Default for RpgState {
             joe_cobb_killed: false,
             gunfight_started: false,
             gunfight_victory: false,
+            saloon_argument_seen: false,
+            evil_route_started: false,
+            ringo_killed: false,
+            shakedown_chet_done: false,
+            shakedown_doc_done: false,
+            evil_raid_started: false,
+            evil_raid_victory: false,
+            goodsprings_defenders_killed: 0,
+            pending_reputation_banners: Vec::new(),
         }
     }
 }
@@ -2380,6 +2400,88 @@ impl RpgState {
                 let _ = self.award_xp(100);
                 return Some("Quest Completed: Back in the Saddle (+100 XP)".to_string());
             }
+        } else if lower.contains("ringo") {
+            self.ringo_killed = true;
+            // Killing Ringo fails Ghost Town Gunfight & shifts Goodsprings/Powder Gangers REPU!
+            let b_gs = self.apply_reputation_simple(
+                crate::director::REPU_GOODSPRINGS_ID,
+                false,
+                6.0,
+            );
+            let b_pg = self.apply_reputation_simple(
+                crate::director::REPU_POWDER_GANGERS_ID,
+                true,
+                8.0,
+            );
+            self.pending_reputation_banners.push(b_gs);
+            self.pending_reputation_banners.push(b_pg);
+            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
+                q.completed = true;
+                q.objective = "Failed: Ringo was eliminated.".to_string();
+            }
+            if self.evil_route_started && !self.evil_raid_victory {
+                let _ = self.award_xp(50);
+                self.upsert_quest_raw(
+                    0x0015_ec5b,
+                    "VMS16b",
+                    "Run Goodsprings Run",
+                    20,
+                    false,
+                    "Tell Joe Cobb that Ringo is dead, or shake down Chet at the General Store.",
+                );
+                return Some(
+                    "Ringo eliminated! Report to Joe Cobb or shake down Chet (+50 XP)".to_string(),
+                );
+            }
+            return Some("Ringo killed! Goodsprings Infamy Gained!".to_string());
+        } else if self.evil_raid_started
+            && !self.evil_raid_victory
+            && (lower.contains("sunny")
+                || lower.contains("trudy")
+                || lower.contains("easy pete")
+                || lower.contains("settler")
+                || lower.contains("goodsprings"))
+        {
+            self.goodsprings_defenders_killed += 1;
+            if self.evil_raid_defenders_remaining() == 0 {
+                self.evil_raid_victory = true;
+                self.guided_stage = GUIDED_STAGE_CH1_COMPLETE;
+                self.caps = self.caps.saturating_add(150);
+                let _ = self.award_xp(250);
+                // Authentic VMS16b Stage 100 REPU: Powder Gangers Idolized & Goodsprings Vilified!
+                let b_pg = self.apply_reputation_simple(
+                    crate::director::REPU_POWDER_GANGERS_ID,
+                    true,
+                    24.0,
+                );
+                let b_gs = self.apply_reputation_simple(
+                    crate::director::REPU_GOODSPRINGS_ID,
+                    false,
+                    15.0,
+                );
+                self.pending_reputation_banners.push(b_pg);
+                self.pending_reputation_banners.push(b_gs);
+                self.upsert_quest_raw(
+                    0x0015_ec5b,
+                    "VMS16b",
+                    "Run Goodsprings Run",
+                    100,
+                    true,
+                    "Completed: Seized Goodsprings for Joe Cobb & the Powder Gangers!",
+                );
+                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
+                    q.completed = true;
+                    q.objective = "Failed: Sided with the Powder Gangers.".to_string();
+                }
+                if let Some(vmq) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
+                    vmq.stage = 30;
+                    vmq.objective = "Head south down Highway 15 toward Primm!".to_string();
+                }
+                return Some(
+                    "Chapter 1 Complete: Run Goodsprings Run! (+250 XP, +150 Caps, Powder Gangers Idolized!)"
+                        .to_string(),
+                );
+            }
         } else if lower.contains("joe cobb") || lower.contains("powder ganger") {
             if lower.contains("joe cobb") {
                 self.joe_cobb_killed = true;
@@ -2391,6 +2493,19 @@ impl RpgState {
                 self.guided_stage = GUIDED_STAGE_CH1_COMPLETE;
                 self.caps = self.caps.saturating_add(150);
                 let _ = self.award_xp(250);
+                // Authentic VMS16 Stage 100 REPU: Goodsprings Idolized & Powder Gangers Vilified!
+                let b_gs = self.apply_reputation_simple(
+                    crate::director::REPU_GOODSPRINGS_ID,
+                    true,
+                    15.0,
+                );
+                let b_pg = self.apply_reputation_simple(
+                    crate::director::REPU_POWDER_GANGERS_ID,
+                    false,
+                    30.0,
+                );
+                self.pending_reputation_banners.push(b_gs);
+                self.pending_reputation_banners.push(b_pg);
                 self.upsert_quest_raw(
                     0x0010_4eae,
                     "VMS16",
@@ -2448,6 +2563,184 @@ impl RpgState {
         let cobb = if self.joe_cobb_killed { 0 } else { 1 };
         let raiders = 3u32.saturating_sub(self.powder_gangers_killed);
         cobb + raiders
+    }
+
+    pub fn evil_raid_defenders_remaining(&self) -> u32 {
+        3u32.saturating_sub(self.goodsprings_defenders_killed)
+    }
+
+    /// Apply faction reputation points without requiring `EsmIndex` (using canonical FNV Goodsprings
+    /// & Powder Ganger `REPU` thresholds) and build the Fallout Reputation Banner event.
+    pub fn apply_reputation_simple(
+        &mut self,
+        rep_id: u32,
+        is_positive: bool,
+        points: f32,
+    ) -> crate::director::ReputationBannerEvent {
+        let (edid, full_name, scale) = if rep_id == crate::director::REPU_GOODSPRINGS_ID {
+            ("RepNVGoodsprings", "Goodsprings", 15.0f32)
+        } else if rep_id == crate::director::REPU_POWDER_GANGERS_ID {
+            ("RepNVPowderGanger", "Powder Gangers", 30.0f32)
+        } else {
+            ("Faction", "Mojave Faction", 30.0f32)
+        };
+        let entry = self.reputations.entry(rep_id).or_insert((0.0, 0.0));
+        let (old_fame, old_infamy) = *entry;
+        if is_positive {
+            entry.0 = (entry.0 + points).clamp(0.0, scale);
+        } else {
+            entry.1 = (entry.1 + points).clamp(0.0, scale);
+        }
+        let (new_fame, new_infamy) = *entry;
+        let old_ft = crate::script::reputation_tier_for_score(old_fame, scale);
+        let old_it = crate::script::reputation_tier_for_score(old_infamy, scale);
+        let fame_tier = crate::script::reputation_tier_for_score(new_fame, scale);
+        let infamy_tier = crate::script::reputation_tier_for_score(new_infamy, scale);
+        let (title_en, title_zh) = crate::director::reputation_title(fame_tier, infamy_tier);
+        let (delta_label_en, delta_label_zh) = match (is_positive, points >= 0.0) {
+            (true, true) => ("Fame Gained!", "声望提升！"),
+            (true, false) => ("Fame Lost", "声望下降"),
+            (false, true) => ("Infamy Gained!", "恶名增加！"),
+            (false, false) => ("Infamy Reduced", "恶名降低"),
+        };
+        crate::director::ReputationBannerEvent {
+            rep_id,
+            faction_name_en: crate::director::faction_display_name(edid, full_name, false),
+            faction_name_zh: crate::director::faction_display_name(edid, full_name, true),
+            delta_label_en,
+            delta_label_zh,
+            title_en,
+            title_zh,
+            is_positive,
+            tier_changed: old_ft != fame_tier || old_it != infamy_tier,
+            fame_tier,
+            infamy_tier,
+        }
+    }
+
+    /// Begin the Evil Route (*Run Goodsprings Run*, `VMS16b`): side with Joe Cobb & Powder Gangers.
+    pub fn start_run_goodsprings_run(&mut self, esm: &EsmIndex) -> String {
+        self.evil_route_started = true;
+        self.sunny_following = false;
+        let qid = esm
+            .find_quest_by_edid("VMS16b")
+            .map(|q| q.form_id)
+            .unwrap_or(0x0015_ec5b);
+        let (stage, obj) = if self.ringo_killed {
+            (
+                20,
+                "Shake down Chet at the General Store (optional), then tell Joe Cobb you're ready to raid Goodsprings.",
+            )
+        } else {
+            (10, "Kill Ringo at the Goodsprings Gas Station.")
+        };
+        self.upsert_quest_raw(qid, "VMS16b", "Run Goodsprings Run", stage, false, obj);
+        self.tracked_quest_id = Some(qid);
+        let b_pg = self.apply_reputation_simple(
+            crate::director::REPU_POWDER_GANGERS_ID,
+            true,
+            4.0,
+        );
+        self.pending_reputation_banners.push(b_pg);
+        "Quest Started: Run Goodsprings Run — Eliminate Ringo at the Gas Station!".to_string()
+    }
+
+    /// Evil Route shakedown of Chet at Goodsprings General Store (`[Speech 25]` / `[Barter 25]` or threat).
+    pub fn shakedown_chet(&mut self, esm: &EsmIndex, intimidate: bool) -> Result<String, String> {
+        if self.shakedown_chet_done {
+            return Ok("Chet already handed over armor and ammo for the Powder Gangers.".to_string());
+        }
+        if !intimidate {
+            let sp = self.skill(Skill::Speech);
+            let ba = self.skill(Skill::Barter);
+            if sp < 25 && ba < 25 {
+                return Err(format!(
+                    "Requires [Speech 25] or [Barter 25] (current: Speech {sp}, Barter {ba})"
+                ));
+            }
+        }
+        self.shakedown_chet_done = true;
+        let _ = self.award_xp(20);
+        if let Some(arm) = esm.find_armor_by_edid("ArmorLeather") {
+            self.add_item(esm, arm.form_id, 1);
+        }
+        if let Some(ammo) = esm.find_ammo_by_edid("Ammo9mm") {
+            self.add_item(esm, ammo.form_id, 36);
+        }
+        let b_gs = self.apply_reputation_simple(crate::director::REPU_GOODSPRINGS_ID, false, 5.0);
+        let b_pg = self.apply_reputation_simple(crate::director::REPU_POWDER_GANGERS_ID, true, 6.0);
+        self.pending_reputation_banners.push(b_gs);
+        self.pending_reputation_banners.push(b_pg);
+        let qid = esm
+            .find_quest_by_edid("VMS16b")
+            .map(|q| q.form_id)
+            .unwrap_or(0x0015_ec5b);
+        self.upsert_quest_raw(
+            qid,
+            "VMS16b",
+            "Run Goodsprings Run",
+            30,
+            false,
+            "Return to Joe Cobb when you're ready to take over Goodsprings.",
+        );
+        Ok(if intimidate {
+            "[Intimidate] Chet caved! Seized Leather Armor & 36x 9mm Ammo (+20 XP)".to_string()
+        } else {
+            "[Speech/Barter 25] Shook down Chet for Leather Armor & 36x 9mm Ammo! (+20 XP)".to_string()
+        })
+    }
+
+    /// Optional Evil Route shakedown of Doc Mitchell for spare medical supplies.
+    pub fn shakedown_doc_mitchell(&mut self, esm: &EsmIndex) -> Result<String, String> {
+        if self.shakedown_doc_done {
+            return Ok("Doc Mitchell already handed over his spare medical supplies.".to_string());
+        }
+        let sp = self.skill(Skill::Speech);
+        let med = self.skill(Skill::Medicine);
+        if sp < 25 && med < 25 {
+            return Err(format!(
+                "Requires [Speech 25] or [Medicine 25] (current: Speech {sp}, Medicine {med})"
+            ));
+        }
+        self.shakedown_doc_done = true;
+        let _ = self.award_xp(15);
+        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
+            self.add_item(esm, stim.form_id, 3);
+        }
+        let b_gs = self.apply_reputation_simple(crate::director::REPU_GOODSPRINGS_ID, false, 4.0);
+        let b_pg = self.apply_reputation_simple(crate::director::REPU_POWDER_GANGERS_ID, true, 5.0);
+        self.pending_reputation_banners.push(b_gs);
+        self.pending_reputation_banners.push(b_pg);
+        Ok("[Shakedown] Seized 3x Stimpaks from Doc Mitchell for the Powder Gangers! (+15 XP)"
+            .to_string())
+    }
+
+    /// Launch the Evil Route takeover battle (*Run Goodsprings Run*, Stage 70):
+    /// Joe Cobb & Powder Gangers fight alongside the Courier against Goodsprings defenders!
+    pub fn begin_evil_raid(&mut self, esm: &EsmIndex) -> String {
+        self.evil_route_started = true;
+        self.evil_raid_started = true;
+        self.sunny_following = false;
+        self.guided_stage = GUIDED_STAGE_GUNFIGHT;
+        let qid = esm
+            .find_quest_by_edid("VMS16b")
+            .map(|q| q.form_id)
+            .unwrap_or(0x0015_ec5b);
+        self.upsert_quest_raw(
+            qid,
+            "VMS16b",
+            "Run Goodsprings Run",
+            70,
+            false,
+            "Defeat the Goodsprings militia alongside Joe Cobb & the Powder Gangers!",
+        );
+        self.tracked_quest_id = Some(qid);
+        if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
+            q.completed = true;
+            q.objective = "Failed: Sided with Joe Cobb & the Powder Gangers.".to_string();
+        }
+        "Run Goodsprings Run! Marching into Goodsprings with Joe Cobb & the Powder Gangers!"
+            .to_string()
     }
 
     /// Record a shattered Sunset Sarsaparilla target bottle behind Prospector Saloon.
@@ -2696,6 +2989,11 @@ pub enum GuidedDialogueAction {
     AcceptGhostTownGunfight,
     RecruitTownsfolk(TownRecruitKind),
     StartGhostTownGunfight,
+    AcceptRunGoodspringsRun,
+    ShakedownChetSkill,
+    ShakedownChetThreat,
+    ShakedownDocMitchell,
+    StartEvilRaid,
 }
 
 /// Real `FalloutNV.esm` `CTDA` skill/S.P.E.C.I.A.L. check badge attached to a dialogue choice.
@@ -3188,6 +3486,111 @@ impl DialogueSession {
                     script_report: report,
                 };
             }
+            GuidedDialogueAction::AcceptRunGoodspringsRun => {
+                let msg = rpg.start_run_goodsprings_run(esm);
+                self.current_pages = vec![
+                    "Smart move. First thing: go over to the Goodsprings Gas Station and put Ringo in the ground. Once he's dead, come find me — and if you want to squeeze Chet at the General Store for leather armor and ammo first, even better."
+                        .to_string(),
+                ];
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                let mut report = ScriptExecReport::default();
+                report.messages.push(msg);
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    granted_pipboy_kit: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::ShakedownChetSkill | GuidedDialogueAction::ShakedownChetThreat => {
+                let intimidate = choice.guided_action == GuidedDialogueAction::ShakedownChetThreat;
+                let mut report = ScriptExecReport::default();
+                let mut passed = false;
+                match rpg.shakedown_chet(esm, intimidate) {
+                    Ok(msg) => {
+                        passed = true;
+                        report.messages.push(msg);
+                        self.current_pages = vec![
+                            "Alright, alright! Take the leather armor and 9mm ammo — just tell Joe Cobb to leave my store standing!"
+                                .to_string(),
+                        ];
+                    }
+                    Err(err_msg) => {
+                        report.messages.push(err_msg);
+                        self.current_pages = vec![
+                            "You're bluffing. I'm not handing over my stock without a real reason."
+                                .to_string(),
+                        ];
+                    }
+                }
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    granted_pipboy_kit: false,
+                    skill_check_passed: passed,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::ShakedownDocMitchell => {
+                let mut report = ScriptExecReport::default();
+                let mut passed = false;
+                match rpg.shakedown_doc_mitchell(esm) {
+                    Ok(msg) => {
+                        passed = true;
+                        report.messages.push(msg);
+                        self.current_pages = vec![
+                            "I patched you up and this is how you repay Goodsprings? Fine... take the spare stimpaks and leave me out of it."
+                                .to_string(),
+                        ];
+                    }
+                    Err(err_msg) => {
+                        report.messages.push(err_msg);
+                        self.current_pages = vec![
+                            "I'm not handing medical supplies over to Powder Gangers."
+                                .to_string(),
+                        ];
+                    }
+                }
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    granted_pipboy_kit: false,
+                    skill_check_passed: passed,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::StartEvilRaid => {
+                let msg = rpg.begin_evil_raid(esm);
+                let mut report = ScriptExecReport::default();
+                report.messages.push(msg);
+                return DialogueSelectOutcome {
+                    closed: true,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    granted_pipboy_kit: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
             GuidedDialogueAction::None => {}
         }
         let db = esm.dialogue();
@@ -3202,10 +3605,15 @@ impl DialogueSession {
                     current_hour,
                     block_filter: None,
                     rng_seed: info.form_id ^ 0xA5A5_1234,
+                    ..Default::default()
                 };
                 for compiled in &info.result_scripts {
                     let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
                     combined.merge(rep);
+                }
+                for delta in &combined.reputation_changes {
+                    rpg.pending_reputation_banners
+                        .push(crate::director::build_reputation_banner(esm, delta));
                 }
 
                 // Award +15 XP on first successful dialogue skill check!
@@ -3587,7 +3995,129 @@ impl DialogueSession {
                 },
             );
         }
-        if spk_low.contains("ringo") && !rpg.gunfight_victory {
+        // PR #13 Evil Route (*Run Goodsprings Run*): Joe Cobb, Chet shakedown, Doc Mitchell shakedown
+        if spk_low.contains("joe cobb") && !rpg.gunfight_started && !rpg.gunfight_victory && !rpg.evil_raid_victory {
+            if !rpg.evil_route_started {
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: "[Run Goodsprings Run] Count me in — let's take over Goodsprings."
+                            .to_string(),
+                        skill_check: None,
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::AcceptRunGoodspringsRun,
+                    },
+                );
+            } else if rpg.ringo_killed && !rpg.evil_raid_started {
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: "[Run Goodsprings Run] Ringo's dead and we're ready — let's take over Goodsprings!"
+                            .to_string(),
+                        skill_check: None,
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::StartEvilRaid,
+                    },
+                );
+            }
+        }
+        if rpg.evil_route_started && !rpg.evil_raid_started && !rpg.evil_raid_victory {
+            if spk_low.contains("chet") && !rpg.shakedown_chet_done {
+                let sp = rpg.skill(Skill::Speech);
+                let ba = rpg.skill(Skill::Barter);
+                let (av, cur) = if sp >= ba {
+                    (Skill::Speech.av_index(), sp)
+                } else {
+                    (Skill::Barter.av_index(), ba)
+                };
+                let passed = cur >= 25;
+                let sk_name = actor_value_name_en(av);
+                let tag = if passed {
+                    format!("[{sk_name} 25]")
+                } else {
+                    format!("[{sk_name} {cur}/25]")
+                };
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: "[Threaten] Hand over leather armor & ammo for Joe Cobb, or we burn your store."
+                            .to_string(),
+                        skill_check: None,
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::ShakedownChetThreat,
+                    },
+                );
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: format!(
+                            "{tag} Hand over leather armor and 9mm ammo for the Powder Gangers."
+                        ),
+                        skill_check: Some(DialogueSkillCheck {
+                            av_index: av,
+                            required: 25,
+                            current: cur,
+                            passed,
+                        }),
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::ShakedownChetSkill,
+                    },
+                );
+            } else if spk_low.contains("doc mitchell") && !rpg.shakedown_doc_done {
+                let sp = rpg.skill(Skill::Speech);
+                let med = rpg.skill(Skill::Medicine);
+                let (av, cur) = if sp >= med {
+                    (Skill::Speech.av_index(), sp)
+                } else {
+                    (Skill::Medicine.av_index(), med)
+                };
+                let passed = cur >= 25;
+                let sk_name = actor_value_name_en(av);
+                let tag = if passed {
+                    format!("[{sk_name} 25]")
+                } else {
+                    format!("[{sk_name} {cur}/25]")
+                };
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: format!(
+                            "{tag} Hand over your spare Stimpaks for Joe Cobb's crew."
+                        ),
+                        skill_check: Some(DialogueSkillCheck {
+                            av_index: av,
+                            required: 25,
+                            current: cur,
+                            passed,
+                        }),
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::ShakedownDocMitchell,
+                    },
+                );
+            }
+        }
+
+        if spk_low.contains("ringo") && !rpg.gunfight_victory && !rpg.evil_raid_started {
             if rpg.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
                 choices.insert(
                     0,
@@ -3866,14 +4396,13 @@ impl ActorRuntime {
                 let is_dead = rpg.dead_actors.contains(&a.form_id);
                 let fwd = a.transform.rotation.mul_vec3(Vec3::Y);
                 let yaw_rad = fwd.x.atan2(fwd.y);
+                let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
+                let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
+                let any_battle = good_battle || evil_battle;
                 let active_role = match a.raid_role {
                     ActorRaidRole::Normal => true,
-                    ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => {
-                        rpg.gunfight_started && !rpg.gunfight_victory
-                    }
-                    ActorRaidRole::CompanionFollower => {
-                        rpg.sunny_following && !rpg.gunfight_started
-                    }
+                    ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
+                    ActorRaidRole::CompanionFollower => rpg.sunny_following && !any_battle,
                 };
                 let state = if is_dead {
                     ActorAiState::Dead
@@ -3887,7 +4416,9 @@ impl ActorRuntime {
                 let hostile = if is_dead || !active_role {
                     false
                 } else if a.raid_role == ActorRaidRole::RaidAttacker {
-                    true
+                    good_battle
+                } else if a.raid_role == ActorRaidRole::RaidDefender {
+                    evil_battle
                 } else {
                     a.hostile_by_default
                 };
@@ -3988,34 +4519,37 @@ pub fn sync_scripted_actors(
         if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&actor.form_id) {
             continue;
         }
+        let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
+        let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
+        let any_battle = good_battle || evil_battle;
         match actor.raid_role {
             ActorRaidRole::Normal => {}
             ActorRaidRole::RaidAttacker => {
-                if rpg.gunfight_started && !rpg.gunfight_victory {
+                if any_battle {
                     if rt.state == ActorAiState::Inactive {
                         rt.state = ActorAiState::Idle;
-                        rt.hostile = true;
                         rt.update_aabb(actor);
                     }
+                    rt.hostile = good_battle;
                 } else {
                     rt.state = ActorAiState::Inactive;
                     rt.hostile = false;
                 }
             }
             ActorRaidRole::RaidDefender => {
-                let show_def = rpg.gunfight_started && !rpg.gunfight_victory;
-                if show_def {
+                if any_battle {
                     if rt.state == ActorAiState::Inactive {
                         rt.state = ActorAiState::Idle;
-                        rt.hostile = false;
                         rt.update_aabb(actor);
                     }
+                    rt.hostile = evil_battle;
                 } else {
                     rt.state = ActorAiState::Inactive;
+                    rt.hostile = false;
                 }
             }
             ActorRaidRole::CompanionFollower => {
-                if rpg.sunny_following && !rpg.gunfight_started {
+                if rpg.sunny_following && !any_battle {
                     if rt.state == ActorAiState::Inactive {
                         rt.state = ActorAiState::Follow;
                         rt.following_player = true;
@@ -4132,6 +4666,7 @@ pub fn step_actors_ai_ex(
         let can_fight_factions = rt.hostile
             || actor.faction == FactionGroup::PlayerAllies
             || actor.raid_role == ActorRaidRole::RaidDefender
+            || actor.raid_role == ActorRaidRole::RaidAttacker
             || rt.following_player;
         if can_fight_factions && actor.faction != FactionGroup::Neutral {
             for (j, &(other_pos, other_h, other_fac, other_alive, other_hostile)) in
@@ -4143,7 +4678,7 @@ pub fn step_actors_ai_ex(
                 if !actor.faction.is_enemy_of(other_fac) {
                     continue;
                 }
-                if actor.faction == FactionGroup::PlayerAllies && !other_hostile {
+                if !rt.hostile && !other_hostile {
                     continue;
                 }
                 let d = other_pos.sub(rt.pos).length();
@@ -4953,6 +5488,7 @@ mod tests {
             target_bottles: Vec::new(),
             navmeshes: Vec::new(),
             markers: Vec::new(),
+            triggers: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {

@@ -240,6 +240,49 @@ pub struct SceneMarker {
     pub is_patrol_point: bool,
 }
 
+/// Authentic Gamebryo `XPRM` TriggerBox / TriggerSphere volume attached to a scripted `ACTI` `REFR`
+/// (e.g. `GSJoeCobbTriggerRef`, `VCG01DocMitchellCouchTriggerREF`, `VCG02SunnyPatrolTriggerREF`).
+#[derive(Clone, Debug)]
+pub struct TriggerVolume {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub edid: String,
+    pub base_edid: String,
+    pub script_id: u32,
+    pub pos: Vec3,
+    pub rot: [f32; 3],
+    pub half_extents: [f32; 3],
+    /// `1` = Box, `2` = Sphere.
+    pub prim_type: u32,
+}
+
+impl TriggerVolume {
+    /// Exact 3D oriented bounding box (or sphere) containment test for a world point.
+    pub fn contains_point(&self, p: Vec3) -> bool {
+        let rel = p.sub(self.pos);
+        let local = Mat3::from_refr_euler(self.rot[0], self.rot[1], self.rot[2])
+            .transpose()
+            .mul_vec3(rel);
+        let hx = self.half_extents[0].max(1.0);
+        let hy = self.half_extents[1].max(1.0);
+        let hz = self.half_extents[2].max(1.0);
+        if self.prim_type == 2 {
+            let nx = local.x / hx;
+            let ny = local.y / hy;
+            let nz = local.z / hz;
+            (nx * nx + ny * ny + nz * nz) <= 1.0
+        } else {
+            local.x.abs() <= hx && local.y.abs() <= hy && local.z.abs() <= hz
+        }
+    }
+
+    /// Test whether a standing actor capsule at `foot_pos` (`z .. z+96`) intersects this trigger volume.
+    pub fn contains_actor(&self, foot_pos: Vec3) -> bool {
+        self.contains_point(Vec3::new(foot_pos.x, foot_pos.y, foot_pos.z + 48.0))
+            || self.contains_point(foot_pos)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CameraSpawn {
     /// Eye-level position (feet = `pos.z - PLAYER_STAND_EYE` in Walk mode).
@@ -380,6 +423,7 @@ pub struct Scene {
     pub target_bottles: Vec<TargetBottleInstance>,
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
+    pub triggers: Vec<TriggerVolume>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -585,6 +629,7 @@ fn load_interior_scene(
     let mut activators: Vec<ActivatorInstance> = Vec::new();
     let mut terminals: Vec<TerminalInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
+    let mut triggers: Vec<TriggerVolume> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
@@ -594,6 +639,9 @@ fn load_interior_scene(
         }
         if let Some(mk) = try_extract_scene_marker(esm, refr) {
             markers.push(mk);
+        }
+        if let Some(tv) = try_extract_trigger_volume(esm, refr) {
+            triggers.push(tv);
         }
         if let Some(pl) = try_extract_point_light(esm, refr, idx) {
             point_lights.push(pl);
@@ -794,6 +842,7 @@ fn load_interior_scene(
         target_bottles: Vec::new(),
         navmeshes: contents.navmeshes,
         markers,
+        triggers,
         water,
         collider,
         default_camera,
@@ -948,6 +997,7 @@ fn load_exterior_scene(
     let mut terminals: Vec<TerminalInstance> = Vec::new();
     let mut target_bottles: Vec<TargetBottleInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
+    let mut triggers: Vec<TriggerVolume> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -960,6 +1010,9 @@ fn load_exterior_scene(
     for (idx, refr) in all_refrs.iter().enumerate() {
         if let Some(mk) = try_extract_scene_marker(esm, refr) {
             markers.push(mk);
+        }
+        if let Some(tv) = try_extract_trigger_volume(esm, refr) {
+            triggers.push(tv);
         }
         if let Some(pl) = try_extract_point_light(esm, refr, idx) {
             point_lights.push(pl);
@@ -1101,6 +1154,7 @@ fn load_exterior_scene(
         target_bottles,
         navmeshes: all_navmeshes,
         markers,
+        triggers,
         water,
         collider,
         default_camera,
@@ -1598,6 +1652,7 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
             patrol_idle_id: None,
             enable_parent_id: None,
             enable_parent_flags: 0,
+            primitive: None,
         };
         if let Some(aabb) = emit_refr(
             vfs,
@@ -2269,5 +2324,30 @@ pub(crate) fn try_extract_scene_marker(esm: &EsmIndex, refr: &PlacedRef) -> Opti
         linked_ref_id: refr.linked_ref_id,
         patrol_idle_secs: refr.patrol_idle_secs,
         is_patrol_point: is_patrol,
+    })
+}
+
+/// Extract a scripted `XPRM` `TriggerVolume` (`1=Box` or `2=Sphere`) attached to a `REFR`.
+pub(crate) fn try_extract_trigger_volume(esm: &EsmIndex, refr: &PlacedRef) -> Option<TriggerVolume> {
+    let prim = refr.primitive?;
+    if prim.prim_type != 1 && prim.prim_type != 2 && prim.prim_type != 4 {
+        return None;
+    }
+    let script_id = esm.resolve_object_script(refr.base_id)?;
+    let base_edid = esm
+        .base_objects
+        .get(&refr.base_id)
+        .map(|b| b.edid.clone())
+        .unwrap_or_default();
+    Some(TriggerVolume {
+        form_id: refr.form_id,
+        base_id: refr.base_id,
+        edid: refr.edid.clone(),
+        base_edid,
+        script_id,
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        rot: refr.rot,
+        half_extents: prim.bounds,
+        prim_type: if prim.prim_type == 2 { 2 } else { 1 },
     })
 }

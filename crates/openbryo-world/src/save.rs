@@ -78,6 +78,16 @@ pub struct SaveData {
     pub joe_cobb_killed: bool,
     pub gunfight_started: bool,
     pub gunfight_victory: bool,
+    /// PR #13: Faction reputations `(rep_id, fame, infamy)` and Script Director / Evil Route state.
+    pub reputations: Vec<(u32, f32, f32)>,
+    pub saloon_argument_seen: bool,
+    pub evil_route_started: bool,
+    pub ringo_killed: bool,
+    pub shakedown_chet_done: bool,
+    pub shakedown_doc_done: bool,
+    pub evil_raid_started: bool,
+    pub evil_raid_victory: bool,
+    pub goodsprings_defenders_killed: u32,
 }
 
 impl SaveData {
@@ -144,6 +154,13 @@ impl SaveData {
             .map(|(&(o, idx), &v)| (o, idx, v))
             .collect();
         script_locals.sort_unstable_by_key(|(o, idx, _)| (*o, *idx));
+
+        let mut reputations: Vec<(u32, f32, f32)> = rpg
+            .reputations
+            .iter()
+            .map(|(&rid, &(fame, infamy))| (rid, fame, infamy))
+            .collect();
+        reputations.sort_unstable_by_key(|(rid, _, _)| *rid);
 
         let mut passed_skill_checks: Vec<u32> = rpg.passed_skill_checks.iter().copied().collect();
         passed_skill_checks.sort_unstable();
@@ -239,6 +256,15 @@ impl SaveData {
             joe_cobb_killed: rpg.joe_cobb_killed,
             gunfight_started: rpg.gunfight_started,
             gunfight_victory: rpg.gunfight_victory,
+            reputations,
+            saloon_argument_seen: rpg.saloon_argument_seen,
+            evil_route_started: rpg.evil_route_started,
+            ringo_killed: rpg.ringo_killed,
+            shakedown_chet_done: rpg.shakedown_chet_done,
+            shakedown_doc_done: rpg.shakedown_doc_done,
+            evil_raid_started: rpg.evil_raid_started,
+            evil_raid_victory: rpg.evil_raid_victory,
+            goodsprings_defenders_killed: rpg.goodsprings_defenders_killed,
         }
     }
 
@@ -289,6 +315,10 @@ impl SaveData {
         let mut script_locals = HashMap::new();
         for &(owner, idx, val) in &self.script_locals {
             script_locals.insert((owner, idx), val);
+        }
+        let mut reputations = HashMap::new();
+        for &(rep_id, fame, infamy) in &self.reputations {
+            reputations.insert(rep_id, (fame, infamy));
         }
 
         RpgState {
@@ -358,7 +388,7 @@ impl SaveData {
             displayed_objectives: HashSet::new(),
             completed_objectives: HashSet::new(),
             notes: HashSet::new(),
-            reputations: HashMap::new(),
+            reputations,
             merchant_caps: HashMap::new(),
             merchant_stock: HashMap::new(),
             hacked_terminals: self.hacked_terminals.iter().copied().collect::<HashSet<_>>(),
@@ -374,6 +404,15 @@ impl SaveData {
             joe_cobb_killed: self.joe_cobb_killed,
             gunfight_started: self.gunfight_started,
             gunfight_victory: self.gunfight_victory,
+            saloon_argument_seen: self.saloon_argument_seen,
+            evil_route_started: self.evil_route_started,
+            ringo_killed: self.ringo_killed,
+            shakedown_chet_done: self.shakedown_chet_done,
+            shakedown_doc_done: self.shakedown_doc_done,
+            evil_raid_started: self.evil_raid_started,
+            evil_raid_victory: self.evil_raid_victory,
+            goodsprings_defenders_killed: self.goodsprings_defenders_killed,
+            pending_reputation_banners: Vec::new(),
         }
     }
 
@@ -550,6 +589,16 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:.4}]"));
         }
+        out.push_str("],\n  \"reputations\": [");
+        for (i, &(rid, fame, infamy)) in self.reputations.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("[{rid}, {fame:.3}, {infamy:.3}]"),
+            );
+        }
         out.push_str("],\n");
         write_u32_list(&mut out, "hacked_terminals", &self.hacked_terminals);
         out.push_str(",\n");
@@ -557,7 +606,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {}\n}}\n",
+                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {},\n  \"saloon_argument_seen\": {},\n  \"evil_route_started\": {},\n  \"ringo_killed\": {},\n  \"shakedown_chet_done\": {},\n  \"shakedown_doc_done\": {},\n  \"evil_raid_started\": {},\n  \"evil_raid_victory\": {},\n  \"goodsprings_defenders_killed\": {}\n}}\n",
                 self.bottles_shot,
                 self.campfire_crafted,
                 self.sunny_following,
@@ -569,6 +618,14 @@ impl SaveData {
                 self.joe_cobb_killed,
                 self.gunfight_started,
                 self.gunfight_victory,
+                self.saloon_argument_seen,
+                self.evil_route_started,
+                self.ringo_killed,
+                self.shakedown_chet_done,
+                self.shakedown_doc_done,
+                self.evil_raid_started,
+                self.evil_raid_victory,
+                self.goodsprings_defenders_killed,
             ),
         );
         out
@@ -779,6 +836,21 @@ impl SaveData {
             }
         }
 
+        let mut reputations = Vec::new();
+        if let Some(JsonVal::Array(arr)) = map.get("reputations") {
+            for entry in arr {
+                if let JsonVal::Array(t) = entry {
+                    if t.len() >= 3 {
+                        if let (Some(rid), Some(fame), Some(infamy)) =
+                            (t[0].as_f64(), t[1].as_f64(), t[2].as_f64())
+                        {
+                            reputations.push((rid as u32, fame as f32, infamy as f32));
+                        }
+                    }
+                }
+            }
+        }
+
         let cell_spec = get_str("cell_spec", "Goodsprings");
         let location_name = {
             let v = get_str("location_name", "");
@@ -859,6 +931,15 @@ impl SaveData {
             joe_cobb_killed: get_bool("joe_cobb_killed", false),
             gunfight_started: get_bool("gunfight_started", false),
             gunfight_victory: get_bool("gunfight_victory", false),
+            reputations,
+            saloon_argument_seen: get_bool("saloon_argument_seen", false),
+            evil_route_started: get_bool("evil_route_started", false),
+            ringo_killed: get_bool("ringo_killed", false),
+            shakedown_chet_done: get_bool("shakedown_chet_done", false),
+            shakedown_doc_done: get_bool("shakedown_doc_done", false),
+            evil_raid_started: get_bool("evil_raid_started", false),
+            evil_raid_victory: get_bool("evil_raid_victory", false),
+            goodsprings_defenders_killed: get_u32("goodsprings_defenders_killed", 0),
         })
     }
 
@@ -1840,10 +1921,91 @@ mod tests {
         assert_eq!(parsed.courier_name, "莫哈韦游侠");
         assert_eq!(parsed.traits, vec![0, 5]);
 
-        // Legacy save missing `courier_name` and `traits` loads with safe defaults
+        // Legacy save missing `courier_name`, `traits`, `reputations`, and evil-route fields loads safely
         let legacy = "{\"version\": 2, \"cell_spec\": \"Goodsprings\"}";
         let legacy_parsed = SaveData::from_json(legacy).expect("legacy JSON");
         assert_eq!(legacy_parsed.courier_name, "Courier Six");
         assert!(legacy_parsed.traits.is_empty());
+        assert!(legacy_parsed.reputations.is_empty());
+        assert!(!legacy_parsed.evil_route_started);
+    }
+
+    #[test]
+    fn save_json_roundtrips_reputations_and_evil_route_script_director_state() {
+        let mut rpg = RpgState::default();
+        rpg.saloon_argument_seen = true;
+        rpg.evil_route_started = true;
+        rpg.ringo_killed = true;
+        rpg.shakedown_chet_done = true;
+        rpg.evil_raid_started = true;
+        rpg.evil_raid_victory = true;
+        rpg.goodsprings_defenders_killed = 3;
+        rpg.reputations
+            .insert(crate::director::REPU_GOODSPRINGS_ID, (0.0, 15.0));
+        rpg.reputations
+            .insert(crate::director::REPU_POWDER_GANGERS_ID, (28.0, 0.0));
+
+        let sd = SaveData::from_runtime(
+            "Goodsprings",
+            "WastelandNV",
+            [-68600.0, 2400.0, 8450.0],
+            30.0,
+            0.0,
+            true,
+            15.0,
+            &rpg,
+        );
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("round-trip PR13 save JSON");
+        assert!(parsed.saloon_argument_seen);
+        assert!(parsed.evil_route_started);
+        assert!(parsed.ringo_killed);
+        assert!(parsed.shakedown_chet_done);
+        assert!(parsed.evil_raid_started);
+        assert!(parsed.evil_raid_victory);
+        assert_eq!(parsed.goodsprings_defenders_killed, 3);
+        assert_eq!(parsed.reputations.len(), 2);
+
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let restored = parsed.into_rpg_state(&esm);
+        assert_eq!(
+            restored.reputations.get(&crate::director::REPU_GOODSPRINGS_ID),
+            Some(&(0.0, 15.0))
+        );
+        assert_eq!(
+            restored.reputations.get(&crate::director::REPU_POWDER_GANGERS_ID),
+            Some(&(28.0, 0.0))
+        );
+        assert!(restored.evil_raid_victory);
     }
 }

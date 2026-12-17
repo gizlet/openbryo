@@ -18,8 +18,8 @@ use openbryo_world::actors::{
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight,
-    Scene, SceneMarker, SceneStats, TargetBottleInstance, TerminalInstance, WaterPlane,
-    WorldItemInstance,
+    Scene, SceneMarker, SceneStats, TargetBottleInstance, TerminalInstance, TriggerVolume,
+    WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -250,6 +250,20 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
             None => w.write_u8(0),
         }
         w.write_bool(mk.is_patrol_point);
+    }
+
+    // Scripted `XPRM` Trigger Volumes (`TriggerBox` / `TriggerSphere`)
+    w.write_u32(scene.triggers.len() as u32);
+    for tv in &scene.triggers {
+        w.write_u32(tv.form_id);
+        w.write_u32(tv.base_id);
+        w.write_str(&tv.edid);
+        w.write_str(&tv.base_edid);
+        w.write_u32(tv.script_id);
+        w.write_vec3(tv.pos);
+        w.write_f32x3(tv.rot);
+        w.write_f32x3(tv.half_extents);
+        w.write_u32(tv.prim_type);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -590,6 +604,31 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         });
     }
 
+    let tv_len = r.read_u32()? as usize;
+    let mut triggers = Vec::with_capacity(tv_len);
+    for _ in 0..tv_len {
+        let form_id = r.read_u32()?;
+        let base_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let base_edid = r.read_str()?;
+        let script_id = r.read_u32()?;
+        let pos = r.read_vec3()?;
+        let rot = r.read_f32x3()?;
+        let half_extents = r.read_f32x3()?;
+        let prim_type = r.read_u32()?;
+        triggers.push(TriggerVolume {
+            form_id,
+            base_id,
+            edid,
+            base_edid,
+            script_id,
+            pos,
+            rot,
+            half_extents,
+            prim_type,
+        });
+    }
+
     let collider = read_collider(&mut r)?;
     let stats = read_stats(&mut r)?;
 
@@ -617,6 +656,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         target_bottles,
         navmeshes,
         markers,
+        triggers,
         water,
         collider,
         default_camera,
@@ -1183,6 +1223,17 @@ mod tests {
                 patrol_idle_secs: Some(3.0),
                 is_patrol_point: true,
             }],
+            triggers: vec![TriggerVolume {
+                form_id: 0x0010_521e,
+                base_id: 0x0010_521d,
+                edid: "GSJoeCobbTriggerRef".into(),
+                base_edid: "GSJoeCobbTrigger".into(),
+                script_id: 0x0010_521f,
+                pos: Vec3::new(-225.9, -255.9, 3570.0),
+                rot: [0.0, 0.0, 0.0],
+                half_extents: [143.5, 598.2, 110.0],
+                prim_type: 1,
+            }],
             water: None,
             collider,
             default_camera: CameraSpawn {
@@ -1216,6 +1267,10 @@ mod tests {
         assert_eq!(dec.markers.len(), 1);
         assert_eq!(dec.markers[0].edid, "VCG01DocMarkerFaceTesterREF");
         assert_eq!(dec.markers[0].patrol_idle_secs, Some(3.0));
+        assert_eq!(dec.triggers.len(), 1);
+        assert_eq!(dec.triggers[0].edid, "GSJoeCobbTriggerRef");
+        assert_eq!(dec.triggers[0].script_id, 0x0010_521f);
+        assert!(dec.triggers[0].contains_point(Vec3::new(-225.9, -255.9, 3570.0)));
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);

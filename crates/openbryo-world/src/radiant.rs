@@ -1767,6 +1767,7 @@ mod tests {
             target_bottles: Vec::new(),
             navmeshes: vec![make_flat_navmesh()],
             markers,
+            triggers: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
@@ -1851,6 +1852,7 @@ mod tests {
                 item_counts: Vec::new(),
                 factions: Vec::new(),
                 packages: vec![0x0050_0001],
+                script_id: None,
             },
         );
 

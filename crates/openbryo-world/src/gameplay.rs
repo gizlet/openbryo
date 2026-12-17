@@ -2187,6 +2187,7 @@ mod tests {
             target_bottles: Vec::new(),
             navmeshes: Vec::new(),
             markers: Vec::new(),
+            triggers: Vec::new(),
             water: None,
             collider,
             default_camera: CameraSpawn {

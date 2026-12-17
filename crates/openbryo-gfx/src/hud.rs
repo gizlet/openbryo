@@ -107,6 +107,24 @@ pub struct PipBoyQuestRow {
     pub tracked: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct PipBoyReputationRow {
+    pub faction_name: String,
+    pub title: String,
+    pub is_positive: bool,
+    pub is_negative: bool,
+}
+
+/// Authentic Fallout: New Vegas top-left Reputation Gained/Lost banner.
+#[derive(Clone, Debug)]
+pub struct ReputationBannerUi {
+    pub faction_name: String,
+    pub delta_label: String,
+    pub standing_title: String,
+    pub is_positive: bool,
+    pub alpha: f32,
+}
+
 /// Authentic Fallout `MESG` modal message box (Pip-Boy received, V.A.T.S. tip, quest intro, etc.).
 #[derive(Clone, Debug)]
 pub struct MessageBoxUiState {
@@ -143,6 +161,7 @@ pub struct PipBoyUiState {
     pub quests: Vec<PipBoyQuestRow>,
     pub data_actions: Vec<String>,
     pub data_selected: usize,
+    pub reputations: Vec<PipBoyReputationRow>,
     pub radio_station: u8,
     pub radio_track: Option<String>,
 }
@@ -573,6 +592,8 @@ pub struct HudState {
     pub intro_banner: Option<(String, String, f32)>,
     /// Authentic Fallout top-left notification queue (quest updates, item grants, system toasts).
     pub corner_notifications: Vec<String>,
+    /// Authentic Fallout: New Vegas top-left Reputation Gained/Lost Banner.
+    pub reputation_banner: Option<ReputationBannerUi>,
     /// Non-intrusive bottom-center ambient NPC `HELLO` voice bark subtitle `(speaker, line)`.
     pub ambient_subtitle: Option<(String, String)>,
     pub prompt: Option<String>,
@@ -610,6 +631,7 @@ impl Default for HudState {
             control_hint: None,
             intro_banner: None,
             corner_notifications: Vec::new(),
+            reputation_banner: None,
             ambient_subtitle: None,
             prompt: None,
             target: CrosshairTarget::None,
@@ -959,18 +981,66 @@ impl HudRenderer {
                     }
                 }
 
-                // 2b. Authentic Fallout Top-Left Corner Notification Queue (up to 3 stacked items)
+                // 2b. Authentic Fallout Top-Left Reputation Gained/Lost Banner & Corner Notification Queue
                 let mut left_notif_bottom = telemetry_bottom;
+                let mut ny = if telemetry_right > 0.0 {
+                    telemetry_bottom + 5.0 * s
+                } else {
+                    8.0 * s
+                };
+                if !modal_open {
+                    if let Some(rep) = &state.reputation_banner {
+                        let a = rep.alpha.clamp(0.0, 1.0);
+                        if a > 0.02 {
+                            let th = cv.text_h(s);
+                            let line_h = cv.line_h(s);
+                            let pad_x = 10.0 * s;
+                            let pad_y = 6.0 * s;
+                            let max_rw = (w * 0.56).min(340.0 * s);
+                            let badge = if rep.is_positive { "[+]" } else { "[!]" };
+                            let l1 = cv.truncate(
+                                &format!("{badge} {} · {}", rep.faction_name, rep.delta_label),
+                                s,
+                                max_rw - pad_x * 2.0 - 4.0 * s,
+                            );
+                            let standing_lbl = state.lang.pick("Standing", "当前声望");
+                            let l2 = cv.truncate(
+                                &format!("{standing_lbl}: {}", rep.standing_title),
+                                s,
+                                max_rw - pad_x * 2.0 - 4.0 * s,
+                            );
+                            let tw = cv.measure(&l1, s).max(cv.measure(&l2, s));
+                            let bw = (tw + pad_x * 2.0 + 6.0 * s).min(max_rw);
+                            let bh = th + line_h + pad_y * 2.0;
+                            let bx = 10.0 * s;
+                            let accent = if rep.is_positive { COL_GREEN } else { COL_RED };
+                            let text_hi = if rep.is_positive {
+                                COL_GREEN_TEXT
+                            } else {
+                                COL_AMBER_BRIGHT
+                            };
+                            let bg = [14, 11, 6, (236.0 * a) as u8];
+                            cv.double_panel(bx, ny, bw, bh, s, bg, accent);
+                            cv.rect(bx + 2.0 * s, ny + 2.0 * s, (4.0 * s).max(2.0), bh - 4.0 * s, accent);
+                            cv.text_shadow(bx + pad_x + 4.0 * s, ny + pad_y, s, &l1, text_hi, COL_SHADOW);
+                            cv.text_shadow(
+                                bx + pad_x + 4.0 * s,
+                                ny + pad_y + line_h,
+                                s,
+                                &l2,
+                                COL_AMBER_BRIGHT,
+                                COL_SHADOW,
+                            );
+                            ny += bh + 5.0 * s;
+                            left_notif_bottom = ny;
+                        }
+                    }
+                }
                 if !modal_open && !state.corner_notifications.is_empty() {
                     let max_nw = (w * 0.48).min(300.0 * s);
                     let pad_x = 8.0 * s;
                     let pad_y = 4.0 * s;
                     let th = cv.text_h(s);
-                    let mut ny = if telemetry_right > 0.0 {
-                        telemetry_bottom + 5.0 * s
-                    } else {
-                        8.0 * s
-                    };
                     for note in state.corner_notifications.iter().take(3) {
                         if note.is_empty() {
                             continue;
@@ -1392,7 +1462,7 @@ fn draw_ingame_hud(
             let line_h = cv.line_h(s);
             let pad_x = 12.0 * s;
             let pad_y = 5.0 * s;
-            let max_box_w = (w - 44.0 * s).min(460.0 * s);
+            let max_box_w = (w - 32.0 * s).min(540.0 * s);
             let full = if speaker.is_empty() {
                 format!("\"{line}\"")
             } else {
@@ -1401,7 +1471,7 @@ fn draw_ingame_hud(
             let wrapped: Vec<String> = cv
                 .wrap(&full, s, max_box_w - pad_x * 2.0)
                 .into_iter()
-                .take(2)
+                .take(3)
                 .collect();
             if !wrapped.is_empty() {
                 let text_w = wrapped
@@ -2321,6 +2391,44 @@ fn draw_pipboy_overlay(
                 let lu_txt = lang.pick("> [A/Enter] LEVEL UP READY!", "> [A/Enter] 升级加点已就绪!");
                 cv.rect(px + pad_x - 2.0 * s, y + 2.0 * s, left_w + 4.0 * s, th + 6.0 * s, COL_GREEN);
                 cv.text(px + pad_x + 2.0 * s, y + 5.0 * s, s, &cv.truncate(lu_txt, s, left_w - 4.0 * s), COL_DARK_TEXT);
+                y += th + 12.0 * s;
+            }
+
+            // Faction Reputation standings (`REPU`) inside Pip-Boy STATS tab
+            if !pb.reputations.is_empty() && y + line_h * 2.0 < footer_y - 6.0 * s {
+                cv.rect(px + pad_x, y + 2.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                y += 6.0 * s;
+                cv.text_shadow(
+                    px + pad_x,
+                    y,
+                    s,
+                    lang.pick("REPUTATION", "阵营声望"),
+                    COL_GREEN_TEXT,
+                    COL_SHADOW,
+                );
+                y += line_h + 1.0 * s;
+                for rep in pb.reputations.iter().take(4) {
+                    if y + th >= footer_y - 6.0 * s {
+                        break;
+                    }
+                    let row_txt = format!("{}: {}", rep.faction_name, rep.title);
+                    let col = if rep.is_positive && !rep.is_negative {
+                        COL_GREEN_TEXT
+                    } else if rep.is_negative && !rep.is_positive {
+                        COL_RED
+                    } else {
+                        COL_AMBER_BRIGHT
+                    };
+                    cv.text_shadow(
+                        px + pad_x,
+                        y,
+                        s,
+                        &cv.truncate(&row_txt, s, left_w),
+                        col,
+                        COL_SHADOW,
+                    );
+                    y += line_h;
+                }
             }
 
             // Right column: S.P.E.C.I.A.L. + Top Skills & Perks
@@ -2691,7 +2799,7 @@ fn draw_messagebox_overlay(
     let line_h = cv.line_h(s);
     let pad_x = 16.0 * s;
 
-    let pw = (w - 56.0 * s).min(460.0 * s);
+    let pw = (w - 48.0 * s).min(490.0 * s);
     let inner_w = pw - pad_x * 2.0;
 
     let mut wrapped_lines: Vec<String> = Vec::new();
@@ -2703,7 +2811,7 @@ fn draw_messagebox_overlay(
             wrapped_lines.extend(cv.wrap(trimmed, s, inner_w));
         }
     }
-    let max_body_lines = 10usize;
+    let max_body_lines = 12usize;
     wrapped_lines.truncate(max_body_lines);
 
     let default_ok = lang.pick("OK", "确定").to_string();
@@ -5026,8 +5134,15 @@ mod tests {
         let mut cv = HudCanvas::new(&mut font);
         let hud_state = HudState {
             stealth: Some(StealthHudState::Hidden),
-            ambient_subtitle: Some(("Sunny Smiles".into(), "Hey there, welcome to Goodsprings!".into())),
+            ambient_subtitle: Some(("Joe Cobb".into(), "Hand over Ringo and nobody gets hurt!".into())),
             corner_notifications: vec!["Pip-Boy 3000 Added".into()],
+            reputation_banner: Some(ReputationBannerUi {
+                faction_name: "古德斯普林斯".into(),
+                delta_label: "声望提升！".into(),
+                standing_title: "受崇拜".into(),
+                is_positive: true,
+                alpha: 1.0,
+            }),
             ..Default::default()
         };
         draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &hud_state, 20.0);

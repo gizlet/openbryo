@@ -14,8 +14,8 @@ use openbryo_formats::esm::{
     HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord,
     LoadingScreenRecord, MessageRecord, MiscRecord, NpcRecord, PackageLocation, PackageRecord,
     PackageSchedule, PackageTarget, QuestObjective, QuestRecord, QuestStage, RaceGenderParts,
-    RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem, TerminalRecord, TextureSet,
-    WeaponRecord, WorldMeta,
+    RaceRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem,
+    TerminalRecord, TextureSet, WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -46,6 +46,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         write_alt_textures(&mut w, &b.alt_textures);
         w.write_opt_u32(b.open_sound_id);
         w.write_opt_u32(b.close_sound_id);
+        w.write_opt_u32(b.script_id);
     }
 
     // 2. Sounds
@@ -107,6 +108,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u8(rank as u8);
         }
         write_u32_vec(&mut w, &r.packages);
+        w.write_opt_u32(r.script_id);
     }
 
     // 5. Creatures
@@ -136,6 +138,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u8(rank as u8);
         }
         write_u32_vec(&mut w, &r.packages);
+        w.write_opt_u32(r.script_id);
     }
 
     // 6. Races
@@ -320,15 +323,23 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.form_id);
         w.write_str(&r.edid);
         w.write_str(&r.full_name);
+        w.write_opt_u32(r.script_id);
         w.write_u32(r.stages.len() as u32);
         for st in &r.stages {
             w.write_i16(st.index);
             w.write_str(&st.log_entry);
+            w.write_u32(st.result_scripts.len() as u32);
+            for rs in &st.result_scripts {
+                w.write_u32(rs.bytecode.len() as u32);
+                w.write_bytes(&rs.bytecode);
+                write_u32_vec(&mut w, &rs.refs);
+            }
         }
         w.write_u32(r.objectives.len() as u32);
         for obj in &r.objectives {
             w.write_i32(obj.index);
             w.write_str(&obj.text);
+            write_u32_vec(&mut w, &obj.target_refs);
         }
     }
 
@@ -352,6 +363,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&r.edid);
         w.write_u32(r.script_type);
         w.write_u32(r.ref_count);
+        w.write_u32(r.compiled_size);
         w.write_u32(r.var_count);
         w.write_u32(r.bytecode.len() as u32);
         w.write_bytes(&r.bytecode);
@@ -529,6 +541,19 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         }
     }
 
+    // 32. Faction Reputations (`REPU`)
+    let repu_keys = sorted_keys(&esm.reputations);
+    w.write_u32(repu_keys.len() as u32);
+    for k in repu_keys {
+        let rep = &esm.reputations[&k];
+        w.write_u32(rep.form_id);
+        w.write_str(&rep.edid);
+        w.write_str(&rep.full_name);
+        w.write_str(&rep.icon);
+        w.write_f32(rep.positive_threshold);
+        w.write_f32(rep.negative_threshold);
+    }
+
     w.into_bytes()
 }
 
@@ -569,6 +594,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let alt_textures = read_alt_textures(&mut r)?;
         let open_sound_id = r.read_opt_u32()?;
         let close_sound_id = r.read_opt_u32()?;
+        let script_id = r.read_opt_u32()?;
         base_objects.insert(
             form_id,
             BaseObject {
@@ -580,6 +606,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 alt_textures,
                 open_sound_id,
                 close_sound_id,
+                script_id,
             },
         );
     }
@@ -660,6 +687,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             factions.push((fid, rank));
         }
         let packages = read_u32_vec(&mut r)?;
+        let script_id = r.read_opt_u32()?;
         npcs.insert(
             form_id,
             NpcRecord {
@@ -683,6 +711,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 item_counts,
                 factions,
                 packages,
+                script_id,
             },
         );
     }
@@ -716,6 +745,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             factions.push((fid, rank));
         }
         let packages = read_u32_vec(&mut r)?;
+        let script_id = r.read_opt_u32()?;
         creatures.insert(
             form_id,
             CreaRecord {
@@ -734,6 +764,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 inventory,
                 factions,
                 packages,
+                script_id,
             },
         );
     }
@@ -1048,20 +1079,36 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let full_name = r.read_str()?;
+        let script_id = r.read_opt_u32()?;
         let sn = r.read_u32()? as usize;
         let mut stages = Vec::with_capacity(sn);
         for _ in 0..sn {
+            let index = r.read_i16()?;
+            let log_entry = r.read_str()?;
+            let rsn = r.read_u32()? as usize;
+            let mut result_scripts = Vec::with_capacity(rsn);
+            for _ in 0..rsn {
+                let bcl = r.read_u32()? as usize;
+                let bytecode = r.read_slice(bcl)?.to_vec();
+                let refs = read_u32_vec(&mut r)?;
+                result_scripts.push(CompiledScript { bytecode, refs });
+            }
             stages.push(QuestStage {
-                index: r.read_i16()?,
-                log_entry: r.read_str()?,
+                index,
+                log_entry,
+                result_scripts,
             });
         }
         let on = r.read_u32()? as usize;
         let mut objectives = Vec::with_capacity(on);
         for _ in 0..on {
+            let index = r.read_i32()?;
+            let text = r.read_str()?;
+            let target_refs = read_u32_vec(&mut r)?;
             objectives.push(QuestObjective {
-                index: r.read_i32()?,
-                text: r.read_str()?,
+                index,
+                text,
+                target_refs,
             });
         }
         quests.insert(
@@ -1070,6 +1117,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 form_id,
                 edid,
                 full_name,
+                script_id,
                 stages,
                 objectives,
             },
@@ -1103,6 +1151,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let edid = r.read_str()?;
         let script_type = r.read_u32()?;
         let ref_count = r.read_u32()?;
+        let compiled_size = r.read_u32()?;
         let var_count = r.read_u32()?;
         let bc_len = r.read_u32()? as usize;
         let bytecode = r.read_slice(bc_len)?.to_vec();
@@ -1123,6 +1172,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 edid,
                 script_type,
                 ref_count,
+                compiled_size,
                 var_count,
                 bytecode,
                 vars,
@@ -1378,6 +1428,29 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         );
     }
 
+    // 32. Faction Reputations (`REPU`)
+    let rep_n = r.read_u32()? as usize;
+    let mut reputations = HashMap::with_capacity(rep_n);
+    for _ in 0..rep_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let icon = r.read_str()?;
+        let positive_threshold = r.read_f32()?;
+        let negative_threshold = r.read_f32()?;
+        reputations.insert(
+            form_id,
+            ReputationRecord {
+                form_id,
+                edid,
+                full_name,
+                icon,
+                positive_threshold,
+                negative_threshold,
+            },
+        );
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1414,7 +1487,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_terminals(terminals)
     .with_factions(factions)
     .with_packages(packages)
-    .with_messages(messages))
+    .with_messages(messages)
+    .with_reputations(reputations))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1771,6 +1845,7 @@ mod tests {
                 }],
                 open_sound_id: Some(0x55),
                 close_sound_id: None,
+                script_id: Some(0x4001),
             },
         );
         let mut weapons = HashMap::new();
@@ -1861,6 +1936,7 @@ mod tests {
                 item_counts: Vec::new(),
                 factions: vec![(0x0010_4c6e, 0)],
                 packages: vec![0x0016_8fac],
+                script_id: Some(0x4001),
             },
         );
         let mut globals = HashMap::new();
@@ -1881,6 +1957,7 @@ mod tests {
                 edid: "NightQuestScript".into(),
                 script_type: 1,
                 ref_count: 1,
+                compiled_size: 4,
                 var_count: 1,
                 bytecode: vec![0x1D, 0x00, 0x00, 0x00],
                 vars: vec![ScriptVar {
@@ -2011,6 +2088,17 @@ mod tests {
                 icon_id: None,
                 display_time: 10,
             },
+        )]))
+        .with_reputations(HashMap::from([(
+            0x0010_4c22,
+            ReputationRecord {
+                form_id: 0x0010_4c22,
+                edid: "RepNVGoodsprings".into(),
+                full_name: "Goodsprings".into(),
+                icon: String::new(),
+                positive_threshold: 15.0,
+                negative_threshold: 15.0,
+            },
         )]));
 
         let bytes = encode_esm_index(&esm);
@@ -2057,6 +2145,13 @@ mod tests {
         assert_eq!(
             decoded.find_message_by_edid("CGTutorialPipboy").unwrap().title,
             "Pip-Boy"
+        );
+        assert_eq!(decoded.base_objects[&0x1234].script_id, Some(0x4001));
+        assert_eq!(decoded.npcs[&0x104C78].script_id, Some(0x4001));
+        assert_eq!(decoded.scripts[&0x4001].compiled_size, 4);
+        assert_eq!(
+            decoded.find_reputation_by_edid("RepNVGoodsprings").unwrap().full_name,
+            "Goodsprings"
         );
     }
 }

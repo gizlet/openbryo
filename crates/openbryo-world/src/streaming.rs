@@ -19,9 +19,10 @@ use crate::scene::{
     build_door_instances, collect_unique_nif_paths, compute_exterior_walk_spawn, emit_refr,
     finalize_batches, finalize_stats, populate_goodsprings_phase_b_elements,
     populate_goodsprings_source_companions, try_build_activator, try_build_container,
-    try_build_terminal, try_extract_point_light, try_extract_scene_marker, ActivatorInstance,
-    BatchBuilder, BatchKey, ContainerInstance, DoorInstance, NifCache, PointLight, Scene,
-    SceneMarker, SceneStats, TargetBottleInstance, TerminalInstance, WaterPlane, WorldItemInstance,
+    try_build_terminal, try_extract_point_light, try_extract_scene_marker,
+    try_extract_trigger_volume, ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance,
+    DoorInstance, NifCache, PointLight, Scene, SceneMarker, SceneStats, TargetBottleInstance,
+    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::MeshBatch;
@@ -88,6 +89,7 @@ pub struct CellChunk {
     pub target_bottles: Vec<TargetBottleInstance>,
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
+    pub triggers: Vec<TriggerVolume>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
     pub persistent_refrs: usize,
@@ -364,11 +366,15 @@ impl WorldStreamer {
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
         let mut markers = Vec::new();
+        let mut triggers = Vec::new();
         let mut refrs_rendered = 0usize;
 
         for (i, refr) in all_refrs.iter().enumerate() {
             if let Some(mk) = try_extract_scene_marker(esm, refr) {
                 markers.push(mk);
+            }
+            if let Some(tv) = try_extract_trigger_volume(esm, refr) {
+                triggers.push(tv);
             }
             if let Some(pl) = try_extract_point_light(esm, refr, i) {
                 point_lights.push(pl);
@@ -453,6 +459,7 @@ impl WorldStreamer {
             target_bottles,
             navmeshes,
             markers,
+            triggers,
             refrs_total,
             refrs_rendered,
             persistent_refrs,
@@ -485,6 +492,7 @@ impl WorldStreamer {
         let mut target_bottles = Vec::new();
         let mut navmeshes = Vec::new();
         let mut markers = Vec::new();
+        let mut triggers = Vec::new();
         let mut water_height = None;
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
@@ -517,6 +525,7 @@ impl WorldStreamer {
             target_bottles.extend(ch.target_bottles.iter().cloned());
             navmeshes.extend(ch.navmeshes.iter().cloned());
             markers.extend(ch.markers.iter().cloned());
+            triggers.extend(ch.triggers.iter().cloned());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
             stats.persistent_refrs += ch.persistent_refrs;
@@ -581,6 +590,7 @@ impl WorldStreamer {
             target_bottles,
             navmeshes,
             markers,
+            triggers,
             water,
             collider,
             default_camera,
