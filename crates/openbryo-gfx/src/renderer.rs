@@ -458,7 +458,8 @@ struct SceneLightingState {
 
 pub struct Renderer {
     gl: Gl,
-    world_prog: WorldProgram,
+    world_opaque: WorldProgram,
+    world_alpha: WorldProgram,
     sky_prog: SkyProgram,
     water_prog: WaterProgram,
     blit_prog: BlitProgram,
@@ -481,7 +482,8 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gl: Gl) -> Result<Self, String> {
-        let world_prog = WorldProgram::build(&gl)?;
+        let world_opaque = WorldProgram::build(&gl, false)?;
+        let world_alpha = WorldProgram::build(&gl, true)?;
         let sky_prog = SkyProgram::build(&gl)?;
         let water_prog = WaterProgram::build(&gl)?;
         let blit_prog = BlitProgram::build(&gl)?;
@@ -503,7 +505,8 @@ impl Renderer {
 
         Ok(Self {
             gl,
-            world_prog,
+            world_opaque,
+            world_alpha,
             sky_prog,
             water_prog,
             blit_prog,
@@ -1490,7 +1493,14 @@ impl Renderer {
                     return false;
                 }
                 if let Some(first) = it.batches.first() {
-                    if should_distance_cull(camera.pos, &it.aabb, first.max_draw_dist, dist_scale) {
+                    let effective_max = if first.max_draw_dist > 0.0 {
+                        first.max_draw_dist
+                    } else if it.aabb.max.sub(it.aabb.min).length_sq() < 64.0 * 64.0 {
+                        750.0
+                    } else {
+                        0.0
+                    };
+                    if should_distance_cull(camera.pos, &it.aabb, effective_max, dist_scale) {
                         stats.dist_culled_batches += 1;
                         return false;
                     }
@@ -1515,70 +1525,21 @@ impl Renderer {
                 self.draw_sky(camera, aspect, &env);
             }
 
-            (self.gl.UseProgram)(self.world_prog.program);
-            (self.gl.UniformMatrix4fv)(self.world_prog.u_view_proj, 1, GL_FALSE, vp.c.as_ptr());
-            (self.gl.UniformMatrix4fv)(
-                self.world_prog.u_model,
-                1,
-                GL_FALSE,
-                Mat4::IDENTITY.c.as_ptr(),
+            // Bind opaque shader (ZERO `discard` -> keeps Mali-G31 hardware Early-Z active!)
+            self.bind_world_uniforms(
+                &self.world_opaque,
+                &vp,
+                camera.pos,
+                sun_dir,
+                sun_color,
+                ambient_color,
+                sky_color,
+                ground_color,
+                fog_color,
+                active_lights,
+                &light_rel_rad,
+                &light_col_int,
             );
-            (self.gl.Uniform3f)(
-                self.world_prog.u_cam_pos,
-                camera.pos.x,
-                camera.pos.y,
-                camera.pos.z,
-            );
-            (self.gl.Uniform1i)(self.world_prog.u_tex, 0);
-            (self.gl.Uniform3f)(self.world_prog.u_sun_dir, sun_dir.x, sun_dir.y, sun_dir.z);
-            (self.gl.Uniform3f)(
-                self.world_prog.u_sun_color,
-                sun_color[0],
-                sun_color[1],
-                sun_color[2],
-            );
-            (self.gl.Uniform3f)(
-                self.world_prog.u_ambient_color,
-                ambient_color[0],
-                ambient_color[1],
-                ambient_color[2],
-            );
-            (self.gl.Uniform3f)(
-                self.world_prog.u_sky_color,
-                sky_color[0],
-                sky_color[1],
-                sky_color[2],
-            );
-            (self.gl.Uniform3f)(
-                self.world_prog.u_ground_color,
-                ground_color[0],
-                ground_color[1],
-                ground_color[2],
-            );
-            (self.gl.Uniform3f)(
-                self.world_prog.u_fog_color,
-                fog_color[0],
-                fog_color[1],
-                fog_color[2],
-            );
-            (self.gl.Uniform2f)(
-                self.world_prog.u_fog_range,
-                self.lighting.fog_near,
-                self.lighting.fog_far,
-            );
-            (self.gl.Uniform1i)(self.world_prog.u_num_lights, active_lights as GLint);
-            if active_lights > 0 {
-                (self.gl.Uniform4fv)(
-                    self.world_prog.u_light_rel_rad,
-                    MAX_POINT_LIGHTS as GLsizei,
-                    light_rel_rad.as_ptr(),
-                );
-                (self.gl.Uniform4fv)(
-                    self.world_prog.u_light_col_int,
-                    MAX_POINT_LIGHTS as GLsizei,
-                    light_col_int.as_ptr(),
-                );
-            }
 
             (self.gl.ActiveTexture)(GL_TEXTURE0);
             (self.gl.Enable)(GL_DEPTH_TEST);
@@ -1588,7 +1549,6 @@ impl Renderer {
             (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
             (self.gl.DepthFunc)(GL_LESS);
             (self.gl.DepthMask)(GL_TRUE);
-            (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.0);
             for b in &self.batches {
                 if !matches!(b.alpha_mode, AlphaMode::Opaque) {
                     continue;
@@ -1601,28 +1561,38 @@ impl Renderer {
                     stats.dist_culled_batches += 1;
                     continue;
                 }
-                self.draw_batch(b, &mut stats);
+                self.draw_batch(&self.world_opaque, b, &mut stats);
             }
             for item in &visible_items {
                 for b in &item.batches {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
-                        self.draw_batch(b, &mut stats);
+                        self.draw_batch(&self.world_opaque, b, &mut stats);
                     }
                 }
             }
             for (actor, model, _) in &visible_actors {
-                (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
+                (self.gl.UniformMatrix4fv)(self.world_opaque.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
-                        self.draw_batch(b, &mut stats);
+                        self.draw_batch(&self.world_opaque, b, &mut stats);
                     }
                 }
             }
-            (self.gl.UniformMatrix4fv)(
-                self.world_prog.u_model,
-                1,
-                GL_FALSE,
-                Mat4::IDENTITY.c.as_ptr(),
+
+            // Switch to alpha-test/blend shader for Pass 2 (terrain splats), Pass 3 (cutouts), Pass 5 (blended).
+            self.bind_world_uniforms(
+                &self.world_alpha,
+                &vp,
+                camera.pos,
+                sun_dir,
+                sun_color,
+                ambient_color,
+                sky_color,
+                ground_color,
+                fog_color,
+                active_lights,
+                &light_rel_rad,
+                &light_col_int,
             );
 
             // Pass 2: Terrain alpha splats
@@ -1632,7 +1602,7 @@ impl Renderer {
             (self.gl.DepthMask)(GL_FALSE);
             (self.gl.Enable)(GL_POLYGON_OFFSET_FILL);
             (self.gl.PolygonOffset)(-1.0, -1.0);
-            (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.004);
+            (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.004);
             for b in &self.batches {
                 if !matches!(b.alpha_mode, AlphaMode::TerrainSplat) {
                     continue;
@@ -1641,7 +1611,7 @@ impl Renderer {
                     stats.culled_batches += 1;
                     continue;
                 }
-                self.draw_batch(b, &mut stats);
+                self.draw_batch(&self.world_alpha, b, &mut stats);
             }
             (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
 
@@ -1661,30 +1631,30 @@ impl Renderer {
                     stats.dist_culled_batches += 1;
                     continue;
                 }
-                (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
-                self.draw_batch(b, &mut stats);
+                (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
+                self.draw_batch(&self.world_alpha, b, &mut stats);
             }
             for item in &visible_items {
                 for b in &item.batches {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                         continue;
                     };
-                    (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
-                    self.draw_batch(b, &mut stats);
+                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
+                    self.draw_batch(&self.world_alpha, b, &mut stats);
                 }
             }
             for (actor, model, _) in &visible_actors {
-                (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
+                (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                         continue;
                     };
-                    (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
-                    self.draw_batch(b, &mut stats);
+                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
+                    self.draw_batch(&self.world_alpha, b, &mut stats);
                 }
             }
             (self.gl.UniformMatrix4fv)(
-                self.world_prog.u_model,
+                self.world_alpha.u_model,
                 1,
                 GL_FALSE,
                 Mat4::IDENTITY.c.as_ptr(),
@@ -1703,7 +1673,7 @@ impl Renderer {
                     fog_color,
                     &mut stats,
                 );
-                (self.gl.UseProgram)(self.world_prog.program);
+                (self.gl.UseProgram)(self.world_alpha.program);
             }
 
             // Pass 5: Alpha-blended & additive transparent geometry (sorted back-to-front)
@@ -1743,7 +1713,7 @@ impl Renderer {
 
             (self.gl.Enable)(GL_BLEND);
             (self.gl.DepthMask)(GL_FALSE);
-            (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.01);
+            (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.01);
             for (_, b, model_opt) in blended {
                 if matches!(b.alpha_mode, AlphaMode::Additive) {
                     (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE);
@@ -1751,8 +1721,8 @@ impl Renderer {
                     (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 }
                 let m = model_opt.unwrap_or(Mat4::IDENTITY);
-                (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, m.c.as_ptr());
-                self.draw_batch(b, &mut stats);
+                (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, m.c.as_ptr());
+                self.draw_batch(&self.world_alpha, b, &mut stats);
             }
 
             // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane; hidden behind modal UI)
@@ -1843,20 +1813,20 @@ impl Renderer {
             scale: vm.norm_scale,
         });
 
-        (self.gl.UseProgram)(self.world_prog.program);
-        (self.gl.UniformMatrix4fv)(self.world_prog.u_view_proj, 1, GL_FALSE, vm_vp.c.as_ptr());
-        (self.gl.UniformMatrix4fv)(self.world_prog.u_model, 1, GL_FALSE, model.c.as_ptr());
-        (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.0);
+        (self.gl.UseProgram)(self.world_alpha.program);
+        (self.gl.UniformMatrix4fv)(self.world_alpha.u_view_proj, 1, GL_FALSE, vm_vp.c.as_ptr());
+        (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, model.c.as_ptr());
+        (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
 
         for b in &vm.batches {
             if matches!(b.alpha_mode, AlphaMode::AlphaTest(t) if t > 0) {
                 if let AlphaMode::AlphaTest(thresh) = b.alpha_mode {
-                    (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, thresh as f32 / 255.0);
+                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
                 }
             } else {
-                (self.gl.Uniform1f)(self.world_prog.u_alpha_ref, 0.0);
+                (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
             }
-            self.draw_batch(b, stats);
+            self.draw_batch(&self.world_alpha, b, stats);
         }
     }
 
@@ -2017,13 +1987,70 @@ impl Renderer {
         stats.triangles += (water.vertex_count as usize) / 3;
     }
 
-    unsafe fn draw_batch(&self, b: &GpuBatch, stats: &mut FrameStats) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn bind_world_uniforms(
+        &self,
+        prog: &WorldProgram,
+        vp: &Mat4,
+        cam_pos: Vec3,
+        sun_dir: Vec3,
+        sun_color: [f32; 3],
+        ambient_color: [f32; 3],
+        sky_color: [f32; 3],
+        ground_color: [f32; 3],
+        fog_color: [f32; 3],
+        active_lights: usize,
+        light_rel_rad: &[f32; MAX_POINT_LIGHTS * 4],
+        light_col_int: &[f32; MAX_POINT_LIGHTS * 4],
+    ) {
+        (self.gl.UseProgram)(prog.program);
+        (self.gl.UniformMatrix4fv)(prog.u_view_proj, 1, GL_FALSE, vp.c.as_ptr());
+        (self.gl.UniformMatrix4fv)(prog.u_model, 1, GL_FALSE, Mat4::IDENTITY.c.as_ptr());
+        (self.gl.Uniform3f)(prog.u_cam_pos, cam_pos.x, cam_pos.y, cam_pos.z);
+        (self.gl.Uniform1i)(prog.u_tex, 0);
+        (self.gl.Uniform3f)(prog.u_sun_dir, sun_dir.x, sun_dir.y, sun_dir.z);
+        (self.gl.Uniform3f)(prog.u_sun_color, sun_color[0], sun_color[1], sun_color[2]);
+        (self.gl.Uniform3f)(
+            prog.u_ambient_color,
+            ambient_color[0],
+            ambient_color[1],
+            ambient_color[2],
+        );
+        (self.gl.Uniform3f)(prog.u_sky_color, sky_color[0], sky_color[1], sky_color[2]);
+        (self.gl.Uniform3f)(
+            prog.u_ground_color,
+            ground_color[0],
+            ground_color[1],
+            ground_color[2],
+        );
+        (self.gl.Uniform3f)(prog.u_fog_color, fog_color[0], fog_color[1], fog_color[2]);
+        (self.gl.Uniform2f)(
+            prog.u_fog_range,
+            self.lighting.fog_near,
+            self.lighting.fog_far,
+        );
+        (self.gl.Uniform1i)(prog.u_num_lights, active_lights as GLint);
+        if active_lights > 0 {
+            (self.gl.Uniform4fv)(
+                prog.u_light_rel_rad,
+                MAX_POINT_LIGHTS as GLsizei,
+                light_rel_rad.as_ptr(),
+            );
+            (self.gl.Uniform4fv)(
+                prog.u_light_col_int,
+                MAX_POINT_LIGHTS as GLsizei,
+                light_col_int.as_ptr(),
+            );
+        }
+    }
+
+    unsafe fn draw_batch(&self, prog: &WorldProgram, b: &GpuBatch, stats: &mut FrameStats) {
         if b.double_sided {
             (self.gl.Disable)(GL_CULL_FACE);
         } else {
             (self.gl.Enable)(GL_CULL_FACE);
         }
-        (self.gl.Uniform1f)(self.world_prog.u_unlit, if b.unlit { 1.0 } else { 0.0 });
+        (self.gl.Uniform1f)(prog.u_unlit, if b.unlit { 1.0 } else { 0.0 });
         (self.gl.BindTexture)(GL_TEXTURE_2D, b.texture);
         (self.gl.BindVertexArray)(b.vao);
         (self.gl.DrawElements)(
@@ -2150,7 +2177,8 @@ impl Drop for Renderer {
             (self.gl.DeleteTextures)(1, &self.white_tex);
             (self.gl.DeleteTextures)(1, &self.missing_tex);
             (self.gl.DeleteVertexArrays)(1, &self.empty_vao);
-            (self.gl.DeleteProgram)(self.world_prog.program);
+            (self.gl.DeleteProgram)(self.world_opaque.program);
+            (self.gl.DeleteProgram)(self.world_alpha.program);
             (self.gl.DeleteProgram)(self.sky_prog.program);
             (self.gl.DeleteProgram)(self.water_prog.program);
             (self.gl.DeleteProgram)(self.blit_prog.program);
