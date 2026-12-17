@@ -1734,6 +1734,7 @@ impl Renderer {
                         | UiOverlay::Loot(_)
                         | UiOverlay::Barter(_)
                         | UiOverlay::Lockpick(_)
+                        | UiOverlay::Pause(_)
                         | UiOverlay::Loading(_)
                 )
             );

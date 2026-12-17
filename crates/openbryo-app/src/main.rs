@@ -1,4 +1,5 @@
 mod m4_test;
+mod m5_test;
 mod pack_cli;
 
 use std::collections::HashSet;
@@ -17,9 +18,10 @@ use openbryo_formats::Result as FormatResult;
 use openbryo_gfx::audio::AudioEngine;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CrosshairTarget, DialogueUiState, EnemyBarState, HitMarkerState,
-    HudState, LockpickUiState, LootItemRow, LootUiState, PipBoyItemRow, PipBoyQuestRow, PipBoyTab,
-    PipBoyUiState, UiOverlay, VatsPartRow, VatsUiState,
+    BarterRow, BarterUiState, CompassState, CrosshairTarget, DialogueUiState, EnemyBarState,
+    HitMarkerState, HudState, LockpickUiState, LootItemRow, LootUiState, PauseAction,
+    PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow, PipBoyTab, PipBoyUiState,
+    UiOverlay, VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::renderer::{
     should_distance_cull, Camera, MojaveEnvironment, RenderParams, Renderer, ViewmodelAnim,
@@ -46,10 +48,14 @@ use openbryo_world::gameplay::{
     BarterActionOutcome, BarterPane, BarterSession, LockpickOutcome, LockpickSession,
     LockpickTargetKind, VatsBodyPart, VatsSession,
 };
-use openbryo_world::physics::{raycast_aabbs, MoveInput, PlayerController, PLAYER_STAND_EYE};
+use openbryo_world::physics::{
+    raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
+    PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
+};
 use openbryo_world::rpg::{
-    fire_hitscan_shot, step_actors_ai, ActorAiState, ActorRenderPose, ActorRuntime,
-    DialogueSession, ItemCategory, RpgState, UseItemOutcome, FAST_TRAVEL_LOCATIONS,
+    collect_hostile_compass_bearings, fire_hitscan_shot, step_actors_ai, ActorAiState,
+    ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, RpgState, StimpakOutcome,
+    UseItemOutcome, WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_TALK_DOC,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{
@@ -79,6 +85,7 @@ struct CliArgs {
     walk_mode: bool,
     show_hud: bool,
     enable_audio: bool,
+    no_intro: bool,
     save_path: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     screenshot_ui: Option<String>,
@@ -89,13 +96,14 @@ struct CliArgs {
     test_walk_door: bool,
     test_rpg: bool,
     test_m4: bool,
+    test_m5: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut data_dir: Option<PathBuf> = None;
-    let mut cell = "Goodsprings".to_string();
+    let mut cell = "GSDocMitchellHouse".to_string();
     let mut world = "WastelandNV".to_string();
     let mut radius = 1i32;
     let mut max_tex = 512u32;
@@ -108,6 +116,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut walk_mode = true;
     let mut show_hud = true;
     let mut enable_audio = true;
+    let mut no_intro = false;
     let mut save_path: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut screenshot_ui: Option<String> = None;
@@ -118,6 +127,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_walk_door = false;
     let mut test_rpg = false;
     let mut test_m4 = false;
+    let mut test_m5 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -178,6 +188,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--fly" => walk_mode = false,
             "--no-hud" => show_hud = false,
             "--no-audio" => enable_audio = false,
+            "--no-intro" => no_intro = true,
             "--screenshot" => {
                 let v = args.next().ok_or("--screenshot requires a file path")?;
                 screenshot = Some(PathBuf::from(v));
@@ -185,7 +196,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--screenshot-ui" => {
                 let v = args
                     .next()
-                    .ok_or("--screenshot-ui requires hud|dialogue|pipboy-items|pipboy-stats|pipboy-data|vats|barter|lockpick|kf-pose")?;
+                    .ok_or("--screenshot-ui requires hud|intro|pause|pause-controls|dialogue|pipboy-items|pipboy-stats|pipboy-data|vats|barter|lockpick|kf-pose")?;
                 screenshot_ui = Some(v);
             }
             "--anim-time" => {
@@ -204,6 +215,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-walk-door" => test_walk_door = true,
             "--test-rpg" => test_rpg = true,
             "--test-m4" => test_m4 = true,
+            "--test-m5" => test_m5 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -229,6 +241,7 @@ fn parse_args() -> Result<CliArgs, String> {
         walk_mode,
         show_hud,
         enable_audio,
+        no_intro,
         save_path,
         screenshot,
         screenshot_ui,
@@ -239,6 +252,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_walk_door,
         test_rpg,
         test_m4,
+        test_m5,
         bench_pack,
         cam_override,
     })
@@ -274,16 +288,17 @@ fn print_usage() {
          \n\
          OPTIONS:\n\
            --data <DIR>            Path to raw or packed game Data/ directory (required)\n\
-           --cell <NAME|X,Y>       Interior EDID or exterior cell/grid (default: Goodsprings)\n\
+           --cell <NAME|X,Y>       Interior EDID or exterior cell/grid (default: GSDocMitchellHouse)\n\
            --world <EDID>          Worldspace EDID (default: WastelandNV)\n\
            --radius <N>            Exterior cell grid radius (default: 1)\n\
            --hour <0.0..24.0>      Time of day in hours (default: 15.5 Mojave afternoon)\n\
            --draw-dist <MULT>      Prop distance-culling multiplier (default: 1.0, 0=off)\n\
            --render-scale <0.5..1> Internal 3D FBO render scale with native HUD (default: 1.0)\n\
-           --save <FILE.json>      Save file path for F5/F9 & Pip-Boy Save/Load\n\
+           --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
            --fly                   Start in Free-Fly noclip mode instead of Walk mode\n\
            --no-hud                Hide 2D bitmap HUD overlay\n\
            --no-audio              Disable SDL2 audio playback\n\
+           --no-intro              Skip automatic Doc Mitchell opening dialogue sequence\n\
            --max-tex <DIM>         Max texture dimension via DDS mip-skip (default: 512)\n\
            --compact-tex           Upload opaque textures as RGB565 (default)\n\
            --no-compact-tex        Upload all textures as RGBA8\n\
@@ -291,7 +306,7 @@ fn print_usage() {
            --height <PX>           Viewport height (default: 720)\n\
            --cam <X,Y,Z,YAW,PITCH> Override camera pose (degrees)\n\
            --screenshot <FILE.ppm> Render a single frame to PPM and exit\n\
-           --screenshot-ui <MODE>  Capture UI overlay: hud|dialogue|pipboy-*|vats|barter|lockpick|kf-pose\n\
+           --screenshot-ui <MODE>  Capture UI overlay: hud|intro|pause|pause-controls|dialogue|pipboy-*|vats|barter|lockpick|kf-pose\n\
            --anim-time <SEC>       Evaluate .kf skeletal pose at timestamp SEC for screenshot\n\
            --aim-actor <NAME>      Position camera in front of matching actor for screenshot\n\
            --weapon <EDID>         Override starting equipped weapon EDID\n\
@@ -299,6 +314,7 @@ fn print_usage() {
            --test-walk-door        Run automated M2 physics, XTEL door & actor verification\n\
            --test-rpg              Run automated M3 RPG, dialogue, combat, save/load & perf tests\n\
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
+           --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -459,6 +475,72 @@ enum AppOverlay {
         status: String,
     },
     Lockpick(LockpickSession),
+    Pause(PauseMenuState),
+}
+
+/// Analog stick menu repeater with clean deadzone hysteresis and auto-repeat debounce so
+/// handheld players can navigate every menu naturally with either D-Pad or Left Stick.
+#[derive(Clone, Debug, Default)]
+struct MenuStickRepeater {
+    dir_x: i8,
+    dir_y: i8,
+    timer_x: f32,
+    timer_y: f32,
+}
+
+impl MenuStickRepeater {
+    const ACTIVATE: f32 = 0.55;
+    const RELEASE: f32 = 0.35;
+    const INITIAL_DELAY: f32 = 0.34;
+    const REPEAT_INTERVAL: f32 = 0.13;
+
+    fn reset(&mut self) {
+        self.dir_x = 0;
+        self.dir_y = 0;
+        self.timer_x = 0.0;
+        self.timer_y = 0.0;
+    }
+
+    /// Returns `(up, down, left, right)` edge pulses for the current frame.
+    fn update(&mut self, dt: f32, axis_x: f32, axis_y: f32) -> (bool, bool, bool, bool) {
+        let step_axis = |val: f32, cur: &mut i8, timer: &mut f32| -> i8 {
+            let next_dir = if *cur == 0 {
+                if val > Self::ACTIVATE {
+                    1
+                } else if val < -Self::ACTIVATE {
+                    -1
+                } else {
+                    0
+                }
+            } else if (*cur > 0 && val < Self::RELEASE) || (*cur < 0 && val > -Self::RELEASE) {
+                0
+            } else {
+                *cur
+            };
+
+            if next_dir == 0 {
+                *cur = 0;
+                *timer = 0.0;
+                0
+            } else if next_dir != *cur {
+                *cur = next_dir;
+                *timer = Self::INITIAL_DELAY;
+                next_dir
+            } else {
+                *timer -= dt;
+                if *timer <= 0.0 {
+                    *timer = Self::REPEAT_INTERVAL;
+                    next_dir
+                } else {
+                    0
+                }
+            }
+        };
+
+        let dx = step_axis(axis_x, &mut self.dir_x, &mut self.timer_x);
+        let dy = step_axis(axis_y, &mut self.dir_y, &mut self.timer_y);
+        (dy < 0, dy > 0, dx < 0, dx > 0)
+    }
 }
 
 fn build_vats_ui(
@@ -932,24 +1014,38 @@ fn build_hud_state(
     hour: f32,
     fps: f64,
     vram_mib: f64,
+    viewport_width: i32,
+    show_telemetry: bool,
+    sprinting: bool,
     look_hit: LookHit,
     hitmarker: Option<HitMarkerState>,
     damage_flash: f32,
     toast: Option<&str>,
+    control_hint: Option<&str>,
+    intro_banner: Option<(String, String, f32)>,
     overlay: &AppOverlay,
 ) -> HudState {
-    let mode = if !player.walk_mode {
-        "FLY"
-    } else if player.crouching {
-        "CROUCH"
-    } else {
-        "WALK"
-    };
     let clock = MojaveEnvironment::format_clock(hour);
-    let telemetry = format!(
-        "{} | {} | {} | {:.0} FPS | {:.0} MiB",
-        scene.display_name, mode, clock, fps, vram_mib
-    );
+    let telemetry = if !show_telemetry {
+        String::new()
+    } else if viewport_width < 900 {
+        format!("{} | {} | {:.0} FPS", scene.display_name, clock, fps)
+    } else {
+        format!(
+            "{} | {} | {:.0} FPS | {:.0} MiB",
+            scene.display_name, clock, fps, vram_mib
+        )
+    };
+
+    let stance_tag = if !player.walk_mode {
+        Some("[FLY]".to_string())
+    } else if player.crouching {
+        Some("[SNEAK]".to_string())
+    } else if sprinting {
+        Some("[SPRINT]".to_string())
+    } else {
+        None
+    };
 
     let (weapon_name, ammo_clip, ammo_reserve) = match rpg.equipped_weapon_ammo_status(esm) {
         Some((name, clip, res, is_melee)) => {
@@ -962,6 +1058,17 @@ fn build_hud_state(
         None => ("Unarmed".to_string(), None, None),
     };
 
+    let waypoint = rpg.resolve_quest_waypoint(player.foot_pos, player.yaw_deg, scene, runtimes);
+    let hostile_rel_degs =
+        collect_hostile_compass_bearings(player.foot_pos, player.yaw_deg, runtimes, 2600.0);
+    let compass = CompassState {
+        player_yaw_deg: player.yaw_deg,
+        waypoint_rel_deg: waypoint.rel_bearing_deg,
+        waypoint_is_door: waypoint.target_kind == WaypointTargetKind::Door,
+        hostile_rel_degs,
+    };
+    let objective_banner = Some(waypoint.format_banner());
+
     let mut enemy_bar = None;
     let (target, prompt) = match look_hit {
         LookHit::Door(i) => {
@@ -971,7 +1078,7 @@ fn build_hud_state(
         }
         LookHit::WorldItem(i) => (
             CrosshairTarget::Item,
-            Some(format!("[E] Take {}", scene.world_items[i].name)),
+            Some(format!("[A/E] Take {}", scene.world_items[i].name)),
         ),
         LookHit::Container(i) => {
             let c = &scene.containers[i];
@@ -986,7 +1093,7 @@ fn build_hud_state(
             let rt = &runtimes[index];
             if rt.state == ActorAiState::Dead {
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[E] Loot {}", actor.name))
+                    Some(format!("[A/E] Loot {}", actor.name))
                 } else {
                     None
                 };
@@ -1001,7 +1108,7 @@ fn build_hud_state(
                 (CrosshairTarget::Hostile, None)
             } else {
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[E] Talk to {}", actor.name))
+                    Some(format!("[A/E] Talk to {}", actor.name))
                 } else {
                     Some(actor.name.clone())
                 };
@@ -1038,6 +1145,18 @@ fn build_hud_state(
             UiOverlay::Barter(build_barter_ui(esm, rpg, session, status))
         }
         AppOverlay::Lockpick(lp) => UiOverlay::Lockpick(build_lockpick_ui(esm, rpg, lp)),
+        AppOverlay::Pause(pm) => {
+            let (qtitle, qobj) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
+            UiOverlay::Pause(PauseUiState {
+                location: scene.display_name.clone(),
+                selected: pm.selected,
+                show_controls: pm.show_controls,
+                walk_mode: player.walk_mode,
+                quest_title: qtitle.to_string(),
+                quest_objective: qobj,
+                status_line: pm.status.clone(),
+            })
+        }
     };
 
     HudState {
@@ -1049,8 +1168,14 @@ fn build_hud_state(
         level: rpg.level,
         caps: rpg.caps,
         weapon_name,
+        weapon_holstered: rpg.weapon_holstered,
+        stance_tag,
         ammo_clip,
         ammo_reserve,
+        compass,
+        objective_banner,
+        control_hint: control_hint.map(ToString::to_string),
+        intro_banner,
         prompt,
         target,
         enemy_bar,
@@ -1064,6 +1189,13 @@ fn build_hud_state(
 fn equipped_weapon_model<'a>(esm: &'a EsmIndex, rpg: &RpgState) -> Option<&'a str> {
     let wid = rpg.equipped_weapon?;
     esm.weapons.get(&wid)?.model.as_deref()
+}
+
+fn active_viewmodel_model<'a>(esm: &'a EsmIndex, rpg: &RpgState) -> Option<&'a str> {
+    if rpg.weapon_holstered {
+        return None;
+    }
+    equipped_weapon_model(esm, rpg)
 }
 
 fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, rpg: &RpgState) -> String {
@@ -1928,7 +2060,120 @@ fn find_ambient_music_mp3(data_dir: &Path) -> Option<PathBuf> {
     scan(&data_dir.join("Music"))
 }
 
-/// Helper for `--aim-actor <SUBSTRING>`: place camera grounded ~230u in front of the matching actor facing them.
+/// Find a clean floor-level standing spawn directly in front of an actor's face — strictly on
+/// the same floor elevation (never on top of beds, chairs, or tables!) with zero capsule wall/prop
+/// intersection and unobstructed eye-level sightline.
+pub(crate) fn find_clean_actor_spawn(
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    idx: usize,
+    preferred_dist: f32,
+    full_body: bool,
+) -> Option<PlayerController> {
+    let rt = runtimes.get(idx)?;
+    let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(20.0);
+    let center = if full_body {
+        Vec3::new(
+            (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+            (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+            rt.world_aabb.min.z + h * 0.54,
+        )
+    } else if scene.is_interior {
+        Vec3::new(
+            (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+            (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+            rt.world_aabb.min.z + h * 0.72,
+        )
+    } else {
+        rt.world_aabb.center()
+    };
+
+    // Humanoid idle poses face roughly along local `-X` (`(-cos(yaw), +sin(yaw))`) relative to
+    // refr yaw; probe that front cone first, then wider fan angles around the actor.
+    let face_x = -rt.yaw_rad.cos();
+    let face_y = rt.yaw_rad.sin();
+    let base_angle = face_x.atan2(face_y);
+    let angle_offsets_deg: &[f32] = &[
+        0.0, 18.0, -18.0, 35.0, -35.0, 55.0, -55.0, 80.0, -80.0, 110.0, -110.0, 145.0, -145.0,
+        180.0,
+    ];
+    let dists: &[f32] = &[preferred_dist, preferred_dist + 26.0, preferred_dist - 22.0];
+
+    for &dist in dists {
+        for &off_deg in angle_offsets_deg {
+            let ang = base_angle + off_deg.to_radians();
+            let dx = ang.sin();
+            let dy = ang.cos();
+            let px = rt.pos.x + dx * dist;
+            let py = rt.pos.y + dy * dist;
+
+            // Probe downward from +96u (matching `spawn_grounded`) so any bed/chair/table above
+            // the floor is immediately caught and rejected!
+            let probe_top = if scene.is_interior {
+                rt.pos.z + 96.0
+            } else {
+                rt.pos.z + 180.0
+            };
+            let Some((gz, _)) = scene
+                .collider
+                .ground_height_below(px, py, probe_top, 360.0)
+                .or_else(|| {
+                    scene
+                        .collider
+                        .terrain()
+                        .sample(px, py)
+                        .map(|z| (z, Vec3::Z))
+                })
+            else {
+                continue;
+            };
+            if scene.is_interior && (gz - rt.pos.z).abs() > 5.5 {
+                continue;
+            }
+
+            // Reject any point overlapping chairs, beds, tables, or walls.
+            let cand = Vec3::new(px, py, gz);
+            let resolved = scene.collider.resolve_capsule_horizontal(
+                cand,
+                PLAYER_RADIUS + 4.0,
+                PLAYER_STAND_HEIGHT,
+                PLAYER_STEP_HEIGHT,
+            );
+            let push_sq = (resolved.x - cand.x).powi(2) + (resolved.y - cand.y).powi(2);
+            if push_sq > 3.0 * 3.0 {
+                continue;
+            }
+
+            // Verify clear sightline from standing eye to actor upper chest/face.
+            let eye = Vec3::new(px, py, gz + PLAYER_STAND_EYE);
+            let to_actor = center.sub(eye);
+            let dlen = to_actor.length();
+            if dlen < 40.0 {
+                continue;
+            }
+            let aim = to_actor.normalize_or_z();
+            let blocked = scene
+                .collider
+                .raycast_distance(eye, aim, dlen - 22.0)
+                .is_some();
+            if !blocked {
+                let yaw = aim.x.atan2(aim.y).to_degrees();
+                let pitch = aim.z.clamp(-0.85, 0.85).asin().to_degrees();
+                return Some(PlayerController::spawn_grounded(
+                    cand,
+                    yaw,
+                    pitch,
+                    true,
+                    true,
+                    &scene.collider,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Helper for `--aim-actor <SUBSTRING>`: place camera grounded cleanly in front of the matching actor.
 fn position_camera_for_actor(
     scene: &Scene,
     runtimes: &[ActorRuntime],
@@ -1936,79 +2181,19 @@ fn position_camera_for_actor(
     full_body: bool,
 ) -> Option<PlayerController> {
     let q = query.to_ascii_lowercase();
-    let idx = scene
-        .actors
-        .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains(&q) || a.edid.to_ascii_lowercase().contains(&q))?;
-    let rt = &runtimes[idx];
-    let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(20.0);
-    // Aim at center-body for full-body `.kf` showcase, upper-chest for dialogue framing, center for creatures
-    let center = if full_body {
-        Vec3::new(
-            (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
-            (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
-            rt.world_aabb.min.z + h * 0.52,
-        )
-    } else if scene.is_interior {
-        Vec3::new(
-            (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
-            (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
-            rt.world_aabb.min.z + h * 0.68,
-        )
-    } else {
-        rt.world_aabb.center()
-    };
+    let idx = scene.actors.iter().position(|a| {
+        a.name.to_ascii_lowercase().contains(&q) || a.edid.to_ascii_lowercase().contains(&q)
+    })?;
     let dist = if scene.is_interior {
-        if full_body { 165.0 } else { 118.0 }
+        if full_body { 162.0 } else { 134.0 }
     } else {
         220.0
     };
-    // Try candidate offsets around actor and pick one with clear unobstructed sightline on the floor!
-    let dirs = [
-        (rt.yaw_rad.sin(), rt.yaw_rad.cos()),
-        (0.0, -1.0),
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 1.0),
-        (0.7, -0.7),
-        (-0.7, -0.7),
-        (0.7, 0.7),
-        (-0.7, 0.7),
-    ];
-    for &(dx, dy) in &dirs {
-        let px = rt.pos.x + dx * dist;
-        let py = rt.pos.y + dy * dist;
-        let probe_z = if scene.is_interior { rt.pos.z + 32.0 } else { rt.pos.z + 120.0 };
-        let gz = scene
-            .collider
-            .ground_height_below(px, py, probe_z, 400.0)
-            .map(|(z, _)| z)
-            .or_else(|| scene.collider.terrain().sample(px, py))
-            .unwrap_or(rt.pos.z);
-        if scene.is_interior && (gz - rt.pos.z).abs() > 28.0 {
-            continue;
-        }
-        let eye = Vec3::new(px, py, gz + PLAYER_STAND_EYE);
-        let to_actor = center.sub(eye);
-        let dlen = to_actor.length();
-        let aim = to_actor.normalize_or_z();
-        let blocked = scene
-            .collider
-            .raycast_distance(eye, aim, dlen - 20.0)
-            .is_some();
-        if !blocked {
-            let yaw = aim.x.atan2(aim.y).to_degrees();
-            let pitch = aim.z.clamp(-0.9, 0.9).asin().to_degrees();
-            return Some(PlayerController::spawn_grounded(
-                Vec3::new(px, py, gz),
-                yaw,
-                pitch,
-                true,
-                true,
-                &scene.collider,
-            ));
-        }
+    if let Some(p) = find_clean_actor_spawn(scene, runtimes, idx, dist, full_body) {
+        return Some(p);
     }
+    let rt = &runtimes[idx];
+    let center = rt.world_aabb.center();
     let px = rt.pos.x;
     let py = rt.pos.y - dist;
     let eye = Vec3::new(px, py, rt.pos.z + PLAYER_STAND_EYE);
@@ -2181,6 +2366,20 @@ fn main() {
         return;
     }
 
+    if args.test_m5 {
+        if let Err(e) = m5_test::run_test_m5(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_path.as_deref(),
+        ) {
+            eprintln!("M5 verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -2198,6 +2397,7 @@ fn main() {
                 rpg.add_item(&esm, w.form_id, 1);
             }
             rpg.equipped_weapon = Some(w.form_id);
+            rpg.weapon_holstered = false;
             rpg.ammo_in_clip
                 .insert(w.form_id, (w.clip_size as u32).max(5));
         }
@@ -2221,6 +2421,12 @@ fn main() {
             process::exit(1);
         }
     };
+    // Keep weapon holstered in Doc Mitchell's clinic opening; when launching directly into
+    // Goodsprings / Saloon / Source, align quest stage and draw starter weapon automatically.
+    if !scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
+        rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+        rpg.weapon_holstered = false;
+    }
     println!(
         "Built scene '{}' ({} DC, {} tris, {} actors, {} items, {} conts, {} doors, {} lights) in {:.1} ms",
         scene.display_name,
@@ -2271,7 +2477,7 @@ fn main() {
         &vfs,
         tex_pack,
         mesh_pack,
-        equipped_weapon_model(&esm, &rpg),
+        active_viewmodel_model(&esm, &rpg),
         args.max_tex,
         args.compact_tex,
     );
@@ -2318,6 +2524,24 @@ fn main() {
                 &scene.collider,
             )
         })
+    } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") && args.walk_mode {
+        // Authentic clinic opening: stand cleanly on the floor directly facing Doc Mitchell!
+        let doc_idx = scene
+            .actors
+            .iter()
+            .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"));
+        doc_idx
+            .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
+            .unwrap_or_else(|| {
+                PlayerController::spawn_grounded(
+                    scene.default_camera.pos,
+                    scene.default_camera.yaw_deg,
+                    scene.default_camera.pitch_deg,
+                    false,
+                    args.walk_mode,
+                    &scene.collider,
+                )
+            })
     } else {
         let mut p = PlayerController::spawn_grounded(
             scene.default_camera.pos,
@@ -2358,7 +2582,7 @@ fn main() {
         let mut camera = camera_from_player(&player, &scene, 68.0);
         let look_hit = compute_look_hit(&camera, &scene, &runtimes, &rpg.picked_up_refs);
         let overlay = match args.screenshot_ui.as_deref() {
-            Some("dialogue") => {
+            Some("dialogue") | Some("intro") => {
                 let target_actor = scene
                     .actors
                     .iter()
@@ -2381,6 +2605,12 @@ fn main() {
                     AppOverlay::None
                 }
             }
+            Some("pause") => AppOverlay::Pause(PauseMenuState::default()),
+            Some("pause-controls") => AppOverlay::Pause(PauseMenuState {
+                selected: 3,
+                show_controls: true,
+                status: String::new(),
+            }),
             Some("pipboy-items") => AppOverlay::PipBoy(PipBoyState {
                 tab: PipBoyTab::Items,
                 item_cat_idx: 0,
@@ -2509,6 +2739,13 @@ fn main() {
             }
             _ => AppOverlay::None,
         };
+        let shot_hint = if matches!(overlay, AppOverlay::None)
+            && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
+        {
+            Some("[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu")
+        } else {
+            None
+        };
         let hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
@@ -2519,9 +2756,14 @@ fn main() {
                 hour,
                 60.0,
                 renderer.mem_stats.total_vram_mib(),
+                args.width,
+                true,
+                false,
                 look_hit,
                 None,
                 0.0,
+                None,
+                shot_hint,
                 None,
                 &overlay,
             ))
@@ -2644,6 +2886,27 @@ fn main() {
     let mut toast_msg: Option<(String, f64)> = None;
     let mut overlay = AppOverlay::None;
 
+    let mut show_telemetry = true;
+    let mut crouch_toggled = false;
+    let mut menu_stick = MenuStickRepeater::default();
+    let mut reload_hold_secs = 0.0f32;
+    let mut reload_hold_fired = false;
+
+    // Automatic new-game opening sequence in Doc Mitchell's clinic (0.6s warm welcome -> auto dialogue).
+    let mut intro_banner_timer = if !args.no_intro
+        && args.cam_override.is_none()
+        && args.aim_actor.is_none()
+        && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
+        && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
+    {
+        0.65f32
+    } else {
+        0.0f32
+    };
+    let mut intro_dialogue_pending = intro_banner_timer > 0.0;
+    let mut hint_strip_until = last_time + 10.0;
+    let mut hint_dismissed_by_action = false;
+
     let mut fire_cooldown = 0.0f32;
     let mut vm_anim = ViewmodelAnim::default();
     let mut reload_timer = 0.0f32;
@@ -2654,6 +2917,7 @@ fn main() {
     let mut aim_fov = 68.0f32;
     let mut anim_accum = 0.0f32;
     let mut anim_clock = 0.0f32;
+    let mut last_frame_sprinting = false;
 
     while running {
         let now = window.now_seconds();
@@ -2666,10 +2930,14 @@ fn main() {
         let mut jump_pressed = false;
         let mut toggle_walk = false;
         let mut toggle_pipboy = false;
+        let mut toggle_pause = false;
+        let mut toggle_crouch = false;
         let mut vats_pressed = false;
         let mut vats_execute = false;
         let mut fire_pressed = false;
-        let mut reload_pressed = false;
+        let mut quick_stimpak_pressed = false;
+        let mut cycle_weapon_delta = 0i32;
+        let mut objective_hint_pressed = false;
         let mut quick_save_pressed = false;
         let mut quick_load_pressed = false;
         let mut nav_up = false;
@@ -2682,10 +2950,11 @@ fn main() {
         let mut nav_tab_prev = false;
         let mut nav_tab_next = false;
         let mut tab_direct: Option<PipBoyTab> = None;
-        let mut cycle_scene_pressed = false;
 
         let modal_open = !matches!(overlay, AppOverlay::None);
         let in_vats = matches!(overlay, AppOverlay::Vats { .. });
+        let in_lockpick = matches!(overlay, AppOverlay::Lockpick(_));
+        let in_pause = matches!(overlay, AppOverlay::Pause(_));
 
         while let Some(ev) = window.poll_event() {
             match ev {
@@ -2706,10 +2975,14 @@ fn main() {
                                 }
                             }
                             SCANCODE_X if !repeat && in_vats => vats_execute = true,
-                            SCANCODE_SPACE if !repeat && !in_vats => nav_accept = true,
+                            SCANCODE_SPACE if !repeat && !in_vats && !in_lockpick => {
+                                nav_accept = true
+                            }
                             SCANCODE_V if !repeat && in_vats => nav_back = true,
                             SCANCODE_ESCAPE | SCANCODE_BACKSPACE if !repeat => nav_back = true,
-                            SCANCODE_TAB | SCANCODE_P if !repeat => toggle_pipboy = true,
+                            SCANCODE_TAB | SCANCODE_P if !repeat && !in_pause => {
+                                toggle_pipboy = true
+                            }
                             SCANCODE_R if !repeat => nav_take_all = true,
                             SCANCODE_1 if !repeat => tab_direct = Some(PipBoyTab::Stats),
                             SCANCODE_2 if !repeat => tab_direct = Some(PipBoyTab::Items),
@@ -2720,20 +2993,16 @@ fn main() {
                         }
                     } else if !repeat {
                         match scancode {
-                            SCANCODE_ESCAPE => {
-                                if mouse_captured {
-                                    mouse_captured = false;
-                                    window.set_relative_mouse(false);
-                                } else {
-                                    running = false;
-                                }
-                            }
+                            SCANCODE_ESCAPE => toggle_pause = true,
                             SCANCODE_TAB | SCANCODE_P => toggle_pipboy = true,
                             SCANCODE_V => vats_pressed = true,
                             SCANCODE_E => interact_pressed = true,
                             SCANCODE_SPACE => jump_pressed = true,
+                            SCANCODE_C | SCANCODE_LCTRL | SCANCODE_RCTRL => toggle_crouch = true,
                             SCANCODE_F => toggle_walk = true,
-                            SCANCODE_R => reload_pressed = true,
+                            SCANCODE_1 => cycle_weapon_delta = -1,
+                            SCANCODE_2 => cycle_weapon_delta = 1,
+                            SCANCODE_3 => quick_stimpak_pressed = true,
                             SCANCODE_F5 => quick_save_pressed = true,
                             SCANCODE_F9 => quick_load_pressed = true,
                             SCANCODE_H => show_hud = !show_hud,
@@ -2778,7 +3047,7 @@ fn main() {
                 }
                 SdlEvent::ControllerButtonDown { button } => {
                     let b = button as i32;
-                    // Select + Start quits immediately on handhelds
+                    // Select + Start held together ALWAYS quits immediately on handhelds!
                     if window.controller_button(CONTROLLER_BUTTON_BACK)
                         && window.controller_button(CONTROLLER_BUTTON_START)
                     {
@@ -2800,21 +3069,40 @@ fn main() {
                             }
                             CONTROLLER_BUTTON_LEFTSHOULDER => nav_tab_prev = true,
                             CONTROLLER_BUTTON_RIGHTSHOULDER => nav_tab_next = true,
-                            CONTROLLER_BUTTON_START => toggle_pipboy = true,
+                            CONTROLLER_BUTTON_START => {
+                                if in_pause {
+                                    nav_back = true;
+                                } else {
+                                    toggle_pause = true;
+                                }
+                            }
                             _ => {}
                         }
                     } else {
+                        // Authentic Xbox 360 / Handheld Fallout: New Vegas controls!
                         match b {
                             CONTROLLER_BUTTON_A => interact_pressed = true,
-                            CONTROLLER_BUTTON_X => jump_pressed = true,
-                            CONTROLLER_BUTTON_Y => cycle_scene_pressed = true,
-                            CONTROLLER_BUTTON_START => toggle_pipboy = true,
-                            CONTROLLER_BUTTON_LEFTSTICK => toggle_walk = true,
+                            CONTROLLER_BUTTON_B => toggle_pipboy = true,
+                            CONTROLLER_BUTTON_Y => jump_pressed = true,
                             CONTROLLER_BUTTON_RIGHTSHOULDER if player.walk_mode => {
-                                fire_pressed = true
-                            }
-                            CONTROLLER_BUTTON_LEFTSHOULDER if player.walk_mode => {
                                 vats_pressed = true
+                            }
+                            CONTROLLER_BUTTON_LEFTSTICK => toggle_crouch = true,
+                            CONTROLLER_BUTTON_DPAD_UP => quick_stimpak_pressed = true,
+                            CONTROLLER_BUTTON_DPAD_LEFT => cycle_weapon_delta = -1,
+                            CONTROLLER_BUTTON_DPAD_RIGHT => cycle_weapon_delta = 1,
+                            CONTROLLER_BUTTON_DPAD_DOWN => objective_hint_pressed = true,
+                            CONTROLLER_BUTTON_START => toggle_pause = true,
+                            CONTROLLER_BUTTON_BACK => {
+                                show_telemetry = !show_telemetry;
+                                toast_msg = Some((
+                                    if show_telemetry {
+                                        "Telemetry Bar: ON".into()
+                                    } else {
+                                        "Telemetry Bar: OFF".into()
+                                    },
+                                    now + 1.8,
+                                ));
                             }
                             _ => {}
                         }
@@ -2831,6 +3119,50 @@ fn main() {
             break;
         }
 
+        // Left Stick menu navigation with deadzone + repeat debounce (disabled in Lockpick where
+        // Left Stick rotates the bobby pin continuously).
+        if modal_open && !in_lockpick {
+            let lx = window.controller_axis(CONTROLLER_AXIS_LEFTX);
+            let ly = window.controller_axis(CONTROLLER_AXIS_LEFTY);
+            let (su, sd, sl, sr) = menu_stick.update(dt, lx, ly);
+            nav_up |= su;
+            nav_down |= sd;
+            nav_left |= sl;
+            nav_right |= sr;
+        } else {
+            menu_stick.reset();
+        }
+
+        // Automatic new-game intro fade -> open Doc Mitchell's authentic opening dialogue!
+        if intro_banner_timer > 0.0 {
+            intro_banner_timer = (intro_banner_timer - dt).max(0.0);
+        }
+        if intro_dialogue_pending && intro_banner_timer <= 0.0 {
+            intro_dialogue_pending = false;
+            if matches!(overlay, AppOverlay::None) {
+                if let Some(doc_actor) = scene
+                    .actors
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+                {
+                    let sess = DialogueSession::start(
+                        &esm,
+                        &rpg,
+                        doc_actor.base_id,
+                        &doc_actor.name,
+                        doc_actor.race_id,
+                        doc_actor.is_creature,
+                        scene.cell_form_id,
+                    )
+                    .with_speaker_ref(doc_actor.form_id);
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Dialogue(sess);
+                }
+            }
+        }
+
         // Analog R2 trigger edge for firing (or executing V.A.T.S. burst)
         let r2_now = window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35;
         if r2_now && !prev_r2_pressed {
@@ -2842,7 +3174,7 @@ fn main() {
         }
         prev_r2_pressed = r2_now;
 
-        // Open V.A.T.S. (`V` / Handheld `L1` in Walk mode)
+        // Open V.A.T.S. (`V` / Handheld `R1` in Walk mode)
         if !modal_open && vats_pressed {
             let cam = camera_from_player(&player, &scene, aim_fov);
             if let Some(vats) = VatsSession::try_open(
@@ -2853,9 +3185,20 @@ fn main() {
                 &runtimes,
                 &rpg,
             ) {
+                if rpg.draw_weapon() {
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
                 saved_capture_before_modal = mouse_captured;
                 mouse_captured = false;
                 window.set_relative_mouse(false);
+                hint_dismissed_by_action = true;
                 overlay = AppOverlay::Vats {
                     session: vats,
                     status: String::new(),
@@ -2865,7 +3208,27 @@ fn main() {
             }
         }
 
-        // Toggle Pip-Boy 3000
+        // Toggle Pause Menu (`Start` / `Esc`)
+        if toggle_pause {
+            match overlay {
+                AppOverlay::Pause(_) => {
+                    overlay = AppOverlay::None;
+                    if saved_capture_before_modal {
+                        mouse_captured = true;
+                        window.set_relative_mouse(true);
+                    }
+                }
+                _ => {
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    hint_dismissed_by_action = true;
+                    overlay = AppOverlay::Pause(PauseMenuState::default());
+                }
+            }
+        }
+
+        // Toggle Pip-Boy 3000 (`B` / `Tab` / `P`)
         if toggle_pipboy {
             match overlay {
                 AppOverlay::PipBoy(_) => {
@@ -2879,6 +3242,7 @@ fn main() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
+                    hint_dismissed_by_action = true;
                     overlay = AppOverlay::PipBoy(PipBoyState::default());
                 }
             }
@@ -2902,83 +3266,18 @@ fn main() {
             }
         }
 
-        // Handle Quick Load (F9)
-        let mut pending_fast_travel: Option<(String, String, String)> = None;
-        if quick_load_pressed {
-            match SaveData::read_from_file(&save_path) {
-                Ok(sd) => {
-                    let (dw, dh) = window.drawable_size();
-                    renderer.render_loading_screen(dw, dh, &format!("Loading {}...", sd.cell_spec));
-                    window.swap();
-                    let next_target = CellTarget::parse(&sd.cell_spec);
-                    match load_scene_and_streamer(
-                        packed.as_ref(),
-                        &vfs,
-                        &esm,
-                        &sd.world_edid,
-                        &next_target,
-                        args.radius,
-                        &mut nif_cache,
-                    ) {
-                        Ok((next_scene, next_streamer)) => {
-                            scene = next_scene;
-                            world_streamer = next_streamer;
-                            actor_skin_bufs.clear();
-                            renderer.upload_scene(
-                                &scene,
-                                &vfs,
-                                tex_pack,
-                                args.max_tex,
-                                args.compact_tex,
-                            );
-                            rpg = sd.into_rpg_state(&esm);
-                            renderer.set_viewmodel_weapon(
-                                &vfs,
-                                tex_pack,
-                                mesh_pack,
-                                equipped_weapon_model(&esm, &rpg),
-                                args.max_tex,
-                                args.compact_tex,
-                            );
-                            runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
-                            apply_kf_animations(
-                                &scene,
-                                &mut runtimes,
-                                &mut anim_lib,
-                                &vfs,
-                                &renderer,
-                                &mut actor_skin_bufs,
-                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
-                                anim_clock,
-                                true,
-                            );
-                            player = PlayerController::spawn_grounded(
-                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
-                                sd.yaw_deg,
-                                sd.pitch_deg,
-                                true,
-                                sd.walk_mode,
-                                &scene.collider,
-                            );
-                            hour = sd.hour;
-                            current_cell = sd.cell_spec;
-                            overlay = AppOverlay::None;
-                            toast_msg = Some(("Quick Loaded".into(), now + 2.5));
-                        }
-                        Err(e) => toast_msg = Some((format!("Load Failed: {e}"), now + 3.0)),
-                    }
-                }
-                Err(_) => toast_msg = Some(("No Save Found".into(), now + 2.2)),
-            }
-        }
-
         // Process active modal overlay controls
+        let mut pending_quick_load = quick_load_pressed;
+        let mut pending_fast_travel: Option<(String, String, String)> = None;
         let mut close_overlay = false;
+        let mut finished_dialogue_speaker: Option<(u32, String)> = None;
         let mut next_overlay_override: Option<AppOverlay> = None;
         let mut pending_unlock_door: Option<usize> = None;
         match &mut overlay {
             AppOverlay::Dialogue(sess) => {
                 if nav_back {
+                    finished_dialogue_speaker =
+                        Some((sess.speaker_base_id, sess.speaker_name.clone()));
                     close_overlay = true;
                 } else if nav_up && !sess.choices.is_empty() {
                     sess.selected = if sess.selected == 0 {
@@ -2994,7 +3293,7 @@ fn main() {
                         audio.play_vfs_wav(&vfs, sfx, 0.78);
                     }
                     if let Some(msg) = outcome.script_report.messages.last() {
-                        toast_msg = Some((msg.clone(), now + 2.8));
+                        toast_msg = Some((msg.clone(), now + 3.2));
                     } else if outcome.script_report.xp_awarded > 0 {
                         toast_msg = Some((
                             format!("+{} XP", outcome.script_report.xp_awarded),
@@ -3014,6 +3313,8 @@ fn main() {
                             status: String::new(),
                         });
                     } else if outcome.closed {
+                        finished_dialogue_speaker =
+                            Some((sess.speaker_base_id, sess.speaker_name.clone()));
                         close_overlay = true;
                     }
                 }
@@ -3074,7 +3375,7 @@ fn main() {
                                                 &vfs,
                                                 tex_pack,
                                                 mesh_pack,
-                                                equipped_weapon_model(&esm, &rpg),
+                                                active_viewmodel_model(&esm, &rpg),
                                                 args.max_tex,
                                                 args.compact_tex,
                                             );
@@ -3459,6 +3760,71 @@ fn main() {
                     }
                 }
             }
+            AppOverlay::Pause(pm) => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    if nav_up {
+                        pm.move_selection(-1);
+                        pm.status.clear();
+                    }
+                    if nav_down {
+                        pm.move_selection(1);
+                        pm.status.clear();
+                    }
+                    if nav_left || nav_right {
+                        if pm.current_action() == PauseAction::Controls {
+                            pm.show_controls = !pm.show_controls;
+                        }
+                    }
+                    if nav_accept {
+                        match pm.current_action() {
+                            PauseAction::Resume => close_overlay = true,
+                            PauseAction::QuickSave => {
+                                let sd = SaveData::from_runtime(
+                                    &current_cell,
+                                    &args.world,
+                                    player.foot_pos.to_array(),
+                                    player.yaw_deg,
+                                    player.pitch_deg,
+                                    player.walk_mode,
+                                    hour,
+                                    &rpg,
+                                );
+                                match sd.write_to_file(&save_path) {
+                                    Ok(()) => {
+                                        pm.status = "Saved to save0.json".to_string();
+                                        toast_msg = Some(("Quick Saved".into(), now + 2.2));
+                                    }
+                                    Err(e) => {
+                                        pm.status = format!("Save Failed: {e}");
+                                        toast_msg = Some((pm.status.clone(), now + 3.0));
+                                    }
+                                }
+                            }
+                            PauseAction::QuickLoad => {
+                                pending_quick_load = true;
+                            }
+                            PauseAction::Controls => {
+                                pm.show_controls = !pm.show_controls;
+                            }
+                            PauseAction::ToggleFreeFly => {
+                                player.toggle_walk_mode(&scene.collider);
+                                crouch_toggled = false;
+                                pm.status = if player.walk_mode {
+                                    "Mode: WALK".to_string()
+                                } else {
+                                    "Mode: FREE-FLY".to_string()
+                                };
+                                toast_msg = Some((pm.status.clone(), now + 2.0));
+                            }
+                            PauseAction::Quit => {
+                                running = false;
+                            }
+                        }
+                    }
+                }
+            }
             AppOverlay::None => {}
         }
 
@@ -3466,9 +3832,91 @@ fn main() {
             overlay = next_ov;
         } else if close_overlay {
             overlay = AppOverlay::None;
+            if let Some((base_id, spk_name)) = finished_dialogue_speaker {
+                if let Some(qt) = rpg.on_talked_to_npc(base_id, &spk_name) {
+                    toast_msg = Some((qt, now + 3.4));
+                }
+            }
             if saved_capture_before_modal {
                 mouse_captured = true;
                 window.set_relative_mouse(true);
+            }
+        }
+
+        // Handle Quick Load (F9 or Pause -> QUICK LOAD)
+        if pending_quick_load {
+            match SaveData::read_from_file(&save_path) {
+                Ok(sd) => {
+                    let (dw, dh) = window.drawable_size();
+                    renderer.render_loading_screen(dw, dh, &format!("Loading {}...", sd.cell_spec));
+                    window.swap();
+                    let next_target = CellTarget::parse(&sd.cell_spec);
+                    match load_scene_and_streamer(
+                        packed.as_ref(),
+                        &vfs,
+                        &esm,
+                        &sd.world_edid,
+                        &next_target,
+                        args.radius,
+                        &mut nif_cache,
+                    ) {
+                        Ok((next_scene, next_streamer)) => {
+                            scene = next_scene;
+                            world_streamer = next_streamer;
+                            actor_skin_bufs.clear();
+                            renderer.upload_scene(
+                                &scene,
+                                &vfs,
+                                tex_pack,
+                                args.max_tex,
+                                args.compact_tex,
+                            );
+                            rpg = sd.into_rpg_state(&esm);
+                            renderer.set_viewmodel_weapon(
+                                &vfs,
+                                tex_pack,
+                                mesh_pack,
+                                active_viewmodel_model(&esm, &rpg),
+                                args.max_tex,
+                                args.compact_tex,
+                            );
+                            runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                            apply_kf_animations(
+                                &scene,
+                                &mut runtimes,
+                                &mut anim_lib,
+                                &vfs,
+                                &renderer,
+                                &mut actor_skin_bufs,
+                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
+                                anim_clock,
+                                true,
+                            );
+                            player = PlayerController::spawn_grounded(
+                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
+                                sd.yaw_deg,
+                                sd.pitch_deg,
+                                true,
+                                sd.walk_mode,
+                                &scene.collider,
+                            );
+                            hour = sd.hour;
+                            current_cell = sd.cell_spec;
+                            crouch_toggled = false;
+                            intro_banner_timer = 0.0;
+                            intro_dialogue_pending = false;
+                            overlay = AppOverlay::None;
+                            toast_msg = Some(("Quick Loaded".into(), now + 2.5));
+                        }
+                        Err(e) => toast_msg = Some((format!("Load Failed: {e}"), now + 3.0)),
+                    }
+                }
+                Err(_) => {
+                    if let AppOverlay::Pause(pm) = &mut overlay {
+                        pm.status = "No Save Found".to_string();
+                    }
+                    toast_msg = Some(("No Save Found".into(), now + 2.2));
+                }
             }
         }
 
@@ -3542,7 +3990,7 @@ fn main() {
                         &vfs,
                         tex_pack,
                         mesh_pack,
-                        equipped_weapon_model(&esm, &rpg),
+                        active_viewmodel_model(&esm, &rpg),
                         args.max_tex,
                         args.compact_tex,
                     );
@@ -3617,23 +4065,148 @@ fn main() {
             } else {
                 vm_anim.reload_dip = 0.0;
             }
-            // Regenerate AP smoothly
-            rpg.ap = (rpg.ap + dt * 8.0).min(rpg.max_ap);
+            // Regenerate AP smoothly when not sprinting
+            if !last_frame_sprinting {
+                rpg.ap = (rpg.ap + dt * 8.0).min(rpg.max_ap);
+            }
 
-            // Reload weapon
-            if reload_pressed && reload_timer <= 0.0 {
-                let loaded = rpg.reload_equipped(&esm);
-                if loaded > 0 {
-                    reload_timer = 0.75;
-                    if let Some(sfx) = reload_wav.as_deref() {
-                        audio.play_vfs_wav(&vfs, sfx, 0.75);
+            // Quick-Use Stimpak (D-Pad Up / Keyboard 3)
+            if quick_stimpak_pressed {
+                match rpg.quick_use_stimpak(&esm) {
+                    StimpakOutcome::Healed { amount, remaining } => {
+                        if let Some(sfx) = heal_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.72);
+                        }
+                        toast_msg = Some((
+                            format!("Used Stimpak (+{:.0} HP, {} left)", amount, remaining),
+                            now + 2.2,
+                        ));
                     }
-                    toast_msg = Some((format!("Reloaded +{loaded}"), now + 1.5));
+                    StimpakOutcome::AlreadyFull => {
+                        toast_msg = Some(("Health already full".into(), now + 1.6));
+                    }
+                    StimpakOutcome::NoneLeft => {
+                        toast_msg = Some(("No Stimpaks left".into(), now + 1.8));
+                    }
                 }
             }
 
-            // Fire weapon / hitscan combat
+            // Quick-Cycle Equipped Weapon (D-Pad Left / Right, Keyboard 1 / 2)
+            if cycle_weapon_delta != 0 {
+                let (_, wname) = rpg.cycle_weapon(&esm, cycle_weapon_delta);
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    active_viewmodel_model(&esm, &rpg),
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                if let Some(sfx) = reload_wav.as_deref() {
+                    audio.play_vfs_wav(&vfs, sfx, 0.55);
+                }
+                toast_msg = Some((format!("Equipped: {wname}"), now + 1.8));
+            }
+
+            // Show active Quest Objective & Controls Hint (D-Pad Down)
+            if objective_hint_pressed {
+                let wp = rpg.resolve_quest_waypoint(
+                    player.foot_pos,
+                    player.yaw_deg,
+                    &scene,
+                    &runtimes,
+                );
+                hint_dismissed_by_action = false;
+                hint_strip_until = now + 6.5;
+                toast_msg = Some((
+                    format!("{}  |  [Start] Controls", wp.format_banner()),
+                    now + 3.2,
+                ));
+            }
+
+            // Reload / Holster / Draw (`X` / `R`: tap = reload or draw/holster; hold ~0.45s = holster/draw)
+            let reload_down =
+                window.controller_button(CONTROLLER_BUTTON_X) || window.key_down(SCANCODE_R);
+            if reload_down {
+                reload_hold_secs += dt;
+                if !reload_hold_fired && reload_hold_secs >= 0.45 {
+                    reload_hold_fired = true;
+                    let (holstered, wname) = rpg.toggle_holster(&esm);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                    if let Some(sfx) = reload_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.55);
+                    }
+                    let msg = match (holstered, wname) {
+                        (true, Some(n)) => format!("Holstered {n}"),
+                        (false, Some(n)) => format!("Drew {n}"),
+                        _ => "Unarmed".to_string(),
+                    };
+                    toast_msg = Some((msg, now + 1.6));
+                }
+            } else if reload_hold_secs > 0.0 {
+                if !reload_hold_fired && reload_timer <= 0.0 {
+                    if rpg.weapon_holstered && rpg.equipped_weapon.is_some() {
+                        rpg.draw_weapon();
+                        renderer.set_viewmodel_weapon(
+                            &vfs,
+                            tex_pack,
+                            mesh_pack,
+                            active_viewmodel_model(&esm, &rpg),
+                            args.max_tex,
+                            args.compact_tex,
+                        );
+                        if let Some(sfx) = reload_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.55);
+                        }
+                        let wname = rpg
+                            .equipped_weapon
+                            .map(|id| esm.item_display_name(id))
+                            .unwrap_or_else(|| "Weapon".into());
+                        toast_msg = Some((format!("Drew {wname}"), now + 1.6));
+                    } else {
+                        let loaded = rpg.reload_equipped(&esm);
+                        if loaded > 0 {
+                            reload_timer = 0.75;
+                            if let Some(sfx) = reload_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.75);
+                            }
+                            toast_msg = Some((format!("Reloaded +{loaded}"), now + 1.5));
+                        } else if rpg.holster_weapon() {
+                            renderer.set_viewmodel_weapon(
+                                &vfs,
+                                tex_pack,
+                                mesh_pack,
+                                None,
+                                args.max_tex,
+                                args.compact_tex,
+                            );
+                            toast_msg = Some(("Weapon Holstered".into(), now + 1.6));
+                        }
+                    }
+                }
+                reload_hold_secs = 0.0;
+                reload_hold_fired = false;
+            }
+
+            // Fire weapon / hitscan combat (`R2` / Left Click — auto-draws if holstered!)
             if fire_pressed && fire_cooldown <= 0.0 && reload_timer <= 0.0 {
+                if rpg.draw_weapon() {
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
                 let (base_dmg, cooldown, max_range, is_melee) = rpg
                     .equipped_weapon
                     .and_then(|wid| esm.weapons.get(&wid))
@@ -3897,9 +4470,6 @@ fn main() {
                             });
                         } else if !rt.hostile {
                             let actor = &scene.actors[index];
-                            if let Some(qt) = rpg.on_talked_to_npc(actor.base_id, &actor.name) {
-                                toast_msg = Some((qt, now + 3.0));
-                            }
                             let sess = DialogueSession::start(
                                 &esm,
                                 &rpg,
@@ -3913,61 +4483,11 @@ fn main() {
                             saved_capture_before_modal = mouse_captured;
                             mouse_captured = false;
                             window.set_relative_mouse(false);
+                            hint_dismissed_by_action = true;
                             overlay = AppOverlay::Dialogue(sess);
                         }
                     }
                     _ => {}
-                }
-            }
-
-            // Quick cycle scene (Gamepad Y)
-            if cycle_scene_pressed {
-                let next_cell = if current_cell.eq_ignore_ascii_case("GSDocMitchellHouse") {
-                    "GSProspectorSaloonInterior"
-                } else if current_cell.eq_ignore_ascii_case("GSProspectorSaloonInterior") {
-                    "Goodsprings"
-                } else {
-                    "GSDocMitchellHouse"
-                };
-                let (dw, dh) = window.drawable_size();
-                renderer.render_loading_screen(dw, dh, &format!("Loading {next_cell}..."));
-                window.swap();
-                if let Ok((next_scene, next_streamer)) = load_scene_and_streamer(
-                    packed.as_ref(),
-                    &vfs,
-                    &esm,
-                    &args.world,
-                    &CellTarget::parse(next_cell),
-                    args.radius,
-                    &mut nif_cache,
-                ) {
-                    scene = next_scene;
-                    world_streamer = next_streamer;
-                    actor_skin_bufs.clear();
-                    current_cell = next_cell.to_string();
-                    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
-                    runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
-                    let keep_walk = player.walk_mode;
-                    player = PlayerController::spawn_grounded(
-                        scene.default_camera.pos,
-                        scene.default_camera.yaw_deg,
-                        scene.default_camera.pitch_deg,
-                        false,
-                        keep_walk,
-                        &scene.collider,
-                    );
-                    apply_kf_animations(
-                        &scene,
-                        &mut runtimes,
-                        &mut anim_lib,
-                        &vfs,
-                        &renderer,
-                        &mut actor_skin_bufs,
-                        player.eye_pos(),
-                        anim_clock,
-                        true,
-                    );
-                    toast_msg = Some((format!("Loaded {}", scene.display_name), now + 2.2));
                 }
             }
 
@@ -3996,6 +4516,7 @@ fn main() {
             }
             if !player.walk_mode {
                 if window.key_down(SCANCODE_SPACE)
+                    || window.controller_button(CONTROLLER_BUTTON_Y)
                     || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
                 {
                     fly_v += 1.0;
@@ -4013,6 +4534,9 @@ fn main() {
             strafe_in += window.controller_axis(CONTROLLER_AXIS_LEFTX);
 
             let moving_mag = (fwd_in * fwd_in + strafe_in * strafe_in).sqrt().min(1.0);
+            if moving_mag > 0.35 && player.distance_walked > 80.0 {
+                hint_dismissed_by_action = true;
+            }
             if player.walk_mode && player.grounded && moving_mag > 0.1 {
                 vm_anim.bob_phase += dt * 7.5 * moving_mag;
                 vm_anim.bob_amount += (moving_mag - vm_anim.bob_amount) * (dt * 8.0).min(1.0);
@@ -4020,11 +4544,21 @@ fn main() {
                 vm_anim.bob_amount *= (1.0 - dt * 8.0).max(0.0);
             }
 
-            let crouch = window.key_down(SCANCODE_C)
-                || window.key_down(SCANCODE_LCTRL)
-                || window.key_down(SCANCODE_RCTRL)
-                || window.controller_button(CONTROLLER_BUTTON_B);
-            let sprint = window.key_down(SCANCODE_LSHIFT) || window.key_down(SCANCODE_RSHIFT);
+            if toggle_crouch && player.walk_mode {
+                crouch_toggled = !crouch_toggled;
+            }
+            let sprint_held = window.key_down(SCANCODE_LSHIFT)
+                || window.key_down(SCANCODE_RSHIFT)
+                || (player.walk_mode && window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER));
+            if sprint_held && moving_mag > 0.15 {
+                crouch_toggled = false;
+            }
+            let sprinting_active =
+                sprint_held && moving_mag > 0.15 && (!player.walk_mode || rpg.ap > 1.0);
+            if sprinting_active && player.walk_mode {
+                rpg.ap = (rpg.ap - dt * 11.0).max(0.0);
+            }
+            last_frame_sprinting = sprinting_active && player.walk_mode;
 
             let step_sfx = player.step(
                 dt,
@@ -4032,8 +4566,8 @@ fn main() {
                     forward: fwd_in,
                     strafe: strafe_in,
                     fly_vertical: fly_v,
-                    sprint,
-                    crouch,
+                    sprint: sprinting_active,
+                    crouch: crouch_toggled,
                     jump_pressed,
                 },
                 scene.is_interior,
@@ -4185,9 +4719,13 @@ fn main() {
                     }
                 }
             }
+        } else {
+            reload_hold_secs = 0.0;
+            reload_hold_fired = false;
+            last_frame_sprinting = false;
         }
 
-        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in Pip-Boy/Barter/Lockpick)
+        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in Pip-Boy/Barter/Lockpick/Pause)
         let anim_rate = match overlay {
             AppOverlay::None => 1.0,
             AppOverlay::Dialogue(_) => 1.0,
@@ -4235,6 +4773,21 @@ fn main() {
                 None
             }
         });
+        let (dw, dh) = window.drawable_size();
+        let active_hint = if !hint_dismissed_by_action && now < hint_strip_until {
+            Some("[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu")
+        } else {
+            None
+        };
+        let active_intro_banner = if intro_banner_timer > 0.0 {
+            Some((
+                "AIN'T THAT A KICK IN THE HEAD".to_string(),
+                "Goodsprings - Doc Mitchell's House".to_string(),
+                (intro_banner_timer / 0.65).clamp(0.0, 1.0),
+            ))
+        } else {
+            None
+        };
         let hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
@@ -4245,10 +4798,15 @@ fn main() {
                 hour,
                 current_fps,
                 renderer.mem_stats.total_vram_mib(),
+                dw,
+                show_telemetry,
+                last_frame_sprinting,
                 look_hit,
                 active_hitmarker,
                 damage_flash,
                 active_toast,
+                active_hint,
+                active_intro_banner,
                 &overlay,
             ))
         } else {
@@ -4267,7 +4825,6 @@ fn main() {
             hud: hud_state.as_ref(),
         };
 
-        let (dw, dh) = window.drawable_size();
         let fstats = renderer.render(&camera, dw, dh, &params);
         window.swap();
 
@@ -4296,4 +4853,26 @@ fn main() {
     }
 
     audio.shutdown(&window);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_stick_repeater_debounces_and_auto_repeats_cleanly() {
+        let mut rep = MenuStickRepeater::default();
+        // Inside deadzone -> no pulses
+        assert_eq!(rep.update(0.016, 0.2, -0.3), (false, false, false, false));
+        // Push up past threshold -> immediate single pulse
+        assert_eq!(rep.update(0.016, 0.0, -0.8), (true, false, false, false));
+        // Holding right after edge -> suppressed during initial delay
+        assert_eq!(rep.update(0.10, 0.0, -0.8), (false, false, false, false));
+        // Past initial delay (0.34s) -> repeat pulse fires
+        assert_eq!(rep.update(0.26, 0.0, -0.8), (true, false, false, false));
+        // Release below hysteresis -> resets
+        assert_eq!(rep.update(0.016, 0.0, -0.1), (false, false, false, false));
+        // Push right -> immediate single right pulse
+        assert_eq!(rep.update(0.016, 0.9, 0.0), (false, false, false, true));
+    }
 }

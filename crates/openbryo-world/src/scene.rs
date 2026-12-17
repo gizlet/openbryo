@@ -212,9 +212,9 @@ pub struct DoorInstance {
 impl DoorInstance {
     pub fn prompt_text(&self) -> String {
         if self.dest_cell_name.is_empty() {
-            format!("[E] Open {}", self.name)
+            format!("[A/E] Open {}", self.name)
         } else {
-            format!("[E] Open {} -> {}", self.name, self.dest_cell_name)
+            format!("[A/E] Open {} -> {}", self.name, self.dest_cell_name)
         }
     }
 
@@ -222,7 +222,7 @@ impl DoorInstance {
         if !unlocked {
             if let Some(lock) = self.lock {
                 if lock.is_locked() {
-                    return format!("[E] Unlock {} [{}]", self.name, lock.difficulty_label());
+                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
                 }
             }
         }
@@ -235,11 +235,11 @@ impl ContainerInstance {
         if !unlocked {
             if let Some(lock) = self.lock {
                 if lock.is_locked() {
-                    return format!("[E] Unlock {} [{}]", self.name, lock.difficulty_label());
+                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
                 }
             }
         }
-        format!("[E] Search {}", self.name)
+        format!("[A/E] Search {}", self.name)
     }
 }
 
