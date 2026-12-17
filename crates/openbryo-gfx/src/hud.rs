@@ -247,24 +247,170 @@ pub struct CompassState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseAction {
     Resume,
+    SaveGame,
+    LoadGame,
     QuickSave,
-    QuickLoad,
+    Settings,
     Controls,
     ToggleFreeFly,
     LevelUp,
+    MainMenu,
     Quit,
 }
 
 impl PauseAction {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Resume,
+        Self::SaveGame,
+        Self::LoadGame,
         Self::QuickSave,
-        Self::QuickLoad,
+        Self::Settings,
         Self::Controls,
         Self::ToggleFreeFly,
         Self::LevelUp,
+        Self::MainMenu,
         Self::Quit,
     ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainMenuAction {
+    Continue,
+    NewGame,
+    LoadGame,
+    Settings,
+    Quit,
+}
+
+#[derive(Clone, Debug)]
+pub struct MainMenuUiState {
+    pub items: Vec<MainMenuAction>,
+    pub selected: usize,
+    pub latest_save: Option<SaveSlotUiRow>,
+    pub status_line: String,
+}
+
+impl MainMenuUiState {
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as i32;
+        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn current_action(&self) -> MainMenuAction {
+        self.items
+            .get(self.selected)
+            .copied()
+            .unwrap_or(MainMenuAction::NewGame)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IntroCinematicUiState {
+    pub slide_idx: usize,
+    pub slide_count: usize,
+    pub title: String,
+    pub body: String,
+    pub slide_progress: f32,
+    pub fade_alpha: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadingUiState {
+    pub destination: String,
+    pub tip: String,
+    pub lore_tag: String,
+    pub progress: f32,
+    pub spinner_phase: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveLoadMode {
+    Save,
+    Load,
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveSlotUiRow {
+    pub slot_label: String,
+    pub occupied: bool,
+    pub writable: bool,
+    pub location_name: String,
+    pub quest_title: String,
+    pub level: u32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub caps: u32,
+    pub play_time_str: String,
+    pub timestamp_str: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveLoadUiState {
+    pub mode: SaveLoadMode,
+    pub slots: Vec<SaveSlotUiRow>,
+    pub selected: usize,
+    pub confirm_delete: bool,
+    pub status_line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsRow {
+    Language,
+    MasterVolume,
+    MusicVolume,
+    LookSensitivity,
+    RenderScale,
+    ControlsGuide,
+}
+
+impl SettingsRow {
+    pub const ALL: [Self; 6] = [
+        Self::Language,
+        Self::MasterVolume,
+        Self::MusicVolume,
+        Self::LookSensitivity,
+        Self::RenderScale,
+        Self::ControlsGuide,
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsUiState {
+    pub selected: usize,
+    pub master_volume: u8,
+    pub music_volume: u8,
+    pub look_sensitivity: f32,
+    pub render_scale: f32,
+    pub show_controls: bool,
+    pub status_line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathAction {
+    LoadLatest,
+    LoadMenu,
+    RespawnClinic,
+    MainMenu,
+}
+
+impl DeathAction {
+    pub const ALL: [Self; 4] = [
+        Self::LoadLatest,
+        Self::LoadMenu,
+        Self::RespawnClinic,
+        Self::MainMenu,
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub struct DeathUiState {
+    pub selected: usize,
+    pub has_any_save: bool,
+    pub latest_save_hint: Option<String>,
+    pub location: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -304,6 +450,8 @@ pub struct PauseUiState {
 pub enum UiOverlay {
     #[default]
     None,
+    MainMenu(MainMenuUiState),
+    IntroCinematic(IntroCinematicUiState),
     Dialogue(DialogueUiState),
     CharGen(CharGenUiState),
     LevelUp(LevelUpUiState),
@@ -313,7 +461,10 @@ pub enum UiOverlay {
     Barter(BarterUiState),
     Lockpick(LockpickUiState),
     Pause(PauseUiState),
-    Loading(String),
+    SaveLoad(SaveLoadUiState),
+    Settings(SettingsUiState),
+    Death(DeathUiState),
+    Loading(LoadingUiState),
 }
 
 #[derive(Clone, Debug)]
@@ -623,10 +774,20 @@ impl HudRenderer {
         let verts = {
             let mut cv = HudCanvas::new(&mut self.font);
 
-            if let UiOverlay::Loading(msg) = &state.overlay {
-                draw_loading_overlay(&mut cv, w, h, s, msg);
-                cv.verts
-            } else {
+            match &state.overlay {
+                UiOverlay::Loading(loading) => {
+                    draw_loading_overlay(&mut cv, w, h, s, lang, loading);
+                    cv.verts
+                }
+                UiOverlay::MainMenu(mm) => {
+                    draw_main_menu_overlay(&mut cv, w, h, s, lang, mm);
+                    cv.verts
+                }
+                UiOverlay::IntroCinematic(intro) => {
+                    draw_intro_cinematic_overlay(&mut cv, w, h, s, lang, intro);
+                    cv.verts
+                }
+                _ => {
                 // Red damage vignette flash along viewport edges
                 if state.damage_flash > 0.01 {
                     let a = (state.damage_flash.clamp(0.0, 1.0) * 145.0) as u8;
@@ -652,6 +813,9 @@ impl HudRenderer {
                             | UiOverlay::CharGen(_)
                             | UiOverlay::LevelUp(_)
                             | UiOverlay::Dialogue(_)
+                            | UiOverlay::SaveLoad(_)
+                            | UiOverlay::Settings(_)
+                            | UiOverlay::Death(_)
                     )
                 {
                     let pad_x = 8.0 * s;
@@ -700,12 +864,17 @@ impl HudRenderer {
                     draw_ingame_hud(&mut cv, w, h, s, state, top_clear_y);
                 }
 
-                // 4. Notification toast (suppressed behind CharGen/LevelUp/Dialogue to keep framing clean)
+                // 4. Notification toast (suppressed behind full-frame modals to keep framing clean)
                 if let Some(toast) = state.toast.as_deref() {
                     if !toast.is_empty()
                         && !matches!(
                             state.overlay,
-                            UiOverlay::CharGen(_) | UiOverlay::LevelUp(_) | UiOverlay::Dialogue(_)
+                            UiOverlay::CharGen(_)
+                                | UiOverlay::LevelUp(_)
+                                | UiOverlay::Dialogue(_)
+                                | UiOverlay::SaveLoad(_)
+                                | UiOverlay::Settings(_)
+                                | UiOverlay::Death(_)
                         )
                     {
                         let pad_x = 8.0 * s;
@@ -732,7 +901,10 @@ impl HudRenderer {
 
                 // 5. Modal overlays
                 match &state.overlay {
-                    UiOverlay::None | UiOverlay::Loading(_) => {}
+                    UiOverlay::None
+                    | UiOverlay::Loading(_)
+                    | UiOverlay::MainMenu(_)
+                    | UiOverlay::IntroCinematic(_) => {}
                     UiOverlay::Dialogue(dlg) => draw_dialogue_overlay(&mut cv, w, h, s, lang, dlg),
                     UiOverlay::CharGen(cg) => draw_chargen_overlay(&mut cv, w, h, s, lang, cg),
                     UiOverlay::LevelUp(lu) => draw_levelup_overlay(&mut cv, w, h, s, lang, lu),
@@ -742,9 +914,13 @@ impl HudRenderer {
                     UiOverlay::Barter(barter) => draw_barter_overlay(&mut cv, w, h, s, lang, barter),
                     UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut cv, w, h, s, lang, lp),
                     UiOverlay::Pause(pause) => draw_pause_overlay(&mut cv, w, h, s, lang, pause),
+                    UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
+                    UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
+                    UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
                 }
 
                 cv.verts
+                }
             }
         };
 
@@ -2488,9 +2664,9 @@ fn draw_pause_overlay(
     let line_h = cv.line_h(s);
 
     let (pw, ph) = if pause.show_controls {
-        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(372.0 * s))
+        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(410.0 * s))
     } else {
-        ((w - 32.0 * s).min(360.0 * s), (h - 24.0 * s).min(300.0 * s))
+        ((w - 32.0 * s).min(380.0 * s), (h - 20.0 * s).min(400.0 * s))
     };
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
@@ -2525,14 +2701,17 @@ fn draw_pause_overlay(
     } else {
         lang.pick("LEVEL UP / SKILLS", "角色技能与升级")
     };
-    let items: [&str; 7] = [
+    let items: [&str; 10] = [
         lang.pick("RESUME", "继续游戏"),
+        lang.pick("SAVE GAME", "保存游戏"),
+        lang.pick("LOAD GAME", "读取存档"),
         lang.pick("QUICK SAVE", "快速存档"),
-        lang.pick("QUICK LOAD", "快速读档"),
+        lang.pick("SETTINGS", "系统设置"),
         controls_label,
         debug_label,
         level_label,
-        lang.pick("QUIT TO DESKTOP", "退出游戏"),
+        lang.pick("MAIN MENU", "返回主菜单"),
+        lang.pick("QUIT GAME", "退出游戏"),
     ];
 
     let left_x = px + pad;
@@ -2543,20 +2722,20 @@ fn draw_pause_overlay(
         y += line_h + 2.0 * s;
     }
 
-    let row_h = (th + 6.0 * s).round();
+    let row_h = (th + 5.5 * s).round();
     for (i, label) in items.iter().enumerate() {
         let ry = y + (i as f32) * row_h;
         let is_sel = i == pause.selected;
         let prefix = if is_sel { "> " } else { "  " };
         let line = cv.truncate(&format!("{prefix}{label}"), s, left_w - 4.0 * s);
         if is_sel {
-            let bg = if i == 5 && pause.pending_level_up { COL_GREEN } else { COL_AMBER };
-            cv.rect(left_x - 2.0 * s, ry - 1.5 * s, left_w + 2.0 * s, row_h - 1.5 * s, bg);
+            let bg = if i == 7 && pause.pending_level_up { COL_GREEN } else { COL_AMBER };
+            cv.rect(left_x - 2.0 * s, ry - 1.0 * s, left_w + 2.0 * s, row_h - 1.5 * s, bg);
             cv.text(left_x, ry + 1.5 * s, s, &line, COL_DARK_TEXT);
         } else {
-            let col = if i == 6 {
+            let col = if i == 9 {
                 COL_RED_BRIGHT
-            } else if i == 5 && pause.pending_level_up {
+            } else if i == 7 && pause.pending_level_up {
                 COL_GREEN_TEXT
             } else {
                 COL_AMBER_BRIGHT
@@ -2592,58 +2771,7 @@ fn draw_pause_overlay(
         cv.rect(div_x, content_top + 2.0 * s, (1.0 * s).max(1.0), footer_y - content_top - 10.0 * s, COL_AMBER_DIM);
         let rx = div_x + 9.0 * s;
         let rw = (px + pw - pad - rx).max(120.0 * s);
-        let mut cy = content_top + 4.0 * s;
-
-        let guide_hdr = lang.pick("CONTROLS GUIDE (HANDHELD / KEYBOARD)", "按键操作指南 (掌机 / 键鼠)");
-        cv.text_shadow(rx, cy, s, &cv.truncate(guide_hdr, s, rw), COL_AMBER_BRIGHT, COL_SHADOW);
-        cy += line_h + 1.0 * s;
-        cv.rect(rx, cy, rw, (1.0 * s).max(1.0), COL_AMBER_DIM);
-        cy += 5.0 * s;
-
-        let rows: [(&str, &str); 12] = match lang {
-            UiLang::En => [
-                ("Move / Look", "L-Stick,WASD / R-Stick,Mouse"),
-                ("Interact", "A / E (Talk,Door,Loot,Vigor)"),
-                ("Pip-Boy 3000", "B / Tab, P (Radio,Stats,Items)"),
-                ("Jump", "Y / Space"),
-                ("Reload / Draw", "X / R (Hold: Holster)"),
-                ("Fire / Aim", "R2, LMB / L2, RMB"),
-                ("V.A.T.S.", "R1 / V (X or R2: Fire)"),
-                ("Sprint", "L1 / Shift"),
-                ("Crouch/Sneak", "L3 / C, Ctrl"),
-                ("Stimpak", "D-Pad Up"),
-                ("Cycle Weapon", "D-Pad Left / Right"),
-                ("Pause / Quit", "Start,Esc | Select+Start"),
-            ],
-            UiLang::Zh => [
-                ("移动 / 视角", "左摇杆,WASD / 右摇杆,鼠标"),
-                ("互动", "A / E (对话,门,搜刮,活力机)"),
-                ("哔哔小子", "B / Tab, P (电台,状态,物品)"),
-                ("跳跃", "Y / Space"),
-                ("装弹 / 收枪", "X / R (长按收枪)"),
-                ("射击 / 瞄准", "R2, 左键 / L2, 右键"),
-                ("V.A.T.S.", "R1 / V (X 或 R2 开火)"),
-                ("冲刺", "L1 / Shift"),
-                ("潜行蹲伏", "L3 / C, Ctrl"),
-                ("治疗针", "十字键 上"),
-                ("切换武器", "十字键 左 / 右"),
-                ("暂停 / 退出", "Start,Esc | Select+Start"),
-            ],
-        };
-
-        let avail_h = (footer_y - cy - 6.0 * s).max(80.0 * s);
-        let c_row_h = (avail_h / rows.len() as f32).clamp(th + 2.0 * s, 22.0 * s);
-        let val_x = rx + (rw * 0.36).max(86.0 * s);
-        let val_w = (rx + rw - val_x).max(60.0 * s);
-
-        for (i, &(action, bind)) in rows.iter().enumerate() {
-            let ry = (cy + (i as f32) * c_row_h).floor();
-            if i % 2 == 0 {
-                cv.rect(rx - 2.0 * s, ry - 1.0 * s, rw + 4.0 * s, c_row_h - 1.0 * s, [26, 19, 11, 140]);
-            }
-            cv.text_shadow(rx, ry + 1.0 * s, s, &cv.truncate(action, s, val_x - rx - 4.0 * s), COL_AMBER_BRIGHT, COL_SHADOW);
-            cv.text_shadow(val_x, ry + 1.0 * s, s, &cv.truncate(bind, s, val_w), COL_AMBER, COL_SHADOW);
-        }
+        draw_controls_guide_table(cv, rx, content_top + 4.0 * s, rw, footer_y - 6.0 * s, s, lang);
     }
 
     let foot = lang.pick(
@@ -2653,20 +2781,953 @@ fn draw_pause_overlay(
     cv.text_shadow(px + pad, footer_y, s, &cv.truncate(foot, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
 }
 
-fn draw_loading_overlay(cv: &mut HudCanvas<'_>, w: f32, h: f32, s: f32, msg: &str) {
-    cv.rect(0.0, 0.0, w, h, [12, 9, 6, 240]);
+fn draw_controls_guide_table(
+    cv: &mut HudCanvas<'_>,
+    rx: f32,
+    top_y: f32,
+    rw: f32,
+    bottom_y: f32,
+    s: f32,
+    lang: UiLang,
+) {
     let th = cv.text_h(s);
-    let pad_x = 18.0 * s;
-    let pad_y = 14.0 * s;
-    let txt = cv.truncate(msg, s, w - 64.0 * s);
-    let tw = cv.measure(&txt, s);
-    let bw = (tw + pad_x * 2.0).max(220.0 * s);
-    let bh = th + 22.0 * s + pad_y * 2.0;
-    let bx = ((w - bw) * 0.5).floor();
-    let by = ((h - bh) * 0.5).floor();
-    cv.double_panel(bx, by, bw, bh, s, COL_BG_MODAL, COL_AMBER);
-    cv.text_shadow((bx + (bw - tw) * 0.5).floor(), by + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
-    cv.bar(bx + pad_x, by + pad_y + th + 10.0 * s, bw - pad_x * 2.0, 6.0 * s, 0.65, COL_AMBER);
+    let line_h = cv.line_h(s);
+    let mut cy = top_y;
+
+    let guide_hdr = lang.pick("CONTROLS GUIDE (HANDHELD / KEYBOARD)", "按键操作指南 (掌机 / 键鼠)");
+    cv.text_shadow(rx, cy, s, &cv.truncate(guide_hdr, s, rw), COL_AMBER_BRIGHT, COL_SHADOW);
+    cy += line_h + 1.0 * s;
+    cv.rect(rx, cy, rw, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    cy += 5.0 * s;
+
+    let rows: [(&str, &str); 12] = match lang {
+        UiLang::En => [
+            ("Move / Look", "L-Stick,WASD / R-Stick,Mouse"),
+            ("Interact", "A / E (Talk,Door,Loot,Vigor)"),
+            ("Pip-Boy 3000", "B / Tab, P (Radio,Stats,Items)"),
+            ("Jump", "Y / Space"),
+            ("Reload / Draw", "X / R (Hold: Holster)"),
+            ("Fire / Aim", "R2, LMB / L2, RMB"),
+            ("V.A.T.S.", "R1 / V (X or R2: Fire)"),
+            ("Sprint", "L1 / Shift"),
+            ("Crouch/Sneak", "L3 / C, Ctrl"),
+            ("Stimpak", "D-Pad Up"),
+            ("Cycle Weapon", "D-Pad Left / Right"),
+            ("Pause / Quit", "Start,Esc | Select+Start"),
+        ],
+        UiLang::Zh => [
+            ("移动 / 视角", "左摇杆,WASD / 右摇杆,鼠标"),
+            ("互动", "A / E (对话,门,搜刮,活力机)"),
+            ("哔哔小子", "B / Tab, P (电台,状态,物品)"),
+            ("跳跃", "Y / Space"),
+            ("装弹 / 收枪", "X / R (长按收枪)"),
+            ("射击 / 瞄准", "R2, 左键 / L2, 右键"),
+            ("V.A.T.S.", "R1 / V (X 或 R2 开火)"),
+            ("冲刺", "L1 / Shift"),
+            ("潜行蹲伏", "L3 / C, Ctrl"),
+            ("治疗针", "十字键 上"),
+            ("切换武器", "十字键 左 / 右"),
+            ("暂停 / 退出", "Start,Esc | Select+Start"),
+        ],
+    };
+
+    let avail_h = (bottom_y - cy).max(80.0 * s);
+    let c_row_h = (avail_h / rows.len() as f32).clamp(th + 2.0 * s, 24.0 * s);
+    let val_x = rx + (rw * 0.36).max(82.0 * s);
+    let val_w = (rx + rw - val_x).max(60.0 * s);
+
+    for (i, &(action, bind)) in rows.iter().enumerate() {
+        let ry = (cy + (i as f32) * c_row_h).floor();
+        if ry + th > bottom_y + 2.0 * s {
+            break;
+        }
+        if i % 2 == 0 {
+            cv.rect(rx - 2.0 * s, ry - 1.0 * s, rw + 4.0 * s, c_row_h - 1.0 * s, [26, 19, 11, 140]);
+        }
+        cv.text_shadow(rx, ry + 1.0 * s, s, &cv.truncate(action, s, val_x - rx - 4.0 * s), COL_AMBER_BRIGHT, COL_SHADOW);
+        cv.text_shadow(val_x, ry + 1.0 * s, s, &cv.truncate(bind, s, val_w), COL_AMBER, COL_SHADOW);
+    }
+}
+
+fn draw_main_menu_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    mm: &MainMenuUiState,
+) {
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let title_s = s * 1.55;
+    let title_h = cv.text_h(title_s);
+
+    // Subtle bottom bar scrim so legend stays crisp without any vertical seam across the Ranger artwork
+    cv.rect(0.0, h - th - 20.0 * s, w, th + 20.0 * s, [10, 7, 4, 196]);
+
+    // Top-left Fallout: New Vegas / OpenBryo title emblem
+    let em_x = 18.0 * s;
+    let em_y = 18.0 * s;
+    let main_title = lang.pick("FALLOUT: NEW VEGAS", "辐射：新维加斯");
+    let sub_title = lang.pick("OPENBRYO  ·  MOJAVE EDITION", "FALLOUT: NEW VEGAS  ·  OPENBRYO");
+    let badge = lang.pick("CLEAN-ROOM ENGINE  |  60 FPS", "莫哈韦废土版  ·  原生 60 帧引擎");
+
+    let mw1 = cv.measure(main_title, title_s);
+    let mw2 = cv.measure(sub_title, s);
+    let em_w = (mw1.max(mw2) + 28.0 * s).min(w * 0.58);
+    let em_h = title_h + line_h * 2.0 + 24.0 * s;
+
+    cv.panel(em_x, em_y, em_w, em_h, (1.5 * s).max(1.5), [14, 10, 5, 198], COL_AMBER);
+    // Decorative Fallout amber top accent bar
+    cv.rect(em_x + 4.0 * s, em_y + 4.0 * s, em_w - 8.0 * s, 2.5 * s, COL_AMBER_BRIGHT);
+    cv.text_shadow(
+        em_x + 12.0 * s,
+        em_y + 11.0 * s,
+        title_s,
+        &cv.truncate(main_title, title_s, em_w - 24.0 * s),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+    let sub_y = em_y + title_h + 15.0 * s;
+    cv.rect(em_x + 12.0 * s, sub_y - 3.0 * s, em_w - 24.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    cv.text_shadow(
+        em_x + 12.0 * s,
+        sub_y + 1.0 * s,
+        s,
+        &cv.truncate(sub_title, s, em_w - 24.0 * s),
+        COL_AMBER,
+        COL_SHADOW,
+    );
+    cv.text_shadow(
+        em_x + 12.0 * s,
+        sub_y + line_h + 1.0 * s,
+        s,
+        &cv.truncate(badge, s, em_w - 24.0 * s),
+        COL_AMBER_DIM,
+        COL_SHADOW,
+    );
+
+    // Classic Fallout right-aligned menu panel
+    let menu_w = (224.0 * s).min(w * 0.40);
+    let row_h = (th + 11.0 * s).round();
+    let menu_pad = 12.0 * s;
+    let menu_h = (mm.items.len() as f32) * row_h + menu_pad * 2.0 + line_h + 8.0 * s;
+    let menu_x = (w - menu_w - 18.0 * s).floor();
+    let footer_top = h - th - 18.0 * s;
+    let menu_y = ((footer_top - menu_h - 14.0 * s).max(em_y + 44.0 * s)).floor();
+
+    cv.double_panel(menu_x, menu_y, menu_w, menu_h, s, [14, 10, 6, 224], COL_AMBER);
+    let hdr = lang.pick("MAIN MENU", "主菜单");
+    cv.text_shadow(menu_x + menu_pad, menu_y + 8.0 * s, s, hdr, COL_AMBER_DIM, COL_SHADOW);
+    cv.rect(
+        menu_x + 8.0 * s,
+        menu_y + line_h + 8.0 * s,
+        menu_w - 16.0 * s,
+        (1.0 * s).max(1.0),
+        COL_AMBER_DIM,
+    );
+
+    let list_y = menu_y + line_h + 14.0 * s;
+    for (i, action) in mm.items.iter().enumerate() {
+        let ry = list_y + (i as f32) * row_h;
+        let is_sel = i == mm.selected;
+        let label = match action {
+            MainMenuAction::Continue => lang.pick("CONTINUE", "继续游戏"),
+            MainMenuAction::NewGame => lang.pick("NEW GAME", "新游戏"),
+            MainMenuAction::LoadGame => lang.pick("LOAD GAME", "读取存档"),
+            MainMenuAction::Settings => lang.pick("SETTINGS", "设置"),
+            MainMenuAction::Quit => lang.pick("QUIT", "退出游戏"),
+        };
+        let prefix = if is_sel { "> " } else { "  " };
+        let txt = cv.truncate(&format!("{prefix}{label}"), s, menu_w - menu_pad * 2.0);
+        if is_sel {
+            cv.rect(
+                menu_x + 8.0 * s,
+                ry - 2.0 * s,
+                menu_w - 16.0 * s,
+                row_h - 3.0 * s,
+                COL_AMBER,
+            );
+            cv.text(menu_x + menu_pad, ry + 2.5 * s, s, &txt, COL_DARK_TEXT);
+        } else {
+            let col = if matches!(action, MainMenuAction::Quit) {
+                COL_AMBER
+            } else {
+                COL_AMBER_BRIGHT
+            };
+            cv.text_shadow(menu_x + menu_pad, ry + 2.5 * s, s, &txt, col, COL_SHADOW);
+        }
+    }
+
+    // Bottom-left Continue save preview card when any save slot exists
+    if let Some(save) = &mm.latest_save {
+        let card_w = (menu_x - em_x - 16.0 * s).min(310.0 * s);
+        if card_w >= 170.0 * s {
+            let card_h = line_h * 4.0 + 22.0 * s;
+            let card_x = em_x;
+            let card_y = (footer_top - card_h - 14.0 * s).max(em_y + em_h + 12.0 * s).floor();
+            let hi_border = mm.current_action() == MainMenuAction::Continue;
+            cv.panel(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                (1.5 * s).max(1.5),
+                [14, 10, 6, 214],
+                if hi_border { COL_AMBER_BRIGHT } else { COL_AMBER_DIM },
+            );
+            let cp = 10.0 * s;
+            let mut cy = card_y + 7.0 * s;
+            let tag = format!(
+                "{} · {}",
+                lang.pick("CONTINUE", "继续进度"),
+                save.slot_label
+            );
+            cv.text_shadow(card_x + cp, cy, s, &cv.truncate(&tag, s, card_w - cp * 2.0), COL_AMBER, COL_SHADOW);
+            cy += line_h + 1.0 * s;
+            cv.rect(card_x + cp, cy - 2.0 * s, card_w - cp * 2.0, (1.0 * s).max(1.0), COL_AMBER_DIM);
+            cy += 2.0 * s;
+            cv.text_shadow(
+                card_x + cp,
+                cy,
+                s,
+                &cv.truncate(&save.location_name, s, card_w - cp * 2.0),
+                COL_AMBER_BRIGHT,
+                COL_SHADOW,
+            );
+            cy += line_h;
+            let stats_line = match lang {
+                UiLang::En => format!("Lv.{}  |  HP {:.0}/{:.0}  |  {} Caps", save.level, save.hp, save.max_hp, save.caps),
+                UiLang::Zh => format!("等级 {}  |  生命 {:.0}/{:.0}  |  {} 瓶盖", save.level, save.hp, save.max_hp, save.caps),
+            };
+            cv.text_shadow(card_x + cp, cy, s, &cv.truncate(&stats_line, s, card_w - cp * 2.0), COL_GREEN_TEXT, COL_SHADOW);
+            cy += line_h;
+            let time_line = match lang {
+                UiLang::En => format!("Time {}  ·  {}", save.play_time_str, save.timestamp_str),
+                UiLang::Zh => format!("时长 {}  ·  {}", save.play_time_str, save.timestamp_str),
+            };
+            cv.text_shadow(card_x + cp, cy, s, &cv.truncate(&time_line, s, card_w - cp * 2.0), COL_AMBER_DIM, COL_SHADOW);
+        }
+    }
+
+    if !mm.status_line.is_empty() {
+        let st_y = (menu_y - line_h - 6.0 * s).max(em_y + em_h + 4.0 * s);
+        cv.text_shadow(
+            menu_x,
+            st_y,
+            s,
+            &cv.truncate(&mm.status_line, s, menu_w),
+            COL_AMBER_BRIGHT,
+            COL_SHADOW,
+        );
+    }
+
+    // Bottom legend bar
+    let foot = lang.pick(
+        "[UP/DN] Select   [A/Enter] Confirm   [Select+Start] Quit",
+        "[上下/摇杆] 选择   [A/Enter] 确认   [Select+Start] 退出",
+    );
+    cv.rect(0.0, footer_top, w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    cv.text_shadow(
+        18.0 * s,
+        footer_top + 6.0 * s,
+        s,
+        &cv.truncate(foot, s, w - 36.0 * s),
+        COL_AMBER_DIM,
+        COL_SHADOW,
+    );
+}
+
+fn draw_intro_cinematic_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    intro: &IntroCinematicUiState,
+) {
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let title_s = s * 1.25;
+    let title_h = cv.text_h(title_s);
+
+    // Classic widescreen cinema top letterbox bar
+    let top_bar_h = (th + 18.0 * s).max(h * 0.08);
+    cv.rect(0.0, 0.0, w, top_bar_h, [8, 6, 4, 218]);
+    cv.rect(0.0, top_bar_h, w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    // Top-left chapter header
+    let chap = lang.pick("PROLOGUE · MOJAVE WASTELAND", "序章 · 莫哈韦废土");
+    cv.text_shadow(16.0 * s, (top_bar_h - th) * 0.5, s, chap, COL_AMBER, COL_SHADOW);
+
+    // Top-right slide counter + progress pips (`1 / 5`)
+    let count = intro.slide_count.max(1);
+    let cur = (intro.slide_idx + 1).min(count);
+    let counter_txt = format!("{cur} / {count}");
+    let cw = cv.measure(&counter_txt, s);
+    let pip_w = 14.0 * s;
+    let pip_gap = 4.0 * s;
+    let pips_total = (count as f32) * pip_w + (count.saturating_sub(1) as f32) * pip_gap;
+    let counter_x = w - 16.0 * s - cw;
+    let pips_x = counter_x - pips_total - 12.0 * s;
+    let pip_y = (top_bar_h - 5.0 * s) * 0.5;
+    for i in 0..count {
+        let px = pips_x + (i as f32) * (pip_w + pip_gap);
+        let col = if i < intro.slide_idx {
+            COL_AMBER
+        } else if i == intro.slide_idx {
+            COL_AMBER_BRIGHT
+        } else {
+            [70, 52, 26, 200]
+        };
+        cv.rect(px, pip_y, pip_w, 5.0 * s, col);
+    }
+    cv.text_shadow(counter_x, (top_bar_h - th) * 0.5, s, &counter_txt, COL_AMBER_BRIGHT, COL_SHADOW);
+
+    // Bottom cinematic narration card (crisp dark amber box leaving upper 60% artwork clear!)
+    let pad_x = 16.0 * s;
+    let pad_y = 11.0 * s;
+    let box_w = (w - 32.0 * s).min(680.0 * s);
+    let body_lines = cv.wrap(&intro.body, s, box_w - pad_x * 2.0);
+    let shown_lines = body_lines.len().clamp(1, 3);
+    let box_h = title_h + (shown_lines as f32) * line_h + th + pad_y * 2.0 + 20.0 * s;
+    let box_x = ((w - box_w) * 0.5).floor();
+    let box_y = (h - box_h - 14.0 * s).floor();
+
+    cv.double_panel(box_x, box_y, box_w, box_h, s, [12, 9, 5, 228], COL_AMBER);
+
+    let mut y = box_y + pad_y;
+    cv.text_shadow(
+        box_x + pad_x,
+        y,
+        title_s,
+        &cv.truncate(&intro.title, title_s, box_w - pad_x * 2.0),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+    y += title_h + 6.0 * s;
+    cv.rect(box_x + pad_x, y - 3.0 * s, box_w - pad_x * 2.0, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    y += 2.0 * s;
+
+    let cream = [255, 236, 188, 255];
+    for line in body_lines.iter().take(3) {
+        cv.text_shadow(box_x + pad_x, y, s, line, cream, COL_SHADOW);
+        y += line_h;
+    }
+
+    // Slide auto-advance progress bar & skip/next footer inside card
+    let bar_y = box_y + box_h - th - 14.0 * s;
+    cv.bar(box_x + pad_x, bar_y, box_w - pad_x * 2.0, 3.5 * s, intro.slide_progress, COL_AMBER);
+
+    let next_lbl = if intro.slide_idx + 1 >= count {
+        lang.pick("[A/Enter/Space] Wake Up in Clinic   [B/Start/Esc] Skip", "[A/Enter/Space] 进入诊室   [B/Start/Esc] 跳过开场")
+    } else {
+        lang.pick("[A/Enter/Space] Next Slide   [B/Start/Esc] Skip Intro", "[A/Enter/Space] 下一页   [B/Start/Esc] 跳过开场")
+    };
+    let nw = cv.measure(next_lbl, s);
+    let nx = (box_x + box_w - pad_x - nw).max(box_x + pad_x);
+    cv.text_shadow(nx, bar_y + 6.5 * s, s, &cv.truncate(next_lbl, s, box_w - pad_x * 2.0), COL_AMBER_DIM, COL_SHADOW);
+
+    // Smooth crossfade veil on slide transitions
+    if intro.fade_alpha > 0.01 {
+        let a = (intro.fade_alpha.clamp(0.0, 1.0) * 235.0) as u8;
+        cv.rect(0.0, 0.0, w, h, [8, 6, 4, a]);
+    }
+}
+
+fn draw_saveload_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    sl: &SaveLoadUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+
+    let pw = (w - 24.0 * s).min(604.0 * s);
+    let ph = (h - 24.0 * s).min(416.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 12.0 * s;
+    let hdr_y = py + 8.0 * s;
+    let title = match sl.mode {
+        SaveLoadMode::Save => lang.pick("SAVE GAME", "保存游戏"),
+        SaveLoadMode::Load => lang.pick("LOAD GAME", "读取存档"),
+    };
+    let occupied_cnt = sl.slots.iter().filter(|r| r.occupied).count();
+    let count_lbl = format!(
+        "{} {}/{}",
+        lang.pick("SLOTS", "已用槽位"),
+        occupied_cnt,
+        sl.slots.len()
+    );
+    cv.text_shadow(px + pad, hdr_y, s, title, COL_AMBER_BRIGHT, COL_SHADOW);
+    let cw = cv.measure(&count_lbl, s);
+    cv.text_shadow((px + pw - pad - cw).floor(), hdr_y, s, &count_lbl, COL_AMBER, COL_SHADOW);
+
+    let content_top = py + th + 16.0 * s;
+    let footer_y = py + ph - th - 8.0 * s;
+    cv.rect(px + 8.0 * s, content_top - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+    cv.rect(px + 8.0 * s, footer_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    // Split into left slot list (~56%) and right preview card (~44%)
+    let left_x = px + pad;
+    let left_w = ((pw - pad * 2.0) * 0.56).floor();
+    let div_x = left_x + left_w + 8.0 * s;
+    cv.rect(div_x, content_top + 2.0 * s, (1.0 * s).max(1.0), footer_y - content_top - 10.0 * s, COL_AMBER_DIM);
+
+    let list_h = (footer_y - content_top - 14.0 * s).max(100.0 * s);
+    let n_slots = sl.slots.len().max(1);
+    let row_h = (list_h / (n_slots as f32)).clamp(th + 5.0 * s, 38.0 * s);
+    let mut y = content_top + 4.0 * s;
+
+    for (i, slot) in sl.slots.iter().enumerate() {
+        let ry = y + (i as f32) * row_h;
+        if ry + th > footer_y - 4.0 * s {
+            break;
+        }
+        let is_sel = i == sl.selected;
+        let read_only = sl.mode == SaveLoadMode::Save && !slot.writable;
+
+        let main_txt = if slot.occupied {
+            format!("[{}] {}", slot.slot_label, slot.location_name)
+        } else {
+            format!(
+                "[{}] {}",
+                slot.slot_label,
+                lang.pick("EMPTY SLOT", "空槽位")
+            )
+        };
+        let right_tag = if slot.occupied {
+            format!("Lv.{}", slot.level)
+        } else if read_only {
+            lang.pick("AUTO", "自动").to_string()
+        } else {
+            String::new()
+        };
+        let rtw = cv.measure(&right_tag, s);
+        let max_main_w = (left_w - rtw - 14.0 * s).max(60.0 * s);
+        let trunc_main = cv.truncate(&main_txt, s, max_main_w);
+
+        if is_sel {
+            let bg = if sl.confirm_delete {
+                COL_RED
+            } else if read_only {
+                COL_AMBER_DIM
+            } else {
+                COL_AMBER
+            };
+            cv.rect(left_x - 2.0 * s, ry, left_w + 2.0 * s, row_h - 3.0 * s, bg);
+            cv.text(left_x + 3.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &trunc_main, COL_DARK_TEXT);
+            if !right_tag.is_empty() {
+                cv.text(left_x + left_w - rtw - 4.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &right_tag, COL_DARK_TEXT);
+            }
+        } else {
+            if i % 2 == 0 {
+                cv.rect(left_x - 2.0 * s, ry, left_w + 2.0 * s, row_h - 3.0 * s, [24, 18, 10, 115]);
+            }
+            let col = if read_only {
+                COL_AMBER_DIM
+            } else if slot.occupied {
+                COL_AMBER_BRIGHT
+            } else {
+                COL_AMBER_DIM
+            };
+            cv.text_shadow(left_x + 3.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &trunc_main, col, COL_SHADOW);
+            if !right_tag.is_empty() {
+                cv.text_shadow(left_x + left_w - rtw - 4.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &right_tag, COL_AMBER, COL_SHADOW);
+            }
+        }
+    }
+
+    // Right preview panel for selected slot
+    let rx = div_x + 9.0 * s;
+    let rw = (px + pw - pad - rx).max(110.0 * s);
+    y = content_top + 6.0 * s;
+    if let Some(sel) = sl.slots.get(sl.selected) {
+        cv.text_shadow(rx, y, s, &cv.truncate(&sel.slot_label, s, rw), COL_AMBER_BRIGHT, COL_SHADOW);
+        y += line_h + 2.0 * s;
+        cv.rect(rx, y - 2.0 * s, rw, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        y += 4.0 * s;
+
+        if sel.occupied {
+            cv.text_shadow(rx, y, s, lang.pick("LOCATION", "位置"), COL_AMBER_DIM, COL_SHADOW);
+            y += line_h;
+            for l in cv.wrap(&sel.location_name, s, rw).into_iter().take(2) {
+                cv.text_shadow(rx, y, s, &l, COL_AMBER_BRIGHT, COL_SHADOW);
+                y += line_h;
+            }
+            y += 3.0 * s;
+
+            if !sel.quest_title.is_empty() {
+                cv.text_shadow(rx, y, s, lang.pick("ACTIVE QUEST", "当前任务"), COL_AMBER_DIM, COL_SHADOW);
+                y += line_h;
+                for l in cv.wrap(&sel.quest_title, s, rw).into_iter().take(2) {
+                    cv.text_shadow(rx, y, s, &l, COL_AMBER, COL_SHADOW);
+                    y += line_h;
+                }
+                y += 3.0 * s;
+            }
+
+            let stat1 = match lang {
+                UiLang::En => format!("Level: {}   Caps: {}", sel.level, sel.caps),
+                UiLang::Zh => format!("等级: {}   瓶盖: {}", sel.level, sel.caps),
+            };
+            cv.text_shadow(rx, y, s, &cv.truncate(&stat1, s, rw), COL_GREEN_TEXT, COL_SHADOW);
+            y += line_h;
+
+            let stat2 = match lang {
+                UiLang::En => format!("HP: {:.0} / {:.0}", sel.hp, sel.max_hp),
+                UiLang::Zh => format!("生命: {:.0} / {:.0}", sel.hp, sel.max_hp),
+            };
+            cv.text_shadow(rx, y, s, &cv.truncate(&stat2, s, rw), COL_AMBER_BRIGHT, COL_SHADOW);
+            y += line_h + 2.0 * s;
+
+            let pt = match lang {
+                UiLang::En => format!("Play Time: {}", sel.play_time_str),
+                UiLang::Zh => format!("游玩时长: {}", sel.play_time_str),
+            };
+            cv.text_shadow(rx, y, s, &cv.truncate(&pt, s, rw), COL_AMBER, COL_SHADOW);
+            y += line_h;
+
+            let ts = match lang {
+                UiLang::En => format!("Saved: {}", sel.timestamp_str),
+                UiLang::Zh => format!("保存时间: {}", sel.timestamp_str),
+            };
+            cv.text_shadow(rx, y, s, &cv.truncate(&ts, s, rw), COL_AMBER_DIM, COL_SHADOW);
+            y += line_h;
+        } else {
+            let empty_msg = match (sl.mode, sel.writable) {
+                (SaveLoadMode::Save, true) => lang.pick(
+                    "Empty manual save slot. Press [A/Enter] to save your current progress here.",
+                    "空手动存档槽位。按 [A/Enter] 将当前进度保存于此。",
+                ),
+                (SaveLoadMode::Save, false) => lang.pick(
+                    "Autosave is managed automatically on doors, fast travel, and quest milestones.",
+                    "自动存档会在过门、快速旅行与任务推进时自动写入。",
+                ),
+                (SaveLoadMode::Load, _) => lang.pick(
+                    "No save data in this slot.",
+                    "该槽位暂无存档记录。",
+                ),
+            };
+            for l in cv.wrap(empty_msg, s, rw).into_iter().take(4) {
+                cv.text_shadow(rx, y, s, &l, COL_AMBER, COL_SHADOW);
+                y += line_h;
+            }
+        }
+    }
+
+    // Status or delete confirmation banner in right pane bottom
+    let status_text = if sl.confirm_delete {
+        lang.pick("Press [X] again to CONFIRM DELETE!", "再按一次 [X] 确认删除该存档!")
+    } else {
+        sl.status_line.as_str()
+    };
+    if !status_text.is_empty() {
+        let sy = (footer_y - line_h * 2.0 - 4.0 * s).max(y + 4.0 * s);
+        let col = if sl.confirm_delete { COL_RED_BRIGHT } else { COL_GREEN_TEXT };
+        for (idx, l) in cv.wrap(status_text, s, rw).into_iter().take(2).enumerate() {
+            let ly = sy + (idx as f32) * line_h;
+            if ly + th < footer_y - 2.0 * s {
+                cv.text_shadow(rx, ly, s, &l, col, COL_SHADOW);
+            }
+        }
+    }
+
+    let foot = match sl.mode {
+        SaveLoadMode::Save => lang.pick(
+            "[UP/DN] Select   [A/Enter] Save   [X] Delete   [B/Esc] Back",
+            "[上下] 选择   [A/Enter] 保存   [X] 删除   [B/Esc] 返回",
+        ),
+        SaveLoadMode::Load => lang.pick(
+            "[UP/DN] Select   [A/Enter] Load   [X] Delete   [B/Esc] Back",
+            "[上下] 选择   [A/Enter] 读取   [X] 删除   [B/Esc] 返回",
+        ),
+    };
+    cv.text_shadow(px + pad, footer_y, s, &cv.truncate(foot, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_settings_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    st: &SettingsUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+
+    let (pw, ph) = if st.show_controls {
+        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(404.0 * s))
+    } else {
+        ((w - 28.0 * s).min(510.0 * s), (h - 28.0 * s).min(368.0 * s))
+    };
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad = 12.0 * s;
+    let hdr_y = py + 8.0 * s;
+    let title = lang.pick("SETTINGS", "系统设置");
+    let subtitle = lang.pick("LIVE APPLY · AUTO-SAVED", "即时生效 · 自动保存");
+    cv.text_shadow(px + pad, hdr_y, s, title, COL_AMBER_BRIGHT, COL_SHADOW);
+    let sw = cv.measure(subtitle, s);
+    cv.text_shadow((px + pw - pad - sw).floor(), hdr_y, s, subtitle, COL_AMBER_DIM, COL_SHADOW);
+
+    let content_top = py + th + 16.0 * s;
+    let footer_y = py + ph - th - 8.0 * s;
+    cv.rect(px + 8.0 * s, content_top - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+    cv.rect(px + 8.0 * s, footer_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    let left_x = px + pad;
+    let left_w = if st.show_controls {
+        ((pw - pad * 2.0) * 0.45).floor()
+    } else {
+        pw - pad * 2.0
+    };
+    let row_h = (th + 13.0 * s).round();
+    let start_y = content_top + 8.0 * s;
+
+    let lang_val = match lang {
+        UiLang::Zh => "简体中文",
+        UiLang::En => "English",
+    };
+    let scale_val = if st.render_scale >= 0.95 {
+        lang.pick("100% (Native)", "100% (原生)")
+    } else if st.render_scale >= 0.80 {
+        lang.pick("85% (Balanced)", "85% (均衡)")
+    } else {
+        lang.pick("75% (Performance)", "75% (性能)")
+    };
+    let ctrl_val = if st.show_controls {
+        lang.pick("SHOWN", "已展开")
+    } else {
+        lang.pick("VIEW", "查看")
+    };
+
+    for (i, row) in SettingsRow::ALL.iter().enumerate() {
+        let ry = start_y + (i as f32) * row_h;
+        let is_sel = i == st.selected;
+        let label = match row {
+            SettingsRow::Language => lang.pick("Language", "界面语言"),
+            SettingsRow::MasterVolume => lang.pick("Master Volume", "主音量"),
+            SettingsRow::MusicVolume => lang.pick("Music & Radio", "音乐与电台音量"),
+            SettingsRow::LookSensitivity => lang.pick("Look Sensitivity", "视角灵敏度"),
+            SettingsRow::RenderScale => lang.pick("3D Render Scale", "3D 渲染分辨率"),
+            SettingsRow::ControlsGuide => lang.pick("Controls Guide", "按键操作说明"),
+        };
+
+        let val_text = match row {
+            SettingsRow::Language => format!("< {lang_val} >"),
+            SettingsRow::MasterVolume => format!("{}%", st.master_volume),
+            SettingsRow::MusicVolume => format!("{}%", st.music_volume),
+            SettingsRow::LookSensitivity => format!("{:.2}x", st.look_sensitivity),
+            SettingsRow::RenderScale => format!("< {scale_val} >"),
+            SettingsRow::ControlsGuide => format!("[ {ctrl_val} ]"),
+        };
+
+        let bar_frac: Option<f32> = match row {
+            SettingsRow::MasterVolume => Some(st.master_volume as f32 / 100.0),
+            SettingsRow::MusicVolume => Some(st.music_volume as f32 / 100.0),
+            SettingsRow::LookSensitivity => Some(((st.look_sensitivity - 0.5) / 1.5).clamp(0.0, 1.0)),
+            _ => None,
+        };
+
+        if is_sel {
+            cv.rect(left_x - 2.0 * s, ry, left_w + 4.0 * s, row_h - 3.0 * s, COL_AMBER);
+        } else if i % 2 == 0 {
+            cv.rect(left_x - 2.0 * s, ry, left_w + 4.0 * s, row_h - 3.0 * s, [24, 18, 10, 125]);
+        }
+
+        let text_y = ry + (row_h - th - 3.0 * s) * 0.5;
+        let txt_col = if is_sel { COL_DARK_TEXT } else { COL_AMBER_BRIGHT };
+        let val_col = if is_sel { COL_DARK_TEXT } else { COL_GREEN_TEXT };
+
+        let prefix = if is_sel { "> " } else { "  " };
+        let lbl_w = left_w * 0.48;
+        let lbl = cv.truncate(&format!("{prefix}{label}"), s, lbl_w);
+        if is_sel {
+            cv.text(left_x + 2.0 * s, text_y, s, &lbl, txt_col);
+        } else {
+            cv.text_shadow(left_x + 2.0 * s, text_y, s, &lbl, txt_col, COL_SHADOW);
+        }
+
+        let vw = cv.measure(&val_text, s);
+        let vx = left_x + left_w - vw - 4.0 * s;
+        if let Some(frac) = bar_frac {
+            let val_col_w = cv
+                .measure("100%", s)
+                .max(cv.measure("2.00x", s))
+                + 8.0 * s;
+            let bar_right = left_x + left_w - val_col_w - 4.0 * s;
+            let bar_w = (left_w * 0.28).min((bar_right - (left_x + lbl_w) - 8.0 * s).max(0.0));
+            if bar_w >= 26.0 * s {
+                let bx = (bar_right - bar_w).floor();
+                let by = ry + (row_h - 7.0 * s - 3.0 * s) * 0.5;
+                if is_sel {
+                    cv.rect(bx, by, bar_w, 7.0 * s, [44, 30, 12, 230]);
+                    let fw = (bar_w * frac).floor();
+                    if fw > 0.5 {
+                        cv.rect(bx, by, fw, 7.0 * s, COL_DARK_TEXT);
+                    }
+                } else {
+                    cv.bar(bx, by, bar_w, 7.0 * s, frac, COL_AMBER);
+                }
+            }
+        }
+        if is_sel {
+            cv.text(vx, text_y, s, &val_text, val_col);
+        } else {
+            cv.text_shadow(vx, text_y, s, &val_text, val_col, COL_SHADOW);
+        }
+    }
+
+    // Active setting description & status line below rows
+    let desc_y = start_y + (SettingsRow::ALL.len() as f32) * row_h + 8.0 * s;
+    if desc_y + line_h < footer_y - 4.0 * s {
+        cv.rect(left_x, desc_y - 4.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        let desc = match SettingsRow::ALL.get(st.selected).copied().unwrap_or(SettingsRow::Language) {
+            SettingsRow::Language => lang.pick(
+                "Switches all UI text between Simplified Chinese and English immediately.",
+                "立即在简体中文与英文之间切换全部游戏界面文本。",
+            ),
+            SettingsRow::MasterVolume => lang.pick(
+                "Overall volume for voice acting, sound effects, and music.",
+                "控制语音、音效与背景音乐的整体输出音量。",
+            ),
+            SettingsRow::MusicVolume => lang.pick(
+                "Volume for Main Title theme, Mojave ambient music, and Pip-Boy Radio.",
+                "单独调节主界面配乐、废土环境音与莫哈韦音乐电台音量。",
+            ),
+            SettingsRow::LookSensitivity => lang.pick(
+                "Camera turn speed multiplier for both Right Stick and Mouse.",
+                "同时调节掌机右摇杆与鼠标的视角转动灵敏度。",
+            ),
+            SettingsRow::RenderScale => lang.pick(
+                "Internal 3D resolution (2D HUD & text always stay razor-sharp native).",
+                "调节 3D 场景内部渲染比例（文字与 HUD 始终保持原生高清）。",
+            ),
+            SettingsRow::ControlsGuide => lang.pick(
+                "Press [A/Enter] to toggle the handheld & keyboard controls reference.",
+                "按 [A/Enter] 展开或收起掌机与键鼠按键对照表。",
+            ),
+        };
+        let mut dy = desc_y + 2.0 * s;
+        for l in cv.wrap(desc, s, left_w).into_iter().take(2) {
+            if dy + th >= footer_y - 4.0 * s {
+                break;
+            }
+            cv.text_shadow(left_x, dy, s, &l, COL_AMBER, COL_SHADOW);
+            dy += line_h;
+        }
+        if !st.status_line.is_empty() && dy + th < footer_y - 2.0 * s {
+            cv.text_shadow(left_x, dy + 2.0 * s, s, &cv.truncate(&st.status_line, s, left_w), COL_GREEN_TEXT, COL_SHADOW);
+        }
+    }
+
+    if st.show_controls {
+        let div_x = (left_x + left_w + 10.0 * s).floor();
+        cv.rect(div_x, content_top + 2.0 * s, (1.0 * s).max(1.0), footer_y - content_top - 10.0 * s, COL_AMBER_DIM);
+        let rx = div_x + 9.0 * s;
+        let rw = (px + pw - pad - rx).max(120.0 * s);
+        draw_controls_guide_table(cv, rx, content_top + 4.0 * s, rw, footer_y - 6.0 * s, s, lang);
+    }
+
+    let foot = lang.pick(
+        "[UP/DN] Select   [LEFT/RIGHT] Adjust   [A/Enter] Toggle   [B/Esc] Back",
+        "[上下] 选择   [左右] 调节   [A/Enter] 切换   [B/Esc] 返回",
+    );
+    cv.text_shadow(px + pad, footer_y, s, &cv.truncate(foot, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_death_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    death: &DeathUiState,
+) {
+    // Dramatic crimson-tinted full-screen vignette
+    cv.rect(0.0, 0.0, w, h, [28, 6, 6, 206]);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let title_s = s * 1.65;
+    let title_h = cv.text_h(title_s);
+
+    let pw = (w - 36.0 * s).min(430.0 * s);
+    let ph = (h - 36.0 * s).min(300.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, [20, 8, 8, 240], COL_RED);
+
+    let pad = 16.0 * s;
+    let headline = lang.pick("YOU HAVE DIED", "你已阵亡");
+    let hw = cv.measure(headline, title_s);
+    cv.text_shadow(
+        (px + (pw - hw) * 0.5).floor(),
+        py + 16.0 * s,
+        title_s,
+        headline,
+        COL_RED_BRIGHT,
+        COL_SHADOW,
+    );
+
+    let sub = match lang {
+        UiLang::En => format!("Fallen in {}", death.location),
+        UiLang::Zh => format!("倒在了 {}", death.location),
+    };
+    let sub_t = cv.truncate(&sub, s, pw - pad * 2.0);
+    let sub_w = cv.measure(&sub_t, s);
+    let sub_y = py + 16.0 * s + title_h + 6.0 * s;
+    cv.text_shadow((px + (pw - sub_w) * 0.5).floor(), sub_y, s, &sub_t, COL_AMBER, COL_SHADOW);
+
+    let div_y = sub_y + line_h + 6.0 * s;
+    cv.rect(px + pad, div_y, pw - pad * 2.0, (1.5 * s).max(1.0), COL_RED);
+
+    let latest_label = if let Some(hint) = &death.latest_save_hint {
+        match lang {
+            UiLang::En => format!("LOAD LATEST SAVE ({hint})"),
+            UiLang::Zh => format!("读取最近存档 ({hint})"),
+        }
+    } else {
+        lang.pick("LOAD LATEST SAVE (NONE)", "读取最近存档 (无存档)").to_string()
+    };
+    let labels = [
+        latest_label,
+        lang.pick("LOAD GAME", "读取存档列表").to_string(),
+        lang.pick("RESPAWN AT DOC MITCHELL'S CLINIC", "在米切尔医生家复活").to_string(),
+        lang.pick("RETURN TO MAIN MENU", "返回主菜单").to_string(),
+    ];
+
+    let row_h = (th + 10.0 * s).round();
+    let list_y = div_y + 10.0 * s;
+    for (i, label) in labels.iter().enumerate() {
+        let ry = list_y + (i as f32) * row_h;
+        let is_sel = i == death.selected;
+        let disabled = i == 0 && !death.has_any_save;
+        let prefix = if is_sel { "> " } else { "  " };
+        let txt = cv.truncate(&format!("{prefix}{label}"), s, pw - pad * 2.0 - 4.0 * s);
+        if is_sel {
+            let bg = if disabled { COL_AMBER_DIM } else { COL_AMBER };
+            cv.rect(px + pad - 2.0 * s, ry, pw - pad * 2.0 + 4.0 * s, row_h - 3.0 * s, bg);
+            cv.text(px + pad + 2.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &txt, COL_DARK_TEXT);
+        } else {
+            let col = if disabled {
+                [120, 92, 68, 180]
+            } else if i == 3 {
+                COL_AMBER
+            } else {
+                COL_AMBER_BRIGHT
+            };
+            cv.text_shadow(px + pad + 2.0 * s, ry + (row_h - th - 3.0 * s) * 0.5, s, &txt, col, COL_SHADOW);
+        }
+    }
+
+    let footer_y = py + ph - th - 10.0 * s;
+    let foot = lang.pick("[UP/DN] Select   [A/Enter] Confirm", "[上下] 选择   [A/Enter] 确认");
+    let fw = cv.measure(foot, s);
+    cv.text_shadow((px + (pw - fw) * 0.5).floor(), footer_y, s, foot, COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_loading_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    loading: &LoadingUiState,
+) {
+    let line_h = cv.line_h(s);
+    let title_s = s * 1.15;
+    let title_h = cv.text_h(title_s);
+
+    // Top-left destination banner pill over the real Fallout loading artwork
+    let pad_x = 12.0 * s;
+    let pad_y = 8.0 * s;
+    let dest = cv.truncate(&loading.destination, title_s, w - 48.0 * s);
+    let dw = cv.measure(&dest, title_s);
+    let bw = (dw + pad_x * 2.0).max(210.0 * s).min(w - 28.0 * s);
+    let bh = title_h + pad_y * 2.0;
+    cv.double_panel(14.0 * s, 14.0 * s, bw, bh, s, [14, 10, 6, 218], COL_AMBER);
+    cv.text_shadow(14.0 * s + pad_x, 14.0 * s + pad_y, title_s, &dest, COL_AMBER_BRIGHT, COL_SHADOW);
+
+    // Bottom-right Fallout Roulette Wheel loading spinner
+    let wheel_r = 28.0 * s;
+    let wheel_cx = w - wheel_r - 20.0 * s;
+    let wheel_cy = h - wheel_r - 18.0 * s;
+
+    // Bottom-left tip & progress box (leaves crisp clearance for the roulette wheel on the right)
+    let tip_x = 14.0 * s;
+    let tip_w = (wheel_cx - wheel_r - 16.0 * s - tip_x).max(200.0 * s);
+    let tip_pad = 11.0 * s;
+    let tip_lines = cv.wrap(&loading.tip, s, tip_w - tip_pad * 2.0);
+    let shown = tip_lines.len().clamp(1, 3);
+    let tip_h = line_h + (shown as f32) * line_h + 18.0 * s + tip_pad * 2.0;
+    let tip_y = (h - tip_h - 14.0 * s).floor();
+
+    cv.double_panel(tip_x, tip_y, tip_w, tip_h, s, [14, 10, 6, 224], COL_AMBER);
+    let tag = if loading.lore_tag.is_empty() {
+        lang.pick("WASTELAND TIP", "废土提示")
+    } else {
+        loading.lore_tag.as_str()
+    };
+    let mut ty = tip_y + tip_pad;
+    cv.text_shadow(tip_x + tip_pad, ty, s, &cv.truncate(tag, s, tip_w - tip_pad * 2.0), COL_AMBER, COL_SHADOW);
+    ty += line_h + 1.0 * s;
+    cv.rect(tip_x + tip_pad, ty - 2.0 * s, tip_w - tip_pad * 2.0, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    ty += 2.0 * s;
+
+    let cream = [255, 236, 188, 255];
+    for l in tip_lines.iter().take(3) {
+        cv.text_shadow(tip_x + tip_pad, ty, s, l, cream, COL_SHADOW);
+        ty += line_h;
+    }
+
+    let bar_y = tip_y + tip_h - tip_pad - 5.0 * s;
+    cv.bar(tip_x + tip_pad, bar_y, tip_w - tip_pad * 2.0, 5.0 * s, loading.progress.clamp(0.12, 1.0), COL_AMBER);
+
+    // Draw stylized Fallout Roulette Wheel spinner with dark backdrop disc, 8 rotating spokes & orbiting ball
+    cv.panel(
+        wheel_cx - wheel_r - 6.0 * s,
+        wheel_cy - wheel_r - 6.0 * s,
+        (wheel_r + 6.0 * s) * 2.0,
+        (wheel_r + 6.0 * s) * 2.0,
+        (1.0 * s).max(1.0),
+        [14, 10, 6, 210],
+        COL_AMBER_DIM,
+    );
+    cv.circle_ring(wheel_cx, wheel_cy, wheel_r, 2.5 * s, 28, COL_AMBER);
+    cv.circle_ring(wheel_cx, wheel_cy, wheel_r * 0.62, 1.5 * s, 24, COL_AMBER_DIM);
+    cv.circle_ring(wheel_cx, wheel_cy, wheel_r * 0.22, 2.0 * s, 16, COL_AMBER_BRIGHT);
+
+    let spin = loading.spinner_phase;
+    for k in 0..8 {
+        let ang = spin + (k as f32) * (std::f32::consts::TAU / 8.0);
+        let dx = ang.cos();
+        let dy = ang.sin();
+        cv.thick_line(
+            wheel_cx + dx * (wheel_r * 0.24),
+            wheel_cy + dy * (wheel_r * 0.24),
+            wheel_cx + dx * (wheel_r * 0.94),
+            wheel_cy + dy * (wheel_r * 0.94),
+            (1.5 * s).max(1.5),
+            if k % 2 == 0 { COL_AMBER } else { COL_AMBER_DIM },
+        );
+    }
+    // Orbiting roulette ball (counter-rotates on inner track)
+    let ball_ang = -spin * 1.65;
+    let bx = wheel_cx + ball_ang.cos() * (wheel_r * 0.78);
+    let by = wheel_cy + ball_ang.sin() * (wheel_r * 0.78);
+    cv.rect(bx - 3.0 * s, by - 3.0 * s, 6.0 * s, 6.0 * s, COL_AMBER_BRIGHT);
 }
 
 /// Legacy ASCII character-count word wrapper (kept public for existing callers/tests).
@@ -2698,10 +3759,137 @@ mod tests {
         assert_eq!(pm.current_action(), PauseAction::Quit);
         pm.move_selection(1);
         assert_eq!(pm.current_action(), PauseAction::Resume);
-        pm.move_selection(3);
+        pm.move_selection(5);
         assert_eq!(pm.current_action(), PauseAction::Controls);
         pm.show_controls = !pm.show_controls;
         assert!(pm.show_controls);
+    }
+
+    #[test]
+    fn frontend_overlays_emit_valid_single_draw_call_triangles() {
+        let mut font = FontAtlas::bitmap_only();
+
+        // MainMenu navigation & geometry
+        let mut mm = MainMenuUiState {
+            items: vec![
+                MainMenuAction::Continue,
+                MainMenuAction::NewGame,
+                MainMenuAction::LoadGame,
+                MainMenuAction::Settings,
+                MainMenuAction::Quit,
+            ],
+            selected: 0,
+            latest_save: Some(SaveSlotUiRow {
+                slot_label: "AUTOSAVE".into(),
+                occupied: true,
+                writable: false,
+                location_name: "Goodsprings".into(),
+                quest_title: "Back in the Saddle".into(),
+                level: 2,
+                hp: 110.0,
+                max_hp: 120.0,
+                caps: 145,
+                play_time_str: "00:15:30".into(),
+                timestamp_str: "2026-12-17 10:00".into(),
+            }),
+            status_line: String::new(),
+        };
+        assert_eq!(mm.current_action(), MainMenuAction::Continue);
+        mm.move_selection(-1);
+        assert_eq!(mm.current_action(), MainMenuAction::Quit);
+        mm.move_selection(1);
+        assert_eq!(mm.current_action(), MainMenuAction::Continue);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_main_menu_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::En, &mm);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_intro_cinematic_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &IntroCinematicUiState {
+                slide_idx: 0,
+                slide_count: 5,
+                title: "War... War never changes.".into(),
+                body: "In 2077, nuclear fire erased the old world.".into(),
+                slide_progress: 0.35,
+                fade_alpha: 0.0,
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_loading_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &LoadingUiState {
+                destination: "LOADING: GOODSPRINGS".into(),
+                tip: "Press [R1] to enter V.A.T.S.".into(),
+                lore_tag: "WASTELAND TIP".into(),
+                progress: 0.65,
+                spinner_phase: 1.2,
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_saveload_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &SaveLoadUiState {
+                mode: SaveLoadMode::Load,
+                slots: vec![mm.latest_save.clone().unwrap()],
+                selected: 0,
+                confirm_delete: false,
+                status_line: String::new(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_settings_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &SettingsUiState {
+                selected: 1,
+                master_volume: 90,
+                music_volume: 70,
+                look_sensitivity: 1.25,
+                render_scale: 0.85,
+                show_controls: false,
+                status_line: String::new(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_death_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::En,
+            &DeathUiState {
+                selected: 0,
+                has_any_save: true,
+                latest_save_hint: Some("Goodsprings".into()),
+                location: "Goodsprings Source".into(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
     }
 
     #[test]

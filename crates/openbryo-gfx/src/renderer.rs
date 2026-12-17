@@ -26,8 +26,11 @@ use openbryo_world::{AlphaMode, Vertex};
 
 use crate::font::FontConfig;
 use crate::gl::*;
-use crate::hud::{HudRenderer, HudState, UiOverlay};
-use crate::shader::{BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS};
+use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
+use crate::i18n::UiLang;
+use crate::shader::{
+    BackdropProgram, BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS,
+};
 
 /// Cap persistent cross-cell GPU texture cache at 96 MiB to stay safe on 1 GiB handhelds.
 const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -399,8 +402,58 @@ enum TexStorageKind {
     Missing,
 }
 
+/// Specification for a full-screen Fallout artwork backdrop rendered behind front-end menus,
+/// opening story slides, and loading screens.
+#[derive(Clone, Debug)]
+pub struct BackdropSpec<'a> {
+    pub tex_path: &'a str,
+    pub pan_phase: f32,
+    pub darken_alpha: f32,
+}
+
+/// Compute cover-crop UV scale & offset with subtle Ken Burns zoom (`1.00..1.05`) and safe pan
+/// clamped strictly within `[0, 1]` so 16:9 Fallout artwork is never squashed on 4:3 displays.
+pub fn compute_backdrop_uv_rect(
+    tex_w: u32,
+    tex_h: u32,
+    view_w: i32,
+    view_h: i32,
+    pan_phase: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let tw = tex_w.max(1) as f32;
+    let th = tex_h.max(1) as f32;
+    // Bethesda FNV widescreen UI textures (main_background.dds, loading_*.dds) are authored at
+    // 16:9 and packed into 1024x512 (2:1) power-of-two DDS surfaces.
+    let tex_aspect = if tex_w >= 512 && tex_w == tex_h.saturating_mul(2) {
+        16.0 / 9.0
+    } else {
+        tw / th
+    };
+    let view_aspect = (view_w.max(1) as f32) / (view_h.max(1) as f32);
+
+    let (base_sx, base_sy) = if tex_aspect > view_aspect {
+        ((view_aspect / tex_aspect).clamp(0.1, 1.0), 1.0)
+    } else {
+        (1.0, (tex_aspect / view_aspect).clamp(0.1, 1.0))
+    };
+
+    // Subtle slow Ken Burns zoom (1.00 .. 1.05) + gentle drift strictly inside bounds
+    let zoom = 1.0 + 0.05 * (0.5 - 0.5 * (pan_phase * 0.28).cos());
+    let sx = (base_sx / zoom).clamp(0.05, 1.0);
+    let sy = (base_sy / zoom).clamp(0.05, 1.0);
+    let max_pan_x = ((1.0 - sx) * 0.5).max(0.0);
+    let max_pan_y = ((1.0 - sy) * 0.5).max(0.0);
+    let pan_x = (pan_phase * 0.19).sin() * max_pan_x * 0.45;
+    let pan_y = (pan_phase * 0.14).cos() * max_pan_y * 0.45;
+    let ox = (0.5 - sx * 0.5 + pan_x).clamp(0.0, (1.0 - sx).max(0.0));
+    let oy = (0.5 - sy * 0.5 + pan_y).clamp(0.0, (1.0 - sy).max(0.0));
+    ([sx, sy], [ox, oy])
+}
+
 struct CachedTexture {
     id: GLuint,
+    width: u32,
+    height: u32,
     bytes: usize,
     etc2_bytes: usize,
     last_used_gen: u64,
@@ -464,6 +517,7 @@ pub struct Renderer {
     sky_prog: SkyProgram,
     water_prog: WaterProgram,
     blit_prog: BlitProgram,
+    backdrop_prog: BackdropProgram,
     hud: HudRenderer,
     empty_vao: GLuint,
     white_tex: GLuint,
@@ -492,6 +546,7 @@ impl Renderer {
         let sky_prog = SkyProgram::build(&gl)?;
         let water_prog = WaterProgram::build(&gl)?;
         let blit_prog = BlitProgram::build(&gl)?;
+        let backdrop_prog = BackdropProgram::build(&gl)?;
         let hud = HudRenderer::new_with_font(&gl, font_cfg)?;
 
         let mut empty_vao = 0;
@@ -515,6 +570,7 @@ impl Renderer {
             sky_prog,
             water_prog,
             blit_prog,
+            backdrop_prog,
             hud,
             empty_vao,
             white_tex,
@@ -940,10 +996,242 @@ impl Renderer {
             (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         }
         let state = HudState {
-            overlay: UiOverlay::Loading(message.to_string()),
+            overlay: UiOverlay::Loading(LoadingUiState {
+                destination: message.to_string(),
+                tip: String::new(),
+                lore_tag: String::new(),
+                progress: 0.65,
+                spinner_phase: 0.8,
+            }),
             ..Default::default()
         };
         self.hud.draw(&self.gl, w, h, &state);
+    }
+
+    /// Render an authentic full-screen Fallout Loading Screen with real DDS/ETC2 artwork,
+    /// destination banner, rotating roulette wheel spinner, and bilingual/LSCR wasteland tip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_loading_screen_art(
+        &mut self,
+        width: i32,
+        height: i32,
+        lang: UiLang,
+        tex_path: &str,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        loading: LoadingUiState,
+    ) {
+        let bd = BackdropSpec {
+            tex_path,
+            pan_phase: loading.spinner_phase * 0.4,
+            darken_alpha: 0.16,
+        };
+        let state = HudState {
+            lang,
+            overlay: UiOverlay::Loading(loading),
+            ..Default::default()
+        };
+        self.render_backdrop_and_hud(Some(&bd), vfs, tex_pack, &state, width, height);
+    }
+
+    /// Draw a full-screen Fallout DDS/ETC2 artwork backdrop with aspect-preserving cover-crop,
+    /// subtle Ken Burns zoom/pan (`1.00..1.05`), and dark gradient vignette scrim.
+    /// Falls back cleanly to a warm Fallout-amber atmospheric gradient if the texture is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_backdrop_texture(
+        &mut self,
+        tex_path: &str,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        pan_phase: f32,
+        darken_alpha: f32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        let (tex_id, tw, th, has_tex) = if !tex_path.is_empty() {
+            let norm = openbryo_formats::normalize_vfs_path(tex_path);
+            let id = self.get_or_upload_backdrop_texture(&norm, vfs, tex_pack);
+            if let Some(entry) = self.textures.get(&norm) {
+                let valid = entry.kind != TexStorageKind::Missing && entry.id != self.missing_tex;
+                (id, entry.width.max(1), entry.height.max(1), valid)
+            } else {
+                (self.missing_tex, 1024, 512, false)
+            }
+        } else {
+            (self.missing_tex, 1024, 512, false)
+        };
+
+        let (uv_scale, uv_offset) = compute_backdrop_uv_rect(tw, th, w, h, pan_phase);
+
+        unsafe {
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.Disable)(GL_DEPTH_TEST);
+            (self.gl.DepthMask)(GL_FALSE);
+            (self.gl.Disable)(GL_CULL_FACE);
+            (self.gl.Disable)(GL_BLEND);
+
+            (self.gl.UseProgram)(self.backdrop_prog.program);
+            (self.gl.ActiveTexture)(GL_TEXTURE0);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
+            (self.gl.Uniform1i)(self.backdrop_prog.u_tex, 0);
+            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_scale, uv_scale[0], uv_scale[1]);
+            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_offset, uv_offset[0], uv_offset[1]);
+            (self.gl.Uniform1f)(self.backdrop_prog.u_darken, darken_alpha.clamp(0.0, 0.92));
+            (self.gl.Uniform1f)(self.backdrop_prog.u_vignette, 1.0);
+            (self.gl.Uniform1f)(self.backdrop_prog.u_has_tex, if has_tex { 1.0 } else { 0.0 });
+
+            (self.gl.BindVertexArray)(self.empty_vao);
+            (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
+            (self.gl.BindVertexArray)(0);
+            (self.gl.DepthMask)(GL_TRUE);
+            (self.gl.Enable)(GL_DEPTH_TEST);
+        }
+        has_tex
+    }
+
+    /// Render a full-screen Fallout artwork backdrop plus single-draw-call HUD directly to `fbo = 0`
+    /// without requiring any 3D world geometry to be loaded (instant Main Title / Intro / Loading).
+    pub fn render_backdrop_and_hud(
+        &mut self,
+        backdrop: Option<&BackdropSpec<'_>>,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        hud_state: &HudState,
+        width: i32,
+        height: i32,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.ClearColor)(0.05, 0.035, 0.02, 1.0);
+            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+        if let Some(bd) = backdrop {
+            self.draw_backdrop_texture(
+                bd.tex_path,
+                vfs,
+                tex_pack,
+                bd.pan_phase,
+                bd.darken_alpha,
+                w,
+                h,
+            );
+        } else {
+            self.draw_backdrop_texture("", vfs, tex_pack, 0.0, 0.25, w, h);
+        }
+        self.hud.draw(&self.gl, w, h, hud_state);
+    }
+
+    /// Render a full-screen Fallout artwork backdrop + HUD into an offscreen FBO and save to PPM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_backdrop_hud_to_ppm<P: AsRef<Path>>(
+        &mut self,
+        backdrop: Option<&BackdropSpec<'_>>,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        hud_state: &HudState,
+        width: i32,
+        height: i32,
+        out_path: P,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+
+        let mut fbo = 0;
+        let mut color_rb = 0;
+        let mut depth_rb = 0;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        unsafe {
+            (self.gl.GenFramebuffers)(1, &mut fbo);
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
+
+            (self.gl.GenRenderbuffers)(1, &mut color_rb);
+            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, color_rb);
+            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_RGBA8, w, h);
+            (self.gl.FramebufferRenderbuffer)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER,
+                color_rb,
+            );
+
+            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
+            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
+            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            (self.gl.FramebufferRenderbuffer)(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_RENDERBUFFER,
+                depth_rb,
+            );
+
+            let status = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl.DeleteRenderbuffers)(1, &depth_rb);
+                (self.gl.DeleteRenderbuffers)(1, &color_rb);
+                (self.gl.DeleteFramebuffers)(1, &fbo);
+                return Err(format!("offscreen FBO incomplete: 0x{status:x}"));
+            }
+
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.ClearColor)(0.05, 0.035, 0.02, 1.0);
+            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+
+        if let Some(bd) = backdrop {
+            self.draw_backdrop_texture(
+                bd.tex_path,
+                vfs,
+                tex_pack,
+                bd.pan_phase,
+                bd.darken_alpha,
+                w,
+                h,
+            );
+        } else {
+            self.draw_backdrop_texture("", vfs, tex_pack, 0.0, 0.25, w, h);
+        }
+        self.hud.draw(&self.gl, w, h, hud_state);
+
+        unsafe {
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
+            (self.gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
+            (self.gl.ReadPixels)(
+                0,
+                0,
+                w,
+                h,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_mut_ptr() as *mut c_void,
+            );
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.DeleteRenderbuffers)(1, &depth_rb);
+            (self.gl.DeleteRenderbuffers)(1, &color_rb);
+            (self.gl.DeleteFramebuffers)(1, &fbo);
+        }
+
+        let mut f = File::create(out_path.as_ref())
+            .map_err(|e| format!("failed to create PPM {}: {e}", out_path.as_ref().display()))?;
+        write!(f, "P6\n{w} {h}\n255\n").map_err(|e| format!("PPM header write failed: {e}"))?;
+        let mut row_rgb = vec![0u8; (w as usize) * 3];
+        for y in (0..h as usize).rev() {
+            let row_src = &pixels[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            for x in 0..w as usize {
+                row_rgb[x * 3] = row_src[x * 4];
+                row_rgb[x * 3 + 1] = row_src[x * 4 + 1];
+                row_rgb[x * 3 + 2] = row_src[x * 4 + 2];
+            }
+            f.write_all(&row_rgb)
+                .map_err(|e| format!("PPM write failed: {e}"))?;
+        }
+        Ok(())
     }
 
     fn preload_textures_parallel(
@@ -1016,6 +1304,8 @@ impl Renderer {
                 path,
                 CachedTexture {
                     id: self.missing_tex,
+                    width: 1,
+                    height: 1,
                     bytes: 0,
                     etc2_bytes: 0,
                     last_used_gen: cur_gen,
@@ -1026,7 +1316,7 @@ impl Renderer {
         };
 
         let mut tex_id = 0;
-        let (vram_bytes, etc2_bytes, kind) = unsafe {
+        let (tex_w, tex_h, vram_bytes, etc2_bytes, kind) = unsafe {
             (self.gl.GenTextures)(1, &mut tex_id);
             (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
             (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
@@ -1054,7 +1344,7 @@ impl Renderer {
                         pixels.as_ptr() as *const c_void,
                     );
                     (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-                    (vram_bytes, 0, TexStorageKind::Rgb565)
+                    (width, height, vram_bytes, 0, TexStorageKind::Rgb565)
                 }
                 DecodedTexPayload::Rgba8 {
                     width,
@@ -1074,7 +1364,7 @@ impl Renderer {
                         pixels.as_ptr() as *const c_void,
                     );
                     (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-                    (vram_bytes, 0, TexStorageKind::Rgba8)
+                    (width, height, vram_bytes, 0, TexStorageKind::Rgba8)
                 }
                 #[cfg(not(target_os = "macos"))]
                 DecodedTexPayload::Etc2Compressed(enc) => {
@@ -1107,7 +1397,7 @@ impl Renderer {
                         Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
                         Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
                     };
-                    (etc2_sz, etc2_sz, kind)
+                    (enc.width, enc.height, etc2_sz, etc2_sz, kind)
                 }
                 #[cfg(target_os = "macos")]
                 DecodedTexPayload::Etc2DecodedMips {
@@ -1116,6 +1406,7 @@ impl Renderer {
                     vram_bytes,
                     mips,
                 } => {
+                    let (bw, bh) = mips.first().map(|(w, h, _)| (*w, *h)).unwrap_or((1, 1));
                     for (level, (mw, mh, pixels)) in mips.iter().enumerate() {
                         (self.gl.TexImage2D)(
                             GL_TEXTURE_2D,
@@ -1139,7 +1430,7 @@ impl Renderer {
                         Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
                         Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
                     };
-                    (vram_bytes, etc2_bytes, kind)
+                    (bw, bh, vram_bytes, etc2_bytes, kind)
                 }
             };
 
@@ -1154,6 +1445,8 @@ impl Renderer {
             path,
             CachedTexture {
                 id: tex_id,
+                width: tex_w,
+                height: tex_h,
                 bytes: vram_bytes,
                 etc2_bytes,
                 last_used_gen: cur_gen,
@@ -1179,6 +1472,32 @@ impl Renderer {
 
         let payload = decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex);
         self.upload_decoded_texture(path.to_string(), payload)
+    }
+
+    fn get_or_upload_backdrop_texture(
+        &mut self,
+        path: &str,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+    ) -> GLuint {
+        let cur_gen = self.cache_gen;
+        if let Some(entry) = self.textures.get_mut(path) {
+            entry.last_used_gen = cur_gen;
+            return entry.id;
+        }
+
+        // Decode backdrops up to 1024px so full-screen Fallout artwork stays razor sharp.
+        let payload = decode_texture_payload(path, vfs, tex_pack, 1024, false);
+        let id = self.upload_decoded_texture(path.to_string(), payload);
+        if id != self.missing_tex {
+            unsafe {
+                (self.gl.BindTexture)(GL_TEXTURE_2D, id);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+        }
+        self.recompute_texture_stats();
+        id
     }
 
     fn evict_stale_textures_if_needed(&mut self, cur_gen: u64) {
@@ -1742,7 +2061,9 @@ impl Renderer {
             let modal_open = matches!(
                 params.hud.map(|h| &h.overlay),
                 Some(
-                    UiOverlay::Dialogue(_)
+                    UiOverlay::MainMenu(_)
+                        | UiOverlay::IntroCinematic(_)
+                        | UiOverlay::Dialogue(_)
                         | UiOverlay::CharGen(_)
                         | UiOverlay::LevelUp(_)
                         | UiOverlay::PipBoy(_)
@@ -1750,6 +2071,9 @@ impl Renderer {
                         | UiOverlay::Barter(_)
                         | UiOverlay::Lockpick(_)
                         | UiOverlay::Pause(_)
+                        | UiOverlay::SaveLoad(_)
+                        | UiOverlay::Settings(_)
+                        | UiOverlay::Death(_)
                         | UiOverlay::Loading(_)
                 )
             );
@@ -2198,6 +2522,7 @@ impl Drop for Renderer {
             (self.gl.DeleteProgram)(self.sky_prog.program);
             (self.gl.DeleteProgram)(self.water_prog.program);
             (self.gl.DeleteProgram)(self.blit_prog.program);
+            (self.gl.DeleteProgram)(self.backdrop_prog.program);
         }
     }
 }
@@ -2453,5 +2778,21 @@ mod tests {
         // Medium prop threshold (4800u) keeps visible at 2400u, culls when scaled to 0.4
         assert!(!should_distance_cull(cam, &aabb, 4800.0, 1.0));
         assert!(should_distance_cull(cam, &aabb, 4800.0, 0.4));
+    }
+
+    #[test]
+    fn backdrop_cover_crop_preserves_aspect_and_stays_in_uv_bounds() {
+        // 1024x512 FNV widescreen backdrop (16:9 authored) on 640x480 (4:3) crops horizontally
+        let (sc_43, off_43) = compute_backdrop_uv_rect(1024, 512, 640, 480, 0.0);
+        assert!(sc_43[0] < 0.78 && sc_43[0] > 0.70, "expected ~0.75 x scale, got {:?}", sc_43);
+        assert!((sc_43[1] - 1.0).abs() < 0.01);
+        assert!(off_43[0] > 0.10 && off_43[0] + sc_43[0] <= 1.001);
+
+        // 1024x512 on 1280x720 (16:9) fills full frame cleanly with Ken Burns zoom inside [0, 1]
+        for phase in [0.0f32, 3.0, 7.5, 14.0] {
+            let (sc, off) = compute_backdrop_uv_rect(1024, 512, 1280, 720, phase);
+            assert!(off[0] >= 0.0 && off[1] >= 0.0);
+            assert!(off[0] + sc[0] <= 1.001 && off[1] + sc[1] <= 1.001);
+        }
     }
 }

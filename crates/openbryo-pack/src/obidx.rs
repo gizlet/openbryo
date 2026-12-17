@@ -11,9 +11,10 @@ use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, ByteSpan, CellLighting, CellMeta,
     CompiledScript, Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo,
     DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
-    HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord, MiscRecord,
-    NpcRecord, QuestObjective, QuestRecord, QuestStage, RaceGenderParts, RaceRecord, ScriptRecord,
-    ScriptVar, SoundRecord, TextureSet, WeaponRecord, WorldMeta,
+    HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord,
+    LoadingScreenRecord, MiscRecord, NpcRecord, QuestObjective, QuestRecord, QuestStage,
+    RaceGenderParts, RaceRecord, ScriptRecord, ScriptVar, SoundRecord, TextureSet, WeaponRecord,
+    WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -416,6 +417,15 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
     for k in vtyp_keys {
         w.write_u32(k);
         w.write_str(&esm.voice_types[&k]);
+    }
+
+    // 27. Loading Screens (`LSCR`)
+    w.write_u32(esm.loading_screens.len() as u32);
+    for ls in &esm.loading_screens {
+        w.write_u32(ls.form_id);
+        w.write_str(&ls.edid);
+        w.write_str(&ls.icon);
+        w.write_str(&ls.desc);
     }
 
     w.into_bytes()
@@ -1102,6 +1112,18 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         voice_types.insert(fid, edid);
     }
 
+    // 27. Loading Screens (`LSCR`)
+    let lsn = r.read_u32()? as usize;
+    let mut loading_screens = Vec::with_capacity(lsn);
+    for _ in 0..lsn {
+        loading_screens.push(LoadingScreenRecord {
+            form_id: r.read_u32()?,
+            edid: r.read_str()?,
+            icon: r.read_str()?,
+            desc: r.read_str()?,
+        });
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1133,7 +1155,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         dial_grup,
         Some(dialogue),
     )
-    .with_voice_types(voice_types))
+    .with_voice_types(voice_types)
+    .with_loading_screens(loading_screens))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1672,12 +1695,25 @@ mod tests {
         .with_voice_types(HashMap::from([(
             0x0010_512d,
             "MaleAdult04".to_string(),
-        )]));
+        )]))
+        .with_loading_screens(vec![LoadingScreenRecord {
+            form_id: 0x0016_6d93,
+            edid: "EnclaveLoadScreen01".into(),
+            icon: "textures\\interface\\loading\\loading_desktop01.dds".into(),
+            desc: "War never changes in the Mojave Wasteland.".into(),
+        }]);
 
         let bytes = encode_esm_index(&esm);
         let decoded = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
 
         assert_eq!(decoded.base_objects.len(), 1);
+        assert_eq!(decoded.loading_screens.len(), 1);
+        assert_eq!(decoded.loading_screens[0].edid, "EnclaveLoadScreen01");
+        assert_eq!(
+            decoded.loading_screens[0].icon,
+            "textures\\interface\\loading\\loading_desktop01.dds"
+        );
+        assert!(decoded.loading_screens[0].desc.contains("Mojave"));
         assert_eq!(
             decoded.resolve_actor_voice_type(0x104C78, false),
             Some("MaleAdult04")

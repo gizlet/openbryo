@@ -3,16 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, GUIDED_STAGE_TALK_DOC};
 
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+pub const SAVE_FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
     pub version: u32,
+    pub slot_label: String,
+    pub location_name: String,
+    pub quest_title: String,
+    pub play_time_secs: u64,
+    pub saved_at_unix: u64,
     pub cell_spec: String,
     pub world_edid: String,
     pub pos: [f32; 3],
@@ -126,8 +132,19 @@ impl SaveData {
         passed_skill_checks.sort_unstable();
         let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
 
+        let quest_title = rpg
+            .quests
+            .first()
+            .map(|q| q.title.clone())
+            .unwrap_or_default();
+
         Self {
             version: SAVE_FORMAT_VERSION,
+            slot_label: String::new(),
+            location_name: cell_spec.to_string(),
+            quest_title,
+            play_time_secs: 0,
+            saved_at_unix: now_unix_secs(),
             cell_spec: cell_spec.to_string(),
             world_edid: world_edid.to_string(),
             pos: foot_pos,
@@ -184,6 +201,22 @@ impl SaveData {
             disabled_refs,
             script_locals,
         }
+    }
+
+    pub fn with_metadata(
+        mut self,
+        slot_label: impl Into<String>,
+        location_name: impl Into<String>,
+        quest_title: impl Into<String>,
+        play_time_secs: u64,
+        saved_at_unix: u64,
+    ) -> Self {
+        self.slot_label = slot_label.into();
+        self.location_name = location_name.into();
+        self.quest_title = quest_title.into();
+        self.play_time_secs = play_time_secs;
+        self.saved_at_unix = saved_at_unix;
+        self
     }
 
     pub fn into_rpg_state(&self, esm: &EsmIndex) -> RpgState {
@@ -290,8 +323,13 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"version\": {},\n  \"cell_spec\": {},\n  \"world_edid\": {},\n  \"pos\": [{:.4}, {:.4}, {:.4}],\n  \"yaw_deg\": {:.4},\n  \"pitch_deg\": {:.4},\n  \"walk_mode\": {},\n  \"hour\": {:.4},\n",
+                "  \"version\": {},\n  \"slot_label\": {},\n  \"location_name\": {},\n  \"quest_title\": {},\n  \"play_time_secs\": {},\n  \"saved_at_unix\": {},\n  \"cell_spec\": {},\n  \"world_edid\": {},\n  \"pos\": [{:.4}, {:.4}, {:.4}],\n  \"yaw_deg\": {:.4},\n  \"pitch_deg\": {:.4},\n  \"walk_mode\": {},\n  \"hour\": {:.4},\n",
                 self.version,
+                json_str(&self.slot_label),
+                json_str(&self.location_name),
+                json_str(&self.quest_title),
+                self.play_time_secs,
+                self.saved_at_unix,
                 json_str(&self.cell_spec),
                 json_str(&self.world_edid),
                 self.pos[0],
@@ -465,6 +503,12 @@ impl SaveData {
                 _ => default,
             }
         };
+        let get_u64 = |k: &str, default: u64| -> u64 {
+            match map.get(k) {
+                Some(JsonVal::Num(n)) if *n >= 0.0 => *n as u64,
+                _ => default,
+            }
+        };
         let get_bool = |k: &str, default: bool| -> bool {
             match map.get(k) {
                 Some(JsonVal::Bool(b)) => *b,
@@ -630,9 +674,28 @@ impl SaveData {
             }
         }
 
+        let cell_spec = get_str("cell_spec", "Goodsprings");
+        let location_name = {
+            let v = get_str("location_name", "");
+            if v.is_empty() { cell_spec.clone() } else { v }
+        };
+        let quest_title = {
+            let v = get_str("quest_title", "");
+            if v.is_empty() {
+                quests.first().map(|q| q.2.clone()).unwrap_or_default()
+            } else {
+                v
+            }
+        };
+
         Ok(Self {
             version: get_u32("version", SAVE_FORMAT_VERSION),
-            cell_spec: get_str("cell_spec", "Goodsprings"),
+            slot_label: get_str("slot_label", ""),
+            location_name,
+            quest_title,
+            play_time_secs: get_u64("play_time_secs", 0),
+            saved_at_unix: get_u64("saved_at_unix", 0),
+            cell_spec,
             world_edid: get_str("world_edid", "WastelandNV"),
             pos,
             yaw_deg: get_f32("yaw_deg", 0.0),
@@ -708,6 +771,450 @@ pub fn resolve_save_path(explicit: Option<&Path>) -> PathBuf {
         }
     }
     PathBuf::from("openbryo_save.json")
+}
+
+/// Resolve the multi-slot save & settings directory:
+/// `--save-dir` > parent dir of `--save` > `$GIZLET_SAVE_DIR` > `./saves`.
+pub fn resolve_save_dir(explicit_dir: Option<&Path>, explicit_save_file: Option<&Path>) -> PathBuf {
+    if let Some(d) = explicit_dir {
+        return d.to_path_buf();
+    }
+    if let Some(f) = explicit_save_file {
+        if let Some(parent) = f.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    if let Ok(dir) = std::env::var("GIZLET_SAVE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    PathBuf::from("saves")
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Format a Unix epoch timestamp (UTC) as `"YYYY-MM-DD HH:MM"` without external crate dependencies.
+pub fn format_unix_timestamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "--".to_string();
+    }
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+
+    // Howard Hinnant's civil-from-days algorithm (exact Gregorian calendar conversion)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+/// Format elapsed gameplay seconds as `"HH:MM:SS"`.
+pub fn format_play_time(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SaveSlotId {
+    Autosave,
+    Quicksave,
+    Manual(u8),
+}
+
+impl SaveSlotId {
+    pub const ALL: [Self; 8] = [
+        Self::Autosave,
+        Self::Quicksave,
+        Self::Manual(1),
+        Self::Manual(2),
+        Self::Manual(3),
+        Self::Manual(4),
+        Self::Manual(5),
+        Self::Manual(6),
+    ];
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::Autosave => "autosave.json",
+            Self::Quicksave => "quicksave.json",
+            Self::Manual(1) => "slot_1.json",
+            Self::Manual(2) => "slot_2.json",
+            Self::Manual(3) => "slot_3.json",
+            Self::Manual(4) => "slot_4.json",
+            Self::Manual(5) => "slot_5.json",
+            Self::Manual(6) => "slot_6.json",
+            Self::Manual(_) => "slot_6.json",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Autosave => "AUTOSAVE",
+            Self::Quicksave => "QUICKSAVE",
+            Self::Manual(1) => "SLOT 1",
+            Self::Manual(2) => "SLOT 2",
+            Self::Manual(3) => "SLOT 3",
+            Self::Manual(4) => "SLOT 4",
+            Self::Manual(5) => "SLOT 5",
+            Self::Manual(6) => "SLOT 6",
+            Self::Manual(_) => "SLOT",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Autosave => "自动存档",
+            Self::Quicksave => "快速存档",
+            Self::Manual(1) => "手动存档 1",
+            Self::Manual(2) => "手动存档 2",
+            Self::Manual(3) => "手动存档 3",
+            Self::Manual(4) => "手动存档 4",
+            Self::Manual(5) => "手动存档 5",
+            Self::Manual(6) => "手动存档 6",
+            Self::Manual(_) => "手动存档",
+        }
+    }
+
+    pub fn is_manual_writable(self) -> bool {
+        !matches!(self, Self::Autosave)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveSlotSummary {
+    pub slot: SaveSlotId,
+    pub occupied: bool,
+    pub location_name: String,
+    pub cell_spec: String,
+    pub quest_title: String,
+    pub level: u32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub caps: u32,
+    pub play_time_secs: u64,
+    pub saved_at_unix: u64,
+    pub timestamp_str: String,
+}
+
+impl SaveSlotSummary {
+    pub fn empty(slot: SaveSlotId) -> Self {
+        Self {
+            slot,
+            occupied: false,
+            location_name: String::new(),
+            cell_spec: String::new(),
+            quest_title: String::new(),
+            level: 1,
+            hp: 0.0,
+            max_hp: 0.0,
+            caps: 0,
+            play_time_secs: 0,
+            saved_at_unix: 0,
+            timestamp_str: String::new(),
+        }
+    }
+}
+
+/// Multi-slot save file manager (`autosave.json`, `quicksave.json`, `slot_1..6.json`) with
+/// backward-compatible discovery of legacy `save0.json` for `Quicksave`.
+pub struct SaveManager;
+
+impl SaveManager {
+    pub fn slot_path(dir: &Path, slot: SaveSlotId) -> PathBuf {
+        dir.join(slot.filename())
+    }
+
+    fn resolve_readable_path(dir: &Path, slot: SaveSlotId) -> Option<PathBuf> {
+        let primary = Self::slot_path(dir, slot);
+        if primary.is_file() {
+            return Some(primary);
+        }
+        if slot == SaveSlotId::Quicksave {
+            let legacy = dir.join("save0.json");
+            if legacy.is_file() {
+                return Some(legacy);
+            }
+        }
+        None
+    }
+
+    fn file_mtime_unix(path: &Path) -> u64 {
+        fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn list_slots(dir: &Path) -> Vec<SaveSlotSummary> {
+        let mut out = Vec::with_capacity(SaveSlotId::ALL.len());
+        for slot in SaveSlotId::ALL {
+            let Some(path) = Self::resolve_readable_path(dir, slot) else {
+                out.push(SaveSlotSummary::empty(slot));
+                continue;
+            };
+            match SaveData::read_from_file(&path) {
+                Ok(sd) => {
+                    let ts = if sd.saved_at_unix > 0 {
+                        sd.saved_at_unix
+                    } else {
+                        Self::file_mtime_unix(&path)
+                    };
+                    let loc = if !sd.location_name.is_empty() {
+                        sd.location_name
+                    } else {
+                        sd.cell_spec.clone()
+                    };
+                    out.push(SaveSlotSummary {
+                        slot,
+                        occupied: true,
+                        location_name: loc,
+                        cell_spec: sd.cell_spec,
+                        quest_title: sd.quest_title,
+                        level: sd.level,
+                        hp: sd.hp,
+                        max_hp: sd.max_hp,
+                        caps: sd.caps,
+                        play_time_secs: sd.play_time_secs,
+                        saved_at_unix: ts,
+                        timestamp_str: format_unix_timestamp(ts),
+                    });
+                }
+                Err(_) => out.push(SaveSlotSummary::empty(slot)),
+            }
+        }
+        out
+    }
+
+    pub fn latest_slot(dir: &Path) -> Option<SaveSlotSummary> {
+        Self::list_slots(dir)
+            .into_iter()
+            .filter(|s| s.occupied)
+            .max_by_key(|s| {
+                // Prefer highest timestamp; break ties by preferring Autosave > Quicksave > Manual
+                let tie_prio = match s.slot {
+                    SaveSlotId::Autosave => 8u8,
+                    SaveSlotId::Quicksave => 7u8,
+                    SaveSlotId::Manual(n) => 7u8.saturating_sub(n),
+                };
+                (s.saved_at_unix, tie_prio)
+            })
+    }
+
+    pub fn save_to_slot(dir: &Path, slot: SaveSlotId, data: &SaveData) -> Result<PathBuf, String> {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create save dir {}: {e}", dir.display()))?;
+        let mut tagged = data.clone();
+        if tagged.slot_label.is_empty() {
+            tagged.slot_label = slot.label_en().to_string();
+        }
+        if tagged.saved_at_unix == 0 {
+            tagged.saved_at_unix = now_unix_secs();
+        }
+        let path = Self::slot_path(dir, slot);
+        let tmp_path = dir.join(format!(".{}.tmp", slot.filename()));
+        fs::write(&tmp_path, tagged.to_json())
+            .map_err(|e| format!("failed to write temp save {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &path).or_else(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(&path, tagged.to_json())
+        }).map_err(|e| format!("failed to commit save {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    pub fn load_from_slot(dir: &Path, slot: SaveSlotId) -> Result<SaveData, String> {
+        let path = Self::resolve_readable_path(dir, slot)
+            .ok_or_else(|| format!("save slot {} is empty", slot.label_en()))?;
+        SaveData::read_from_file(path)
+    }
+
+    pub fn delete_slot(dir: &Path, slot: SaveSlotId) -> Result<(), String> {
+        let primary = Self::slot_path(dir, slot);
+        let mut deleted = false;
+        if primary.is_file() {
+            fs::remove_file(&primary)
+                .map_err(|e| format!("failed to delete {}: {e}", primary.display()))?;
+            deleted = true;
+        }
+        if slot == SaveSlotId::Quicksave {
+            let legacy = dir.join("save0.json");
+            if legacy.is_file() {
+                let _ = fs::remove_file(&legacy);
+                deleted = true;
+            }
+        }
+        if deleted {
+            Ok(())
+        } else {
+            Err(format!("save slot {} is already empty", slot.label_en()))
+        }
+    }
+}
+
+/// Persistent user settings stored in `<save_dir>/settings.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserSettings {
+    /// `"zh"`, `"en"`, or `"auto"`.
+    pub lang: String,
+    /// `0..=100` (10% steps).
+    pub master_volume: u8,
+    /// `0..=100` (10% steps).
+    pub music_volume: u8,
+    /// `0.5..=2.0` (0.25 steps).
+    pub look_sensitivity: f32,
+    /// One of `1.0`, `0.85`, `0.75`.
+    pub render_scale: f32,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            lang: "auto".to_string(),
+            master_volume: 100,
+            music_volume: 80,
+            look_sensitivity: 1.0,
+            render_scale: 1.0,
+        }
+    }
+}
+
+impl UserSettings {
+    pub const RENDER_SCALES: [f32; 3] = [1.0, 0.85, 0.75];
+
+    pub fn clamp_in_place(&mut self) {
+        let low = self.lang.trim().to_ascii_lowercase();
+        self.lang = if low.starts_with("zh") {
+            "zh".to_string()
+        } else if low.starts_with("en") {
+            "en".to_string()
+        } else {
+            "auto".to_string()
+        };
+        self.master_volume = ((self.master_volume.min(100) + 5) / 10 * 10).min(100);
+        self.music_volume = ((self.music_volume.min(100) + 5) / 10 * 10).min(100);
+        self.look_sensitivity = ((self.look_sensitivity.clamp(0.5, 2.0) * 4.0).round() / 4.0)
+            .clamp(0.5, 2.0);
+        // Snap render scale to nearest supported preset (`1.0`, `0.85`, `0.75`)
+        self.render_scale = Self::RENDER_SCALES
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                (a - self.render_scale)
+                    .abs()
+                    .total_cmp(&(b - self.render_scale).abs())
+            })
+            .unwrap_or(1.0);
+    }
+
+    pub fn step_master_volume(&mut self, delta: i32) {
+        let next = (self.master_volume as i32 + delta * 10).clamp(0, 100);
+        self.master_volume = next as u8;
+    }
+
+    pub fn step_music_volume(&mut self, delta: i32) {
+        let next = (self.music_volume as i32 + delta * 10).clamp(0, 100);
+        self.music_volume = next as u8;
+    }
+
+    pub fn step_look_sensitivity(&mut self, delta: i32) {
+        let next = (self.look_sensitivity + delta as f32 * 0.25).clamp(0.5, 2.0);
+        self.look_sensitivity = (next * 4.0).round() / 4.0;
+    }
+
+    pub fn step_render_scale(&mut self, delta: i32) {
+        let cur_idx = Self::RENDER_SCALES
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (*a - self.render_scale)
+                    .abs()
+                    .total_cmp(&(*b - self.render_scale).abs())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let n = Self::RENDER_SCALES.len() as i32;
+        let next_idx = ((cur_idx as i32 + delta).rem_euclid(n)) as usize;
+        self.render_scale = Self::RENDER_SCALES[next_idx];
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2}\n}}\n",
+            json_str(&self.lang),
+            self.master_volume,
+            self.music_volume,
+            self.look_sensitivity,
+            self.render_scale,
+        )
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut p = JsonParser::new(text);
+        let root = p.parse_value()?;
+        let JsonVal::Object(map) = root else {
+            return Err("settings root must be a JSON object".into());
+        };
+        let mut s = Self::default();
+        if let Some(JsonVal::Str(v)) = map.get("lang") {
+            s.lang = v.clone();
+        }
+        if let Some(JsonVal::Num(n)) = map.get("master_volume") {
+            s.master_volume = n.clamp(0.0, 100.0).round() as u8;
+        }
+        if let Some(JsonVal::Num(n)) = map.get("music_volume") {
+            s.music_volume = n.clamp(0.0, 100.0).round() as u8;
+        }
+        if let Some(JsonVal::Num(n)) = map.get("look_sensitivity") {
+            s.look_sensitivity = *n as f32;
+        }
+        if let Some(JsonVal::Num(n)) = map.get("render_scale") {
+            s.render_scale = *n as f32;
+        }
+        s.clamp_in_place();
+        Ok(s)
+    }
+
+    pub fn settings_path(save_dir: &Path) -> PathBuf {
+        save_dir.join("settings.json")
+    }
+
+    pub fn load_from_dir(save_dir: &Path) -> Self {
+        let p = Self::settings_path(save_dir);
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|txt| Self::from_json(&txt).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_dir(&self, save_dir: &Path) -> Result<PathBuf, String> {
+        fs::create_dir_all(save_dir)
+            .map_err(|e| format!("failed to create settings dir {}: {e}", save_dir.display()))?;
+        let p = Self::settings_path(save_dir);
+        fs::write(&p, self.to_json())
+            .map_err(|e| format!("failed to write settings {}: {e}", p.display()))?;
+        Ok(p)
+    }
 }
 
 fn json_str(s: &str) -> String {
@@ -1069,5 +1576,97 @@ mod tests {
         assert_eq!(loaded.passed_skill_checks, vec![0x0010_4c4b]);
         assert!((loaded.pos[0] - 1234.5).abs() < 1e-2);
         assert!((loaded.hp - 92.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn save_manager_multi_slot_save_list_latest_load_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_savemgr_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Initially all 8 slots exist and are empty
+        let initial = SaveManager::list_slots(&dir);
+        assert_eq!(initial.len(), 8);
+        assert!(initial.iter().all(|s| !s.occupied));
+        assert!(SaveManager::latest_slot(&dir).is_none());
+
+        let mut rpg1 = RpgState::default();
+        rpg1.level = 2;
+        rpg1.caps = 120;
+        let sd1 = SaveData::from_runtime(
+            "GSDocMitchellHouse",
+            "WastelandNV",
+            [1.0, 2.0, 3.0],
+            0.0,
+            0.0,
+            true,
+            15.5,
+            &rpg1,
+        )
+        .with_metadata("SLOT 1", "Doc Mitchell's House", "Ain't That a Kick in the Head", 185, 1_700_000_000);
+        SaveManager::save_to_slot(&dir, SaveSlotId::Manual(1), &sd1).unwrap();
+
+        let mut rpg2 = RpgState::default();
+        rpg2.level = 3;
+        rpg2.caps = 240;
+        let sd2 = SaveData::from_runtime(
+            "Goodsprings",
+            "WastelandNV",
+            [10.0, 20.0, 30.0],
+            90.0,
+            0.0,
+            true,
+            16.0,
+            &rpg2,
+        )
+        .with_metadata("AUTOSAVE", "Goodsprings", "Back in the Saddle", 740, 1_700_003_600);
+        SaveManager::save_to_slot(&dir, SaveSlotId::Autosave, &sd2).unwrap();
+
+        let latest = SaveManager::latest_slot(&dir).expect("latest slot");
+        assert_eq!(latest.slot, SaveSlotId::Autosave);
+        assert_eq!(latest.location_name, "Goodsprings");
+        assert_eq!(latest.level, 3);
+        assert_eq!(latest.caps, 240);
+        assert_eq!(latest.play_time_secs, 740);
+        assert_eq!(format_play_time(740), "00:12:20");
+        assert_eq!(format_unix_timestamp(1_700_003_600), "2023-11-14 23:13");
+
+        let loaded = SaveManager::load_from_slot(&dir, SaveSlotId::Manual(1)).unwrap();
+        assert_eq!(loaded.location_name, "Doc Mitchell's House");
+        assert_eq!(loaded.play_time_secs, 185);
+
+        SaveManager::delete_slot(&dir, SaveSlotId::Autosave).unwrap();
+        let next_latest = SaveManager::latest_slot(&dir).expect("fallback latest");
+        assert_eq!(next_latest.slot, SaveSlotId::Manual(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_settings_json_roundtrip_and_stepping() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_settings_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut s = UserSettings::default();
+        s.lang = "zh".to_string();
+        s.step_master_volume(-2); // 100 -> 80
+        s.step_music_volume(-3); // 80 -> 50
+        s.step_look_sensitivity(2); // 1.0 -> 1.5
+        s.step_render_scale(1); // 1.0 -> 0.85
+        s.save_to_dir(&dir).unwrap();
+
+        let loaded = UserSettings::load_from_dir(&dir);
+        assert_eq!(loaded.lang, "zh");
+        assert_eq!(loaded.master_volume, 80);
+        assert_eq!(loaded.music_volume, 50);
+        assert!((loaded.look_sensitivity - 1.5).abs() < 1e-3);
+        assert!((loaded.render_scale - 0.85).abs() < 1e-3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

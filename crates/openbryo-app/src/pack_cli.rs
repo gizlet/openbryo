@@ -126,13 +126,18 @@ pub fn run_pack_subcommand(args: &[String]) {
         }
     );
     println!(
-        "Viewmodel meshes:   {} packed ({:.2} MiB) | KF anims: {} packed ({:.2} MiB) | Voices: {} clips ({:.2} MiB) | Radio: {} tracks | SFX: {}",
+        "Viewmodel meshes:   {} packed ({:.2} MiB) | KF anims: {} packed ({:.2} MiB) | Voices: {} clips ({:.2} MiB)",
         m.mesh_count,
         mib(m.meshes_bytes),
         m.anim_count,
         mib(m.anims_bytes),
         m.voice_count,
         mib(m.voices_bytes),
+    );
+    println!(
+        "Front-End & Audio:  {} LSCR tips | {} title/intro music | {} Mojave Radio tracks | {} SFX",
+        m.loading_screen_count,
+        m.frontend_music_count,
         m.radio_count,
         report.sfx_extracted
     );

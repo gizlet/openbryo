@@ -1,3 +1,5 @@
+mod frontend;
+mod frontend_test;
 mod m4_test;
 mod m5_test;
 mod pack_cli;
@@ -20,14 +22,16 @@ use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation};
 use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CharGenUiState, CompassState, CrosshairTarget, DialogueUiState,
-    EnemyBarState, HitMarkerState, HudState, LevelUpUiState, LockpickUiState, LootItemRow,
-    LootUiState, PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow,
-    PipBoyTab, PipBoyUiState, UiOverlay, VatsPartRow, VatsUiState,
+    BarterRow, BarterUiState, CharGenUiState, CompassState, CrosshairTarget, DeathAction,
+    DialogueUiState, EnemyBarState, HitMarkerState, HudState, LevelUpUiState, LockpickUiState,
+    LootItemRow, LootUiState, MainMenuAction, PauseAction, PauseMenuState, PauseUiState,
+    PipBoyItemRow, PipBoyQuestRow, PipBoyTab, PipBoyUiState, SaveLoadMode, SettingsRow, UiOverlay,
+    VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
-    should_distance_cull, Camera, MojaveEnvironment, RenderParams, Renderer, ViewmodelAnim,
+    should_distance_cull, BackdropSpec, Camera, MojaveEnvironment, RenderParams, Renderer,
+    ViewmodelAnim,
 };
 use openbryo_gfx::sdl::{
     SdlEvent, SdlWindow, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
@@ -63,12 +67,20 @@ use openbryo_world::rpg::{
     GUIDED_STAGE_EXPLORE_MOJAVE, GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_SUNNY,
     GUIDED_STAGE_TALK_DOC,
 };
-use openbryo_world::save::{resolve_save_path, SaveData};
+use openbryo_world::save::{
+    now_unix_secs, resolve_save_dir, resolve_save_path, SaveData, SaveManager, SaveSlotId,
+    UserSettings,
+};
 use openbryo_world::scene::{
     load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
 };
 use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
 use openbryo_world::Vertex;
+
+use crate::frontend::{
+    find_special_music_mp3, resolve_main_backdrop_path, DeathOverlayState, IntroCinematicState,
+    LoadingScreenPicker, MainMenuState, OverlayOrigin, SaveLoadOverlayState, SettingsOverlayState,
+};
 
 const DOOR_INTERACT_REACH: f32 = 185.0;
 const ITEM_INTERACT_REACH: f32 = 175.0;
@@ -89,14 +101,19 @@ struct CliArgs {
     hour: f32,
     draw_dist: f32,
     render_scale: f32,
+    render_scale_explicit: bool,
     walk_mode: bool,
     show_hud: bool,
     enable_audio: bool,
     no_intro: bool,
+    title_screen: bool,
+    quick_start: bool,
     lang: UiLang,
+    lang_explicit: bool,
     font_path: Option<PathBuf>,
     bitmap_font: bool,
     save_path: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     screenshot_ui: Option<String>,
     anim_time: Option<f32>,
@@ -108,6 +125,7 @@ struct CliArgs {
     test_m4: bool,
     test_m5: bool,
     test_phase_a: bool,
+    test_frontend: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -124,14 +142,19 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut hour = 15.5f32;
     let mut draw_dist = 1.0f32;
     let mut render_scale = 1.0f32;
+    let mut render_scale_explicit = false;
     let mut walk_mode = true;
     let mut show_hud = true;
     let mut enable_audio = true;
     let mut no_intro = false;
+    let mut title_screen = false;
+    let mut quick_start = false;
     let mut lang = UiLang::detect_auto();
+    let mut lang_explicit = false;
     let mut font_path: Option<PathBuf> = None;
     let mut bitmap_font = false;
     let mut save_path: Option<PathBuf> = None;
+    let mut save_dir: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut screenshot_ui: Option<String> = None;
     let mut anim_time: Option<f32> = None;
@@ -143,6 +166,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m4 = false;
     let mut test_m5 = false;
     let mut test_phase_a = false;
+    let mut test_frontend = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -195,18 +219,26 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --render-scale: {v}"))?;
                 render_scale = parsed.clamp(0.5, 1.0);
+                render_scale_explicit = true;
             }
             "--save" => {
                 let v = args.next().ok_or("--save requires a file path")?;
                 save_path = Some(PathBuf::from(v));
             }
+            "--save-dir" => {
+                let v = args.next().ok_or("--save-dir requires a directory path")?;
+                save_dir = Some(PathBuf::from(v));
+            }
             "--fly" => walk_mode = false,
             "--no-hud" => show_hud = false,
             "--no-audio" => enable_audio = false,
             "--no-intro" => no_intro = true,
+            "--title-screen" => title_screen = true,
+            "--quick-start" => quick_start = true,
             "--lang" => {
                 let v = args.next().ok_or("--lang requires zh|en|auto")?;
                 lang = UiLang::parse(&v);
+                lang_explicit = true;
             }
             "--font" => {
                 let v = args.next().ok_or("--font requires a TTF/OTF/TTC path")?;
@@ -241,6 +273,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m4" => test_m4 = true,
             "--test-m5" => test_m5 = true,
             "--test-phase-a" => test_phase_a = true,
+            "--test-frontend" => test_frontend = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -263,14 +296,19 @@ fn parse_args() -> Result<CliArgs, String> {
         hour: hour.rem_euclid(24.0),
         draw_dist,
         render_scale,
+        render_scale_explicit,
         walk_mode,
         show_hud,
         enable_audio,
         no_intro,
+        title_screen,
+        quick_start,
         lang,
+        lang_explicit,
         font_path,
         bitmap_font,
         save_path,
+        save_dir,
         screenshot,
         screenshot_ui,
         anim_time,
@@ -282,6 +320,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m4,
         test_m5,
         test_phase_a,
+        test_frontend,
         bench_pack,
         cam_override,
     })
@@ -324,6 +363,9 @@ fn print_usage() {
            --draw-dist <MULT>      Prop distance-culling multiplier (default: 1.0, 0=off)\n\
            --render-scale <0.5..1> Internal 3D FBO render scale with native HUD (default: 1.0)\n\
            --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
+           --save-dir <DIR>        Multi-slot saves & settings.json dir (default: $GIZLET_SAVE_DIR or ./saves)\n\
+           --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
+           --quick-start           Skip Main Title Screen and launch straight into --cell\n\
            --fly                   Start in Free-Fly noclip mode instead of Walk mode\n\
            --no-hud                Hide 2D bitmap HUD overlay\n\
            --no-audio              Disable SDL2 audio playback\n\
@@ -338,7 +380,7 @@ fn print_usage() {
            --height <PX>           Viewport height (default: 720)\n\
            --cam <X,Y,Z,YAW,PITCH> Override camera pose (degrees)\n\
            --screenshot <FILE.ppm> Render a single frame to PPM and exit\n\
-           --screenshot-ui <MODE>  Capture UI overlay: hud|intro|pause|pause-controls|dialogue|pipboy-*|vats|barter|lockpick|kf-pose\n\
+           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|kf-pose\n\
            --anim-time <SEC>       Evaluate .kf skeletal pose at timestamp SEC for screenshot\n\
            --aim-actor <NAME>      Position camera in front of matching actor for screenshot\n\
            --weapon <EDID>         Override starting equipped weapon EDID\n\
@@ -348,6 +390,7 @@ fn print_usage() {
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
            --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
+           --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -632,6 +675,8 @@ struct DialogueCamState {
 
 enum AppOverlay {
     None,
+    MainMenu(MainMenuState),
+    IntroCinematic(IntroCinematicState),
     Dialogue(DialogueSession),
     CharGen(CharGenOverlayState),
     LevelUp(LevelUpOverlayState),
@@ -647,6 +692,111 @@ enum AppOverlay {
     },
     Lockpick(LockpickSession),
     Pause(PauseMenuState),
+    SaveLoad(SaveLoadOverlayState),
+    Settings(SettingsOverlayState),
+    Death(DeathOverlayState),
+}
+
+/// Active loaded 3D world state (lazily created ONLY after leaving the Main Title Screen,
+/// keeping boot-to-title instant `< 0.5s` on handheld hardware!).
+struct ActiveWorld {
+    scene: Scene,
+    world_streamer: Option<WorldStreamer>,
+    runtimes: Vec<ActorRuntime>,
+    player: PlayerController,
+    current_cell: String,
+    world_edid: String,
+}
+
+fn build_frontend_hud_state(
+    overlay: &AppOverlay,
+    settings: &UserSettings,
+    lang: UiLang,
+    toast: Option<&str>,
+) -> HudState {
+    let ui_overlay = match overlay {
+        AppOverlay::MainMenu(mm) => UiOverlay::MainMenu(mm.to_ui(lang)),
+        AppOverlay::IntroCinematic(intro) => UiOverlay::IntroCinematic(intro.to_ui(lang)),
+        AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
+        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings)),
+        AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
+        _ => UiOverlay::None,
+    };
+    HudState {
+        lang,
+        toast: toast.map(ToString::to_string),
+        overlay: ui_overlay,
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_loading_art(
+    window: &SdlWindow,
+    renderer: &mut Renderer,
+    picker: &mut LoadingScreenPicker,
+    esm: &EsmIndex,
+    lang: UiLang,
+    dest_name: &str,
+    vfs: &Vfs,
+    tex_pack: Option<&openbryo_pack::obtex::TexturePack>,
+) {
+    let (dw, dh) = window.drawable_size();
+    let (tex_path, loading_ui) = picker.next_screen(esm, lang, dest_name, vfs, tex_pack);
+    renderer.render_loading_screen_art(dw, dh, lang, &tex_path, vfs, tex_pack, loading_ui);
+    window.swap();
+}
+
+fn build_demo_save_summaries() -> Vec<openbryo_world::save::SaveSlotSummary> {
+    use openbryo_world::save::SaveSlotSummary;
+    let mut slots: Vec<SaveSlotSummary> = SaveSlotId::ALL
+        .iter()
+        .copied()
+        .map(SaveSlotSummary::empty)
+        .collect();
+    slots[0] = SaveSlotSummary {
+        slot: SaveSlotId::Autosave,
+        occupied: true,
+        location_name: "Goodsprings".into(),
+        cell_spec: "Goodsprings".into(),
+        quest_title: "Back in the Saddle".into(),
+        level: 3,
+        hp: 112.0,
+        max_hp: 125.0,
+        caps: 245,
+        play_time_secs: 1480,
+        saved_at_unix: 1_765_965_600,
+        timestamp_str: openbryo_world::save::format_unix_timestamp(1_765_965_600),
+    };
+    slots[1] = SaveSlotSummary {
+        slot: SaveSlotId::Quicksave,
+        occupied: true,
+        location_name: "Prospector Saloon".into(),
+        cell_spec: "GSProspectorSaloonInterior".into(),
+        quest_title: "Back in the Saddle".into(),
+        level: 2,
+        hp: 105.0,
+        max_hp: 120.0,
+        caps: 138,
+        play_time_secs: 845,
+        saved_at_unix: 1_765_962_000,
+        timestamp_str: openbryo_world::save::format_unix_timestamp(1_765_962_000),
+    };
+    slots[2] = SaveSlotSummary {
+        slot: SaveSlotId::Manual(1),
+        occupied: true,
+        location_name: "Doc Mitchell's House".into(),
+        cell_spec: "GSDocMitchellHouse".into(),
+        quest_title: "Ain't That a Kick in the Head".into(),
+        level: 1,
+        hp: 120.0,
+        max_hp: 120.0,
+        caps: 50,
+        play_time_secs: 210,
+        saved_at_unix: 1_765_958_400,
+        timestamp_str: openbryo_world::save::format_unix_timestamp(1_765_958_400),
+    };
+    slots
 }
 
 /// Analog stick menu repeater with clean deadzone hysteresis and auto-repeat debounce so
@@ -1278,6 +1428,7 @@ fn build_hud_state(
     control_hint: Option<&str>,
     intro_banner: Option<(String, String, f32)>,
     overlay: &AppOverlay,
+    settings: &UserSettings,
     lang: UiLang,
     radio_station: RadioStation,
     radio_track: Option<String>,
@@ -1400,6 +1551,8 @@ fn build_hud_state(
 
     let ui_overlay = match overlay {
         AppOverlay::None => UiOverlay::None,
+        AppOverlay::MainMenu(mm) => UiOverlay::MainMenu(mm.to_ui(lang)),
+        AppOverlay::IntroCinematic(intro) => UiOverlay::IntroCinematic(intro.to_ui(lang)),
         AppOverlay::Dialogue(sess) => UiOverlay::Dialogue(DialogueUiState {
             speaker: sess.speaker_name.clone(),
             text: sess.current_text().to_string(),
@@ -1458,6 +1611,9 @@ fn build_hud_state(
                 status_line: pm.status.clone(),
             })
         }
+        AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
+        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings)),
+        AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
     };
 
     HudState {
@@ -2862,6 +3018,21 @@ fn main() {
         return;
     }
 
+    if args.test_frontend {
+        if let Err(e) = frontend_test::run_test_frontend(
+            &args.data_dir,
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_dir.as_deref(),
+        ) {
+            eprintln!("Front-End verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -2870,63 +3041,66 @@ fn main() {
         pack.populate_anim_library(&mut anim_lib);
     }
     let mut actor_skin_bufs: Vec<Vec<Vec<Vertex>>> = Vec::new();
-
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game(&esm);
-    if let Some(weap_edid) = args.weapon_override.as_deref() {
-        if let Some(w) = esm.find_weapon_by_edid(weap_edid) {
-            if rpg.item_count(w.form_id) == 0 {
-                rpg.add_item(&esm, w.form_id, 1);
-            }
-            rpg.equipped_weapon = Some(w.form_id);
-            rpg.weapon_holstered = false;
-            rpg.ammo_in_clip
-                .insert(w.form_id, (w.clip_size as u32).max(5));
-        }
-    }
 
-    let mut current_cell = args.cell.clone();
-    let target = CellTarget::parse(&current_cell);
-    let t_scene = Instant::now();
-    let (mut scene, mut world_streamer) = match load_scene_and_streamer(
-        packed.as_ref(),
-        &vfs,
-        &esm,
-        &args.world,
-        &target,
-        args.radius,
-        &mut nif_cache,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("error loading cell '{}': {e}", current_cell);
-            process::exit(1);
+    let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
+    let save_path = resolve_save_path(args.save_path.as_deref());
+    let mut settings = UserSettings::load_from_dir(&save_dir);
+    let mut lang = if args.lang_explicit {
+        args.lang
+    } else if settings.lang != "auto" {
+        UiLang::parse(&settings.lang)
+    } else {
+        args.lang
+    };
+    settings.lang = lang.code().to_string();
+    let mut render_scale = if args.render_scale_explicit {
+        args.render_scale
+    } else {
+        settings.render_scale
+    };
+    settings.render_scale = render_scale;
+
+    let mut rpg = RpgState::new_game(&esm);
+    let apply_weapon_override = |rpg_st: &mut RpgState| {
+        if let Some(weap_edid) = args.weapon_override.as_deref() {
+            if let Some(w) = esm.find_weapon_by_edid(weap_edid) {
+                if rpg_st.item_count(w.form_id) == 0 {
+                    rpg_st.add_item(&esm, w.form_id, 1);
+                }
+                rpg_st.equipped_weapon = Some(w.form_id);
+                rpg_st.weapon_holstered = false;
+                rpg_st
+                    .ammo_in_clip
+                    .insert(w.form_id, (w.clip_size as u32).max(5));
+            }
         }
     };
-    // Keep weapon holstered in Doc Mitchell's clinic opening; when launching directly into
-    // Goodsprings / Saloon / Source, align quest stage and draw starter weapon automatically.
-    if !scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
-        rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
-        rpg.weapon_holstered = false;
-    }
-    println!(
-        "Built scene '{}' ({} DC, {} tris, {} actors, {} items, {} conts, {} doors, {} lights) in {:.1} ms",
-        scene.display_name,
-        scene.stats.draw_calls,
-        scene.stats.total_triangles,
-        scene.stats.actors_loaded,
-        scene.stats.world_items,
-        scene.stats.containers,
-        scene.stats.doors_interactive,
-        scene.stats.point_lights,
-        t_scene.elapsed().as_secs_f64() * 1000.0
-    );
+    apply_weapon_override(&mut rpg);
 
     if args.headless_stats {
+        let target = CellTarget::parse(&args.cell);
+        let (scene, _) = match load_scene_and_streamer(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            &target,
+            args.radius,
+            &mut nif_cache,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("error loading cell '{}': {e}", args.cell);
+                process::exit(1);
+            }
+        };
         run_headless_stats(packed.as_ref(), &vfs, &scene, args.max_tex, args.compact_tex);
         return;
     }
 
+    // Create SDL2/GL window & Renderer immediately BEFORE loading 3D geometry so the Main Title
+    // Screen boots in < 0.5s on handheld hardware!
     let is_screenshot = args.screenshot.is_some();
     let mut window = match SdlWindow::create("openbryo", args.width, args.height, is_screenshot) {
         Ok(w) => w,
@@ -2958,108 +3132,352 @@ fn main() {
     println!(
         "GL: {gl_renderer} | {gl_version} | Font: {} | Lang: {}",
         renderer.hud_font_name(),
-        args.lang.code()
+        lang.code()
     );
 
-    let t_up = Instant::now();
-    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
-    renderer.set_viewmodel_weapon(
-        &vfs,
-        tex_pack,
-        mesh_pack,
-        active_viewmodel_model(&esm, &rpg),
-        args.max_tex,
-        args.compact_tex,
-    );
-    if renderer.mem_stats.etc2_rgb8_count + renderer.mem_stats.etc2_rgba8_count > 0 {
-        println!(
-            "Uploaded GPU resources in {:.1} ms: {} textures ({} ETC2-RGB8, {} ETC2-RGBA8, {} RGB565, {} RGBA8, {} missing), {:.2} MiB VRAM (handheld ETC2 tex: {:.2} MiB)",
-            t_up.elapsed().as_secs_f64() * 1000.0,
-            renderer.mem_stats.texture_count,
-            renderer.mem_stats.etc2_rgb8_count,
-            renderer.mem_stats.etc2_rgba8_count,
-            renderer.mem_stats.compact_rgb565_count,
-            renderer.mem_stats.rgba8_count,
-            renderer.mem_stats.missing_textures,
-            renderer.mem_stats.total_vram_mib(),
-            renderer.mem_stats.etc2_vram_mib(),
+    let mut loading_picker = LoadingScreenPicker::default();
+
+    // Pure front-end backdrop screenshots (no 3D cell load needed!)
+    if let Some(shot_path) = args.screenshot.as_ref() {
+        let ui_mode = args.screenshot_ui.as_deref().unwrap_or("");
+        let is_frontend_shot = matches!(
+            ui_mode,
+            "main-menu"
+                | "intro"
+                | "intro-slide"
+                | "intro-1"
+                | "intro-2"
+                | "intro-3"
+                | "intro-4"
+                | "intro-5"
+                | "loading"
+                | "saveload"
+                | "load-menu"
+                | "save-menu"
+                | "settings"
         );
-    } else {
-        println!(
-            "Uploaded GPU resources in {:.1} ms: {} textures ({} RGB565, {} RGBA8, {} missing), {:.2} MiB VRAM",
-            t_up.elapsed().as_secs_f64() * 1000.0,
-            renderer.mem_stats.texture_count,
-            renderer.mem_stats.compact_rgb565_count,
-            renderer.mem_stats.rgba8_count,
-            renderer.mem_stats.missing_textures,
-            renderer.mem_stats.total_vram_mib(),
-        );
+        if is_frontend_shot {
+            let main_bd = resolve_main_backdrop_path(&vfs, tex_pack);
+            let (bd_path, darken, hud_state) = match ui_mode {
+                "main-menu" => {
+                    let mut mm = MainMenuState::open(&save_dir);
+                    if mm.latest_save.is_none() {
+                        let demos = build_demo_save_summaries();
+                        mm.latest_save = Some(demos[0].clone());
+                        mm.items.insert(0, MainMenuAction::Continue);
+                        mm.selected = 0;
+                    }
+                    let ov = AppOverlay::MainMenu(mm);
+                    (
+                        main_bd.to_string(),
+                        0.16f32,
+                        build_frontend_hud_state(&ov, &settings, lang, None),
+                    )
+                }
+                "intro" | "intro-slide" | "intro-1" | "intro-2" | "intro-3" | "intro-4"
+                | "intro-5" => {
+                    let sidx = match ui_mode {
+                        "intro-2" => 1,
+                        "intro-3" => 2,
+                        "intro-4" => 3,
+                        "intro-5" => 4,
+                        _ => 0,
+                    };
+                    let intro = IntroCinematicState::at_slide(sidx);
+                    let art = intro.current_artwork().to_string();
+                    let ov = AppOverlay::IntroCinematic(intro);
+                    (
+                        art,
+                        0.12f32,
+                        build_frontend_hud_state(&ov, &settings, lang, None),
+                    )
+                }
+                "loading" => {
+                    let dest = if args.cell.is_empty() {
+                        "GSDocMitchellHouse"
+                    } else {
+                        args.cell.as_str()
+                    };
+                    // Advance past slot 0 so `loading` screenshot showcases a distinct artwork from Intro Slide 1
+                    let _ = loading_picker.next_screen(&esm, lang, dest, &vfs, tex_pack);
+                    let _ = loading_picker.next_screen(&esm, lang, dest, &vfs, tex_pack);
+                    let (art, load_ui) =
+                        loading_picker.next_screen(&esm, lang, dest, &vfs, tex_pack);
+                    let hud = HudState {
+                        lang,
+                        overlay: UiOverlay::Loading(load_ui),
+                        ..Default::default()
+                    };
+                    (art, 0.14f32, hud)
+                }
+                "saveload" | "load-menu" | "save-menu" => {
+                    let mode = if ui_mode == "save-menu" {
+                        SaveLoadMode::Save
+                    } else {
+                        SaveLoadMode::Load
+                    };
+                    let mut sl = SaveLoadOverlayState::open(mode, OverlayOrigin::MainMenu, &save_dir);
+                    if sl.slots.iter().all(|s| !s.occupied) {
+                        sl.slots = build_demo_save_summaries();
+                        sl.selected = 0;
+                    }
+                    let ov = AppOverlay::SaveLoad(sl);
+                    (
+                        main_bd.to_string(),
+                        0.26f32,
+                        build_frontend_hud_state(&ov, &settings, lang, None),
+                    )
+                }
+                "settings" => {
+                    let mut st = SettingsOverlayState::open(OverlayOrigin::MainMenu);
+                    st.selected = 1;
+                    let ov = AppOverlay::Settings(st);
+                    (
+                        main_bd.to_string(),
+                        0.26f32,
+                        build_frontend_hud_state(&ov, &settings, lang, None),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let bd = BackdropSpec {
+                tex_path: &bd_path,
+                pan_phase: 1.2,
+                darken_alpha: darken,
+            };
+            match renderer.render_backdrop_hud_to_ppm(
+                Some(&bd),
+                &vfs,
+                tex_pack,
+                &hud_state,
+                args.width,
+                args.height,
+                shot_path,
+            ) {
+                Ok(()) => {
+                    println!(
+                        "Saved front-end screenshot {} ({}x{}, ui={}, backdrop={})",
+                        shot_path.display(),
+                        args.width,
+                        args.height,
+                        ui_mode,
+                        bd_path
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("error rendering front-end screenshot: {e}");
+                    process::exit(1);
+                }
+            }
+        }
     }
 
-    let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+    // Helper closure-style builder for loading a 3D cell into `ActiveWorld` & uploading to GPU
+    let load_cell_into_active = |cell_spec: &str,
+                                 world_edid: &str,
+                                 rpg_st: &mut RpgState,
+                                 renderer_ref: &mut Renderer,
+                                 nif_cache_ref: &mut NifCache,
+                                 anim_lib_ref: &mut AnimLibrary,
+                                 skin_bufs_ref: &mut Vec<Vec<Vec<Vertex>>>,
+                                 use_cli_cam: bool|
+     -> Result<ActiveWorld, String> {
+        let target = CellTarget::parse(cell_spec);
+        let t_scene = Instant::now();
+        let (scene, world_streamer) = load_scene_and_streamer(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            world_edid,
+            &target,
+            args.radius,
+            nif_cache_ref,
+        )
+        .map_err(|e| format!("error loading cell '{cell_spec}': {e}"))?;
 
-    let mut player = if let Some((pos, yaw, pitch)) = args.cam_override {
-        let mut p = PlayerController::spawn_grounded(pos, yaw, pitch, false, false, &scene.collider);
-        p.walk_mode = args.walk_mode;
-        p
-    } else if let Some(actor_q) = args.aim_actor.as_deref() {
-        let full_body = args.screenshot_ui.as_deref() == Some("kf-pose");
-        position_camera_for_actor(&scene, &runtimes, actor_q, full_body).unwrap_or_else(|| {
-            PlayerController::spawn_grounded(
-                scene.default_camera.pos,
-                scene.default_camera.yaw_deg,
-                scene.default_camera.pitch_deg,
-                false,
-                args.walk_mode,
-                &scene.collider,
-            )
-        })
-    } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") && args.walk_mode {
-        // Authentic clinic opening: stand cleanly on the floor directly facing Doc Mitchell!
-        let doc_idx = scene
-            .actors
-            .iter()
-            .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"));
-        doc_idx
-            .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
-            .unwrap_or_else(|| {
-                PlayerController::spawn_grounded(
+        if !scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
+            rpg_st.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+            rpg_st.weapon_holstered = false;
+        }
+        println!(
+            "Built scene '{}' ({} DC, {} tris, {} actors, {} items, {} conts, {} doors, {} lights) in {:.1} ms",
+            scene.display_name,
+            scene.stats.draw_calls,
+            scene.stats.total_triangles,
+            scene.stats.actors_loaded,
+            scene.stats.world_items,
+            scene.stats.containers,
+            scene.stats.doors_interactive,
+            scene.stats.point_lights,
+            t_scene.elapsed().as_secs_f64() * 1000.0
+        );
+
+        skin_bufs_ref.clear();
+        let t_up = Instant::now();
+        renderer_ref.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+        renderer_ref.set_viewmodel_weapon(
+            &vfs,
+            tex_pack,
+            mesh_pack,
+            active_viewmodel_model(&esm, rpg_st),
+            args.max_tex,
+            args.compact_tex,
+        );
+        println!(
+            "Uploaded GPU resources in {:.1} ms: {} textures, {:.2} MiB VRAM",
+            t_up.elapsed().as_secs_f64() * 1000.0,
+            renderer_ref.mem_stats.texture_count,
+            renderer_ref.mem_stats.total_vram_mib(),
+        );
+
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, rpg_st);
+        let player = if use_cli_cam {
+            if let Some((pos, yaw, pitch)) = args.cam_override {
+                let mut p =
+                    PlayerController::spawn_grounded(pos, yaw, pitch, false, false, &scene.collider);
+                p.walk_mode = args.walk_mode;
+                p
+            } else if let Some(actor_q) = args.aim_actor.as_deref() {
+                let full_body = args.screenshot_ui.as_deref() == Some("kf-pose");
+                position_camera_for_actor(&scene, &runtimes, actor_q, full_body).unwrap_or_else(
+                    || {
+                        PlayerController::spawn_grounded(
+                            scene.default_camera.pos,
+                            scene.default_camera.yaw_deg,
+                            scene.default_camera.pitch_deg,
+                            false,
+                            args.walk_mode,
+                            &scene.collider,
+                        )
+                    },
+                )
+            } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") && args.walk_mode {
+                let doc_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"));
+                doc_idx
+                    .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
+                    .unwrap_or_else(|| {
+                        PlayerController::spawn_grounded(
+                            scene.default_camera.pos,
+                            scene.default_camera.yaw_deg,
+                            scene.default_camera.pitch_deg,
+                            false,
+                            args.walk_mode,
+                            &scene.collider,
+                        )
+                    })
+            } else {
+                let mut p = PlayerController::spawn_grounded(
                     scene.default_camera.pos,
                     scene.default_camera.yaw_deg,
                     scene.default_camera.pitch_deg,
                     false,
                     args.walk_mode,
                     &scene.collider,
-                )
-            })
-    } else {
-        let mut p = PlayerController::spawn_grounded(
-            scene.default_camera.pos,
-            scene.default_camera.yaw_deg,
-            scene.default_camera.pitch_deg,
-            false,
-            args.walk_mode,
-            &scene.collider,
-        );
-        if p.walk_mode {
-            for _ in 0..10 {
-                p.step(1.0 / 60.0, MoveInput::default(), scene.is_interior, &scene.collider);
+                );
+                if p.walk_mode {
+                    for _ in 0..10 {
+                        p.step(
+                            1.0 / 60.0,
+                            MoveInput::default(),
+                            scene.is_interior,
+                            &scene.collider,
+                        );
+                    }
+                }
+                p
             }
-        }
-        p
+        } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
+            let doc_idx = scene
+                .actors
+                .iter()
+                .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"));
+            doc_idx
+                .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
+                .unwrap_or_else(|| {
+                    PlayerController::spawn_grounded(
+                        scene.default_camera.pos,
+                        scene.default_camera.yaw_deg,
+                        scene.default_camera.pitch_deg,
+                        false,
+                        true,
+                        &scene.collider,
+                    )
+                })
+        } else {
+            let mut p = PlayerController::spawn_grounded(
+                scene.default_camera.pos,
+                scene.default_camera.yaw_deg,
+                scene.default_camera.pitch_deg,
+                false,
+                true,
+                &scene.collider,
+            );
+            for _ in 0..10 {
+                p.step(
+                    1.0 / 60.0,
+                    MoveInput::default(),
+                    scene.is_interior,
+                    &scene.collider,
+                );
+            }
+            p
+        };
+
+        apply_kf_animations(
+            &scene,
+            &mut runtimes,
+            anim_lib_ref,
+            &vfs,
+            renderer_ref,
+            skin_bufs_ref,
+            player.eye_pos(),
+            0.0,
+            true,
+        );
+
+        Ok(ActiveWorld {
+            current_cell: cell_spec.to_string(),
+            world_edid: world_edid.to_string(),
+            scene,
+            world_streamer,
+            runtimes,
+            player,
+        })
     };
 
     let mut hour = args.hour;
     let mut show_hud = args.show_hud;
-    let save_path = resolve_save_path(args.save_path.as_deref());
 
-    // Headless screenshot capture mode (supports all M3 + M4 UI overlays & `.kf` poses!)
+    // 3D-scene headless screenshot capture mode (supports all M3 + M4 + Phase A + Death overlays!)
     if let Some(shot_path) = args.screenshot {
+        let mut aw = match load_cell_into_active(
+            &args.cell,
+            &args.world,
+            &mut rpg,
+            &mut renderer,
+            &mut nif_cache,
+            &mut anim_lib,
+            &mut actor_skin_bufs,
+            true,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        };
+        let scene = &aw.scene;
+        let runtimes = &mut aw.runtimes;
+        let player = &mut aw.player;
         // Apply authentic `.kf` skeletal animation pose to all actors before rendering!
         let kf_t = args.anim_time.unwrap_or(0.8);
         apply_kf_animations(
-            &scene,
-            &mut runtimes,
+            scene,
+            runtimes,
             &mut anim_lib,
             &vfs,
             &renderer,
@@ -3069,13 +3487,13 @@ fn main() {
             true,
         );
 
-        let mut camera = camera_from_player(&player, &scene, 68.0);
-        let look_hit = compute_look_hit(&camera, &scene, &runtimes, &rpg.picked_up_refs);
+        let mut camera = camera_from_player(player, scene, 68.0);
+        let look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
         let mut shot_radio_station = RadioStation::Ambient;
         let mut shot_radio_track: Option<String> = None;
         let mut shot_voice_playing = false;
         let overlay = match args.screenshot_ui.as_deref() {
-            Some("dialogue") | Some("intro") | Some("dialogue-closeup") => {
+            Some("dialogue") | Some("dialogue-closeup") => {
                 let is_closeup = args.screenshot_ui.as_deref() == Some("dialogue-closeup");
                 let target_idx = scene
                     .actors
@@ -3085,13 +3503,11 @@ fn main() {
                 if let Some(aidx) = target_idx {
                     let a = &scene.actors[aidx];
                     if is_closeup {
-                        // Authentic close-up portrait framing: stand close, turn NPC directly
-                        // toward player, aim at face band with 42° FOV!
                         if args.cam_override.is_none() {
                             if let Some(close_p) =
-                                find_clean_actor_spawn(&scene, &runtimes, aidx, 108.0, false)
+                                find_clean_actor_spawn(scene, runtimes, aidx, 108.0, false)
                             {
-                                player = close_p;
+                                *player = close_p;
                             }
                         }
                         let tgt = compute_dialogue_camera_target(
@@ -3103,9 +3519,8 @@ fn main() {
                         runtimes[aidx].yaw_rad = tgt.npc_yaw_rad;
                         player.yaw_deg = tgt.cam_yaw_deg;
                         player.pitch_deg = tgt.cam_pitch_deg;
-                        camera = camera_from_player(&player, &scene, tgt.cam_fov_deg);
+                        camera = camera_from_player(player, scene, tgt.cam_fov_deg);
                         shot_voice_playing = true;
-                        // Give Courier Medicine 30 so Doc Mitchell's real [Medicine 30] check shines!
                         rpg.skill_points_spent[Skill::Medicine.index()] = 20;
                     }
                     let mut sess = DialogueSession::start(
@@ -3119,7 +3534,6 @@ fn main() {
                     )
                     .with_speaker_ref(a.form_id);
                     if is_closeup {
-                        // Advance to final greeting page so topic choices + skill-check tags are visible!
                         while sess.has_more_pages() {
                             sess.advance_page();
                         }
@@ -3176,7 +3590,7 @@ fn main() {
             Some("vigor-tester") | Some("chargen") => {
                 let mut cg = CharGenOverlayState::from_rpg(&rpg);
                 cg.special = [6, 7, 6, 5, 7, 6, 3];
-                cg.special_selected = 4; // Highlight INT
+                cg.special_selected = 4;
                 AppOverlay::CharGen(cg)
             }
             Some("levelup") => {
@@ -3212,10 +3626,11 @@ fn main() {
             }
             Some("pause") => AppOverlay::Pause(PauseMenuState::default()),
             Some("pause-controls") => AppOverlay::Pause(PauseMenuState {
-                selected: 3,
+                selected: 5,
                 show_controls: true,
                 status: String::new(),
             }),
+            Some("death") => AppOverlay::Death(DeathOverlayState::open(&save_dir, &scene.display_name)),
             Some("pipboy-items") => AppOverlay::PipBoy(PipBoyState {
                 tab: PipBoyTab::Items,
                 item_cat_idx: 0,
@@ -3239,11 +3654,10 @@ fn main() {
                     camera.pos,
                     camera.forward(),
                     &esm,
-                    &scene,
-                    &runtimes,
+                    scene,
+                    runtimes,
                     &rpg,
                 ) {
-                    // Prefer the --aim-actor target if specified
                     if let Some(q) = args.aim_actor.as_deref() {
                         let ql = q.to_ascii_lowercase();
                         if let Some(tpos) = vats.targets.iter().position(|&ai| {
@@ -3253,13 +3667,12 @@ fn main() {
                             vats.selected_target = tpos;
                         }
                     }
-                    // Queue a HEAD shot and highlight HEAD to showcase projected damage & AP commitment
                     vats.selected_part = 0;
-                    let _ = vats.queue_selected(camera.pos, &scene, &runtimes, &rpg);
-                    let (vyaw, vpitch) = vats.aim_angles_for_current(camera.pos, &runtimes);
+                    let _ = vats.queue_selected(camera.pos, scene, runtimes, &rpg);
+                    let (vyaw, vpitch) = vats.aim_angles_for_current(camera.pos, runtimes);
                     player.yaw_deg = vyaw;
                     player.pitch_deg = vpitch;
-                    camera = camera_from_player(&player, &scene, 60.0);
+                    camera = camera_from_player(player, scene, 60.0);
                     AppOverlay::Vats {
                         session: vats,
                         status: String::new(),
@@ -3347,7 +3760,7 @@ fn main() {
         let shot_hint = if matches!(overlay, AppOverlay::None)
             && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
         {
-            Some(args.lang.pick(
+            Some(lang.pick(
                 "[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu",
                 "[A/E] 互动/对话  [B/Tab] 哔哔小子  [R1/V] V.A.T.S.  [Start] 菜单",
             ))
@@ -3357,10 +3770,10 @@ fn main() {
         let hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
-                &scene,
-                &player,
+                scene,
+                player,
                 &mut rpg,
-                &runtimes,
+                runtimes,
                 hour,
                 60.0,
                 renderer.mem_stats.total_vram_mib(),
@@ -3374,7 +3787,8 @@ fn main() {
                 shot_hint,
                 None,
                 &overlay,
-                args.lang,
+                &settings,
+                lang,
                 shot_radio_station,
                 shot_radio_track,
                 shot_voice_playing,
@@ -3387,7 +3801,7 @@ fn main() {
             time_sec: 0.0,
             hour,
             draw_dist_scale: args.draw_dist,
-            render_scale: args.render_scale,
+            render_scale,
             actor_poses: &poses,
             hidden_refs: &rpg.picked_up_refs,
             viewmodel: ViewmodelAnim::default(),
@@ -3420,7 +3834,9 @@ fn main() {
         }
     }
 
-    // Initialize non-blocking SDL2 audio (Ambient Explore + Mojave Music Radio playlist)
+    // Initialize non-blocking SDL2 audio (Main Title + Intro Slideshow + Ambient + Mojave Music Radio)
+    let main_title_music_path = find_special_music_mp3(&args.data_dir, "MainTitle.mp3");
+    let intro_music_path = find_special_music_mp3(&args.data_dir, "mus_endgameslideshow.mp3");
     let ambient_music_path = find_ambient_music_mp3(&args.data_dir);
     let mojave_radio_tracks = find_mojave_radio_mp3s(&args.data_dir);
     let mut radio_station = if ambient_music_path.is_some() {
@@ -3432,22 +3848,70 @@ fn main() {
     };
     let mut audio = if args.enable_audio {
         let mut eng = AudioEngine::try_open(&window);
+        eng.set_master_volume(settings.master_volume as f32 / 100.0);
+        eng.set_music_volume(settings.music_volume as f32 / 100.0);
         if eng.is_active() {
-            apply_radio_station(
-                radio_station,
-                ambient_music_path.as_deref(),
-                &mojave_radio_tracks,
-                &mut eng,
-            );
             println!(
-                "Audio active (SDL2 44.1kHz stereo) | radio={} tracks | station={:?}",
+                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks",
+                main_title_music_path.is_some(),
+                intro_music_path.is_some(),
                 mojave_radio_tracks.len(),
-                radio_station
             );
         }
         eng
     } else {
         AudioEngine::disabled()
+    };
+
+    let start_in_title_screen = args.title_screen
+        || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
+
+    let mut active_world: Option<ActiveWorld> = None;
+    let mut overlay = if start_in_title_screen {
+        if let Some(p) = main_title_music_path.as_deref().or(ambient_music_path.as_deref()) {
+            audio.start_music_file(p, 0.42);
+        }
+        println!(
+            "Booted to Main Title Screen in {:.1} ms (lazy 3D load)",
+            t_start.elapsed().as_secs_f64() * 1000.0
+        );
+        AppOverlay::MainMenu(MainMenuState::open(&save_dir))
+    } else {
+        show_loading_art(
+            &window,
+            &mut renderer,
+            &mut loading_picker,
+            &esm,
+            lang,
+            &args.cell,
+            &vfs,
+            tex_pack,
+        );
+        match load_cell_into_active(
+            &args.cell,
+            &args.world,
+            &mut rpg,
+            &mut renderer,
+            &mut nif_cache,
+            &mut anim_lib,
+            &mut actor_skin_bufs,
+            true,
+        ) {
+            Ok(aw) => {
+                active_world = Some(aw);
+                apply_radio_station(
+                    radio_station,
+                    ambient_music_path.as_deref(),
+                    &mojave_radio_tracks,
+                    &mut audio,
+                );
+                AppOverlay::None
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        }
     };
 
     let pickup_wav = resolve_sfx_fallback(
@@ -3554,19 +4018,6 @@ fn main() {
         ],
     );
 
-    // Apply initial `.kf` idle pose to actors on frame 0
-    apply_kf_animations(
-        &scene,
-        &mut runtimes,
-        &mut anim_lib,
-        &vfs,
-        &renderer,
-        &mut actor_skin_bufs,
-        player.eye_pos(),
-        0.0,
-        true,
-    );
-
     let mut running = true;
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
@@ -3576,7 +4027,7 @@ fn main() {
     let mut fps_frames = 0u32;
     let mut current_fps = 60.0f64;
     let mut toast_msg: Option<(String, f64)> = None;
-    let mut overlay = AppOverlay::None;
+    let mut play_time_secs = 0.0f64;
 
     let mut show_telemetry = true;
     let mut crouch_toggled = false;
@@ -3585,10 +4036,14 @@ fn main() {
     let mut reload_hold_fired = false;
 
     // Automatic new-game opening sequence in Doc Mitchell's clinic (0.6s warm welcome -> auto dialogue).
-    let mut intro_banner_timer = if !args.no_intro
+    let mut intro_banner_timer = if !start_in_title_screen
+        && !args.no_intro
         && args.cam_override.is_none()
         && args.aim_actor.is_none()
-        && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
+        && active_world
+            .as_ref()
+            .map(|aw| aw.scene.name.eq_ignore_ascii_case("GSDocMitchellHouse"))
+            .unwrap_or(false)
         && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
     {
         0.65f32
@@ -3644,10 +4099,18 @@ fn main() {
         let mut nav_tab_next = false;
         let mut tab_direct: Option<PipBoyTab> = None;
 
-        let modal_open = !matches!(overlay, AppOverlay::None);
+        let modal_open = !matches!(overlay, AppOverlay::None) || active_world.is_none();
         let in_vats = matches!(overlay, AppOverlay::Vats { .. });
         let in_lockpick = matches!(overlay, AppOverlay::Lockpick(_));
         let in_pause = matches!(overlay, AppOverlay::Pause(_));
+        let in_frontend_modal = matches!(
+            overlay,
+            AppOverlay::MainMenu(_)
+                | AppOverlay::IntroCinematic(_)
+                | AppOverlay::SaveLoad(_)
+                | AppOverlay::Settings(_)
+                | AppOverlay::Death(_)
+        );
 
         while let Some(ev) = window.poll_event() {
             match ev {
@@ -3667,21 +4130,31 @@ fn main() {
                                     nav_accept = true;
                                 }
                             }
-                            SCANCODE_X if !repeat && in_vats => vats_execute = true,
+                            SCANCODE_X if !repeat => {
+                                if in_vats {
+                                    vats_execute = true;
+                                } else {
+                                    nav_take_all = true;
+                                }
+                            }
                             SCANCODE_SPACE if !repeat && !in_vats && !in_lockpick => {
                                 nav_accept = true
                             }
                             SCANCODE_V if !repeat && in_vats => nav_back = true,
                             SCANCODE_ESCAPE | SCANCODE_BACKSPACE if !repeat => nav_back = true,
-                            SCANCODE_TAB | SCANCODE_P if !repeat && !in_pause => {
+                            SCANCODE_TAB | SCANCODE_P if !repeat && !in_pause && !in_frontend_modal => {
                                 toggle_pipboy = true
                             }
                             SCANCODE_R if !repeat => nav_take_all = true,
                             SCANCODE_1 if !repeat => tab_direct = Some(PipBoyTab::Stats),
                             SCANCODE_2 if !repeat => tab_direct = Some(PipBoyTab::Items),
                             SCANCODE_3 if !repeat => tab_direct = Some(PipBoyTab::Data),
-                            SCANCODE_F5 if !repeat => quick_save_pressed = true,
-                            SCANCODE_F9 if !repeat => quick_load_pressed = true,
+                            SCANCODE_F5 if !repeat && active_world.is_some() => {
+                                quick_save_pressed = true
+                            }
+                            SCANCODE_F9 if !repeat && active_world.is_some() => {
+                                quick_load_pressed = true
+                            }
                             _ => {}
                         }
                     } else if !repeat {
@@ -3703,9 +4176,9 @@ fn main() {
                                 audio.toggle_mute(&window);
                                 toast_msg = Some((
                                     if audio.is_muted() {
-                                        "Audio Muted".into()
+                                        lang.pick("Audio Muted", "已静音").into()
                                     } else {
-                                        "Audio Unmuted".into()
+                                        lang.pick("Audio Unmuted", "已恢复声音").into()
                                     },
                                     now + 2.0,
                                 ));
@@ -3729,15 +4202,18 @@ fn main() {
                     mouse_rmb_held = false;
                 }
                 SdlEvent::MouseMotion { xrel, yrel, state } if !modal_open => {
-                    if mouse_captured || (state & 1) != 0 {
-                        if xrel.abs() > 1 || yrel.abs() > 1 {
-                            if dialogue_cam.map(|dc| dc.restoring).unwrap_or(false) {
-                                dialogue_cam = None;
+                    if let Some(aw) = active_world.as_mut() {
+                        if mouse_captured || (state & 1) != 0 {
+                            if xrel.abs() > 1 || yrel.abs() > 1 {
+                                if dialogue_cam.map(|dc| dc.restoring).unwrap_or(false) {
+                                    dialogue_cam = None;
+                                }
                             }
+                            let sens = 0.18 * settings.look_sensitivity;
+                            aw.player.yaw_deg += xrel as f32 * sens;
+                            aw.player.pitch_deg =
+                                (aw.player.pitch_deg - yrel as f32 * sens).clamp(-89.0, 89.0);
                         }
-                        player.yaw_deg += xrel as f32 * 0.18;
-                        player.pitch_deg =
-                            (player.pitch_deg - yrel as f32 * 0.18).clamp(-89.0, 89.0);
                     }
                 }
                 SdlEvent::ControllerAdded { index } => {
@@ -3768,21 +4244,21 @@ fn main() {
                             CONTROLLER_BUTTON_LEFTSHOULDER => nav_tab_prev = true,
                             CONTROLLER_BUTTON_RIGHTSHOULDER => nav_tab_next = true,
                             CONTROLLER_BUTTON_START => {
-                                if in_pause {
+                                if in_pause || matches!(overlay, AppOverlay::IntroCinematic(_)) {
                                     nav_back = true;
-                                } else {
+                                } else if !in_frontend_modal {
                                     toggle_pause = true;
                                 }
                             }
                             _ => {}
                         }
-                    } else {
+                    } else if let Some(aw) = active_world.as_ref() {
                         // Authentic Xbox 360 / Handheld Fallout: New Vegas controls!
                         match b {
                             CONTROLLER_BUTTON_A => interact_pressed = true,
                             CONTROLLER_BUTTON_B => toggle_pipboy = true,
                             CONTROLLER_BUTTON_Y => jump_pressed = true,
-                            CONTROLLER_BUTTON_RIGHTSHOULDER if player.walk_mode => {
+                            CONTROLLER_BUTTON_RIGHTSHOULDER if aw.player.walk_mode => {
                                 vats_pressed = true
                             }
                             CONTROLLER_BUTTON_LEFTSTICK => toggle_crouch = true,
@@ -3830,6 +4306,407 @@ fn main() {
         } else {
             menu_stick.reset();
         }
+
+        // =========================================================================
+        // FRONT-END MODE (Main Title Screen / Opening Story Intro / Load / Settings)
+        // Runs with ZERO 3D geometry loaded until Continue, Load, or New Game finishes!
+        // =========================================================================
+        if active_world.is_none() {
+            let mut start_new_game_now = false;
+            let mut load_slot_now: Option<SaveSlotId> = None;
+            let mut next_fe_overlay: Option<AppOverlay> = None;
+
+            match &mut overlay {
+                AppOverlay::MainMenu(mm) => {
+                    if nav_up {
+                        mm.move_selection(-1);
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                        }
+                    }
+                    if nav_down {
+                        mm.move_selection(1);
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                        }
+                    }
+                    if nav_accept {
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.68);
+                        }
+                        match mm.current_action() {
+                            MainMenuAction::Continue => {
+                                if let Some(latest) = &mm.latest_save {
+                                    load_slot_now = Some(latest.slot);
+                                } else {
+                                    mm.status = lang.pick("No save available", "暂无可用存档").into();
+                                }
+                            }
+                            MainMenuAction::NewGame => {
+                                if args.no_intro {
+                                    start_new_game_now = true;
+                                } else {
+                                    if let Some(p) = intro_music_path
+                                        .as_deref()
+                                        .or(ambient_music_path.as_deref())
+                                    {
+                                        audio.start_music_file(p, 0.42);
+                                    }
+                                    next_fe_overlay =
+                                        Some(AppOverlay::IntroCinematic(IntroCinematicState::new()));
+                                }
+                            }
+                            MainMenuAction::LoadGame => {
+                                next_fe_overlay = Some(AppOverlay::SaveLoad(
+                                    SaveLoadOverlayState::open(
+                                        SaveLoadMode::Load,
+                                        OverlayOrigin::MainMenu,
+                                        &save_dir,
+                                    ),
+                                ));
+                            }
+                            MainMenuAction::Settings => {
+                                next_fe_overlay = Some(AppOverlay::Settings(
+                                    SettingsOverlayState::open(OverlayOrigin::MainMenu),
+                                ));
+                            }
+                            MainMenuAction::Quit => running = false,
+                        }
+                    }
+                }
+                AppOverlay::IntroCinematic(intro) => {
+                    if nav_back {
+                        intro.skip();
+                    } else if nav_accept {
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.40);
+                        }
+                        intro.advance_slide();
+                    } else {
+                        intro.tick(dt);
+                    }
+                    if intro.finished {
+                        start_new_game_now = true;
+                    }
+                }
+                AppOverlay::SaveLoad(sl) => {
+                    if nav_back {
+                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                    } else {
+                        if nav_up {
+                            sl.move_selection(-1);
+                        }
+                        if nav_down {
+                            sl.move_selection(1);
+                        }
+                        if nav_take_all {
+                            if let Some(sel) = sl.selected_slot().cloned() {
+                                if sel.occupied {
+                                    if sl.confirm_delete {
+                                        match SaveManager::delete_slot(&save_dir, sel.slot) {
+                                            Ok(()) => {
+                                                sl.refresh(&save_dir);
+                                                sl.status = lang
+                                                    .pick("Save deleted", "已删除该存档")
+                                                    .into();
+                                            }
+                                            Err(e) => sl.status = e,
+                                        }
+                                    } else {
+                                        sl.confirm_delete = true;
+                                    }
+                                }
+                            }
+                        } else if nav_accept {
+                            sl.confirm_delete = false;
+                            if let Some(sel) = sl.selected_slot().cloned() {
+                                if sel.occupied {
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.68);
+                                    }
+                                    load_slot_now = Some(sel.slot);
+                                } else {
+                                    sl.status = lang.pick("Slot is empty", "该槽位为空").into();
+                                }
+                            }
+                        }
+                    }
+                }
+                AppOverlay::Settings(st) => {
+                    if nav_back {
+                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                    } else {
+                        if nav_up {
+                            st.move_selection(-1);
+                        }
+                        if nav_down {
+                            st.move_selection(1);
+                        }
+                        let mut changed = false;
+                        let delta = if nav_right {
+                            1
+                        } else if nav_left {
+                            -1
+                        } else {
+                            0
+                        };
+                        match st.current_row() {
+                            SettingsRow::Language if delta != 0 || nav_accept => {
+                                lang = if lang.is_zh() { UiLang::En } else { UiLang::Zh };
+                                settings.lang = lang.code().to_string();
+                                changed = true;
+                            }
+                            SettingsRow::MasterVolume if delta != 0 => {
+                                settings.step_master_volume(delta);
+                                audio.set_master_volume(settings.master_volume as f32 / 100.0);
+                                changed = true;
+                            }
+                            SettingsRow::MusicVolume if delta != 0 => {
+                                settings.step_music_volume(delta);
+                                audio.set_music_volume(settings.music_volume as f32 / 100.0);
+                                changed = true;
+                            }
+                            SettingsRow::LookSensitivity if delta != 0 => {
+                                settings.step_look_sensitivity(delta);
+                                changed = true;
+                            }
+                            SettingsRow::RenderScale if delta != 0 || nav_accept => {
+                                settings.step_render_scale(if delta != 0 { delta } else { 1 });
+                                render_scale = settings.render_scale;
+                                changed = true;
+                            }
+                            SettingsRow::ControlsGuide if nav_accept || delta != 0 => {
+                                st.show_controls = !st.show_controls;
+                            }
+                            _ => {}
+                        }
+                        if changed {
+                            if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.45);
+                            }
+                            let _ = settings.save_to_dir(&save_dir);
+                            st.status = lang
+                                .pick("Settings saved", "设置已保存并立即生效")
+                                .into();
+                        }
+                    }
+                }
+                _ => {
+                    next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                }
+            }
+
+            if let Some(next_ov) = next_fe_overlay {
+                overlay = next_ov;
+            }
+
+            if start_new_game_now {
+                show_loading_art(
+                    &window,
+                    &mut renderer,
+                    &mut loading_picker,
+                    &esm,
+                    lang,
+                    "GSDocMitchellHouse",
+                    &vfs,
+                    tex_pack,
+                );
+                rpg = RpgState::new_game(&esm);
+                apply_weapon_override(&mut rpg);
+                play_time_secs = 0.0;
+                hour = args.hour;
+                match load_cell_into_active(
+                    "GSDocMitchellHouse",
+                    &args.world,
+                    &mut rpg,
+                    &mut renderer,
+                    &mut nif_cache,
+                    &mut anim_lib,
+                    &mut actor_skin_bufs,
+                    false,
+                ) {
+                    Ok(aw) => {
+                        active_world = Some(aw);
+                        apply_radio_station(
+                            radio_station,
+                            ambient_music_path.as_deref(),
+                            &mojave_radio_tracks,
+                            &mut audio,
+                        );
+                        overlay = AppOverlay::None;
+                        crouch_toggled = false;
+                        intro_banner_timer = if args.no_intro { 0.0 } else { 0.65 };
+                        intro_dialogue_pending = !args.no_intro;
+                        hint_strip_until = now + 10.0;
+                        hint_dismissed_by_action = false;
+                    }
+                    Err(e) => {
+                        toast_msg = Some((format!("New Game failed: {e}"), now + 3.0));
+                        overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
+                    }
+                }
+            } else if let Some(slot_id) = load_slot_now {
+                match SaveManager::load_from_slot(&save_dir, slot_id) {
+                    Ok(sd) => {
+                        let dest_lbl = if !sd.location_name.is_empty() {
+                            sd.location_name.as_str()
+                        } else {
+                            sd.cell_spec.as_str()
+                        };
+                        show_loading_art(
+                            &window,
+                            &mut renderer,
+                            &mut loading_picker,
+                            &esm,
+                            lang,
+                            dest_lbl,
+                            &vfs,
+                            tex_pack,
+                        );
+                        let target = CellTarget::parse(&sd.cell_spec);
+                        match load_scene_and_streamer(
+                            packed.as_ref(),
+                            &vfs,
+                            &esm,
+                            &sd.world_edid,
+                            &target,
+                            args.radius,
+                            &mut nif_cache,
+                        ) {
+                            Ok((next_scene, next_streamer)) => {
+                                rpg = sd.into_rpg_state(&esm);
+                                actor_skin_bufs.clear();
+                                renderer.upload_scene(
+                                    &next_scene,
+                                    &vfs,
+                                    tex_pack,
+                                    args.max_tex,
+                                    args.compact_tex,
+                                );
+                                renderer.set_viewmodel_weapon(
+                                    &vfs,
+                                    tex_pack,
+                                    mesh_pack,
+                                    active_viewmodel_model(&esm, &rpg),
+                                    args.max_tex,
+                                    args.compact_tex,
+                                );
+                                let mut runtimes =
+                                    ActorRuntime::from_scene_actors(&next_scene.actors, &rpg);
+                                let player = PlayerController::spawn_grounded(
+                                    Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
+                                    sd.yaw_deg,
+                                    sd.pitch_deg,
+                                    true,
+                                    sd.walk_mode,
+                                    &next_scene.collider,
+                                );
+                                apply_kf_animations(
+                                    &next_scene,
+                                    &mut runtimes,
+                                    &mut anim_lib,
+                                    &vfs,
+                                    &renderer,
+                                    &mut actor_skin_bufs,
+                                    player.eye_pos(),
+                                    anim_clock,
+                                    true,
+                                );
+                                hour = sd.hour;
+                                play_time_secs = sd.play_time_secs as f64;
+                                active_world = Some(ActiveWorld {
+                                    scene: next_scene,
+                                    world_streamer: next_streamer,
+                                    runtimes,
+                                    player,
+                                    current_cell: sd.cell_spec,
+                                    world_edid: sd.world_edid,
+                                });
+                                apply_radio_station(
+                                    radio_station,
+                                    ambient_music_path.as_deref(),
+                                    &mojave_radio_tracks,
+                                    &mut audio,
+                                );
+                                crouch_toggled = false;
+                                intro_banner_timer = 0.0;
+                                intro_dialogue_pending = false;
+                                overlay = AppOverlay::None;
+                                toast_msg = Some((
+                                    lang.pick("Game Loaded", "已读取存档").into(),
+                                    now + 2.5,
+                                ));
+                            }
+                            Err(e) => {
+                                toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                    }
+                }
+            }
+
+            audio.pump(&window);
+            if active_world.is_none() {
+                let (dw, dh) = window.drawable_size();
+                let active_toast = toast_msg
+                    .as_ref()
+                    .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+                let (bd_path, pan_phase, darken) = match &overlay {
+                    AppOverlay::IntroCinematic(intro) => {
+                        (intro.current_artwork(), intro.total_elapsed, 0.12)
+                    }
+                    AppOverlay::SaveLoad(_) | AppOverlay::Settings(_) => {
+                        (resolve_main_backdrop_path(&vfs, tex_pack), elapsed, 0.28)
+                    }
+                    _ => (resolve_main_backdrop_path(&vfs, tex_pack), elapsed, 0.16),
+                };
+                let bd = BackdropSpec {
+                    tex_path: bd_path,
+                    pan_phase,
+                    darken_alpha: darken,
+                };
+                let hud_state = build_frontend_hud_state(&overlay, &settings, lang, active_toast);
+                renderer.render_backdrop_and_hud(Some(&bd), &vfs, tex_pack, &hud_state, dw, dh);
+                window.swap();
+                continue;
+            }
+        }
+
+        // =========================================================================
+        // IN-GAME MODE (`ActiveWorld` is loaded)
+        // =========================================================================
+        if matches!(
+            overlay,
+            AppOverlay::None
+                | AppOverlay::Dialogue(_)
+                | AppOverlay::Vats { .. }
+                | AppOverlay::Lockpick(_)
+                | AppOverlay::PipBoy(_)
+                | AppOverlay::Loot(_)
+                | AppOverlay::Barter { .. }
+                | AppOverlay::CharGen(_)
+                | AppOverlay::LevelUp(_)
+        ) {
+            play_time_secs += dt as f64;
+        }
+
+        let mut return_to_main_menu = false;
+        let mut pending_load_slot: Option<SaveSlotId> = None;
+        let mut pending_respawn_clinic = false;
+        let mut trigger_autosave = false;
+
+        {
+            let ActiveWorld {
+                scene,
+                world_streamer,
+                runtimes,
+                player,
+                current_cell,
+                world_edid,
+            } = active_world.as_mut().unwrap();
 
         // Automatic new-game intro fade -> open Doc Mitchell's authentic opening dialogue!
         if intro_banner_timer > 0.0 {
@@ -3928,6 +4805,7 @@ fn main() {
                         window.set_relative_mouse(true);
                     }
                 }
+                AppOverlay::Death(_) | AppOverlay::SaveLoad(_) | AppOverlay::Settings(_) => {}
                 _ => {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -3951,6 +4829,10 @@ fn main() {
                         window.set_relative_mouse(true);
                     }
                 }
+                AppOverlay::Pause(_)
+                | AppOverlay::Death(_)
+                | AppOverlay::SaveLoad(_)
+                | AppOverlay::Settings(_) => {}
                 _ => {
                     if let Some(sfx) = pipboy_open_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.65);
@@ -3970,18 +4852,35 @@ fn main() {
 
         // Handle Quick Save (F5)
         if quick_save_pressed {
+            let (qtitle, _) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
             let sd = SaveData::from_runtime(
-                &current_cell,
-                &args.world,
+                current_cell,
+                world_edid,
                 player.foot_pos.to_array(),
                 player.yaw_deg,
                 player.pitch_deg,
                 player.walk_mode,
                 hour,
                 &rpg,
+            )
+            .with_metadata(
+                SaveSlotId::Quicksave.label_en(),
+                scene.display_name.clone(),
+                qtitle,
+                play_time_secs as u64,
+                now_unix_secs(),
             );
-            match sd.write_to_file(&save_path) {
-                Ok(()) => toast_msg = Some(("Quick Saved".into(), now + 2.2)),
+            let res = SaveManager::save_to_slot(&save_dir, SaveSlotId::Quicksave, &sd);
+            if args.save_path.is_some() {
+                let _ = sd.write_to_file(&save_path);
+            }
+            match res {
+                Ok(_) => {
+                    toast_msg = Some((
+                        lang.pick("Quick Saved", "已快速存档").into(),
+                        now + 2.2,
+                    ))
+                }
                 Err(e) => toast_msg = Some((format!("Save Failed: {e}"), now + 3.0)),
             }
         }
@@ -4130,7 +5029,7 @@ fn main() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.65);
                                 }
                             } else {
-                                cg.status = match args.lang {
+                                cg.status = match lang {
                                     UiLang::En => format!(
                                         "Spend all {} remaining S.P.E.C.I.A.L. points first!",
                                         cg.points_remaining()
@@ -4181,8 +5080,7 @@ fn main() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.55);
                                 }
                             } else {
-                                cg.status = args
-                                    .lang
+                                cg.status = lang
                                     .pick(
                                         "3 Tag Skills already chosen! Press [X/R] to confirm.",
                                         "已选满 3 项专长! 按 [X/R] 确认完成。",
@@ -4198,7 +5096,7 @@ fn main() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.8);
                                 }
                                 toast_msg = Some((
-                                    args.lang
+                                    lang
                                         .pick(
                                             "S.P.E.C.I.A.L. & Tag Skills Confirmed!",
                                             "活力测试机配置完成! 属性与专长已生效",
@@ -4208,7 +5106,7 @@ fn main() {
                                 ));
                                 close_overlay = true;
                             } else {
-                                cg.status = match args.lang {
+                                cg.status = match lang {
                                     UiLang::En => {
                                         format!("Select {} more Tag Skill(s) first.", 3 - count)
                                     }
@@ -4273,7 +5171,7 @@ fn main() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.8);
                                     }
                                     toast_msg = Some((
-                                        args.lang
+                                        lang
                                             .pick("Skill Points Applied!", "技能点数分配完成!")
                                             .to_string(),
                                         now + 2.6,
@@ -4281,7 +5179,7 @@ fn main() {
                                     close_overlay = true;
                                 }
                             } else {
-                                lu.status = match args.lang {
+                                lu.status = match lang {
                                     UiLang::En => format!(
                                         "Allocate {} remaining skill point(s) first.",
                                         lu.points_remaining
@@ -4321,9 +5219,9 @@ fn main() {
                         if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
                             audio.play_vfs_wav(&vfs, sfx, 0.85);
                         }
-                        let pname = args.lang.perk_name(chosen.id());
+                        let pname = lang.perk_name(chosen.id());
                         toast_msg = Some((
-                            match args.lang {
+                            match lang {
                                 UiLang::En => format!("Level-Up Complete! Perk: {pname}"),
                                 UiLang::Zh => format!("升级加点完成! 获得特长: {pname}"),
                             },
@@ -4470,28 +5368,48 @@ fn main() {
                                         &mojave_radio_tracks,
                                         &mut audio,
                                     );
-                                    let st_name = args.lang.radio_station_name(radio_station.as_u8());
+                                    let st_name = lang.radio_station_name(radio_station.as_u8());
                                     toast_msg = Some((
                                         format!(
                                             "{}: {st_name}",
-                                            args.lang.pick("Radio", "电台")
+                                            lang.pick("Radio", "电台")
                                         ),
                                         now + 2.4,
                                     ));
                                 } else if pb.data_selected == 1 {
+                                    let (qtitle, _) = rpg
+                                        .active_guided_objective_text(scene.is_interior, &scene.name);
                                     let sd = SaveData::from_runtime(
-                                        &current_cell,
-                                        &args.world,
+                                        current_cell,
+                                        world_edid,
                                         player.foot_pos.to_array(),
                                         player.yaw_deg,
                                         player.pitch_deg,
                                         player.walk_mode,
                                         hour,
                                         &rpg,
+                                    )
+                                    .with_metadata(
+                                        SaveSlotId::Quicksave.label_en(),
+                                        scene.display_name.clone(),
+                                        qtitle,
+                                        play_time_secs as u64,
+                                        now_unix_secs(),
                                     );
-                                    match sd.write_to_file(&save_path) {
-                                        Ok(()) => {
-                                            toast_msg = Some(("Game Saved".into(), now + 2.2))
+                                    let res = SaveManager::save_to_slot(
+                                        &save_dir,
+                                        SaveSlotId::Quicksave,
+                                        &sd,
+                                    );
+                                    if args.save_path.is_some() {
+                                        let _ = sd.write_to_file(&save_path);
+                                    }
+                                    match res {
+                                        Ok(_) => {
+                                            toast_msg = Some((
+                                                lang.pick("Game Saved", "已快速存档").into(),
+                                                now + 2.2,
+                                            ))
                                         }
                                         Err(e) => {
                                             toast_msg =
@@ -4499,17 +5417,17 @@ fn main() {
                                         }
                                     }
                                 } else if pb.data_selected == 2 {
-                                    if let Ok(sd) = SaveData::read_from_file(&save_path) {
-                                        pending_fast_travel = Some((
-                                            sd.cell_spec.clone(),
-                                            sd.world_edid.clone(),
-                                            format!("Loading {}...", sd.cell_spec),
-                                        ));
-                                        rpg = sd.into_rpg_state(&esm);
-                                        hour = sd.hour;
+                                    if let Some(latest) = SaveManager::latest_slot(&save_dir) {
+                                        pending_load_slot = Some(latest.slot);
+                                        close_overlay = true;
+                                    } else if save_path.is_file() {
+                                        pending_quick_load = true;
                                         close_overlay = true;
                                     } else {
-                                        toast_msg = Some(("No Save Found".into(), now + 2.0));
+                                        toast_msg = Some((
+                                            lang.pick("No Save Found", "未找到可用存档").into(),
+                                            now + 2.0,
+                                        ));
                                     }
                                 } else if let Some(ft) =
                                     FAST_TRAVEL_LOCATIONS.get(pb.data_selected - 3)
@@ -4517,7 +5435,7 @@ fn main() {
                                     pending_fast_travel = Some((
                                         ft.cell_spec.to_string(),
                                         ft.world_edid.to_string(),
-                                        format!("Traveling to {}...", ft.label),
+                                        ft.label.to_string(),
                                     ));
                                     close_overlay = true;
                                 }
@@ -4604,11 +5522,11 @@ fn main() {
                     player.foot_pos,
                     rpg.player_dt(&esm),
                     &scene.actors,
-                    &mut runtimes,
+                    runtimes,
                     &scene.collider,
                 );
                 // Smoothly slew camera toward current V.A.T.S. target & body part
-                let (tyaw, tpitch) = session.aim_angles_for_current(player.eye_pos(), &runtimes);
+                let (tyaw, tpitch) = session.aim_angles_for_current(player.eye_pos(), runtimes);
                 player.yaw_deg = slew_angle_deg(player.yaw_deg, tyaw, dt * 8.0);
                 player.pitch_deg =
                     (player.pitch_deg + (tpitch - player.pitch_deg) * (dt * 8.0).min(1.0))
@@ -4619,7 +5537,7 @@ fn main() {
 
                 if session.executing {
                     let (ev, done) =
-                        session.step_execution(dt, &esm, &scene, &mut runtimes, &mut rpg);
+                        session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
                         vm_anim.recoil = 1.0;
                         if !session.is_melee {
@@ -4638,6 +5556,9 @@ fn main() {
                             *status = label.clone();
                             hitmarker =
                                 Some((label, shot.part == VatsBodyPart::Head || shot.crit, now + 0.7));
+                            if shot.quest_toast.is_some() {
+                                trigger_autosave = true;
+                            }
                             if let Some(lvl) = shot.level_up_toast {
                                 if let Some(sfx) = levelup_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.85);
@@ -4826,23 +5747,68 @@ fn main() {
                         }
                     }
                     if nav_accept {
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.58);
+                        }
                         match pm.current_action() {
                             PauseAction::Resume => close_overlay = true,
+                            PauseAction::SaveGame => {
+                                next_overlay_override = Some(AppOverlay::SaveLoad(
+                                    SaveLoadOverlayState::open(
+                                        SaveLoadMode::Save,
+                                        OverlayOrigin::Pause,
+                                        &save_dir,
+                                    ),
+                                ));
+                            }
+                            PauseAction::LoadGame => {
+                                next_overlay_override = Some(AppOverlay::SaveLoad(
+                                    SaveLoadOverlayState::open(
+                                        SaveLoadMode::Load,
+                                        OverlayOrigin::Pause,
+                                        &save_dir,
+                                    ),
+                                ));
+                            }
                             PauseAction::QuickSave => {
+                                let (qtitle, _) = rpg.active_guided_objective_text(
+                                    scene.is_interior,
+                                    &scene.name,
+                                );
                                 let sd = SaveData::from_runtime(
-                                    &current_cell,
-                                    &args.world,
+                                    current_cell,
+                                    world_edid,
                                     player.foot_pos.to_array(),
                                     player.yaw_deg,
                                     player.pitch_deg,
                                     player.walk_mode,
                                     hour,
                                     &rpg,
+                                )
+                                .with_metadata(
+                                    SaveSlotId::Quicksave.label_en(),
+                                    scene.display_name.clone(),
+                                    qtitle,
+                                    play_time_secs as u64,
+                                    now_unix_secs(),
                                 );
-                                match sd.write_to_file(&save_path) {
-                                    Ok(()) => {
-                                        pm.status = "Saved to save0.json".to_string();
-                                        toast_msg = Some(("Quick Saved".into(), now + 2.2));
+                                let res = SaveManager::save_to_slot(
+                                    &save_dir,
+                                    SaveSlotId::Quicksave,
+                                    &sd,
+                                );
+                                if args.save_path.is_some() {
+                                    let _ = sd.write_to_file(&save_path);
+                                }
+                                match res {
+                                    Ok(_) => {
+                                        pm.status = lang
+                                            .pick("Saved to Quicksave", "已保存到快速存档")
+                                            .to_string();
+                                        toast_msg = Some((
+                                            lang.pick("Quick Saved", "已快速存档").into(),
+                                            now + 2.2,
+                                        ));
                                     }
                                     Err(e) => {
                                         pm.status = format!("Save Failed: {e}");
@@ -4850,8 +5816,10 @@ fn main() {
                                     }
                                 }
                             }
-                            PauseAction::QuickLoad => {
-                                pending_quick_load = true;
+                            PauseAction::Settings => {
+                                next_overlay_override = Some(AppOverlay::Settings(
+                                    SettingsOverlayState::open(OverlayOrigin::Pause),
+                                ));
                             }
                             PauseAction::Controls => {
                                 pm.show_controls = !pm.show_controls;
@@ -4860,17 +5828,14 @@ fn main() {
                                 player.toggle_walk_mode(&scene.collider);
                                 crouch_toggled = false;
                                 pm.status = if player.walk_mode {
-                                    "Mode: WALK".to_string()
+                                    lang.pick("Mode: WALK", "模式：行走").to_string()
                                 } else {
-                                    "Mode: FREE-FLY".to_string()
+                                    lang.pick("Mode: FREE-FLY", "模式：自由飞行").to_string()
                                 };
                                 toast_msg = Some((pm.status.clone(), now + 2.0));
                             }
                             PauseAction::LevelUp => {
                                 if rpg.has_pending_level_up() {
-                                    if let Some(sfx) = ui_ok_wav.as_deref() {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.65);
-                                    }
                                     next_overlay_override = Some(AppOverlay::LevelUp(
                                         LevelUpOverlayState::from_rpg(&rpg),
                                     ));
@@ -4881,6 +5846,9 @@ fn main() {
                                     }));
                                 }
                             }
+                            PauseAction::MainMenu => {
+                                return_to_main_menu = true;
+                            }
                             PauseAction::Quit => {
                                 running = false;
                             }
@@ -4888,6 +5856,223 @@ fn main() {
                     }
                 }
             }
+            AppOverlay::SaveLoad(sl) => {
+                if nav_back {
+                    match sl.origin {
+                        OverlayOrigin::Death => {
+                            next_overlay_override = Some(AppOverlay::Death(
+                                DeathOverlayState::open(&save_dir, &scene.display_name),
+                            ));
+                        }
+                        OverlayOrigin::Pause | OverlayOrigin::MainMenu => {
+                            next_overlay_override = Some(AppOverlay::Pause(PauseMenuState::default()));
+                        }
+                    }
+                } else {
+                    if nav_up {
+                        sl.move_selection(-1);
+                    }
+                    if nav_down {
+                        sl.move_selection(1);
+                    }
+                    if nav_take_all {
+                        if let Some(sel) = sl.selected_slot().cloned() {
+                            if sel.occupied {
+                                if sl.confirm_delete {
+                                    match SaveManager::delete_slot(&save_dir, sel.slot) {
+                                        Ok(()) => {
+                                            sl.refresh(&save_dir);
+                                            sl.status =
+                                                lang.pick("Save deleted", "已删除该存档").into();
+                                        }
+                                        Err(e) => sl.status = e,
+                                    }
+                                } else {
+                                    sl.confirm_delete = true;
+                                }
+                            }
+                        }
+                    } else if nav_accept {
+                        sl.confirm_delete = false;
+                        if let Some(sel) = sl.selected_slot().cloned() {
+                            match sl.mode {
+                                SaveLoadMode::Save => {
+                                    if !sel.slot.is_manual_writable() {
+                                        sl.status = lang
+                                            .pick(
+                                                "Autosave is automatic; choose Quicksave or Slot 1-6",
+                                                "自动存档位由系统自动维护，请选择快速存档或手动存档 1-6",
+                                            )
+                                            .into();
+                                    } else {
+                                        let (qtitle, _) = rpg.active_guided_objective_text(
+                                            scene.is_interior,
+                                            &scene.name,
+                                        );
+                                        let sd = SaveData::from_runtime(
+                                            current_cell,
+                                            world_edid,
+                                            player.foot_pos.to_array(),
+                                            player.yaw_deg,
+                                            player.pitch_deg,
+                                            player.walk_mode,
+                                            hour,
+                                            &rpg,
+                                        )
+                                        .with_metadata(
+                                            sel.slot.label_en(),
+                                            scene.display_name.clone(),
+                                            qtitle,
+                                            play_time_secs as u64,
+                                            now_unix_secs(),
+                                        );
+                                        match SaveManager::save_to_slot(&save_dir, sel.slot, &sd) {
+                                            Ok(_) => {
+                                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                                }
+                                                sl.refresh(&save_dir);
+                                                let lbl = match lang {
+                                                    UiLang::En => sel.slot.label_en(),
+                                                    UiLang::Zh => sel.slot.label_zh(),
+                                                };
+                                                sl.status = match lang {
+                                                    UiLang::En => format!("Saved to {lbl}"),
+                                                    UiLang::Zh => format!("已保存至 {lbl}"),
+                                                };
+                                                toast_msg = Some((sl.status.clone(), now + 2.4));
+                                            }
+                                            Err(e) => sl.status = format!("Save Failed: {e}"),
+                                        }
+                                    }
+                                }
+                                SaveLoadMode::Load => {
+                                    if sel.occupied {
+                                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                        }
+                                        pending_load_slot = Some(sel.slot);
+                                    } else {
+                                        sl.status =
+                                            lang.pick("Slot is empty", "该存档槽位为空").into();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AppOverlay::Settings(st) => {
+                if nav_back {
+                    match st.origin {
+                        OverlayOrigin::MainMenu => return_to_main_menu = true,
+                        OverlayOrigin::Death => {
+                            next_overlay_override = Some(AppOverlay::Death(
+                                DeathOverlayState::open(&save_dir, &scene.display_name),
+                            ));
+                        }
+                        OverlayOrigin::Pause => {
+                            next_overlay_override =
+                                Some(AppOverlay::Pause(PauseMenuState::default()));
+                        }
+                    }
+                } else {
+                    if nav_up {
+                        st.move_selection(-1);
+                    }
+                    if nav_down {
+                        st.move_selection(1);
+                    }
+                    let mut changed = false;
+                    let delta = if nav_right {
+                        1
+                    } else if nav_left {
+                        -1
+                    } else {
+                        0
+                    };
+                    match st.current_row() {
+                        SettingsRow::Language if delta != 0 || nav_accept => {
+                            lang = if lang.is_zh() { UiLang::En } else { UiLang::Zh };
+                            settings.lang = lang.code().to_string();
+                            changed = true;
+                        }
+                        SettingsRow::MasterVolume if delta != 0 => {
+                            settings.step_master_volume(delta);
+                            audio.set_master_volume(settings.master_volume as f32 / 100.0);
+                            changed = true;
+                        }
+                        SettingsRow::MusicVolume if delta != 0 => {
+                            settings.step_music_volume(delta);
+                            audio.set_music_volume(settings.music_volume as f32 / 100.0);
+                            changed = true;
+                        }
+                        SettingsRow::LookSensitivity if delta != 0 => {
+                            settings.step_look_sensitivity(delta);
+                            changed = true;
+                        }
+                        SettingsRow::RenderScale if delta != 0 || nav_accept => {
+                            settings.step_render_scale(if delta != 0 { delta } else { 1 });
+                            render_scale = settings.render_scale;
+                            changed = true;
+                        }
+                        SettingsRow::ControlsGuide if nav_accept || delta != 0 => {
+                            st.show_controls = !st.show_controls;
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                        }
+                        let _ = settings.save_to_dir(&save_dir);
+                        st.status = lang
+                            .pick("Settings saved", "设置已保存并立即生效")
+                            .into();
+                    }
+                }
+            }
+            AppOverlay::Death(d) => {
+                if nav_up {
+                    d.move_selection(-1);
+                }
+                if nav_down {
+                    d.move_selection(1);
+                }
+                if nav_accept {
+                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.68);
+                    }
+                    match d.current_action() {
+                        DeathAction::LoadLatest => {
+                            if let Some(latest) = &d.latest_save {
+                                pending_load_slot = Some(latest.slot);
+                            } else {
+                                toast_msg = Some((
+                                    lang.pick("No save available", "暂无可用存档").into(),
+                                    now + 2.2,
+                                ));
+                            }
+                        }
+                        DeathAction::LoadMenu => {
+                            next_overlay_override = Some(AppOverlay::SaveLoad(
+                                SaveLoadOverlayState::open(
+                                    SaveLoadMode::Load,
+                                    OverlayOrigin::Death,
+                                    &save_dir,
+                                ),
+                            ));
+                        }
+                        DeathAction::RespawnClinic => {
+                            pending_respawn_clinic = true;
+                        }
+                        DeathAction::MainMenu => {
+                            return_to_main_menu = true;
+                        }
+                    }
+                }
+            }
+            AppOverlay::MainMenu(_) | AppOverlay::IntroCinematic(_) => {}
             AppOverlay::None => {}
         }
 
@@ -4903,8 +6088,12 @@ fn main() {
             overlay = AppOverlay::None;
             if let Some((base_id, spk_name)) = finished_dialogue_speaker {
                 let prev_lvl = rpg.level;
+                let prev_stage = rpg.guided_stage;
                 if let Some(qt) = rpg.on_talked_to_npc(base_id, &spk_name) {
                     toast_msg = Some((qt, now + 3.4));
+                }
+                if rpg.guided_stage > prev_stage {
+                    trigger_autosave = true;
                 }
                 if rpg.level > prev_lvl {
                     if let Some(sfx) = levelup_wav.as_deref() {
@@ -4918,80 +6107,187 @@ fn main() {
             }
         }
 
-        // Handle Quick Load (F9 or Pause -> QUICK LOAD)
-        if pending_quick_load {
-            match SaveData::read_from_file(&save_path) {
+        // Handle Multi-Slot Load OR Quick Load (F9)
+        let load_data_opt: Option<(SaveData, String)> = if let Some(slot_id) = pending_load_slot {
+            match SaveManager::load_from_slot(&save_dir, slot_id) {
                 Ok(sd) => {
-                    let (dw, dh) = window.drawable_size();
-                    renderer.render_loading_screen(dw, dh, &format!("Loading {}...", sd.cell_spec));
-                    window.swap();
-                    let next_target = CellTarget::parse(&sd.cell_spec);
-                    match load_scene_and_streamer(
-                        packed.as_ref(),
-                        &vfs,
-                        &esm,
-                        &sd.world_edid,
-                        &next_target,
-                        args.radius,
-                        &mut nif_cache,
-                    ) {
-                        Ok((next_scene, next_streamer)) => {
-                            scene = next_scene;
-                            world_streamer = next_streamer;
-                            actor_skin_bufs.clear();
-                            renderer.upload_scene(
-                                &scene,
-                                &vfs,
-                                tex_pack,
-                                args.max_tex,
-                                args.compact_tex,
-                            );
-                            rpg = sd.into_rpg_state(&esm);
-                            renderer.set_viewmodel_weapon(
-                                &vfs,
-                                tex_pack,
-                                mesh_pack,
-                                active_viewmodel_model(&esm, &rpg),
-                                args.max_tex,
-                                args.compact_tex,
-                            );
-                            runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
-                            apply_kf_animations(
-                                &scene,
-                                &mut runtimes,
-                                &mut anim_lib,
-                                &vfs,
-                                &renderer,
-                                &mut actor_skin_bufs,
-                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
-                                anim_clock,
-                                true,
-                            );
-                            player = PlayerController::spawn_grounded(
-                                Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
-                                sd.yaw_deg,
-                                sd.pitch_deg,
-                                true,
-                                sd.walk_mode,
-                                &scene.collider,
-                            );
-                            hour = sd.hour;
-                            current_cell = sd.cell_spec;
-                            crouch_toggled = false;
-                            intro_banner_timer = 0.0;
-                            intro_dialogue_pending = false;
-                            overlay = AppOverlay::None;
-                            toast_msg = Some(("Quick Loaded".into(), now + 2.5));
-                        }
-                        Err(e) => toast_msg = Some((format!("Load Failed: {e}"), now + 3.0)),
-                    }
+                    let lbl = match lang {
+                        UiLang::En => slot_id.label_en(),
+                        UiLang::Zh => slot_id.label_zh(),
+                    };
+                    Some((
+                        sd,
+                        match lang {
+                            UiLang::En => format!("Loaded {lbl}"),
+                            UiLang::Zh => format!("已读取：{lbl}"),
+                        },
+                    ))
                 }
+                Err(e) => {
+                    toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                    None
+                }
+            }
+        } else if pending_quick_load {
+            let loaded = SaveManager::load_from_slot(&save_dir, SaveSlotId::Quicksave)
+                .or_else(|_| SaveData::read_from_file(&save_path));
+            match loaded {
+                Ok(sd) => Some((sd, lang.pick("Quick Loaded", "已读取快速存档").into())),
                 Err(_) => {
                     if let AppOverlay::Pause(pm) = &mut overlay {
-                        pm.status = "No Save Found".to_string();
+                        pm.status = lang.pick("No Save Found", "未找到可用存档").to_string();
                     }
-                    toast_msg = Some(("No Save Found".into(), now + 2.2));
+                    toast_msg = Some((
+                        lang.pick("No Save Found", "未找到可用存档").into(),
+                        now + 2.2,
+                    ));
+                    None
                 }
+            }
+        } else {
+            None
+        };
+
+        if let Some((sd, loaded_toast)) = load_data_opt {
+            let dest_lbl = if !sd.location_name.is_empty() {
+                sd.location_name.as_str()
+            } else {
+                sd.cell_spec.as_str()
+            };
+            show_loading_art(
+                &window,
+                &mut renderer,
+                &mut loading_picker,
+                &esm,
+                lang,
+                dest_lbl,
+                &vfs,
+                tex_pack,
+            );
+            let next_target = CellTarget::parse(&sd.cell_spec);
+            match load_scene_and_streamer(
+                packed.as_ref(),
+                &vfs,
+                &esm,
+                &sd.world_edid,
+                &next_target,
+                args.radius,
+                &mut nif_cache,
+            ) {
+                Ok((next_scene, next_streamer)) => {
+                    *scene = next_scene;
+                    *world_streamer = next_streamer;
+                    actor_skin_bufs.clear();
+                    renderer.upload_scene(
+                        scene,
+                        &vfs,
+                        tex_pack,
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                    rpg = sd.into_rpg_state(&esm);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                    *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
+                        anim_clock,
+                        true,
+                    );
+                    *player = PlayerController::spawn_grounded(
+                        Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
+                        sd.yaw_deg,
+                        sd.pitch_deg,
+                        true,
+                        sd.walk_mode,
+                        &scene.collider,
+                    );
+                    hour = sd.hour;
+                    play_time_secs = sd.play_time_secs as f64;
+                    *current_cell = sd.cell_spec;
+                    *world_edid = sd.world_edid;
+                    crouch_toggled = false;
+                    intro_banner_timer = 0.0;
+                    intro_dialogue_pending = false;
+                    dialogue_cam = None;
+                    overlay = AppOverlay::None;
+                    toast_msg = Some((loaded_toast, now + 2.5));
+                }
+                Err(e) => toast_msg = Some((format!("Load Failed: {e}"), now + 3.0)),
+            }
+        }
+
+        // Handle Death Screen -> Respawn at Doc Mitchell's Clinic
+        if pending_respawn_clinic {
+            show_loading_art(
+                &window,
+                &mut renderer,
+                &mut loading_picker,
+                &esm,
+                lang,
+                "GSDocMitchellHouse",
+                &vfs,
+                tex_pack,
+            );
+            rpg.hp = rpg.max_hp;
+            rpg.ap = rpg.max_ap;
+            if let Ok(doc_scene) = load_scene_any(
+                packed.as_ref(),
+                &vfs,
+                &esm,
+                world_edid,
+                &CellTarget::Name("GSDocMitchellHouse".into()),
+                args.radius,
+                &mut nif_cache,
+            ) {
+                *scene = doc_scene;
+                *world_streamer = None;
+                actor_skin_bufs.clear();
+                *current_cell = "GSDocMitchellHouse".to_string();
+                renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                *player = PlayerController::spawn_grounded(
+                    scene.default_camera.pos,
+                    scene.default_camera.yaw_deg,
+                    scene.default_camera.pitch_deg,
+                    false,
+                    true,
+                    &scene.collider,
+                );
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    anim_clock,
+                    true,
+                );
+                overlay = AppOverlay::None;
+                crouch_toggled = false;
+                dialogue_cam = None;
+                toast_msg = Some((
+                    lang.pick(
+                        "Respawned at Doc Mitchell's House",
+                        "已在米切尔医生诊室苏醒",
+                    )
+                    .into(),
+                    now + 3.0,
+                ));
             }
         }
 
@@ -4999,9 +6295,21 @@ fn main() {
         if let Some(didx) = pending_unlock_door {
             if let Some(door) = scene.doors.get(didx).cloned() {
                 if let Some(dest_target) = &door.dest_target {
-                    let (dw, dh) = window.drawable_size();
-                    renderer.render_loading_screen(dw, dh, &format!("Loading {}...", door.dest_cell_name));
-                    window.swap();
+                    let dest_lbl = if !door.dest_cell_name.is_empty() {
+                        door.dest_cell_name.as_str()
+                    } else {
+                        "Mojave Wasteland"
+                    };
+                    show_loading_art(
+                        &window,
+                        &mut renderer,
+                        &mut loading_picker,
+                        &esm,
+                        lang,
+                        dest_lbl,
+                        &vfs,
+                        tex_pack,
+                    );
                     if let Ok((next_scene, next_streamer)) = load_door_and_streamer(
                         packed.as_ref(),
                         &vfs,
@@ -5010,13 +6318,13 @@ fn main() {
                         args.radius,
                         &mut nif_cache,
                     ) {
-                        scene = next_scene;
-                        world_streamer = next_streamer;
+                        *scene = next_scene;
+                        *world_streamer = next_streamer;
                         actor_skin_bufs.clear();
-                        renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
-                        runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                         let keep_walk = player.walk_mode;
-                        player = PlayerController::spawn_grounded(
+                        *player = PlayerController::spawn_grounded(
                             door.dest_pos,
                             door.dest_rot[2].to_degrees(),
                             0.0,
@@ -5024,10 +6332,10 @@ fn main() {
                             keep_walk,
                             &scene.collider,
                         );
-                        current_cell = scene.name.clone();
+                        *current_cell = scene.name.clone();
                         apply_kf_animations(
-                            &scene,
-                            &mut runtimes,
+                            scene,
+                            runtimes,
                             &mut anim_lib,
                             &vfs,
                             &renderer,
@@ -5036,16 +6344,24 @@ fn main() {
                             anim_clock,
                             true,
                         );
+                        trigger_autosave = true;
                     }
                 }
             }
         }
 
-        // Execute Fast Travel from Pip-Boy DATA tab (with instant loading splash!)
-        if let Some((dest_cell, dest_world, splash_msg)) = pending_fast_travel {
-            let (dw, dh) = window.drawable_size();
-            renderer.render_loading_screen(dw, dh, &splash_msg);
-            window.swap();
+        // Execute Fast Travel from Pip-Boy DATA tab (with authentic Fallout loading screen!)
+        if let Some((dest_cell, dest_world, dest_label)) = pending_fast_travel {
+            show_loading_art(
+                &window,
+                &mut renderer,
+                &mut loading_picker,
+                &esm,
+                lang,
+                &dest_label,
+                &vfs,
+                tex_pack,
+            );
             let next_target = CellTarget::parse(&dest_cell);
             match load_scene_and_streamer(
                 packed.as_ref(),
@@ -5057,10 +6373,10 @@ fn main() {
                 &mut nif_cache,
             ) {
                 Ok((next_scene, next_streamer)) => {
-                    scene = next_scene;
-                    world_streamer = next_streamer;
+                    *scene = next_scene;
+                    *world_streamer = next_streamer;
                     actor_skin_bufs.clear();
-                    renderer.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     renderer.set_viewmodel_weapon(
                         &vfs,
                         tex_pack,
@@ -5069,9 +6385,9 @@ fn main() {
                         args.max_tex,
                         args.compact_tex,
                     );
-                    runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                     let keep_walk = player.walk_mode;
-                    player = PlayerController::spawn_grounded(
+                    *player = PlayerController::spawn_grounded(
                         scene.default_camera.pos,
                         scene.default_camera.yaw_deg,
                         scene.default_camera.pitch_deg,
@@ -5079,10 +6395,11 @@ fn main() {
                         keep_walk,
                         &scene.collider,
                     );
-                    current_cell = dest_cell;
+                    *current_cell = dest_cell;
+                    *world_edid = dest_world;
                     apply_kf_animations(
-                        &scene,
-                        &mut runtimes,
+                        scene,
+                        runtimes,
                         &mut anim_lib,
                         &vfs,
                         &renderer,
@@ -5094,8 +6411,18 @@ fn main() {
                     if let Some(qt) = rpg.on_entered_cell(&scene.display_name) {
                         toast_msg = Some((qt, now + 3.0));
                     } else {
-                        toast_msg = Some((format!("Arrived: {}", scene.display_name), now + 2.5));
+                        toast_msg = Some((
+                            match lang {
+                                UiLang::En => format!("Arrived: {}", scene.display_name),
+                                UiLang::Zh => format!(
+                                    "已抵达：{}",
+                                    frontend::localized_location_name(&scene.display_name, lang)
+                                ),
+                            },
+                            now + 2.5,
+                        ));
                     }
+                    trigger_autosave = true;
                 }
                 Err(e) => toast_msg = Some((format!("Travel Failed: {e}"), now + 3.0)),
             }
@@ -5325,8 +6652,8 @@ fn main() {
                         cam.forward(),
                         scaled_dmg,
                         max_range,
-                        &scene,
-                        &mut runtimes,
+                        scene,
+                        runtimes,
                         &mut rpg,
                     ) {
                         let label = if hit.headshot {
@@ -5335,6 +6662,9 @@ fn main() {
                             format!("-{:.0}", hit.damage)
                         };
                         hitmarker = Some((label, hit.headshot, now + 0.55));
+                        if hit.quest_toast.is_some() {
+                            trigger_autosave = true;
+                        }
                         if let Some(lvl) = hit.level_up_toast {
                             if let Some(sfx) = levelup_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.85);
@@ -5424,15 +6754,22 @@ fn main() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.78);
                             }
                             if let Some(dest_target) = &door.dest_target {
-                                // Instant loading feedback BEFORE blocking on scene load!
-                                let dest_label = if !door.dest_cell_name.is_empty() {
-                                    format!("Loading {}...", door.dest_cell_name)
+                                // Authentic Fallout Loading Screen artwork BEFORE blocking on scene load!
+                                let dest_lbl = if !door.dest_cell_name.is_empty() {
+                                    door.dest_cell_name.as_str()
                                 } else {
-                                    "Loading...".to_string()
+                                    "Mojave Wasteland"
                                 };
-                                let (dw, dh) = window.drawable_size();
-                                renderer.render_loading_screen(dw, dh, &dest_label);
-                                window.swap();
+                                show_loading_art(
+                                    &window,
+                                    &mut renderer,
+                                    &mut loading_picker,
+                                    &esm,
+                                    lang,
+                                    dest_lbl,
+                                    &vfs,
+                                    tex_pack,
+                                );
 
                                 let t_door = Instant::now();
                                 match load_door_and_streamer(
@@ -5444,20 +6781,20 @@ fn main() {
                                     &mut nif_cache,
                                 ) {
                                     Ok((next_scene, next_streamer)) => {
-                                        scene = next_scene;
-                                        world_streamer = next_streamer;
+                                        *scene = next_scene;
+                                        *world_streamer = next_streamer;
                                         actor_skin_bufs.clear();
                                         renderer.upload_scene(
-                                            &scene,
+                                            scene,
                                             &vfs,
                                             tex_pack,
                                             args.max_tex,
                                             args.compact_tex,
                                         );
-                                        runtimes =
+                                        *runtimes =
                                             ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                                         let keep_walk = player.walk_mode;
-                                        player = PlayerController::spawn_grounded(
+                                        *player = PlayerController::spawn_grounded(
                                             door.dest_pos,
                                             door.dest_rot[2].to_degrees(),
                                             0.0,
@@ -5465,10 +6802,10 @@ fn main() {
                                             keep_walk,
                                             &scene.collider,
                                         );
-                                        current_cell = scene.name.clone();
+                                        *current_cell = scene.name.clone();
                                         apply_kf_animations(
-                                            &scene,
-                                            &mut runtimes,
+                                            scene,
+                                            runtimes,
                                             &mut anim_lib,
                                             &vfs,
                                             &renderer,
@@ -5482,10 +6819,22 @@ fn main() {
                                             toast_msg = Some((qt, now + 3.0));
                                         } else {
                                             toast_msg = Some((
-                                                format!("Entered {}", scene.display_name),
+                                                match lang {
+                                                    UiLang::En => {
+                                                        format!("Entered {}", scene.display_name)
+                                                    }
+                                                    UiLang::Zh => format!(
+                                                        "进入：{}",
+                                                        frontend::localized_location_name(
+                                                            &scene.display_name,
+                                                            lang
+                                                        )
+                                                    ),
+                                                },
                                                 now + 2.4,
                                             ));
                                         }
+                                        trigger_autosave = true;
                                         println!(
                                             "Door XTEL -> '{}' in {:.1} ms ({} DC, {} actors, {:.1} MiB VRAM)",
                                             scene.display_name,
@@ -5634,11 +6983,12 @@ fn main() {
                 }
             }
 
-            // Controller look
+            // Controller look (scaled by live Look Sensitivity setting!)
             let rx = window.controller_axis(CONTROLLER_AXIS_RIGHTX);
             let ry = window.controller_axis(CONTROLLER_AXIS_RIGHTY);
-            player.yaw_deg += rx * 130.0 * dt;
-            player.pitch_deg = (player.pitch_deg - ry * 100.0 * dt).clamp(-89.0, 89.0);
+            player.yaw_deg += rx * 130.0 * settings.look_sensitivity * dt;
+            player.pitch_deg =
+                (player.pitch_deg - ry * 100.0 * settings.look_sensitivity * dt).clamp(-89.0, 89.0);
 
             // Movement input (keyboard + controller)
             let mut fwd_in = 0.0f32;
@@ -5733,21 +7083,21 @@ fn main() {
                     {
                         if upd.shifted {
                             let prev_label = scene.display_name.clone();
-                            runtimes =
-                                WorldStreamer::preserve_actor_runtimes(&runtimes, &next_scene, &rpg);
-                            scene = next_scene;
+                            *runtimes =
+                                WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
+                            *scene = next_scene;
                             actor_skin_bufs.clear();
                             renderer.upload_scene(
-                                &scene,
+                                scene,
                                 &vfs,
                                 tex_pack,
                                 args.max_tex,
                                 args.compact_tex,
                             );
-                            current_cell = format!("{},{}", upd.new_center.0, upd.new_center.1);
+                            *current_cell = format!("{},{}", upd.new_center.0, upd.new_center.1);
                             apply_kf_animations(
-                                &scene,
-                                &mut runtimes,
+                                scene,
+                                runtimes,
                                 &mut anim_lib,
                                 &vfs,
                                 &renderer,
@@ -5768,25 +7118,25 @@ fn main() {
                         if let Ok((streamer, next_scene)) = WorldStreamer::open(
                             &vfs,
                             &esm,
-                            &args.world,
+                            world_edid,
                             cur_grid.0,
                             cur_grid.1,
                             args.radius,
                             &mut nif_cache,
                         ) {
-                            runtimes =
-                                WorldStreamer::preserve_actor_runtimes(&runtimes, &next_scene, &rpg);
-                            scene = next_scene;
-                            world_streamer = Some(streamer);
+                            *runtimes =
+                                WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
+                            *scene = next_scene;
+                            *world_streamer = Some(streamer);
                             actor_skin_bufs.clear();
                             renderer.upload_scene(
-                                &scene,
+                                scene,
                                 &vfs,
                                 tex_pack,
                                 args.max_tex,
                                 args.compact_tex,
                             );
-                            current_cell = format!("{},{}", cur_grid.0, cur_grid.1);
+                            *current_cell = format!("{},{}", cur_grid.0, cur_grid.1);
                         }
                     }
                 }
@@ -5798,7 +7148,7 @@ fn main() {
                 player.foot_pos,
                 rpg.player_dt(&esm),
                 &scene.actors,
-                &mut runtimes,
+                runtimes,
                 &scene.collider,
             );
             if ai_events.player_damage_taken > 0.0 {
@@ -5808,58 +7158,15 @@ fn main() {
                     audio.play_vfs_wav(&vfs, &sfx, 0.75);
                 }
                 if rpg.hp <= 0.0 {
-                    let (dw, dh) = window.drawable_size();
-                    renderer.render_loading_screen(
-                        dw,
-                        dh,
-                        "YOU DIED - Respawning at Doc Mitchell's House...",
-                    );
-                    window.swap();
-                    rpg.hp = rpg.max_hp;
-                    rpg.ap = rpg.max_ap;
-                    if let Ok(doc_scene) = load_scene_any(
-                        packed.as_ref(),
-                        &vfs,
-                        &esm,
-                        &args.world,
-                        &CellTarget::Name("GSDocMitchellHouse".into()),
-                        args.radius,
-                        &mut nif_cache,
-                    ) {
-                        scene = doc_scene;
-                        world_streamer = None;
-                        actor_skin_bufs.clear();
-                        current_cell = "GSDocMitchellHouse".to_string();
-                        renderer.upload_scene(
-                            &scene,
-                            &vfs,
-                            tex_pack,
-                            args.max_tex,
-                            args.compact_tex,
-                        );
-                        runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
-                        player = PlayerController::spawn_grounded(
-                            scene.default_camera.pos,
-                            scene.default_camera.yaw_deg,
-                            scene.default_camera.pitch_deg,
-                            false,
-                            true,
-                            &scene.collider,
-                        );
-                        apply_kf_animations(
-                            &scene,
-                            &mut runtimes,
-                            &mut anim_lib,
-                            &vfs,
-                            &renderer,
-                            &mut actor_skin_bufs,
-                            player.eye_pos(),
-                            anim_clock,
-                            true,
-                        );
-                        toast_msg =
-                            Some(("Respawned at Doc Mitchell's House".into(), now + 3.0));
-                    }
+                    audio.stop_voice();
+                    dialogue_cam = None;
+                    saved_capture_before_modal = false;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Death(DeathOverlayState::open(
+                        &save_dir,
+                        &scene.display_name,
+                    ));
                 }
             }
         } else {
@@ -5868,14 +7175,44 @@ fn main() {
             last_frame_sprinting = false;
         }
 
-        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in Pip-Boy/Barter/Lockpick/Pause)
+        // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
+        if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
+            let (qtitle, _) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
+            let sd = SaveData::from_runtime(
+                current_cell,
+                world_edid,
+                player.foot_pos.to_array(),
+                player.yaw_deg,
+                player.pitch_deg,
+                player.walk_mode,
+                hour,
+                &rpg,
+            )
+            .with_metadata(
+                SaveSlotId::Autosave.label_en(),
+                scene.display_name.clone(),
+                qtitle,
+                play_time_secs as u64,
+                now_unix_secs(),
+            );
+            if SaveManager::save_to_slot(&save_dir, SaveSlotId::Autosave, &sd).is_ok() {
+                if toast_msg.is_none() {
+                    toast_msg = Some((
+                        lang.pick("Autosaved...", "自动存档...").into(),
+                        now + 1.8,
+                    ));
+                }
+            }
+        }
+
+        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in modal overlays)
         let anim_rate = match overlay {
             AppOverlay::None => 1.0,
             AppOverlay::Dialogue(_) => 1.0,
             AppOverlay::Vats { .. } => 0.05,
             _ => 0.0,
         };
-        if anim_rate > 0.0 {
+        if anim_rate > 0.0 && !return_to_main_menu {
             anim_clock += dt * anim_rate;
             anim_accum += dt;
             #[cfg(target_os = "macos")]
@@ -5885,8 +7222,8 @@ fn main() {
             if anim_accum >= anim_step {
                 anim_accum = 0.0;
                 apply_kf_animations(
-                    &scene,
-                    &mut runtimes,
+                    scene,
+                    runtimes,
                     &mut anim_lib,
                     &vfs,
                     &renderer,
@@ -5900,112 +7237,131 @@ fn main() {
 
         audio.pump(&window);
 
-        let camera = camera_from_player(&player, &scene, aim_fov);
-        let look_hit = compute_look_hit(&camera, &scene, &runtimes, &rpg.picked_up_refs);
-        let active_toast = toast_msg
-            .as_ref()
-            .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
-        let active_hitmarker = hitmarker.as_ref().and_then(|(label, hs, until)| {
-            if now < *until {
-                Some(HitMarkerState {
-                    label: label.clone(),
-                    headshot: *hs,
-                    alpha: ((*until - now) as f32 / 0.55).clamp(0.0, 1.0),
-                })
+        if !return_to_main_menu {
+            let camera = camera_from_player(player, scene, aim_fov);
+            let look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
+            let active_toast = toast_msg
+                .as_ref()
+                .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+            let active_hitmarker = hitmarker.as_ref().and_then(|(label, hs, until)| {
+                if now < *until {
+                    Some(HitMarkerState {
+                        label: label.clone(),
+                        headshot: *hs,
+                        alpha: ((*until - now) as f32 / 0.55).clamp(0.0, 1.0),
+                    })
+                } else {
+                    None
+                }
+            });
+            let (dw, dh) = window.drawable_size();
+            let active_hint = if !hint_dismissed_by_action && now < hint_strip_until {
+                Some(lang.pick(
+                    "[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu",
+                    "[A/E] 互动/对话  [B/Tab] 哔哔小子  [R1/V] V.A.T.S.  [Start] 菜单",
+                ))
             } else {
                 None
-            }
-        });
-        let (dw, dh) = window.drawable_size();
-        let active_hint = if !hint_dismissed_by_action && now < hint_strip_until {
-            Some(args.lang.pick(
-                "[A/E] Talk/Open  [B/Tab] Pip-Boy  [R1/V] V.A.T.S.  [Start] Menu",
-                "[A/E] 互动/对话  [B/Tab] 哔哔小子  [R1/V] V.A.T.S.  [Start] 菜单",
-            ))
-        } else {
-            None
-        };
-        let active_intro_banner = if intro_banner_timer > 0.0 {
-            Some((
-                args.lang
-                    .pick("AIN'T THAT A KICK IN THE HEAD", "当头一棒 · 莫哈韦序章")
-                    .to_string(),
-                args.lang
-                    .pick(
+            };
+            let active_intro_banner = if intro_banner_timer > 0.0 {
+                Some((
+                    lang.pick("AIN'T THAT A KICK IN THE HEAD", "当头一棒 · 莫哈韦序章")
+                        .to_string(),
+                    lang.pick(
                         "Goodsprings - Doc Mitchell's House",
                         "古德斯普林斯 · 米切尔医生的诊所",
                     )
                     .to_string(),
-                (intro_banner_timer / 0.65).clamp(0.0, 1.0),
-            ))
-        } else {
-            None
-        };
-        let hud_state = if show_hud {
-            Some(build_hud_state(
-                &esm,
-                &scene,
-                &player,
-                &mut rpg,
-                &runtimes,
+                    (intro_banner_timer / 0.65).clamp(0.0, 1.0),
+                ))
+            } else {
+                None
+            };
+            let hud_state = if show_hud {
+                Some(build_hud_state(
+                    &esm,
+                    scene,
+                    player,
+                    &mut rpg,
+                    runtimes,
+                    hour,
+                    current_fps,
+                    renderer.mem_stats.total_vram_mib(),
+                    dw,
+                    show_telemetry,
+                    last_frame_sprinting,
+                    look_hit,
+                    active_hitmarker,
+                    damage_flash,
+                    active_toast,
+                    active_hint,
+                    active_intro_banner,
+                    &overlay,
+                    &settings,
+                    lang,
+                    radio_station,
+                    audio.current_music_track(),
+                    audio.is_voice_playing(),
+                ))
+            } else {
+                None
+            };
+
+            let poses: Vec<ActorRenderPose> =
+                runtimes.iter().map(ActorRuntime::to_render_pose).collect();
+            let params = RenderParams {
+                time_sec: elapsed,
                 hour,
-                current_fps,
-                renderer.mem_stats.total_vram_mib(),
-                dw,
-                show_telemetry,
-                last_frame_sprinting,
-                look_hit,
-                active_hitmarker,
-                damage_flash,
-                active_toast,
-                active_hint,
-                active_intro_banner,
-                &overlay,
-                args.lang,
-                radio_station,
-                audio.current_music_track(),
-                audio.is_voice_playing(),
-            ))
-        } else {
-            None
-        };
+                draw_dist_scale: args.draw_dist,
+                render_scale,
+                actor_poses: &poses,
+                hidden_refs: &rpg.picked_up_refs,
+                viewmodel: vm_anim,
+                hud: hud_state.as_ref(),
+            };
 
-        let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
-        let params = RenderParams {
-            time_sec: elapsed,
-            hour,
-            draw_dist_scale: args.draw_dist,
-            render_scale: args.render_scale,
-            actor_poses: &poses,
-            hidden_refs: &rpg.picked_up_refs,
-            viewmodel: vm_anim,
-            hud: hud_state.as_ref(),
-        };
+            let fstats = renderer.render(&camera, dw, dh, &params);
+            window.swap();
 
-        let fstats = renderer.render(&camera, dw, dh, &params);
-        window.swap();
-
-        fps_frames += 1;
-        fps_timer += dt as f64;
-        if fps_timer >= 1.0 {
-            current_fps = fps_frames as f64 / fps_timer;
-            let title = format!(
-                "openbryo | {} | {} | {:.1} FPS | {} DC | {} tris | {:.1} MiB VRAM",
-                scene.display_name,
-                MojaveEnvironment::format_clock(hour),
-                current_fps,
-                fstats.draw_calls,
-                fstats.triangles,
-                renderer.mem_stats.total_vram_mib()
-            );
-            window.set_title(&title);
-            #[cfg(not(target_os = "macos"))]
-            {
-                println!("{title}");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+            fps_frames += 1;
+            fps_timer += dt as f64;
+            if fps_timer >= 1.0 {
+                current_fps = fps_frames as f64 / fps_timer;
+                let title = format!(
+                    "openbryo | {} | {} | {:.1} FPS | {} DC | {} tris | {:.1} MiB VRAM",
+                    scene.display_name,
+                    MojaveEnvironment::format_clock(hour),
+                    current_fps,
+                    fstats.draw_calls,
+                    fstats.triangles,
+                    renderer.mem_stats.total_vram_mib()
+                );
+                window.set_title(&title);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    println!("{title}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
+                fps_frames = 0;
+                fps_timer = 0.0;
             }
-            fps_frames = 0;
-            fps_timer = 0.0;
+        }
+        } // end ActiveWorld borrow scope
+
+        if return_to_main_menu {
+            audio.stop_voice();
+            renderer.clear_scene();
+            active_world = None;
+            dialogue_cam = None;
+            mouse_captured = false;
+            window.set_relative_mouse(false);
+            if let Some(p) = main_title_music_path
+                .as_deref()
+                .or(ambient_music_path.as_deref())
+            {
+                audio.start_music_file(p, 0.42);
+            }
+            overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
         }
     }
 

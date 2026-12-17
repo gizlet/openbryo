@@ -230,6 +230,25 @@ impl RadioStation {
     }
 }
 
+/// Probe an MP3 file using pure-Rust `nanomp3`, verifying that it opens and decodes PCM samples.
+/// Returns `(sample_rate, channels, initial_pcm_samples)`.
+pub fn probe_mp3_file(path: &Path) -> Result<(u32, usize, usize), String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut reader = nanomp3::Reader::<_, i16>::new(BufReader::new(file))
+        .map_err(|e| format!("nanomp3 open {}: {e:?}", path.display()))?;
+    let sr = reader.sample_rate().max(8000);
+    let ch = reader
+        .channels()
+        .map(|c| c.num() as usize)
+        .unwrap_or(2)
+        .clamp(1, 2);
+    let mut buf = [0i16; 2048];
+    let n = reader
+        .read(&mut buf)
+        .map_err(|e| format!("nanomp3 read {}: {e:?}", path.display()))?;
+    Ok((sr, ch, n))
+}
+
 struct MusicStream {
     tracks: Vec<PathBuf>,
     track_idx: usize,
@@ -239,6 +258,8 @@ struct MusicStream {
     pending: Vec<i16>,
     pending_pos: usize,
     gain: f32,
+    /// Smooth fade-in progress (`0.0..=1.0`) to prevent abrupt pops on track transitions.
+    fade_in: f32,
 }
 
 impl MusicStream {
@@ -266,6 +287,7 @@ impl MusicStream {
                     pending: Vec::new(),
                     pending_pos: 0,
                     gain,
+                    fade_in: 0.0,
                 });
             }
         }
@@ -295,9 +317,10 @@ impl MusicStream {
         false
     }
 
-    fn mix_into(&mut self, accum: &mut [i32], duck_factor: f32) {
+    fn mix_into(&mut self, accum: &mut [i32], extra_gain: f32) {
         let mut out_idx = 0usize;
-        let eff_gain = self.gain * duck_factor;
+        // Smooth ~0.55 s fade-in at 44.1 kHz stereo (~48,500 samples)
+        let fade_step = 1.0 / (OUTPUT_SAMPLE_RATE as f32 * 0.55 * OUTPUT_CHANNELS as f32);
         while out_idx < accum.len() {
             if self.pending_pos >= self.pending.len() {
                 let mut raw = [0i16; 4096];
@@ -331,8 +354,10 @@ impl MusicStream {
                 }
             }
             let avail = (self.pending.len() - self.pending_pos).min(accum.len() - out_idx);
+            let base_gain = self.gain * extra_gain;
             for k in 0..avail {
-                let s = (self.pending[self.pending_pos + k] as f32 * eff_gain) as i32;
+                self.fade_in = (self.fade_in + fade_step).min(1.0);
+                let s = (self.pending[self.pending_pos + k] as f32 * base_gain * self.fade_in) as i32;
                 accum[out_idx + k] += s;
             }
             self.pending_pos += avail;
@@ -359,6 +384,8 @@ pub fn pretty_track_name(stem: &str) -> String {
 pub struct AudioEngine {
     device: Option<u32>,
     muted: bool,
+    master_volume: f32,
+    music_volume: f32,
     clip_cache: HashMap<String, Option<AudioClip>>,
     voices: Vec<ActiveVoice>,
     dialogue_voice: Option<ActiveVoice>,
@@ -370,6 +397,8 @@ impl AudioEngine {
         Self {
             device: None,
             muted: false,
+            master_volume: 1.0,
+            music_volume: 0.8,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
             dialogue_voice: None,
@@ -382,11 +411,29 @@ impl AudioEngine {
         Self {
             device,
             muted: false,
+            master_volume: 1.0,
+            music_volume: 0.8,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
             dialogue_voice: None,
             music: None,
         }
+    }
+
+    pub fn set_master_volume(&mut self, vol: f32) {
+        self.master_volume = vol.clamp(0.0, 1.0);
+    }
+
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume
+    }
+
+    pub fn set_music_volume(&mut self, vol: f32) {
+        self.music_volume = vol.clamp(0.0, 1.0);
+    }
+
+    pub fn music_volume(&self) -> f32 {
+        self.music_volume
     }
 
     pub fn is_active(&self) -> bool {
@@ -501,16 +548,19 @@ impl AudioEngine {
     fn mix_chunk(&mut self, frames: usize) -> Vec<i16> {
         let total = frames * OUTPUT_CHANNELS;
         let mut accum = vec![0i32; total];
+        let master = self.master_volume.clamp(0.0, 1.0);
 
         let duck = if self.dialogue_voice.is_some() { 0.35 } else { 1.0 };
+        let music_scale = master * self.music_volume.clamp(0.0, 1.0) * duck;
         if let Some(music) = &mut self.music {
-            music.mix_into(&mut accum, duck);
+            music.mix_into(&mut accum, music_scale);
         }
 
         if let Some(dv) = &mut self.dialogue_voice {
             let avail = (dv.samples.len().saturating_sub(dv.cursor)).min(total);
+            let gain = dv.gain * master;
             for i in 0..avail {
-                accum[i] += (dv.samples[dv.cursor + i] as f32 * dv.gain) as i32;
+                accum[i] += (dv.samples[dv.cursor + i] as f32 * gain) as i32;
             }
             dv.cursor += avail;
             if dv.cursor >= dv.samples.len() {
@@ -520,8 +570,9 @@ impl AudioEngine {
 
         self.voices.retain_mut(|v| {
             let avail = (v.samples.len().saturating_sub(v.cursor)).min(total);
+            let gain = v.gain * master;
             for i in 0..avail {
-                accum[i] += (v.samples[v.cursor + i] as f32 * v.gain) as i32;
+                accum[i] += (v.samples[v.cursor + i] as f32 * gain) as i32;
             }
             v.cursor += avail;
             v.cursor < v.samples.len()
@@ -617,5 +668,30 @@ mod tests {
         assert!(!eng.is_voice_playing());
         assert!(decode_ogg_vorbis(b"not_ogg").is_err());
         assert_eq!(pretty_track_name("MUS_Big_Iron_mono"), "Big Iron");
+    }
+
+    #[test]
+    fn master_and_music_volume_scale_mixed_output() {
+        let mut eng = AudioEngine::disabled();
+        eng.set_master_volume(0.5);
+        eng.set_music_volume(0.25);
+        assert!((eng.master_volume() - 0.5).abs() < 1e-4);
+        assert!((eng.music_volume() - 0.25).abs() < 1e-4);
+        eng.voices.push(ActiveVoice {
+            samples: vec![10_000; 16],
+            cursor: 0,
+            gain: 1.0,
+        });
+        let half = eng.mix_chunk(8);
+        assert_eq!(half[0], 5_000);
+
+        eng.set_master_volume(0.0);
+        eng.voices.push(ActiveVoice {
+            samples: vec![10_000; 16],
+            cursor: 0,
+            gain: 1.0,
+        });
+        let silent = eng.mix_chunk(8);
+        assert_eq!(silent[0], 0);
     }
 }
