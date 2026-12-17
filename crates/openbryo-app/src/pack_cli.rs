@@ -157,6 +157,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut lod_ratio = 0.65f32;
     let mut mode = PackMode::Hybrid;
     let mut include_bsa = false;
+    let mut intro_video: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -215,6 +216,11 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 };
             }
             "--include-bsa" => include_bsa = true,
+            "--intro-video" => {
+                i += 1;
+                let v = args.get(i).ok_or("--intro-video requires a video file path")?;
+                intro_video = Some(PathBuf::from(v));
+            }
             other => return Err(format!("unknown pack argument: {other}")),
         }
         i += 1;
@@ -232,6 +238,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         lod_ratio,
         mode,
         include_bsa,
+        intro_video,
     })
 }
 
@@ -288,6 +295,7 @@ fn print_pack_usage() {
            --max-tex <DIM>        Max texture dimension before ETC2 encode (default: 512)\n\
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\
            --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
-           --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback"
+           --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\
+           --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid"
     );
 }

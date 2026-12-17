@@ -351,10 +351,33 @@ pub fn reskin_actor_with_kf_mode(
     looping: bool,
     out_batches: &mut Vec<Vec<Vertex>>,
 ) -> (usize, f32) {
+    reskin_actor_with_kf_speaking(actor, clip, time, looping, 0.0, 0.0, 0.0, out_batches)
+}
+
+/// Re-skin all vertex batches of `actor` on CPU with `.kf` clip + expressive speaking head-nod &
+/// upper-body conversational cadence (`head_pitch_rad`, `head_yaw_rad`, `spine_pitch_rad`).
+#[allow(clippy::too_many_arguments)]
+pub fn reskin_actor_with_kf_speaking(
+    actor: &ActorInstance,
+    clip: &KfClip,
+    time: f32,
+    looping: bool,
+    head_pitch_rad: f32,
+    head_yaw_rad: f32,
+    spine_pitch_rad: f32,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
     let Some(rig) = actor.skin_rig.as_ref() else {
         return (0, 0.0);
     };
-    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf_mode(clip, time, looping);
+    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf_speaking(
+        clip,
+        time,
+        looping,
+        head_pitch_rad,
+        head_yaw_rad,
+        spine_pitch_rad,
+    );
     if animated_bones == 0 {
         return (0, 0.0);
     }

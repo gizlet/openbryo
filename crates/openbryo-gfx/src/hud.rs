@@ -43,6 +43,8 @@ pub enum CrosshairTarget {
     Hostile,
     Item,
     Container,
+    /// Owned item, owned container, or owned bed -> authentic Fallout Crimson Red steal/forbidden prompt.
+    Steal,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +88,59 @@ pub enum PipBoyTab {
     Stats,
     Items,
     Data,
+    Map,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalMapNpcKindUi {
+    Friendly,
+    Hostile,
+    QuestTarget,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipBoyLocalMapDoorUi {
+    pub x: f32,
+    pub y: f32,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipBoyLocalMapNpcUi {
+    pub x: f32,
+    pub y: f32,
+    pub name: String,
+    pub kind: LocalMapNpcKindUi,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipBoyLocalMapUi {
+    pub location_name: String,
+    pub is_interior: bool,
+    pub clock_text: String,
+    pub nav_tris: Vec<[[f32; 2]; 3]>,
+    pub border_edges: Vec<[f32; 4]>,
+    pub buildings: Vec<[f32; 4]>,
+    pub doors: Vec<PipBoyLocalMapDoorUi>,
+    pub npcs: Vec<PipBoyLocalMapNpcUi>,
+    pub beds: Vec<[f32; 2]>,
+    pub player_xy: [f32; 2],
+    pub player_yaw_deg: f32,
+    pub quest_xy: Option<[f32; 2]>,
+    pub bounds: [f32; 4],
+    pub zoom: f32,
+    pub pan: [f32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct SleepWaitUiState {
+    pub is_sleep: bool,
+    pub title: String,
+    pub location: String,
+    pub hours: u8,
+    pub current_clock: String,
+    pub target_clock: String,
+    pub target_period: String,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +219,7 @@ pub struct PipBoyUiState {
     pub reputations: Vec<PipBoyReputationRow>,
     pub radio_station: u8,
     pub radio_track: Option<String>,
+    pub local_map: Option<PipBoyLocalMapUi>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +270,7 @@ pub struct LootItemRow {
 #[derive(Clone, Debug)]
 pub struct LootUiState {
     pub title: String,
+    pub is_steal: bool,
     pub items: Vec<LootItemRow>,
     pub selected: usize,
 }
@@ -306,12 +363,13 @@ pub enum PauseAction {
     Controls,
     ToggleFreeFly,
     LevelUp,
+    Wait,
     MainMenu,
     Quit,
 }
 
 impl PauseAction {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Resume,
         Self::SaveGame,
         Self::LoadGame,
@@ -320,6 +378,7 @@ impl PauseAction {
         Self::Controls,
         Self::ToggleFreeFly,
         Self::LevelUp,
+        Self::Wait,
         Self::MainMenu,
         Self::Quit,
     ];
@@ -367,6 +426,8 @@ pub struct IntroCinematicUiState {
     pub body: String,
     pub slide_progress: f32,
     pub fade_alpha: f32,
+    /// True when playing full-screen `intro.obvid` video instead of the 5-slide story deck.
+    pub is_video_mode: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -563,6 +624,7 @@ pub enum UiOverlay {
     Lockpick(LockpickUiState),
     Terminal(TerminalUiState),
     Craft(CraftUiState),
+    SleepWait(SleepWaitUiState),
     Pause(PauseUiState),
     SaveLoad(SaveLoadUiState),
     Settings(SettingsUiState),
@@ -718,6 +780,21 @@ impl<'a> HudCanvas<'a> {
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
         let (u, v) = self.white_uv;
         self.quad(x, y, x + w, y + h, u, v, u, v, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tri(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, color: [u8; 4]) {
+        let (u, v) = self.white_uv;
+        self.verts.extend_from_slice(&[
+            HudVertex { pos: [x0, y0], uv: [u, v], color },
+            HudVertex { pos: [x1, y1], uv: [u, v], color },
+            HudVertex { pos: [x2, y2], uv: [u, v], color },
+        ]);
+    }
+
+    fn diamond(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
+        self.tri(cx, cy - r, cx + r, cy, cx, cy + r, color);
+        self.tri(cx, cy - r, cx, cy + r, cx - r, cy, color);
     }
 
     fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, border: f32, bg: [u8; 4], edge: [u8; 4]) {
@@ -1117,6 +1194,7 @@ impl HudRenderer {
                     UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut cv, w, h, s, lang, lp),
                     UiOverlay::Terminal(term) => draw_terminal_overlay(&mut cv, w, h, s, lang, term),
                     UiOverlay::Craft(craft) => draw_craft_overlay(&mut cv, w, h, s, lang, craft),
+                    UiOverlay::SleepWait(sw) => draw_sleep_wait_overlay(&mut cv, w, h, s, lang, sw),
                     UiOverlay::Pause(pause) => draw_pause_overlay(&mut cv, w, h, s, lang, pause),
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
@@ -1127,14 +1205,37 @@ impl HudRenderer {
                 if state.scene_fade_alpha > 0.005 {
                     let a = state.scene_fade_alpha.clamp(0.0, 1.0);
                     if state.scene_fade_warm {
-                        // Warm sepia-black wake-up vignette + slowly parting eyelids
-                        let veil_a = (a * 238.0) as u8;
-                        cv.rect(0.0, 0.0, w, h, [14, 10, 6, veil_a]);
-                        let lid_h = (h * 0.44 * a * a).min(h * 0.48);
+                        // Authentic Doc Mitchell clinic bed wake-up warm sepia vignette + smooth feathered eyelids
+                        let veil_a = (a * 145.0) as u8;
+                        cv.rect(0.0, 0.0, w, h, [16, 11, 6, veil_a]);
+                        // Smooth 3-step feathered side-edge vignette (zero harsh vertical seam!)
+                        let side_band = (w * 0.055 * a.sqrt()).max(1.0);
+                        let s1 = (a * 110.0).min(140.0) as u8;
+                        let s2 = (a * 62.0).min(90.0) as u8;
+                        let s3 = (a * 26.0).min(48.0) as u8;
+                        cv.rect(0.0, 0.0, side_band, h, [6, 4, 2, s1]);
+                        cv.rect(side_band, 0.0, side_band, h, [8, 5, 3, s2]);
+                        cv.rect(side_band * 2.0, 0.0, side_band, h, [10, 7, 4, s3]);
+                        cv.rect(w - side_band, 0.0, side_band, h, [6, 4, 2, s1]);
+                        cv.rect(w - side_band * 2.0, 0.0, side_band, h, [8, 5, 3, s2]);
+                        cv.rect(w - side_band * 3.0, 0.0, side_band, h, [10, 7, 4, s3]);
+                        // Upper & lower eyelids with multi-band feathered inner rim
+                        let lid_h = (h * 0.44 * a).min(h * 0.49);
                         if lid_h > 1.0 {
-                            let lid_a = (a.sqrt() * 255.0).min(255.0) as u8;
+                            let lid_a = (a.powf(0.45) * 255.0).min(255.0) as u8;
                             cv.rect(0.0, 0.0, w, lid_h, [4, 3, 2, lid_a]);
                             cv.rect(0.0, h - lid_h, w, lid_h, [4, 3, 2, lid_a]);
+                            let feather = (34.0 * s * a.sqrt()).min(h * 0.16);
+                            let step = feather / 3.0;
+                            let f1 = ((lid_a as f32) * 0.64) as u8;
+                            let f2 = ((lid_a as f32) * 0.36) as u8;
+                            let f3 = ((lid_a as f32) * 0.15) as u8;
+                            cv.rect(0.0, lid_h, w, step, [8, 5, 3, f1]);
+                            cv.rect(0.0, lid_h + step, w, step, [12, 8, 4, f2]);
+                            cv.rect(0.0, lid_h + step * 2.0, w, step, [14, 10, 5, f3]);
+                            cv.rect(0.0, h - lid_h - step, w, step, [8, 5, 3, f1]);
+                            cv.rect(0.0, h - lid_h - step * 2.0, w, step, [12, 8, 4, f2]);
+                            cv.rect(0.0, h - lid_h - step * 3.0, w, step, [14, 10, 5, f3]);
                         }
                     } else {
                         let fade_a = (a * 255.0) as u8;
@@ -1215,7 +1316,7 @@ fn draw_ingame_hud(
         CrosshairTarget::Actor | CrosshairTarget::Item | CrosshairTarget::Container => {
             (COL_AMBER_BRIGHT, 9.0 * s, 4.0 * s)
         }
-        CrosshairTarget::Hostile => (COL_RED_BRIGHT, 10.0 * s, 5.0 * s),
+        CrosshairTarget::Hostile | CrosshairTarget::Steal => (COL_RED_BRIGHT, 10.0 * s, 5.0 * s),
     };
     let thick = (1.5 * s).max(2.0);
     let out_col = [12, 9, 5, 200];
@@ -1439,7 +1540,7 @@ fn draw_ingame_hud(
         if !prompt.is_empty() {
             let (p_border, p_text) = match state.target {
                 CrosshairTarget::Door => (COL_GREEN, COL_GREEN_TEXT),
-                CrosshairTarget::Hostile => (COL_RED, COL_RED_BRIGHT),
+                CrosshairTarget::Hostile | CrosshairTarget::Steal => (COL_RED, COL_RED_BRIGHT),
                 _ => (COL_AMBER, COL_AMBER_BRIGHT),
             };
             let pad_x = 12.0 * s;
@@ -2310,36 +2411,37 @@ fn draw_pipboy_overlay(
     let hdr_y = py + 8.0 * s;
     cv.text_shadow(px + pad_x, hdr_y, s, "PIP-BOY 3000", COL_AMBER_BRIGHT, COL_SHADOW);
 
-    // Unmistakable [L1] / [R1] tab strip with active tab brightly highlighted!
+    // Unmistakable [L1] / [R1] 4-tab strip fitting crisply at 640×480!
     let r1_lbl = "[R1]";
     let l1_lbl = "[L1]";
-    let r1_w = cv.measure(r1_lbl, s) + 6.0 * s;
-    let l1_w = cv.measure(l1_lbl, s) + 6.0 * s;
+    let r1_w = cv.measure(r1_lbl, s) + 5.0 * s;
+    let l1_w = cv.measure(l1_lbl, s) + 5.0 * s;
     let tabs = [
         (PipBoyTab::Stats, lang.pick("1 STATS", "1 状态")),
         (PipBoyTab::Items, lang.pick("2 ITEMS", "2 物品")),
-        (PipBoyTab::Data, lang.pick("3 QUESTS/DATA", "3 任务(DATA)")),
+        (PipBoyTab::Data, lang.pick("3 DATA", "3 任务")),
+        (PipBoyTab::Map, lang.pick("4 MAP", "4 地图")),
     ];
     let mut tx = px + pw - pad_x;
     tx -= r1_w;
-    cv.text_shadow(tx + 3.0 * s, hdr_y, s, r1_lbl, COL_AMBER, COL_SHADOW);
-    tx -= 4.0 * s;
+    cv.text_shadow(tx + 2.0 * s, hdr_y, s, r1_lbl, COL_AMBER, COL_SHADOW);
+    tx -= 3.0 * s;
     for (tab, label) in tabs.iter().rev() {
-        let tw = cv.measure(label, s) + 12.0 * s;
-        tx -= tw + 4.0 * s;
+        let tw = cv.measure(label, s) + 10.0 * s;
+        tx -= tw + 3.0 * s;
         let active = pb.tab == *tab;
         if active {
             cv.rect(tx, hdr_y - 3.0 * s, tw, th + 6.0 * s, COL_AMBER);
             cv.rect(tx, hdr_y - 4.5 * s, tw, (2.0 * s).max(1.5), COL_AMBER_BRIGHT);
-            cv.text(tx + 6.0 * s, hdr_y, s, label, COL_DARK_TEXT);
+            cv.text(tx + 5.0 * s, hdr_y, s, label, COL_DARK_TEXT);
         } else {
             cv.panel(tx, hdr_y - 2.0 * s, tw, th + 5.0 * s, 1.0 * s, COL_BG, COL_AMBER_DIM);
-            cv.text_shadow(tx + 6.0 * s, hdr_y, s, label, COL_AMBER, COL_SHADOW);
+            cv.text_shadow(tx + 5.0 * s, hdr_y, s, label, COL_AMBER, COL_SHADOW);
         }
     }
     tx -= l1_w + 2.0 * s;
-    if tx > px + pad_x + cv.measure("PIP-BOY 3000", s) + 6.0 * s {
-        cv.text_shadow(tx + 3.0 * s, hdr_y, s, l1_lbl, COL_AMBER, COL_SHADOW);
+    if tx > px + pad_x + cv.measure("PIP-BOY 3000", s) + 4.0 * s {
+        cv.text_shadow(tx + 2.0 * s, hdr_y, s, l1_lbl, COL_AMBER, COL_SHADOW);
     }
 
     let content_top = py + th + 16.0 * s;
@@ -2758,32 +2860,520 @@ fn draw_pipboy_overlay(
                 }
             }
         }
+        PipBoyTab::Map => {
+            draw_pipboy_local_map_tab(
+                cv,
+                px + pad_x,
+                content_top + 2.0 * s,
+                pw - pad_x * 2.0,
+                (footer_y - content_top - 10.0 * s).max(80.0 * s),
+                s,
+                lang,
+                pb.local_map.as_ref(),
+            );
+        }
     }
 
     let legend = match pb.tab {
         PipBoyTab::Items => lang.pick(
-            "[L1/R1] Tabs: STATS·ITEMS·DATA  [L/R] Cat  [A] Use  [B] Close",
-            "[L1/R1] 切换: 状态·物品·任务(DATA)  [左右] 分类  [A] 装备  [B] 关闭",
+            "[L1/R1] 1-4 Tabs  [L/R] Cat  [A] Use  [B] Close",
+            "[L1/R1] 切换标签  [左右] 分类  [A] 使用/装备  [B] 关闭",
         ),
         PipBoyTab::Data => lang.pick(
-            "[L1/R1] Tabs: STATS·ITEMS·DATA  [UP/DN] Move  [A] Track/Run  [B] Close",
-            "[L1/R1] 切换: 状态·物品·任务(DATA)  [上下] 选择  [A] 追踪/执行  [B] 关闭",
+            "[L1/R1] 1-4 Tabs  [UP/DN] Move  [A] Track/Run  [B] Close",
+            "[L1/R1] 切换标签  [上下] 选择  [A] 追踪/执行  [B] 关闭",
+        ),
+        PipBoyTab::Map => lang.pick(
+            "[L1/R1] Tabs  [D-Pad] Pan  [X/L2/R2] Zoom  [Y] Center  [B] Close",
+            "[L1/R1] 切换标签  [方向] 平移  [X/L2/R2] 缩放  [Y] 居中  [B] 关闭",
         ),
         PipBoyTab::Stats => {
             if pb.pending_level_up {
                 lang.pick(
-                    "[L1/R1] Tabs: STATS·ITEMS·DATA  [A] Level Up!  [B] Close",
-                    "[L1/R1] 切换: 状态·物品·任务(DATA)  [A] 升级加点!  [B] 关闭",
+                    "[L1/R1] 1-4 Tabs  [A] Level Up!  [B] Close",
+                    "[L1/R1] 切换标签  [A] 升级加点!  [B] 关闭",
                 )
             } else {
                 lang.pick(
-                    "[L1/R1] Tabs: STATS·ITEMS·DATA  [F5] Save  [B] Close",
-                    "[L1/R1] 切换: 状态·物品·任务(DATA)  [F5] 存档  [B] 关闭",
+                    "[L1/R1] 1-4 Tabs  [F5] Save  [B] Close",
+                    "[L1/R1] 切换标签  [F5] 快速存档  [B] 关闭",
                 )
             }
         }
     };
     cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(legend, s, pw - pad_x * 2.0), COL_AMBER, COL_SHADOW);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pipboy_local_map_tab(
+    cv: &mut HudCanvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    map_opt: Option<&PipBoyLocalMapUi>,
+) {
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+
+    let map_w = ((w - 10.0 * s) * 0.67).floor();
+    let info_x = x + map_w + 10.0 * s;
+    let info_w = (w - map_w - 10.0 * s).max(110.0 * s);
+
+    // Map CRT viewport panel
+    cv.panel(x, y, map_w, h, 1.5 * s, [11, 13, 8, 242], COL_AMBER);
+    let mx0 = x + 4.0 * s;
+    let my0 = y + 4.0 * s;
+    let mw = (map_w - 8.0 * s).max(32.0);
+    let mh = (h - 8.0 * s).max(32.0);
+    let mx1 = mx0 + mw;
+    let my1 = my0 + mh;
+
+    // Subtle Pip-Boy phosphor grid inside viewport
+    let grid_col = [56, 46, 20, 90];
+    let step_x = (mw / 6.0).max(20.0);
+    let step_y = (mh / 5.0).max(20.0);
+    for gx in 1..6 {
+        let px = mx0 + (gx as f32) * step_x;
+        cv.rect(px, my0, 1.0, mh, grid_col);
+    }
+    for gy in 1..5 {
+        let py = my0 + (gy as f32) * step_y;
+        cv.rect(mx0, py, mw, 1.0, grid_col);
+    }
+
+    let Some(map) = map_opt else {
+        cv.text_shadow(
+            mx0 + 12.0 * s,
+            my0 + 12.0 * s,
+            s,
+            lang.pick("NO LOCAL MAP DATA", "当前区域无地图数据"),
+            COL_AMBER_DIM,
+            COL_SHADOW,
+        );
+        return;
+    };
+
+    // World -> Screen mapping (aspect-preserving, +X = East/Right, +Y = North/Up)
+    let zoom = map.zoom.clamp(0.6, 4.0);
+    let bw = (map.bounds[2] - map.bounds[0]).max(200.0);
+    let bh = (map.bounds[3] - map.bounds[1]).max(200.0);
+    let base_cx = 0.5 * (map.bounds[0] + map.bounds[2]) + map.pan[0];
+    let base_cy = 0.5 * (map.bounds[1] + map.bounds[3]) + map.pan[1];
+    let scale = (mw / bw).min(mh / bh) * zoom;
+    let mcx = mx0 + mw * 0.5;
+    let mcy = my0 + mh * 0.5;
+    let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
+        (mcx + (wx - base_cx) * scale, mcy - (wy - base_cy) * scale)
+    };
+
+    // 1. Walkable NAVM floor polygons (translucent warm phosphor amber fill)
+    let nav_fill = if map.is_interior {
+        [135, 102, 34, 84]
+    } else {
+        [98, 82, 30, 62]
+    };
+    for tri in &map.nav_tris {
+        let (x0, y0) = to_screen(tri[0][0], tri[0][1]);
+        let (x1, y1) = to_screen(tri[1][0], tri[1][1]);
+        let (x2, y2) = to_screen(tri[2][0], tri[2][1]);
+        let tmin_x = x0.min(x1).min(x2);
+        let tmax_x = x0.max(x1).max(x2);
+        let tmin_y = y0.min(y1).min(y2);
+        let tmax_y = y0.max(y1).max(y2);
+        if tmax_x < mx0 || tmin_x > mx1 || tmax_y < my0 || tmin_y > my1 {
+            continue;
+        }
+        // Clamp vertices cleanly into viewport so edge triangles never spill past frame
+        let cx0 = x0.clamp(mx0, mx1);
+        let cy0 = y0.clamp(my0, my1);
+        let cx1 = x1.clamp(mx0, mx1);
+        let cy1 = y1.clamp(my0, my1);
+        let cx2 = x2.clamp(mx0, mx1);
+        let cy2 = y2.clamp(my0, my1);
+        cv.tri(cx0, cy0, cx1, cy1, cx2, cy2, nav_fill);
+    }
+
+    // 2. Static building/structure footprints (subtle landmark clarity outdoors)
+    let bldg_fill = [64, 52, 24, 148];
+    let bldg_edge = [196, 152, 62, 195];
+    for fp in &map.buildings {
+        let (sx0, sy_bot) = to_screen(fp[0], fp[1]);
+        let (sx1, sy_top) = to_screen(fp[2], fp[3]);
+        let rx0 = sx0.min(sx1).clamp(mx0, mx1);
+        let rx1 = sx0.max(sx1).clamp(mx0, mx1);
+        let ry0 = sy_top.min(sy_bot).clamp(my0, my1);
+        let ry1 = sy_top.max(sy_bot).clamp(my0, my1);
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+        if rw >= 3.0 && rh >= 3.0 {
+            cv.panel(rx0, ry0, rw, rh, (1.0 * s).max(1.0), bldg_fill, bldg_edge);
+        }
+    }
+
+    // 3. Crisp NAVM perimeter walls / room outlines (`neighbor == 0xFFFF`)
+    let wall_col = if map.is_interior {
+        [248, 202, 88, 232]
+    } else {
+        [220, 174, 72, 185]
+    };
+    let wall_thick = if map.is_interior {
+        (1.6 * s).max(1.4)
+    } else {
+        (1.2 * s).max(1.1)
+    };
+    for e in &map.border_edges {
+        let (x0, y0) = to_screen(e[0], e[1]);
+        let (x1, y1) = to_screen(e[2], e[3]);
+        if let Some((cx0, cy0, cx1, cy1)) = clip_segment_rect(x0, y0, x1, y1, mx0, my0, mx1, my1) {
+            cv.thick_line(cx0, cy0, cx1, cy1, wall_thick, wall_col);
+        }
+    }
+
+    // 4. Subtle bed ticks inside interiors
+    for b in &map.beds {
+        let (bx, by) = to_screen(b[0], b[1]);
+        if bx >= mx0 + 4.0 && bx <= mx1 - 4.0 && by >= my0 + 4.0 && by <= my1 - 4.0 {
+            cv.rect(bx - 3.0 * s, by - 2.0 * s, 6.0 * s, 4.0 * s, [130, 195, 130, 190]);
+        }
+    }
+
+    // 5. Door portals (crisp diamond markers + deduplicated non-overlapping short labels)
+    let mut placed_labels: Vec<([f32; 4], String)> = Vec::new();
+    for d in &map.doors {
+        let (dx, dy) = to_screen(d.x, d.y);
+        if dx < mx0 + 4.0 || dx > mx1 - 4.0 || dy < my0 + 4.0 || dy > my1 - 4.0 {
+            continue;
+        }
+        cv.diamond(dx, dy, 4.8 * s, [12, 10, 6, 230]);
+        cv.diamond(dx, dy, 3.6 * s, COL_AMBER_BRIGHT);
+        if !d.label.is_empty() {
+            let lbl_s = (s * 0.86).max(0.75);
+            let lbl = cv.truncate(&d.label, lbl_s, 96.0 * s);
+            let lw = cv.measure(&lbl, lbl_s);
+            let lh = cv.text_h(lbl_s);
+            let lx = (dx + 6.0 * s).clamp(mx0 + 3.0, (mx1 - lw - 4.0).max(mx0 + 3.0));
+            let ly = (dy - lh * 0.5).clamp(my0 + 3.0, (my1 - lh - 3.0).max(my0 + 3.0));
+            let rect = [lx - 2.0, ly - 1.0, lx + lw + 2.0, ly + lh + 1.0];
+            let dup_nearby = placed_labels.iter().any(|(o, prev_lbl)| {
+                let overlap = rect[0] < o[2] && rect[2] > o[0] && rect[1] < o[3] && rect[3] > o[1];
+                let same_close = prev_lbl == &lbl
+                    && ((rect[0] - o[0]).hypot(rect[1] - o[1]) < 110.0 * s);
+                overlap || same_close
+            });
+            if !dup_nearby {
+                cv.rect(rect[0], rect[1], lw + 4.0, lh + 2.0, [10, 11, 7, 196]);
+                cv.text_shadow(lx, ly, lbl_s, &lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+                placed_labels.push((rect, lbl));
+            }
+        }
+    }
+
+    // 6. Active Tracked Quest Waypoint Beacon
+    if let Some(qxy) = map.quest_xy {
+        let (qx, qy) = to_screen(qxy[0], qxy[1]);
+        let cx = qx.clamp(mx0 + 8.0 * s, mx1 - 8.0 * s);
+        let cy = qy.clamp(my0 + 8.0 * s, my1 - 8.0 * s);
+        cv.circle_ring(cx, cy, 7.0 * s, (1.6 * s).max(1.4), 16, COL_AMBER_BRIGHT);
+        cv.diamond(cx, cy, 3.4 * s, [255, 240, 120, 255]);
+    }
+
+    // 7. Living NPCs (Green = friendly, Red = hostile, Gold = quest target)
+    for npc in &map.npcs {
+        let (nx, ny) = to_screen(npc.x, npc.y);
+        if nx < mx0 + 4.0 || nx > mx1 - 4.0 || ny < my0 + 4.0 || ny > my1 - 4.0 {
+            continue;
+        }
+        let col = match npc.kind {
+            LocalMapNpcKindUi::Friendly => COL_GREEN_TEXT,
+            LocalMapNpcKindUi::Hostile => COL_RED_BRIGHT,
+            LocalMapNpcKindUi::QuestTarget => [255, 224, 72, 255],
+        };
+        let r = if npc.kind == LocalMapNpcKindUi::QuestTarget {
+            4.2 * s
+        } else {
+            3.2 * s
+        };
+        cv.rect(nx - r - 1.0, ny - r - 1.0, (r + 1.0) * 2.0, (r + 1.0) * 2.0, [8, 8, 6, 220]);
+        if npc.kind == LocalMapNpcKindUi::QuestTarget {
+            cv.diamond(nx, ny, r, col);
+        } else {
+            cv.rect(nx - r, ny - r, r * 2.0, r * 2.0, col);
+        }
+    }
+
+    // 8. Courier Live Position & Directional Heading Arrow
+    let (px_s, py_s) = to_screen(map.player_xy[0], map.player_xy[1]);
+    if px_s >= mx0 + 4.0 && px_s <= mx1 - 4.0 && py_s >= my0 + 4.0 && py_s <= my1 - 4.0 {
+        let yaw_r = map.player_yaw_deg.to_radians();
+        // Forward on screen: +X = sin(yaw), +Y_screen = -cos(yaw) (North = up)
+        let fx = yaw_r.sin();
+        let fy = -yaw_r.cos();
+        let rx = -fy;
+        let ry = fx;
+        let tip_len = 8.5 * s;
+        let tail_len = 5.2 * s;
+        let wing_w = 5.2 * s;
+        let tx = px_s + fx * tip_len;
+        let ty = py_s + fy * tip_len;
+        let lx = px_s - fx * tail_len - rx * wing_w;
+        let ly = py_s - fy * tail_len - ry * wing_w;
+        let rxx = px_s - fx * tail_len + rx * wing_w;
+        let ryy = py_s - fy * tail_len + ry * wing_w;
+        // Dark outline triangle + bright green-gold Courier chevron
+        cv.tri(
+            tx + fx * 1.5,
+            ty + fy * 1.5,
+            lx - rx * 1.5,
+            ly - ry * 1.5,
+            rxx + rx * 1.5,
+            ryy + ry * 1.5,
+            [8, 8, 5, 240],
+        );
+        cv.tri(tx, ty, lx, ly, rxx, ryy, [255, 245, 165, 255]);
+    }
+
+    // North Compass Badge inside top-right corner of map viewport
+    let n_lbl = lang.pick("N", "北");
+    let nw = cv.measure(n_lbl, s) + 8.0 * s;
+    cv.panel(mx1 - nw - 4.0 * s, my0 + 4.0 * s, nw, th + 4.0 * s, 1.0 * s, [10, 12, 8, 220], COL_AMBER);
+    cv.text_shadow(mx1 - nw, my0 + 6.0 * s, s, n_lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+
+    // Right Info & Legend Column
+    let mut iy = y + 2.0 * s;
+    let hdr = lang.pick("LOCAL MAP", "局部地图");
+    cv.text_shadow(info_x, iy, s, hdr, COL_GREEN_TEXT, COL_SHADOW);
+    iy += line_h + 2.0 * s;
+    for line in cv.wrap(&map.location_name, s, info_w).into_iter().take(2) {
+        cv.text_shadow(info_x, iy, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
+        iy += line_h;
+    }
+    let kind_str = if map.is_interior {
+        lang.pick("Interior", "室内区域")
+    } else {
+        lang.pick("Mojave Exterior", "莫哈韦室外")
+    };
+    let meta = format!("{kind_str} · {}", map.clock_text);
+    cv.text_shadow(info_x, iy, s, &cv.truncate(&meta, s, info_w), COL_AMBER, COL_SHADOW);
+    iy += line_h + 4.0 * s;
+    cv.rect(info_x, iy, info_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    iy += 6.0 * s;
+
+    let zoom_txt = match lang {
+        UiLang::En => format!("ZOOM: {:.2}x", zoom),
+        UiLang::Zh => format!("缩放倍率: {:.2}x", zoom),
+    };
+    cv.text_shadow(info_x, iy, s, &cv.truncate(&zoom_txt, s, info_w), COL_AMBER_BRIGHT, COL_SHADOW);
+    iy += line_h;
+    let stats_txt = match lang {
+        UiLang::En => format!("DOORS: {}  NPCS: {}", map.doors.len(), map.npcs.len()),
+        UiLang::Zh => format!("传送门: {}   角色: {}", map.doors.len(), map.npcs.len()),
+    };
+    cv.text_shadow(info_x, iy, s, &cv.truncate(&stats_txt, s, info_w), COL_AMBER, COL_SHADOW);
+    iy += line_h;
+    let nav_txt = match lang {
+        UiLang::En => format!("NAVMESH: {} polys", map.nav_tris.len()),
+        UiLang::Zh => format!("导航网格: {} 面", map.nav_tris.len()),
+    };
+    cv.text_shadow(info_x, iy, s, &cv.truncate(&nav_txt, s, info_w), COL_AMBER_DIM, COL_SHADOW);
+    iy += line_h + 6.0 * s;
+
+    cv.rect(info_x, iy, info_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    iy += 6.0 * s;
+    cv.text_shadow(info_x, iy, s, lang.pick("LEGEND", "图例说明"), COL_AMBER_BRIGHT, COL_SHADOW);
+    iy += line_h + 2.0 * s;
+
+    let legend_rows: [([u8; 4], &str); 5] = [
+        ([255, 245, 165, 255], lang.pick("Courier (You)", "信使位置与朝向")),
+        (COL_AMBER_BRIGHT, lang.pick("Door Portal", "场景传送门")),
+        (COL_GREEN_TEXT, lang.pick("Friendly NPC", "友善居民")),
+        (COL_RED_BRIGHT, lang.pick("Hostile NPC", "敌对目标")),
+        ([255, 224, 72, 255], lang.pick("Quest Beacon", "任务目标信标")),
+    ];
+    for (col, label) in legend_rows {
+        if iy + th > y + h - 4.0 * s {
+            break;
+        }
+        cv.rect(info_x + 1.0 * s, iy + 3.0 * s, 7.0 * s, 7.0 * s, col);
+        cv.text_shadow(
+            info_x + 12.0 * s,
+            iy,
+            s,
+            &cv.truncate(label, s, (info_w - 14.0 * s).max(40.0)),
+            COL_AMBER,
+            COL_SHADOW,
+        );
+        iy += line_h;
+    }
+}
+
+/// Liang-Barsky 2D line segment clipping against `[rx0, rx1] × [ry0, ry1]`.
+fn clip_segment_rect(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    rx0: f32,
+    ry0: f32,
+    rx1: f32,
+    ry1: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return None;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return None;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
+fn draw_sleep_wait_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    sw: &SleepWaitUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let big_s = s * 1.25;
+    let big_h = cv.text_h(big_s);
+
+    let pw = (w - 36.0 * s).min(460.0 * s);
+    let ph = (h - 48.0 * s).min(238.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    let accent = if sw.is_sleep { COL_GREEN } else { COL_AMBER };
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, accent);
+
+    let pad = 14.0 * s;
+    let mut y = py + 10.0 * s;
+    let hdr_col = if sw.is_sleep { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+    cv.text_shadow(px + pad, y, s, &cv.truncate(&sw.title, s, pw * 0.40), hdr_col, COL_SHADOW);
+    let loc_t = cv.truncate(&sw.location, s, pw * 0.54);
+    let loc_w = cv.measure(&loc_t, s);
+    cv.text_shadow(px + pw - pad - loc_w, y, s, &loc_t, COL_AMBER, COL_SHADOW);
+
+    y += th + 8.0 * s;
+    cv.rect(px + 8.0 * s, y, pw - 16.0 * s, (1.5 * s).max(1.0), accent);
+    y += 10.0 * s;
+
+    // Prominent current time -> wake-up time readout
+    let prompt_lbl = if sw.is_sleep {
+        lang.pick("How many hours would you like to sleep?", "请选择睡眠时长：")
+    } else {
+        lang.pick("How many hours would you like to wait?", "请选择原地等待时长：")
+    };
+    cv.text_shadow(px + pad, y, s, prompt_lbl, COL_AMBER, COL_SHADOW);
+    y += line_h + 6.0 * s;
+
+    let time_line = match lang {
+        UiLang::En => format!(
+            "{}  ->  {} ({})   [{} hr{}]",
+            sw.current_clock,
+            sw.target_clock,
+            sw.target_period,
+            sw.hours,
+            if sw.hours == 1 { "" } else { "s" }
+        ),
+        UiLang::Zh => format!(
+            "{}  →  {}（{}）  共 {} 小时",
+            sw.current_clock, sw.target_clock, sw.target_period, sw.hours
+        ),
+    };
+    let tw = cv.measure(&time_line, big_s);
+    cv.text_shadow(
+        (px + (pw - tw) * 0.5).floor().max(px + pad),
+        y,
+        big_s,
+        &cv.truncate(&time_line, big_s, pw - pad * 2.0),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+    y += big_h + 12.0 * s;
+
+    // Interactive 1..=24 hour Fallout slider bar with tick marks
+    let track_x = px + pad + 4.0 * s;
+    let track_w = pw - pad * 2.0 - 8.0 * s;
+    let track_h = 12.0 * s;
+    let frac = ((sw.hours.clamp(1, 24) as f32) / 24.0).clamp(1.0 / 24.0, 1.0);
+    cv.panel(track_x, y, track_w, track_h, 1.2 * s, COL_BAR_TRACK, COL_AMBER_DIM);
+    let fill_w = ((track_w - 4.0) * frac).max(6.0);
+    cv.rect(track_x + 2.0, y + 2.0, fill_w, track_h - 4.0, accent);
+    // Glowing thumb marker
+    let thumb_x = (track_x + 2.0 + fill_w - 4.0 * s).clamp(track_x, track_x + track_w - 8.0 * s);
+    cv.rect(thumb_x, y - 3.0 * s, 8.0 * s, track_h + 6.0 * s, COL_AMBER_BRIGHT);
+    // Quarter tick marks (6h, 12h, 18h, 24h)
+    for tick_h in [1u8, 6, 12, 18, 24] {
+        let tf = (tick_h as f32) / 24.0;
+        let tx = track_x + track_w * tf;
+        cv.rect(tx, y + track_h + 1.0, 1.0, 4.0 * s, COL_AMBER_DIM);
+        let tl = format!("{tick_h}h");
+        let tlw = cv.measure(&tl, s * 0.85);
+        cv.text_shadow(
+            (tx - tlw * 0.5).clamp(track_x, track_x + track_w - tlw),
+            y + track_h + 6.0 * s,
+            s * 0.85,
+            &tl,
+            COL_AMBER_DIM,
+            COL_SHADOW,
+        );
+    }
+
+    y += track_h + th + 14.0 * s;
+    let effect_txt = if sw.is_sleep {
+        lang.pick(
+            "Restores 100% HP & AP · Grants Well Rested · Updates town schedules",
+            "恢复全部生命值与 AP · 获得「精力充沛」· 推进城镇昼夜作息",
+        )
+    } else {
+        lang.pick(
+            "Advances Mojave time of day & Radiant AI NPC schedules",
+            "推进莫哈韦昼夜时间与 NPC 城镇作息日程",
+        )
+    };
+    let eff_col = if sw.is_sleep { COL_GREEN_TEXT } else { COL_AMBER };
+    cv.text_shadow(px + pad, y, s, &cv.truncate(effect_txt, s, pw - pad * 2.0), eff_col, COL_SHADOW);
+
+    let footer_y = py + ph - th - 9.0 * s;
+    cv.rect(px + 8.0 * s, footer_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    let foot = lang.pick(
+        "[LEFT/RIGHT] Hours (1-24)  [L1/R1] +/-4h  [A/Enter] Confirm  [B/Esc] Cancel",
+        "[左右] 调整时长 (1-24h)  [L1/R1] ±4h  [A/Enter] 确认  [B/Esc] 取消",
+    );
+    cv.text_shadow(px + pad, footer_y, s, &cv.truncate(foot, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
 }
 
 fn draw_messagebox_overlay(
@@ -2940,15 +3530,17 @@ fn draw_loot_overlay(
     let ph = (h - 32.0 * s).min(280.0 * s);
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
-    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+    let border_col = if loot.is_steal { COL_RED } else { COL_AMBER };
+    let title_col = if loot.is_steal { COL_RED_BRIGHT } else { COL_AMBER_BRIGHT };
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, border_col);
 
     let pad_x = 12.0 * s;
     let inner_w = pw - pad_x * 2.0;
     let title = cv.truncate(&loot.title, s, inner_w);
-    cv.text_shadow(px + pad_x, py + 8.0 * s, s, &title, COL_AMBER_BRIGHT, COL_SHADOW);
+    cv.text_shadow(px + pad_x, py + 8.0 * s, s, &title, title_col, COL_SHADOW);
     let list_y = py + th + 16.0 * s;
     let footer_y = py + ph - th - 8.0 * s;
-    cv.rect(px + 8.0 * s, list_y - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+    cv.rect(px + 8.0 * s, list_y - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), border_col);
     cv.rect(px + 8.0 * s, footer_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
 
     let list_h = (footer_y - list_y - 6.0 * s).max(30.0 * s);
@@ -3852,7 +4444,7 @@ fn draw_pause_overlay(
     } else {
         lang.pick("LEVEL UP / SKILLS", "角色技能与升级")
     };
-    let items: [&str; 10] = [
+    let items: [&str; 11] = [
         lang.pick("RESUME", "继续游戏"),
         lang.pick("SAVE GAME", "保存游戏"),
         lang.pick("LOAD GAME", "读取存档"),
@@ -3861,6 +4453,7 @@ fn draw_pause_overlay(
         controls_label,
         debug_label,
         level_label,
+        lang.pick("WAIT", "原地等待"),
         lang.pick("MAIN MENU", "返回主菜单"),
         lang.pick("QUIT GAME", "退出游戏"),
     ];
@@ -3884,7 +4477,7 @@ fn draw_pause_overlay(
             cv.rect(left_x - 2.0 * s, ry - 1.0 * s, left_w + 2.0 * s, row_h - 1.5 * s, bg);
             cv.text(left_x, ry + 1.5 * s, s, &line, COL_DARK_TEXT);
         } else {
-            let col = if i == 9 {
+            let col = if i == 10 {
                 COL_RED_BRIGHT
             } else if i == 7 && pause.pending_level_up {
                 COL_GREEN_TEXT
@@ -4201,6 +4794,25 @@ fn draw_intro_cinematic_overlay(
     let line_h = cv.line_h(s);
     let title_s = s * 1.25;
     let title_h = cv.text_h(title_s);
+
+    // Full-screen intro.obvid video mode: unobtrusive skip badge & timeline bar only
+    if intro.is_video_mode {
+        let bar_y = h - 10.0 * s;
+        cv.bar(14.0 * s, bar_y, w - 28.0 * s, 3.0 * s, intro.slide_progress, COL_AMBER);
+        let skip_lbl = lang.pick("[A/Start] Skip Intro Video", "[A/Start] 跳过开场视频");
+        let sw = cv.measure(skip_lbl, s) + 16.0 * s;
+        let sh = th + 8.0 * s;
+        let sx = w - sw - 14.0 * s;
+        let sy = bar_y - sh - 6.0 * s;
+        cv.panel(sx, sy, sw, sh, 1.0 * s, [12, 9, 5, 200], COL_AMBER_DIM);
+        cv.text_shadow(sx + 8.0 * s, sy + 4.0 * s, s, skip_lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+        return;
+    }
+
+    // Subtle warm sepia film vignette framing the Ken Burns animated 5-slide story
+    let vig_side = (w * 0.045).max(16.0 * s);
+    cv.rect(0.0, 0.0, vig_side, h, [14, 9, 4, 86]);
+    cv.rect(w - vig_side, 0.0, vig_side, h, [14, 9, 4, 86]);
 
     // Classic widescreen cinema top letterbox bar
     let top_bar_h = (th + 18.0 * s).max(h * 0.08);
@@ -4983,6 +5595,7 @@ mod tests {
                 body: "In 2077, nuclear fire erased the old world.".into(),
                 slide_progress: 0.35,
                 fade_alpha: 0.0,
+                is_video_mode: false,
             },
         );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
@@ -5163,5 +5776,108 @@ mod tests {
             },
         );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
+    }
+
+    #[test]
+    fn pr14_local_map_sleep_wait_and_steal_prompt_render_single_draw_call() {
+        let mut font = FontAtlas::bitmap_only();
+
+        let mut cv = HudCanvas::new(&mut font);
+        let map = PipBoyLocalMapUi {
+            location_name: "米切尔医生的家".into(),
+            is_interior: true,
+            clock_text: "10:00".into(),
+            nav_tris: vec![
+                [[0.0, 0.0], [300.0, 0.0], [300.0, 300.0]],
+                [[0.0, 0.0], [300.0, 300.0], [0.0, 300.0]],
+            ],
+            border_edges: vec![
+                [0.0, 0.0, 300.0, 0.0],
+                [300.0, 0.0, 300.0, 300.0],
+                [300.0, 300.0, 0.0, 300.0],
+                [0.0, 300.0, 0.0, 0.0],
+            ],
+            buildings: vec![[50.0, 50.0, 120.0, 120.0]],
+            doors: vec![PipBoyLocalMapDoorUi {
+                x: 150.0,
+                y: 10.0,
+                label: "清泉镇".into(),
+            }],
+            npcs: vec![PipBoyLocalMapNpcUi {
+                x: 160.0,
+                y: 180.0,
+                name: "Doc Mitchell".into(),
+                kind: LocalMapNpcKindUi::Friendly,
+            }],
+            beds: vec![[220.0, 220.0]],
+            player_xy: [140.0, 150.0],
+            player_yaw_deg: 45.0,
+            quest_xy: Some([150.0, 10.0]),
+            bounds: [-30.0, -30.0, 330.0, 330.0],
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+        };
+        let pb = PipBoyUiState {
+            tab: PipBoyTab::Map,
+            courier_name: "Courier Six".into(),
+            traits: Vec::new(),
+            hp: 120.0,
+            max_hp: 120.0,
+            ap: 85.0,
+            max_ap: 85.0,
+            level: 1,
+            xp: 0,
+            xp_next: 200,
+            caps: 50,
+            dt: 2.0,
+            weight: 12.0,
+            max_weight: 200.0,
+            special: [5; 7],
+            skills: [20; 13],
+            tag_skills: [false; 13],
+            perks: Vec::new(),
+            pending_level_up: false,
+            item_category_idx: 0,
+            items: Vec::new(),
+            item_selected: 0,
+            quests: Vec::new(),
+            data_actions: Vec::new(),
+            data_selected: 0,
+            reputations: Vec::new(),
+            radio_station: 1,
+            radio_track: None,
+            local_map: Some(map),
+        };
+        draw_pipboy_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &pb);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        draw_sleep_wait_overlay(
+            &mut cv,
+            640.0,
+            480.0,
+            1.0,
+            UiLang::Zh,
+            &SleepWaitUiState {
+                is_sleep: true,
+                title: "睡觉 · 床".into(),
+                location: "维克多的小屋".into(),
+                hours: 12,
+                current_clock: "10:00".into(),
+                target_clock: "22:00".into(),
+                target_period: "夜晚".into(),
+            },
+        );
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        let steal_hud = HudState {
+            lang: UiLang::Zh,
+            target: CrosshairTarget::Steal,
+            prompt: Some("[A/E] 偷窃 消音 .22 手枪".into()),
+            ..Default::default()
+        };
+        draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &steal_hud, 20.0);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
     }
 }

@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    CellLighting, DoorOwner, EsmIndex, LockData, NavMeshRecord, PlacedActor, PlacedRef,
+    CellLighting, DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor,
+    PlacedRef,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
@@ -148,6 +149,8 @@ pub struct WorldItemInstance {
     pub pos: Vec3,
     pub aabb: Aabb,
     pub batches: Vec<MeshBatch>,
+    /// Effective `XOWN` owner FormID (`NPC_` or `FACT`), inheriting `CELL::XOWN` when unset on `REFR`.
+    pub owner_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +163,8 @@ pub struct ContainerInstance {
     pub open_sound_path: Option<String>,
     pub initial_items: Vec<(u32, u32)>,
     pub lock: Option<LockData>,
+    /// Effective `XOWN` owner FormID (`NPC_` or `FACT`), inheriting `CELL::XOWN` when unset on `REFR`.
+    pub owner_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,9 +175,17 @@ pub struct ActivatorInstance {
     pub name: String,
     pub pos: Vec3,
     pub aabb: Aabb,
+    /// True if this `ACTI`/`TACT` is an interactive tabletop/world radio.
+    pub is_radio: bool,
+    /// Initial on/off state for tabletop radios (`true` for `StartON` / Goodsprings Saloon radio).
+    pub radio_starts_on: bool,
 }
 
 impl ActivatorInstance {
+    pub fn is_radio(&self) -> bool {
+        self.is_radio
+    }
+
     pub fn is_vigor_tester(&self) -> bool {
         let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
         low.contains("vigortester")
@@ -225,6 +238,22 @@ pub struct TargetBottleInstance {
     pub batches: Vec<MeshBatch>,
 }
 
+/// Interactive `FURN` furniture reference placed in a cell (Chair, Bench/Couch/Booth, or Bed)
+/// for player sitting/sleeping and Local Map landmarks.
+#[derive(Clone, Debug)]
+pub struct FurnitureInstance {
+    pub form_id: u32,
+    pub base_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub kind: FurnitureKind,
+    pub pos: Vec3,
+    pub rot_z: f32,
+    pub aabb: Aabb,
+    /// Owner FormID for beds (`REFR::XOWN` or `CELL::XOWN`); `None` for public chairs/benches.
+    pub owner_id: Option<u32>,
+}
+
 /// Living World marker or furniture reference (`REFR` patrol point, `FURN` chair/bed, or named quest marker)
 /// stored on `Scene` (and serialized into `.obcell`) for data-driven Radiant AI in both Raw & Packed modes.
 #[derive(Clone, Debug)]
@@ -235,6 +264,7 @@ pub struct SceneMarker {
     pub rot_z: f32,
     /// `true` when base object is a `FURN` (chair, stool, couch, bed, bar lean marker).
     pub is_furniture: bool,
+    pub furniture_kind: FurnitureKind,
     pub linked_ref_id: Option<u32>,
     pub patrol_idle_secs: Option<f32>,
     pub is_patrol_point: bool,
@@ -330,6 +360,7 @@ pub struct DoorInstance {
     pub dest_cell_name: String,
     pub open_sound_path: Option<String>,
     pub lock: Option<LockData>,
+    pub owner_id: Option<u32>,
 }
 
 impl DoorInstance {
@@ -403,6 +434,7 @@ pub struct Scene {
     pub name: String,
     pub display_name: String,
     pub cell_form_id: Option<u32>,
+    pub cell_owner_id: Option<u32>,
     pub is_interior: bool,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
@@ -420,10 +452,14 @@ pub struct Scene {
     pub containers: Vec<ContainerInstance>,
     pub activators: Vec<ActivatorInstance>,
     pub terminals: Vec<TerminalInstance>,
+    pub furniture: Vec<FurnitureInstance>,
     pub target_bottles: Vec<TargetBottleInstance>,
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
     pub triggers: Vec<TriggerVolume>,
+    /// Projected 2D XY AABBs `[min_x, min_y, max_x, max_y]` of major static buildings/structures
+    /// for Pip-Boy Local Map clarity in both Raw and Standalone PackedData modes.
+    pub building_footprints: Vec<[f32; 4]>,
     pub water: Option<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
@@ -628,6 +664,7 @@ fn load_interior_scene(
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
     let mut terminals: Vec<TerminalInstance> = Vec::new();
+    let mut furniture: Vec<FurnitureInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
 
@@ -650,6 +687,7 @@ fn load_interior_scene(
             vfs,
             esm,
             refr,
+            cell.owner_id,
             false,
             nif_cache,
             &mut builders,
@@ -662,7 +700,7 @@ fn load_interior_scene(
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
             }
-            if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
+            if let Some(cont) = try_build_container(vfs, esm, refr, cell.owner_id, aabb) {
                 containers.push(cont);
             }
             if let Some(acti) = try_build_activator(esm, refr, aabb) {
@@ -671,18 +709,26 @@ fn load_interior_scene(
             if let Some(term) = try_build_terminal(esm, refr, aabb) {
                 terminals.push(term);
             }
-        } else if refr.xtel.is_some() {
-            // Even if door NIF failed, keep a fallback interact AABB around the door position.
-            let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
-            let fallback = Aabb {
-                min: p.sub(Vec3::new(40.0, 40.0, 0.0)),
-                max: p.add(Vec3::new(40.0, 40.0, 140.0)),
-            };
-            door_refrs.push((refr, fallback));
+            if let Some(furn) = try_build_furniture(esm, refr, cell.owner_id, aabb) {
+                furniture.push(furn);
+            }
+        } else {
+            if refr.xtel.is_some() {
+                // Even if door NIF failed, keep a fallback interact AABB around the door position.
+                let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
+                let fallback = Aabb {
+                    min: p.sub(Vec3::new(40.0, 40.0, 0.0)),
+                    max: p.add(Vec3::new(40.0, 40.0, 140.0)),
+                };
+                door_refrs.push((refr, fallback));
+            }
+            if let Some(furn) = try_build_furniture_fallback(esm, refr, cell.owner_id) {
+                furniture.push(furn);
+            }
         }
     }
 
-    let doors = build_door_instances(vfs, esm, &door_refrs);
+    let doors = build_door_instances(vfs, esm, &door_refrs, cell.owner_id);
     let empty_terrain = TerrainHeightMap::default();
     let mut interior_actors = contents.actors;
     // Materialize Trudy behind the Prospector Saloon bar (initially disabled by FNV intro script).
@@ -818,6 +864,7 @@ fn load_interior_scene(
         name: cell.edid.clone(),
         display_name,
         cell_form_id: Some(cell.form_id),
+        cell_owner_id: cell.owner_id,
         is_interior: true,
         sun_dir: Vec3::new(0.35, 0.25, 0.90).normalize_or_z(),
         sun_color: sun,
@@ -839,10 +886,12 @@ fn load_interior_scene(
         containers,
         activators,
         terminals,
+        furniture,
         target_bottles: Vec::new(),
         navmeshes: contents.navmeshes,
         markers,
         triggers,
+        building_footprints: Vec::new(),
         water,
         collider,
         default_camera,
@@ -995,9 +1044,11 @@ fn load_exterior_scene(
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
     let mut terminals: Vec<TerminalInstance> = Vec::new();
+    let mut furniture: Vec<FurnitureInstance> = Vec::new();
     let mut target_bottles: Vec<TargetBottleInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
+    let mut building_footprints: Vec<[f32; 4]> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -1021,6 +1072,7 @@ fn load_exterior_scene(
             vfs,
             esm,
             refr,
+            None,
             true,
             nif_cache,
             &mut builders,
@@ -1033,7 +1085,7 @@ fn load_exterior_scene(
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
             }
-            if let Some(cont) = try_build_container(vfs, esm, refr, aabb) {
+            if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                 containers.push(cont);
             }
             if let Some(acti) = try_build_activator(esm, refr, aabb) {
@@ -1041,6 +1093,12 @@ fn load_exterior_scene(
             }
             if let Some(term) = try_build_terminal(esm, refr, aabb) {
                 terminals.push(term);
+            }
+            if let Some(furn) = try_build_furniture(esm, refr, None, aabb) {
+                furniture.push(furn);
+            }
+            if let Some(fp) = try_extract_building_footprint(esm, refr, aabb) {
+                building_footprints.push(fp);
             }
             let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
             if p.x >= center_min_x
@@ -1070,7 +1128,7 @@ fn load_exterior_scene(
         }
     }
 
-    let doors = build_door_instances(vfs, esm, &door_refrs);
+    let doors = build_door_instances(vfs, esm, &door_refrs, None);
     let mut actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
 
     collider.set_terrain(height_map.clone());
@@ -1134,6 +1192,7 @@ fn load_exterior_scene(
         name: format!("{label} ({cx},{cy})"),
         display_name: format!("{label} ({cx},{cy})"),
         cell_form_id: center_cell_form_id,
+        cell_owner_id: None,
         is_interior: false,
         sun_dir: Vec3::new(0.42, -0.52, 0.74).normalize_or_z(),
         sun_color: [1.05, 0.96, 0.82],
@@ -1151,10 +1210,12 @@ fn load_exterior_scene(
         containers,
         activators,
         terminals,
+        furniture,
         target_bottles,
         navmeshes: all_navmeshes,
         markers,
         triggers,
+        building_footprints: compact_building_footprints(building_footprints),
         water,
         collider,
         default_camera,
@@ -1290,6 +1351,7 @@ pub(crate) fn build_door_instances(
     vfs: &Vfs,
     esm: &EsmIndex,
     door_refrs: &[(&PlacedRef, Aabb)],
+    cell_owner_id: Option<u32>,
 ) -> Vec<DoorInstance> {
     if door_refrs.is_empty() {
         return Vec::new();
@@ -1385,6 +1447,7 @@ pub(crate) fn build_door_instances(
             dest_cell_name,
             open_sound_path,
             lock: refr.lock,
+            owner_id: refr.owner_id.or(cell_owner_id),
         });
     }
     out
@@ -1431,6 +1494,7 @@ pub(crate) fn try_build_container(
     vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
+    cell_owner_id: Option<u32>,
     aabb: Aabb,
 ) -> Option<ContainerInstance> {
     let cont = esm.containers.get(&refr.base_id)?;
@@ -1466,6 +1530,7 @@ pub(crate) fn try_build_container(
         open_sound_path,
         initial_items,
         lock: refr.lock,
+        owner_id: refr.owner_id.or(cell_owner_id),
     })
 }
 
@@ -1475,11 +1540,12 @@ pub(crate) fn try_build_activator(
     aabb: Aabb,
 ) -> Option<ActivatorInstance> {
     let base = esm.base_objects.get(&refr.base_id)?;
-    if &base.sig != b"ACTI" {
+    let is_radio = base.is_radio_object();
+    if &base.sig != b"ACTI" && !is_radio {
         return None;
     }
     let name = base.full_name.trim();
-    if name.is_empty() {
+    if name.is_empty() && !is_radio {
         return None;
     }
     let low = format!("{} {}", base.edid, name).to_ascii_lowercase();
@@ -1487,14 +1553,130 @@ pub(crate) fn try_build_activator(
     if low.contains("trigger") {
         return None;
     }
+    let display = if name.is_empty() { "Radio" } else { name };
     Some(ActivatorInstance {
         form_id: refr.form_id,
         base_id: refr.base_id,
         edid: base.edid.clone(),
-        name: name.to_string(),
+        name: display.to_string(),
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
         aabb,
+        is_radio,
+        radio_starts_on: is_radio && base.radio_starts_on(),
     })
+}
+
+pub(crate) fn try_build_furniture(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    cell_owner_id: Option<u32>,
+    aabb: Aabb,
+) -> Option<FurnitureInstance> {
+    let base = esm.base_objects.get(&refr.base_id)?;
+    let kind = base.furniture_kind()?;
+    if kind == FurnitureKind::Other {
+        return None;
+    }
+    let raw_name = base.full_name.trim();
+    let name = if !raw_name.is_empty() {
+        raw_name.to_string()
+    } else {
+        match kind {
+            FurnitureKind::Bed => "Bed".to_string(),
+            FurnitureKind::Bench => "Bench".to_string(),
+            FurnitureKind::Chair => "Chair".to_string(),
+            FurnitureKind::Other => return None,
+        }
+    };
+    // Authentic FNV rule: public chairs/stools/benches are freely sittable; beds respect XOWN + CELL::XOWN.
+    let owner_id = if kind.is_bed() {
+        refr.owner_id.or(cell_owner_id)
+    } else {
+        None
+    };
+    Some(FurnitureInstance {
+        form_id: refr.form_id,
+        base_id: refr.base_id,
+        edid: if !refr.edid.is_empty() {
+            refr.edid.clone()
+        } else {
+            base.edid.clone()
+        },
+        name,
+        kind,
+        pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+        rot_z: refr.rot[2],
+        aabb,
+        owner_id,
+    })
+}
+
+pub(crate) fn try_build_furniture_fallback(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    cell_owner_id: Option<u32>,
+) -> Option<FurnitureInstance> {
+    let base = esm.base_objects.get(&refr.base_id)?;
+    let kind = base.furniture_kind()?;
+    if kind == FurnitureKind::Other {
+        return None;
+    }
+    let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
+    let half = if kind.is_bed() { 44.0 } else { 26.0 };
+    let fallback = Aabb {
+        min: Vec3::new(p.x - half, p.y - half, p.z - 8.0),
+        max: Vec3::new(p.x + half, p.y + half, p.z + 52.0),
+    };
+    try_build_furniture(esm, refr, cell_owner_id, fallback)
+}
+
+pub(crate) fn try_extract_building_footprint(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    aabb: Aabb,
+) -> Option<[f32; 4]> {
+    let base = esm.base_objects.get(&refr.base_id)?;
+    if &base.sig != b"STAT" && &base.sig != b"SCOL" {
+        return None;
+    }
+    let model = base.model.as_deref()?;
+    if !is_skyline_or_building_model(&base.sig, model) {
+        return None;
+    }
+    let w = aabb.max.x - aabb.min.x;
+    let h = aabb.max.y - aabb.min.y;
+    if w < 110.0 || h < 110.0 || w > 3800.0 || h > 3800.0 {
+        return None;
+    }
+    Some([aabb.min.x, aabb.min.y, aabb.max.x, aabb.max.y])
+}
+
+pub(crate) fn compact_building_footprints(mut fps: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    // Sort largest buildings first and deduplicate near-identical overlapping shells, capped at 72.
+    fps.sort_by(|a, b| {
+        let aa = (a[2] - a[0]) * (a[3] - a[1]);
+        let bb = (b[2] - b[0]) * (b[3] - b[1]);
+        bb.total_cmp(&aa)
+    });
+    let mut out: Vec<[f32; 4]> = Vec::with_capacity(fps.len().min(72));
+    for fp in fps {
+        let cx = 0.5 * (fp[0] + fp[2]);
+        let cy = 0.5 * (fp[1] + fp[3]);
+        let dup = out.iter().any(|o| {
+            let ocx = 0.5 * (o[0] + o[2]);
+            let ocy = 0.5 * (o[1] + o[3]);
+            (cx - ocx).abs() < 48.0
+                && (cy - ocy).abs() < 48.0
+                && ((fp[2] - fp[0]) - (o[2] - o[0])).abs() < 96.0
+        });
+        if !dup {
+            out.push(fp);
+            if out.len() >= 72 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn try_build_terminal(
@@ -1646,6 +1828,7 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
             xtel: None,
             lock: None,
             owner_id: None,
+            owner_rank: None,
             linked_ref_id: None,
             patrol_idle_secs: None,
             is_patrol_point: false,
@@ -1658,6 +1841,7 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
             vfs,
             esm,
             &refr,
+            None,
             true,
             nif_cache,
             builders,
@@ -1950,6 +2134,7 @@ pub(crate) fn emit_refr(
     _vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
+    cell_owner_id: Option<u32>,
     spatial_chunking: bool,
     nif_cache: &mut NifCache,
     builders: &mut HashMap<BatchKey, BatchBuilder>,
@@ -2042,6 +2227,7 @@ pub(crate) fn emit_refr(
                 pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
                 aabb: item_aabb,
                 batches: item_batches,
+                owner_id: refr.owner_id.or(cell_owner_id),
             });
             return Some(item_aabb);
         }
@@ -2304,6 +2490,11 @@ pub(crate) fn try_extract_scene_marker(esm: &EsmIndex, refr: &PlacedRef) -> Opti
     if refr.is_map_marker {
         return None;
     }
+    let furniture_kind = esm
+        .base_objects
+        .get(&refr.base_id)
+        .and_then(openbryo_formats::esm::BaseObject::furniture_kind)
+        .unwrap_or(FurnitureKind::Other);
     let is_furniture = esm
         .base_objects
         .get(&refr.base_id)
@@ -2321,6 +2512,7 @@ pub(crate) fn try_extract_scene_marker(esm: &EsmIndex, refr: &PlacedRef) -> Opti
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
         rot_z: refr.rot[2],
         is_furniture,
+        furniture_kind,
         linked_ref_id: refr.linked_ref_id,
         patrol_idle_secs: refr.patrol_idle_secs,
         is_patrol_point: is_patrol,

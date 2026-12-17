@@ -339,6 +339,44 @@ impl RadiantAiState {
         }
     }
 
+    /// Immediately re-evaluate all NPC Radiant AI `PACK` schedules after a Sleep / Wait time jump
+    /// so townsfolk switch smoothly between daytime Sandbox/Eat/Patrol and nighttime Sleep packages.
+    pub fn refresh_after_time_skip(
+        &mut self,
+        game_hour: f32,
+        player_foot_pos: Vec3,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        runtimes: &mut [ActorRuntime],
+    ) -> usize {
+        let mut changed = 0usize;
+        let prev_packs: Vec<Option<u32>> = self.actors.iter().map(|a| a.active_pack_id).collect();
+        for st in &mut self.actors {
+            st.clear_path();
+            st.pause_timer = 0.0;
+            st.claimed_furniture_idx = None;
+            st.is_seated = false;
+        }
+        let _ = self.step(
+            0.05,
+            game_hour,
+            player_foot_pos,
+            true,
+            None,
+            scene,
+            esm,
+            rpg,
+            runtimes,
+        );
+        for (i, st) in self.actors.iter().enumerate() {
+            if prev_packs.get(i).copied().flatten() != st.active_pack_id {
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// Inspect an actor's current Radiant AI status (for HUD debug & E2E verification).
     pub fn actor_snapshot(&self, actor_idx: usize) -> Option<RadiantActorSnapshot> {
         let st = self.actors.get(actor_idx)?;
@@ -851,6 +889,7 @@ impl RadiantAiState {
         let actor_low = actor.edid.to_ascii_lowercase();
 
         let mut fallback_out_of_scene: Option<&'a PackageRecord> = None;
+        let mut fallback_sleep: Option<&'a PackageRecord> = None;
 
         for pid in pkg_ids {
             let Some(pack) = esm.packages.get(&pid) else {
@@ -913,10 +952,12 @@ impl RadiantAiState {
                 && !matches!(pack.package_type, PACK_TYPE_SLEEP | PACK_TYPE_TRAVEL)
             {
                 fallback_out_of_scene = Some(pack);
+            } else if fallback_sleep.is_none() && pack.package_type == PACK_TYPE_SLEEP {
+                fallback_sleep = Some(pack);
             }
         }
 
-        fallback_out_of_scene
+        fallback_out_of_scene.or(fallback_sleep)
     }
 
     fn resolve_ref_position(
@@ -1747,6 +1788,7 @@ mod tests {
             name: name.to_string(),
             display_name: name.to_string(),
             cell_form_id: Some(0x0001_0001),
+            cell_owner_id: None,
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -1764,10 +1806,12 @@ mod tests {
             containers: Vec::new(),
             activators: Vec::new(),
             terminals: Vec::new(),
+            furniture: Vec::new(),
             target_bottles: Vec::new(),
             navmeshes: vec![make_flat_navmesh()],
             markers,
             triggers: Vec::new(),
+            building_footprints: Vec::new(),
             water: None,
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
@@ -1787,6 +1831,7 @@ mod tests {
             pos: Vec3::new(100.0, 100.0, 0.0),
             rot_z: 0.0,
             is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other,
             linked_ref_id: Some(0x0020_0002),
             patrol_idle_secs: Some(1.0),
             is_patrol_point: true,
@@ -1797,6 +1842,7 @@ mod tests {
             pos: Vec3::new(620.0, 620.0, 0.0),
             rot_z: 0.0,
             is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other,
             linked_ref_id: Some(0x0020_0001),
             patrol_idle_secs: Some(1.0),
             is_patrol_point: true,
@@ -1956,6 +2002,7 @@ mod tests {
             pos: Vec3::new(680.0, 680.0, 0.0),
             rot_z: 0.0,
             is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other,
             linked_ref_id: None,
             patrol_idle_secs: None,
             is_patrol_point: false,

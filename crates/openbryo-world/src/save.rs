@@ -413,6 +413,8 @@ impl SaveData {
             evil_raid_victory: self.evil_raid_victory,
             goodsprings_defenders_killed: self.goodsprings_defenders_killed,
             pending_reputation_banners: Vec::new(),
+            local_theft_count: 0,
+            radio_states: HashMap::new(),
         }
     }
 

@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use openbryo_formats::esm::{LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle};
+use openbryo_formats::esm::{
+    FurnitureKind, LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
+};
 use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
@@ -17,9 +19,9 @@ use openbryo_world::actors::{
 };
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
-    ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight,
-    Scene, SceneMarker, SceneStats, TargetBottleInstance, TerminalInstance, TriggerVolume,
-    WaterPlane, WorldItemInstance,
+    ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance,
+    FurnitureInstance, PointLight, Scene, SceneMarker, SceneStats, TargetBottleInstance,
+    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -39,6 +41,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
     w.write_str(&scene.name);
     w.write_str(&scene.display_name);
     w.write_opt_u32(scene.cell_form_id);
+    w.write_opt_u32(scene.cell_owner_id);
     w.write_bool(scene.is_interior);
     w.write_vec3(scene.sun_dir);
     w.write_f32x3(scene.sun_color);
@@ -107,6 +110,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_str(&d.dest_cell_name);
         w.write_opt_str(d.open_sound_path.as_deref());
         write_opt_lock(&mut w, d.lock);
+        w.write_opt_u32(d.owner_id);
     }
 
     // Pre-skinned actor instances
@@ -150,6 +154,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_str(&it.name);
         w.write_vec3(it.pos);
         w.write_aabb(&it.aabb);
+        w.write_opt_u32(it.owner_id);
         write_mesh_batches(&mut w, &it.batches);
     }
 
@@ -168,9 +173,10 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
             w.write_u32(qty);
         }
         write_opt_lock(&mut w, c.lock);
+        w.write_opt_u32(c.owner_id);
     }
 
-    // Activators (e.g. Vit-o-matic Vigor Tester, Campfire, Forage Herbs)
+    // Activators (e.g. Vit-o-matic Vigor Tester, Campfire, Forage Herbs, World Radios)
     w.write_u32(scene.activators.len() as u32);
     for act in &scene.activators {
         w.write_u32(act.form_id);
@@ -179,6 +185,8 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_str(&act.name);
         w.write_vec3(act.pos);
         w.write_aabb(&act.aabb);
+        w.write_bool(act.is_radio);
+        w.write_bool(act.radio_starts_on);
     }
 
     // Terminals (`TERM`)
@@ -193,6 +201,20 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_u8(t.difficulty);
         w.write_bool(t.unlocked_by_default);
         w.write_opt_u32(t.linked_ref_id);
+    }
+
+    // Interactive Furniture (`FURN` Chairs, Benches, Beds)
+    w.write_u32(scene.furniture.len() as u32);
+    for f in &scene.furniture {
+        w.write_u32(f.form_id);
+        w.write_u32(f.base_id);
+        w.write_str(&f.edid);
+        w.write_str(&f.name);
+        w.write_u8(f.kind.as_u8());
+        w.write_vec3(f.pos);
+        w.write_f32(f.rot_z);
+        w.write_aabb(&f.aabb);
+        w.write_opt_u32(f.owner_id);
     }
 
     // Shootable Target Bottles
@@ -241,6 +263,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_vec3(mk.pos);
         w.write_f32(mk.rot_z);
         w.write_bool(mk.is_furniture);
+        w.write_u8(mk.furniture_kind.as_u8());
         w.write_opt_u32(mk.linked_ref_id);
         match mk.patrol_idle_secs {
             Some(s) => {
@@ -264,6 +287,15 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_f32x3(tv.rot);
         w.write_f32x3(tv.half_extents);
         w.write_u32(tv.prim_type);
+    }
+
+    // Projected 2D building footprints for Pip-Boy Local Map
+    w.write_u32(scene.building_footprints.len() as u32);
+    for fp in &scene.building_footprints {
+        w.write_f32(fp[0]);
+        w.write_f32(fp[1]);
+        w.write_f32(fp[2]);
+        w.write_f32(fp[3]);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -301,6 +333,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
     let name = r.read_str()?;
     let display_name = r.read_str()?;
     let cell_form_id = r.read_opt_u32()?;
+    let cell_owner_id = r.read_opt_u32()?;
     let is_interior = r.read_bool()?;
     let sun_dir = r.read_vec3()?;
     let sun_color = r.read_f32x3()?;
@@ -371,6 +404,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let dest_cell_name = r.read_str()?;
         let open_sound_path = r.read_opt_str()?;
         let lock = read_opt_lock(&mut r)?;
+        let owner_id = r.read_opt_u32()?;
         doors.push(DoorInstance {
             form_id,
             name,
@@ -383,6 +417,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             dest_cell_name,
             open_sound_path,
             lock,
+            owner_id,
         });
     }
 
@@ -453,6 +488,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let name = r.read_str()?;
         let pos = r.read_vec3()?;
         let aabb = r.read_aabb()?;
+        let owner_id = r.read_opt_u32()?;
         let ibatches = read_mesh_batches(&mut r)?;
         world_items.push(WorldItemInstance {
             form_id,
@@ -461,6 +497,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             pos,
             aabb,
             batches: ibatches,
+            owner_id,
         });
     }
 
@@ -479,6 +516,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             initial_items.push((r.read_u32()?, r.read_u32()?));
         }
         let lock = read_opt_lock(&mut r)?;
+        let owner_id = r.read_opt_u32()?;
         containers.push(ContainerInstance {
             form_id,
             base_id,
@@ -488,6 +526,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             open_sound_path,
             initial_items,
             lock,
+            owner_id,
         });
     }
 
@@ -500,6 +539,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let name = r.read_str()?;
         let pos = r.read_vec3()?;
         let aabb = r.read_aabb()?;
+        let is_radio = r.read_bool()?;
+        let radio_starts_on = r.read_bool()?;
         activators.push(ActivatorInstance {
             form_id,
             base_id,
@@ -507,6 +548,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             name,
             pos,
             aabb,
+            is_radio,
+            radio_starts_on,
         });
     }
 
@@ -523,6 +566,22 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             difficulty: r.read_u8()?,
             unlocked_by_default: r.read_bool()?,
             linked_ref_id: r.read_opt_u32()?,
+        });
+    }
+
+    let furn_len = r.read_u32()? as usize;
+    let mut furniture = Vec::with_capacity(furn_len);
+    for _ in 0..furn_len {
+        furniture.push(FurnitureInstance {
+            form_id: r.read_u32()?,
+            base_id: r.read_u32()?,
+            edid: r.read_str()?,
+            name: r.read_str()?,
+            kind: FurnitureKind::from_u8(r.read_u8()?),
+            pos: r.read_vec3()?,
+            rot_z: r.read_f32()?,
+            aabb: r.read_aabb()?,
+            owner_id: r.read_opt_u32()?,
         });
     }
 
@@ -585,6 +644,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let pos = r.read_vec3()?;
         let rot_z = r.read_f32()?;
         let is_furniture = r.read_bool()?;
+        let furniture_kind = FurnitureKind::from_u8(r.read_u8()?);
         let linked_ref_id = r.read_opt_u32()?;
         let patrol_idle_secs = if r.read_u8()? != 0 {
             Some(r.read_f32()?)
@@ -598,6 +658,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             pos,
             rot_z,
             is_furniture,
+            furniture_kind,
             linked_ref_id,
             patrol_idle_secs,
             is_patrol_point,
@@ -629,6 +690,12 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         });
     }
 
+    let fp_len = r.read_u32()? as usize;
+    let mut building_footprints = Vec::with_capacity(fp_len);
+    for _ in 0..fp_len {
+        building_footprints.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+    }
+
     let collider = read_collider(&mut r)?;
     let stats = read_stats(&mut r)?;
 
@@ -636,6 +703,7 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         name,
         display_name,
         cell_form_id,
+        cell_owner_id,
         is_interior,
         sun_dir,
         sun_color,
@@ -653,10 +721,12 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         containers,
         activators,
         terminals,
+        furniture,
         target_bottles,
         navmeshes,
         markers,
         triggers,
+        building_footprints,
         water,
         collider,
         default_camera,
@@ -1130,6 +1200,7 @@ mod tests {
             name: "TestCell".into(),
             display_name: "Test Cell".into(),
             cell_form_id: Some(0x100),
+            cell_owner_id: Some(0x0010_4C78),
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0, 0.9, 0.8],
@@ -1171,21 +1242,50 @@ mod tests {
                     key_form_id: None,
                     flags: 0,
                 }),
+                owner_id: Some(0x0010_4C78),
             }],
             actors: Vec::new(),
-            world_items: Vec::new(),
-            containers: Vec::new(),
-            activators: vec![ActivatorInstance {
-                form_id: 0x0010_4c13,
-                base_id: 0x0010_4c0a,
-                edid: "VCG01VigorTester".into(),
-                name: "Vit-o-matic Vigor Tester".into(),
-                pos: Vec3::new(1883.0, 1763.0, 7360.0),
+            world_items: vec![WorldItemInstance {
+                form_id: 0x0017_8DB2,
+                base_id: 0x000E_3778,
+                name: "Silenced .22 Pistol".into(),
+                pos: Vec3::new(25.0, 25.0, 30.0),
                 aabb: Aabb {
-                    min: Vec3::new(1860.0, 1740.0, 7360.0),
-                    max: Vec3::new(1906.0, 1786.0, 7450.0),
+                    min: Vec3::new(20.0, 20.0, 28.0),
+                    max: Vec3::new(30.0, 30.0, 34.0),
                 },
+                batches: Vec::new(),
+                owner_id: Some(0x0010_4C78),
             }],
+            containers: Vec::new(),
+            activators: vec![
+                ActivatorInstance {
+                    form_id: 0x0010_4c13,
+                    base_id: 0x0010_4c0a,
+                    edid: "VCG01VigorTester".into(),
+                    name: "Vit-o-matic Vigor Tester".into(),
+                    pos: Vec3::new(1883.0, 1763.0, 7360.0),
+                    aabb: Aabb {
+                        min: Vec3::new(1860.0, 1740.0, 7360.0),
+                        max: Vec3::new(1906.0, 1786.0, 7450.0),
+                    },
+                    is_radio: false,
+                    radio_starts_on: false,
+                },
+                ActivatorInstance {
+                    form_id: 0x0010_9007,
+                    base_id: 0x0010_9008,
+                    edid: "GoodspringsRadio".into(),
+                    name: "Radio".into(),
+                    pos: Vec3::new(40.0, 40.0, 45.0),
+                    aabb: Aabb {
+                        min: Vec3::new(34.0, 34.0, 40.0),
+                        max: Vec3::new(46.0, 46.0, 52.0),
+                    },
+                    is_radio: true,
+                    radio_starts_on: true,
+                },
+            ],
             terminals: vec![TerminalInstance {
                 form_id: 0x0011_a30a,
                 base_id: 0x0006_4b87,
@@ -1199,6 +1299,20 @@ mod tests {
                 difficulty: 1,
                 unlocked_by_default: false,
                 linked_ref_id: Some(0x0011_64c0),
+            }],
+            furniture: vec![FurnitureInstance {
+                form_id: 0x0010_9991,
+                base_id: 0x0010_9992,
+                edid: "NVbedtwin01".into(),
+                name: "Bed".into(),
+                kind: FurnitureKind::Bed,
+                pos: Vec3::new(60.0, 60.0, 10.0),
+                rot_z: 1.57,
+                aabb: Aabb {
+                    min: Vec3::new(30.0, 40.0, 10.0),
+                    max: Vec3::new(90.0, 80.0, 45.0),
+                },
+                owner_id: None,
             }],
             target_bottles: Vec::new(),
             navmeshes: vec![NavMeshRecord {
@@ -1219,6 +1333,7 @@ mod tests {
                 pos: Vec3::new(50.0, 50.0, 10.0),
                 rot_z: 1.5,
                 is_furniture: false,
+                furniture_kind: FurnitureKind::Other,
                 linked_ref_id: Some(0x0010_55b7),
                 patrol_idle_secs: Some(3.0),
                 is_patrol_point: true,
@@ -1234,6 +1349,7 @@ mod tests {
                 half_extents: [143.5, 598.2, 110.0],
                 prim_type: 1,
             }],
+            building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
             collider,
             default_camera: CameraSpawn {
@@ -1258,8 +1374,16 @@ mod tests {
         assert_eq!(dec.doors.len(), 1);
         assert_eq!(dec.doors[0].dest_cell_name, "Goodsprings");
         assert_eq!(dec.doors[0].lock.unwrap().level, 50);
-        assert_eq!(dec.activators.len(), 1);
+        assert_eq!(dec.cell_owner_id, Some(0x0010_4C78));
+        assert_eq!(dec.world_items.len(), 1);
+        assert_eq!(dec.world_items[0].owner_id, Some(0x0010_4C78));
+        assert_eq!(dec.activators.len(), 2);
         assert!(dec.activators[0].is_vigor_tester());
+        assert!(dec.activators[1].is_radio());
+        assert!(dec.activators[1].radio_starts_on);
+        assert_eq!(dec.furniture.len(), 1);
+        assert_eq!(dec.furniture[0].kind, FurnitureKind::Bed);
+        assert_eq!(dec.building_footprints.len(), 1);
         assert_eq!(dec.terminals.len(), 1);
         assert_eq!(dec.terminals[0].linked_ref_id, Some(0x0011_64c0));
         assert_eq!(dec.navmeshes.len(), 1);

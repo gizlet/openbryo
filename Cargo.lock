@@ -179,6 +179,7 @@ dependencies = [
 name = "openbryo-pack"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "openbryo-formats",
  "openbryo-world",
 ]

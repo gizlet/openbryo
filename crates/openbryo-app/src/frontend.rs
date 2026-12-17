@@ -2,6 +2,8 @@
 //! Main Title Screen, 5-Slide Opening Story Intro, Fallout `LSCR` Loading Screen selector,
 //! Multi-Slot Save/Load controller, Settings controller, and Death Screen controller.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::bsa::Vfs;
@@ -12,6 +14,7 @@ use openbryo_gfx::hud::{
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_pack::obtex::TexturePack;
+use openbryo_pack::obvid::{ObvidAudioKind, ObvidReader};
 use openbryo_world::save::{
     format_play_time, SaveManager, SaveSlotId, SaveSlotSummary, UserSettings,
 };
@@ -391,6 +394,89 @@ impl IntroCinematicState {
             },
             slide_progress: (self.slide_elapsed / Self::SLIDE_DURATION_SECS).clamp(0.0, 1.0),
             fade_alpha: self.fade_alpha(),
+            is_video_mode: false,
+        }
+    }
+}
+
+/// Streaming pure-Rust `.obvid` intro video playback state for optional `intro.obvid`.
+pub struct IntroVideoState {
+    reader: ObvidReader<BufReader<File>>,
+    pub elapsed: f32,
+    last_frame_idx: Option<usize>,
+    rgba_buf: Vec<u8>,
+    pub finished: bool,
+}
+
+impl IntroVideoState {
+    pub fn try_open(path: &Path) -> Option<Self> {
+        let reader = ObvidReader::open(path).ok()?;
+        if reader.frame_count() == 0 {
+            return None;
+        }
+        Some(Self {
+            reader,
+            elapsed: 0.0,
+            last_frame_idx: None,
+            rgba_buf: Vec::new(),
+            finished: false,
+        })
+    }
+
+    pub fn audio_kind(&self) -> ObvidAudioKind {
+        self.reader.header().audio_kind
+    }
+
+    pub fn audio_path(&self) -> &str {
+        &self.reader.header().audio_path
+    }
+
+    pub fn read_embedded_audio(&mut self) -> Option<Vec<u8>> {
+        self.reader.read_embedded_audio().ok().flatten()
+    }
+
+    pub fn skip(&mut self) {
+        self.finished = true;
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if self.finished {
+            return true;
+        }
+        self.elapsed += dt.max(0.0);
+        if self.elapsed >= self.reader.duration_secs() {
+            self.finished = true;
+        }
+        self.finished
+    }
+
+    pub fn current_frame_rgba(&mut self) -> Option<(&[u8], u32, u32)> {
+        let total = self.reader.frame_count();
+        if total == 0 {
+            return None;
+        }
+        let idx = ((self.elapsed * self.reader.fps()).floor() as usize).min(total - 1);
+        if self.last_frame_idx != Some(idx) {
+            if self.reader.decode_frame_rgba(idx, &mut self.rgba_buf).is_ok() {
+                self.last_frame_idx = Some(idx);
+            } else {
+                return None;
+            }
+        }
+        let hdr = self.reader.header();
+        Some((&self.rgba_buf, hdr.width as u32, hdr.height as u32))
+    }
+
+    pub fn to_ui(&self) -> IntroCinematicUiState {
+        let dur = self.reader.duration_secs().max(0.1);
+        IntroCinematicUiState {
+            slide_idx: 0,
+            slide_count: 1,
+            title: String::new(),
+            body: String::new(),
+            slide_progress: (self.elapsed / dur).clamp(0.0, 1.0),
+            fade_alpha: 0.0,
+            is_video_mode: true,
         }
     }
 }

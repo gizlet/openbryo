@@ -1293,6 +1293,8 @@ pub struct Renderer {
     skyline_cache: std::cell::Cell<(GLsizei, f32, f32)>,
     white_tex: GLuint,
     missing_tex: GLuint,
+    video_tex: GLuint,
+    video_tex_size: (u32, u32),
     textures: HashMap<String, CachedTexture>,
     cache_gen: u64,
     batches: Vec<GpuBatch>,
@@ -1385,6 +1387,8 @@ impl Renderer {
             skyline_cache: std::cell::Cell::new((0, -100.0, -1000.0)),
             white_tex,
             missing_tex,
+            video_tex: 0,
+            video_tex_size: (0, 0),
             textures: HashMap::new(),
             cache_gen: 1,
             batches: Vec::new(),
@@ -1977,6 +1981,103 @@ impl Renderer {
             );
         } else {
             self.draw_backdrop_texture("", vfs, tex_pack, 0.0, 0.25, w, h);
+        }
+        self.hud.draw(&self.gl, w, h, hud_state);
+    }
+
+    /// Render a decoded `.obvid` RGBA8888 video frame (aspect-preserving letterbox) + HUD directly
+    /// to `fbo = 0`, reusing a single dynamic GL texture (zero per-frame GL allocations).
+    pub fn render_rgba_frame_and_hud(
+        &mut self,
+        rgba: &[u8],
+        img_w: u32,
+        img_h: u32,
+        hud_state: &HudState,
+        width: i32,
+        height: i32,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let expected = (img_w as usize) * (img_h as usize) * 4;
+        if img_w == 0 || img_h == 0 || rgba.len() < expected {
+            return;
+        }
+        unsafe {
+            if self.video_tex == 0 {
+                (self.gl.GenTextures)(1, &mut self.video_tex);
+                (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as GLint);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as GLint);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as GLint);
+                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as GLint);
+            } else {
+                (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
+            }
+            if self.video_tex_size != (img_w, img_h) {
+                (self.gl.TexImage2D)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    img_w as GLsizei,
+                    img_h as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+                self.video_tex_size = (img_w, img_h);
+            } else {
+                (self.gl.TexSubImage2D)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    img_w as GLsizei,
+                    img_h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+            }
+
+            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.ClearColor)(0.02, 0.015, 0.01, 1.0);
+            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            // Aspect-preserving letterbox viewport inside (w, h)
+            let vid_aspect = (img_w as f32) / (img_h as f32);
+            let win_aspect = (w as f32) / (h as f32);
+            let (vx, vy, vw, vh) = if vid_aspect > win_aspect {
+                let nh = ((w as f32) / vid_aspect).round().max(1.0) as i32;
+                (0, (h - nh) / 2, w, nh)
+            } else {
+                let nw = ((h as f32) * vid_aspect).round().max(1.0) as i32;
+                ((w - nw) / 2, 0, nw, h)
+            };
+
+            (self.gl.Viewport)(vx, vy, vw, vh);
+            (self.gl.Disable)(GL_DEPTH_TEST);
+            (self.gl.DepthMask)(GL_FALSE);
+            (self.gl.Disable)(GL_CULL_FACE);
+            (self.gl.Disable)(GL_BLEND);
+
+            (self.gl.UseProgram)(self.backdrop_prog.program);
+            (self.gl.ActiveTexture)(GL_TEXTURE0);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
+            (self.gl.Uniform1i)(self.backdrop_prog.u_tex, 0);
+            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_scale, 1.0, 1.0);
+            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_offset, 0.0, 0.0);
+            (self.gl.Uniform1f)(self.backdrop_prog.u_darken, 0.04);
+            (self.gl.Uniform1f)(self.backdrop_prog.u_vignette, 0.35);
+            (self.gl.Uniform1f)(self.backdrop_prog.u_has_tex, 1.0);
+
+            (self.gl.BindVertexArray)(self.empty_vao);
+            (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
+            (self.gl.BindVertexArray)(0);
+            (self.gl.Viewport)(0, 0, w, h);
+            (self.gl.DepthMask)(GL_TRUE);
+            (self.gl.Enable)(GL_DEPTH_TEST);
         }
         self.hud.draw(&self.gl, w, h, hud_state);
     }
@@ -3532,6 +3633,9 @@ impl Drop for Renderer {
         }
         self.hud.destroy(&self.gl);
         unsafe {
+            if self.video_tex != 0 {
+                (self.gl.DeleteTextures)(1, &self.video_tex);
+            }
             (self.gl.DeleteTextures)(1, &self.white_tex);
             (self.gl.DeleteTextures)(1, &self.missing_tex);
             (self.gl.DeleteBuffers)(1, &self.vfx_vbo);
@@ -3615,15 +3719,22 @@ fn actor_pose_model_matrix(
     time_sec: f32,
 ) -> Mat4 {
     // Only apply procedural sway/breathe fallback when the actor is NOT driven by real `.kf` skinning.
-    let (sway, breathe) = if pose.alive && !pose.kf_animated {
-        (
-            (time_sec * 0.85 + actor.phase).sin() * 2.2_f32.to_radians(),
-            (time_sec * 1.75 + actor.phase).sin() * 0.50,
-        )
+    let (sway, breathe, speak_pitch, speak_yaw) = if pose.alive {
+        if !pose.kf_animated {
+            (
+                (time_sec * 0.85 + actor.phase).sin() * 2.2_f32.to_radians(),
+                (time_sec * 1.75 + actor.phase).sin() * 0.50,
+                pose.speaking_nod,
+                pose.speaking_turn,
+            )
+        } else {
+            // Subtle torso cadence complementing the skeletal Bip01 Head/Neck/Spine2 speaking nod.
+            (0.0, 0.0, pose.speaking_nod * 0.25, pose.speaking_turn * 0.25)
+        }
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0)
     };
-    let rot = Mat3::from_refr_euler(pose.death_pitch, 0.0, pose.yaw_rad + sway);
+    let rot = Mat3::from_refr_euler(pose.death_pitch + speak_pitch, 0.0, pose.yaw_rad + sway + speak_yaw);
     Mat4::from_transform(&Transform {
         translation: Vec3::new(
             pose.translation.x,

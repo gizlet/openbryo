@@ -23,6 +23,7 @@ use crate::obcell::write_scene_file;
 use crate::obidx::write_esm_index_file;
 use crate::obmsh::{write_mesh_pack, PackedMesh};
 use crate::obtex::write_texture_pack;
+use crate::obvid::try_transcode_intro_video;
 use crate::obvox::{make_voice_pack_key, write_voice_pack, VoiceFormat};
 use crate::optimize::{optimize_scene, OptimizeConfig};
 use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
@@ -92,6 +93,8 @@ pub struct PackConfig {
     pub lod_ratio: f32,
     pub mode: PackMode,
     pub include_bsa: bool,
+    /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
+    pub intro_video: Option<PathBuf>,
 }
 
 impl PackConfig {
@@ -106,6 +109,7 @@ impl PackConfig {
             lod_ratio: 0.65,
             mode: PackMode::Hybrid,
             include_bsa: false,
+            intro_video: None,
         }
     }
 }
@@ -562,6 +566,44 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         }
     }
 
+    // 5b. Optional intro video transcode (`Data/Video/FNVIntro.bik` or `--intro-video`) -> `.openbryo/intro.obvid`.
+    let intro_src = cfg
+        .intro_video
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| find_case_insensitive_file(&cfg.input, "Video/FNVIntro.bik"));
+    let intro_video_bytes = if let Some(src) = intro_src {
+        let out_obvid = pack_dir.join("intro.obvid");
+        match try_transcode_intro_video(
+            &src,
+            &out_obvid,
+            Some("Music/Special/mus_endgameslideshow.mp3"),
+        ) {
+            Ok(Some(bytes)) => {
+                println!(
+                    "Intro video:        transcoded {} -> intro.obvid ({:.2} MiB)",
+                    src.display(),
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+                bytes
+            }
+            Ok(None) => {
+                println!(
+                    "Intro video:        skipped {} (host ffmpeg unavailable; using animated 5-slide prologue)",
+                    src.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("warning: intro video transcode failed ({e}); falling back to 5-slide prologue");
+                0
+            }
+        }
+    } else {
+        println!("Intro video:        none found in Data/Video/ (using animated 5-slide prologue)");
+        0
+    };
+
     // 6. Write final `pack.json` manifest (including accurate packed output size).
     let mut manifest = PackManifest {
         version: PACK_SCHEMA_VERSION,
@@ -576,6 +618,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         meshes_bytes,
         anims_bytes,
         voices_bytes,
+        intro_video_bytes,
         texture_count,
         mesh_count,
         anim_count,

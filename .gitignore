@@ -52,6 +52,8 @@ packeddata/
 *.OBANIM
 *.obvox
 *.OBVOX
+*.obvid
+*.OBVID
 
 # Screenshots & local captures
 *.ppm
