@@ -190,10 +190,16 @@ pub fn localized_quest_title(raw: &str, lang: UiLang) -> String {
         return raw.to_string();
     }
     let low = raw.to_ascii_lowercase();
-    if low.contains("back in the saddle") {
+    if low.contains("ghost town gunfight") {
+        "鬼镇枪战 (Ghost Town Gunfight)".to_string()
+    } else if low.contains("campfire") {
+        "篝火求生 (By a Campfire on the Trail)".to_string()
+    } else if low.contains("back in the saddle") {
         "重整旗鼓 (Back in the Saddle)".to_string()
     } else if low.contains("kick in the head") {
         "当头一棒 (Ain't That a Kick in the Head)".to_string()
+    } else if low.contains("went that-a-way") {
+        "莫哈韦之旅 (They Went That-a-Way)".to_string()
     } else if low.contains("explore") {
         "莫哈韦自由探索".to_string()
     } else {
@@ -212,6 +218,12 @@ pub fn localized_location_name(raw: &str, lang: UiLang) -> String {
         "探矿者酒馆 (Prospector Saloon)".to_string()
     } else if low.contains("general store") || low.contains("gsgeneralstore") {
         "清泉镇杂货铺 (Goodsprings General Store)".to_string()
+    } else if low.contains("gas station") || low.contains("gsgasstation") {
+        "清泉加油站 (Goodsprings Gas Station)".to_string()
+    } else if low.contains("schoolhouse") || low.contains("gsschoolhouse") {
+        "清泉小学 (Goodsprings Schoolhouse)".to_string()
+    } else if low.contains("victor") || low.contains("gsshackvictor") {
+        "维克多的小屋 (Victor's Shack)".to_string()
     } else if low.contains("goodsprings source") || low == "-16,-5" {
         "清泉镇水源地 (Goodsprings Source)".to_string()
     } else if low == "goodsprings" || low.contains("goodsprings") {

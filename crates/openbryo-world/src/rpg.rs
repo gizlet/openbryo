@@ -9,7 +9,7 @@ use openbryo_formats::esm::{
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
-use crate::actors::ActorInstance;
+use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
 use crate::physics::SpatialCollider;
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
@@ -20,7 +20,12 @@ pub const GUIDED_STAGE_TALK_DOC: u16 = 10;
 pub const GUIDED_STAGE_LEAVE_CLINIC: u16 = 20;
 pub const GUIDED_STAGE_MEET_SUNNY: u16 = 30;
 pub const GUIDED_STAGE_CLEAR_GECKOS: u16 = 40;
+/// Alias for `GUIDED_STAGE_MEET_RINGO` (kept for backward compatibility with M5/Phase A callers).
 pub const GUIDED_STAGE_EXPLORE_MOJAVE: u16 = 50;
+pub const GUIDED_STAGE_MEET_RINGO: u16 = 50;
+pub const GUIDED_STAGE_RECRUIT_TOWN: u16 = 60;
+pub const GUIDED_STAGE_GUNFIGHT: u16 = 70;
+pub const GUIDED_STAGE_CH1_COMPLETE: u16 = 80;
 
 /// Center of exterior cell `GoodspringsSource (-16, -5)` in WastelandNV world units.
 pub const GOODSPRINGS_SOURCE_POS: Vec3 = Vec3 {
@@ -108,7 +113,7 @@ pub fn collect_hostile_compass_bearings(
     let max_sq = max_range * max_range;
     let mut out = Vec::new();
     for rt in runtimes {
-        if rt.state == ActorAiState::Dead || !rt.hostile {
+        if matches!(rt.state, ActorAiState::Dead | ActorAiState::Inactive) || !rt.hostile {
             continue;
         }
         let d = rt.pos.sub(player_pos);
@@ -484,6 +489,21 @@ pub const FAST_TRAVEL_LOCATIONS: &[FastTravelTarget] = &[
         world_edid: "WastelandNV",
     },
     FastTravelTarget {
+        label: "Goodsprings Gas Station",
+        cell_spec: "GSGasStation",
+        world_edid: "WastelandNV",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Schoolhouse",
+        cell_spec: "GSSchoolHouse",
+        world_edid: "WastelandNV",
+    },
+    FastTravelTarget {
+        label: "Victor's Shack",
+        cell_spec: "GSShackVictorInt",
+        world_edid: "WastelandNV",
+    },
+    FastTravelTarget {
         label: "Goodsprings Source",
         cell_spec: "-16,-5",
         world_edid: "WastelandNV",
@@ -567,6 +587,24 @@ pub struct RpgState {
     /// Persistent merchant caps & trading stock keyed by merchant `NPC_` base FormID.
     pub merchant_caps: HashMap<u32, u32>,
     pub merchant_stock: HashMap<u32, Vec<InventoryItem>>,
+    /// Phase B: Computer terminal `REFR` FormIDs unlocked via ROBCO Termlink hacking.
+    pub hacked_terminals: HashSet<u32>,
+    /// Phase B: Target bottles shattered behind Prospector Saloon (`Back in the Saddle`).
+    pub broken_bottles: HashSet<u32>,
+    pub bottles_shot: u32,
+    /// Phase B: Whether the player has crafted at a campfire (`By a Campfire on the Trail`).
+    pub campfire_crafted: bool,
+    /// Phase B: Whether Sunny Smiles & Cheyenne are actively following the player.
+    pub sunny_following: bool,
+    /// Phase B: *Ghost Town Gunfight* (`VMS16`) townsfolk recruitment flags & battle progress.
+    pub recruited_easy_pete: bool,
+    pub recruited_chet: bool,
+    pub recruited_doc_mitchell: bool,
+    pub recruited_trudy: bool,
+    pub powder_gangers_killed: u32,
+    pub joe_cobb_killed: bool,
+    pub gunfight_started: bool,
+    pub gunfight_victory: bool,
 }
 
 impl Default for RpgState {
@@ -614,8 +652,29 @@ impl Default for RpgState {
             reputations: HashMap::new(),
             merchant_caps: HashMap::new(),
             merchant_stock: HashMap::new(),
+            hacked_terminals: HashSet::new(),
+            broken_bottles: HashSet::new(),
+            bottles_shot: 0,
+            campfire_crafted: false,
+            sunny_following: false,
+            recruited_easy_pete: false,
+            recruited_chet: false,
+            recruited_doc_mitchell: false,
+            recruited_trudy: false,
+            powder_gangers_killed: 0,
+            joe_cobb_killed: false,
+            gunfight_started: false,
+            gunfight_victory: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TownRecruitKind {
+    EasyPete,
+    Chet,
+    DocMitchell,
+    Trudy,
 }
 
 #[derive(Clone, Debug)]
@@ -1018,7 +1077,7 @@ impl RpgState {
             self.equipped_weapon = Some(form_id);
             self.weapon_holstered = false;
             let clip_cap = (weap.clip_size as u32).max(1);
-            if !weap.is_melee() && !self.ammo_in_clip.contains_key(&form_id) {
+            if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&form_id) {
                 // Auto-chamber from reserve ammo if available
                 let loaded = if let Some(ammo_id) = esm.resolve_weapon_ammo(weap) {
                     let avail = self.item_count(ammo_id);
@@ -1043,10 +1102,17 @@ impl RpgState {
             return UseItemOutcome::EquippedArmor(name);
         }
         if let Some(alch) = esm.alchs.get(&form_id) {
-            let is_stimpak = alch.edid.to_ascii_lowercase().contains("stimpak")
-                || alch.full_name.to_ascii_lowercase().contains("stimpak");
-            let heal = if is_stimpak {
+            let low = format!("{} {}", alch.edid, alch.full_name).to_ascii_lowercase();
+            let heal = if low.contains("stimpak") {
                 self.stimpak_heal_amount()
+            } else if low.contains("healingpowder") || low.contains("healing powder") {
+                36.0
+            } else if low.contains("geckosteak") || low.contains("gecko steak") {
+                45.0
+            } else if low.contains("omelet") {
+                60.0
+            } else if low.contains("waterpurified") || low.contains("purified water") {
+                20.0
             } else if alch.heal_hp > 0.0 {
                 alch.heal_hp
             } else {
@@ -1072,6 +1138,10 @@ impl RpgState {
         } else {
             weap.edid.clone()
         };
+        if weap.is_explosive() {
+            let count = self.item_count(wid);
+            return Some((name, count, 0, false));
+        }
         if weap.is_melee() {
             return Some((name, 0, 0, true));
         }
@@ -1091,6 +1161,9 @@ impl RpgState {
         let Some(weap) = esm.weapons.get(&wid) else {
             return true;
         };
+        if weap.is_explosive() {
+            return self.remove_item(wid, 1);
+        }
         if weap.is_melee() {
             return true;
         }
@@ -1111,7 +1184,7 @@ impl RpgState {
         let Some(weap) = esm.weapons.get(&wid) else {
             return 0;
         };
-        if weap.is_melee() {
+        if weap.is_melee() || weap.is_explosive() {
             return 0;
         }
         let clip_cap = (weap.clip_size as u32).max(1);
@@ -1194,7 +1267,7 @@ impl RpgState {
         if let Some(wid) = next {
             if let Some(weap) = esm.weapons.get(&wid) {
                 let clip_cap = (weap.clip_size as u32).max(1);
-                if !weap.is_melee() && !self.ammo_in_clip.contains_key(&wid) {
+                if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&wid) {
                     let loaded = if let Some(ammo_id) = esm.resolve_weapon_ammo(weap) {
                         let take = self.item_count(ammo_id).min(clip_cap);
                         if take > 0 {
@@ -1302,11 +1375,43 @@ impl RpgState {
             GUIDED_STAGE_CLEAR_GECKOS => {
                 let label = if is_interior {
                     "Exit to Goodsprings"
+                } else if self.bottles_shot < 3 && !low.contains("source") {
+                    "Shoot Bottles / Clear Geckos"
                 } else {
                     "Clear Geckos at GS Source"
                 };
                 ("Back in the Saddle", label.to_string())
             }
+            GUIDED_STAGE_MEET_RINGO => {
+                let label = if low.contains("gasstation") {
+                    "Talk to Ringo"
+                } else if is_interior {
+                    "Exit to Goodsprings"
+                } else {
+                    "Meet Ringo at Gas Station"
+                };
+                ("Ghost Town Gunfight", label.to_string())
+            }
+            GUIDED_STAGE_RECRUIT_TOWN => {
+                let n = self.recruited_ally_count();
+                let label = if n == 0 {
+                    "Recruit Townsfolk (0/4)"
+                } else {
+                    "Return to Ringo / Ready!"
+                };
+                ("Ghost Town Gunfight", label.to_string())
+            }
+            GUIDED_STAGE_GUNFIGHT => {
+                let rem = self.gunfight_enemies_remaining();
+                (
+                    "Ghost Town Gunfight",
+                    format!("Defeat Joe Cobb & Raiders ({rem} left)"),
+                )
+            }
+            GUIDED_STAGE_CH1_COMPLETE => (
+                "They Went That-a-Way",
+                "Goodsprings Saved - Head South to Primm".to_string(),
+            ),
             _ => (
                 "They Went That-a-Way",
                 "Explore Goodsprings & Mojave".to_string(),
@@ -1354,7 +1459,7 @@ impl RpgState {
         let find_living_actor = |needle: &str| -> Option<Vec3> {
             scene.actors.iter().enumerate().find_map(|(i, a)| {
                 let rt = runtimes.get(i)?;
-                if rt.state != ActorAiState::Dead
+                if rt.is_alive_active()
                     && (a.name.to_ascii_lowercase().contains(needle)
                         || a.edid.to_ascii_lowercase().contains(needle))
                 {
@@ -1494,7 +1599,7 @@ impl RpgState {
                         .enumerate()
                         .filter_map(|(i, a)| {
                             let rt = runtimes.get(i)?;
-                            if rt.state != ActorAiState::Dead
+                            if rt.is_alive_active()
                                 && a.name.to_ascii_lowercase().contains("gecko")
                             {
                                 let d2 = rt.pos.sub(player_pos).length_sq();
@@ -1523,23 +1628,154 @@ impl RpgState {
                     }
                 }
             }
-            _ => {
-                // Stage 50: Explore Goodsprings & the Mojave (gently point toward Chet's store when in town)
-                if !scene.is_interior {
-                    if let Some(pos) = find_door_matching("general store") {
-                        return make(
-                            "They Went That-a-Way",
-                            "Explore Goodsprings",
+            GUIDED_STAGE_MEET_RINGO => {
+                if let Some(pos) = find_living_actor("ringo") {
+                    make(
+                        "Ghost Town Gunfight",
+                        "Talk to Ringo",
+                        Some(pos),
+                        WaypointTargetKind::Actor,
+                    )
+                } else if scene.is_interior {
+                    let pos = find_interior_exit_door();
+                    make(
+                        "Ghost Town Gunfight",
+                        "Exit to Goodsprings",
+                        pos,
+                        if pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        },
+                    )
+                } else if let Some(pos) = find_door_matching("gas station") {
+                    make(
+                        "Ghost Town Gunfight",
+                        "Meet Ringo @ Gas Station",
+                        Some(pos),
+                        WaypointTargetKind::Door,
+                    )
+                } else {
+                    make(
+                        "Ghost Town Gunfight",
+                        "Meet Ringo @ Gas Station",
+                        Some(Vec3::new(-75242.0, 4076.0, 8802.0)),
+                        WaypointTargetKind::Location,
+                    )
+                }
+            }
+            GUIDED_STAGE_RECRUIT_TOWN => {
+                if self.recruited_ally_count() >= 1 {
+                    if let Some(pos) = find_living_actor("ringo") {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Tell Ringo You're Ready",
                             Some(pos),
+                            WaypointTargetKind::Actor,
+                        )
+                    } else if !scene.is_interior {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Start Gunfight / Talk Ringo",
+                            find_door_matching("gas station"),
                             WaypointTargetKind::Door,
-                        );
+                        )
+                    } else {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Exit to Goodsprings",
+                            find_interior_exit_door(),
+                            WaypointTargetKind::Door,
+                        )
+                    }
+                } else if !self.recruited_easy_pete {
+                    if let Some(pos) = find_living_actor("easy pete") {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Recruit Easy Pete",
+                            Some(pos),
+                            WaypointTargetKind::Actor,
+                        )
+                    } else if scene.is_interior {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Exit to Recruit Townsfolk",
+                            find_interior_exit_door(),
+                            WaypointTargetKind::Door,
+                        )
+                    } else {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Recruit Goodsprings Allies",
+                            Some(Vec3::new(-67845.0, 3334.0, 8391.0)),
+                            WaypointTargetKind::Location,
+                        )
+                    }
+                } else {
+                    make(
+                        "Ghost Town Gunfight",
+                        "Recruit Goodsprings Allies",
+                        find_door_matching("prospector saloon"),
+                        WaypointTargetKind::Door,
+                    )
+                }
+            }
+            GUIDED_STAGE_GUNFIGHT => {
+                if scene.is_interior {
+                    let pos = find_interior_exit_door();
+                    make(
+                        "Ghost Town Gunfight",
+                        "Exit to Street Battle!",
+                        pos,
+                        if pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        },
+                    )
+                } else {
+                    let nearest_raider = scene
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, a)| {
+                            let rt = runtimes.get(i)?;
+                            if rt.is_alive_active()
+                                && (a.faction == FactionGroup::PowderGangers
+                                    || a.raid_role == ActorRaidRole::RaidAttacker)
+                            {
+                                let d2 = rt.pos.sub(player_pos).length_sq();
+                                Some((d2, rt.pos))
+                            } else {
+                                None
+                            }
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, pos)| pos);
+                    if let Some(pos) = nearest_raider {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Defeat Joe Cobb & Raiders",
+                            Some(pos),
+                            WaypointTargetKind::Actor,
+                        )
+                    } else {
+                        make(
+                            "Ghost Town Gunfight",
+                            "Defend Goodsprings Street",
+                            Some(Vec3::new(-68660.0, 2040.0, 8360.0)),
+                            WaypointTargetKind::Location,
+                        )
                     }
                 }
+            }
+            _ => {
+                // Stage 80: Chapter 1 Complete! Point south down Highway 15 toward Primm!
                 make(
                     "They Went That-a-Way",
-                    "Explore the Mojave",
-                    None,
-                    WaypointTargetKind::None,
+                    "Head South Toward Primm",
+                    Some(Vec3::new(-66000.0, -28000.0, 7200.0)),
+                    WaypointTargetKind::Location,
                 )
             }
         }
@@ -1622,6 +1858,7 @@ impl RpgState {
             }
         } else if lower.contains("sunny smiles") {
             let mut updated = false;
+            self.sunny_following = true;
             if self.guided_stage <= GUIDED_STAGE_MEET_SUNNY {
                 self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
                 updated = true;
@@ -1630,13 +1867,26 @@ impl RpgState {
                 if q.stage < 30 && !q.completed {
                     q.stage = 30;
                     q.objective =
-                        "Clear Geckos at Goodsprings Source (or Fast Travel in Pip-Boy DATA)."
+                        "Shoot 3 bottles behind Saloon or clear Geckos at Goodsprings Source."
                             .to_string();
                     updated = true;
                 }
             }
             if updated {
-                return Some("Quest Updated: Back in the Saddle".to_string());
+                return Some("Quest Updated: Back in the Saddle (Sunny Smiles follows you)".to_string());
+            }
+        } else if lower.contains("ringo") {
+            if self.guided_stage == GUIDED_STAGE_MEET_RINGO && !self.gunfight_victory {
+                self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
+                self.upsert_quest_raw(
+                    0x0010_4eae,
+                    "VMS16",
+                    "Ghost Town Gunfight",
+                    20,
+                    false,
+                    "Recruit Easy Pete, Chet, Doc Mitchell, or Trudy, then return to Ringo.",
+                );
+                return Some("Quest Started: Ghost Town Gunfight".to_string());
             }
         } else if lower.contains("trudy") || lower.contains("easy pete") || lower.contains("victor") {
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
@@ -1691,7 +1941,8 @@ impl RpgState {
 
     /// Update quest progression when defeating an enemy.
     pub fn on_actor_killed(&mut self, actor_name: &str) -> Option<String> {
-        if actor_name.to_ascii_lowercase().contains("gecko") {
+        let lower = actor_name.to_ascii_lowercase();
+        if lower.contains("gecko") {
             self.geckos_killed += 1;
             let mut completed_now = false;
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
@@ -1705,16 +1956,247 @@ impl RpgState {
                     completed_now = true;
                 }
             }
-            if self.guided_stage < GUIDED_STAGE_EXPLORE_MOJAVE {
-                self.guided_stage = GUIDED_STAGE_EXPLORE_MOJAVE;
+            if self.guided_stage < GUIDED_STAGE_MEET_RINGO {
+                self.guided_stage = GUIDED_STAGE_MEET_RINGO;
+                self.upsert_quest_raw(
+                    0x0010_4eae,
+                    "VMS16",
+                    "Ghost Town Gunfight",
+                    10,
+                    false,
+                    "Meet Ringo at the Goodsprings Gas Station.",
+                );
                 completed_now = true;
             }
             if completed_now {
                 let _ = self.award_xp(100);
                 return Some("Quest Completed: Back in the Saddle (+100 XP)".to_string());
             }
+        } else if lower.contains("joe cobb") || lower.contains("powder ganger") {
+            if lower.contains("joe cobb") {
+                self.joe_cobb_killed = true;
+            } else {
+                self.powder_gangers_killed += 1;
+            }
+            if self.gunfight_started && !self.gunfight_victory && self.gunfight_enemies_remaining() == 0 {
+                self.gunfight_victory = true;
+                self.guided_stage = GUIDED_STAGE_CH1_COMPLETE;
+                self.caps = self.caps.saturating_add(150);
+                let _ = self.award_xp(250);
+                self.upsert_quest_raw(
+                    0x0010_4eae,
+                    "VMS16",
+                    "Ghost Town Gunfight",
+                    100,
+                    true,
+                    "Completed: Defended Goodsprings from Joe Cobb & the Powder Gangers!",
+                );
+                if let Some(vmq) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
+                    vmq.stage = 30;
+                    vmq.objective = "Head south down Highway 15 toward Primm!".to_string();
+                }
+                return Some(
+                    "Chapter 1 Complete: Ghost Town Gunfight! (+250 XP, +150 Caps, Goodsprings Idolized!)"
+                        .to_string(),
+                );
+            }
         }
         None
+    }
+
+    pub fn upsert_quest_raw(
+        &mut self,
+        quest_id: u32,
+        edid: &str,
+        title: &str,
+        stage: i16,
+        completed: bool,
+        objective: &str,
+    ) {
+        if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case(edid)) {
+            q.stage = q.stage.max(stage);
+            q.completed = q.completed || completed;
+            q.objective = objective.to_string();
+        } else {
+            self.quests.push(QuestProgress {
+                quest_id,
+                edid: edid.to_string(),
+                title: title.to_string(),
+                stage,
+                completed,
+                objective: objective.to_string(),
+            });
+        }
+    }
+
+    pub fn recruited_ally_count(&self) -> u32 {
+        (self.recruited_easy_pete as u32)
+            + (self.recruited_chet as u32)
+            + (self.recruited_doc_mitchell as u32)
+            + (self.recruited_trudy as u32)
+    }
+
+    pub fn gunfight_enemies_remaining(&self) -> u32 {
+        let cobb = if self.joe_cobb_killed { 0 } else { 1 };
+        let raiders = 3u32.saturating_sub(self.powder_gangers_killed);
+        cobb + raiders
+    }
+
+    /// Record a shattered Sunset Sarsaparilla target bottle behind Prospector Saloon.
+    /// Awards `+35 XP` once all 3 bottles are shattered!
+    pub fn on_bottle_shattered(&mut self, bottle_ref_id: u32) -> Option<String> {
+        if !self.broken_bottles.insert(bottle_ref_id) {
+            return None;
+        }
+        self.bottles_shot = (self.bottles_shot + 1).min(3);
+        if self.bottles_shot >= 3 {
+            let _ = self.award_xp(35);
+            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
+                if !q.completed {
+                    q.stage = q.stage.max(25);
+                    q.objective = "Follow Sunny Smiles to clear Geckos at Goodsprings Source.".to_string();
+                }
+            }
+            Some("3/3 All Bottles Shattered! (+35 XP)".to_string())
+        } else {
+            Some(format!("Target Bottle Shattered ({}/3)", self.bottles_shot))
+        }
+    }
+
+    /// Complete *By a Campfire on the Trail* (`VCG03`, `+50 XP`) on first campfire craft.
+    pub fn on_campfire_crafted(&mut self, esm: &EsmIndex, crafted_name: &str) -> String {
+        if !self.campfire_crafted {
+            self.campfire_crafted = true;
+            let _ = self.award_xp(50);
+            let qid = esm
+                .find_quest_by_edid("VCG03")
+                .map(|q| q.form_id)
+                .unwrap_or(0x0015_d912);
+            self.upsert_quest_raw(
+                qid,
+                "VCG03",
+                "By a Campfire on the Trail",
+                100,
+                true,
+                &format!("Completed: Crafted {crafted_name} at a Mojave campfire."),
+            );
+            format!("Crafted {crafted_name} - Quest Completed: By a Campfire on the Trail (+50 XP)")
+        } else {
+            format!("Crafted {crafted_name} at campfire")
+        }
+    }
+
+    /// Transition *Ghost Town Gunfight* from `Stage 50` (Meet Ringo) -> `Stage 60` (Recruit Townsfolk).
+    pub fn start_ghost_town_recruitment(&mut self, esm: &EsmIndex) -> String {
+        if self.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
+            self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
+        }
+        let qid = esm
+            .find_quest_by_edid("VMS16")
+            .map(|q| q.form_id)
+            .unwrap_or(0x0010_4eae);
+        self.upsert_quest_raw(
+            qid,
+            "VMS16",
+            "Ghost Town Gunfight",
+            20,
+            false,
+            "Recruit Easy Pete, Chet, Doc Mitchell, or Trudy, then tell Ringo you're ready.",
+        );
+        "Quest Started: Ghost Town Gunfight — Recruit Goodsprings Townsfolk!".to_string()
+    }
+
+    /// Recruit one of the 4 Goodsprings allies with their authentic Fallout skill check (`>= 25`).
+    pub fn recruit_townsfolk(
+        &mut self,
+        esm: &EsmIndex,
+        who: TownRecruitKind,
+    ) -> Result<String, String> {
+        if self.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
+            self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
+        }
+        match who {
+            TownRecruitKind::EasyPete => {
+                if self.recruited_easy_pete {
+                    return Ok("Easy Pete already gave you his dynamite stash.".to_string());
+                }
+                let sk = self.skill(Skill::Explosives);
+                if sk < 25 {
+                    return Err(format!("Requires [Explosives 25] (current: {sk})"));
+                }
+                self.recruited_easy_pete = true;
+                let _ = self.award_xp(15);
+                if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
+                    self.add_item(esm, dyn_w.form_id, 4);
+                }
+                Ok("[Explosives 25] Easy Pete gave you 4x Dynamite! (+15 XP)".to_string())
+            }
+            TownRecruitKind::Chet => {
+                if self.recruited_chet {
+                    return Ok("Chet already supplied Leather Armor & 9mm Ammo.".to_string());
+                }
+                let sk = self.skill(Skill::Barter);
+                if sk < 25 {
+                    return Err(format!("Requires [Barter 25] (current: {sk})"));
+                }
+                self.recruited_chet = true;
+                let _ = self.award_xp(15);
+                if let Some(arm) = esm.find_armor_by_edid("ArmorLeather") {
+                    self.add_item(esm, arm.form_id, 1);
+                }
+                if let Some(ammo) = esm.find_ammo_by_edid("Ammo9mm") {
+                    self.add_item(esm, ammo.form_id, 36);
+                }
+                Ok("[Barter 25] Chet supplied Leather Armor & 36x 9mm Ammo! (+15 XP)".to_string())
+            }
+            TownRecruitKind::DocMitchell => {
+                if self.recruited_doc_mitchell {
+                    return Ok("Doc Mitchell already supplied extra Stimpaks.".to_string());
+                }
+                let sk = self.skill(Skill::Medicine);
+                if sk < 25 {
+                    return Err(format!("Requires [Medicine 25] (current: {sk})"));
+                }
+                self.recruited_doc_mitchell = true;
+                let _ = self.award_xp(15);
+                if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
+                    self.add_item(esm, stim.form_id, 3);
+                }
+                Ok("[Medicine 25] Doc Mitchell supplied 3x Stimpaks! (+15 XP)".to_string())
+            }
+            TownRecruitKind::Trudy => {
+                if self.recruited_trudy {
+                    return Ok("Trudy is already joining the street defense!".to_string());
+                }
+                let sk = self.skill(Skill::Speech);
+                if sk < 25 {
+                    return Err(format!("Requires [Speech 25] (current: {sk})"));
+                }
+                self.recruited_trudy = true;
+                let _ = self.award_xp(15);
+                Ok("[Speech 25] Trudy joins Sunny Smiles to defend Goodsprings! (+15 XP)".to_string())
+            }
+        }
+    }
+
+    /// Launch *Ghost Town Gunfight* (`Stage 60 -> 70`): Joe Cobb + 3 Powder Gangers attack Goodsprings!
+    pub fn begin_ghost_town_gunfight(&mut self, esm: &EsmIndex) -> String {
+        self.guided_stage = GUIDED_STAGE_GUNFIGHT;
+        self.gunfight_started = true;
+        self.sunny_following = false;
+        let qid = esm
+            .find_quest_by_edid("VMS16")
+            .map(|q| q.form_id)
+            .unwrap_or(0x0010_4eae);
+        self.upsert_quest_raw(
+            qid,
+            "VMS16",
+            "Ghost Town Gunfight",
+            70,
+            false,
+            "Defeat Joe Cobb and the Powder Gangers on Goodsprings street!",
+        );
+        "Ghost Town Gunfight! Joe Cobb & Powder Gangers are attacking Goodsprings!".to_string()
     }
 
     pub fn build_condition_context(
@@ -1770,6 +2252,10 @@ pub enum GuidedDialogueAction {
     None,
     TuneSpecial,
     AcceptStarterKit,
+    StartSunnyFollow,
+    AcceptGhostTownGunfight,
+    RecruitTownsfolk(TownRecruitKind),
+    StartGhostTownGunfight,
 }
 
 /// Real `FalloutNV.esm` `CTDA` skill/S.P.E.C.I.A.L. check badge attached to a dialogue choice.
@@ -2142,6 +2628,107 @@ impl DialogueSession {
                     script_report: report,
                 };
             }
+            GuidedDialogueAction::StartSunnyFollow => {
+                rpg.sunny_following = true;
+                let _ = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
+                self.current_pages = vec![
+                    "Alright, stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
+                        .to_string(),
+                ];
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                let mut report = ScriptExecReport::default();
+                report
+                    .messages
+                    .push("Sunny Smiles & Cheyenne are now following you!".to_string());
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::AcceptGhostTownGunfight => {
+                let msg = rpg.start_ghost_town_recruitment(esm);
+                self.current_pages = vec![
+                    "Thank you! Joe Cobb and his Powder Gangers will be coming up the road soon. See if Easy Pete will share his dynamite, check with Chet for gear, Doc Mitchell for stimpaks, and Trudy at the Saloon — then come tell me when you're ready."
+                        .to_string(),
+                ];
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                let mut report = ScriptExecReport::default();
+                report.messages.push(msg);
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::RecruitTownsfolk(kind) => {
+                let mut report = ScriptExecReport::default();
+                let mut passed = false;
+                match rpg.recruit_townsfolk(esm, kind) {
+                    Ok(msg) => {
+                        passed = true;
+                        report.messages.push(msg);
+                        self.current_pages = vec![match kind {
+                            TownRecruitKind::EasyPete => {
+                                "Alright, you seem to know your way around fuses. Take my dynamite stash — just don't blow yourself up!".to_string()
+                            }
+                            TownRecruitKind::Chet => {
+                                "Fine, fine — if the town goes under I'm out of business anyway. Take this Leather Armor and 9mm rounds.".to_string()
+                            }
+                            TownRecruitKind::DocMitchell => {
+                                "You've got steady hands. Take these Stimpaks and watch out for Joe Cobb's crew.".to_string()
+                            }
+                            TownRecruitKind::Trudy => {
+                                "Count me in. Sunny and I will meet you on Goodsprings street when the shooting starts.".to_string()
+                            }
+                        }];
+                    }
+                    Err(err_msg) => {
+                        report.messages.push(err_msg);
+                        self.current_pages = vec![
+                            "Sorry, I don't think you're quite ready for that yet. Come back once you've sharpened your skills."
+                                .to_string(),
+                        ];
+                    }
+                }
+                self.current_response_numbers = vec![1];
+                self.current_info_id = None;
+                self.current_page = 0;
+                self.rebuild_choices(esm, rpg);
+                return DialogueSelectOutcome {
+                    closed: false,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    skill_check_passed: passed,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
+            GuidedDialogueAction::StartGhostTownGunfight => {
+                let msg = rpg.begin_ghost_town_gunfight(esm);
+                let mut report = ScriptExecReport::default();
+                report.messages.push(msg);
+                return DialogueSelectOutcome {
+                    closed: true,
+                    open_barter_discount: None,
+                    open_chargen: false,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: report,
+                };
+            }
             GuidedDialogueAction::None => {}
         }
         let db = esm.dialogue();
@@ -2496,9 +3083,8 @@ impl DialogueSession {
         // During Doc Mitchell's opening clinic sequence, surface clear guided choices right alongside
         // his authentic FalloutNV.esm topics so players can open the Vit-o-matic Vigor Tester and
         // claim the Pip-Boy 3000.
-        if self.speaker_name.to_ascii_lowercase().contains("doc mitchell")
-            && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
-        {
+        let spk_low = self.speaker_name.to_ascii_lowercase();
+        if spk_low.contains("doc mitchell") && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC {
             if !rpg.char_created {
                 choices.push(DialogueChoice {
                     dial_id: 0,
@@ -2522,6 +3108,123 @@ impl DialogueSession {
                 is_barter_shortcut: false,
                 guided_action: GuidedDialogueAction::AcceptStarterKit,
             });
+        }
+
+        // Phase B guided choices: Sunny Smiles follow-along, Ringo's Ghost Town Gunfight & Town Recruitment
+        if spk_low.contains("sunny smiles") && !rpg.sunny_following && !rpg.gunfight_started {
+            choices.insert(
+                0,
+                DialogueChoice {
+                    dial_id: 0,
+                    info_idx: None,
+                    info_form_id: None,
+                    prompt: "[Back in the Saddle] Show me how to shoot bottles & hunt Geckos."
+                        .to_string(),
+                    skill_check: None,
+                    is_goodbye: false,
+                    is_barter_shortcut: false,
+                    guided_action: GuidedDialogueAction::StartSunnyFollow,
+                },
+            );
+        }
+        if spk_low.contains("ringo") && !rpg.gunfight_victory {
+            if rpg.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: "[Ghost Town Gunfight] I'll help you defend Goodsprings from Joe Cobb."
+                            .to_string(),
+                        skill_check: None,
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::AcceptGhostTownGunfight,
+                    },
+                );
+            } else if !rpg.gunfight_started {
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: "[Ghost Town Gunfight] We're ready! Let's take on Joe Cobb on main street."
+                            .to_string(),
+                        skill_check: None,
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::StartGhostTownGunfight,
+                    },
+                );
+            }
+        }
+        if rpg.guided_stage == GUIDED_STAGE_RECRUIT_TOWN && !rpg.gunfight_started {
+            let push_recruit = |choices: &mut Vec<DialogueChoice>,
+                                kind: TownRecruitKind,
+                                av: u32,
+                                cur: u8,
+                                text: &str| {
+                let passed = cur >= 25;
+                let sk_name = actor_value_name_en(av);
+                let tag = if passed {
+                    format!("[{sk_name} 25]")
+                } else {
+                    format!("[{sk_name} {cur}/25]")
+                };
+                choices.insert(
+                    0,
+                    DialogueChoice {
+                        dial_id: 0,
+                        info_idx: None,
+                        info_form_id: None,
+                        prompt: format!("{tag} {text}"),
+                        skill_check: Some(DialogueSkillCheck {
+                            av_index: av,
+                            required: 25,
+                            current: cur,
+                            passed,
+                        }),
+                        is_goodbye: false,
+                        is_barter_shortcut: false,
+                        guided_action: GuidedDialogueAction::RecruitTownsfolk(kind),
+                    },
+                );
+            };
+            if spk_low.contains("easy pete") && !rpg.recruited_easy_pete {
+                push_recruit(
+                    &mut choices,
+                    TownRecruitKind::EasyPete,
+                    Skill::Explosives.av_index(),
+                    rpg.skill(Skill::Explosives),
+                    "We need your dynamite to stop the Powder Gangers.",
+                );
+            } else if spk_low.contains("chet") && !rpg.recruited_chet {
+                push_recruit(
+                    &mut choices,
+                    TownRecruitKind::Chet,
+                    Skill::Barter.av_index(),
+                    rpg.skill(Skill::Barter),
+                    "Supply the town with armor and ammo for the gunfight.",
+                );
+            } else if spk_low.contains("doc mitchell") && !rpg.recruited_doc_mitchell {
+                push_recruit(
+                    &mut choices,
+                    TownRecruitKind::DocMitchell,
+                    Skill::Medicine.av_index(),
+                    rpg.skill(Skill::Medicine),
+                    "Can you spare medical supplies for the defense of Goodsprings?",
+                );
+            } else if spk_low.contains("trudy") && !rpg.recruited_trudy {
+                push_recruit(
+                    &mut choices,
+                    TownRecruitKind::Trudy,
+                    Skill::Speech.av_index(),
+                    rpg.skill(Skill::Speech),
+                    "Help us rally Goodsprings against Joe Cobb!",
+                );
+            }
         }
 
         // If this NPC is a merchant (`AIDT` barter services) and no choice triggers `ShowBarterMenu`,
@@ -2565,9 +3268,88 @@ impl DialogueSession {
     }
 }
 
+/// Live Fallout Stealth / Sneak detection status displayed above the crosshair while crouching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StealthState {
+    #[default]
+    Standing,
+    Hidden,
+    Caution,
+    Danger,
+}
+
+/// Compute live Fallout Stealth state (`[HIDDEN]` / `[CAUTION]` / `[DANGER]`) from crouch stance,
+/// `Sneak` skill (`0..=100`), distance to living hostiles, hostile facing direction, and LOS raycasts.
+pub fn compute_stealth_state(
+    crouching: bool,
+    player_pos: Vec3,
+    player_eye: Vec3,
+    sneak_skill: u8,
+    actors: &[ActorInstance],
+    runtimes: &[ActorRuntime],
+    collider: &SpatialCollider,
+) -> StealthState {
+    if !crouching {
+        return StealthState::Standing;
+    }
+    let sneak_factor = (1.0 - (sneak_skill.min(100) as f32) * 0.0062).clamp(0.32, 1.0);
+    let mut best = StealthState::Hidden;
+
+    for (actor, rt) in actors.iter().zip(runtimes.iter()) {
+        if !rt.is_alive_active() {
+            continue;
+        }
+        let is_threat = rt.hostile
+            || actor.faction == FactionGroup::PowderGangers
+            || actor.faction == FactionGroup::Wildlife;
+        if !is_threat {
+            continue;
+        }
+        let to_player = player_pos.sub(rt.pos);
+        let dist = to_player.length();
+        if dist > 1400.0 {
+            continue;
+        }
+        let actor_eye = Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (actor.local_height * 0.82).max(40.0));
+        let eye_delta = player_eye.sub(actor_eye);
+        let eye_dist = eye_delta.length().max(1.0);
+        let dir = eye_delta.scale(1.0 / eye_dist);
+        let has_los = collider
+            .raycast_distance(actor_eye, dir, (eye_dist - 24.0).max(1.0))
+            .map(|hit_d| hit_d >= eye_dist - 26.0)
+            .unwrap_or(true);
+
+        let fwd = Vec3::new(rt.yaw_rad.sin(), rt.yaw_rad.cos(), 0.0);
+        let horiz = Vec3::new(to_player.x, to_player.y, 0.0).normalize_or_z();
+        let facing_dot = fwd.dot(horiz);
+        let facing_mult = if facing_dot > 0.35 {
+            1.28
+        } else if facing_dot > -0.2 {
+            0.85
+        } else {
+            0.52
+        };
+
+        let los_mult = if has_los { 1.0 } else { 0.25 };
+        let danger_dist = 320.0 * sneak_factor * facing_mult * los_mult;
+        let caution_dist = 780.0 * sneak_factor * facing_mult * los_mult;
+
+        if has_los && (dist <= danger_dist || (rt.state == ActorAiState::Attack && dist <= caution_dist)) {
+            return StealthState::Danger;
+        }
+        if dist <= caution_dist || (rt.state == ActorAiState::Chase && dist <= caution_dist * 1.25) {
+            best = StealthState::Caution;
+        }
+    }
+
+    best
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorAiState {
+    Inactive,
     Idle,
+    Follow,
     Chase,
     Attack,
     Dead,
@@ -2580,12 +3362,14 @@ pub struct ActorRuntime {
     pub hp: f32,
     pub max_hp: f32,
     pub hostile: bool,
+    pub following_player: bool,
     pub state: ActorAiState,
     pub pos: Vec3,
     pub home_pos: Vec3,
     pub yaw_rad: f32,
     pub death_pitch: f32,
     pub attack_cooldown: f32,
+    pub strafe_dir: f32,
     pub hurt_flash: f32,
     pub world_aabb: Aabb,
     pub kf_animated: bool,
@@ -2598,29 +3382,56 @@ pub struct ActorRenderPose {
     pub yaw_rad: f32,
     pub death_pitch: f32,
     pub alive: bool,
+    pub visible: bool,
     pub world_aabb: Aabb,
     pub kf_animated: bool,
 }
 
 impl ActorRuntime {
+    pub fn is_alive_active(&self) -> bool {
+        !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
+    }
+
     pub fn from_scene_actors(actors: &[ActorInstance], rpg: &RpgState) -> Vec<Self> {
         actors
             .iter()
-            .map(|a| {
+            .enumerate()
+            .map(|(idx, a)| {
                 let is_dead = rpg.dead_actors.contains(&a.form_id);
-                // Extract yaw from actor's initial rotation matrix (+Y forward -> rotated XY)
                 let fwd = a.transform.rotation.mul_vec3(Vec3::Y);
                 let yaw_rad = fwd.x.atan2(fwd.y);
+                let active_role = match a.raid_role {
+                    ActorRaidRole::Normal => true,
+                    ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => {
+                        rpg.gunfight_started && !rpg.gunfight_victory
+                    }
+                    ActorRaidRole::CompanionFollower => {
+                        rpg.sunny_following && !rpg.gunfight_started
+                    }
+                };
+                let state = if is_dead {
+                    ActorAiState::Dead
+                } else if !active_role {
+                    ActorAiState::Inactive
+                } else if a.raid_role == ActorRaidRole::CompanionFollower {
+                    ActorAiState::Follow
+                } else {
+                    ActorAiState::Idle
+                };
+                let hostile = if is_dead || !active_role {
+                    false
+                } else if a.raid_role == ActorRaidRole::RaidAttacker {
+                    true
+                } else {
+                    a.hostile_by_default
+                };
                 Self {
                     form_id: a.form_id,
                     hp: if is_dead { 0.0 } else { a.max_hp },
                     max_hp: a.max_hp,
-                    hostile: a.hostile_by_default && !is_dead,
-                    state: if is_dead {
-                        ActorAiState::Dead
-                    } else {
-                        ActorAiState::Idle
-                    },
+                    hostile,
+                    following_player: a.raid_role == ActorRaidRole::CompanionFollower && active_role,
+                    state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
                     yaw_rad,
@@ -2629,7 +3440,8 @@ impl ActorRuntime {
                     } else {
                         0.0
                     },
-                    attack_cooldown: 0.4,
+                    attack_cooldown: 0.35 + ((idx % 5) as f32) * 0.22,
+                    strafe_dir: if idx % 2 == 0 { 1.0 } else { -1.0 },
                     hurt_flash: 0.0,
                     world_aabb: a.aabb,
                     kf_animated: false,
@@ -2644,9 +3456,14 @@ impl ActorRuntime {
             yaw_rad: self.yaw_rad,
             death_pitch: self.death_pitch,
             alive: self.state != ActorAiState::Dead,
+            visible: self.state != ActorAiState::Inactive,
             world_aabb: self.world_aabb,
             kf_animated: self.kf_animated,
         }
+    }
+
+    pub fn update_aabb_public(&mut self, actor: &ActorInstance) {
+        self.update_aabb(actor);
     }
 
     fn update_aabb(&mut self, actor: &ActorInstance) {
@@ -2675,13 +3492,79 @@ impl ActorRuntime {
     }
 }
 
+/// Live 3D gunfire tracer event emitted by ranged NPCs (Powder Gangers & Goodsprings defenders).
+#[derive(Clone, Copy, Debug)]
+pub struct TracerEvent {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub color: [f32; 3],
+    pub shooter_idx: usize,
+    pub hit_player: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CombatTickEvents {
     pub player_damage_taken: f32,
     pub attacker_name: Option<String>,
+    pub tracers: Vec<TracerEvent>,
+    pub npc_kills: Vec<(usize, u32, String)>,
 }
 
-/// Advance all scene actors' AI (`Idle` / `Chase` / `Attack` / `Dead`) for one frame.
+/// Synchronize scripted companion & *Ghost Town Gunfight* raid actors with current `RpgState`.
+pub fn sync_scripted_actors(
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &RpgState,
+) {
+    for (actor, rt) in actors.iter().zip(runtimes.iter_mut()) {
+        if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&actor.form_id) {
+            continue;
+        }
+        match actor.raid_role {
+            ActorRaidRole::Normal => {}
+            ActorRaidRole::RaidAttacker => {
+                if rpg.gunfight_started && !rpg.gunfight_victory {
+                    if rt.state == ActorAiState::Inactive {
+                        rt.state = ActorAiState::Idle;
+                        rt.hostile = true;
+                        rt.update_aabb(actor);
+                    }
+                } else {
+                    rt.state = ActorAiState::Inactive;
+                    rt.hostile = false;
+                }
+            }
+            ActorRaidRole::RaidDefender => {
+                let show_def = rpg.gunfight_started && !rpg.gunfight_victory;
+                if show_def {
+                    if rt.state == ActorAiState::Inactive {
+                        rt.state = ActorAiState::Idle;
+                        rt.hostile = false;
+                        rt.update_aabb(actor);
+                    }
+                } else {
+                    rt.state = ActorAiState::Inactive;
+                }
+            }
+            ActorRaidRole::CompanionFollower => {
+                if rpg.sunny_following && !rpg.gunfight_started {
+                    if rt.state == ActorAiState::Inactive {
+                        rt.state = ActorAiState::Follow;
+                        rt.following_player = true;
+                        rt.hostile = false;
+                        rt.update_aabb(actor);
+                    }
+                } else {
+                    rt.state = ActorAiState::Inactive;
+                    rt.following_player = false;
+                }
+            }
+        }
+    }
+}
+
+/// Advance all scene actors' AI (`Inactive` / `Idle` / `Follow` / `Chase` / `Attack` / `Dead`) for one frame.
+/// Supports Companion Follow AI, Faction Allies vs Powder Gangers, and Ranged Gunfire with 3D tracers & LOS!
 pub fn step_actors_ai(
     dt: f32,
     player_foot_pos: Vec3,
@@ -2693,11 +3576,34 @@ pub fn step_actors_ai(
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = CombatTickEvents::default();
 
-    const AGGRO_RANGE: f32 = 900.0;
-    const ATTACK_RANGE: f32 = 125.0;
+    const MELEE_AGGRO_RANGE: f32 = 900.0;
+    const MELEE_ATTACK_RANGE: f32 = 125.0;
+    const RANGED_ENGAGE_RANGE: f32 = 1350.0;
+    const RANGED_MIN_DIST: f32 = 340.0;
+    const RANGED_MAX_DIST: f32 = 920.0;
     const CHASE_SPEED: f32 = 175.0;
+    const FOLLOW_SPACING: f32 = 185.0;
 
-    for (actor, rt) in actors.iter().zip(runtimes.iter_mut()) {
+    let snap: Vec<(Vec3, f32, FactionGroup, bool, bool)> = actors
+        .iter()
+        .zip(runtimes.iter())
+        .map(|(a, r)| {
+            (
+                r.pos,
+                a.local_height,
+                a.faction,
+                r.is_alive_active(),
+                r.hostile,
+            )
+        })
+        .collect();
+
+    let mut actor_damage_queue: Vec<(usize, f32)> = Vec::new();
+
+    for i in 0..actors.len().min(runtimes.len()) {
+        let actor = &actors[i];
+        let rt = &mut runtimes[i];
+
         if rt.hurt_flash > 0.0 {
             rt.hurt_flash = (rt.hurt_flash - dt * 3.0).max(0.0);
         }
@@ -2705,6 +3611,9 @@ pub fn step_actors_ai(
             rt.attack_cooldown = (rt.attack_cooldown - dt).max(0.0);
         }
 
+        if rt.state == ActorAiState::Inactive {
+            continue;
+        }
         if rt.state == ActorAiState::Dead {
             if rt.death_pitch < std::f32::consts::FRAC_PI_2 {
                 rt.death_pitch = (rt.death_pitch + dt * 4.5).min(std::f32::consts::FRAC_PI_2);
@@ -2713,49 +3622,246 @@ pub fn step_actors_ai(
             continue;
         }
 
-        if !rt.hostile {
-            continue;
+        #[derive(Clone, Copy)]
+        enum AiTarget {
+            Player(Vec3),
+            Actor(usize, Vec3, f32),
         }
 
-        let to_player = player_foot_pos.sub(rt.pos);
-        let horiz_dist = (to_player.x * to_player.x + to_player.y * to_player.y).sqrt();
-        let total_dist = to_player.length();
+        let engage_range = if actor.has_ranged_weapon {
+            RANGED_ENGAGE_RANGE
+        } else {
+            MELEE_AGGRO_RANGE
+        };
 
-        if total_dist > AGGRO_RANGE * 1.5 {
-            rt.state = ActorAiState::Idle;
-            continue;
+        let mut chosen_target: Option<(f32, AiTarget)> = None;
+
+        if rt.hostile {
+            let d = player_foot_pos.sub(rt.pos).length();
+            if d <= engage_range * 1.4 {
+                chosen_target = Some((d, AiTarget::Player(player_foot_pos)));
+            }
         }
 
-        if total_dist <= AGGRO_RANGE || rt.state != ActorAiState::Idle {
-            if horiz_dist > 1e-3 {
-                rt.yaw_rad = to_player.x.atan2(to_player.y);
+        let can_fight_factions = rt.hostile
+            || actor.faction == FactionGroup::PlayerAllies
+            || actor.raid_role == ActorRaidRole::RaidDefender
+            || rt.following_player;
+        if can_fight_factions && actor.faction != FactionGroup::Neutral {
+            for (j, &(other_pos, other_h, other_fac, other_alive, other_hostile)) in
+                snap.iter().enumerate()
+            {
+                if j == i || !other_alive {
+                    continue;
+                }
+                if !actor.faction.is_enemy_of(other_fac) {
+                    continue;
+                }
+                if actor.faction == FactionGroup::PlayerAllies && !other_hostile {
+                    continue;
+                }
+                let d = other_pos.sub(rt.pos).length();
+                if d <= engage_range && chosen_target.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    chosen_target = Some((d, AiTarget::Actor(j, other_pos, other_h)));
+                }
+            }
+        }
+
+        let Some((target_dist, target)) = chosen_target else {
+            if rt.following_player {
+                let to_p = player_foot_pos.sub(rt.pos);
+                let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
+                if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
+                    rt.state = ActorAiState::Follow;
+                    rt.yaw_rad = to_p.x.atan2(to_p.y);
+                    let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
+                    if step > 1e-3 && hdist > 1e-3 {
+                        let nx = to_p.x / hdist;
+                        let ny = to_p.y / hdist;
+                        let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
+                        let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                        let gz = collider
+                            .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
+                            .map(|(z, _)| z)
+                            .or_else(|| collider.terrain().sample(res.x, res.y))
+                            .unwrap_or(rt.pos.z);
+                        rt.pos = Vec3::new(res.x, res.y, gz);
+                        rt.update_aabb(actor);
+                    }
+                } else {
+                    rt.state = ActorAiState::Idle;
+                }
+            } else if rt.state != ActorAiState::Idle {
+                rt.state = ActorAiState::Idle;
+            }
+            continue;
+        };
+
+        let (target_pos, target_eye_z) = match target {
+            AiTarget::Player(p) => (p, p.z + 96.0),
+            AiTarget::Actor(_, p, h) => (p, p.z + (h * 0.65).max(40.0)),
+        };
+        let to_target = target_pos.sub(rt.pos);
+        let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
+
+        if horiz_dist > 1e-3 {
+            rt.yaw_rad = to_target.x.atan2(to_target.y);
+        }
+
+        if actor.has_ranged_weapon && !actor.is_creature {
+            let muzzle = Vec3::new(
+                rt.pos.x + rt.yaw_rad.sin() * 24.0,
+                rt.pos.y + rt.yaw_rad.cos() * 24.0,
+                rt.pos.z + (actor.local_height * 0.76).max(80.0),
+            );
+            let aim_pt = Vec3::new(target_pos.x, target_pos.y, target_eye_z);
+            let shot_vec = aim_pt.sub(muzzle);
+            let shot_dist = shot_vec.length().max(1.0);
+            let shot_dir = shot_vec.scale(1.0 / shot_dist);
+            let has_los = collider
+                .raycast_distance(muzzle, shot_dir, (shot_dist - 24.0).max(1.0))
+                .map(|wd| wd >= shot_dist - 28.0)
+                .unwrap_or(true);
+
+            let mut move_dir = Vec3::ZERO;
+            if horiz_dist > RANGED_MAX_DIST || !has_los {
+                if horiz_dist > 1e-3 {
+                    move_dir = Vec3::new(to_target.x / horiz_dist, to_target.y / horiz_dist, 0.0);
+                }
+                rt.state = ActorAiState::Chase;
+            } else if horiz_dist < RANGED_MIN_DIST {
+                if horiz_dist > 1e-3 {
+                    move_dir = Vec3::new(-to_target.x / horiz_dist, -to_target.y / horiz_dist, 0.0);
+                }
+                rt.state = ActorAiState::Attack;
+            } else {
+                if horiz_dist > 1e-3 {
+                    let rx = to_target.y / horiz_dist;
+                    let ry = -to_target.x / horiz_dist;
+                    move_dir = Vec3::new(rx * rt.strafe_dir * 0.45, ry * rt.strafe_dir * 0.45, 0.0);
+                }
+                rt.state = ActorAiState::Attack;
             }
 
-            if horiz_dist <= ATTACK_RANGE && to_player.z.abs() < 120.0 {
+            let spd = if rt.state == ActorAiState::Chase {
+                CHASE_SPEED * 0.92
+            } else {
+                CHASE_SPEED * 0.42
+            };
+            let mlen = move_dir.length();
+            if mlen > 1e-3 {
+                let step = spd * dt;
+                let nxt = Vec3::new(
+                    rt.pos.x + (move_dir.x / mlen) * step,
+                    rt.pos.y + (move_dir.y / mlen) * step,
+                    rt.pos.z,
+                );
+                let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                let gz = collider
+                    .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
+                    .map(|(z, _)| z)
+                    .or_else(|| collider.terrain().sample(res.x, res.y))
+                    .unwrap_or(rt.pos.z);
+                rt.pos = Vec3::new(res.x, res.y, gz);
+                rt.update_aabb(actor);
+            }
+
+            if has_los && target_dist <= RANGED_ENGAGE_RANGE && rt.attack_cooldown <= 0.0 {
+                rt.state = ActorAiState::Attack;
+                rt.strafe_dir = -rt.strafe_dir;
+                let is_ally = actor.faction == FactionGroup::PlayerAllies;
+                let tracer_color = if is_ally {
+                    [1.0, 0.88, 0.38]
+                } else {
+                    [1.0, 0.36, 0.16]
+                };
+                match target {
+                    AiTarget::Player(_) => {
+                        let raw_dmg = if actor.name.to_ascii_lowercase().contains("joe cobb") {
+                            11.0
+                        } else {
+                            8.0
+                        };
+                        let dmg = compute_damage(raw_dmg, player_dt, false);
+                        events.player_damage_taken += dmg;
+                        events.attacker_name = Some(actor.name.clone());
+                        events.tracers.push(TracerEvent {
+                            start: muzzle,
+                            end: aim_pt,
+                            color: tracer_color,
+                            shooter_idx: i,
+                            hit_player: true,
+                        });
+                    }
+                    AiTarget::Actor(tgt_idx, _, _) => {
+                        let dmg = if is_ally { 16.0 } else { 7.0 };
+                        actor_damage_queue.push((tgt_idx, dmg));
+                        events.tracers.push(TracerEvent {
+                            start: muzzle,
+                            end: aim_pt,
+                            color: tracer_color,
+                            shooter_idx: i,
+                            hit_player: false,
+                        });
+                    }
+                }
+                rt.attack_cooldown = 1.15 + ((actor.phase.sin().abs()) * 0.55);
+            }
+        } else {
+            if horiz_dist <= MELEE_ATTACK_RANGE && to_target.z.abs() < 120.0 {
                 rt.state = ActorAiState::Attack;
                 if rt.attack_cooldown <= 0.0 {
-                    let dmg = compute_damage(actor.attack_damage, player_dt, false);
-                    events.player_damage_taken += dmg;
-                    events.attacker_name = Some(actor.name.clone());
+                    match target {
+                        AiTarget::Player(_) => {
+                            let dmg = compute_damage(actor.attack_damage, player_dt, false);
+                            events.player_damage_taken += dmg;
+                            events.attacker_name = Some(actor.name.clone());
+                        }
+                        AiTarget::Actor(tgt_idx, _, _) => {
+                            actor_damage_queue.push((tgt_idx, actor.attack_damage.max(10.0)));
+                        }
+                    }
                     rt.attack_cooldown = 1.25;
                 }
             } else {
                 rt.state = ActorAiState::Chase;
-                let step = (CHASE_SPEED * dt).min((horiz_dist - ATTACK_RANGE * 0.75).max(0.0));
+                let step =
+                    (CHASE_SPEED * dt).min((horiz_dist - MELEE_ATTACK_RANGE * 0.75).max(0.0));
                 if step > 1e-3 && horiz_dist > 1e-3 {
-                    let nx = to_player.x / horiz_dist;
-                    let ny = to_player.y / horiz_dist;
-                    let target = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
-                    let resolved = collider.resolve_capsule_horizontal(target, 24.0, 90.0, 28.0);
+                    let nx = to_target.x / horiz_dist;
+                    let ny = to_target.y / horiz_dist;
+                    let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
+                    let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
                     let gz = collider
-                        .ground_height_below(resolved.x, resolved.y, rt.pos.z + 48.0, 240.0)
+                        .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
                         .map(|(z, _)| z)
-                        .or_else(|| collider.terrain().sample(resolved.x, resolved.y))
+                        .or_else(|| collider.terrain().sample(res.x, res.y))
                         .unwrap_or(rt.pos.z);
-                    rt.pos = Vec3::new(resolved.x, resolved.y, gz);
+                    rt.pos = Vec3::new(res.x, res.y, gz);
                     rt.update_aabb(actor);
                 }
             }
+        }
+    }
+
+    for (tgt_idx, raw_dmg) in actor_damage_queue {
+        if tgt_idx >= actors.len() || tgt_idx >= runtimes.len() {
+            continue;
+        }
+        let tgt_actor = &actors[tgt_idx];
+        let tgt_rt = &mut runtimes[tgt_idx];
+        if !tgt_rt.is_alive_active() {
+            continue;
+        }
+        let dmg = compute_damage(raw_dmg, tgt_actor.dt, false);
+        tgt_rt.hp = (tgt_rt.hp - dmg).max(0.0);
+        tgt_rt.hurt_flash = 1.0;
+        if tgt_rt.hp <= 0.0 {
+            tgt_rt.state = ActorAiState::Dead;
+            tgt_rt.hostile = false;
+            events
+                .npc_kills
+                .push((tgt_idx, tgt_actor.form_id, tgt_actor.name.clone()));
         }
     }
 
@@ -2768,10 +3874,26 @@ pub struct ShotHit {
     pub actor_name: String,
     pub damage: f32,
     pub headshot: bool,
+    pub sneak_crit: bool,
+    pub hit_point: Vec3,
     pub killed: bool,
     pub xp_awarded: u32,
     pub level_up_toast: Option<String>,
     pub quest_toast: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ShotOutcome {
+    Actor(ShotHit),
+    Bottle {
+        bottle_ref_id: u32,
+        hit_point: Vec3,
+        toast: String,
+        all_shattered: bool,
+    },
+    Miss {
+        end_point: Vec3,
+    },
 }
 
 /// Perform a hitscan weapon shot (or melee strike) from `origin` along unit `dir`.
@@ -2786,33 +3908,85 @@ pub fn fire_hitscan_shot(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> Option<ShotHit> {
+    match fire_hitscan_shot_ex(origin, dir, base_dmg, max_range, false, scene, runtimes, rpg) {
+        ShotOutcome::Actor(hit) => Some(hit),
+        _ => None,
+    }
+}
+
+/// Extended hitscan shot supporting 2× Sneak Attack Criticals and shootable target bottles!
+#[allow(clippy::too_many_arguments)]
+pub fn fire_hitscan_shot_ex(
+    origin: Vec3,
+    dir: Vec3,
+    base_dmg: f32,
+    max_range: f32,
+    sneak_crit: bool,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> ShotOutcome {
     let wall_dist = scene
         .collider
         .raycast_distance(origin, dir, max_range)
         .unwrap_or(max_range);
 
-    let mut best_hit: Option<(usize, f32)> = None;
+    let mut best_actor: Option<(usize, f32)> = None;
     for (idx, rt) in runtimes.iter().enumerate() {
-        if rt.state == ActorAiState::Dead {
+        if !rt.is_alive_active() {
             continue;
         }
         if let Some(t) = rt.world_aabb.expanded(4.0).intersects_ray(origin, dir, wall_dist) {
-            if best_hit.map(|(_, bt)| t < bt).unwrap_or(true) {
-                best_hit = Some((idx, t));
+            if best_actor.map(|(_, bt)| t < bt).unwrap_or(true) {
+                best_actor = Some((idx, t));
             }
         }
     }
 
-    let (actor_idx, hit_t) = best_hit?;
+    let mut best_bottle: Option<(usize, f32)> = None;
+    for (idx, b) in scene.target_bottles.iter().enumerate() {
+        if rpg.broken_bottles.contains(&b.form_id) {
+            continue;
+        }
+        if let Some(t) = b.aabb.expanded(6.0).intersects_ray(origin, dir, wall_dist) {
+            if best_bottle.map(|(_, bt)| t < bt).unwrap_or(true) {
+                best_bottle = Some((idx, t));
+            }
+        }
+    }
+
+    if let Some((bidx, bt)) = best_bottle {
+        if best_actor.map(|(_, at)| bt < at).unwrap_or(true) {
+            let bottle = &scene.target_bottles[bidx];
+            let hit_point = origin.add(dir.scale(bt));
+            let toast = rpg
+                .on_bottle_shattered(bottle.form_id)
+                .unwrap_or_else(|| "Bottle Shattered!".to_string());
+            let all_shattered = rpg.bottles_shot >= 3;
+            return ShotOutcome::Bottle {
+                bottle_ref_id: bottle.form_id,
+                hit_point,
+                toast,
+                all_shattered,
+            };
+        }
+    }
+
+    let Some((actor_idx, hit_t)) = best_actor else {
+        return ShotOutcome::Miss {
+            end_point: origin.add(dir.scale(wall_dist.min(1800.0))),
+        };
+    };
     let actor = &scene.actors[actor_idx];
     let rt = &mut runtimes[actor_idx];
 
-    let hit_pt = origin.add(dir.scale(hit_t));
+    let hit_point = origin.add(dir.scale(hit_t));
     let aabb_h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(16.0);
     let head_z_thresh = rt.world_aabb.max.z - aabb_h * 0.28;
-    let headshot = hit_pt.z >= head_z_thresh;
+    let headshot = hit_point.z >= head_z_thresh;
 
-    let dmg = compute_damage(base_dmg, actor.dt, headshot);
+    let base_out = compute_damage(base_dmg, actor.dt, headshot);
+    let dmg = if sneak_crit { base_out * 2.0 } else { base_out };
     rt.hp = (rt.hp - dmg).max(0.0);
     rt.hostile = true;
     rt.hurt_flash = 1.0;
@@ -2832,11 +4006,13 @@ pub fn fire_hitscan_shot(
         quest_toast = rpg.on_actor_killed(&actor.name);
     }
 
-    Some(ShotHit {
+    ShotOutcome::Actor(ShotHit {
         actor_idx,
         actor_name: actor.name.clone(),
         damage: dmg,
         headshot,
+        sneak_crit,
+        hit_point,
         killed,
         xp_awarded,
         level_up_toast,
@@ -3152,5 +4328,196 @@ mod tests {
         assert!((cam.cam_yaw_deg - 90.0).abs() < 2.0);
         // Humanoid local -X points toward (-cos(yaw), sin(yaw)); for (-1, 0), yaw = 0.0
         assert!(cam.npc_yaw_rad.abs() < 1e-3);
+    }
+
+    #[test]
+    fn stealth_states_sneak_crit_ranged_allies_and_ghost_town_gunfight_chain() {
+        use crate::scene::{CameraSpawn, SceneStats};
+
+        let make_actor = |fid: u32, name: &str, pos: Vec3, faction: FactionGroup, hostile: bool| {
+            ActorInstance {
+                form_id: fid,
+                base_id: fid,
+                race_id: None,
+                name: name.into(),
+                edid: name.into(),
+                is_creature: false,
+                is_female: false,
+                services: 0,
+                max_hp: 80.0,
+                attack_damage: 10.0,
+                dt: 0.0,
+                hostile_by_default: hostile,
+                faction,
+                has_ranged_weapon: true,
+                raid_role: ActorRaidRole::Normal,
+                loot_items: Vec::new(),
+                transform: Transform {
+                    translation: pos,
+                    rotation: Mat3::IDENTITY,
+                    scale: 1.0,
+                },
+                local_aabb: Aabb {
+                    min: Vec3::new(-20.0, -20.0, 0.0),
+                    max: Vec3::new(20.0, 20.0, 120.0),
+                },
+                local_height: 120.0,
+                aabb: Aabb {
+                    min: pos.add(Vec3::new(-20.0, -20.0, 0.0)),
+                    max: pos.add(Vec3::new(20.0, 20.0, 120.0)),
+                },
+                triangle_count: 0,
+                phase: 0.0,
+                batches: Vec::new(),
+                skin_rig: None,
+            }
+        };
+
+        let collider = SpatialCollider::default();
+        let actors = vec![
+            make_actor(1, "Joe Cobb", Vec3::new(0.0, 700.0, 0.0), FactionGroup::PowderGangers, true),
+            make_actor(2, "Sunny Smiles", Vec3::new(40.0, 120.0, 0.0), FactionGroup::PlayerAllies, false),
+        ];
+        let rpg0 = RpgState::default();
+        let mut runtimes = ActorRuntime::from_scene_actors(&actors, &rpg0);
+
+        // Standing -> Standing
+        assert_eq!(
+            compute_stealth_state(false, Vec3::ZERO, Vec3::new(0.0, 0.0, 96.0), 50, &actors, &runtimes, &collider),
+            StealthState::Standing
+        );
+        // Crouching far behind Joe Cobb with high Sneak -> Hidden
+        runtimes[0].yaw_rad = 0.0; // facing +Y away from player at (0,0)
+        assert_eq!(
+            compute_stealth_state(true, Vec3::ZERO, Vec3::new(0.0, 0.0, 64.0), 80, &actors, &runtimes, &collider),
+            StealthState::Hidden
+        );
+        // Crouching right in front of Joe Cobb facing us -> Danger
+        runtimes[0].yaw_rad = std::f32::consts::PI; // facing -Y toward player
+        assert_eq!(
+            compute_stealth_state(true, Vec3::new(0.0, 560.0, 0.0), Vec3::new(0.0, 560.0, 64.0), 15, &actors, &runtimes, &collider),
+            StealthState::Danger
+        );
+
+        // Ranged Gunfire AI: Sunny Smiles (PlayerAllies) actively shoots hostile Joe Cobb (PowderGangers)!
+        runtimes[1].attack_cooldown = 0.0;
+        let ev = step_actors_ai(0.03, Vec3::new(0.0, -500.0, 0.0), 0.0, &actors, &mut runtimes, &collider);
+        assert!(
+            ev.tracers.iter().any(|t| t.shooter_idx == 1 && !t.hit_player),
+            "Sunny Smiles ally should emit ranged tracer against Joe Cobb"
+        );
+        assert!(runtimes[0].hp < 80.0, "Joe Cobb should take damage from allied gunfire");
+
+        // 2x Sneak Attack Critical doubles hitscan damage cleanly
+        let scene = Scene {
+            name: "GS".into(),
+            display_name: "GS".into(),
+            cell_form_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.5; 3],
+            fog_color: [0.5; 3],
+            fog_near: 1000.0,
+            fog_far: 5000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: actors.clone(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            target_bottles: Vec::new(),
+            water: None,
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let out = fire_hitscan_shot_ex(
+            Vec3::new(0.0, 0.0, 60.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            20.0,
+            2000.0,
+            true,
+            &scene,
+            &mut rts,
+            &mut rpg,
+        );
+        match out {
+            ShotOutcome::Actor(hit) => {
+                assert!(hit.sneak_crit);
+                assert!((hit.damage - 40.0).abs() < 1e-3);
+            }
+            other => panic!("expected Actor hit, got {other:?}"),
+        }
+
+        // Full Ghost Town Gunfight quest chain 50 -> 60 -> 70 -> 80!
+        use std::path::PathBuf;
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut q = RpgState::default();
+        q.guided_stage = GUIDED_STAGE_MEET_RINGO;
+        let _ = q.start_ghost_town_recruitment(&esm);
+        assert_eq!(q.guided_stage, GUIDED_STAGE_RECRUIT_TOWN);
+
+        // Skill check enforcement before & after raising Explosives/Speech >= 25
+        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::EasyPete).is_err());
+        q.skill_points_spent[Skill::Explosives.index()] = 20;
+        q.skill_points_spent[Skill::Speech.index()] = 20;
+        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::EasyPete).is_ok());
+        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::Trudy).is_ok());
+        assert_eq!(q.recruited_ally_count(), 2);
+
+        let _ = q.begin_ghost_town_gunfight(&esm);
+        assert_eq!(q.guided_stage, GUIDED_STAGE_GUNFIGHT);
+        assert!(q.gunfight_started);
+
+        let caps0 = q.caps;
+        assert!(q.on_actor_killed("Powder Ganger").is_none());
+        assert!(q.on_actor_killed("Powder Ganger").is_none());
+        assert!(q.on_actor_killed("Powder Ganger").is_none());
+        let win = q.on_actor_killed("Joe Cobb");
+        assert!(win.is_some());
+        assert_eq!(q.guided_stage, GUIDED_STAGE_CH1_COMPLETE);
+        assert!(q.gunfight_victory);
+        assert_eq!(q.caps, caps0 + 150);
     }
 }

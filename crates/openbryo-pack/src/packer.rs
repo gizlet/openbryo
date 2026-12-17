@@ -31,6 +31,9 @@ pub const DEFAULT_PACK_CELLS: &[&str] = &[
     "GSDocMitchellHouse",
     "GSProspectorSaloonInterior",
     "GSGeneralStore",
+    "GSGasStation",
+    "GSSchoolHouse",
+    "GSShackVictorInt",
     "Goodsprings",
     "GoodspringsSource",
 ];
@@ -229,9 +232,31 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let cells_secs = t_cells.elapsed().as_secs_f64();
 
     // 3. Collect and bake starter + scene weapon viewmodel meshes into `meshes.obmsh`.
-    for starter_edid in ["WeapNV9mmPistol", "Weap10mmPistol", "WeapNVVarmintRifle"] {
+    for starter_edid in [
+        "WeapNV9mmPistol",
+        "Weap10mmPistol",
+        "WeapNVVarmintRifle",
+        "WeapNVDynamite",
+        "WeapNVCowboyRepeater",
+        "WeapNVSingleShotgun",
+    ] {
         if let Some(w) = esm.find_weapon_by_edid(starter_edid) {
             needed_weapon_ids.insert(w.form_id);
+        }
+    }
+    // Ensure key Chapter 1 speakers (including Ringo, Joe Cobb, Trudy, Sunny, Easy Pete, Chet, Doc Mitchell)
+    // are always included in `voices.obvox`.
+    for npc_edid in [
+        "DocMitchell",
+        "GSSunnySmiles",
+        "GSTrudy",
+        "GSEasyPete",
+        "GSChet",
+        "GSRingo",
+        "GSJoeCobb",
+    ] {
+        if let Some(npc) = esm.find_npc_by_edid(npc_edid) {
+            packed_speakers.insert((npc.form_id, false));
         }
     }
     let mut packed_meshes: Vec<PackedMesh> = Vec::new();
@@ -461,6 +486,17 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 "sound\\fx\\npc\\human\\using\\stimpak\\npc_human_using_stimpak.wav",
                 "sound\\fx\\obj\\obj_radioknobturn_on.wav",
                 "sound\\fx\\obj\\obj_radioknobturn_off.wav",
+                // Phase B SFX: Dynamite explosion & throw, bottle glass shatter, ROBCO terminal hacking, rifle fire:
+                "sound\\fx\\fx\\explosion\\grenade\\frag\\high\\fx_explosion_grenade_frag_high_01.wav",
+                "sound\\fx\\wpn\\dynamite\\wpn_dynamite_throw.wav",
+                "sound\\fx\\wpn\\dynamite\\wpn_dynam_fuse.wav",
+                "sound\\fx\\fx\\bullet\\impact\\glass\\fx_bullet_impact_glass_01.wav",
+                "sound\\fx\\ui\\hacking\\ui_hacking_passgood.wav",
+                "sound\\fx\\ui\\hacking\\ui_hacking_passbad.wav",
+                "sound\\fx\\ui\\hacking\\char\\enter\\ui_hacking_charenter_01.wav",
+                "sound\\fx\\ui\\hacking\\char\\single\\ui_hacking_charsingle_01.wav",
+                "sound\\fx\\obj\\obj_computerterminal_forward.wav",
+                "sound\\fx\\wpn\\riflevarmint\\fire_2d\\wpn_varmintriflefire2d_01.wav",
             ] {
                 add_sound_path(&vfs, sfx_spec, &mut needed_sfx);
             }
@@ -658,6 +694,13 @@ fn collect_scene_assets(
             weapon_ids.insert(it.base_id);
         }
         for b in &it.batches {
+            if let Some(p) = &b.texture_path {
+                textures.insert(normalize_vfs_path(p));
+            }
+        }
+    }
+    for tb in &scene.target_bottles {
+        for b in &tb.batches {
             if let Some(p) = &b.texture_path {
                 textures.insert(normalize_vfs_path(p));
             }
@@ -952,6 +995,7 @@ fn pack_scene_voices(
                 || quest_edid_low.starts_with("vfreeformg")
                 || quest_edid_low.starts_with("vgs")
                 || quest_edid_low.starts_with("gs")
+                || quest_edid_low.starts_with("vms16")
                 || quest_edid_low.contains("goodsprings");
             let prio = if is_ch1_quest || is_greeting {
                 0
@@ -988,6 +1032,8 @@ fn pack_scene_voices(
         let qlow = q.edid.to_ascii_lowercase();
         if !(qlow.starts_with("vcg01")
             || qlow.starts_with("vcg02")
+            || qlow.starts_with("vcg03")
+            || qlow.starts_with("vms16")
             || qlow.starts_with("vfreeformgoodsprings")
             || qlow.starts_with("vgs"))
         {

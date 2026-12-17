@@ -12,11 +12,13 @@ use std::path::Path;
 use openbryo_formats::esm::LockData;
 use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
-use openbryo_world::actors::{ActorInstance, ActorSkinRig, SkinBatchRig};
+use openbryo_world::actors::{
+    ActorInstance, ActorRaidRole, ActorSkinRig, FactionGroup, SkinBatchRig,
+};
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance, PointLight,
-    Scene, SceneStats, WaterPlane, WorldItemInstance,
+    Scene, SceneStats, TargetBottleInstance, TerminalInstance, WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -121,6 +123,9 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_f32(a.attack_damage);
         w.write_f32(a.dt);
         w.write_bool(a.hostile_by_default);
+        w.write_u8(a.faction.as_u8());
+        w.write_bool(a.has_ranged_weapon);
+        w.write_u8(a.raid_role.as_u8());
         w.write_u32(a.loot_items.len() as u32);
         for &(fid, qty) in &a.loot_items {
             w.write_u32(fid);
@@ -164,7 +169,7 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         write_opt_lock(&mut w, c.lock);
     }
 
-    // Activators (e.g. Vit-o-matic Vigor Tester)
+    // Activators (e.g. Vit-o-matic Vigor Tester, Campfire, Forage Herbs)
     w.write_u32(scene.activators.len() as u32);
     for act in &scene.activators {
         w.write_u32(act.form_id);
@@ -173,6 +178,30 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
         w.write_str(&act.name);
         w.write_vec3(act.pos);
         w.write_aabb(&act.aabb);
+    }
+
+    // Terminals (`TERM`)
+    w.write_u32(scene.terminals.len() as u32);
+    for t in &scene.terminals {
+        w.write_u32(t.form_id);
+        w.write_u32(t.base_id);
+        w.write_str(&t.edid);
+        w.write_str(&t.name);
+        w.write_vec3(t.pos);
+        w.write_aabb(&t.aabb);
+        w.write_u8(t.difficulty);
+        w.write_bool(t.unlocked_by_default);
+        w.write_opt_u32(t.linked_ref_id);
+    }
+
+    // Shootable Target Bottles
+    w.write_u32(scene.target_bottles.len() as u32);
+    for tb in &scene.target_bottles {
+        w.write_u32(tb.form_id);
+        w.write_str(&tb.name);
+        w.write_vec3(tb.pos);
+        w.write_aabb(&tb.aabb);
+        write_mesh_batches(&mut w, &tb.batches);
     }
 
     // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
@@ -310,6 +339,9 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let attack_damage = r.read_f32()?;
         let dt = r.read_f32()?;
         let hostile_by_default = r.read_bool()?;
+        let faction = FactionGroup::from_u8(r.read_u8()?);
+        let has_ranged_weapon = r.read_bool()?;
+        let raid_role = ActorRaidRole::from_u8(r.read_u8()?);
         let loot_len = r.read_u32()? as usize;
         let mut loot_items = Vec::with_capacity(loot_len);
         for _ in 0..loot_len {
@@ -336,6 +368,9 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
             attack_damage,
             dt,
             hostile_by_default,
+            faction,
+            has_ranged_weapon,
+            raid_role,
             loot_items,
             transform,
             local_aabb,
@@ -413,6 +448,34 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         });
     }
 
+    let term_len = r.read_u32()? as usize;
+    let mut terminals = Vec::with_capacity(term_len);
+    for _ in 0..term_len {
+        terminals.push(TerminalInstance {
+            form_id: r.read_u32()?,
+            base_id: r.read_u32()?,
+            edid: r.read_str()?,
+            name: r.read_str()?,
+            pos: r.read_vec3()?,
+            aabb: r.read_aabb()?,
+            difficulty: r.read_u8()?,
+            unlocked_by_default: r.read_bool()?,
+            linked_ref_id: r.read_opt_u32()?,
+        });
+    }
+
+    let tb_len = r.read_u32()? as usize;
+    let mut target_bottles = Vec::with_capacity(tb_len);
+    for _ in 0..tb_len {
+        target_bottles.push(TargetBottleInstance {
+            form_id: r.read_u32()?,
+            name: r.read_str()?,
+            pos: r.read_vec3()?,
+            aabb: r.read_aabb()?,
+            batches: read_mesh_batches(&mut r)?,
+        });
+    }
+
     let collider = read_collider(&mut r)?;
     let stats = read_stats(&mut r)?;
 
@@ -436,6 +499,8 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         world_items,
         containers,
         activators,
+        terminals,
+        target_bottles,
         water,
         collider,
         default_camera,
@@ -965,6 +1030,21 @@ mod tests {
                     max: Vec3::new(1906.0, 1786.0, 7450.0),
                 },
             }],
+            terminals: vec![TerminalInstance {
+                form_id: 0x0011_a30a,
+                base_id: 0x0006_4b87,
+                edid: "DefaultUnlockTermDESK1Easy".into(),
+                name: "Terminal".into(),
+                pos: Vec3::new(487.6, -1862.8, 3403.1),
+                aabb: Aabb {
+                    min: Vec3::new(470.0, -1880.0, 3400.0),
+                    max: Vec3::new(505.0, -1845.0, 3440.0),
+                },
+                difficulty: 1,
+                unlocked_by_default: false,
+                linked_ref_id: Some(0x0011_64c0),
+            }],
+            target_bottles: Vec::new(),
             water: None,
             collider,
             default_camera: CameraSpawn {
@@ -991,6 +1071,8 @@ mod tests {
         assert_eq!(dec.doors[0].lock.unwrap().level, 50);
         assert_eq!(dec.activators.len(), 1);
         assert!(dec.activators[0].is_vigor_tester());
+        assert_eq!(dec.terminals.len(), 1);
+        assert_eq!(dec.terminals[0].linked_ref_id, Some(0x0011_64c0));
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);

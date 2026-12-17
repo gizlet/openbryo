@@ -124,11 +124,20 @@ impl PackedDataset {
         target: &CellTarget,
     ) -> Option<&PackedCellEntry> {
         match target {
-            CellTarget::Name(name) => self.manifest.cells.iter().find(|c| {
-                c.edid.eq_ignore_ascii_case(name)
-                    || c.key.eq_ignore_ascii_case(name)
-                    || c.display_name.eq_ignore_ascii_case(name)
-            }),
+            CellTarget::Name(name) => {
+                let alias = if name.eq_ignore_ascii_case("GSVictorsShack") {
+                    "GSShackVictorInt"
+                } else {
+                    name.as_str()
+                };
+                self.manifest.cells.iter().find(|c| {
+                    c.edid.eq_ignore_ascii_case(name)
+                        || c.edid.eq_ignore_ascii_case(alias)
+                        || c.key.eq_ignore_ascii_case(name)
+                        || c.key.eq_ignore_ascii_case(alias)
+                        || c.display_name.eq_ignore_ascii_case(name)
+                })
+            }
             CellTarget::Grid(gx, gy) => self.find_exterior_cell(world_edid, *gx, *gy),
         }
     }

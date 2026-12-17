@@ -47,6 +47,74 @@ pub struct ActorSkinRig {
     pub batch_rigs: Vec<SkinBatchRig>,
 }
 
+/// Faction combat allegiance used by allied townsfolk, Powder Gangers, and Mojave wildlife.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FactionGroup {
+    #[default]
+    Neutral = 0,
+    PlayerAllies = 1,
+    PowderGangers = 2,
+    Wildlife = 3,
+}
+
+impl FactionGroup {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PlayerAllies,
+            2 => Self::PowderGangers,
+            3 => Self::Wildlife,
+            _ => Self::Neutral,
+        }
+    }
+
+    pub const fn is_enemy_of(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::PlayerAllies, Self::PowderGangers)
+                | (Self::PowderGangers, Self::PlayerAllies)
+                | (Self::PlayerAllies, Self::Wildlife)
+                | (Self::Wildlife, Self::PlayerAllies)
+                | (Self::PowderGangers, Self::Wildlife)
+                | (Self::Wildlife, Self::PowderGangers)
+        )
+    }
+}
+
+/// Optional Chapter 1 scripted encounter role (allows baked standalone scenes to activate
+/// Sunny Smiles as a companion or spawn the *Ghost Town Gunfight* street battle without BSAs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ActorRaidRole {
+    #[default]
+    Normal = 0,
+    /// Inactive until *Ghost Town Gunfight* (`Stage 70`) starts (Joe Cobb & Powder Gangers).
+    RaidAttacker = 1,
+    /// Inactive until *Ghost Town Gunfight* (`Stage 70`) starts (Recruited Goodsprings defenders).
+    RaidDefender = 2,
+    /// Inactive until Sunny Smiles accompanies the player (`Back in the Saddle` / Goodsprings Source).
+    CompanionFollower = 3,
+}
+
+impl ActorRaidRole {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::RaidAttacker,
+            2 => Self::RaidDefender,
+            3 => Self::CompanionFollower,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// Renderable actor instance placed in the scene, with geometry in actor-local space (feet at Z=0)
 /// and an optional `ActorSkinRig` for real `.kf` skeletal animation.
 #[derive(Clone, Debug)]
@@ -63,6 +131,9 @@ pub struct ActorInstance {
     pub attack_damage: f32,
     pub dt: f32,
     pub hostile_by_default: bool,
+    pub faction: FactionGroup,
+    pub has_ranged_weapon: bool,
+    pub raid_role: ActorRaidRole,
     pub loot_items: Vec<(u32, u32)>,
     pub transform: Transform,
     pub local_aabb: Aabb,
@@ -441,9 +512,15 @@ fn build_creature(
         12.0
     };
     let hostile_by_default = is_creature_hostile(&crea, &name);
+    let faction = classify_creature_faction(&crea, &name, hostile_by_default);
     let mut loot_items = resolve_actor_loot(esm, &crea.inventory);
-    if loot_items.is_empty() {
-        loot_items = fallback_creature_loot(esm, &name);
+    if loot_items.is_empty() || name.to_ascii_lowercase().contains("gecko") {
+        let fb = fallback_creature_loot(esm, &name);
+        for (fid, qty) in fb {
+            if !loot_items.iter().any(|&(id, _)| id == fid) {
+                loot_items.push((fid, qty));
+            }
+        }
     }
 
     let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
@@ -466,6 +543,9 @@ fn build_creature(
         attack_damage,
         dt: 0.0,
         hostile_by_default,
+        faction,
+        has_ranged_weapon: false,
+        raid_role: ActorRaidRole::Normal,
         loot_items,
         transform,
         local_aabb,
@@ -785,7 +865,16 @@ fn build_npc(
     let max_hp = (npc.base_health as f32).clamp(40.0, 350.0);
     let armor_dt: f32 = worn_armors.iter().map(|a| a.dt).sum::<f32>().clamp(0.0, 30.0);
     let hostile_by_default = is_npc_hostile(&npc);
+    let faction = classify_npc_faction(esm, &npc, &name);
+    let has_ranged_weapon = npc_has_ranged_weapon(esm, &npc, faction, &name);
     let mut loot_items = resolve_actor_loot(esm, &npc.item_counts);
+    if faction == FactionGroup::PowderGangers {
+        if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
+            if !loot_items.iter().any(|&(id, _)| id == dyn_w.form_id) {
+                loot_items.push((dyn_w.form_id, 2));
+            }
+        }
+    }
     if loot_items.is_empty() {
         if let Some(caps) = esm.find_misc_by_edid("Caps001") {
             loot_items.push((caps.form_id, 12));
@@ -812,6 +901,9 @@ fn build_npc(
         attack_damage: 14.0,
         dt: armor_dt,
         hostile_by_default,
+        faction,
+        has_ranged_weapon,
+        raid_role: ActorRaidRole::Normal,
         loot_items,
         transform,
         local_aabb,
@@ -859,6 +951,9 @@ fn resolve_npc(esm: &EsmIndex, id: u32) -> Option<NpcRecord> {
         }
         if merged.inventory.is_empty() {
             merged.inventory = tpl.inventory.clone();
+        }
+        if merged.factions.is_empty() {
+            merged.factions = tpl.factions.clone();
         }
         if merged.services == 0 {
             merged.services = tpl.services;
@@ -957,6 +1052,86 @@ fn is_creature_hostile(crea: &CreaRecord, name: &str) -> bool {
     false
 }
 
+fn classify_creature_faction(crea: &CreaRecord, name: &str, hostile: bool) -> FactionGroup {
+    let low = format!("{} {}", crea.edid, name).to_ascii_lowercase();
+    if low.contains("cheyenne") || low.contains("victor") {
+        return FactionGroup::PlayerAllies;
+    }
+    if hostile {
+        FactionGroup::Wildlife
+    } else {
+        FactionGroup::Neutral
+    }
+}
+
+fn classify_npc_faction(esm: &EsmIndex, npc: &NpcRecord, name: &str) -> FactionGroup {
+    let low = format!("{} {}", npc.edid, name).to_ascii_lowercase();
+    for &(fid, _) in &npc.factions {
+        if let Some(fedid) = esm.find_faction_edid(fid) {
+            let fl = fedid.to_ascii_lowercase();
+            if fl.contains("powdergang") {
+                return FactionGroup::PowderGangers;
+            }
+            if fl.contains("goodsprings")
+                || fl.contains("sunnysmiles")
+                || fl.contains("ringo")
+            {
+                return FactionGroup::PlayerAllies;
+            }
+        }
+    }
+    if low.contains("joecobb")
+        || low.contains("joe cobb")
+        || low.contains("powderganger")
+        || low.contains("powder ganger")
+        || low.starts_with("gspg")
+    {
+        return FactionGroup::PowderGangers;
+    }
+    if low.contains("sunny")
+        || low.contains("trudy")
+        || low.contains("easy pete")
+        || low.contains("easypete")
+        || low.contains("ringo")
+        || low.contains("doc mitchell")
+        || low.contains("docmitchell")
+        || low.contains("chet")
+    {
+        return FactionGroup::PlayerAllies;
+    }
+    FactionGroup::Neutral
+}
+
+fn npc_has_ranged_weapon(
+    esm: &EsmIndex,
+    npc: &NpcRecord,
+    faction: FactionGroup,
+    name: &str,
+) -> bool {
+    if faction == FactionGroup::PowderGangers {
+        return true;
+    }
+    let low = format!("{} {}", npc.edid, name).to_ascii_lowercase();
+    if low.contains("sunny")
+        || low.contains("trudy")
+        || low.contains("easy pete")
+        || low.contains("easypete")
+        || low.contains("ringo")
+    {
+        return true;
+    }
+    for &item_id in &npc.inventory {
+        if let Some(concrete) = esm.resolve_leveled_item(item_id, 3) {
+            if let Some(w) = esm.weapons.get(&concrete) {
+                if !w.is_melee() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_npc_hostile(npc: &NpcRecord) -> bool {
     let lower = npc.edid.to_ascii_lowercase();
     if lower.starts_with("gs")
@@ -965,6 +1140,7 @@ fn is_npc_hostile(npc: &NpcRecord) -> bool {
         || lower.contains("sunnysmiles")
         || lower.contains("trudy")
         || lower.contains("chet")
+        || lower.contains("ringo")
         || lower.contains("settler")
     {
         return false;
@@ -997,7 +1173,9 @@ fn fallback_creature_loot(esm: &EsmIndex, name: &str) -> Vec<(u32, u32)> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("gecko") {
         if let Some(meat) = esm
-            .find_alch_by_edid("GeckoMeat")
+            .find_alch_by_edid("NVGeckoMeat")
+            .or_else(|| esm.find_alch_by_edid("GeckoMeat"))
+            .or_else(|| esm.find_alch_by_edid("NVGeckoSteak"))
             .or_else(|| esm.find_alch_by_edid("GeckoSteak"))
         {
             out.push((meat.form_id, 1));

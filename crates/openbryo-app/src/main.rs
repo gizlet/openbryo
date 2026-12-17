@@ -4,6 +4,7 @@ mod m4_test;
 mod m5_test;
 mod pack_cli;
 mod phase_a_test;
+mod phase_b_test;
 
 use std::collections::HashSet;
 use std::env;
@@ -22,16 +23,17 @@ use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation};
 use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CharGenUiState, CompassState, CrosshairTarget, DeathAction,
-    DialogueUiState, EnemyBarState, HitMarkerState, HudState, LevelUpUiState, LockpickUiState,
-    LootItemRow, LootUiState, MainMenuAction, PauseAction, PauseMenuState, PauseUiState,
-    PipBoyItemRow, PipBoyQuestRow, PipBoyTab, PipBoyUiState, SaveLoadMode, SettingsRow, UiOverlay,
+    BarterRow, BarterUiState, CharGenUiState, CompassState, CraftIngredientRow, CraftRecipeRow,
+    CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState, HitMarkerState,
+    HudState, LevelUpUiState, LockpickUiState, LootItemRow, LootUiState, MainMenuAction,
+    PauseAction, PauseMenuState, PauseUiState, PipBoyItemRow, PipBoyQuestRow, PipBoyTab,
+    PipBoyUiState, SaveLoadMode, SettingsRow, StealthHudState, TerminalUiState, UiOverlay,
     VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
-    should_distance_cull, BackdropSpec, Camera, MojaveEnvironment, RenderParams, Renderer,
-    ViewmodelAnim,
+    should_distance_cull, BackdropSpec, Camera, DynamiteVfx, ExplosionVfx, MojaveEnvironment,
+    RenderParams, Renderer, TracerVfx, ViewmodelAnim, WorldVfxFrame,
 };
 use openbryo_gfx::sdl::{
     SdlEvent, SdlWindow, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
@@ -52,8 +54,10 @@ use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{reskin_actor_with_kf, ActorAnimKind, AnimLibrary};
 use openbryo_world::gameplay::{
-    required_lockpick_skill, BarterActionOutcome, BarterPane, BarterSession, LockpickOutcome,
-    LockpickSession, LockpickTargetKind, VatsBodyPart, VatsSession,
+    required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
+    BarterActionOutcome, BarterPane, BarterSession, CampfireCraftSession, CraftOutcome,
+    ExplosionEffect, LockpickOutcome, LockpickSession, LockpickTargetKind, TerminalGuessOutcome,
+    TerminalHackSession, VatsBodyPart, VatsSession, CRAFT_RECIPES, DYNAMITE_FUSE_SECS,
 };
 use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
@@ -61,10 +65,12 @@ use openbryo_world::physics::{
 };
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
-    fire_hitscan_shot, step_actors_ai, ActorAiState, ActorRenderPose, ActorRuntime,
-    DialogueSession, ItemCategory, Perk, RpgState, Skill, StimpakOutcome, UseItemOutcome,
-    WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CLEAR_GECKOS,
-    GUIDED_STAGE_EXPLORE_MOJAVE, GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_SUNNY,
+    compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_ex, step_actors_ai,
+    sync_scripted_actors, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession,
+    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, UseItemOutcome,
+    WaypointTargetKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
+    GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_GUNFIGHT, GUIDED_STAGE_LEAVE_CLINIC,
+    GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_MEET_SUNNY, GUIDED_STAGE_RECRUIT_TOWN,
     GUIDED_STAGE_TALK_DOC,
 };
 use openbryo_world::save::{
@@ -125,6 +131,7 @@ struct CliArgs {
     test_m4: bool,
     test_m5: bool,
     test_phase_a: bool,
+    test_phase_b: bool,
     test_frontend: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
@@ -166,6 +173,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m4 = false;
     let mut test_m5 = false;
     let mut test_phase_a = false;
+    let mut test_phase_b = false;
     let mut test_frontend = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
@@ -273,6 +281,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m4" => test_m4 = true,
             "--test-m5" => test_m5 = true,
             "--test-phase-a" => test_phase_a = true,
+            "--test-phase-b" => test_phase_b = true,
             "--test-frontend" => test_frontend = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
@@ -320,6 +329,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m4,
         test_m5,
         test_phase_a,
+        test_phase_b,
         test_frontend,
         bench_pack,
         cam_override,
@@ -380,7 +390,7 @@ fn print_usage() {
            --height <PX>           Viewport height (default: 720)\n\
            --cam <X,Y,Z,YAW,PITCH> Override camera pose (degrees)\n\
            --screenshot <FILE.ppm> Render a single frame to PPM and exit\n\
-           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|kf-pose\n\
+           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|terminal-hack|campfire-craft|gunfight-sneak|dynamite-boom|kf-pose\n\
            --anim-time <SEC>       Evaluate .kf skeletal pose at timestamp SEC for screenshot\n\
            --aim-actor <NAME>      Position camera in front of matching actor for screenshot\n\
            --weapon <EDID>         Override starting equipped weapon EDID\n\
@@ -390,6 +400,7 @@ fn print_usage() {
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
            --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
+           --test-phase-b          Run automated Phase B Goodsprings Coverage, Terminal, Stealth, Campfire & Ghost Town Gunfight tests\n\
            --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
@@ -446,6 +457,7 @@ enum LookHit {
     WorldItem(usize),
     Container(usize),
     Activator(usize),
+    Terminal(usize),
     Actor { index: usize, dist: f32 },
 }
 
@@ -487,8 +499,11 @@ fn compute_look_hit(
         }
     }
 
-    // 3b. Activators (e.g. Vit-o-matic Vigor Tester in Doc Mitchell's House)
+    // 3b. Activators (Vit-o-matic Vigor Tester, Campfire, forageable Broc Flower / Xander Root)
     for (idx, act) in scene.activators.iter().enumerate() {
+        if act.forage_herb_alch_edid().is_some() && picked_up_refs.contains(&act.form_id) {
+            continue;
+        }
         if let Some(t) = act
             .aabb
             .expanded(10.0)
@@ -500,12 +515,28 @@ fn compute_look_hit(
         }
     }
 
-    // 4. Actors (both close-range Talk/Loot and longer-range combat targeting)
+    // 3c. Computer Terminals (`TERM`)
+    for (idx, term) in scene.terminals.iter().enumerate() {
+        if let Some(t) = term
+            .aabb
+            .expanded(10.0)
+            .intersects_ray(origin, dir, ACTIVATOR_INTERACT_REACH)
+        {
+            if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
+                best = Some((t, LookHit::Terminal(idx)));
+            }
+        }
+    }
+
+    // 4. Actors (both close-range Talk/Loot and longer-range combat targeting; skip Inactive!)
     let wall_dist = scene
         .collider
         .raycast_distance(origin, dir, ACTOR_AIM_REACH)
         .unwrap_or(ACTOR_AIM_REACH);
     for (idx, rt) in runtimes.iter().enumerate() {
+        if rt.state == ActorAiState::Inactive {
+            continue;
+        }
         let reach = if rt.hostile && rt.state != ActorAiState::Dead {
             ACTOR_AIM_REACH.min(wall_dist + 8.0)
         } else {
@@ -691,6 +722,8 @@ enum AppOverlay {
         status: String,
     },
     Lockpick(LockpickSession),
+    Terminal(TerminalHackSession),
+    Craft(CampfireCraftSession),
     Pause(PauseMenuState),
     SaveLoad(SaveLoadOverlayState),
     Settings(SettingsOverlayState),
@@ -1036,6 +1069,116 @@ fn build_lockpick_ui(esm: &EsmIndex, rpg: &RpgState, lp: &LockpickSession) -> Lo
     }
 }
 
+fn build_terminal_ui(term: &TerminalHackSession, lang: UiLang) -> TerminalUiState {
+    let difficulty_label = match term.difficulty {
+        0 => lang.pick("Very Easy", "极易"),
+        1 => lang.pick("Easy", "简单"),
+        2 => lang.pick("Average", "普通"),
+        3 => lang.pick("Hard", "困难"),
+        4 => lang.pick("Very Hard", "极难"),
+        _ => lang.pick("Unlocked", "已解锁"),
+    }
+    .to_string();
+    let status_line = if lang.is_zh() {
+        if term.unlocked {
+            if term.safe_unlocked {
+                "权限已验证 — 联动保险箱已解锁！".to_string()
+            } else {
+                "权限已验证 — 请选择终端指令。".to_string()
+            }
+        } else if term.locked_out {
+            "终端已锁定 — 请退出重试。".to_string()
+        } else if let Some((_, lk, wlen)) = term.history.last() {
+            format!("密码错误。匹配度={lk}/{wlen}（剩余 {} 次）", term.attempts_left)
+        } else {
+            "请输入密码进行破解".to_string()
+        }
+    } else {
+        term.status_line.clone()
+    };
+    TerminalUiState {
+        terminal_name: term.terminal_name.clone(),
+        difficulty_label,
+        player_science: term.player_science,
+        required_science: term.required_science,
+        attempts_left: term.attempts_left,
+        max_attempts: term.max_attempts,
+        words: term.words.clone(),
+        tried: term.tried.clone(),
+        selected: term.selected,
+        history: term.history.clone(),
+        unlocked: term.unlocked,
+        locked_out: term.locked_out,
+        header_desc: term.header_desc.clone(),
+        entries: term.entries.iter().map(|(l, _)| l.clone()).collect(),
+        selected_entry: term.selected_entry,
+        active_entry_body: term.active_entry_body.clone(),
+        safe_unlocked: term.safe_unlocked,
+        status_line,
+    }
+}
+
+fn build_craft_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    craft: &CampfireCraftSession,
+    lang: UiLang,
+) -> CraftUiState {
+    let recipes = CRAFT_RECIPES
+        .iter()
+        .map(|r| {
+            let ingredients = r
+                .ingredients
+                .iter()
+                .map(|ing| CraftIngredientRow {
+                    name: lang.pick(ing.name_en, ing.name_zh).to_string(),
+                    have: CampfireCraftSession::ingredient_have(esm, rpg, ing.edid),
+                    need: ing.qty,
+                })
+                .collect();
+            CraftRecipeRow {
+                name: lang.pick(r.name_en, r.name_zh).to_string(),
+                effect: lang.pick(r.effect_en, r.effect_zh).to_string(),
+                req_survival: r.req_survival,
+                craftable: CampfireCraftSession::can_craft(esm, rpg, r),
+                ingredients,
+            }
+        })
+        .collect();
+    CraftUiState {
+        survival_skill: rpg.skill(Skill::Survival),
+        recipes,
+        selected: craft.selected,
+        status_line: craft.status_line.clone(),
+    }
+}
+
+fn combined_hidden_refs(rpg: &RpgState) -> HashSet<u32> {
+    let mut set = rpg.picked_up_refs.clone();
+    set.extend(rpg.broken_bottles.iter().copied());
+    set
+}
+
+fn stealth_to_hud(st: StealthState) -> Option<StealthHudState> {
+    match st {
+        StealthState::Standing => None,
+        StealthState::Hidden => Some(StealthHudState::Hidden),
+        StealthState::Caution => Some(StealthHudState::Caution),
+        StealthState::Danger => Some(StealthHudState::Danger),
+    }
+}
+
+fn terminal_difficulty_label(difficulty: u8, lang: UiLang) -> &'static str {
+    match difficulty {
+        0 => lang.pick("Very Easy", "极易"),
+        1 => lang.pick("Easy", "简单"),
+        2 => lang.pick("Average", "普通"),
+        3 => lang.pick("Hard", "困难"),
+        4 => lang.pick("Very Hard", "极难"),
+        _ => lang.pick("Unlocked", "已解锁"),
+    }
+}
+
 /// Apply `.kf` skeletal animation to nearby visible living actors and stream updated vertex buffers
 /// into `renderer` via `glBufferSubData`.
 #[allow(clippy::too_many_arguments)]
@@ -1064,7 +1207,9 @@ fn apply_kf_animations(
         let Some(rt) = runtimes.get(i) else {
             continue;
         };
-        if rt.state == ActorAiState::Dead || actor.skin_rig.is_none() {
+        if matches!(rt.state, ActorAiState::Dead | ActorAiState::Inactive)
+            || actor.skin_rig.is_none()
+        {
             continue;
         }
         let d2 = rt.pos.sub(cam_pos).length_sq();
@@ -1083,7 +1228,7 @@ fn apply_kf_animations(
         let rt = &mut runtimes[i];
         let kind = match rt.state {
             ActorAiState::Attack => ActorAnimKind::Attack,
-            ActorAiState::Chase => ActorAnimKind::Walk,
+            ActorAiState::Chase | ActorAiState::Follow => ActorAnimKind::Walk,
             _ => ActorAnimKind::Idle,
         };
         if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
@@ -1291,7 +1436,10 @@ fn build_pipboy_ui(
     for ft in FAST_TRAVEL_LOCATIONS {
         let label = match lang {
             UiLang::En => format!("Fast Travel: {}", ft.label),
-            UiLang::Zh => format!("快速旅行: {}", ft.label),
+            UiLang::Zh => format!(
+                "快速旅行: {}",
+                frontend::localized_location_name(ft.label, lang)
+            ),
         };
         data_actions.push(label);
     }
@@ -1372,8 +1520,11 @@ fn localized_objective_banner(
         GUIDED_STAGE_TALK_DOC => "目标: 与米切尔医生交谈 / 使用活力测试机",
         GUIDED_STAGE_LEAVE_CLINIC => "目标: 离开米切尔医生的诊所",
         GUIDED_STAGE_MEET_SUNNY => "目标: 前往探矿者酒馆寻找桑妮·斯迈尔斯",
-        GUIDED_STAGE_CLEAR_GECKOS => "目标: 在古德斯普林斯水源地清理壁虎",
-        GUIDED_STAGE_EXPLORE_MOJAVE => "目标: 自由探索古德斯普林斯与莫哈韦",
+        GUIDED_STAGE_CLEAR_GECKOS => "目标: 击碎靶瓶 / 在清泉水源地清理壁虎",
+        GUIDED_STAGE_MEET_RINGO => "目标: 前往清泉加油站见林戈 (鬼镇枪战)",
+        GUIDED_STAGE_RECRUIT_TOWN => "目标: 联合清泉镇居民备战 / 回报林戈开战",
+        GUIDED_STAGE_GUNFIGHT => "目标: 击退乔·科布与火药帮突袭！",
+        GUIDED_STAGE_CH1_COMPLETE => "目标: 清泉镇大捷！南下前往普里姆",
         _ => "目标: 探索莫哈韦废土",
     };
     if let Some(d) = dist_m {
@@ -1456,6 +1607,20 @@ fn build_hud_state(
         None
     };
 
+    let stealth = if player.walk_mode && player.crouching {
+        stealth_to_hud(compute_stealth_state(
+            true,
+            player.foot_pos,
+            player.eye_pos(),
+            rpg.skill(Skill::Sneak),
+            &scene.actors,
+            runtimes,
+            &scene.collider,
+        ))
+    } else {
+        None
+    };
+
     let (weapon_name, ammo_clip, ammo_reserve) = match rpg.equipped_weapon_ammo_status(esm) {
         Some((name, clip, res, is_melee)) => {
             if is_melee {
@@ -1514,8 +1679,32 @@ fn build_hud_state(
                     "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
                 )
                 .to_string()
+            } else if act.is_campfire() {
+                lang.pick("[A/E] Use Campfire (Craft)", "[A/E] 使用篝火 (制作)")
+                    .to_string()
+            } else if act.forage_herb_alch_edid().is_some() {
+                format!("[A/E] {} {}", lang.pick("Harvest", "采集"), act.name)
             } else {
                 format!("[A/E] {} {}", lang.pick("Use", "使用"), act.name)
+            };
+            (CrosshairTarget::Container, Some(label))
+        }
+        LookHit::Terminal(i) => {
+            let term = &scene.terminals[i];
+            let already = term.unlocked_by_default || rpg.hacked_terminals.contains(&term.form_id);
+            let label = if already {
+                format!(
+                    "[A/E] {} {}",
+                    lang.pick("Use Terminal", "使用终端"),
+                    term.name
+                )
+            } else {
+                format!(
+                    "[A/E] {} {} ({})",
+                    lang.pick("Hack Terminal", "黑入终端"),
+                    term.name,
+                    terminal_difficulty_label(term.difficulty, lang)
+                )
             };
             (CrosshairTarget::Container, Some(label))
         }
@@ -1598,6 +1787,8 @@ fn build_hud_state(
             UiOverlay::Barter(build_barter_ui(esm, rpg, session, status))
         }
         AppOverlay::Lockpick(lp) => UiOverlay::Lockpick(build_lockpick_ui(esm, rpg, lp)),
+        AppOverlay::Terminal(term) => UiOverlay::Terminal(build_terminal_ui(term, lang)),
+        AppOverlay::Craft(craft) => UiOverlay::Craft(build_craft_ui(esm, rpg, craft, lang)),
         AppOverlay::Pause(pm) => {
             let (qtitle, qobj) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
             UiOverlay::Pause(PauseUiState {
@@ -1628,6 +1819,7 @@ fn build_hud_state(
         weapon_name,
         weapon_holstered: rpg.weapon_holstered,
         stance_tag,
+        stealth,
         ammo_clip,
         ammo_reserve,
         compass,
@@ -3018,6 +3210,21 @@ fn main() {
         return;
     }
 
+    if args.test_phase_b {
+        if let Err(e) = phase_b_test::run_test_phase_b(
+            &args.data_dir,
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+            args.save_path.as_deref(),
+        ) {
+            eprintln!("Phase B verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_frontend {
         if let Err(e) = frontend_test::run_test_frontend(
             &args.data_dir,
@@ -3488,20 +3695,42 @@ fn main() {
         );
 
         let mut camera = camera_from_player(player, scene, 68.0);
-        let look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
+        let mut look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
         let mut shot_radio_station = RadioStation::Ambient;
         let mut shot_radio_track: Option<String> = None;
         let mut shot_voice_playing = false;
+        let mut shot_toast: Option<String> = None;
+        let mut shot_hitmarker: Option<HitMarkerState> = None;
+        let mut shot_vfx = WorldVfxFrame::default();
+        let mut shot_viewmodel = ViewmodelAnim::default();
+        let mut shot_stealth_override: Option<StealthHudState> = None;
         let overlay = match args.screenshot_ui.as_deref() {
             Some("dialogue") | Some("dialogue-closeup") => {
                 let is_closeup = args.screenshot_ui.as_deref() == Some("dialogue-closeup");
-                let target_idx = scene
-                    .actors
-                    .iter()
-                    .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+                let target_idx = args
+                    .aim_actor
+                    .as_deref()
+                    .and_then(|q| {
+                        let ql = q.to_ascii_lowercase();
+                        scene.actors.iter().position(|a| {
+                            a.name.to_ascii_lowercase().contains(&ql)
+                                || a.edid.to_ascii_lowercase().contains(&ql)
+                        })
+                    })
+                    .or_else(|| {
+                        scene
+                            .actors
+                            .iter()
+                            .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+                    })
                     .or_else(|| if scene.actors.is_empty() { None } else { Some(0) });
                 if let Some(aidx) = target_idx {
                     let a = &scene.actors[aidx];
+                    let is_doc = a.name.to_ascii_lowercase().contains("doc mitchell");
+                    let is_ringo = a.name.to_ascii_lowercase().contains("ringo");
+                    if is_ringo && rpg.guided_stage < GUIDED_STAGE_MEET_RINGO {
+                        rpg.guided_stage = GUIDED_STAGE_MEET_RINGO;
+                    }
                     if is_closeup {
                         if args.cam_override.is_none() {
                             if let Some(close_p) =
@@ -3521,7 +3750,9 @@ fn main() {
                         player.pitch_deg = tgt.cam_pitch_deg;
                         camera = camera_from_player(player, scene, tgt.cam_fov_deg);
                         shot_voice_playing = true;
-                        rpg.skill_points_spent[Skill::Medicine.index()] = 20;
+                        if is_doc {
+                            rpg.skill_points_spent[Skill::Medicine.index()] = 20;
+                        }
                     }
                     let mut sess = DialogueSession::start(
                         &esm,
@@ -3537,7 +3768,7 @@ fn main() {
                         while sess.has_more_pages() {
                             sess.advance_page();
                         }
-                        if !sess.choices.iter().any(|c| c.skill_check.is_some()) {
+                        if is_doc && !sess.choices.iter().any(|c| c.skill_check.is_some()) {
                             let med_val = rpg.skill(Skill::Medicine);
                             let sp_val = rpg.skill(Skill::Speech);
                             sess.choices.insert(
@@ -3586,6 +3817,265 @@ fn main() {
                 } else {
                     AppOverlay::None
                 }
+            }
+            Some("terminal-hack") => {
+                if let Some(term) = scene.terminals.first() {
+                    rpg.skill_points_spent[Skill::Science.index()] = 20;
+                    if args.cam_override.is_none() {
+                        let c = term.aabb.center();
+                        let eye = Vec3::new(c.x - 68.0, c.y + 82.0, c.z + 24.0);
+                        let dir = c.sub(eye).normalize_or_z();
+                        camera.pos = eye;
+                        camera.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                        camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    }
+                    let term_rec = esm.terminals.get(&term.base_id);
+                    let mut sess = TerminalHackSession::open(term, term_rec, &rpg);
+                    // Make 1 realistic wrong guess so Likeness=N/M & 3 attempts blocks display live!
+                    if !sess.unlocked && sess.words.len() >= 2 {
+                        let wrong_idx = (0..sess.words.len())
+                            .find(|&i| i != sess.password_idx)
+                            .unwrap_or(0);
+                        sess.selected = wrong_idx;
+                        let _ = sess.submit_guess(&mut rpg);
+                        sess.selected = sess.password_idx;
+                    }
+                    AppOverlay::Terminal(sess)
+                } else {
+                    AppOverlay::None
+                }
+            }
+            Some("campfire-craft") => {
+                for (edid, qty) in [
+                    ("BrocFlower", 2u32),
+                    ("XanderRoot", 2u32),
+                    ("NVGeckoMeat", 2u32),
+                    ("WaterUnpurified", 1u32),
+                ] {
+                    if let Some(a) = esm.find_alch_by_edid(edid) {
+                        rpg.add_item(&esm, a.form_id, qty);
+                    }
+                }
+                if args.cam_override.is_none() {
+                    if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire()) {
+                        let c = cf.aabb.center();
+                        let eye = Vec3::new(c.x - 105.0, c.y - 120.0, c.z + 78.0);
+                        let dir = c.sub(eye).normalize_or_z();
+                        camera.pos = eye;
+                        camera.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                        camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    }
+                }
+                let mut craft = CampfireCraftSession::new();
+                craft.status_line = lang
+                    .pick(
+                        "Craft Healing Powder to finish By a Campfire on the Trail!",
+                        "制作治疗粉即可完成「篝火求生」任务 (+50 XP)!",
+                    )
+                    .to_string();
+                AppOverlay::Craft(craft)
+            }
+            Some("gunfight-sneak") => {
+                rpg.skill_points_spent[Skill::Sneak.index()] = 60;
+                let _ = rpg.begin_ghost_town_gunfight(&esm);
+                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
+                    rpg.add_item(&esm, vr.form_id, 1);
+                    rpg.equipped_weapon = Some(vr.form_id);
+                    rpg.weapon_holstered = false;
+                    rpg.ammo_in_clip.insert(vr.form_id, 5);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                // Position player crouched in the open Goodsprings street behind defenders facing Joe Cobb & Powder Gangers
+                let street_pos = Vec3::new(-68610.0, 2720.0, 8450.0);
+                let joe_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| a.edid.eq_ignore_ascii_case("GSJoeCobb"))
+                    .or_else(|| {
+                        scene.actors.iter().position(|a| {
+                            a.raid_role == openbryo_world::actors::ActorRaidRole::RaidAttacker
+                        })
+                    });
+                let aim_pt = joe_idx
+                    .map(|idx| runtimes[idx].world_aabb.center())
+                    .unwrap_or(Vec3::new(-68660.0, 2040.0, 8440.0));
+                if args.cam_override.is_none() {
+                    let mut p = PlayerController::spawn_grounded(
+                        street_pos,
+                        180.0,
+                        0.0,
+                        true,
+                        true,
+                        &scene.collider,
+                    );
+                    p.crouching = true;
+                    let dir = aim_pt.sub(p.eye_pos()).normalize_or_z();
+                    p.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                    p.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    *player = p;
+                } else {
+                    player.crouching = true;
+                }
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    kf_t,
+                    true,
+                );
+                camera = camera_from_player(player, scene, 66.0);
+                // Show live tracers crisscrossing Goodsprings main street between Allies & Powder Gangers!
+                let mut defenders = Vec::new();
+                let mut attackers = Vec::new();
+                for (i, a) in scene.actors.iter().enumerate() {
+                    if !runtimes[i].is_alive_active() {
+                        continue;
+                    }
+                    let muzzle = Vec3::new(
+                        runtimes[i].pos.x,
+                        runtimes[i].pos.y,
+                        runtimes[i].pos.z + (a.local_height * 0.72).max(76.0),
+                    );
+                    match a.raid_role {
+                        openbryo_world::actors::ActorRaidRole::RaidDefender => {
+                            defenders.push((i, muzzle));
+                        }
+                        openbryo_world::actors::ActorRaidRole::RaidAttacker => {
+                            attackers.push((i, muzzle));
+                        }
+                        _ => {}
+                    }
+                }
+                for (k, &(_, dpos)) in defenders.iter().enumerate() {
+                    if let Some(&(_, apos)) = attackers.get(k % attackers.len().max(1)) {
+                        shot_vfx.tracers.push(TracerVfx {
+                            start: dpos,
+                            end: apos,
+                            color: [1.0, 0.88, 0.36],
+                            alpha: 0.95,
+                        });
+                    }
+                }
+                for (k, &(_, apos)) in attackers.iter().take(2).enumerate() {
+                    if let Some(&(_, dpos)) = defenders.get(k % defenders.len().max(1)) {
+                        shot_vfx.tracers.push(TracerVfx {
+                            start: apos,
+                            end: dpos.add(Vec3::new(18.0, 0.0, 12.0)),
+                            color: [1.0, 0.34, 0.14],
+                            alpha: 0.90,
+                        });
+                    }
+                }
+                if let Some(jidx) = joe_idx {
+                    runtimes[jidx].hp = (runtimes[jidx].max_hp * 0.72).max(40.0);
+                    look_hit = LookHit::Actor {
+                        index: jidx,
+                        dist: runtimes[jidx].pos.sub(camera.pos).length(),
+                    };
+                }
+                shot_stealth_override = Some(StealthHudState::Hidden);
+                shot_hitmarker = Some(HitMarkerState {
+                    label: lang
+                        .pick("SNEAK CRIT 2.0x -68", "潜行暴击 2.0x -68")
+                        .to_string(),
+                    headshot: false,
+                    sneak_crit: true,
+                    alpha: 0.95,
+                });
+                shot_viewmodel.muzzle_flash = 0.85;
+                AppOverlay::None
+            }
+            Some("dynamite-boom") => {
+                let _ = rpg.begin_ghost_town_gunfight(&esm);
+                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                if let Some(dw) = esm.find_weapon_by_edid("WeapNVDynamite") {
+                    rpg.add_item(&esm, dw.form_id, 4);
+                    rpg.equipped_weapon = Some(dw.form_id);
+                    rpg.weapon_holstered = false;
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                let joe_pos = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.edid.eq_ignore_ascii_case("GSJoeCobb"))
+                    .map(|(i, _)| runtimes[i].pos)
+                    .unwrap_or(Vec3::new(-68660.0, 2040.0, 8360.0));
+                let blast_center = Vec3::new(joe_pos.x + 25.0, joe_pos.y + 45.0, joe_pos.z + 65.0);
+                if args.cam_override.is_none() {
+                    let cam_foot = Vec3::new(-68615.0, 2710.0, joe_pos.z + 40.0);
+                    let mut p = PlayerController::spawn_grounded(
+                        cam_foot,
+                        180.0,
+                        0.0,
+                        true,
+                        true,
+                        &scene.collider,
+                    );
+                    let dir = blast_center.sub(p.eye_pos()).normalize_or_z();
+                    p.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                    p.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    *player = p;
+                }
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    kf_t,
+                    true,
+                );
+                camera = camera_from_player(player, scene, 68.0);
+                shot_vfx.explosions.push(ExplosionVfx {
+                    pos: blast_center,
+                    radius: 210.0,
+                    progress: 0.26,
+                    alpha: 0.94,
+                });
+                shot_vfx.explosions.push(ExplosionVfx {
+                    pos: blast_center.add(Vec3::new(-95.0, -30.0, 20.0)),
+                    radius: 135.0,
+                    progress: 0.42,
+                    alpha: 0.78,
+                });
+                shot_hitmarker = Some(HitMarkerState {
+                    label: lang
+                        .pick("DYNAMITE AOE -86 x3", "炸药范围爆破 -86 x3")
+                        .to_string(),
+                    headshot: false,
+                    sneak_crit: true,
+                    alpha: 0.95,
+                });
+                shot_toast = Some(
+                    lang.pick(
+                        "Dynamite Detonated! Hit Joe Cobb & 2 Powder Gangers!",
+                        "炸药引爆！重创乔·科布与 2 名火药帮匪徒！",
+                    )
+                    .to_string(),
+                );
+                AppOverlay::None
             }
             Some("vigor-tester") | Some("chargen") => {
                 let mut cg = CharGenOverlayState::from_rpg(&rpg);
@@ -3767,7 +4257,7 @@ fn main() {
         } else {
             None
         };
-        let hud_state = if show_hud {
+        let mut hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
                 scene,
@@ -3781,9 +4271,9 @@ fn main() {
                 true,
                 false,
                 look_hit,
-                None,
+                shot_hitmarker,
                 0.0,
-                None,
+                shot_toast.as_deref(),
                 shot_hint,
                 None,
                 &overlay,
@@ -3796,15 +4286,23 @@ fn main() {
         } else {
             None
         };
+        if let (Some(hs), Some(st_ov)) = (hud_state.as_mut(), shot_stealth_override) {
+            hs.stealth = Some(st_ov);
+        }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
+        let shot_hidden = combined_hidden_refs(&rpg);
+        let has_shot_vfx = !shot_vfx.tracers.is_empty()
+            || !shot_vfx.dynamites.is_empty()
+            || !shot_vfx.explosions.is_empty();
         let params = RenderParams {
             time_sec: 0.0,
             hour,
             draw_dist_scale: args.draw_dist,
             render_scale,
             actor_poses: &poses,
-            hidden_refs: &rpg.picked_up_refs,
-            viewmodel: ViewmodelAnim::default(),
+            hidden_refs: &shot_hidden,
+            viewmodel: shot_viewmodel,
+            vfx: if has_shot_vfx { Some(&shot_vfx) } else { None },
             hud: hud_state.as_ref(),
         };
         match renderer.render_to_ppm(&camera, args.width, args.height, &params, &shot_path) {
@@ -4017,6 +4515,70 @@ fn main() {
             "sound\\fx\\ui\\pipboy\\ui_pipboy_tuner.wav",
         ],
     );
+    let explosion_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\fx\\explosion\\grenade\\frag\\high\\fx_explosion_grenade_frag_high_01.wav",
+            "sound\\fx\\fx\\explosion\\",
+        ],
+    );
+    let dynamite_throw_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\wpn\\dynamite\\wpn_dynamite_throw.wav",
+            "sound\\fx\\wpn\\dynamite\\",
+        ],
+    );
+    let glass_shatter_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\fx\\bullet\\impact\\glass\\fx_bullet_impact_glass_01.wav",
+            "sound\\fx\\fx\\bullet\\impact\\glass\\",
+        ],
+    );
+    let term_open_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\obj\\obj_computerterminal_forward.wav",
+            "sound\\fx\\ui\\hacking\\char\\enter\\ui_hacking_charenter_01.wav",
+        ],
+    );
+    let term_pass_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\hacking\\ui_hacking_passgood.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_ok.wav",
+        ],
+    );
+    let term_fail_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\hacking\\ui_hacking_passbad.wav",
+            "sound\\fx\\ui\\menu\\ui_menu_cancel.wav",
+        ],
+    );
+    let term_tick_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\hacking\\char\\single\\ui_hacking_charsingle_01.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_tab.wav",
+        ],
+    );
+    let npc_gunfire_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\wpn\\riflevarmint\\fire_2d\\wpn_varmintriflefire2d_01.wav",
+            "sound\\fx\\wpn\\pistol_9mm\\fire_2d\\",
+            "sound\\fx\\wpn\\pistol_10mm\\",
+        ],
+    );
+    let quest_done_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\ui\\popup\\ui_popup_questcomplete.wav",
+            "sound\\fx\\ui\\ui_levelup.wav",
+        ],
+    );
 
     let mut running = true;
     let mut mouse_captured = false;
@@ -4058,7 +4620,11 @@ fn main() {
     let mut vm_anim = ViewmodelAnim::default();
     let mut reload_timer = 0.0f32;
     let mut damage_flash = 0.0f32;
-    let mut hitmarker: Option<(String, bool, f64)> = None;
+    let mut hitmarker: Option<(String, bool, bool, f64)> = None;
+    let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
+    let mut active_dynamites: Vec<ActiveDynamite> = Vec::new();
+    let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
+    let mut last_npc_gun_sfx = 0.0f64;
     let mut prev_r2_pressed = false;
     let mut mouse_rmb_held = false;
     let mut aim_fov = 68.0f32;
@@ -4684,6 +5250,8 @@ fn main() {
                 | AppOverlay::Dialogue(_)
                 | AppOverlay::Vats { .. }
                 | AppOverlay::Lockpick(_)
+                | AppOverlay::Terminal(_)
+                | AppOverlay::Craft(_)
                 | AppOverlay::PipBoy(_)
                 | AppOverlay::Loot(_)
                 | AppOverlay::Barter { .. }
@@ -4928,7 +5496,12 @@ fn main() {
                     sess.selected = (sess.selected + 1) % sess.choices.len();
                 } else if nav_accept {
                     let prev_level = rpg.level;
+                    let prev_stage = rpg.guided_stage;
                     let outcome = sess.choose_selected_with_scripts(&esm, &mut rpg, hour);
+                    if rpg.guided_stage > prev_stage {
+                        trigger_autosave = true;
+                    }
+                    sync_scripted_actors(&scene.actors, runtimes, &rpg);
                     for sfx in &outcome.script_report.sounds {
                         audio.play_vfs_wav(&vfs, sfx, 0.78);
                     }
@@ -5554,8 +6127,12 @@ fn main() {
                                 format!("VATS {} -{:.0}", shot.part.label(), shot.damage)
                             };
                             *status = label.clone();
-                            hitmarker =
-                                Some((label, shot.part == VatsBodyPart::Head || shot.crit, now + 0.7));
+                            hitmarker = Some((
+                                label,
+                                shot.part == VatsBodyPart::Head || shot.crit,
+                                shot.crit,
+                                now + 0.7,
+                            ));
                             if shot.quest_toast.is_some() {
                                 trigger_autosave = true;
                             }
@@ -5577,7 +6154,7 @@ fn main() {
                             }
                         } else {
                             *status = format!("MISSED {}!", shot.part.label());
-                            hitmarker = Some(("MISS".into(), false, now + 0.45));
+                            hitmarker = Some(("MISS".into(), false, false, now + 0.45));
                         }
                     }
                     if done {
@@ -5725,6 +6302,133 @@ fn main() {
                         LockpickOutcome::OutOfPins => {
                             toast_msg = Some(("Out of Bobby Pins!".into(), now + 2.2));
                             close_overlay = true;
+                        }
+                    }
+                }
+            }
+            AppOverlay::Terminal(term) => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    if nav_up {
+                        term.move_selection(-1);
+                        if let Some(sfx) = term_tick_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.42);
+                        }
+                    }
+                    if nav_down {
+                        term.move_selection(1);
+                        if let Some(sfx) = term_tick_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.42);
+                        }
+                    }
+                    if nav_accept {
+                        if term.unlocked {
+                            if let Some(msg) = term.activate_entry(&mut rpg) {
+                                if let Some(sfx) = term_pass_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                }
+                                toast_msg = Some((msg, now + 2.6));
+                                trigger_autosave = true;
+                            }
+                        } else if term.locked_out {
+                            close_overlay = true;
+                        } else {
+                            let prev_lvl = rpg.level;
+                            match term.submit_guess(&mut rpg) {
+                                TerminalGuessOutcome::Unlocked {
+                                    xp_awarded,
+                                    linked_safe_unlocked,
+                                } => {
+                                    if let Some(sfx) = term_pass_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                    if rpg.level > prev_lvl {
+                                        if let Some(sfx) = levelup_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                        }
+                                    }
+                                    let msg = if linked_safe_unlocked {
+                                        if lang.is_zh() {
+                                            format!("终端破解成功 (+{xp_awarded} XP) — 联动保险箱已解锁！")
+                                        } else {
+                                            format!("Terminal Hacked (+{xp_awarded} XP) — Safe Unlocked!")
+                                        }
+                                    } else if lang.is_zh() {
+                                        format!("终端破解成功 (+{xp_awarded} XP)")
+                                    } else {
+                                        format!("Terminal Hacked (+{xp_awarded} XP)")
+                                    };
+                                    toast_msg = Some((msg, now + 3.0));
+                                    trigger_autosave = true;
+                                }
+                                TerminalGuessOutcome::Wrong { .. } => {
+                                    if let Some(sfx) = term_fail_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                    }
+                                }
+                                TerminalGuessOutcome::LockedOut => {
+                                    if let Some(sfx) = term_fail_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                    toast_msg = Some((
+                                        lang.pick("Terminal Locked Out!", "终端已锁定！").into(),
+                                        now + 2.4,
+                                    ));
+                                }
+                                TerminalGuessOutcome::AlreadyUnlocked => {}
+                            }
+                        }
+                    }
+                }
+            }
+            AppOverlay::Craft(craft) => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    if nav_up {
+                        craft.move_selection(-1);
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                        }
+                    }
+                    if nav_down {
+                        craft.move_selection(1);
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                        }
+                    }
+                    if nav_accept {
+                        let prev_lvl = rpg.level;
+                        match craft.craft_selected(&esm, &mut rpg) {
+                            CraftOutcome::Crafted {
+                                quest_completed,
+                                toast,
+                                ..
+                            } => {
+                                if quest_completed {
+                                    if let Some(sfx) =
+                                        quest_done_wav.as_deref().or(levelup_wav.as_deref())
+                                    {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                    trigger_autosave = true;
+                                } else if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.75);
+                                }
+                                if rpg.level > prev_lvl {
+                                    if let Some(sfx) = levelup_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                }
+                                toast_msg = Some((toast, now + 3.2));
+                            }
+                            CraftOutcome::MissingIngredients(_)
+                            | CraftOutcome::SurvivalTooLow { .. } => {
+                                if let Some(sfx) = term_fail_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                }
+                            }
                         }
                     }
                 }
@@ -6376,6 +7080,9 @@ fn main() {
                     *scene = next_scene;
                     *world_streamer = next_streamer;
                     actor_skin_bufs.clear();
+                    live_tracers.clear();
+                    active_dynamites.clear();
+                    active_explosions.clear();
                     renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     renderer.set_viewmodel_weapon(
                         &vfs,
@@ -6623,7 +7330,7 @@ fn main() {
                         args.compact_tex,
                     );
                 }
-                let (base_dmg, cooldown, max_range, is_melee) = rpg
+                let (base_dmg, cooldown, max_range, is_melee, is_explosive) = rpg
                     .equipped_weapon
                     .and_then(|wid| esm.weapons.get(&wid))
                     .map(|w| {
@@ -6632,51 +7339,191 @@ fn main() {
                             w.fire_cooldown_secs(),
                             if w.is_melee() { 140.0 } else { 3600.0 },
                             w.is_melee(),
+                            w.is_explosive(),
                         )
                     })
-                    .unwrap_or((10.0, 0.45, 130.0, true));
+                    .unwrap_or((10.0, 0.45, 130.0, true, false));
 
                 if rpg.consume_equipped_shot(&esm) {
                     fire_cooldown = cooldown;
                     vm_anim.recoil = 1.0;
-                    if !is_melee {
-                        vm_anim.muzzle_flash = 1.0;
-                    }
-                    let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
-                    audio.play_vfs_wav(&vfs, &shot_wav, 0.85);
-
                     let cam = camera_from_player(&player, &scene, aim_fov);
-                    let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
-                    if let Some(hit) = fire_hitscan_shot(
-                        cam.pos,
-                        cam.forward(),
-                        scaled_dmg,
-                        max_range,
-                        scene,
-                        runtimes,
-                        &mut rpg,
-                    ) {
-                        let label = if hit.headshot {
-                            format!("HEADSHOT -{:.0}", hit.damage)
-                        } else {
-                            format!("-{:.0}", hit.damage)
-                        };
-                        hitmarker = Some((label, hit.headshot, now + 0.55));
-                        if hit.quest_toast.is_some() {
-                            trigger_autosave = true;
+
+                    if is_explosive {
+                        let dyn_proj = throw_dynamite(
+                            cam.pos,
+                            cam.forward(),
+                            rpg.skill(Skill::Explosives),
+                        );
+                        active_dynamites.push(dyn_proj);
+                        if let Some(sfx) = dynamite_throw_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.88);
                         }
-                        if let Some(lvl) = hit.level_up_toast {
-                            if let Some(sfx) = levelup_wav.as_deref() {
-                                audio.play_vfs_wav(&vfs, sfx, 0.85);
+                        toast_msg = Some((
+                            lang.pick("Dynamite Thrown! (1.8s fuse)", "已投掷炸药！(1.8秒引信)")
+                                .into(),
+                            now + 1.8,
+                        ));
+                        // Refresh viewmodel if last dynamite stick was thrown
+                        renderer.set_viewmodel_weapon(
+                            &vfs,
+                            tex_pack,
+                            mesh_pack,
+                            active_viewmodel_model(&esm, &rpg),
+                            args.max_tex,
+                            args.compact_tex,
+                        );
+                    } else {
+                        if !is_melee {
+                            vm_anim.muzzle_flash = 1.0;
+                        }
+                        let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
+                        audio.play_vfs_wav(&vfs, &shot_wav, 0.85);
+
+                        let stealth_now = compute_stealth_state(
+                            player.walk_mode && player.crouching,
+                            player.foot_pos,
+                            player.eye_pos(),
+                            rpg.skill(Skill::Sneak),
+                            &scene.actors,
+                            runtimes,
+                            &scene.collider,
+                        );
+                        let sneak_crit = stealth_now == StealthState::Hidden;
+                        let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
+                        let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
+                        match fire_hitscan_shot_ex(
+                            cam.pos,
+                            cam.forward(),
+                            scaled_dmg,
+                            max_range,
+                            sneak_crit,
+                            scene,
+                            runtimes,
+                            &mut rpg,
+                        ) {
+                            ShotOutcome::Actor(hit) => {
+                                if !is_melee {
+                                    let col = if hit.sneak_crit {
+                                        [1.0, 0.78, 0.18]
+                                    } else {
+                                        [1.0, 0.92, 0.52]
+                                    };
+                                    live_tracers.push((muzzle_start, hit.hit_point, col, 0.16, 0.16));
+                                }
+                                let label = if hit.sneak_crit && hit.headshot {
+                                    if lang.is_zh() {
+                                        format!("潜行爆头 2.0x -{:.0}", hit.damage)
+                                    } else {
+                                        format!("SNEAK HEADSHOT 2.0x -{:.0}", hit.damage)
+                                    }
+                                } else if hit.sneak_crit {
+                                    if lang.is_zh() {
+                                        format!("潜行暴击 2.0x -{:.0}", hit.damage)
+                                    } else {
+                                        format!("SNEAK CRIT 2.0x -{:.0}", hit.damage)
+                                    }
+                                } else if hit.headshot {
+                                    if lang.is_zh() {
+                                        format!("爆头 -{:.0}", hit.damage)
+                                    } else {
+                                        format!("HEADSHOT -{:.0}", hit.damage)
+                                    }
+                                } else {
+                                    format!("-{:.0}", hit.damage)
+                                };
+                                hitmarker = Some((
+                                    label,
+                                    hit.headshot || hit.sneak_crit,
+                                    hit.sneak_crit,
+                                    now + 0.65,
+                                ));
+                                if hit.sneak_crit {
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.78);
+                                    }
+                                }
+                                if hit.quest_toast.is_some() {
+                                    trigger_autosave = true;
+                                }
+                                if let Some(lvl) = hit.level_up_toast {
+                                    if let Some(sfx) = levelup_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                    toast_msg = Some((lvl, now + 3.2));
+                                } else if let Some(qt) = hit.quest_toast {
+                                    if let Some(sfx) = quest_done_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                    }
+                                    toast_msg = Some((qt, now + 3.6));
+                                } else if hit.sneak_crit {
+                                    toast_msg = Some((
+                                        if lang.is_zh() {
+                                            format!("潜行暴击 2.0×！(-{:.0})", hit.damage)
+                                        } else {
+                                            format!("SNEAK ATTACK CRITICAL 2.0x! (-{:.0})", hit.damage)
+                                        },
+                                        now + 2.4,
+                                    ));
+                                } else if hit.killed {
+                                    toast_msg = Some((
+                                        format!("Defeated {} (+{} XP)", hit.actor_name, hit.xp_awarded),
+                                        now + 2.5,
+                                    ));
+                                }
                             }
-                            toast_msg = Some((lvl, now + 3.2));
-                        } else if let Some(qt) = hit.quest_toast {
-                            toast_msg = Some((qt, now + 3.2));
-                        } else if hit.killed {
-                            toast_msg = Some((
-                                format!("Defeated {} (+{} XP)", hit.actor_name, hit.xp_awarded),
-                                now + 2.5,
-                            ));
+                            ShotOutcome::Bottle {
+                                hit_point,
+                                toast,
+                                all_shattered,
+                                ..
+                            } => {
+                                if !is_melee {
+                                    live_tracers.push((
+                                        muzzle_start,
+                                        hit_point,
+                                        [1.0, 0.92, 0.52],
+                                        0.16,
+                                        0.16,
+                                    ));
+                                }
+                                if let Some(sfx) = glass_shatter_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.88);
+                                }
+                                if all_shattered {
+                                    if let Some(sfx) = quest_done_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.82);
+                                    }
+                                    trigger_autosave = true;
+                                }
+                                let msg = if lang.is_zh() {
+                                    if all_shattered {
+                                        "3/3 击碎全部瓶子！+35 XP".to_string()
+                                    } else {
+                                        format!("击碎靶瓶 ({}/3)", rpg.bottles_shot)
+                                    }
+                                } else {
+                                    toast
+                                };
+                                hitmarker = Some((
+                                    format!("{}/3", rpg.bottles_shot),
+                                    all_shattered,
+                                    false,
+                                    now + 0.55,
+                                ));
+                                toast_msg = Some((msg, now + 2.8));
+                            }
+                            ShotOutcome::Miss { end_point } => {
+                                if !is_melee {
+                                    live_tracers.push((
+                                        muzzle_start,
+                                        end_point,
+                                        [1.0, 0.90, 0.48],
+                                        0.12,
+                                        0.12,
+                                    ));
+                                }
+                            }
                         }
                     }
                 } else {
@@ -6784,6 +7631,9 @@ fn main() {
                                         *scene = next_scene;
                                         *world_streamer = next_streamer;
                                         actor_skin_bufs.clear();
+                                        live_tracers.clear();
+                                        active_dynamites.clear();
+                                        active_explosions.clear();
                                         renderer.upload_scene(
                                             scene,
                                             &vfs,
@@ -6932,8 +7782,62 @@ fn main() {
                             hint_dismissed_by_action = true;
                             overlay =
                                 AppOverlay::CharGen(CharGenOverlayState::from_rpg(&rpg));
+                        } else if act.is_campfire() {
+                            if let Some(sfx) = ui_ok_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            saved_capture_before_modal = mouse_captured;
+                            mouse_captured = false;
+                            window.set_relative_mouse(false);
+                            hint_dismissed_by_action = true;
+                            overlay = AppOverlay::Craft(CampfireCraftSession::new());
+                        } else if let Some(herb_edid) = act.forage_herb_alch_edid() {
+                            if let Some(alch) = esm.find_alch_by_edid(herb_edid) {
+                                rpg.add_item(&esm, alch.form_id, 1);
+                            }
+                            rpg.picked_up_refs.insert(act.form_id);
+                            if let Some(sfx) = pickup_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            toast_msg = Some((
+                                if lang.is_zh() {
+                                    format!("采集获得 {}", act.name)
+                                } else {
+                                    format!("Harvested {}", act.name)
+                                },
+                                now + 2.2,
+                            ));
                         } else {
                             toast_msg = Some((format!("Activated {}", act.name), now + 2.0));
+                        }
+                    }
+                    LookHit::Terminal(idx) => {
+                        let term = &scene.terminals[idx];
+                        let req = openbryo_world::gameplay::required_science_skill(term.difficulty);
+                        let already = term.unlocked_by_default
+                            || rpg.hacked_terminals.contains(&term.form_id);
+                        if !already && rpg.skill(Skill::Science) < req {
+                            let cur = rpg.skill(Skill::Science);
+                            toast_msg = Some((
+                                if lang.is_zh() {
+                                    format!("需要 科学 {req}（当前：{cur}）")
+                                } else {
+                                    format!("Requires Science {req} (current: {cur})")
+                                },
+                                now + 2.6,
+                            ));
+                        } else {
+                            if let Some(sfx) = term_open_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            saved_capture_before_modal = mouse_captured;
+                            mouse_captured = false;
+                            window.set_relative_mouse(false);
+                            hint_dismissed_by_action = true;
+                            let term_rec = esm.terminals.get(&term.base_id);
+                            overlay = AppOverlay::Terminal(TerminalHackSession::open(
+                                term, term_rec, &rpg,
+                            ));
                         }
                     }
                     LookHit::Actor { index, dist } if dist <= ACTOR_INTERACT_REACH => {
@@ -7142,7 +8046,26 @@ fn main() {
                 }
             }
 
-            // Step Hostile Creature AI
+            // Auto-start Ghost Town Gunfight if player recruited allies & walks onto Goodsprings main street
+            if rpg.guided_stage == GUIDED_STAGE_RECRUIT_TOWN
+                && rpg.recruited_ally_count() >= 1
+                && !rpg.gunfight_started
+                && !rpg.gunfight_victory
+                && !scene.is_interior
+                && scene.name.to_ascii_lowercase().contains("goodsprings")
+            {
+                let street_mid = Vec3::new(-68660.0, 2600.0, player.foot_pos.z);
+                if player.foot_pos.sub(street_mid).length() < 620.0 {
+                    let msg = rpg.begin_ghost_town_gunfight(&esm);
+                    toast_msg = Some((msg, now + 3.6));
+                    trigger_autosave = true;
+                }
+            }
+
+            // Synchronize scripted Companion Follower & Ghost Town Gunfight Raid Actors
+            sync_scripted_actors(&scene.actors, runtimes, &rpg);
+
+            // Step Hostile, Allied Ranged Gunfire & Companion Follow AI
             let ai_events = step_actors_ai(
                 dt,
                 player.foot_pos,
@@ -7151,6 +8074,27 @@ fn main() {
                 runtimes,
                 &scene.collider,
             );
+            if !ai_events.tracers.is_empty() {
+                for tr in &ai_events.tracers {
+                    live_tracers.push((tr.start, tr.end, tr.color, 0.18, 0.18));
+                }
+                if now - last_npc_gun_sfx > 0.12 {
+                    if let Some(sfx) = npc_gunfire_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.52);
+                    }
+                    last_npc_gun_sfx = now;
+                }
+            }
+            for (_, fid, name) in ai_events.npc_kills {
+                rpg.dead_actors.insert(fid);
+                if let Some(qt) = rpg.on_actor_killed(&name) {
+                    if let Some(sfx) = quest_done_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.88);
+                    }
+                    toast_msg = Some((qt, now + 4.5));
+                    trigger_autosave = true;
+                }
+            }
             if ai_events.player_damage_taken > 0.0 {
                 rpg.hp = (rpg.hp - ai_events.player_damage_taken).max(0.0);
                 damage_flash = 1.0;
@@ -7169,11 +8113,82 @@ fn main() {
                     ));
                 }
             }
+
+            // Step flying Dynamite sticks, bounce physics & AOE fireball detonations!
+            let detonations = step_dynamite_projectiles(
+                dt,
+                &mut active_dynamites,
+                scene,
+                &scene.actors,
+                runtimes,
+                &mut rpg,
+            );
+            for det in detonations {
+                active_explosions.push(ExplosionEffect {
+                    pos: det.pos,
+                    max_radius: det.radius * 0.72,
+                    age: 0.0,
+                    duration: 0.65,
+                });
+                if let Some(sfx) = explosion_wav.as_deref() {
+                    audio.play_vfs_wav(&vfs, sfx, 0.95);
+                }
+                if !det.hits.is_empty() {
+                    let top_dmg = det
+                        .hits
+                        .iter()
+                        .map(|(_, _, d, _)| *d)
+                        .fold(0.0f32, f32::max);
+                    hitmarker = Some((
+                        if lang.is_zh() {
+                            format!("炸药爆破 -{:.0} x{}", top_dmg, det.hits.len())
+                        } else {
+                            format!("DYNAMITE -{:.0} x{}", top_dmg, det.hits.len())
+                        },
+                        true,
+                        true,
+                        now + 0.75,
+                    ));
+                }
+                if det.quest_toast.is_some() {
+                    trigger_autosave = true;
+                }
+                if let Some(lvl) = det.level_up_toast {
+                    if let Some(sfx) = levelup_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.85);
+                    }
+                    toast_msg = Some((lvl, now + 3.4));
+                } else if let Some(qt) = det.quest_toast {
+                    if let Some(sfx) = quest_done_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.90);
+                    }
+                    toast_msg = Some((qt, now + 4.5));
+                } else if !det.hits.is_empty() {
+                    toast_msg = Some((
+                        if lang.is_zh() {
+                            format!("炸药引爆！命中 {} 个目标！", det.hits.len())
+                        } else {
+                            format!("Dynamite hit {} target(s)!", det.hits.len())
+                        },
+                        now + 2.4,
+                    ));
+                }
+            }
         } else {
             reload_hold_secs = 0.0;
             reload_hold_fired = false;
             last_frame_sprinting = false;
         }
+
+        // Advance active tracer & explosion visual decay
+        for tr in &mut live_tracers {
+            tr.3 -= dt;
+        }
+        live_tracers.retain(|tr| tr.3 > 0.0);
+        for ex in &mut active_explosions {
+            ex.age += dt;
+        }
+        active_explosions.retain(|ex| ex.age < ex.duration);
 
         // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
@@ -7243,11 +8258,12 @@ fn main() {
             let active_toast = toast_msg
                 .as_ref()
                 .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
-            let active_hitmarker = hitmarker.as_ref().and_then(|(label, hs, until)| {
+            let active_hitmarker = hitmarker.as_ref().and_then(|(label, hs, sc, until)| {
                 if now < *until {
                     Some(HitMarkerState {
                         label: label.clone(),
                         headshot: *hs,
+                        sneak_crit: *sc,
                         alpha: ((*until - now) as f32 / 0.55).clamp(0.0, 1.0),
                     })
                 } else {
@@ -7309,14 +8325,46 @@ fn main() {
 
             let poses: Vec<ActorRenderPose> =
                 runtimes.iter().map(ActorRuntime::to_render_pose).collect();
+            let hidden_refs = combined_hidden_refs(&rpg);
+            let vfx_frame = WorldVfxFrame {
+                tracers: live_tracers
+                    .iter()
+                    .map(|&(start, end, color, rem, max_life)| TracerVfx {
+                        start,
+                        end,
+                        color,
+                        alpha: (rem / max_life.max(0.01)).clamp(0.0, 1.0),
+                    })
+                    .collect(),
+                dynamites: active_dynamites
+                    .iter()
+                    .map(|d| DynamiteVfx {
+                        pos: d.pos,
+                        fuse_frac: (d.fuse_remaining / DYNAMITE_FUSE_SECS).clamp(0.0, 1.0),
+                    })
+                    .collect(),
+                explosions: active_explosions
+                    .iter()
+                    .map(|ex| ExplosionVfx {
+                        pos: ex.pos,
+                        radius: ex.current_radius(),
+                        progress: ex.progress(),
+                        alpha: ex.alpha(),
+                    })
+                    .collect(),
+            };
+            let has_vfx = !vfx_frame.tracers.is_empty()
+                || !vfx_frame.dynamites.is_empty()
+                || !vfx_frame.explosions.is_empty();
             let params = RenderParams {
                 time_sec: elapsed,
                 hour,
                 draw_dist_scale: args.draw_dist,
                 render_scale,
                 actor_poses: &poses,
-                hidden_refs: &rpg.picked_up_refs,
+                hidden_refs: &hidden_refs,
                 viewmodel: vm_anim,
+                vfx: if has_vfx { Some(&vfx_frame) } else { None },
                 hud: hud_state.as_ref(),
             };
 
@@ -7350,6 +8398,9 @@ fn main() {
 
         if return_to_main_menu {
             audio.stop_voice();
+            live_tracers.clear();
+            active_dynamites.clear();
+            active_explosions.clear();
             renderer.clear_scene();
             active_world = None;
             dialogue_cam = None;

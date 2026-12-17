@@ -161,6 +161,8 @@ pub struct NpcRecord {
     pub skeleton_model: Option<String>,
     pub inventory: Vec<u32>,
     pub item_counts: Vec<(u32, i32)>,
+    /// `SNAM` faction memberships `(faction_form_id, rank)`.
+    pub factions: Vec<(u32, i8)>,
 }
 
 impl NpcRecord {
@@ -184,6 +186,8 @@ pub struct CreaRecord {
     pub attack_damage: i16,
     pub aggression: u8,
     pub inventory: Vec<(u32, i32)>,
+    /// `SNAM` faction memberships `(faction_form_id, rank)`.
+    pub factions: Vec<(u32, i8)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -252,6 +256,13 @@ impl WeaponRecord {
         self.anim_type <= 2
     }
 
+    pub fn is_explosive(&self) -> bool {
+        self.anim_type == 10
+            || self.anim_type == 11
+            || self.edid.to_ascii_lowercase().contains("dynamite")
+            || self.edid.to_ascii_lowercase().contains("grenade")
+    }
+
     pub fn fire_cooldown_secs(&self) -> f32 {
         let base = match self.anim_type {
             0..=2 => 0.55, // melee
@@ -298,6 +309,58 @@ pub struct MiscRecord {
     pub model: Option<String>,
     pub value: i32,
     pub weight: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalMenuItem {
+    pub label: String,
+    pub result_text: String,
+    pub note_id: Option<u32>,
+}
+
+/// Bethesda `TERM` computer terminal record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`/`RNAM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    /// `DNAM[0]`: `0=Very Easy`, `1=Easy`, `2=Average`, `3=Hard`, `4=Very Hard`, `5=Requires Key`.
+    pub difficulty: u8,
+    /// `DNAM[1]`: bit 0 = Leveled, bit 1 = Unlocked, bit 2 = Alternate Colors, bit 3 = Hide Welcome.
+    pub flags: u8,
+    pub items: Vec<TerminalMenuItem>,
+}
+
+impl TerminalRecord {
+    pub fn is_unlocked_by_default(&self) -> bool {
+        (self.flags & 0x02) != 0
+    }
+
+    pub fn required_science(&self) -> u8 {
+        match self.difficulty {
+            0 => 0,
+            1 => 25,
+            2 => 50,
+            3 => 75,
+            4 => 100,
+            _ => 0,
+        }
+    }
+
+    pub fn difficulty_label(&self) -> &'static str {
+        if self.is_unlocked_by_default() {
+            return "Unlocked";
+        }
+        match self.difficulty {
+            0 => "Very Easy",
+            1 => "Easy",
+            2 => "Average",
+            3 => "Hard",
+            4 => "Very Hard",
+            _ => "Requires Key",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -779,6 +842,8 @@ pub struct PlacedRef {
     pub xtel: Option<DoorTeleport>,
     pub lock: Option<LockData>,
     pub owner_id: Option<u32>,
+    /// `XLKR` Linked Reference FormID (e.g. a `TERM` linked to a locked Safe `REFR`).
+    pub linked_ref_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -849,6 +914,8 @@ pub struct EsmIndex {
     pub scripts: HashMap<u32, ScriptRecord>,
     pub voice_types: HashMap<u32, String>,
     pub loading_screens: Vec<LoadingScreenRecord>,
+    pub terminals: HashMap<u32, TerminalRecord>,
+    pub factions: HashMap<u32, String>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -889,6 +956,8 @@ impl EsmIndex {
         let mut scripts = HashMap::new();
         let mut voice_types = HashMap::new();
         let mut loading_screens = Vec::new();
+        let mut terminals = HashMap::new();
+        let mut factions = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -922,8 +991,12 @@ impl EsmIndex {
                         b"AMMO" => parse_ammos_buf(&data, &mut ammos)?,
                         b"MISC" => parse_miscs_buf(&data, &mut miscs)?,
                         b"CONT" => parse_containers_buf(&data, &mut containers)?,
+                        b"TERM" => parse_terminals_buf(&data, &mut terminals)?,
                         _ => {}
                     }
+                } else if &label == b"FACT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_factions_buf(&data, &mut factions)?;
                 } else if &label == b"ARMA" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_armors_buf(&data, &mut armors)?;
@@ -1038,6 +1111,8 @@ impl EsmIndex {
             scripts,
             voice_types,
             loading_screens,
+            terminals,
+            factions,
             texture_sets,
             land_textures,
             interior_cells,
@@ -1118,6 +1193,8 @@ impl EsmIndex {
             scripts,
             voice_types: HashMap::new(),
             loading_screens: Vec::new(),
+            terminals: HashMap::new(),
+            factions: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
@@ -1136,6 +1213,26 @@ impl EsmIndex {
     pub fn with_loading_screens(mut self, loading_screens: Vec<LoadingScreenRecord>) -> Self {
         self.loading_screens = loading_screens;
         self
+    }
+
+    pub fn with_terminals(mut self, terminals: HashMap<u32, TerminalRecord>) -> Self {
+        self.terminals = terminals;
+        self
+    }
+
+    pub fn with_factions(mut self, factions: HashMap<u32, String>) -> Self {
+        self.factions = factions;
+        self
+    }
+
+    pub fn find_terminal_by_edid(&self, edid: &str) -> Option<&TerminalRecord> {
+        self.terminals
+            .values()
+            .find(|t| t.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_faction_edid(&self, faction_id: u32) -> Option<&str> {
+        self.factions.get(&faction_id).map(String::as_str)
     }
 
     /// Resolve the `VTYP` Voice Type EDID (e.g. `"MaleUniqueDocMitchell"`, `"RobotVictor"`)
@@ -1403,9 +1500,14 @@ impl EsmIndex {
     }
 
     pub fn find_interior_cell(&self, edid: &str) -> Option<&CellMeta> {
+        let alias = if edid.eq_ignore_ascii_case("GSVictorsShack") {
+            "GSShackVictorInt"
+        } else {
+            edid
+        };
         self.interior_cells
             .iter()
-            .find(|c| c.edid.eq_ignore_ascii_case(edid))
+            .find(|c| c.edid.eq_ignore_ascii_case(alias) || c.edid.eq_ignore_ascii_case(edid))
     }
 
     pub fn find_exterior_cell_by_edid<'a>(
@@ -2097,6 +2199,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut skeleton_model = None;
         let mut inventory = Vec::new();
         let mut item_counts = Vec::new();
+        let mut factions = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -2177,6 +2280,13 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                         item_counts.push((item_id, count));
                     }
                 }
+                b"SNAM" if sub_data.len() >= 5 => {
+                    let fid = u32_le(&sub_data[0..4]);
+                    let rank = sub_data[4] as i8;
+                    if fid != 0 {
+                        factions.push((fid, rank));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2201,6 +2311,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 skeleton_model,
                 inventory,
                 item_counts,
+                factions,
             },
         );
         Ok(())
@@ -2225,6 +2336,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut attack_damage = 0i16;
         let mut aggression = 0u8;
         let mut inventory = Vec::new();
+        let mut factions = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -2278,6 +2390,13 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         inventory.push((item_id, count));
                     }
                 }
+                b"SNAM" if sub_data.len() >= 5 => {
+                    let fid = u32_le(&sub_data[0..4]);
+                    let rank = sub_data[4] as i8;
+                    if fid != 0 {
+                        factions.push((fid, rank));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2297,6 +2416,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 attack_damage,
                 aggression,
                 inventory,
+                factions,
             },
         );
         Ok(())
@@ -3196,6 +3316,88 @@ fn parse_voice_types_buf(buf: &[u8], out: &mut HashMap<u32, String>) -> Result<(
     })
 }
 
+fn parse_factions_buf(buf: &[u8], out: &mut HashMap<u32, String>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"FACT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            if &sub_sig == b"EDID" {
+                let edid = read_cstr(sub_data);
+                if !edid.is_empty() {
+                    out.insert(form_id, edid);
+                }
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn parse_terminals_buf(buf: &[u8], out: &mut HashMap<u32, TerminalRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"TERM" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut desc = String::new();
+        let mut difficulty = 0u8;
+        let mut tflags = 0u8;
+        let mut items: Vec<TerminalMenuItem> = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"DESC" => desc = read_cstr(sub_data),
+                b"DNAM" if !sub_data.is_empty() => {
+                    difficulty = sub_data[0];
+                    if sub_data.len() >= 2 {
+                        tflags = sub_data[1];
+                    }
+                }
+                b"ITXT" => {
+                    let label = read_cstr(sub_data);
+                    items.push(TerminalMenuItem {
+                        label,
+                        result_text: String::new(),
+                        note_id: None,
+                    });
+                }
+                b"RNAM" => {
+                    if let Some(last) = items.last_mut() {
+                        last.result_text = read_cstr(sub_data);
+                    }
+                }
+                b"TNAM" if sub_data.len() >= 4 => {
+                    if let Some(last) = items.last_mut() {
+                        let nid = u32_le(&sub_data[0..4]);
+                        if nid != 0 {
+                            last.note_id = Some(nid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            TerminalRecord {
+                form_id,
+                edid,
+                full_name,
+                desc,
+                difficulty,
+                flags: tflags,
+                items,
+            },
+        );
+        Ok(())
+    })
+}
+
 fn parse_globals_buf(buf: &[u8], out: &mut HashMap<u32, GlobalRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"GLOB" || (flags & REC_FLAG_DELETED) != 0 {
@@ -3701,6 +3903,7 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
     let mut xtel = None;
     let mut lock = None;
     let mut owner_id = None;
+    let mut linked_ref_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -3746,6 +3949,12 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                 let id = u32_le(&data[0..4]);
                 if id != 0 {
                     owner_id = Some(id);
+                }
+            }
+            b"XLKR" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    linked_ref_id = Some(id);
                 }
             }
             b"XTEL" if data.len() >= 28 => {
@@ -3794,6 +4003,7 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         xtel,
         lock,
         owner_id,
+        linked_ref_id,
     })
 }
 
@@ -4783,5 +4993,85 @@ mod tests {
             "textures\\interface\\loading\\loading_desktop01.dds"
         );
         assert!(esm.loading_screens[0].desc.contains("V.A.T.S."));
+    }
+
+    #[test]
+    fn esm_term_fact_and_xlkr_parse_cleanly() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        let term_body = [
+            sub(b"EDID", b"DefaultUnlockTermDESK1Easy\0"),
+            sub(b"FULL", b"Terminal\0"),
+            sub(b"MODL", b"Clutter\\Terminal\\TerminalDesk01.NIF\0"),
+            sub(b"DESC", b"SoftLock Solutions, Inc\r\n> Welcome, USER\0"),
+            sub(b"DNAM", &[1u8, 0, 5, 0]),
+            sub(b"ITXT", b"Disengage Lock\0"),
+            sub(b"RNAM", b"Clearance granted, Unlocking...\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"TERM", 0, &rec(b"TERM", 0, 0x0006_4b87, &term_body)));
+
+        let fact_body = sub(b"EDID", b"GoodspringsPowderGangFaction\0");
+        esm_bytes.extend_from_slice(&grup(b"FACT", 0, &rec(b"FACT", 0, 0x0010_4c7e, &fact_body)));
+
+        let mut snam = Vec::new();
+        snam.extend_from_slice(&0x0010_4c7eu32.to_le_bytes());
+        snam.push(0u8);
+        snam.extend_from_slice(&[0u8; 3]);
+        let npc_body = [
+            sub(b"EDID", b"GSJoeCobb\0"),
+            sub(b"FULL", b"Joe Cobb\0"),
+            sub(b"SNAM", &snam),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"NPC_", 0, &rec(b"NPC_", 0, 0x0010_4c67, &npc_body)));
+
+        let cell_rec = rec(b"CELL", 0, 0x0010_8f39, &sub(b"EDID", b"GSSchoolHouse\0"));
+        let mut pos_data = Vec::new();
+        for f in [487.6f32, -1862.8, 3403.1, 0.0, 0.0, 0.0] {
+            pos_data.extend_from_slice(&f.to_le_bytes());
+        }
+        let term_refr = rec(
+            b"REFR",
+            0,
+            0x0011_a30a,
+            &[
+                sub(b"NAME", &0x0006_4b87u32.to_le_bytes()),
+                sub(b"XLKR", &0x0011_64c0u32.to_le_bytes()),
+                sub(b"DATA", &pos_data),
+            ]
+            .concat(),
+        );
+        let cell_ch = grup(
+            &0x0010_8f39u32.to_le_bytes(),
+            6,
+            &grup(&0x0010_8f39u32.to_le_bytes(), 8, &term_refr),
+        );
+        esm_bytes.extend_from_slice(&grup(b"CELL", 0, &[cell_rec, cell_ch].concat()));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_esm_term_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        let term = esm.find_terminal_by_edid("DefaultUnlockTermDESK1Easy").unwrap();
+        assert_eq!(term.difficulty, 1);
+        assert_eq!(term.required_science(), 25);
+        assert!(!term.is_unlocked_by_default());
+        assert_eq!(term.items.len(), 1);
+        assert_eq!(term.items[0].label, "Disengage Lock");
+        assert!(term.items[0].result_text.contains("Unlocking"));
+
+        assert_eq!(
+            esm.find_faction_edid(0x0010_4c7e),
+            Some("GoodspringsPowderGangFaction")
+        );
+        let cobb = esm.find_npc_by_edid("GSJoeCobb").unwrap();
+        assert_eq!(cobb.factions, vec![(0x0010_4c7e, 0)]);
+
+        let cell = esm.find_interior_cell("GSSchoolHouse").unwrap();
+        let contents = esm.load_cell_contents(cell.child_grup.unwrap()).unwrap();
+        assert_eq!(contents.refrs[0].linked_ref_id, Some(0x0011_64c0));
+        let _ = std::fs::remove_file(&tmp);
     }
 }
