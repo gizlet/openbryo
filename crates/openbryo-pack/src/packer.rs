@@ -2493,11 +2493,27 @@ fn pack_scene_voices(
         return Ok((0, bytes, 0, 0));
     }
 
-    // Collect candidate `(priority, pack_key, vfs_path)` tuples.
-    // Priority 0: Goodsprings quests (`VCG*`, `VFreeformG*`, `VGS*`, `GS*`) & `GREETING`
-    // Priority 1: Other conversation (`dialogue_type == 0`) lines for packed speakers
-    let mut candidates: Vec<(u8, String, String)> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    // Collect candidate `(priority, pack_key, vfs_path)` tuples, keeping the highest-priority
+    // (lowest numeric) tier when a clip appears in multiple sweeps so opening & Chapter 1 lines
+    // are never starved alphabetically by generic/Mojave-wide greetings or barks:
+    //   0: Opening quest (`VCG00`, `VCG01*` incl. `VCG01Test`) & all Doc Mitchell lines
+    //   1: Other Chapter 1 / Goodsprings quests (`VCG02*`, `VCG03*`, `VMS16*`, `VFreeformG*`, `VGS*`, `GS*`)
+    //   2: Other `GREETING` lines for packed speakers
+    //   3: Up to 6 ambient `HELLO` barks per packed voice type
+    //   4: Other conversation (`dialogue_type == 0`) lines for packed speakers
+    let mut best_candidates: HashMap<String, (u8, String)> = HashMap::new();
+    let mut record_candidate = |prio: u8, key: String, vfs_path: &str| {
+        match best_candidates.get_mut(&key) {
+            Some((existing_prio, existing_path)) if prio < *existing_prio => {
+                *existing_prio = prio;
+                *existing_path = vfs_path.to_string();
+            }
+            Some(_) => {}
+            None => {
+                best_candidates.insert(key, (prio, vfs_path.to_string()));
+            }
+        }
+    };
 
     for (base_id, vt_low) in &speaker_vts {
         let Some(info_indices) = dialogue.speaker_infos.get(base_id) else {
@@ -2509,31 +2525,46 @@ fn pack_scene_voices(
                 continue;
             };
             let topic_low = topic.edid.to_ascii_lowercase();
-            let is_greeting = topic_low == "greeting" || topic_low == "hello";
+            let is_greeting = topic_low == "greeting";
+            let is_hello = topic_low == "hello";
             let is_gs_scene_conv = topic.dialogue_type == 1
                 && (topic_low.starts_with("gs")
                     || topic_low.starts_with("vcg")
                     || topic_low.starts_with("vms16"));
-            if topic.dialogue_type != 0 && !is_greeting && !is_gs_scene_conv {
-                continue;
-            }
             let quest_edid_low = esm
                 .quests
                 .get(&info.quest_id)
                 .map(|q| q.edid.to_ascii_lowercase())
                 .unwrap_or_default();
-            let is_ch1_quest = quest_edid_low.starts_with("vcg0")
+            let is_opening_quest = quest_edid_low == "vcg00" || quest_edid_low.starts_with("vcg01");
+            let is_ch1_quest = quest_edid_low.starts_with("vcg02")
+                || quest_edid_low.starts_with("vcg03")
                 || quest_edid_low.starts_with("vfreeformg")
                 || quest_edid_low.starts_with("vgs")
                 || quest_edid_low.starts_with("gs")
                 || quest_edid_low.starts_with("vms16")
                 || quest_edid_low.contains("goodsprings");
-            let prio = if is_ch1_quest || is_greeting {
+            if topic.dialogue_type != 0
+                && !is_greeting
+                && !is_hello
+                && !is_gs_scene_conv
+                && !is_opening_quest
+                && vt_low != "maleuniquedocmitchell"
+            {
+                continue;
+            }
+            if is_hello && !is_opening_quest && vt_low != "maleuniquedocmitchell" {
+                // Non-opening `HELLO` barks are capped at 6 per voice type in the sweep below.
+                continue;
+            }
+            let prio = if is_opening_quest || vt_low == "maleuniquedocmitchell" {
                 0
-            } else if vt_low == "maleuniquedocmitchell" {
-                0
-            } else {
+            } else if is_ch1_quest {
                 1
+            } else if is_greeting {
+                2
+            } else {
+                4
             };
 
             let resp_count = info.responses.len().max(1);
@@ -2546,32 +2577,36 @@ fn pack_scene_voices(
                     .unwrap_or((r_idx + 1) as u8);
                 if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    if seen_keys.insert(key.clone()) {
-                        candidates.push((prio, key, vfs_path.clone()));
-                    }
+                    record_candidate(prio, key, vfs_path);
                 }
             }
         }
     }
 
-    // Also sweep Chapter 1 quests (`VCG01`, `VCG02`, `VFreeformGoodsprings`) for shared/untagged INFOs
-    // matching any packed speaker's voice type (e.g., Doc Mitchell intro lines without GetIsID CTDA).
+    // Also sweep opening & Chapter 1 quests (`VCG00`, `VCG01*`, `VCG02`, `VFreeformGoodsprings`, etc.)
+    // for shared/untagged INFOs matching any packed speaker's voice type (e.g., Doc Mitchell intro
+    // lines without a `GetIsID` CTDA).
     for info in &dialogue.infos {
         let Some(q) = esm.quests.get(&info.quest_id) else {
             continue;
         };
         let qlow = q.edid.to_ascii_lowercase();
-        if !(qlow.starts_with("vcg01")
-            || qlow.starts_with("vcg02")
+        let is_opening = qlow == "vcg00" || qlow.starts_with("vcg01");
+        let is_ch1 = qlow.starts_with("vcg02")
             || qlow.starts_with("vcg03")
             || qlow.starts_with("vms16")
             || qlow.starts_with("vfreeformgoodsprings")
-            || qlow.starts_with("vgs"))
-        {
+            || qlow.starts_with("vgs");
+        if !is_opening && !is_ch1 {
             continue;
         }
         let resp_count = info.responses.len().max(1);
         for vt_low in &vt_set {
+            let prio = if is_opening || vt_low == "maleuniquedocmitchell" {
+                0
+            } else {
+                1
+            };
             for r_idx in 0..resp_count {
                 let rnum = info
                     .response_numbers
@@ -2581,16 +2616,14 @@ fn pack_scene_voices(
                     .unwrap_or((r_idx + 1) as u8);
                 if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    if seen_keys.insert(key.clone()) {
-                        candidates.push((0, key, vfs_path.clone()));
-                    }
+                    record_candidate(prio, key, vfs_path);
                 }
             }
         }
     }
 
-    // Also include up to 6 ambient `HELLO` voice barks per packed voice type so approaching
-    // Goodsprings townsfolk triggers authentic voiced `HELLO` barks in Standalone mode!
+    // Also include up to 6 ambient `HELLO` voice barks per packed voice type (at tier 3, below
+    // quest dialogue and greetings) so approaching townsfolk stays voiced in Standalone mode.
     let mut hello_per_vt: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (&dial_id, topic) in &dialogue.topics {
@@ -2614,15 +2647,17 @@ fn pack_scene_voices(
                 }
                 if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    if seen_keys.insert(key.clone()) {
-                        candidates.push((0, key, vfs_path.clone()));
-                        *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;
-                    }
+                    record_candidate(3, key, vfs_path);
+                    *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;
                 }
             }
         }
     }
 
+    let mut candidates: Vec<(u8, String, String)> = best_candidates
+        .into_iter()
+        .map(|(key, (prio, path))| (prio, key, path))
+        .collect();
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut entries: Vec<(String, VoiceFormat, Vec<u8>)> = Vec::new();
