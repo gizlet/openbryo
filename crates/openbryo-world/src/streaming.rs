@@ -1,9 +1,11 @@
-//! Seamless sliding-window exterior worldspace cell streaming across the Mojave Wasteland.
+//! Seamless sliding-window exterior worldspace cell streaming & `< 256 MiB` memory budget
+//! enforcement across the Mojave Wasteland (both Raw `Data/` and Standalone `PackedData` v13 1×1 tiles).
 //!
-//! Maintains a `HashMap<(i32, i32), CellChunk>` centered on the player's current grid cell
-//! `(floor(x / 4096), floor(y / 4096))`. Crossing a cell boundary unloads only cells outside
-//! the new window, loads ONLY the newly entered edge cells (1–3 cells for radius 1), and
-//! rebuilds the active `Scene` + `SpatialCollider` while preserving player physics & kept actors.
+//! Maintains an LRU tile cache (`max_cached_tiles = 12`) plus the active `(2r+1)×(2r+1)` sliding
+//! window centered on `(floor(x / 4096), floor(y / 4096))`. Crossing a cell boundary loads ONLY
+//! newly entered edge tiles, evicts stale inactive tiles & oversized `NifCache` entries to hold
+//! total memory strictly below `256 MiB` on 1 GiB handhelds, and assembles the active `Scene`
+//! + `SpatialCollider` + stitched `NAVM` while preserving live actor runtimes & companions.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +28,14 @@ use crate::scene::{
     TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
-use crate::MeshBatch;
+use crate::{MeshBatch, Vertex};
+
+/// Strict handheld memory ceiling for streamed exterior tiles + active scene + NIF + GPU textures.
+pub const STREAMING_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Default maximum exterior 1×1 tiles retained in the LRU cache (active 3×3 = 9 + 3 warm).
+pub const MAX_CACHED_TILES_DEFAULT: usize = 12;
+/// Strict CPU cap for cross-cell parsed `NifCache` entries (`<= 32 MiB`).
+pub const MAX_NIF_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Convert world `(x, y)` coordinates to Bethesda exterior cell grid `(gx, gy)`.
 #[inline]
@@ -70,6 +79,90 @@ pub fn diff_streaming_window(
     (to_unload, to_load)
 }
 
+/// Live memory telemetry exposed by `WorldStreamer` / `StreamingMemoryBudget`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamingBudgetStats {
+    pub cpu_bytes: usize,
+    pub cached_tiles_bytes: usize,
+    pub active_scene_bytes: usize,
+    pub nif_cache_bytes: usize,
+    pub gpu_tex_bytes: usize,
+    pub active_tiles: usize,
+    pub cached_tiles: usize,
+    pub evicted_tiles: usize,
+    pub evicted_nifs: usize,
+    pub peak_total_bytes: usize,
+}
+
+impl StreamingBudgetStats {
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.cpu_bytes.saturating_add(self.gpu_tex_bytes)
+    }
+
+    #[inline]
+    pub fn peak_total_mib(&self) -> f64 {
+        self.peak_total_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Handheld streaming memory budget controller (`< 256 MiB` total, `<= 12` cached tiles, `<= 32 MiB` NIF cache).
+#[derive(Clone, Debug)]
+pub struct StreamingMemoryBudget {
+    pub max_total_bytes: usize,
+    pub max_nif_cache_bytes: usize,
+    pub max_cached_tiles: usize,
+    pub stats: StreamingBudgetStats,
+}
+
+impl Default for StreamingMemoryBudget {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: STREAMING_MEMORY_BUDGET_BYTES,
+            max_nif_cache_bytes: MAX_NIF_CACHE_BYTES,
+            max_cached_tiles: MAX_CACHED_TILES_DEFAULT,
+            stats: StreamingBudgetStats::default(),
+        }
+    }
+}
+
+impl StreamingMemoryBudget {
+    pub fn new(max_total_bytes: usize, max_cached_tiles: usize) -> Self {
+        Self {
+            max_total_bytes,
+            max_nif_cache_bytes: MAX_NIF_CACHE_BYTES.min(max_total_bytes / 4),
+            max_cached_tiles: max_cached_tiles.max(9),
+            stats: StreamingBudgetStats::default(),
+        }
+    }
+
+    /// Record current live sizes and update `peak_total_bytes`.
+    pub fn update_sample(
+        &mut self,
+        cached_tiles_bytes: usize,
+        active_scene_bytes: usize,
+        nif_cache_bytes: usize,
+        gpu_tex_bytes: usize,
+        active_tiles: usize,
+        cached_tiles: usize,
+    ) {
+        let cpu_bytes = cached_tiles_bytes
+            .saturating_add(active_scene_bytes)
+            .saturating_add(nif_cache_bytes);
+        let total = cpu_bytes.saturating_add(gpu_tex_bytes);
+        self.stats.cpu_bytes = cpu_bytes;
+        self.stats.cached_tiles_bytes = cached_tiles_bytes;
+        self.stats.active_scene_bytes = active_scene_bytes;
+        self.stats.nif_cache_bytes = nif_cache_bytes;
+        self.stats.gpu_tex_bytes = gpu_tex_bytes;
+        self.stats.active_tiles = active_tiles;
+        self.stats.cached_tiles = cached_tiles;
+        if total > self.stats.peak_total_bytes {
+            self.stats.peak_total_bytes = total;
+        }
+    }
+}
+
 /// Single exterior grid cell `(gx, gy)` cached in memory for sliding-window streaming.
 #[derive(Clone, Debug)]
 pub struct CellChunk {
@@ -97,6 +190,104 @@ pub struct CellChunk {
     pub refrs_rendered: usize,
     pub persistent_refrs: usize,
     pub nifs_failed: usize,
+    /// Monotonic LRU tick refreshed whenever this tile sits inside the active sliding window.
+    pub last_used_tick: u64,
+}
+
+impl CellChunk {
+    /// Convert a pre-baked 1×1 exterior `.obcell` `Scene` into a streamable `CellChunk`.
+    pub fn from_tile_scene(grid: (i32, i32), scene: Scene) -> Self {
+        let terrain_heights = scene.collider.terrain().cells().get(&grid).cloned();
+        let collider_tris: Vec<[Vec3; 3]> = scene
+            .collider
+            .raw_triangles()
+            .iter()
+            .map(|t| [t.v0, t.v1, t.v2])
+            .collect();
+        let label = strip_grid_suffix(&scene.display_name);
+        Self {
+            grid,
+            cell_form_id: scene.cell_form_id,
+            label,
+            water_height: scene.water.map(|w| w.height),
+            terrain_heights,
+            batches: scene.batches,
+            collider_tris,
+            point_lights: scene.point_lights,
+            doors: scene.doors,
+            actors: scene.actors,
+            world_items: scene.world_items,
+            containers: scene.containers,
+            activators: scene.activators,
+            terminals: scene.terminals,
+            furniture: scene.furniture,
+            target_bottles: scene.target_bottles,
+            navmeshes: scene.navmeshes,
+            markers: scene.markers,
+            triggers: scene.triggers,
+            building_footprints: scene.building_footprints,
+            refrs_total: scene.stats.refrs_total,
+            refrs_rendered: scene.stats.refrs_rendered,
+            persistent_refrs: scene.stats.persistent_refrs,
+            nifs_failed: scene.stats.nifs_missing_or_failed,
+            last_used_tick: 0,
+        }
+    }
+
+    /// Approximate CPU RAM footprint (bytes) of this cached 1×1 exterior tile.
+    pub fn approx_bytes(&self) -> usize {
+        let batch_bytes = |b: &MeshBatch| -> usize {
+            b.vertices.len() * std::mem::size_of::<Vertex>()
+                + b.indices.len() * std::mem::size_of::<u32>()
+                + b.texture_path.as_ref().map(|s| s.len()).unwrap_or(0)
+                + 96
+        };
+        let mut total = 512usize + self.label.len();
+        if let Some(h) = &self.terrain_heights {
+            total += h.len() * 4;
+        }
+        for b in &self.batches {
+            total += batch_bytes(b);
+        }
+        total += self.collider_tris.len() * 36;
+        for a in &self.actors {
+            total += 256;
+            for b in &a.batches {
+                total += batch_bytes(b);
+            }
+        }
+        for it in &self.world_items {
+            total += 128;
+            for b in &it.batches {
+                total += batch_bytes(b);
+            }
+        }
+        for tb in &self.target_bottles {
+            total += 96;
+            for b in &tb.batches {
+                total += batch_bytes(b);
+            }
+        }
+        for nm in &self.navmeshes {
+            total += nm.vertices.len() * 12 + nm.triangles.len() * 24 + nm.external_conns.len() * 12 + 64;
+        }
+        total += self.doors.len() * 160
+            + self.containers.len() * 160
+            + self.activators.len() * 128
+            + self.markers.len() * 96
+            + self.triggers.len() * 128
+            + self.building_footprints.len() * 16;
+        total
+    }
+}
+
+fn strip_grid_suffix(s: &str) -> String {
+    if let Some(idx) = s.rfind(" (") {
+        if s.ends_with(')') {
+            return s[..idx].to_string();
+        }
+    }
+    s.to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,15 +297,22 @@ pub struct StreamUpdate {
     pub new_center: (i32, i32),
     pub unloaded_cells: Vec<(i32, i32)>,
     pub loaded_cells: Vec<(i32, i32)>,
+    pub evicted_tiles: usize,
 }
 
-/// Sliding-window exterior worldspace streamer.
+/// Sliding-window exterior worldspace streamer supporting BOTH Raw `Data/` AND Standalone Packed 1×1 `.obcell` tiles
+/// with strict `< 256 MiB` memory budget enforcement.
 pub struct WorldStreamer {
     pub world_edid: String,
     pub world_label: String,
     pub center_grid: (i32, i32),
     pub radius: i32,
     pub chunks: HashMap<(i32, i32), CellChunk>,
+    pub active_window: HashSet<(i32, i32)>,
+    pub budget: StreamingMemoryBudget,
+    pub is_packed_mode: bool,
+    lru_tick: u64,
+    last_gpu_tex_bytes: usize,
     /// Persistent worldspace REFRs & actors bucketed once by `(gx, gy)` to avoid re-scanning
     /// the persistent `GRUP` on every cell boundary crossing.
     persistent_refrs_by_cell: HashMap<(i32, i32), Vec<PlacedRef>>,
@@ -123,7 +321,7 @@ pub struct WorldStreamer {
 }
 
 impl WorldStreamer {
-    /// Initialize a `WorldStreamer` centered at `(cx, cy)` and load the initial `(2r+1)x(2r+1)` grid.
+    /// Initialize a Raw ESM/BSA `WorldStreamer` centered at `(cx, cy)` and load the initial `(2r+1)x(2r+1)` grid.
     pub fn open(
         vfs: &Vfs,
         esm: &EsmIndex,
@@ -148,6 +346,11 @@ impl WorldStreamer {
             center_grid: (cx, cy),
             radius: radius.clamp(0, 4),
             chunks: HashMap::new(),
+            active_window: HashSet::new(),
+            budget: StreamingMemoryBudget::default(),
+            is_packed_mode: false,
+            lru_tick: 1,
+            last_gpu_tex_bytes: 0,
             persistent_refrs_by_cell: HashMap::new(),
             persistent_actors_by_cell: HashMap::new(),
             persistent_loaded: false,
@@ -157,18 +360,110 @@ impl WorldStreamer {
         let r = streamer.radius;
         for gy in (cy - r)..=(cy + r) {
             for gx in (cx - r)..=(cx + r) {
-                if let Some(chunk) = streamer.build_single_chunk(vfs, esm, gx, gy, nif_cache)? {
+                streamer.active_window.insert((gx, gy));
+                if let Some(mut chunk) = streamer.build_single_chunk(vfs, esm, gx, gy, nif_cache)? {
+                    chunk.last_used_tick = streamer.lru_tick;
                     streamer.chunks.insert((gx, gy), chunk);
                 }
             }
         }
 
         let scene = streamer.assemble_scene(nif_cache.len());
+        streamer.enforce_memory_budget(nif_cache, scene.approx_bytes(), 0);
         Ok((streamer, scene))
     }
 
-    /// Check the player's current world XY position; if they stepped into a new exterior cell,
-    /// unload out-of-window chunks, load ONLY newly entered edge chunks, and rebuild `Scene`.
+    /// Initialize a Standalone Packed 1×1 `.obcell` (or custom tile-loader) `WorldStreamer` centered at `(cx, cy)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_tile_loader<F>(
+        esm: &EsmIndex,
+        world_edid: &str,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        nif_cache: &mut NifCache,
+        gpu_tex_bytes: usize,
+        mut load_tile: F,
+    ) -> Result<(Self, Scene)>
+    where
+        F: FnMut(i32, i32) -> Result<Option<CellChunk>>,
+    {
+        let world_label = esm
+            .find_world(world_edid)
+            .map(|w| {
+                if !w.full_name.is_empty() {
+                    w.full_name.clone()
+                } else {
+                    w.edid.clone()
+                }
+            })
+            .unwrap_or_else(|| world_edid.to_string());
+
+        let mut streamer = Self {
+            world_edid: world_edid.to_string(),
+            world_label,
+            center_grid: (cx, cy),
+            radius: radius.clamp(0, 4),
+            chunks: HashMap::new(),
+            active_window: HashSet::new(),
+            budget: StreamingMemoryBudget::default(),
+            is_packed_mode: true,
+            lru_tick: 1,
+            last_gpu_tex_bytes: gpu_tex_bytes,
+            persistent_refrs_by_cell: HashMap::new(),
+            persistent_actors_by_cell: HashMap::new(),
+            persistent_loaded: true,
+        };
+
+        let r = streamer.radius;
+        for gy in (cy - r)..=(cy + r) {
+            for gx in (cx - r)..=(cx + r) {
+                streamer.active_window.insert((gx, gy));
+                if let Some(mut chunk) = load_tile(gx, gy)? {
+                    chunk.last_used_tick = streamer.lru_tick;
+                    streamer.chunks.insert((gx, gy), chunk);
+                }
+            }
+        }
+
+        if streamer.chunks.is_empty() {
+            return Err(FormatError::NotFound(format!(
+                "no packed exterior tiles found around ({cx},{cy}) in '{world_edid}'"
+            )));
+        }
+
+        let scene = streamer.assemble_scene(nif_cache.len());
+        streamer.enforce_memory_budget(nif_cache, scene.approx_bytes(), gpu_tex_bytes);
+        Ok((streamer, scene))
+    }
+
+    /// Expose current `StreamingBudgetStats` telemetry.
+    pub fn budget_stats(&self) -> StreamingBudgetStats {
+        self.budget.stats
+    }
+
+    /// Update tracked GPU texture cache bytes (called after `renderer.upload_scene`).
+    pub fn record_gpu_tex_bytes(&mut self, gpu_tex_bytes: usize) {
+        self.last_gpu_tex_bytes = gpu_tex_bytes;
+        let cached_tiles_bytes: usize = self.chunks.values().map(|c| c.approx_bytes()).sum();
+        let active_tiles = self
+            .active_window
+            .iter()
+            .filter(|k| self.chunks.contains_key(k))
+            .count();
+        self.budget.update_sample(
+            cached_tiles_bytes,
+            self.budget.stats.active_scene_bytes,
+            self.budget.stats.nif_cache_bytes,
+            gpu_tex_bytes,
+            active_tiles,
+            self.chunks.len(),
+        );
+    }
+
+    /// Check the player's current world XY position (Raw ESM/BSA mode); if they stepped into a new
+    /// exterior cell, load ONLY newly entered edge chunks, evict stale LRU tiles to honor `< 256 MiB`,
+    /// and rebuild `Scene`.
     pub fn update_for_player(
         &mut self,
         player_pos: Vec3,
@@ -189,7 +484,6 @@ impl WorldStreamer {
             ));
         }
 
-        // Verify the destination grid actually exists in the worldspace (or adjacent loaded cells do)
         let Some(world) = esm.find_world(&self.world_edid) else {
             return Ok((StreamUpdate::default(), None));
         };
@@ -198,23 +492,38 @@ impl WorldStreamer {
         }
 
         let old_center = self.center_grid;
-        let loaded_keys: HashSet<(i32, i32)> = self.chunks.keys().copied().collect();
-        let (to_unload, to_load) = diff_streaming_window(&loaded_keys, new_center, self.radius);
+        let (to_unload, to_load) = diff_streaming_window(&self.active_window, new_center, self.radius);
+        self.lru_tick += 1;
+        let cur_tick = self.lru_tick;
 
-        for key in &to_unload {
-            self.chunks.remove(key);
+        // Refresh active window membership
+        let r = self.radius;
+        self.active_window.clear();
+        for gy in (new_center.1 - r)..=(new_center.1 + r) {
+            for gx in (new_center.0 - r)..=(new_center.0 + r) {
+                self.active_window.insert((gx, gy));
+                if let Some(ch) = self.chunks.get_mut(&(gx, gy)) {
+                    ch.last_used_tick = cur_tick;
+                }
+            }
         }
 
         let mut actually_loaded = Vec::new();
         for &(gx, gy) in &to_load {
-            if let Some(chunk) = self.build_single_chunk(vfs, esm, gx, gy, nif_cache)? {
+            if self.chunks.contains_key(&(gx, gy)) {
+                continue;
+            }
+            if let Some(mut chunk) = self.build_single_chunk(vfs, esm, gx, gy, nif_cache)? {
+                chunk.last_used_tick = cur_tick;
                 self.chunks.insert((gx, gy), chunk);
                 actually_loaded.push((gx, gy));
             }
         }
 
         self.center_grid = new_center;
+        let evicted = self.enforce_memory_budget(nif_cache, 0, self.last_gpu_tex_bytes);
         let scene = self.assemble_scene(nif_cache.len());
+        let evicted2 = self.enforce_memory_budget(nif_cache, scene.approx_bytes(), self.last_gpu_tex_bytes);
 
         Ok((
             StreamUpdate {
@@ -223,9 +532,169 @@ impl WorldStreamer {
                 new_center,
                 unloaded_cells: to_unload,
                 loaded_cells: actually_loaded,
+                evicted_tiles: evicted + evicted2,
             },
             Some(scene),
         ))
+    }
+
+    /// Check the player's current world XY position (Packed 1×1 `.obcell` / custom loader mode).
+    /// Streams only newly entered 1×1 tiles not already warm in the LRU cache, evicts tiles beyond
+    /// `max_cached_tiles` (default 12) or `< 256 MiB`, and assembles the fresh `3×3` `Scene`.
+    pub fn update_for_player_with_loader<F>(
+        &mut self,
+        player_pos: Vec3,
+        nif_cache: &mut NifCache,
+        gpu_tex_bytes: usize,
+        mut load_tile: F,
+    ) -> Result<(StreamUpdate, Option<Scene>)>
+    where
+        F: FnMut(i32, i32) -> Result<Option<CellChunk>>,
+    {
+        self.last_gpu_tex_bytes = gpu_tex_bytes;
+        let new_center = world_pos_to_grid(player_pos.x, player_pos.y);
+        if new_center == self.center_grid {
+            return Ok((
+                StreamUpdate {
+                    shifted: false,
+                    old_center: self.center_grid,
+                    new_center,
+                    ..Default::default()
+                },
+                None,
+            ));
+        }
+
+        let old_center = self.center_grid;
+        let (to_unload, to_load) = diff_streaming_window(&self.active_window, new_center, self.radius);
+        self.lru_tick += 1;
+        let cur_tick = self.lru_tick;
+
+        // First probe newly needed tiles; if none exist anywhere in the new window (walked past packed corridor),
+        // keep current window gracefully instead of clearing the world.
+        let mut newly_loaded_chunks: Vec<((i32, i32), CellChunk)> = Vec::new();
+        for &(gx, gy) in &to_load {
+            if self.chunks.contains_key(&(gx, gy)) {
+                continue;
+            }
+            if let Some(mut ch) = load_tile(gx, gy)? {
+                ch.last_used_tick = cur_tick;
+                newly_loaded_chunks.push(((gx, gy), ch));
+            }
+        }
+
+        let r = self.radius;
+        let mut new_window = HashSet::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+        for gy in (new_center.1 - r)..=(new_center.1 + r) {
+            for gx in (new_center.0 - r)..=(new_center.0 + r) {
+                new_window.insert((gx, gy));
+            }
+        }
+        let any_tile_in_new_window = !newly_loaded_chunks.is_empty()
+            || new_window.iter().any(|k| self.chunks.contains_key(k));
+        if !any_tile_in_new_window {
+            return Ok((StreamUpdate::default(), None));
+        }
+
+        self.active_window = new_window;
+        for &k in &self.active_window {
+            if let Some(ch) = self.chunks.get_mut(&k) {
+                ch.last_used_tick = cur_tick;
+            }
+        }
+        let mut actually_loaded = Vec::with_capacity(newly_loaded_chunks.len());
+        for (k, ch) in newly_loaded_chunks {
+            self.chunks.insert(k, ch);
+            actually_loaded.push(k);
+        }
+
+        self.center_grid = new_center;
+        let evicted = self.enforce_memory_budget(nif_cache, 0, gpu_tex_bytes);
+        let scene = self.assemble_scene(nif_cache.len());
+        let evicted2 = self.enforce_memory_budget(nif_cache, scene.approx_bytes(), gpu_tex_bytes);
+
+        Ok((
+            StreamUpdate {
+                shifted: true,
+                old_center,
+                new_center,
+                unloaded_cells: to_unload,
+                loaded_cells: actually_loaded,
+                evicted_tiles: evicted + evicted2,
+            },
+            Some(scene),
+        ))
+    }
+
+    /// Enforce `max_cached_tiles`, `max_nif_cache_bytes`, and the strict `< 256 MiB` total memory budget.
+    /// Evicts oldest LRU tiles outside `active_window` first, plus oldest `NifCache` entries when needed.
+    pub fn enforce_memory_budget(
+        &mut self,
+        nif_cache: &mut NifCache,
+        active_scene_bytes: usize,
+        gpu_tex_bytes: usize,
+    ) -> usize {
+        let mut evicted_now = 0usize;
+
+        // 1. Cap NIF cache to `max_nif_cache_bytes` (<= 32 MiB)
+        let nif_evicted = nif_cache.enforce_byte_budget(self.budget.max_nif_cache_bytes);
+        self.budget.stats.evicted_nifs += nif_evicted;
+
+        // 2. Evict oldest inactive tiles whenever `chunks.len() > max_cached_tiles`
+        //    OR total memory exceeds `max_total_bytes` (`256 MiB`).
+        let mut inactive: Vec<(u64, (i32, i32), usize)> = self
+            .chunks
+            .iter()
+            .filter(|(k, _)| !self.active_window.contains(k))
+            .map(|(k, ch)| (ch.last_used_tick, *k, ch.approx_bytes()))
+            .collect();
+        inactive.sort_unstable_by_key(|(tick, _, _)| *tick);
+
+        let mut cached_tiles_bytes: usize = self.chunks.values().map(|c| c.approx_bytes()).sum();
+        let mut nif_bytes = nif_cache.approx_bytes();
+
+        for (_, key, sz) in inactive {
+            let total = cached_tiles_bytes
+                .saturating_add(active_scene_bytes)
+                .saturating_add(nif_bytes)
+                .saturating_add(gpu_tex_bytes);
+            if self.chunks.len() <= self.budget.max_cached_tiles
+                && total <= self.budget.max_total_bytes
+            {
+                break;
+            }
+            if self.chunks.remove(&key).is_some() {
+                cached_tiles_bytes = cached_tiles_bytes.saturating_sub(sz);
+                evicted_now += 1;
+                self.budget.stats.evicted_tiles += 1;
+            }
+        }
+
+        // 3. If still over total budget, trim NifCache further down to 8 MiB
+        let total = cached_tiles_bytes
+            .saturating_add(active_scene_bytes)
+            .saturating_add(nif_bytes)
+            .saturating_add(gpu_tex_bytes);
+        if total > self.budget.max_total_bytes {
+            let extra = nif_cache.enforce_byte_budget(8 * 1024 * 1024);
+            self.budget.stats.evicted_nifs += extra;
+            nif_bytes = nif_cache.approx_bytes();
+        }
+
+        let active_tiles = self
+            .active_window
+            .iter()
+            .filter(|k| self.chunks.contains_key(k))
+            .count();
+        self.budget.update_sample(
+            cached_tiles_bytes,
+            active_scene_bytes,
+            nif_bytes,
+            gpu_tex_bytes,
+            active_tiles,
+            self.chunks.len(),
+        );
+        evicted_now
     }
 
     /// Merge existing live `ActorRuntime`s into a freshly streamed `Scene`'s actor list so kept
@@ -478,10 +947,12 @@ impl WorldStreamer {
             refrs_rendered,
             persistent_refrs,
             nifs_failed,
+            last_used_tick: self.lru_tick,
         }))
     }
 
-    /// Combine all currently loaded `CellChunk`s into a single renderable/collidable `Scene`.
+    /// Combine all `CellChunk`s inside the active `(2r+1)×(2r+1)` sliding window into a single
+    /// deduplicated renderable/collidable `Scene`.
     pub fn assemble_scene(&self, nif_cache_len: usize) -> Scene {
         let (cx, cy) = self.center_grid;
         let r = self.radius;
@@ -490,7 +961,12 @@ impl WorldStreamer {
         let min_y = (cy - r) as f32 * CELL_SIZE;
         let max_y = (cy + r + 1) as f32 * CELL_SIZE;
 
-        let mut keys: Vec<(i32, i32)> = self.chunks.keys().copied().collect();
+        let mut keys: Vec<(i32, i32)> = self
+            .active_window
+            .iter()
+            .copied()
+            .filter(|k| self.chunks.contains_key(k))
+            .collect();
         keys.sort_unstable();
 
         let mut tcells: HashMap<(i32, i32), Vec<f32>> = HashMap::new();
@@ -510,6 +986,19 @@ impl WorldStreamer {
         let mut triggers = Vec::new();
         let mut building_footprints = Vec::new();
         let mut water_height = None;
+
+        let mut seen_doors: HashSet<u32> = HashSet::new();
+        let mut seen_actors: HashSet<u32> = HashSet::new();
+        let mut seen_items: HashSet<u32> = HashSet::new();
+        let mut seen_conts: HashSet<u32> = HashSet::new();
+        let mut seen_actis: HashSet<u32> = HashSet::new();
+        let mut seen_terms: HashSet<u32> = HashSet::new();
+        let mut seen_furns: HashSet<u32> = HashSet::new();
+        let mut seen_bottles: HashSet<u32> = HashSet::new();
+        let mut seen_navms: HashSet<u32> = HashSet::new();
+        let mut seen_markers: HashSet<u32> = HashSet::new();
+        let mut seen_triggers: HashSet<u32> = HashSet::new();
+
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
             nifs_cached: nif_cache_len,
@@ -532,17 +1021,61 @@ impl WorldStreamer {
                 collider.add_triangle(v0, v1, v2);
             }
             point_lights.extend(ch.point_lights.iter().copied());
-            doors.extend(ch.doors.iter().cloned());
-            actors.extend(ch.actors.iter().cloned());
-            world_items.extend(ch.world_items.iter().cloned());
-            containers.extend(ch.containers.iter().cloned());
-            activators.extend(ch.activators.iter().cloned());
-            terminals.extend(ch.terminals.iter().cloned());
-            furniture.extend(ch.furniture.iter().cloned());
-            target_bottles.extend(ch.target_bottles.iter().cloned());
-            navmeshes.extend(ch.navmeshes.iter().cloned());
-            markers.extend(ch.markers.iter().cloned());
-            triggers.extend(ch.triggers.iter().cloned());
+            for d in &ch.doors {
+                if seen_doors.insert(d.form_id) {
+                    doors.push(d.clone());
+                }
+            }
+            for a in &ch.actors {
+                if seen_actors.insert(a.form_id) {
+                    actors.push(a.clone());
+                }
+            }
+            for it in &ch.world_items {
+                if seen_items.insert(it.form_id) {
+                    world_items.push(it.clone());
+                }
+            }
+            for c in &ch.containers {
+                if seen_conts.insert(c.form_id) {
+                    containers.push(c.clone());
+                }
+            }
+            for ac in &ch.activators {
+                if seen_actis.insert(ac.form_id) {
+                    activators.push(ac.clone());
+                }
+            }
+            for tm in &ch.terminals {
+                if seen_terms.insert(tm.form_id) {
+                    terminals.push(tm.clone());
+                }
+            }
+            for fu in &ch.furniture {
+                if seen_furns.insert(fu.form_id) {
+                    furniture.push(fu.clone());
+                }
+            }
+            for tb in &ch.target_bottles {
+                if seen_bottles.insert(tb.form_id) {
+                    target_bottles.push(tb.clone());
+                }
+            }
+            for nm in &ch.navmeshes {
+                if seen_navms.insert(nm.form_id) {
+                    navmeshes.push(nm.clone());
+                }
+            }
+            for mk in &ch.markers {
+                if seen_markers.insert(mk.form_id) {
+                    markers.push(mk.clone());
+                }
+            }
+            for tr in &ch.triggers {
+                if seen_triggers.insert(tr.form_id) {
+                    triggers.push(tr.clone());
+                }
+            }
             building_footprints.extend(ch.building_footprints.iter().copied());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
@@ -623,6 +1156,57 @@ impl WorldStreamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AlphaMode;
+
+    fn synthetic_chunk(gx: i32, gy: i32, num_verts: usize) -> CellChunk {
+        let verts = vec![
+            Vertex {
+                pos: [gx as f32 * CELL_SIZE, gy as f32 * CELL_SIZE, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                color: [255, 255, 255, 255],
+            };
+            num_verts
+        ];
+        let indices = vec![0u32; (num_verts / 3) * 3];
+        CellChunk {
+            grid: (gx, gy),
+            cell_form_id: Some(((gx + 100) as u32) << 8 | ((gy + 100) as u32)),
+            label: format!("Tile_{gx}_{gy}"),
+            water_height: None,
+            terrain_heights: Some(vec![6000.0; 33 * 33]),
+            batches: vec![MeshBatch {
+                vertices: verts,
+                indices,
+                texture_path: Some("textures\\landscape\\mojave.dds".into()),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                unlit: false,
+                layer: 0,
+                aabb: Aabb::EMPTY,
+                max_draw_dist: 0.0,
+            }],
+            collider_tris: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            refrs_total: 10,
+            refrs_rendered: 10,
+            persistent_refrs: 1,
+            nifs_failed: 0,
+            last_used_tick: 0,
+        }
+    }
 
     #[test]
     fn sliding_window_diff_unloads_trailing_edge_and_loads_leading_edge() {
@@ -650,5 +1234,90 @@ mod tests {
         assert_eq!(world_pos_to_grid(-71000.0, 500.0), (-18, 0));
         assert_eq!(world_pos_to_grid(-73728.0, 0.0), (-18, 0));
         assert_eq!(world_pos_to_grid(-73729.0, -1.0), (-19, -1));
+    }
+
+    #[test]
+    fn streaming_memory_budget_evicts_tiles_across_18_steps_and_stays_under_256_mib() {
+        let esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut nif_cache = NifCache::new();
+        let sim_gpu_vram = 48 * 1024 * 1024; // Simulated 48 MiB GPU texture cache
+        let (mut streamer, initial_scene) = WorldStreamer::open_with_tile_loader(
+            &esm,
+            "WastelandNV",
+            -18,
+            0,
+            1,
+            &mut nif_cache,
+            sim_gpu_vram,
+            |gx, gy| Ok(Some(synthetic_chunk(gx, gy, 24_000))),
+        )
+        .unwrap();
+        assert_eq!(initial_scene.stats.cells_loaded, 9);
+
+        // Walk 18 consecutive grid steps south-east toward Primm / Nipton / Novac
+        for step in 1..=18 {
+            let cx = -18 + step;
+            let cy = -(step / 2);
+            let pos = Vec3::new(
+                (cx as f32 + 0.5) * CELL_SIZE,
+                (cy as f32 + 0.5) * CELL_SIZE,
+                6000.0,
+            );
+            let (upd, scene_opt) = streamer
+                .update_for_player_with_loader(pos, &mut nif_cache, sim_gpu_vram, |gx, gy| {
+                    Ok(Some(synthetic_chunk(gx, gy, 24_000)))
+                })
+                .unwrap();
+            assert!(upd.shifted);
+            assert!(scene_opt.is_some());
+            assert!(
+                streamer.chunks.len() <= MAX_CACHED_TILES_DEFAULT,
+                "cached tiles {} exceeded cap {}",
+                streamer.chunks.len(),
+                MAX_CACHED_TILES_DEFAULT
+            );
+        }
+
+        let stats = streamer.budget_stats();
+        assert!(
+            stats.evicted_tiles > 20,
+            "Expected substantial tile evictions over 18 steps, got {}",
+            stats.evicted_tiles
+        );
+        assert!(
+            stats.peak_total_bytes < STREAMING_MEMORY_BUDGET_BYTES,
+            "Peak memory {:.2} MiB exceeded 256 MiB budget!",
+            stats.peak_total_mib()
+        );
     }
 }

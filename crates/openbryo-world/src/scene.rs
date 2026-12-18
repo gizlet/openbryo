@@ -77,6 +77,66 @@ impl NifCache {
         }
     }
 
+    /// Approximate heap byte footprint of all cached parsed `NifFile`s.
+    pub fn approx_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(k, (_, nif_opt))| {
+                let mut b = k.len() + 64;
+                if let Some(nif) = nif_opt {
+                    for m in &nif.meshes {
+                        b += m.positions.len() * 12
+                            + m.normals.len() * 12
+                            + m.uvs.len() * 8
+                            + m.colors.len() * 4
+                            + m.indices.len() * 4
+                            + m.node_name.len()
+                            + m.diffuse_texture.as_ref().map(|s| s.len()).unwrap_or(0);
+                    }
+                }
+                b
+            })
+            .sum()
+    }
+
+    /// Evict oldest LRU `NifCache` entries until `approx_bytes() <= max_bytes`.
+    /// Returns the number of evicted NIF entries.
+    pub fn enforce_byte_budget(&mut self, max_bytes: usize) -> usize {
+        let mut total = self.approx_bytes();
+        if total <= max_bytes {
+            return 0;
+        }
+        let mut entries_with_size: Vec<(u64, String, usize)> = self
+            .entries
+            .iter()
+            .map(|(k, (t, nif_opt))| {
+                let mut b = k.len() + 64;
+                if let Some(nif) = nif_opt {
+                    for m in &nif.meshes {
+                        b += m.positions.len() * 12
+                            + m.normals.len() * 12
+                            + m.uvs.len() * 8
+                            + m.colors.len() * 4
+                            + m.indices.len() * 4;
+                    }
+                }
+                (*t, k.clone(), b)
+            })
+            .collect();
+        entries_with_size.sort_unstable_by_key(|(t, _, _)| *t);
+        let mut evicted = 0usize;
+        for (_, key, sz) in entries_with_size {
+            if total <= max_bytes {
+                break;
+            }
+            if self.entries.remove(&key).is_some() {
+                total = total.saturating_sub(sz);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// Decode any uncached NIF paths in parallel across up to 4 worker threads (zero external deps).
     pub fn preload_parallel(&mut self, vfs: &Vfs, paths: &[String]) -> usize {
         let missing: Vec<&String> = paths
@@ -468,6 +528,52 @@ pub struct Scene {
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
     pub stats: SceneStats,
+}
+
+impl Scene {
+    /// Approximate CPU RAM footprint (bytes) of this assembled `Scene`.
+    pub fn approx_bytes(&self) -> usize {
+        let batch_bytes = |b: &MeshBatch| -> usize {
+            b.vertices.len() * std::mem::size_of::<Vertex>()
+                + b.indices.len() * std::mem::size_of::<u32>()
+                + b.texture_path.as_ref().map(|s| s.len()).unwrap_or(0)
+                + 96
+        };
+        let mut total = 1024usize;
+        for b in &self.batches {
+            total += batch_bytes(b);
+        }
+        for a in &self.actors {
+            total += 256;
+            for b in &a.batches {
+                total += batch_bytes(b);
+            }
+        }
+        for it in &self.world_items {
+            total += 128;
+            for b in &it.batches {
+                total += batch_bytes(b);
+            }
+        }
+        for tb in &self.target_bottles {
+            total += 96;
+            for b in &tb.batches {
+                total += batch_bytes(b);
+            }
+        }
+        total += self.collider.raw_triangles().len() * 48;
+        total += self.collider.terrain().cells().len() * (33 * 33 * 4 + 64);
+        for nm in &self.navmeshes {
+            total += nm.vertices.len() * 12 + nm.triangles.len() * 24 + nm.external_conns.len() * 12 + 64;
+        }
+        total += self.doors.len() * 160
+            + self.containers.len() * 160
+            + self.activators.len() * 128
+            + self.markers.len() * 96
+            + self.triggers.len() * 128
+            + self.building_footprints.len() * 16;
+        total
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -7,11 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
+use crate::companion::{CompanionManager, CompanionState};
 use crate::layer3::{ActiveEffect, ActorStatModifiers, GmstRules, PerkModifiers};
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 6;
+pub const SAVE_FORMAT_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -110,6 +111,10 @@ pub struct SaveData {
     pub limb_conditions: [f32; 6],
     pub item_conditions: Vec<(u32, f32)>,
     pub forced_weather_id: Option<u32>,
+    /// Route A Phase 4 (`SaveData` v7): World Map visibility/discovery sets & active Companion roster.
+    pub visible_map_markers: Vec<u32>,
+    pub discovered_map_markers: Vec<u32>,
+    pub companions: Vec<CompanionState>,
 }
 
 impl SaveData {
@@ -219,6 +224,11 @@ impl SaveData {
 
         let mut shown_map_markers: Vec<u32> = rpg.shown_map_markers.iter().copied().collect();
         shown_map_markers.sort_unstable();
+        let mut visible_map_markers: Vec<u32> = rpg.visible_map_markers.iter().copied().collect();
+        visible_map_markers.sort_unstable();
+        let mut discovered_map_markers: Vec<u32> =
+            rpg.discovered_map_markers.iter().copied().collect();
+        discovered_map_markers.sort_unstable();
         let mut pc_enemy_factions: Vec<u32> = rpg.pc_enemy_factions.iter().copied().collect();
         pc_enemy_factions.sort_unstable();
         let mut player_teammates: Vec<u32> = rpg.player_teammates.iter().copied().collect();
@@ -355,6 +365,9 @@ impl SaveData {
             limb_conditions: rpg.limb_conditions,
             item_conditions,
             forced_weather_id: rpg.forced_weather_id,
+            visible_map_markers,
+            discovered_map_markers,
+            companions: rpg.companions.active.clone(),
         }
     }
 
@@ -535,6 +548,18 @@ impl SaveData {
             radio_states: HashMap::new(),
             fast_travel_enabled: self.fast_travel_enabled,
             shown_map_markers: self.shown_map_markers.iter().copied().collect(),
+            visible_map_markers: self
+                .visible_map_markers
+                .iter()
+                .chain(self.shown_map_markers.iter())
+                .chain(self.discovered_map_markers.iter())
+                .copied()
+                .collect(),
+            discovered_map_markers: self.discovered_map_markers.iter().copied().collect(),
+            companions: CompanionManager {
+                active: self.companions.clone(),
+                ..CompanionManager::default()
+            },
             pc_enemy_factions: self.pc_enemy_factions.iter().copied().collect(),
             broadcast_states: HashMap::new(),
             destruction_stages: HashMap::new(),
@@ -920,6 +945,69 @@ impl SaveData {
             );
         }
         if !self.active_effects.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+        write_u32_list(&mut out, "visible_map_markers", &self.visible_map_markers);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "discovered_map_markers", &self.discovered_map_markers);
+        out.push_str(",\n  \"companions\": [");
+        for (i, c) in self.companions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let eq_w = match c.equipped_weapon {
+                Some(id) => id.to_string(),
+                None => "null".to_string(),
+            };
+            let eq_a = match c.equipped_armor {
+                Some(id) => id.to_string(),
+                None => "null".to_string(),
+            };
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "\n    [{}, {}, {}, {}, {}, {}, {}, {}, [{:.3}, {:.3}, {:.3}], {}, {}, {}, {}, {}, {}, {:.2}, {:.2}, [{:.1}, {:.1}, {:.1}, {:.1}, {:.1}, {:.1}], {:.2}, [",
+                    c.ref_id,
+                    c.base_id,
+                    json_str(&c.edid),
+                    json_str(&c.name),
+                    c.is_non_humanoid,
+                    c.home_cell_id,
+                    json_str(&c.home_cell_name),
+                    json_str(&c.home_world_edid),
+                    c.home_pos[0],
+                    c.home_pos[1],
+                    c.home_pos[2],
+                    c.stance_wait,
+                    c.prefer_melee,
+                    c.aggressive,
+                    c.follow_close,
+                    eq_w,
+                    eq_a,
+                    c.hp,
+                    c.max_hp,
+                    c.limb_conditions[0],
+                    c.limb_conditions[1],
+                    c.limb_conditions[2],
+                    c.limb_conditions[3],
+                    c.limb_conditions[4],
+                    c.limb_conditions[5],
+                    c.unconscious_timer,
+                ),
+            );
+            for (j, it) in c.inventory.iter().enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("[{}, {}, {:.1}]", it.form_id, it.count, it.condition),
+                );
+            }
+            out.push_str("]]");
+        }
+        if !self.companions.is_empty() {
             out.push_str("\n  ");
         }
         out.push_str("]\n}\n");
@@ -1386,6 +1474,88 @@ impl SaveData {
                                     duration_secs: row[7].as_f64().unwrap_or(0.0) as f32,
                                     is_restore_over_time: row[8].as_bool().unwrap_or(false),
                                     is_detrimental: row[9].as_bool().unwrap_or(false),
+                                });
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            visible_map_markers: parse_u32s("visible_map_markers"),
+            discovered_map_markers: parse_u32s("discovered_map_markers"),
+            companions: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("companions") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 20 {
+                                let home_pos = match &row[8] {
+                                    JsonVal::Array(a) if a.len() >= 3 => [
+                                        a[0].as_f64().unwrap_or(0.0) as f32,
+                                        a[1].as_f64().unwrap_or(0.0) as f32,
+                                        a[2].as_f64().unwrap_or(0.0) as f32,
+                                    ],
+                                    _ => [0.0; 3],
+                                };
+                                let limb_conditions = match &row[17] {
+                                    JsonVal::Array(a) if a.len() >= 6 => [
+                                        a[0].as_f64().unwrap_or(100.0) as f32,
+                                        a[1].as_f64().unwrap_or(100.0) as f32,
+                                        a[2].as_f64().unwrap_or(100.0) as f32,
+                                        a[3].as_f64().unwrap_or(100.0) as f32,
+                                        a[4].as_f64().unwrap_or(100.0) as f32,
+                                        a[5].as_f64().unwrap_or(100.0) as f32,
+                                    ],
+                                    _ => [100.0; 6],
+                                };
+                                let mut inv = Vec::new();
+                                if let JsonVal::Array(inv_arr) = &row[19] {
+                                    for item in inv_arr {
+                                        if let JsonVal::Array(it) = item {
+                                            if it.len() >= 2 {
+                                                inv.push(InventoryItem {
+                                                    form_id: it[0].as_f64().unwrap_or(0.0) as u32,
+                                                    count: it[1].as_f64().unwrap_or(0.0) as u32,
+                                                    condition: it
+                                                        .get(2)
+                                                        .and_then(|v| v.as_f64())
+                                                        .unwrap_or(100.0)
+                                                        as f32,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                out.push(CompanionState {
+                                    ref_id: row[0].as_f64().unwrap_or(0.0) as u32,
+                                    base_id: row[1].as_f64().unwrap_or(0.0) as u32,
+                                    edid: row[2].as_str().unwrap_or("").to_string(),
+                                    name: row[3].as_str().unwrap_or("").to_string(),
+                                    is_non_humanoid: row[4].as_bool().unwrap_or(false),
+                                    home_cell_id: row[5].as_f64().unwrap_or(0.0) as u32,
+                                    home_cell_name: row[6].as_str().unwrap_or("").to_string(),
+                                    home_world_edid: row[7]
+                                        .as_str()
+                                        .unwrap_or("WastelandNV")
+                                        .to_string(),
+                                    home_pos,
+                                    stance_wait: row[9].as_bool().unwrap_or(false),
+                                    prefer_melee: row[10].as_bool().unwrap_or(false),
+                                    aggressive: row[11].as_bool().unwrap_or(true),
+                                    follow_close: row[12].as_bool().unwrap_or(false),
+                                    equipped_weapon: row[13]
+                                        .as_f64()
+                                        .filter(|&v| v > 0.0)
+                                        .map(|v| v as u32),
+                                    equipped_armor: row[14]
+                                        .as_f64()
+                                        .filter(|&v| v > 0.0)
+                                        .map(|v| v as u32),
+                                    hp: row[15].as_f64().unwrap_or(120.0) as f32,
+                                    max_hp: row[16].as_f64().unwrap_or(120.0) as f32,
+                                    limb_conditions,
+                                    unconscious_timer: row[18].as_f64().unwrap_or(0.0) as f32,
+                                    inventory: inv,
                                 });
                             }
                         }
@@ -2542,5 +2712,97 @@ mod tests {
         assert_eq!(pl.cell_name, "Goodsprings");
         assert_eq!(pl.active_pack_id, Some(0x0010_663E));
         assert!((pl.hp - 95.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn phase4_save_v7_world_map_and_companions_roundtrip() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        rpg.visible_map_markers.insert(0x000C_DF46);
+        rpg.discovered_map_markers.insert(0x000C_DF46);
+        rpg.discovered_map_markers.insert(0x0009_289B);
+        rpg.companions.active.push(CompanionState {
+            ref_id: 0x0017_32D1,
+            base_id: 0x0010_C769,
+            edid: "EDE1Ref".into(),
+            name: "ED-E".into(),
+            is_non_humanoid: true,
+            home_cell_id: 0x000D_70E2,
+            home_cell_name: "PrimmNashResidence".into(),
+            home_world_edid: "WastelandNV".into(),
+            home_pos: [2093.0, 1576.0, 7751.0],
+            stance_wait: false,
+            prefer_melee: false,
+            aggressive: true,
+            follow_close: true,
+            inventory: vec![InventoryItem {
+                form_id: 0x000E_3778,
+                count: 1,
+                condition: 88.5,
+            }],
+            equipped_weapon: Some(0x000E_3778),
+            equipped_armor: None,
+            hp: 195.0,
+            max_hp: 220.0,
+            limb_conditions: [100.0, 90.0, 100.0, 100.0, 100.0, 100.0],
+            unconscious_timer: 0.0,
+        });
+
+        let sd = SaveData::from_runtime(
+            "-14,-13",
+            "WastelandNV",
+            [-56752.0, -52992.0, 5824.0],
+            45.0,
+            0.0,
+            true,
+            11.0,
+            &rpg,
+        );
+        assert_eq!(sd.version, 7);
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v7 JSON parse");
+        assert_eq!(parsed.version, 7);
+        assert_eq!(parsed.discovered_map_markers, vec![0x0009_289B, 0x000C_DF46]);
+        assert_eq!(parsed.companions.len(), 1);
+        assert_eq!(parsed.companions[0].name, "ED-E");
+        assert!(parsed.companions[0].follow_close);
+
+        let restored = parsed.into_rpg_state(&esm);
+        assert!(restored.discovered_map_markers.contains(&0x000C_DF46));
+        assert!(restored.discovered_map_markers.contains(&0x0009_289B));
+        let ede = restored.companions.get(0x0017_32D1).expect("ED-E restored");
+        assert_eq!(ede.home_cell_name, "PrimmNashResidence");
+        assert_eq!(ede.inventory.len(), 1);
+        assert!((ede.hp - 195.0).abs() < 0.1);
     }
 }

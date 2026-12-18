@@ -2349,13 +2349,18 @@ fn exec_builtin_call(
             rpg.script_locals.insert((effective_target, 0xFF17), v as f32);
             if v != 0 {
                 rpg.player_teammates.insert(effective_target);
+                if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                    let _ = rpg.companions.recruit_from_esm_ref(esm, effective_target);
+                }
             } else {
                 rpg.player_teammates.remove(&effective_target);
+                rpg.companions.active.retain(|c| c.ref_id != effective_target);
             }
             0.0
         }
         FN_GET_PLAYER_TEAMMATE => {
-            if rpg.player_teammates.contains(&effective_target)
+            if rpg.companions.is_companion(effective_target)
+                || rpg.player_teammates.contains(&effective_target)
                 || *rpg.script_locals.get(&(effective_target, 0xFF17)).unwrap_or(&0.0) > 0.5
             {
                 1.0
@@ -3011,9 +3016,10 @@ fn exec_builtin_call(
         }
         FN_SHOW_MAP => {
             if let Some(marker_id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
-                rpg.shown_map_markers.insert(marker_id);
+                let can_travel = args.get(1).map(|a| a.as_i32()).unwrap_or(0) != 0;
+                crate::worldmap::reveal_map_marker(esm, rpg, marker_id, can_travel);
                 report.shown_map_markers.push(marker_id);
-                let mut discovered_any = false;
+                let mut discovered_any = esm.find_map_marker_by_id(marker_id).is_some();
                 if let Some(base) = esm.base_objects.get(&marker_id) {
                     if !base.full_name.is_empty() {
                         rpg.discover_location(&base.full_name);
@@ -3045,7 +3051,9 @@ fn exec_builtin_call(
         }
         FN_SHOW_ALL_MAP_MARKERS => {
             let reveal = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            let can_travel = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
             if reveal {
+                crate::worldmap::reveal_all_map_markers(esm, rpg, can_travel);
                 for loc in crate::rpg::EXTERIOR_FAST_TRAVEL_TARGETS {
                     rpg.discover_location(loc.discovery_key);
                 }
@@ -3054,10 +3062,13 @@ fn exec_builtin_call(
             0.0
         }
         FN_GET_MAP_MARKER_VISIBLE => {
-            if rpg.shown_map_markers.contains(&effective_target)
+            if rpg.discovered_map_markers.contains(&effective_target) {
+                2.0
+            } else if rpg.visible_map_markers.contains(&effective_target)
+                || rpg.shown_map_markers.contains(&effective_target)
                 || *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF29)).unwrap_or(&0.0) > 0.5
             {
-                2.0
+                1.0
             } else {
                 0.0
             }

@@ -747,9 +747,16 @@ pub fn transfer_followers_through_portal(
                         .unwrap_or(true)
             })
             .unwrap_or(false);
-        let is_follower = rt.following_player
-            || rpg.player_teammates.contains(&a.form_id)
-            || active_follow_pack;
+        let is_waiting_companion = rpg
+            .companions
+            .get(a.form_id)
+            .map(|c| c.stance_wait)
+            .unwrap_or(false);
+        let is_follower = !is_waiting_companion
+            && (rt.following_player
+                || rpg.companions.is_companion(a.form_id)
+                || rpg.player_teammates.contains(&a.form_id)
+                || active_follow_pack);
         if is_follower {
             departing_indices.push(i);
             departing_ids.insert(a.form_id);
@@ -783,13 +790,26 @@ pub fn transfer_followers_through_portal(
         }
     }
 
-    if departing_indices.is_empty() {
-        return Vec::new();
-    }
-
     let dest_nav = NavMeshGraph::from_records(&dest_scene.navmeshes);
     let (dest_cell_id, dest_cell_name, dest_world_edid) =
         scene_cell_identity(dest_scene, esm);
+
+    // Also include any active non-waiting companions tracked in `rpg.companions` even if they
+    // lagged behind in another cell/tile before Fast Travel or door entry!
+    let mut staged_ids: HashSet<u32> = HashSet::new();
+    for &idx in &departing_indices {
+        staged_ids.insert(from_scene.actors[idx].form_id);
+    }
+    let extra_companions: Vec<u32> = rpg
+        .companions
+        .active
+        .iter()
+        .filter(|c| !c.stance_wait && !staged_ids.contains(&c.ref_id))
+        .map(|c| c.ref_id)
+        .collect();
+    if departing_indices.is_empty() && extra_companions.is_empty() {
+        return Vec::new();
+    }
 
     // Facing direction of the door landing (`forward = (sin(yaw), cos(yaw))`).
     // Inside interiors, `dest_player_pos` sits right in front of the closed entry door facing INWARD,
@@ -855,6 +875,58 @@ pub fn transfer_followers_through_portal(
             hp: rt.hp.max(1.0),
         });
         transferred.push(a.form_id);
+    }
+
+    // Also place any active non-waiting companions tracked in `rpg.companions` that weren't in `from_scene`
+    let base_slot = departing_indices.len();
+    for (extra_i, comp_id) in extra_companions.into_iter().enumerate() {
+        let Some(c) = rpg.companions.get(comp_id).cloned() else {
+            continue;
+        };
+        let slot = base_slot + extra_i;
+        let side = if slot % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        let desired = if dest_scene.is_interior {
+            let inward_dist = 64.0 + (slot as f32) * 18.0;
+            let side_dist = side * (42.0 + ((slot / 2) as f32) * 28.0);
+            Vec3::new(
+                dest_player_pos.x + fwd_x * inward_dist + right_x * side_dist,
+                dest_player_pos.y + fwd_y * inward_dist + right_y * side_dist,
+                dest_player_pos.z,
+            )
+        } else {
+            let back_dist = 72.0 + (slot as f32) * 32.0;
+            let side_dist = side * (38.0 + ((slot / 2) as f32) * 28.0);
+            Vec3::new(
+                dest_player_pos.x - fwd_x * back_dist + right_x * side_dist,
+                dest_player_pos.y - fwd_y * back_dist + right_y * side_dist,
+                dest_player_pos.z,
+            )
+        };
+        let landed = if !dest_nav.is_empty() {
+            dest_nav
+                .find_nearest_triangle(desired)
+                .map(|(_, p)| p)
+                .or_else(|| dest_nav.find_nearest_triangle(dest_player_pos).map(|(_, p)| p))
+                .unwrap_or(desired)
+        } else {
+            snap_to_scene_ground(dest_scene, desired)
+        };
+        rpg.world_actors.record(ActorWorldPlacement {
+            actor_ref_id: c.ref_id,
+            base_id: c.base_id,
+            is_creature: c.is_non_humanoid,
+            edid: c.edid.clone(),
+            cell_id: dest_cell_id,
+            cell_name: dest_cell_name.clone(),
+            world_edid: dest_world_edid.clone(),
+            pos: landed.to_array(),
+            yaw_rad: dest_player_yaw_rad,
+            active_pack_id: None,
+            is_following_player: true,
+            is_dead: false,
+            hp: c.hp.max(1.0),
+        });
+        transferred.push(c.ref_id);
     }
 
     transferred

@@ -563,7 +563,7 @@ pub fn run_test_route_a_phase3(
         14.0,
         &rpg,
     );
-    if save.version != SAVE_FORMAT_VERSION || save.version != 6 {
+    if save.version != SAVE_FORMAT_VERSION || save.version < 6 {
         return Err(format!("Expected SaveData v6, got v{}", save.version));
     }
     let json = save.to_json();
