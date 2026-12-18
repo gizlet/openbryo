@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, BaseObject, BodyPartEntry,
-    BptdRecord, ByteSpan, CellLighting, CellMeta, ClmtRecord, CompiledScript, Condition,
-    ContRecord, CreaRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
+    BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta, ClmtRecord, CmnyRecord,
+    CompiledScript, Condition, ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
     DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord,
     FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord,
     ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, LandTexture,
@@ -1068,6 +1068,65 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_i32(rx.modifier);
             w.write_u32(rx.group_combat_reaction);
         }
+    }
+
+    // 59. Engine Stage 4 (Pack v16): `CSNO` Casino Data
+    let keys = sorted_keys(&esm.casinos);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let c = &esm.casinos[&k];
+        w.write_u32(c.form_id);
+        w.write_str(&c.edid);
+        w.write_str(&c.full_name);
+        w.write_f32(c.decks_shuffle_percent);
+        w.write_f32(c.blackjack_payout_ratio);
+        for &stop in &c.slot_reel_stops {
+            w.write_u32(stop);
+        }
+        w.write_u32(c.number_of_decks);
+        w.write_u32(c.max_winnings);
+        w.write_opt_u32(c.chip_form_id);
+        w.write_opt_u32(c.winnings_quest_id);
+        w.write_u32(c.flags);
+    }
+
+    // 60. Engine Stage 4 (Pack v16): `CCRD` Caravan Cards
+    let keys = sorted_keys(&esm.caravan_cards);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let card = &esm.caravan_cards[&k];
+        w.write_u32(card.form_id);
+        w.write_str(&card.edid);
+        w.write_str(&card.full_name);
+        w.write_u8(card.suit);
+        w.write_u8(card.value);
+        w.write_u32(card.cap_value);
+    }
+
+    // 61. Engine Stage 4 (Pack v16): `CDCK` Caravan Decks
+    let keys = sorted_keys(&esm.caravan_decks);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let deck = &esm.caravan_decks[&k];
+        w.write_u32(deck.form_id);
+        w.write_str(&deck.edid);
+        w.write_str(&deck.full_name);
+        w.write_u32(deck.card_ids.len() as u32);
+        for &cid in &deck.card_ids {
+            w.write_u32(cid);
+        }
+        w.write_u32(deck.declared_count);
+    }
+
+    // 62. Engine Stage 4 (Pack v16): `CMNY` Currencies
+    let keys = sorted_keys(&esm.currencies);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let cur = &esm.currencies[&k];
+        w.write_u32(cur.form_id);
+        w.write_str(&cur.edid);
+        w.write_str(&cur.full_name);
+        w.write_u32(cur.cap_value);
     }
 
     w.into_bytes()
@@ -2796,6 +2855,104 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    // 59..62. Engine Stage 4 (Pack v16): `CSNO`, `CCRD`, `CDCK`, `CMNY`
+    let mut casinos = HashMap::new();
+    let mut caravan_cards = HashMap::new();
+    let mut caravan_decks = HashMap::new();
+    let mut currencies = HashMap::new();
+    if version >= 16 {
+        let csno_n = r.read_u32()? as usize;
+        casinos.reserve(csno_n);
+        for _ in 0..csno_n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let decks_shuffle_percent = r.read_f32()?;
+            let blackjack_payout_ratio = r.read_f32()?;
+            let mut slot_reel_stops = [0u32; 7];
+            for slot in &mut slot_reel_stops {
+                *slot = r.read_u32()?;
+            }
+            let number_of_decks = r.read_u32()?;
+            let max_winnings = r.read_u32()?;
+            let chip_form_id = r.read_opt_u32()?;
+            let winnings_quest_id = r.read_opt_u32()?;
+            let flags = r.read_u32()?;
+            casinos.insert(
+                form_id,
+                CsnoRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    decks_shuffle_percent,
+                    blackjack_payout_ratio,
+                    slot_reel_stops,
+                    number_of_decks,
+                    max_winnings,
+                    chip_form_id,
+                    winnings_quest_id,
+                    flags,
+                },
+            );
+        }
+
+        let ccrd_n = r.read_u32()? as usize;
+        caravan_cards.reserve(ccrd_n);
+        for _ in 0..ccrd_n {
+            let form_id = r.read_u32()?;
+            caravan_cards.insert(
+                form_id,
+                CcrdRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    suit: r.read_u8()?,
+                    value: r.read_u8()?,
+                    cap_value: r.read_u32()?,
+                },
+            );
+        }
+
+        let cdck_n = r.read_u32()? as usize;
+        caravan_decks.reserve(cdck_n);
+        for _ in 0..cdck_n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let cn = r.read_u32()? as usize;
+            let mut card_ids = Vec::with_capacity(cn);
+            for _ in 0..cn {
+                card_ids.push(r.read_u32()?);
+            }
+            let declared_count = r.read_u32()?;
+            caravan_decks.insert(
+                form_id,
+                CdckRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    card_ids,
+                    declared_count,
+                },
+            );
+        }
+
+        let cmny_n = r.read_u32()? as usize;
+        currencies.reserve(cmny_n);
+        for _ in 0..cmny_n {
+            let form_id = r.read_u32()?;
+            currencies.insert(
+                form_id,
+                CmnyRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    cap_value: r.read_u32()?,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -2853,6 +3010,10 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_item_mods(item_mods)
     .with_ammo_effects(ammo_effects)
     .with_faction_records(faction_records)
+    .with_casinos(casinos)
+    .with_caravan_cards(caravan_cards)
+    .with_caravan_decks(caravan_decks)
+    .with_currencies(currencies)
     .with_weathers(weathers)
     .with_climates(climates)
     .with_leveled_npcs(leveled_npcs)
@@ -4204,6 +4365,96 @@ mod tests {
             // Pack v13 backfills ArmorRecord.script_id cleanly from base_objects!
             let pg = idx.find_armor_by_edid("ArmorNVPGGuardArmor").unwrap();
             assert!(pg.script_id.is_some(), "Pack v13 should backfill ARMO script_id from base_objects");
+            assert!(idx.casinos.is_empty());
+            assert!(ds.world_lod().is_none());
         }
+    }
+
+    #[test]
+    fn obidx_v16_roundtrip_minigame_tables() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::from("FalloutNV.esm"),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .with_casinos(HashMap::from([(
+            0x0014_4C3F,
+            CsnoRecord {
+                form_id: 0x0014_4C3F,
+                edid: "TheTopsCasinoData".into(),
+                full_name: "顶峰娱乐场".into(),
+                decks_shuffle_percent: 0.35,
+                blackjack_payout_ratio: 1.5,
+                slot_reel_stops: [2; 7],
+                number_of_decks: 4,
+                max_winnings: 10_000,
+                chip_form_id: Some(0x0014_4C3B),
+                winnings_quest_id: Some(0x0014_5F88),
+                flags: 1,
+            },
+        )]))
+        .with_caravan_cards(HashMap::from([(
+            0x0016_6F60,
+            CcrdRecord {
+                form_id: 0x0016_6F60,
+                edid: "CardSpadesKing".into(),
+                full_name: "King of Spades".into(),
+                suit: 2,
+                value: 14,
+                cap_value: 2,
+            },
+        )]))
+        .with_caravan_decks(HashMap::from([(
+            0x0015_D7A2,
+            CdckRecord {
+                form_id: 0x0015_D7A2,
+                edid: "CaravanDeckRingo".into(),
+                full_name: "Ringo's Deck".into(),
+                card_ids: vec![0x0016_6F60],
+                declared_count: 1,
+            },
+        )]))
+        .with_currencies(HashMap::from([(
+            0x0017_6AC9,
+            CmnyRecord {
+                form_id: 0x0017_6AC9,
+                edid: "MoneyNCR100".into(),
+                full_name: "$100 NCR".into(),
+                cap_value: 40,
+            },
+        )]));
+        let bytes = encode_esm_index(&esm);
+        let dec = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
+        assert_eq!(dec.casinos[&0x0014_4C3F].full_name, "顶峰娱乐场");
+        assert_eq!(dec.casinos[&0x0014_4C3F].max_winnings, 10_000);
+        assert_eq!(dec.caravan_cards[&0x0016_6F60].value, 14);
+        assert_eq!(dec.caravan_decks[&0x0015_D7A2].card_ids, vec![0x0016_6F60]);
+        assert_eq!(dec.currencies[&0x0017_6AC9].cap_value, 40);
     }
 }

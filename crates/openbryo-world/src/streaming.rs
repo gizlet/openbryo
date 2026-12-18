@@ -87,6 +87,7 @@ pub struct StreamingBudgetStats {
     pub active_scene_bytes: usize,
     pub nif_cache_bytes: usize,
     pub gpu_tex_bytes: usize,
+    pub lod_bytes: usize,
     pub active_tiles: usize,
     pub cached_tiles: usize,
     pub evicted_tiles: usize,
@@ -97,7 +98,9 @@ pub struct StreamingBudgetStats {
 impl StreamingBudgetStats {
     #[inline]
     pub fn total_bytes(&self) -> usize {
-        self.cpu_bytes.saturating_add(self.gpu_tex_bytes)
+        self.cpu_bytes
+            .saturating_add(self.gpu_tex_bytes)
+            .saturating_add(self.lod_bytes)
     }
 
     #[inline]
@@ -149,7 +152,9 @@ impl StreamingMemoryBudget {
         let cpu_bytes = cached_tiles_bytes
             .saturating_add(active_scene_bytes)
             .saturating_add(nif_cache_bytes);
-        let total = cpu_bytes.saturating_add(gpu_tex_bytes);
+        let total = cpu_bytes
+            .saturating_add(gpu_tex_bytes)
+            .saturating_add(self.stats.lod_bytes);
         self.stats.cpu_bytes = cpu_bytes;
         self.stats.cached_tiles_bytes = cached_tiles_bytes;
         self.stats.active_scene_bytes = active_scene_bytes;
@@ -157,6 +162,15 @@ impl StreamingMemoryBudget {
         self.stats.gpu_tex_bytes = gpu_tex_bytes;
         self.stats.active_tiles = active_tiles;
         self.stats.cached_tiles = cached_tiles;
+        if total > self.stats.peak_total_bytes {
+            self.stats.peak_total_bytes = total;
+        }
+    }
+
+    /// Record live World LOD CPU+VRAM bytes and refresh `peak_total_bytes`.
+    pub fn set_lod_bytes(&mut self, lod_bytes: usize) {
+        self.stats.lod_bytes = lod_bytes;
+        let total = self.stats.total_bytes();
         if total > self.stats.peak_total_bytes {
             self.stats.peak_total_bytes = total;
         }
@@ -459,6 +473,11 @@ impl WorldStreamer {
             active_tiles,
             self.chunks.len(),
         );
+    }
+
+    /// Update tracked World LOD CPU+VRAM bytes in the `< 256 MiB` total streaming budget.
+    pub fn record_lod_bytes(&mut self, lod_bytes: usize) {
+        self.budget.set_lod_bytes(lod_bytes);
     }
 
     /// Check the player's current world XY position (Raw ESM/BSA mode); if they stepped into a new

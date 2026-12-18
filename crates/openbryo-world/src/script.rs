@@ -812,6 +812,18 @@ pub struct ScriptExecReport {
     pub open_barber_menu: bool,
     pub open_plastic_surgeon_menu: bool,
     pub open_casino_menu: Option<u32>,
+    /// `(casino_form_id, game_kind)` where `0=Blackjack, 1=Slots, 2=Roulette`.
+    pub open_casino_game: Option<(u32, u8)>,
+    /// `SetImageSpace` (`0x1141`): `IMGS` FormID (`0` clears active ImageSpace).
+    pub set_image_space: Option<u32>,
+    /// `PlayMagicShaderVisuals` / `StopMagicShaderVisuals` `(target_ref, shader_id, play, duration_secs)`.
+    pub magic_shader_events: Vec<(u32, u32, bool, f32)>,
+    /// `TriggerHitShader` (`0x1178`) intensity values (`> 0`).
+    pub trigger_hit_shaders: Vec<f32>,
+    /// `ExitGame` (`0x11B5`) clean exit request (ignored in headless test runners).
+    pub request_exit_game: bool,
+    /// `SetVATSTarget` (`0x11EB`) focused target reference FormID.
+    pub set_vats_target: Option<u32>,
     pub chargen_hooks: Vec<CharGenHookRequest>,
     pub play_binks: Vec<PlayBinkRequest>,
     pub music_requests: Vec<(u32, String)>,
@@ -904,6 +916,18 @@ impl ScriptExecReport {
         self.open_plastic_surgeon_menu |= other.open_plastic_surgeon_menu;
         if other.open_casino_menu.is_some() {
             self.open_casino_menu = other.open_casino_menu;
+        }
+        if other.open_casino_game.is_some() {
+            self.open_casino_game = other.open_casino_game;
+        }
+        if other.set_image_space.is_some() {
+            self.set_image_space = other.set_image_space;
+        }
+        self.magic_shader_events.extend(other.magic_shader_events);
+        self.trigger_hit_shaders.extend(other.trigger_hit_shaders);
+        self.request_exit_game |= other.request_exit_game;
+        if other.set_vats_target.is_some() {
+            self.set_vats_target = other.set_vats_target;
         }
         self.chargen_hooks.extend(other.chargen_hooks);
         self.play_binks.extend(other.play_binks);
@@ -3832,7 +3856,13 @@ fn exec_builtin_call(
         | FN_SHOW_BLACKJACK_MENU_PARAMS
         | FN_SHOW_ROULETTE_MENU_PARAMS => {
             let casino = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let game_kind = match func_op {
+                FN_SHOW_SLOT_MACHINE_MENU_PARAMS => 1u8,
+                FN_SHOW_ROULETTE_MENU_PARAMS => 2u8,
+                _ => 0u8,
+            };
             report.open_casino_menu = Some(casino);
+            report.open_casino_game = Some((casino, game_kind));
             0.0
         }
         FN_SET_SECURITRON_EXPRESSION => {
@@ -4232,13 +4262,16 @@ fn exec_builtin_call(
             };
             if conds[limb_idx] <= 0.0 { 1.0 } else { 0.0 }
         }
+        FN_GET_CASINO_WINNINGS_LEVEL => {
+            let casino_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            f64::from(rpg.casino_winnings_level(esm, casino_id))
+        }
         FN_GET_FRIEND_HIT
         | FN_HAS_BEEN_EATEN
         | FN_IS_GORE_DISABLED
         | FN_IS_DLC_INSTALLED
         | FN_IS_PLAYER_MOVING_INTO_NEW_SPACE
         | FN_IS_PLAYER_GRABBED_REF
-        | FN_GET_CASINO_WINNINGS_LEVEL
         | FN_GET_OWNER_LAST_TARGET => 0.0,
         FN_SET_HARDCORE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
@@ -4750,23 +4783,70 @@ fn exec_builtin_call(
             0.0
         }
 
+        // ---- Engine Stage 4: promoted visual, V.A.T.S. & exit-flow opcodes ----
+        FN_SET_IMAGE_SPACE => {
+            let imgs_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            rpg.active_image_space = (imgs_id != 0).then_some(imgs_id);
+            report.set_image_space = Some(imgs_id);
+            0.0
+        }
+        FN_PLAY_MAGIC_SHADER_VISUALS => {
+            let shader_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let duration = args.get(1).map(|a| a.as_f32()).unwrap_or(-1.0);
+            if shader_id != 0 {
+                report
+                    .magic_shader_events
+                    .push((effective_target, shader_id, true, duration));
+            }
+            0.0
+        }
+        FN_STOP_MAGIC_SHADER_VISUALS => {
+            let shader_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if shader_id != 0 {
+                report
+                    .magic_shader_events
+                    .push((effective_target, shader_id, false, 0.0));
+            }
+            0.0
+        }
+        FN_TRIGGER_HIT_SHADER => {
+            let intensity = args.first().map(|a| a.as_f32()).unwrap_or(1.0);
+            let clamped = if intensity.is_finite() && intensity > 0.0 {
+                intensity.clamp(0.1, 2.0)
+            } else {
+                1.0
+            };
+            report.trigger_hit_shaders.push(clamped);
+            0.0
+        }
+        FN_EXIT_GAME => {
+            report.request_exit_game = true;
+            0.0
+        }
+        FN_SET_VATS_TARGET => {
+            let target = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            if target != 0 {
+                rpg.pending_vats_target = Some(target);
+                report.set_vats_target = Some(target);
+            }
+            0.0
+        }
+
         // ---- Benign recognized FNV decorative / Havok / platform opcodes (cleanly accounted for) ----
         FN_RESET_3D_STATE
         | FN_ADD_ACHIEVEMENT
         | FN_AGE_RACE
         | FN_AUTO_DISPLAY_OBJECTIVES
         | FN_TRAP_UPDATE
-        | FN_PLAY_MAGIC_SHADER_VISUALS
-        | FN_STOP_MAGIC_SHADER_VISUALS
-        | FN_SET_IMAGE_SPACE
         | FN_SET_NO_AVOIDANCE
         | FN_SET_SCENE_IS_COMPLEX
         | FN_PRELOAD_MAGIC_EFFECT
         | FN_SET_RIGID_BODY_MASS
-        | FN_TRIGGER_HIT_SHADER
         | FN_PURGE_CELL_BUFFERS
-        | FN_EXIT_GAME
-        | FN_SET_VATS_TARGET
         | FN_SET_RUMBLE
         | FN_SET_MINIMAL_USE
         | FN_REMOVE_RECURRING_FROM_CHALLENGE
@@ -6430,5 +6510,99 @@ mod tests {
         let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
         assert!((rpg.script_locals[&(0x0010_9901, 10)] - 0.40).abs() < 1e-3);
         assert!((rpg.script_locals[&(0x0010_9901, 11)] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage4_promoted_opcodes_and_casino_winnings_level() {
+        let mut esm = empty_esm();
+        let push_stmt = |buf: &mut Vec<u8>, op: u16, args: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            buf.extend_from_slice(args);
+        };
+        let push_set_from = |buf: &mut Vec<u8>, var_idx: u16, op: u16, params: &[u8]| {
+            let mut expr = Vec::new();
+            expr.push(b' ');
+            expr.push(b'X');
+            expr.extend_from_slice(&op.to_le_bytes());
+            expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            expr.extend_from_slice(params);
+            let mut pl = Vec::new();
+            pl.push(b's');
+            pl.extend_from_slice(&var_idx.to_le_bytes());
+            pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+            pl.extend_from_slice(&expr);
+            push_stmt(buf, OP_SET, &pl);
+        };
+        esm.casinos.insert(
+            0x0014_4C41,
+            openbryo_formats::esm::CsnoRecord {
+                form_id: 0x0014_4C41,
+                edid: "VikkiVanceCasinoData".into(),
+                full_name: "Vikki & Vance".into(),
+                decks_shuffle_percent: 0.25,
+                blackjack_payout_ratio: 1.5,
+                slot_reel_stops: [2; 7],
+                number_of_decks: 2,
+                max_winnings: 1000,
+                chip_form_id: None,
+                winnings_quest_id: None,
+                flags: 0,
+            },
+        );
+        let mut rpg = RpgState::new_game(&esm);
+        let actor_ref = 0x0010_4C79u32;
+        let refs = vec![0x0014_4C41u32, 0x000A_0001u32, 0x000B_0002u32, actor_ref];
+
+        let ref_arg = |idx1: u16| -> Vec<u8> {
+            let mut v = vec![1, 0, b'r'];
+            v.extend_from_slice(&idx1.to_le_bytes());
+            v
+        };
+        let mut bc = Vec::new();
+        // SetImageSpace(ref 2 = 0x000A0001)
+        push_stmt(&mut bc, FN_SET_IMAGE_SPACE, &ref_arg(2));
+        // PlayMagicShaderVisuals(ref 3 = 0x000B0002)
+        push_stmt(&mut bc, FN_PLAY_MAGIC_SHADER_VISUALS, &ref_arg(3));
+        // StopMagicShaderVisuals(ref 3)
+        push_stmt(&mut bc, FN_STOP_MAGIC_SHADER_VISUALS, &ref_arg(3));
+        // TriggerHitShader()
+        push_stmt(&mut bc, FN_TRIGGER_HIT_SHADER, &[0, 0]);
+        // SetVATSTarget(ref 4 = actor_ref)
+        push_stmt(&mut bc, FN_SET_VATS_TARGET, &ref_arg(4));
+        // ExitGame()
+        push_stmt(&mut bc, FN_EXIT_GAME, &[0, 0]);
+
+        let ctx = ScriptContext {
+            owner_id: 0x0010_9910,
+            self_ref_id: actor_ref,
+            ..ScriptContext::default()
+        };
+        let rep = ScriptVm::execute(&bc, &refs, &esm, &mut rpg, &ctx);
+        assert!(rep.unknown_opcodes.is_empty());
+        assert_eq!(rep.set_image_space, Some(0x000A_0001));
+        assert_eq!(rpg.active_image_space, Some(0x000A_0001));
+        assert_eq!(rep.magic_shader_events.len(), 2);
+        assert_eq!(rep.magic_shader_events[0].2, true);
+        assert_eq!(rep.magic_shader_events[1].2, false);
+        assert_eq!(rep.trigger_hit_shaders.len(), 1);
+        assert_eq!(rep.set_vats_target, Some(actor_ref));
+        assert_eq!(rpg.pending_vats_target, Some(actor_ref));
+        assert!(rep.request_exit_game);
+
+        // GetCasinoWinningsLevel transitions 0 -> 4
+        rpg.casino_standings.insert(
+            0x0014_4C41,
+            crate::minigames::CasinoStanding {
+                chips: 500,
+                net_winnings: 1000,
+                highest_comp_tier: 4,
+                banned: true,
+            },
+        );
+        let mut q_bc = Vec::new();
+        push_set_from(&mut q_bc, 1, FN_GET_CASINO_WINNINGS_LEVEL, &ref_arg(1));
+        let _ = ScriptVm::execute(&q_bc, &refs, &esm, &mut rpg, &ctx);
+        assert!((rpg.script_locals[&(0x0010_9910, 1)] - 4.0).abs() < 1e-3);
     }
 }

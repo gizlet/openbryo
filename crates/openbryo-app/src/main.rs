@@ -3,6 +3,7 @@ mod ch1_complete_test;
 mod engine_stage1_test;
 mod engine_stage2_test;
 mod engine_stage3_test;
+mod engine_stage4_test;
 mod frontend;
 mod frontend_test;
 mod living_world_test;
@@ -29,6 +30,7 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::{discover_plugins_txt, EsmIndex, FurnitureKind};
 use openbryo_formats::lip::{parse_fnv_lip, periodic_eye_blink, LipPose, LipTrack};
+use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
@@ -36,13 +38,14 @@ use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation, OUTPUT_S
 use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CharGenUiState, CheatsUiState, CompanionTransferItemRow,
+    BarterRow, BarterUiState, CaravanStackUi, CaravanTrackUi, CaravanUiState, CasinoUiState,
+    CharGenUiState, CheatsUiState, CompanionTransferItemRow,
     CompanionTransferUiState, CompanionWheelUiState, CompassState, CraftIngredientRow,
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
     HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState,
     LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
     PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyItemRow, PipBoyLocalMapDoorUi,
-    PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
+    PipBoyLocalMapNpcUi, PipBoyLocalMapUi, PlayingCardUi,
     PipBoyMapMode, PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState,
     PipBoyWorldMapUi, ReputationBannerUi, SaveLoadMode, SettingsRow, SleepWaitUiState,
     StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WeaponModSlotUi,
@@ -72,6 +75,7 @@ use openbryo_gfx::sdl::{
     SCANCODE_T, SCANCODE_TAB, SCANCODE_UP, SCANCODE_V, SCANCODE_W, SCANCODE_X, SCANCODE_Y,
 };
 use openbryo_pack::etc2::Etc2Format;
+use openbryo_pack::oblod::LodPack;
 use openbryo_pack::obvid::ObvidAudioKind;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
@@ -143,6 +147,11 @@ use openbryo_world::stage2::{
     has_installable_weapon_mod, install_weapon_mod, resolve_armor_disguise,
     step_faction_disguise_detection, sync_scene_disguise_reactions, weapon_fire_noise_level,
     weapon_is_moddable, weapon_mod_slots,
+};
+use openbryo_world::lod::WorldLodManager;
+use openbryo_world::minigames::{
+    BlackjackPhase, CaravanCard, CaravanOutcome, CaravanPhase, CaravanSession, CaravanSide,
+    CaravanTarget, CardRank, CardSuit, CasinoGame, CasinoSession, RouletteBetKind,
 };
 use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
 use openbryo_world::worldmap::{
@@ -219,6 +228,7 @@ struct CliArgs {
     test_engine_stage1: bool,
     test_engine_stage2: bool,
     test_engine_stage3: bool,
+    test_engine_stage4: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -277,6 +287,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_stage1 = false;
     let mut test_engine_stage2 = false;
     let mut test_engine_stage3 = false;
+    let mut test_engine_stage4 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -407,6 +418,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-stage1" => test_engine_stage1 = true,
             "--test-engine-stage2" => test_engine_stage2 = true,
             "--test-engine-stage3" => test_engine_stage3 = true,
+            "--test-engine-stage4" => test_engine_stage4 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -471,6 +483,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_stage1,
         test_engine_stage2,
         test_engine_stage3,
+        test_engine_stage4,
         bench_pack,
         cam_override,
     })
@@ -533,7 +546,7 @@ fn print_usage() {
            --height <PX>           Viewport height (default: 720)\n\
            --cam <X,Y,Z,YAW,PITCH> Override camera pose (degrees)\n\
            --screenshot <FILE.ppm> Render a single frame to PPM and exit\n\
-           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|pickpocket|stealth-detected|terminal-hack|campfire-craft|gunfight-sneak|dynamite-boom|kf-pose\n\
+           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|pickpocket|stealth-detected|terminal-hack|campfire-craft|gunfight-sneak|dynamite-boom|caravan|casino|kf-pose\n\
            --anim-time <SEC>       Evaluate .kf skeletal pose at timestamp SEC for screenshot\n\
            --aim-actor <NAME>      Position camera in front of matching actor for screenshot\n\
            --weapon <EDID>         Override starting equipped weapon EDID\n\
@@ -554,6 +567,7 @@ fn print_usage() {
           --test-engine-stage1    Run automated Generic Engine Stage 1 SCDA Opcodes, Light+Noise+Witness Stealth & Pickpocket tests\n\
           --test-engine-stage2    Run automated Generic Engine Stage 2 Weapon Mods (IMOD), Special Ammo (AMEF), Disguises & Hardcore tests\n\
           --test-engine-stage3    Run automated Generic Engine Stage 3 .lip Lip-Sync, MUSC Music Director & Explosive/Knockdown Physics tests\n\
+          --test-engine-stage4    Run automated Generic Engine Stage 4 World LOD, Caravan/Casino Minigames & SCDA Opcode tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -1389,6 +1403,11 @@ enum AppOverlay {
     Death(DeathOverlayState),
     CompanionWheel(CompanionWheelOverlayState),
     CompanionTransfer(CompanionTransferOverlayState),
+    Caravan(CaravanSession),
+    Casino {
+        session: CasinoSession,
+        cashier_selected: usize,
+    },
 }
 
 /// Build a `MessageBoxState` directly from a real `FalloutNV.esm` `MESG` FormID triggered by
@@ -3813,6 +3832,11 @@ fn build_hud_state(
         AppOverlay::CompanionTransfer(ct) => {
             UiOverlay::CompanionTransfer(build_companion_transfer_ui(esm, rpg, ct))
         }
+        AppOverlay::Caravan(cvn) => UiOverlay::Caravan(build_caravan_ui(cvn, rpg, lang)),
+        AppOverlay::Casino {
+            session,
+            cashier_selected,
+        } => UiOverlay::Casino(build_casino_ui(session, *cashier_selected, rpg, lang)),
     };
 
     let rad_stage = rpg.radiation_stage();
@@ -5687,6 +5711,20 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Generic Engine Stage 3 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_stage4 {
+        if let Err(e) = engine_stage4_test::run_test_engine_stage4(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.data_dir,
+            &args.world,
+        ) {
+            eprintln!("Generic Engine Stage 4 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -8670,6 +8708,89 @@ fn main() {
                 shot_hide_telemetry = true;
                 AppOverlay::None
             }
+            Some("caravan") => {
+                // Stage a crisp mid-game Caravan match vs Ringo with face-card modifiers & 1 sold lane!
+                rpg.caps = rpg.caps.max(480);
+                let ringo_deck = esm
+                    .find_caravan_deck_by_edid("CaravanDeckRingo")
+                    .map(|d| d.form_id)
+                    .unwrap_or(0);
+                let opp_name = if lang.is_zh() { "林戈" } else { "Ringo" };
+                let mut sess = CaravanSession::new_from_esm(&esm, &rpg, ringo_deck, opp_name, 100, 1.0, 2026);
+                sess.opponent_deck_name = if lang.is_zh() {
+                    "林戈的大篷车牌组".into()
+                } else {
+                    "Ringo's Caravan Deck".into()
+                };
+                sess.escrow_wager(&mut rpg);
+                sess.phase = CaravanPhase::Active;
+                let mk = |s, r| CaravanCard::new(s, r);
+                let _ = sess.ai_tracks[0].play_numeric(mk(CardSuit::Spades, CardRank::Num(10)));
+                let _ = sess.ai_tracks[0].play_numeric(mk(CardSuit::Spades, CardRank::Num(7)));
+                let _ = sess.ai_tracks[1].play_numeric(mk(CardSuit::Clubs, CardRank::Num(8)));
+                sess.ai_tracks[1].stacks[0].modifiers.push(mk(CardSuit::Spades, CardRank::King));
+                let _ = sess.ai_tracks[1].play_numeric(mk(CardSuit::Clubs, CardRank::Num(6)));
+                let _ = sess.ai_tracks[1].play_numeric(mk(CardSuit::Clubs, CardRank::Num(2)));
+                let _ = sess.ai_tracks[2].play_numeric(mk(CardSuit::Diamonds, CardRank::Num(9)));
+                let _ = sess.ai_tracks[2].play_numeric(mk(CardSuit::Diamonds, CardRank::Num(5)));
+                let _ = sess.player_tracks[0].play_numeric(mk(CardSuit::Hearts, CardRank::Num(9)));
+                sess.player_tracks[0].stacks[0].modifiers.push(mk(CardSuit::Diamonds, CardRank::King));
+                let _ = sess.player_tracks[0].play_numeric(mk(CardSuit::Hearts, CardRank::Num(7)));
+                let _ = sess.player_tracks[1].play_numeric(mk(CardSuit::Spades, CardRank::Num(10)));
+                let _ = sess.player_tracks[1].play_numeric(mk(CardSuit::Spades, CardRank::Num(9)));
+                let _ = sess.player_tracks[2].play_numeric(mk(CardSuit::Diamonds, CardRank::Num(6)));
+                sess.player_tracks[2].stacks[0].modifiers.push(mk(CardSuit::Hearts, CardRank::Queen));
+                let _ = sess.player_tracks[2].play_numeric(mk(CardSuit::Diamonds, CardRank::Num(10)));
+                sess.player_hand = vec![
+                    mk(CardSuit::Spades, CardRank::Num(6)),
+                    mk(CardSuit::Hearts, CardRank::Num(10)),
+                    mk(CardSuit::Clubs, CardRank::King),
+                    mk(CardSuit::Diamonds, CardRank::Jack),
+                    mk(CardSuit::Spades, CardRank::Queen),
+                    mk(CardSuit::Joker, CardRank::Joker),
+                ];
+                sess.selected_hand = 2;
+                sess.target_side = CaravanSide::Opponent;
+                sess.target_track = 1;
+                sess.status_en = "Your turn: attach K to Ringo's 8C on Track B to bust it (32 > 26)!".into();
+                sess.status_zh = "你的回合：将 K 贴在林戈商路 B 的 8 上可使其爆仓（32 > 26）！".into();
+                shot_hide_telemetry = true;
+                AppOverlay::Caravan(sess)
+            }
+            Some("casino") => {
+                // Stage a crisp Blackjack hand at The Tops (or first CSNO) with VIP progress & chips!
+                rpg.caps = rpg.caps.max(2_400);
+                let tops_id = esm
+                    .find_casino_by_edid("TheTopsCasinoData")
+                    .or_else(|| esm.casinos_sorted().into_iter().next())
+                    .map(|c| c.form_id)
+                    .unwrap_or(0x0014_4C3F);
+                let mut cs = CasinoSession::new_from_esm(&esm, tops_id, CasinoGame::Blackjack, 8, 2026);
+                cs.buy_chips(&mut rpg, 1_500);
+                cs.record_net_delta(&mut rpg, &esm, 3_250);
+                cs.last_comp_banner_en = None;
+                cs.last_comp_banner_zh = None;
+                cs.bet = 100;
+                cs.bj_active_bet = 100;
+                cs.bj_phase = BlackjackPhase::PlayerTurn;
+                cs.bj_reveal_dealer = false;
+                let mk = |s, r| CaravanCard::new(s, r);
+                cs.bj_dealer = vec![
+                    mk(CardSuit::Spades, CardRank::Num(10)),
+                    mk(CardSuit::Hearts, CardRank::Num(7)),
+                ];
+                cs.bj_player = vec![
+                    mk(CardSuit::Diamonds, CardRank::Ace),
+                    mk(CardSuit::Clubs, CardRank::Num(8)),
+                ];
+                cs.status_en = "Your hand: Soft 19 vs Dealer 10. Hit, Stand, or Double Down.".into();
+                cs.status_zh = "当前点数：软 19 对庄家 10。请选择要牌、停牌或加倍。".into();
+                shot_hide_telemetry = true;
+                AppOverlay::Casino {
+                    session: cs,
+                    cashier_selected: 0,
+                }
+            }
             _ => AppOverlay::None,
         };
         let shot_hint = if matches!(overlay, AppOverlay::None)
@@ -8762,6 +8883,18 @@ fn main() {
             hud: hud_state.as_ref(),
             weather_env: shot_weather_env,
         };
+        // Sync real 2-pass World LOD for exterior screenshots (graceful no-op on Pack v13 / interiors).
+        let mut shot_world_lod: Option<WorldLodManager> = None;
+        sync_world_lod_for_scene(
+            &mut shot_world_lod,
+            &mut renderer,
+            scene,
+            &args.world,
+            camera.pos,
+            &vfs,
+            packed.as_ref().and_then(PackedDataset::world_lod),
+            packed.is_some(),
+        );
         match renderer.render_to_ppm(&camera, args.width, args.height, &params, &shot_path) {
             Ok(fstats) => {
                 println!(
@@ -8822,6 +8955,7 @@ fn main() {
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
     let mut active_world: Option<ActiveWorld> = None;
+    let mut world_lod: Option<WorldLodManager> = None;
     let mut overlay = if start_in_title_screen {
         if let Some(p) = main_title_music_path.as_deref().or(ambient_music_path.as_deref()) {
             audio.start_music_file(p, 0.42);
@@ -10055,6 +10189,8 @@ fn main() {
                 | AppOverlay::Barter { .. }
                 | AppOverlay::CharGen(_)
                 | AppOverlay::LevelUp(_)
+                | AppOverlay::Caravan(_)
+                | AppOverlay::Casino { .. }
         ) {
             play_time_secs += dt as f64;
         }
@@ -10162,7 +10298,7 @@ fn main() {
         // Open V.A.T.S. (`V` / Handheld `R1` in Walk mode)
         if !modal_open && vats_pressed {
             let cam = camera_from_player(&player, &scene, aim_fov);
-            if let Some(vats) = VatsSession::try_open(
+            if let Some(mut vats) = VatsSession::try_open(
                 cam.pos,
                 cam.forward(),
                 &esm,
@@ -10170,6 +10306,15 @@ fn main() {
                 &runtimes,
                 &rpg,
             ) {
+                if let Some(pref_ref) = rpg.pending_vats_target.take() {
+                    if let Some(ti) = vats
+                        .targets
+                        .iter()
+                        .position(|&aidx| scene.actors.get(aidx).is_some_and(|a| a.form_id == pref_ref))
+                    {
+                        vats.selected_target = ti;
+                    }
+                }
                 if rpg.draw_weapon() {
                     renderer.set_viewmodel_weapon(
                         &vfs,
@@ -13386,6 +13531,190 @@ fn main() {
                     }
                 }
             }
+            AppOverlay::Caravan(cvn) => {
+                if cvn.is_finished() {
+                    if nav_accept || nav_back {
+                        let delta = cvn.settle(&mut rpg);
+                        let msg = if matches!(cvn.phase, CaravanPhase::Finished(CaravanOutcome::PlayerWon)) {
+                            if lang.is_zh() {
+                                format!("大篷车胜利！获得 {delta} 瓶盖")
+                            } else {
+                                format!("Caravan Victory! +{delta} Caps")
+                            }
+                        } else {
+                            lang.pick("Caravan match ended.", "大篷车牌局结束。").to_string()
+                        };
+                        toast_msg = Some((msg, now + 2.8));
+                        close_overlay = true;
+                    }
+                } else if nav_back {
+                    cvn.forfeit();
+                } else {
+                    if nav_tab_prev && !cvn.player_hand.is_empty() {
+                        cvn.selected_hand = if cvn.selected_hand == 0 {
+                            cvn.player_hand.len() - 1
+                        } else {
+                            cvn.selected_hand - 1
+                        };
+                    }
+                    if nav_tab_next && !cvn.player_hand.is_empty() {
+                        cvn.selected_hand = (cvn.selected_hand + 1) % cvn.player_hand.len();
+                    }
+                    if nav_left {
+                        cvn.target_track = (cvn.target_track + 2) % 3;
+                    }
+                    if nav_right {
+                        cvn.target_track = (cvn.target_track + 1) % 3;
+                    }
+                    if nav_up {
+                        cvn.target_side = CaravanSide::Opponent;
+                    }
+                    if nav_down {
+                        cvn.target_side = CaravanSide::Player;
+                    }
+                    if nav_take_all {
+                        let holding_face = cvn
+                            .player_hand
+                            .get(cvn.selected_hand)
+                            .is_some_and(|c| c.is_face());
+                        if holding_face || cvn.phase == CaravanPhase::Opening {
+                            cvn.target_side = match cvn.target_side {
+                                CaravanSide::Player => CaravanSide::Opponent,
+                                CaravanSide::Opponent => CaravanSide::Player,
+                            };
+                        } else if cvn.target_side == CaravanSide::Player {
+                            if cvn.disband_player_track(cvn.target_track).is_ok()
+                                && !cvn.player_turn
+                            {
+                                cvn.take_ai_turn();
+                            }
+                        } else {
+                            cvn.target_side = CaravanSide::Player;
+                        }
+                    }
+                    if nav_center_map && !cvn.player_hand.is_empty() {
+                        if cvn.discard_player_card(cvn.selected_hand).is_ok() && !cvn.player_turn {
+                            cvn.take_ai_turn();
+                        }
+                    } else if nav_accept && !cvn.player_hand.is_empty() {
+                        let tgt = CaravanTarget {
+                            side: cvn.target_side,
+                            track: cvn.target_track,
+                            stack_idx: None,
+                        };
+                        if let Err(err) = cvn.play_player_card(cvn.selected_hand, tgt) {
+                            cvn.status_en = format!("Cannot play there: {err}");
+                            cvn.status_zh = "无法在该商路打出此牌（请检查花色/点数方向）。".into();
+                        } else if !cvn.is_finished() && !cvn.player_turn {
+                            cvn.take_ai_turn();
+                        }
+                    }
+                }
+            }
+            AppOverlay::Casino {
+                session,
+                cashier_selected,
+            } => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    if nav_tab_prev && session.bj_phase != BlackjackPhase::PlayerTurn {
+                        session.active_game = session.active_game.prev();
+                    }
+                    if nav_tab_next && session.bj_phase != BlackjackPhase::PlayerTurn {
+                        session.active_game = session.active_game.next();
+                    }
+                    let step = session.min_bet.max(5) as i32;
+                    match session.active_game {
+                        CasinoGame::Blackjack => {
+                            if session.bj_phase != BlackjackPhase::PlayerTurn {
+                                if nav_left {
+                                    session.adjust_bet(-step);
+                                }
+                                if nav_right {
+                                    session.adjust_bet(step);
+                                }
+                                if nav_accept {
+                                    session.bj_deal(&mut rpg, &esm);
+                                }
+                            } else if nav_accept {
+                                session.bj_hit(&mut rpg, &esm);
+                            } else if nav_take_all {
+                                session.bj_stand(&mut rpg, &esm);
+                            } else if nav_center_map {
+                                session.bj_double(&mut rpg, &esm);
+                            }
+                        }
+                        CasinoGame::Slots => {
+                            if nav_left {
+                                session.adjust_bet(-step);
+                            }
+                            if nav_right {
+                                session.adjust_bet(step);
+                            }
+                            if nav_accept {
+                                session.slots_spin(&mut rpg, &esm);
+                            }
+                        }
+                        CasinoGame::Roulette => {
+                            if nav_left {
+                                session.roulette_select_delta(-1);
+                            }
+                            if nav_right {
+                                session.roulette_select_delta(1);
+                            }
+                            if nav_up {
+                                session.adjust_bet(step);
+                            }
+                            if nav_down {
+                                session.adjust_bet(-step);
+                            }
+                            if nav_accept {
+                                session.roulette_spin(&mut rpg, &esm);
+                            }
+                        }
+                        CasinoGame::Cashier => {
+                            if nav_up {
+                                *cashier_selected = if *cashier_selected == 0 {
+                                    4
+                                } else {
+                                    *cashier_selected - 1
+                                };
+                            }
+                            if nav_down {
+                                *cashier_selected = (*cashier_selected + 1) % 5;
+                            }
+                            if nav_accept {
+                                match *cashier_selected {
+                                    0 => {
+                                        session.buy_chips(&mut rpg, 100);
+                                    }
+                                    1 => {
+                                        session.buy_chips(&mut rpg, 500);
+                                    }
+                                    2 => {
+                                        session.buy_chips(&mut rpg, 2_000);
+                                    }
+                                    3 => {
+                                        session.cash_out_chips(&mut rpg, 100);
+                                    }
+                                    _ => {
+                                        let all = session.standing(&rpg).chips;
+                                        session.cash_out_chips(&mut rpg, all);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(banner) = if lang.is_zh() {
+                        session.last_comp_banner_zh.clone()
+                    } else {
+                        session.last_comp_banner_en.clone()
+                    } {
+                        corner_notifs.push((banner, now + 4.5));
+                    }
+                }
+            }
             AppOverlay::MainMenu(_) | AppOverlay::IntroCinematic(_) | AppOverlay::IntroVideo(_) => {}
             AppOverlay::None => {}
         }
@@ -13412,6 +13741,50 @@ fn main() {
             if p.is_file() {
                 audio.start_music_file(&p, 0.42);
             }
+        }
+        if let Some((deck_id, _flags, mult)) = deferred_dir_out.open_caravan_menu {
+            let opp_name = scene
+                .actors
+                .iter()
+                .zip(runtimes.iter())
+                .filter(|(a, rt)| !a.is_creature && rt.is_alive_active())
+                .min_by(|(_, a), (_, b)| {
+                    a.pos
+                        .sub(player.foot_pos)
+                        .length_sq()
+                        .partial_cmp(&b.pos.sub(player.foot_pos).length_sq())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(a, _)| a.name.clone())
+                .unwrap_or_else(|| lang.pick("Caravan Opponent", "大篷车对手").to_string());
+            let wager = 50u32.min(rpg.caps);
+            let mut sess = CaravanSession::new_from_esm(
+                &esm,
+                &rpg,
+                deck_id,
+                &opp_name,
+                wager,
+                mult,
+                (now * 1000.0) as u64 ^ u64::from(deck_id),
+            );
+            sess.escrow_wager(&mut rpg);
+            next_overlay_override = Some(AppOverlay::Caravan(sess));
+        } else if let Some((casino_id, game_u8)) = deferred_dir_out.open_casino_menu {
+            let luck = rpg.special[6].clamp(1, 10);
+            let cs = CasinoSession::new_from_esm(
+                &esm,
+                casino_id,
+                CasinoGame::from_u8(game_u8),
+                luck,
+                (now * 1000.0) as u64 ^ u64::from(casino_id),
+            );
+            next_overlay_override = Some(AppOverlay::Casino {
+                session: cs,
+                cashier_selected: 0,
+            });
+        }
+        if deferred_dir_out.request_exit_game {
+            running = false;
         }
         if rpg.equipped_weapon != prev_equipped_weapon {
             renderer.set_viewmodel_weapon(
@@ -16045,12 +16418,60 @@ fn main() {
                     });
                 }
             }
-            if dir_out.open_caravan_menu.is_some() {
-                let msg = lang
-                    .pick("Caravan match invited!", "收到大篷车牌局邀请！")
-                    .to_string();
-                corner_notifs.push((msg.clone(), now + 3.2));
-                toast_msg = Some((msg, now + 2.6));
+            if let Some((deck_id, _flags, mult)) = dir_out.open_caravan_menu {
+                if matches!(overlay, AppOverlay::None) {
+                    let opp_name = scene
+                        .actors
+                        .iter()
+                        .zip(runtimes.iter())
+                        .filter(|(a, rt)| !a.is_creature && rt.is_alive_active())
+                        .min_by(|(_, a), (_, b)| {
+                            let da = a.pos.sub(player.foot_pos).length_sq();
+                            let db = b.pos.sub(player.foot_pos).length_sq();
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(a, _)| a.name.clone())
+                        .unwrap_or_else(|| lang.pick("Caravan Opponent", "大篷车对手").to_string());
+                    let wager = 50u32.min(rpg.caps);
+                    let seed = (now * 1000.0) as u64 ^ u64::from(deck_id);
+                    let mut sess = CaravanSession::new_from_esm(
+                        &esm,
+                        &rpg,
+                        deck_id,
+                        &opp_name,
+                        wager,
+                        mult,
+                        seed,
+                    );
+                    sess.escrow_wager(&mut rpg);
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Caravan(sess);
+                }
+            }
+            if let Some((casino_id, game_u8)) = dir_out.open_casino_menu {
+                if matches!(overlay, AppOverlay::None) {
+                    let luck = rpg.special[6].clamp(1, 10);
+                    let seed = (now * 1000.0) as u64 ^ u64::from(casino_id);
+                    let cs = CasinoSession::new_from_esm(
+                        &esm,
+                        casino_id,
+                        CasinoGame::from_u8(game_u8),
+                        luck,
+                        seed,
+                    );
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Casino {
+                        session: cs,
+                        cashier_selected: 0,
+                    };
+                }
+            }
+            if dir_out.request_exit_game {
+                running = false;
             }
             if matches!(overlay, AppOverlay::None) {
                 if let Some(_bink) = director.pop_bink_request() {
@@ -16575,6 +16996,19 @@ fn main() {
         audio.pump(&window);
 
         if !return_to_main_menu {
+            sync_world_lod_for_scene(
+                &mut world_lod,
+                &mut renderer,
+                scene,
+                world_edid,
+                player.foot_pos,
+                &vfs,
+                packed.as_ref().and_then(PackedDataset::world_lod),
+                packed.is_some(),
+            );
+            if let (Some(streamer), Some(mgr)) = (world_streamer.as_mut(), world_lod.as_ref()) {
+                streamer.record_lod_bytes(mgr.stats.memory_bytes.max(renderer.lod_vram_bytes()));
+            }
             let imad = director.sample_imad(&esm);
             let mut camera = camera_from_player(player, scene, aim_fov);
             if imad.wobble_strength > 0.005 {
@@ -16683,6 +17117,9 @@ fn main() {
                         .max(imad.blur_strength * 0.65)
                         .clamp(0.0, 1.0);
                     hs.imad_splatter_alpha = imad.splatter_alpha;
+                    if imad.hit_shader_alpha > 0.005 {
+                        hs.damage_flash = hs.damage_flash.max(imad.hit_shader_alpha * 0.72);
+                    }
                 }
                 corner_notifs.retain(|(_, until)| now < *until);
                 hs.corner_notifications = corner_notifs
@@ -16886,6 +17323,264 @@ fn main() {
     }
 
     audio.shutdown(&window);
+}
+
+/// Lazily synchronize the `WorldLodManager` & GPU 2-pass World LOD cache for the active scene.
+/// - Clears GPU LOD immediately when entering an interior cell.
+/// - On packed datasets without `world_lod.oblod` (Pack v13–v15), stays cleanly empty so the
+///   renderer keeps the existing procedural Mojave horizon skyline.
+/// - O(1) no-op on subsequent frames until the player crosses into a new exterior cell.
+#[allow(clippy::too_many_arguments)]
+fn sync_world_lod_for_scene(
+    world_lod: &mut Option<WorldLodManager>,
+    renderer: &mut Renderer,
+    scene: &Scene,
+    world_edid: &str,
+    ref_pos: Vec3,
+    vfs: &Vfs,
+    lod_pack: Option<&LodPack>,
+    is_packed: bool,
+) {
+    if scene.is_interior || world_edid.trim().is_empty() {
+        if renderer.has_world_lod() {
+            renderer.clear_world_lod();
+        }
+        return;
+    }
+    let w_lower = world_edid.trim().to_ascii_lowercase();
+    let needs_init = match world_lod.as_ref() {
+        Some(mgr) => mgr.world_edid() != w_lower,
+        None => true,
+    };
+    if needs_init {
+        renderer.clear_world_lod();
+        let catalog = if let Some(lp) = lod_pack {
+            lp.to_catalog(&w_lower)
+        } else if is_packed {
+            WorldLodCatalog::new(&w_lower)
+        } else {
+            WorldLodCatalog::discover_from_vfs(vfs, &w_lower)
+        };
+        *world_lod = Some(WorldLodManager::new(catalog));
+    }
+    let Some(mgr) = world_lod.as_mut() else {
+        return;
+    };
+    if !mgr.has_catalog() {
+        return;
+    }
+    let player_cell = world_pos_to_grid(ref_pos.x, ref_pos.y);
+    let active_cells: HashSet<(i32, i32)> = scene.collider.terrain().cells().keys().copied().collect();
+    let catalog_ref = mgr.catalog().clone();
+    let delta = mgr.update_with_loader(player_cell, &active_cells, |key| {
+        if let Some(lp) = lod_pack {
+            lp.read_tile_mesh(&w_lower, key).ok().flatten()
+        } else {
+            catalog_ref
+                .tiles
+                .get(&key)
+                .and_then(|entry| load_lod_tile_from_vfs(vfs, entry).ok())
+        }
+    });
+    if delta.changed || (!renderer.has_world_lod() && !mgr.active_keys().is_empty()) {
+        let vfs_opt = if is_packed && lod_pack.is_some() {
+            None
+        } else {
+            Some(vfs)
+        };
+        renderer.sync_world_lod(mgr, vfs_opt, lod_pack);
+    }
+}
+
+fn card_to_ui(c: &CaravanCard, face_down: bool) -> PlayingCardUi {
+    PlayingCardUi {
+        rank: c.rank.short_label().to_string(),
+        suit_code: c.suit.code().to_string(),
+        is_red: c.suit.is_red(),
+        is_face: c.is_face(),
+        face_down,
+    }
+}
+
+fn build_caravan_ui(sess: &CaravanSession, rpg: &RpgState, lang: UiLang) -> CaravanUiState {
+    let (player_sold, opponent_sold) = sess.sold_counts();
+    let labels = ["A", "B", "C"];
+    let make_track = |i: usize, side: CaravanSide| -> CaravanTrackUi {
+        let tr = match side {
+            CaravanSide::Player => &sess.player_tracks[i],
+            CaravanSide::Opponent => &sess.ai_tracks[i],
+        };
+        let state_flag = if tr.is_overburdened() {
+            2
+        } else if sess.lane_winner(i) == Some(side) {
+            1
+        } else if tr.is_valid_bid() {
+            3
+        } else {
+            0
+        };
+        CaravanTrackUi {
+            label: labels[i].to_string(),
+            total: tr.total(),
+            direction: tr.direction.arrow().to_string(),
+            state_flag,
+            stacks: tr
+                .stacks
+                .iter()
+                .map(|st| CaravanStackUi {
+                    base: card_to_ui(&st.base, false),
+                    effective_value: st.effective_value(),
+                    modifiers: st.modifier_tags(),
+                })
+                .collect(),
+        }
+    };
+    let (phase_label, is_finished, player_won) = match sess.phase {
+        CaravanPhase::Opening => (lang.pick("Opening", "开局布牌").to_string(), false, false),
+        CaravanPhase::Active => (lang.pick("Active", "对局中").to_string(), false, false),
+        CaravanPhase::Finished(CaravanOutcome::PlayerWon) => {
+            (lang.pick("Victory", "胜利").to_string(), true, true)
+        }
+        CaravanPhase::Finished(CaravanOutcome::OpponentWon) => {
+            (lang.pick("Defeat", "落败").to_string(), true, false)
+        }
+    };
+    CaravanUiState {
+        opponent_name: sess.opponent_name.clone(),
+        opponent_deck_name: sess.opponent_deck_name.clone(),
+        wager: sess.wager,
+        pot: sess.pot,
+        player_caps: rpg.caps,
+        player_sold,
+        opponent_sold,
+        player_deck_left: sess.player_deck.len(),
+        opponent_deck_left: sess.ai_deck.len(),
+        opponent_hand_count: sess.ai_hand.len(),
+        phase_label,
+        is_finished,
+        player_won,
+        opponent_tracks: [
+            make_track(0, CaravanSide::Opponent),
+            make_track(1, CaravanSide::Opponent),
+            make_track(2, CaravanSide::Opponent),
+        ],
+        player_tracks: [
+            make_track(0, CaravanSide::Player),
+            make_track(1, CaravanSide::Player),
+            make_track(2, CaravanSide::Player),
+        ],
+        player_hand: sess.player_hand.iter().map(|c| card_to_ui(c, false)).collect(),
+        selected_hand: sess.selected_hand.min(sess.player_hand.len().saturating_sub(1)),
+        target_is_opponent: sess.target_side == CaravanSide::Opponent,
+        target_track: sess.target_track.min(2),
+        status_line: if lang.is_zh() {
+            sess.status_zh.clone()
+        } else {
+            sess.status_en.clone()
+        },
+    }
+}
+
+fn build_casino_ui(
+    sess: &CasinoSession,
+    cashier_selected: usize,
+    rpg: &RpgState,
+    lang: UiLang,
+) -> CasinoUiState {
+    let st = sess.standing(rpg);
+    let payout_label = if (sess.blackjack_payout - 1.5).abs() < 0.05 {
+        "3:2".to_string()
+    } else if (sess.blackjack_payout - 1.2).abs() < 0.05 {
+        "6:5".to_string()
+    } else {
+        format!("{:.1}:1", sess.blackjack_payout)
+    };
+    let dealer_cards: Vec<PlayingCardUi> = sess
+        .bj_dealer
+        .iter()
+        .enumerate()
+        .map(|(i, c)| card_to_ui(c, i == 1 && !sess.bj_reveal_dealer))
+        .collect();
+    let dealer_total_label = if sess.bj_dealer.is_empty() {
+        "--".to_string()
+    } else if !sess.bj_reveal_dealer {
+        let up = sess.bj_dealer[0].rank.blackjack_base_value();
+        format!("{up} + ?")
+    } else {
+        let (tot, soft) = CasinoSession::bj_hand_value(&sess.bj_dealer);
+        if soft {
+            format!("{} ({})", tot, lang.pick("Soft", "软"))
+        } else {
+            tot.to_string()
+        }
+    };
+    let player_total_label = if sess.bj_player.is_empty() {
+        "--".to_string()
+    } else {
+        let (tot, soft) = CasinoSession::bj_hand_value(&sess.bj_player);
+        if soft {
+            format!("{} ({})", tot, lang.pick("Soft", "软"))
+        } else {
+            tot.to_string()
+        }
+    };
+    let slot_reels = [
+        if lang.is_zh() { sess.slot_reels[0].label().1 } else { sess.slot_reels[0].label().0 }.to_string(),
+        if lang.is_zh() { sess.slot_reels[1].label().1 } else { sess.slot_reels[1].label().0 }.to_string(),
+        if lang.is_zh() { sess.slot_reels[2].label().1 } else { sess.slot_reels[2].label().0 }.to_string(),
+    ];
+    let roulette_bets: Vec<(String, bool)> = RouletteBetKind::presets()
+        .iter()
+        .enumerate()
+        .map(|(i, bk)| {
+            let (en, zh) = bk.label();
+            (if lang.is_zh() { zh } else { en }, i == sess.roulette_bet_idx)
+        })
+        .collect();
+    CasinoUiState {
+        casino_name: sess.casino_name.clone(),
+        active_tab: sess.active_game as u8,
+        chips: st.chips,
+        caps: rpg.caps,
+        net_winnings: st.net_winnings,
+        max_winnings: sess.max_winnings,
+        comp_tier: st.highest_comp_tier,
+        banned: st.banned,
+        bet: sess.bet,
+        min_bet: sess.min_bet,
+        max_bet: sess.max_bet,
+        luck: sess.luck,
+        blackjack_payout_label: payout_label,
+        shoe_remaining: sess.shoe.len(),
+        dealer_cards,
+        dealer_total_label,
+        player_cards: sess.bj_player.iter().map(|c| card_to_ui(c, false)).collect(),
+        player_total_label,
+        bj_in_round: sess.bj_phase == BlackjackPhase::PlayerTurn,
+        bj_can_double: sess.bj_phase == BlackjackPhase::PlayerTurn
+            && sess.bj_player.len() == 2
+            && !sess.bj_doubled
+            && st.chips >= sess.bj_active_bet,
+        slot_reels,
+        slot_reel_ids: [
+            sess.slot_reels[0] as u8,
+            sess.slot_reels[1] as u8,
+            sess.slot_reels[2] as u8,
+        ],
+        roulette_last_pocket: sess.roulette_last_pocket,
+        roulette_bets,
+        cashier_selected,
+        status_line: if lang.is_zh() {
+            sess.status_zh.clone()
+        } else {
+            sess.status_en.clone()
+        },
+        comp_banner: if lang.is_zh() {
+            sess.last_comp_banner_zh.clone()
+        } else {
+            sess.last_comp_banner_en.clone()
+        },
+    }
 }
 
 #[cfg(test)]

@@ -9,10 +9,11 @@ use openbryo_formats::esm::EsmIndex;
 
 use crate::companion::{CompanionManager, CompanionState};
 use crate::layer3::{ActiveEffect, ActorStatModifiers, GmstRules, PerkModifiers};
+use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 9;
+pub const SAVE_FORMAT_VERSION: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -138,6 +139,12 @@ pub struct SaveData {
     pub sleep_deprivation_slp: f32,
     pub active_disguise_faction_id: Option<u32>,
     pub disguise_blown: bool,
+    /// Engine Stage 4 (`SaveData` v10): Caravan career stats/deck & per-casino standings
+    /// `(casino_id, chips, net_winnings, highest_comp_tier, banned)`.
+    pub caravan_wins: u32,
+    pub caravan_losses: u32,
+    pub caravan_deck_ids: Vec<u32>,
+    pub casino_standings: Vec<(u32, u32, i64, u8, bool)>,
 }
 
 impl SaveData {
@@ -350,6 +357,13 @@ impl SaveData {
             .collect();
         selected_ammo_by_weapon.sort_unstable_by_key(|(wid, _)| *wid);
 
+        let mut casino_standings: Vec<(u32, u32, i64, u8, bool)> = rpg
+            .casino_standings
+            .iter()
+            .map(|(&cid, st)| (cid, st.chips, st.net_winnings, st.highest_comp_tier, st.banned))
+            .collect();
+        casino_standings.sort_unstable_by_key(|(cid, _, _, _, _)| *cid);
+
         let quest_title = rpg
             .quests
             .first()
@@ -485,6 +499,10 @@ impl SaveData {
             sleep_deprivation_slp: rpg.sleep_deprivation_slp,
             active_disguise_faction_id: rpg.active_disguise_faction_id,
             disguise_blown: rpg.disguise_blown,
+            caravan_wins: rpg.caravan_wins,
+            caravan_losses: rpg.caravan_losses,
+            caravan_deck_ids: rpg.caravan_deck_ids.clone(),
+            casino_standings,
         }
     }
 
@@ -751,6 +769,26 @@ impl SaveData {
             dehydration_h2o: self.dehydration_h2o.clamp(0.0, 1000.0),
             starvation_fod: self.starvation_fod.clamp(0.0, 1000.0),
             sleep_deprivation_slp: self.sleep_deprivation_slp.clamp(0.0, 1000.0),
+            caravan_wins: self.caravan_wins,
+            caravan_losses: self.caravan_losses,
+            caravan_deck_ids: self.caravan_deck_ids.clone(),
+            casino_standings: self
+                .casino_standings
+                .iter()
+                .map(|&(cid, chips, net_winnings, highest_comp_tier, banned)| {
+                    (
+                        cid,
+                        CasinoStanding {
+                            chips,
+                            net_winnings,
+                            highest_comp_tier,
+                            banned,
+                        },
+                    )
+                })
+                .collect(),
+            active_image_space: None,
+            pending_vats_target: None,
         };
         if let Some(aid) = state.equipped_armor {
             if let Some(info) = crate::stage2::resolve_armor_disguise(esm, aid) {
@@ -1284,13 +1322,27 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"dehydration_h2o\": {:.2},\n  \"starvation_fod\": {:.2},\n  \"sleep_deprivation_slp\": {:.2},\n  \"active_disguise_faction_id\": {disg_str},\n  \"disguise_blown\": {}\n}}\n",
+                ",\n  \"dehydration_h2o\": {:.2},\n  \"starvation_fod\": {:.2},\n  \"sleep_deprivation_slp\": {:.2},\n  \"active_disguise_faction_id\": {disg_str},\n  \"disguise_blown\": {},\n  \"caravan_wins\": {},\n  \"caravan_losses\": {},\n",
                 self.dehydration_h2o,
                 self.starvation_fod,
                 self.sleep_deprivation_slp,
-                self.disguise_blown
+                self.disguise_blown,
+                self.caravan_wins,
+                self.caravan_losses
             ),
         );
+        write_u32_list(&mut out, "caravan_deck_ids", &self.caravan_deck_ids);
+        out.push_str(",\n  \"casino_standings\": [");
+        for (i, &(cid, chips, net, tier, banned)) in self.casino_standings.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("[{cid}, {chips}, {net}, {tier}, {banned}]"),
+            );
+        }
+        out.push_str("]\n}\n");
         out
     }
 
@@ -2005,6 +2057,36 @@ impl SaveData {
             sleep_deprivation_slp: get_f32("sleep_deprivation_slp", 0.0).clamp(0.0, 1000.0),
             active_disguise_faction_id: get_opt_u32("active_disguise_faction_id"),
             disguise_blown: get_bool("disguise_blown", false),
+            caravan_wins: get_u32("caravan_wins", 0),
+            caravan_losses: get_u32("caravan_losses", 0),
+            caravan_deck_ids: parse_u32s("caravan_deck_ids"),
+            casino_standings: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("casino_standings") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 5 {
+                                if let (Some(cid), Some(chips), Some(net), Some(tier)) = (
+                                    row[0].as_f64(),
+                                    row[1].as_f64(),
+                                    row[2].as_f64(),
+                                    row[3].as_f64(),
+                                ) {
+                                    let banned = matches!(row[4], JsonVal::Bool(true));
+                                    out.push((
+                                        cid as u32,
+                                        chips as u32,
+                                        net as i64,
+                                        tier.clamp(0.0, 255.0) as u8,
+                                        banned,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
         })
     }
 
@@ -3389,7 +3471,8 @@ mod tests {
             14.0,
             &rpg,
         );
-        assert_eq!(sd.version, 9);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
+        assert!(sd.version >= 9);
         let json = sd.to_json();
         let parsed = SaveData::from_json(&json).expect("v9 parse");
         let restored = parsed.into_rpg_state(&esm);
@@ -3407,5 +3490,84 @@ mod tests {
         );
         assert_eq!(restored.active_disguise_faction_id, Some(0x0010_1F42));
         assert!(restored.disguise_blown);
+    }
+
+    #[test]
+    fn save_v10_roundtrip_minigames_and_v9_compat() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::new_game(&esm);
+        rpg.caravan_wins = 7;
+        rpg.caravan_losses = 2;
+        rpg.caravan_deck_ids = vec![0x0016_6F60, 0x0016_6F61, 0x0016_6F5F];
+        rpg.casino_standings.insert(
+            0x0014_4C3F,
+            CasinoStanding {
+                chips: 1250,
+                net_winnings: 10_000,
+                highest_comp_tier: 4,
+                banned: true,
+            },
+        );
+        let sd = SaveData::from_runtime(
+            "Goodsprings",
+            "WastelandNV",
+            [1.0, 2.0, 3.0],
+            45.0,
+            0.0,
+            true,
+            12.0,
+            &rpg,
+        );
+        assert_eq!(sd.version, 10);
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v10 parse");
+        let restored = parsed.into_rpg_state(&esm);
+        assert_eq!(restored.caravan_wins, 7);
+        assert_eq!(restored.caravan_losses, 2);
+        assert_eq!(restored.caravan_deck_ids, vec![0x0016_6F60, 0x0016_6F61, 0x0016_6F5F]);
+        let st = restored.casino_standings[&0x0014_4C3F];
+        assert_eq!(st.chips, 1250);
+        assert_eq!(st.net_winnings, 10_000);
+        assert_eq!(st.highest_comp_tier, 4);
+        assert!(st.banned);
+
+        // Simulate legacy v9 JSON lacking v10 fields
+        let legacy_json = json.replace("\"version\": 10", "\"version\": 9")
+            .replace("\"caravan_wins\":", "\"_old_cw\":")
+            .replace("\"casino_standings\":", "\"_old_cs\":");
+        let legacy = SaveData::from_json(&legacy_json).expect("legacy v9 parse");
+        assert_eq!(legacy.version, 9);
+        assert_eq!(legacy.caravan_wins, 0);
+        assert!(legacy.casino_standings.is_empty());
     }
 }

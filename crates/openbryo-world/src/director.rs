@@ -48,19 +48,28 @@ pub struct ImadComposite {
     pub vignette_strength: f32,
     /// Subtle crimson screen splatter overlay alpha `[0.0..=1.0]`.
     pub splatter_alpha: f32,
-    /// Number of currently active `IMAD` modifiers on the stack.
+    /// Brief directional/edge hit-shader vignette flash `[0.0..=1.0]` (`TriggerHitShader`).
+    pub hit_shader_alpha: f32,
+    /// Number of currently active `IMAD` modifiers (plus active `IMGS` / hit shader) on the stack.
     pub active_count: usize,
 }
 
 /// Generic runtime stack of active `IMAD` records driven by `ApplyImageSpaceModifier` (`0x1191`)
-/// and `RemoveImageSpaceModifier` (`0x1192`), plus lightweight screen splatter decay.
+/// and `RemoveImageSpaceModifier` (`0x1192`), persistent `IMGS` ImageSpace (`SetImageSpace`),
+/// active magic shader visuals, plus lightweight screen splatter & hit-shader decay.
 #[derive(Clone, Debug, Default)]
 pub struct ImageSpaceModifierState {
     /// Active `IMAD` FormID -> elapsed seconds since applied.
     pub active: HashMap<u32, f32>,
+    /// Persistent active `IMGS` ImageSpace FormID (`SetImageSpace`).
+    pub active_image_space: Option<u32>,
     /// Screen splatter intensity `[0.0..=1.0]` & remaining fade duration.
     pub splatter_alpha: f32,
     pub splatter_fade_rate: f32,
+    /// Brief hit-shader flash alpha `[0.0..=1.0]` triggered by `TriggerHitShader`.
+    pub hit_shader_alpha: f32,
+    /// Active `PlayMagicShaderVisuals` timers keyed by `(target_ref, shader_id)` -> remaining secs (`None` = indefinite).
+    pub active_magic_shaders: HashMap<(u32, u32), Option<f32>>,
 }
 
 impl ImageSpaceModifierState {
@@ -80,6 +89,31 @@ impl ImageSpaceModifierState {
 
     pub fn active_ids(&self) -> Vec<u32> {
         self.active.keys().copied().collect()
+    }
+
+    pub fn set_image_space(&mut self, imgs_id: u32) {
+        self.active_image_space = (imgs_id != 0).then_some(imgs_id);
+    }
+
+    pub fn trigger_hit_shader(&mut self, intensity: f32) {
+        let boost = (intensity.clamp(0.1, 2.0) * 0.45).clamp(0.15, 0.78);
+        self.hit_shader_alpha = self.hit_shader_alpha.max(boost);
+    }
+
+    pub fn play_magic_shader(&mut self, target_ref: u32, shader_id: u32, duration: f32) {
+        if shader_id == 0 {
+            return;
+        }
+        let rem = if duration.is_finite() && duration > 0.0 {
+            Some(duration)
+        } else {
+            None
+        };
+        self.active_magic_shaders.insert((target_ref, shader_id), rem);
+    }
+
+    pub fn stop_magic_shader(&mut self, target_ref: u32, shader_id: u32) {
+        self.active_magic_shaders.remove(&(target_ref, shader_id));
     }
 
     pub fn apply_splatter(&mut self, ev: ScreenSplatterEvent) {
@@ -127,15 +161,58 @@ impl ImageSpaceModifierState {
             };
             self.splatter_alpha = (self.splatter_alpha - rate * dt).max(0.0);
         }
+        if self.hit_shader_alpha > 0.0 {
+            self.hit_shader_alpha = (self.hit_shader_alpha - dt * 2.2).max(0.0);
+        }
+        self.active_magic_shaders.retain(|_, rem| match rem {
+            Some(t) => {
+                *t -= dt;
+                *t > 0.0
+            }
+            None => true,
+        });
     }
 
-    /// Sample and composite all active `IMAD` curves into one zero-FBO render payload.
+    /// Sample and composite all active `IMAD` curves + `IMGS` ImageSpace + hit-shader flash into one
+    /// zero-FBO render payload.
     pub fn composite(&self, esm: &EsmIndex) -> ImadComposite {
         let mut out = ImadComposite {
-            splatter_alpha: self.splatter_alpha,
-            active_count: self.active.len(),
+            splatter_alpha: self.splatter_alpha.max(self.hit_shader_alpha * 0.85),
+            hit_shader_alpha: self.hit_shader_alpha,
+            vignette_strength: self.hit_shader_alpha * 0.45,
+            active_count: self.active.len()
+                + usize::from(self.active_image_space.is_some())
+                + usize::from(self.hit_shader_alpha > 0.005),
             ..Default::default()
         };
+        if let Some(imgs_id) = self.active_image_space {
+            if let Some(rec) = esm.imgs.get(&imgs_id) {
+                let ta = (rec.tint_amount.clamp(0.0, 1.0) * 0.42).clamp(0.0, 0.55);
+                if ta > 0.005 {
+                    out.tint_rgba = [
+                        rec.tint_color[0].clamp(0.0, 1.0),
+                        rec.tint_color[1].clamp(0.0, 1.0),
+                        rec.tint_color[2].clamp(0.0, 1.0),
+                        ta,
+                    ];
+                }
+                if rec.brightness.is_finite() {
+                    if rec.brightness < 0.98 {
+                        let dark = ((1.0 - rec.brightness) * 0.55).clamp(0.0, 0.65);
+                        if dark > out.fade_rgba[3] {
+                            out.fade_rgba = [0.02, 0.02, 0.03, dark];
+                        }
+                    } else if rec.brightness > 1.05 && out.tint_rgba[3] < 0.02 {
+                        let lift = ((rec.brightness - 1.0) * 0.18).clamp(0.0, 0.25);
+                        out.tint_rgba = [1.0, 0.96, 0.88, lift];
+                    }
+                }
+                if rec.contrast.is_finite() && rec.contrast > 1.08 {
+                    let vig = ((rec.contrast - 1.0) * 0.28).clamp(0.0, 0.35);
+                    out.vignette_strength = out.vignette_strength.max(vig);
+                }
+            }
+        }
         for (&id, &elapsed) in &self.active {
             let sample: ImadSample = if let Some(rec) = esm.imads.get(&id) {
                 rec.sample_at(elapsed)
@@ -473,6 +550,9 @@ pub struct DirectorTickOutput {
     pub portal_transitions: Vec<PortalTransitionEvent>,
     pub open_teammate_container: Option<u32>,
     pub open_caravan_menu: Option<(u32, i32, f32)>,
+    pub open_casino_menu: Option<(u32, u8)>,
+    pub request_exit_game: bool,
+    pub set_vats_target: Option<u32>,
     pub weapon_fires: Vec<ScriptWeaponFire>,
     pub detonate_explosives: Vec<u32>,
     pub request_autosave: bool,
@@ -507,6 +587,13 @@ impl DirectorTickOutput {
         }
         if other.open_caravan_menu.is_some() {
             self.open_caravan_menu = other.open_caravan_menu;
+        }
+        if other.open_casino_menu.is_some() {
+            self.open_casino_menu = other.open_casino_menu;
+        }
+        self.request_exit_game |= other.request_exit_game;
+        if other.set_vats_target.is_some() {
+            self.set_vats_target = other.set_vats_target;
         }
         self.weapon_fires.extend(other.weapon_fires);
         self.detonate_explosives.extend(other.detonate_explosives);
@@ -2496,6 +2583,25 @@ impl ScriptDirector {
         for sp in rep.splatter_events {
             self.imad_state.apply_splatter(sp);
         }
+        if let Some(imgs_id) = rep.set_image_space {
+            self.imad_state.set_image_space(imgs_id);
+        }
+        for (target_ref, shader_id, play, duration) in rep.magic_shader_events {
+            if play {
+                self.imad_state.play_magic_shader(target_ref, shader_id, duration);
+            } else {
+                self.imad_state.stop_magic_shader(target_ref, shader_id);
+            }
+        }
+        for intensity in rep.trigger_hit_shaders {
+            self.imad_state.trigger_hit_shader(intensity);
+        }
+        if rep.request_exit_game {
+            out.request_exit_game = true;
+        }
+        if rep.set_vats_target.is_some() {
+            out.set_vats_target = rep.set_vats_target;
+        }
         for mid in rep.queued_messages {
             self.pending_mesg_queue.push_back(mid);
             out.queued_messages.push(mid);
@@ -2709,6 +2815,11 @@ impl ScriptDirector {
         }
         if rep.open_caravan_menu.is_some() {
             out.open_caravan_menu = rep.open_caravan_menu;
+        }
+        if rep.open_casino_game.is_some() {
+            out.open_casino_menu = rep.open_casino_game;
+        } else if let Some(cid) = rep.open_casino_menu {
+            out.open_casino_menu = Some((cid, 0));
         }
         for (target_ref, spell_id) in rep.cast_script_effects {
             let base_id = scene
