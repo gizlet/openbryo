@@ -633,6 +633,10 @@ pub struct ProjRecord {
     pub light_id: Option<u32>,
     pub explosion_id: Option<u32>,
     pub impact_force: f32,
+    /// `DATA[28..32]` proximity trigger radius (world units, `> 0` for mines).
+    pub explosion_proximity: f32,
+    /// `DATA[32..36]` fuse timer in seconds (e.g. `2.5` for Dynamite/Frag Grenade, `3.0` for Mines).
+    pub explosion_timer: f32,
 }
 
 impl ProjRecord {
@@ -664,6 +668,27 @@ impl ProjRecord {
     #[inline]
     pub fn is_lobber(&self) -> bool {
         self.proj_type == 2
+    }
+
+    /// `DATA[0..2]` `0x0020` (CanBeDisabled) / `0x0040` (CanBePickedUp) — true for mines & remote C-4.
+    #[inline]
+    pub fn can_be_disabled_or_picked_up(&self) -> bool {
+        (self.flags & 0x0060) != 0
+    }
+
+    /// True for Bethesda proximity mines (`Frag Mine`, `Powder Charge`, `Bottlecap Mine`, etc.).
+    #[inline]
+    pub fn is_proximity_mine(&self) -> bool {
+        self.can_be_disabled_or_picked_up()
+            && self.is_alt_trigger()
+            && (self.explosion_proximity > 0.0
+                || self.edid.to_ascii_lowercase().contains("mine"))
+    }
+
+    /// True for remotely detonated charges (`C-4` — pick-up-able without proximity alt-trigger).
+    #[inline]
+    pub fn is_remote_explosive(&self) -> bool {
+        self.can_be_disabled_or_picked_up() && !self.is_alt_trigger()
     }
 }
 
@@ -2071,6 +2096,8 @@ pub struct CellMeta {
     pub owner_id: Option<u32>,
     /// Optional cell-level `XRNK` faction rank threshold.
     pub owner_rank: Option<i32>,
+    /// Optional cell-level `XCMO` Music Type (`MUSC` FormID).
+    pub music_type_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2078,6 +2105,8 @@ pub struct WorldMeta {
     pub form_id: u32,
     pub edid: String,
     pub full_name: String,
+    /// Optional worldspace-level `ZNAM` Music Type (`MUSC` FormID).
+    pub music_type_id: Option<u32>,
     pub persistent_grup: Option<ByteSpan>,
     pub cells: Vec<CellMeta>,
     pub grid_index: HashMap<(i32, i32), usize>,
@@ -3254,6 +3283,48 @@ impl EsmIndex {
         self.imads
             .values()
             .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    /// Look up a `CELL`'s `XCMO` Music Type FormID by cell FormID (searching interiors & worlds).
+    pub fn cell_music_type_id(&self, cell_form_id: u32) -> Option<u32> {
+        if let Some(c) = self.interior_cells.iter().find(|c| c.form_id == cell_form_id) {
+            return c.music_type_id;
+        }
+        for w in &self.worlds {
+            if let Some(c) = w.cells.iter().find(|c| c.form_id == cell_form_id) {
+                return c.music_type_id;
+            }
+        }
+        None
+    }
+
+    /// Look up a `CELL`'s `XCMO` Music Type FormID by EDID (case-insensitive).
+    pub fn cell_music_type_by_edid(&self, edid: &str) -> Option<u32> {
+        if let Some(c) = self
+            .interior_cells
+            .iter()
+            .find(|c| !c.edid.is_empty() && c.edid.eq_ignore_ascii_case(edid))
+        {
+            return c.music_type_id;
+        }
+        for w in &self.worlds {
+            if let Some(c) = w
+                .cells
+                .iter()
+                .find(|c| !c.edid.is_empty() && c.edid.eq_ignore_ascii_case(edid))
+            {
+                return c.music_type_id;
+            }
+        }
+        None
+    }
+
+    /// Look up a worldspace's `ZNAM` Music Type FormID by world EDID (case-insensitive).
+    pub fn world_music_type_id(&self, world_edid: &str) -> Option<u32> {
+        self.worlds
+            .iter()
+            .find(|w| w.edid.eq_ignore_ascii_case(world_edid))
+            .and_then(|w| w.music_type_id)
     }
 
     pub fn find_idle_by_edid(&self, edid: &str) -> Option<&IdleRecord> {
@@ -7472,10 +7543,17 @@ fn index_wrld_group(
                 let body = maybe_decompress(flags, &raw)?;
                 let mut edid = String::new();
                 let mut full_name = String::new();
+                let mut music_type_id = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
                         b"EDID" => edid = read_cstr(sub_data),
                         b"FULL" => full_name = read_cstr(sub_data),
+                        b"ZNAM" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                music_type_id = Some(id);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -7483,6 +7561,7 @@ fn index_wrld_group(
                     form_id,
                     edid,
                     full_name,
+                    music_type_id,
                     persistent_grup: None,
                     cells: Vec::new(),
                     grid_index: HashMap::new(),
@@ -7504,6 +7583,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
     let mut lighting = None;
     let mut owner_id = None;
     let mut owner_rank = None;
+    let mut music_type_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -7521,6 +7601,12 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
             }
             b"XRNK" if data.len() >= 4 => {
                 owner_rank = Some(i32_le(&data[0..4]));
+            }
+            b"XCMO" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    music_type_id = Some(id);
+                }
             }
             b"XCLW" if data.len() >= 4 => {
                 let h = f32_le(&data[0..4]);
@@ -7582,6 +7668,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         child_grup: None,
         owner_id,
         owner_rank,
+        music_type_id,
     }
 }
 
@@ -8972,6 +9059,8 @@ fn parse_projs_buf(buf: &[u8], out: &mut HashMap<u32, ProjRecord>) -> Result<()>
         let mut light_id = None;
         let mut explosion_id = None;
         let mut impact_force = 0.0f32;
+        let mut explosion_proximity = 0.0f32;
+        let mut explosion_timer = 0.0f32;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -8996,6 +9085,16 @@ fn parse_projs_buf(buf: &[u8], out: &mut HashMap<u32, ProjRecord>) -> Result<()>
                         let lid = u32_le(&sub_data[16..20]);
                         if lid != 0 {
                             light_id = Some(lid);
+                        }
+                    }
+                    if sub_data.len() >= 36 {
+                        let prox = f32_le(&sub_data[28..32]);
+                        if prox.is_finite() && prox >= 0.0 {
+                            explosion_proximity = prox;
+                        }
+                        let tmr = f32_le(&sub_data[32..36]);
+                        if tmr.is_finite() && tmr >= 0.0 {
+                            explosion_timer = tmr;
                         }
                     }
                     if sub_data.len() >= 40 {
@@ -9028,6 +9127,8 @@ fn parse_projs_buf(buf: &[u8], out: &mut HashMap<u32, ProjRecord>) -> Result<()>
                 light_id,
                 explosion_id,
                 impact_force,
+                explosion_proximity,
+                explosion_timer,
             },
         );
         Ok(())
@@ -14799,6 +14900,52 @@ mod tests {
                     .any(|r| r.faction_id == ncr_fid && r.group_combat_reaction == 1),
                 "Expected PowderGangerFactionNV XNAM Enemy reaction toward NCRFactionNV"
             );
+
+            // Engine Stage 3: CELL::XCMO and PROJ proximity/timer classification
+            assert!(esm_en.cell_music_type_by_edid("Vault3a").is_some());
+            assert!(esm_en.cell_music_type_by_edid("GSDocMitchellHouse").is_some());
+            let mine_proj = esm_en
+                .projectiles
+                .values()
+                .find(|p| p.edid.eq_ignore_ascii_case("MineFragProjectile"))
+                .expect("MineFragProjectile");
+            assert!(mine_proj.is_proximity_mine());
+            assert!(mine_proj.explosion_proximity >= 50.0);
+            let dyn_proj = esm_en
+                .projectiles
+                .values()
+                .find(|p| p.edid.eq_ignore_ascii_case("NVDynamiteFragProjectile"))
+                .expect("NVDynamiteFragProjectile");
+            assert!(!dyn_proj.is_proximity_mine());
+            assert!(dyn_proj.explosion_timer >= 2.0);
         }
+    }
+
+    #[test]
+    fn parse_cell_meta_reads_xcmo_and_proj_reads_prox_timer() {
+        let mut cell_body = Vec::new();
+        cell_body.extend_from_slice(&sub(b"EDID", b"TestVault\0"));
+        cell_body.extend_from_slice(&sub(b"DATA", &[0x01]));
+        cell_body.extend_from_slice(&sub(b"XCMO", &0x0009_0907u32.to_le_bytes()));
+        let cm = parse_cell_meta(0x5555, None, &cell_body);
+        assert_eq!(cm.music_type_id, Some(0x0009_0907));
+
+        let mut data = vec![0u8; 64];
+        data[0..2].copy_from_slice(&0x0066u16.to_le_bytes());
+        data[2..4].copy_from_slice(&2u16.to_le_bytes());
+        data[8..12].copy_from_slice(&300.0f32.to_le_bytes());
+        data[12..16].copy_from_slice(&1000.0f32.to_le_bytes());
+        data[28..32].copy_from_slice(&100.0f32.to_le_bytes());
+        data[32..36].copy_from_slice(&3.0f32.to_le_bytes());
+        data[36..40].copy_from_slice(&0x7777u32.to_le_bytes());
+        let mut pbody = Vec::new();
+        pbody.extend_from_slice(&sub(b"EDID", b"TestMine\0"));
+        pbody.extend_from_slice(&sub(b"DATA", &data));
+        let mut map = HashMap::new();
+        parse_projs_buf(&rec(b"PROJ", 0, 0x8888, &pbody), &mut map).unwrap();
+        let pr = &map[&0x8888];
+        assert!(pr.is_proximity_mine());
+        assert!((pr.explosion_proximity - 100.0).abs() < 1e-3);
+        assert!((pr.explosion_timer - 3.0).abs() < 1e-3);
     }
 }

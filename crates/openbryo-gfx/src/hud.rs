@@ -9,6 +9,8 @@
 use std::mem::size_of;
 use std::os::raw::c_void;
 
+use openbryo_formats::lip::LipPose;
+
 use crate::font::{FontAtlas, FontConfig};
 use crate::gl::*;
 use crate::i18n::UiLang;
@@ -85,6 +87,8 @@ pub struct DialogueUiState {
     pub choice_skill_pass: Vec<Option<bool>>,
     pub selected: usize,
     pub voice_playing: bool,
+    /// Optional live `.lip` facial/viseme pose for rendering a subtle voice cadence waveform.
+    pub active_lip_pose: Option<LipPose>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2222,9 +2226,51 @@ fn draw_dialogue_overlay(
     if let Some(pl) = dlg.page_label.as_deref() {
         right_tag.push_str(pl);
     }
-    let right_w = if right_tag.is_empty() { 0.0 } else { cv.measure(&right_tag, s) + 8.0 * s };
+    let has_cadence = dlg.voice_playing
+        || dlg
+            .active_lip_pose
+            .map(|p| p.active && (p.jaw_open > 0.03 || p.lip_wide > 0.03 || p.lip_round > 0.03))
+            .unwrap_or(false);
+    let bars_w = if has_cadence { 26.0 * s } else { 0.0 };
+    let right_w = if right_tag.is_empty() {
+        bars_w
+    } else {
+        cv.measure(&right_tag, s) + bars_w + 8.0 * s
+    };
     let spk_title = cv.truncate(&dlg.speaker, s, (inner_w - right_w).max(60.0 * s));
     cv.text_shadow(box_x + pad_x, top_y + 6.0 * s, s, &spk_title, COL_AMBER_BRIGHT, COL_SHADOW);
+    if has_cadence {
+        let pose = dlg.active_lip_pose.unwrap_or(LipPose {
+            jaw_open: 0.45,
+            lip_round: 0.25,
+            lip_wide: 0.30,
+            active: true,
+            ..LipPose::default()
+        });
+        let amps = [
+            (0.18 + pose.lip_wide * 0.72).clamp(0.15, 1.0),
+            (0.22 + pose.jaw_open * 0.75 + pose.lip_round * 0.15).clamp(0.18, 1.0),
+            (0.25 + pose.jaw_open * 0.90).clamp(0.20, 1.0),
+            (0.20 + pose.lip_round * 0.72 + pose.jaw_open * 0.22).clamp(0.18, 1.0),
+            (0.16 + pose.brow_raise * 0.55 + pose.lip_wide * 0.35).clamp(0.15, 1.0),
+        ];
+        let bw = (2.8 * s).max(2.0);
+        let gap = (1.6 * s).max(1.0);
+        let max_bh = (th * 0.86).max(6.0);
+        let rw_only = if right_tag.is_empty() {
+            0.0
+        } else {
+            cv.measure(&right_tag, s) + 5.0 * s
+        };
+        let bx0 = box_x + box_w - pad_x - rw_only - (amps.len() as f32) * (bw + gap);
+        let by_mid = top_y + 6.0 * s + th * 0.52;
+        for (bi, &amp) in amps.iter().enumerate() {
+            let bh = (max_bh * amp).max(2.0);
+            let bx = bx0 + (bi as f32) * (bw + gap);
+            let col = if bi == 2 { COL_GREEN_TEXT } else { COL_AMBER };
+            cv.rect(bx, by_mid - bh * 0.5, bw, bh, col);
+        }
+    }
     if !right_tag.is_empty() {
         let rw = cv.measure(&right_tag, s);
         let rcol = if dlg.voice_playing { COL_GREEN_TEXT } else { COL_AMBER_DIM };

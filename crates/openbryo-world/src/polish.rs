@@ -912,6 +912,51 @@ pub fn step_speaking_motion(
     }
 }
 
+/// Extended lip-sync-driven speaking offsets combining real `.lip` viseme/FaceFX curves with
+/// subtle breathing and conversational head tilt (`head_roll_rad`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LipSpeakingOffsets {
+    pub head_pitch_rad: f32,
+    pub head_yaw_rad: f32,
+    pub head_roll_rad: f32,
+    pub spine_pitch_rad: f32,
+}
+
+/// Compute expressive syllable-synced head nod/yaw/tilt and subtle shoulder/torso breathing
+/// proportional to a live [`openbryo_formats::lip::LipPose`] (falling back smoothly to gentle
+/// breathing when silent).
+pub fn speaking_offsets_from_lip(
+    pose: openbryo_formats::lip::LipPose,
+    level: f32,
+    phase: f32,
+) -> LipSpeakingOffsets {
+    let lv = level.clamp(0.0, 1.0);
+    if lv <= 0.001 && !pose.active {
+        return LipSpeakingOffsets::default();
+    }
+    let jaw = pose.jaw_open.clamp(0.0, 1.0);
+    let brow = pose.brow_raise.clamp(0.0, 1.0);
+    let tau = std::f32::consts::TAU;
+    let breath = (phase * 0.35 * tau).sin();
+    let emphasis = (jaw * 0.72 + brow * 0.28).clamp(0.0, 1.0);
+
+    // Combine real FaceFX head pose channels (when non-zero in `.lip`) with syllable-synced emphasis.
+    let pitch_deg = (emphasis - 0.22) * 8.5 + breath * 0.8 + pose.head_pitch.to_degrees() * 1.35;
+    let yaw_deg = (phase * 0.65 * tau).sin() * (1.4 + emphasis * 3.6)
+        + pose.head_yaw.to_degrees() * 1.5;
+    let roll_deg = (phase * 0.42 * tau + 0.9).sin() * (0.9 + brow * 2.8)
+        + pose.head_roll.to_degrees() * 1.5;
+    let spine_deg = breath * 1.2 + emphasis * 2.1;
+
+    let blend = lv.max(if pose.active { 0.85 } else { 0.0 });
+    LipSpeakingOffsets {
+        head_pitch_rad: (pitch_deg.clamp(-14.0, 14.0)).to_radians() * blend,
+        head_yaw_rad: (yaw_deg.clamp(-12.0, 12.0)).to_radians() * blend,
+        head_roll_rad: (roll_deg.clamp(-8.0, 8.0)).to_radians() * blend,
+        spine_pitch_rad: (spine_deg.clamp(-5.0, 5.0)).to_radians() * blend,
+    }
+}
+
 // ============================================================================
 // 7. Generic Bethesda Pickpocket System (Steal + Reverse-Pickpocket Plant)
 // ============================================================================

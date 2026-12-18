@@ -326,7 +326,18 @@ impl SpatialCollider {
     /// Cast a ray from `origin` along unit `dir` up to `max_dist`, returning the nearest hit
     /// distance against solid collider triangles and exterior `LAND` terrain.
     pub fn raycast_distance(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+        self.raycast_hit(origin, dir, max_dist).map(|(_, _, t)| t)
+    }
+
+    /// Cast a ray from `origin` along unit `dir` up to `max_dist`, returning
+    /// `(hit_point, surface_normal, t)` against solid collider triangles and exterior `LAND` terrain.
+    /// The returned `surface_normal` is unit-length and oriented against `dir` (`normal.dot(dir) <= 0`).
+    pub fn raycast_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(Vec3, Vec3, f32)> {
+        if !max_dist.is_finite() || max_dist <= 0.0 {
+            return None;
+        }
         let mut best = max_dist;
+        let mut best_normal = Vec3::Z;
         let mut hit_any = false;
 
         // 1. March 2D uniform grid cells along XY projection of the ray.
@@ -375,6 +386,11 @@ impl SpatialCollider {
                     if let Some(t) = ray_triangle_hit(origin, dir, tri.v0, tri.v1, tri.v2, best) {
                         if t < best {
                             best = t;
+                            best_normal = if tri.normal.dot(dir) > 0.0 {
+                                tri.normal.scale(-1.0)
+                            } else {
+                                tri.normal
+                            };
                             hit_any = true;
                         }
                     }
@@ -394,42 +410,139 @@ impl SpatialCollider {
             }
         }
 
-        // 2. Check terrain heightfield crossing along ray up to `best`.
+        // 2. Check terrain heightfield crossing along ray up to `best` (including endpoint `best`).
         if !self.terrain.is_empty() {
-            let step = 48.0f32;
+            let step = 24.0f32.min(best.max(0.5));
+            let mut prev_t = 0.0f32;
             let mut t = 0.0f32;
-            while t < best {
-                let p = origin.add(dir.scale(t));
+            loop {
+                let sample_t = t.min(best);
+                let p = origin.add(dir.scale(sample_t));
                 if let Some(tz) = self.terrain.sample(p.x, p.y) {
                     if p.z <= tz {
-                        // Refine crossing via binary search on [t - step, t]
-                        let mut lo = (t - step).max(0.0);
-                        let mut hi = t;
-                        for _ in 0..6 {
+                        let mut lo = prev_t;
+                        let mut hi = sample_t;
+                        for _ in 0..7 {
                             let mid = 0.5 * (lo + hi);
                             let mp = origin.add(dir.scale(mid));
-                            if self.terrain.sample(mp.x, mp.y).map(|z| mp.z <= z).unwrap_or(false) {
+                            if self
+                                .terrain
+                                .sample(mp.x, mp.y)
+                                .map(|z| mp.z <= z)
+                                .unwrap_or(false)
+                            {
                                 hi = mid;
                             } else {
                                 lo = mid;
                             }
                         }
-                        if hi < best {
+                        if hi <= best {
+                            let hp = origin.add(dir.scale(hi));
                             best = hi;
+                            let tn = self.terrain.sample_normal(hp.x, hp.y).unwrap_or(Vec3::Z);
+                            best_normal = if tn.dot(dir) > 0.0 { tn.scale(-1.0) } else { tn };
                             hit_any = true;
                         }
                         break;
                     }
                 }
+                if sample_t >= best {
+                    break;
+                }
+                prev_t = sample_t;
                 t += step;
             }
         }
 
         if hit_any {
-            Some(best)
+            let n = best_normal.normalize_or_z();
+            Some((origin.add(dir.scale(best)), n, best))
         } else {
             None
         }
+    }
+
+    /// Sweep a small sphere of `radius` from `origin` along unit `dir` up to `max_dist`,
+    /// returning `(contact_point, surface_normal, center_t)` against scene triangles & terrain.
+    pub fn sphere_sweep(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        radius: f32,
+    ) -> Option<(Vec3, Vec3, f32)> {
+        let r = radius.max(0.0);
+        let mut best: Option<(Vec3, Vec3, f32)> = None;
+        if let Some((pt, n, t)) = self.raycast_hit(origin, dir, max_dist + r) {
+            let center_t = (t - r).clamp(0.0, max_dist);
+            best = Some((pt, n, center_t));
+        }
+        if r > 0.25 && max_dist > 0.0 {
+            let end_p = origin.add(dir.scale(max_dist));
+            let min_x = origin.x.min(end_p.x) - r;
+            let max_x = origin.x.max(end_p.x) + r;
+            let min_y = origin.y.min(end_p.y) - r;
+            let max_y = origin.y.max(end_p.y) + r;
+            let min_z = origin.z.min(end_p.z) - r;
+            let max_z = origin.z.max(end_p.z) + r;
+            let gx0 = (min_x / GRID_CELL_SIZE).floor() as i32;
+            let gx1 = (max_x / GRID_CELL_SIZE).floor() as i32;
+            let gy0 = (min_y / GRID_CELL_SIZE).floor() as i32;
+            let gy1 = (max_y / GRID_CELL_SIZE).floor() as i32;
+            let r2 = r * r;
+            // Sample sphere against triangles at end position (catching grazing corner/edge contacts).
+            let limit_t = best.map(|(_, _, t)| t).unwrap_or(max_dist);
+            let test_p = origin.add(dir.scale(limit_t));
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let Some(list) = self.grid.get(&(gx, gy)) else {
+                        continue;
+                    };
+                    for &ti in list {
+                        let tri = &self.triangles[ti as usize];
+                        if tri.max_x < min_x
+                            || tri.min_x > max_x
+                            || tri.max_y < min_y
+                            || tri.min_y > max_y
+                            || tri.max_z < min_z
+                            || tri.min_z > max_z
+                        {
+                            continue;
+                        }
+                        let cp = closest_point_on_triangle(test_p, tri.v0, tri.v1, tri.v2);
+                        let diff = test_p.sub(cp);
+                        let d2 = diff.length_sq();
+                        if d2 < r2 && d2 > 1e-8 {
+                            let d = d2.sqrt();
+                            let n = diff.scale(1.0 / d);
+                            if n.dot(dir) < 0.05 {
+                                let pen = r - d;
+                                let denom = (-n.dot(dir)).max(0.25);
+                                let ct = (limit_t - pen / denom).clamp(0.0, limit_t);
+                                if best.map(|(_, _, bt)| ct < bt).unwrap_or(true) {
+                                    best = Some((cp, n, ct));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Terrain sphere contact at sweep end
+            let check_t = best.map(|(_, _, t)| t).unwrap_or(max_dist);
+            let tp = origin.add(dir.scale(check_t));
+            if let Some(tz) = self.terrain.sample(tp.x, tp.y) {
+                if tp.z - r <= tz {
+                    let tn = self.terrain.sample_normal(tp.x, tp.y).unwrap_or(Vec3::Z);
+                    let denom = (-dir.z).max(0.25);
+                    let ct = (check_t - (tz + r - tp.z) / denom).clamp(0.0, check_t);
+                    if best.map(|(_, _, bt)| ct <= bt).unwrap_or(true) {
+                        let hp = Vec3::new(tp.x, tp.y, tz);
+                        best = Some((hp, tn.normalize_or_z(), ct));
+                    }
+                }
+            }
+        }
+        best
     }
 }
 
@@ -1106,5 +1219,38 @@ mod tests {
 
         let miss = col.raycast_distance(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 1000.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn raycast_hit_and_sphere_sweep_return_oriented_normals() {
+        let mut col = SpatialCollider::default();
+        add_quad(
+            &mut col,
+            Vec3::new(-100.0, 200.0, 0.0),
+            Vec3::new(100.0, 200.0, 0.0),
+            Vec3::new(100.0, 200.0, 200.0),
+            Vec3::new(-100.0, 200.0, 200.0),
+        );
+        // Hit from -Y side -> normal must point -Y (against incoming ray)
+        let (pt, n, t) = col
+            .raycast_hit(Vec3::new(0.0, 0.0, 100.0), Vec3::Y, 500.0)
+            .expect("hit front");
+        assert!((t - 200.0).abs() < 1e-2);
+        assert!((pt.y - 200.0).abs() < 1e-2);
+        assert!(n.y < -0.99, "expected -Y normal, got {n:?}");
+
+        // Hit from +Y side -> normal must flip to +Y
+        let (_pt2, n2, t2) = col
+            .raycast_hit(Vec3::new(0.0, 350.0, 100.0), Vec3::new(0.0, -1.0, 0.0), 500.0)
+            .expect("hit back");
+        assert!((t2 - 150.0).abs() < 1e-2);
+        assert!(n2.y > 0.99, "expected +Y normal, got {n2:?}");
+
+        // Sphere sweep stops `radius` units before wall
+        let (_sp, sn, st) = col
+            .sphere_sweep(Vec3::new(0.0, 100.0, 100.0), Vec3::Y, 200.0, 10.0)
+            .expect("sphere hit");
+        assert!((st - 90.0).abs() < 0.2, "st={st}");
+        assert!(sn.y < -0.99);
     }
 }

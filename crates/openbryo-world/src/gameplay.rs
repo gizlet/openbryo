@@ -1741,17 +1741,68 @@ impl CampfireCraftSession {
 pub const DYNAMITE_FUSE_SECS: f32 = 1.8;
 pub const DYNAMITE_BLAST_RADIUS: f32 = 320.0;
 pub const DYNAMITE_BASE_DAMAGE: f32 = 80.0;
+pub const MINE_ARM_DELAY_SECS: f32 = 1.5;
+pub const MINE_DEFAULT_TRIGGER_RADIUS: f32 = 100.0;
 const DYNAMITE_GRAVITY: f32 = -680.0;
+const EXPLOSIVE_SPHERE_RADIUS: f32 = 4.5;
 
+/// Classification of a thrown/placed explosive derived generically from ESM `PROJ` flags/fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExplosiveKind {
+    #[default]
+    TimedGrenade,
+    ProximityMine,
+    RemoteCharge,
+}
+
+/// One physical wall/floor bounce emitted by [`step_explosives`].
+#[derive(Clone, Copy, Debug)]
+pub struct ExplosiveBounceEvent {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub speed: f32,
+}
+
+/// Combined simulation output for one tick of [`step_explosives`].
+#[derive(Clone, Debug, Default)]
+pub struct ExplosiveStepEvents {
+    pub detonations: Vec<DynamiteDetonation>,
+    pub bounces: Vec<ExplosiveBounceEvent>,
+    pub mine_armed: Vec<Vec3>,
+    pub mine_beeps: Vec<Vec3>,
+}
+
+/// Active thrown/bouncing/resting explosive (dynamite, frag/plasma grenade, proximity mine, or C-4).
 #[derive(Clone, Debug)]
 pub struct ActiveDynamite {
     pub pos: Vec3,
     pub vel: Vec3,
     pub fuse_remaining: f32,
+    pub max_fuse: f32,
     pub radius: f32,
     pub base_damage: f32,
     pub bounced: bool,
+    pub bounce_count: u32,
+    pub resting: bool,
+    pub kind: ExplosiveKind,
+    pub weapon_id: Option<u32>,
+    pub expl_id: Option<u32>,
+    pub owner_ref_id: u32,
+    pub rot_euler: Vec3,
+    pub ang_vel: Vec3,
+    pub restitution: f32,
+    pub friction: f32,
+    pub gravity: f32,
+    pub proximity_radius: f32,
+    pub arm_delay: f32,
+    pub armed: bool,
+    pub beep_timer: f32,
+    pub beep_flash: f32,
+    pub blast_force: f32,
 }
+
+/// Generic alias for [`ActiveDynamite`].
+pub type ActiveExplosive = ActiveDynamite;
 
 #[derive(Clone, Debug)]
 pub struct ExplosionEffect {
@@ -1803,14 +1854,301 @@ pub fn throw_dynamite(eye_pos: Vec3, aim_dir: Vec3, explosives_skill: u8) -> Act
         pos: launch_pos,
         vel,
         fuse_remaining: DYNAMITE_FUSE_SECS,
+        max_fuse: DYNAMITE_FUSE_SECS,
         radius: DYNAMITE_BLAST_RADIUS,
         base_damage: DYNAMITE_BASE_DAMAGE * skill_mult,
         bounced: false,
+        bounce_count: 0,
+        resting: false,
+        kind: ExplosiveKind::TimedGrenade,
+        weapon_id: None,
+        expl_id: None,
+        owner_ref_id: crate::script::PLAYER_REF_ID,
+        rot_euler: Vec3::ZERO,
+        ang_vel: Vec3::new(11.5, 4.2, 6.8),
+        restitution: 0.40,
+        friction: 0.56,
+        gravity: DYNAMITE_GRAVITY,
+        proximity_radius: 0.0,
+        arm_delay: 0.0,
+        armed: false,
+        beep_timer: 0.0,
+        beep_flash: 0.0,
+        blast_force: 12.0,
     }
 }
 
-/// Advance all flying dynamite sticks with gravity, `SpatialCollider` bounce, fuse countdown,
-/// and AOE splash detonation!
+/// Spawn a generic thrown explosive or placed mine using authentic ESM `WEAP` -> `PROJ` -> `EXPL` data.
+#[allow(clippy::too_many_arguments)]
+pub fn throw_explosive_from_esm(
+    esm: &EsmIndex,
+    weapon_id: u32,
+    owner_ref_id: u32,
+    eye_pos: Vec3,
+    aim_dir: Vec3,
+    explosives_skill: u8,
+) -> ActiveExplosive {
+    let mut ex = throw_dynamite(eye_pos, aim_dir, explosives_skill);
+    ex.weapon_id = Some(weapon_id);
+    ex.owner_ref_id = owner_ref_id;
+    let Some(weap) = esm.weapons.get(&weapon_id) else {
+        return ex;
+    };
+    let proj = weap.projectile_id.and_then(|pid| esm.projectiles.get(&pid));
+    let expl = proj
+        .and_then(|p| p.explosion_id)
+        .and_then(|eid| esm.explosions.get(&eid));
+    let skill_mult = 1.0 + (explosives_skill.min(100) as f32) * 0.005;
+
+    if let Some(p) = proj {
+        ex.expl_id = p.explosion_id;
+        if p.is_proximity_mine() {
+            ex.kind = ExplosiveKind::ProximityMine;
+            ex.proximity_radius = p.explosion_proximity.max(MINE_DEFAULT_TRIGGER_RADIUS);
+            ex.arm_delay = MINE_ARM_DELAY_SECS;
+            ex.fuse_remaining = f32::INFINITY;
+            ex.max_fuse = f32::INFINITY;
+            ex.restitution = 0.14;
+            ex.friction = 0.72;
+            ex.ang_vel = Vec3::new(0.0, 0.0, 3.5);
+            // Mines are tossed gently forward onto the floor.
+            let dir = aim_dir.normalize_or_z();
+            ex.vel = Vec3::new(dir.x * 210.0, dir.y * 210.0, dir.z * 140.0 + 75.0);
+        } else if p.is_remote_explosive() {
+            ex.kind = ExplosiveKind::RemoteCharge;
+            ex.fuse_remaining = f32::INFINITY;
+            ex.max_fuse = f32::INFINITY;
+            ex.restitution = 0.12;
+            ex.friction = 0.78;
+            let dir = aim_dir.normalize_or_z();
+            ex.vel = Vec3::new(dir.x * 240.0, dir.y * 240.0, dir.z * 160.0 + 90.0);
+        } else if p.explosion_timer > 0.1 {
+            ex.fuse_remaining = p.explosion_timer.clamp(0.6, 8.0);
+            ex.max_fuse = ex.fuse_remaining;
+        }
+    }
+    if let Some(rec) = expl {
+        ex.radius = rec.radius.max(160.0);
+        let dmg = rec.damage.max(weap.base_damage as f32).max(50.0);
+        ex.base_damage = dmg * skill_mult;
+        ex.blast_force = (rec.force * 0.12).clamp(6.0, 22.0);
+    } else if weap.base_damage > 0 {
+        ex.base_damage = (weap.base_damage as f32).max(60.0) * skill_mult;
+    }
+    ex
+}
+
+/// Immediately reflect a 3D velocity vector `vel` off unit surface normal `normal` with
+/// `restitution` (`e`) and tangential friction `mu` (`0..=1`), returning the new velocity.
+#[inline]
+pub fn reflect_velocity_3d(vel: Vec3, normal: Vec3, restitution: f32, mu: f32) -> Vec3 {
+    let n = normal.normalize_or_z();
+    let vn = vel.dot(n);
+    if vn >= 0.0 {
+        return vel;
+    }
+    let v_norm = n.scale(vn);
+    let v_tan = vel.sub(v_norm);
+    let e = restitution.clamp(0.0, 0.98);
+    let tang_keep = (1.0 - mu.clamp(0.0, 1.0)).max(0.0);
+    v_tan.scale(tang_keep).sub(v_norm.scale(e))
+}
+
+/// Advance all flying/resting explosives with true 3D normal reflection, tangential friction,
+/// angular spin/tumble, settling, proximity mine arming/beeping/triggering, and AOE detonation.
+pub fn step_explosives(
+    dt: f32,
+    explosives: &mut Vec<ActiveExplosive>,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> ExplosiveStepEvents {
+    let dt = dt.clamp(0.0001, 0.05);
+    let mut events = ExplosiveStepEvents::default();
+    let mut i = 0;
+    while i < explosives.len() {
+        let d = &mut explosives[i];
+        if d.beep_flash > 0.0 {
+            d.beep_flash = (d.beep_flash - dt * 4.5).max(0.0);
+        }
+
+        if !d.resting {
+            d.vel.z += d.gravity * dt;
+            let mut rem_dt = dt;
+            for _bounce_iter in 0..2 {
+                let step_vec = d.vel.scale(rem_dt);
+                let step_len = step_vec.length();
+                if step_len <= 1e-4 {
+                    break;
+                }
+                let dir = step_vec.scale(1.0 / step_len);
+                let hit = scene
+                    .collider
+                    .sphere_sweep(d.pos, dir, step_len, EXPLOSIVE_SPHERE_RADIUS);
+                if let Some((hit_pt, normal, center_t)) = hit {
+                    let frac = (center_t / step_len).clamp(0.0, 1.0);
+                    d.pos = d
+                        .pos
+                        .add(dir.scale(center_t))
+                        .add(normal.scale(0.35));
+                    let impact_speed = (-d.vel.dot(normal)).max(0.0);
+                    let (eff_e, mu) = if normal.z > 0.65 {
+                        (d.restitution, d.friction)
+                    } else {
+                        ((d.restitution * 1.25).min(0.85), d.friction * 0.32)
+                    };
+                    let new_vel = reflect_velocity_3d(d.vel, normal, eff_e, mu);
+                    let v_tan = new_vel.sub(normal.scale(new_vel.dot(normal)));
+                    d.vel = new_vel;
+                    d.bounced = true;
+                    d.bounce_count = d.bounce_count.saturating_add(1);
+                    if impact_speed > 32.0 {
+                        events.bounces.push(ExplosiveBounceEvent {
+                            pos: hit_pt,
+                            normal,
+                            speed: impact_speed,
+                        });
+                    }
+                    if d.kind == ExplosiveKind::ProximityMine {
+                        // Mines settle flat upright against the supporting surface.
+                        d.rot_euler.x = 0.0;
+                        d.rot_euler.y = 0.0;
+                        d.ang_vel = Vec3::new(0.0, 0.0, d.ang_vel.z * 0.35);
+                    } else {
+                        // Induce physical spin from tangential velocity cross normal.
+                        d.ang_vel = normal.cross(v_tan).scale(0.075);
+                    }
+                    if normal.z > 0.65 && d.vel.length() < 34.0 {
+                        d.vel = Vec3::ZERO;
+                        d.ang_vel = Vec3::ZERO;
+                        d.resting = true;
+                        break;
+                    }
+                    rem_dt *= 1.0 - frac;
+                    if rem_dt <= 1e-4 {
+                        break;
+                    }
+                } else {
+                    d.pos = d.pos.add(step_vec);
+                    break;
+                }
+            }
+            d.rot_euler = d.rot_euler.add(d.ang_vel.scale(dt));
+            let spin_damp = (1.0 - dt * 1.4).max(0.0);
+            d.ang_vel = d.ang_vel.scale(spin_damp);
+        }
+
+        let mut should_detonate = false;
+        match d.kind {
+            ExplosiveKind::TimedGrenade => {
+                d.fuse_remaining -= dt;
+                if d.fuse_remaining <= 0.0 {
+                    should_detonate = true;
+                }
+            }
+            ExplosiveKind::ProximityMine => {
+                if !d.armed {
+                    if d.resting || d.bounce_count > 0 {
+                        d.arm_delay -= dt;
+                        if d.arm_delay <= 0.0 {
+                            d.armed = true;
+                            d.beep_timer = 0.25;
+                            d.beep_flash = 1.0;
+                            events.mine_armed.push(d.pos);
+                        }
+                    }
+                } else {
+                    let trig_r = d.proximity_radius.max(40.0);
+                    let warn_r = trig_r * 1.65;
+                    let mut nearest = f32::INFINITY;
+                    for (actor, rt) in actors.iter().zip(runtimes.iter()) {
+                        if !rt.is_alive_active() {
+                            continue;
+                        }
+                        if d.owner_ref_id != 0 && actor.form_id == d.owner_ref_id {
+                            continue;
+                        }
+                        let dist = rt.pos.sub(d.pos).length();
+                        if dist < nearest {
+                            nearest = dist;
+                        }
+                    }
+                    d.beep_timer -= dt;
+                    if d.beep_timer <= 0.0 {
+                        d.beep_timer = if nearest <= warn_r { 0.22 } else { 0.95 };
+                        d.beep_flash = 1.0;
+                        events.mine_beeps.push(d.pos);
+                    }
+                    if nearest <= trig_r {
+                        should_detonate = true;
+                    }
+                }
+            }
+            ExplosiveKind::RemoteCharge => {
+                // Detonated externally via `DetonatePlacedExplosives` / owner trigger.
+            }
+        }
+
+        if should_detonate {
+            let det = detonate_dynamite_ex(
+                d.pos,
+                d.radius,
+                d.base_damage,
+                d.blast_force,
+                d.owner_ref_id,
+                scene,
+                actors,
+                runtimes,
+                rpg,
+            );
+            events.detonations.push(det);
+            explosives.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    events
+}
+
+/// Detonate all active `ProximityMine` / `RemoteCharge` entries owned by `owner_ref_id` (or all if `0`).
+pub fn detonate_active_explosives_for_owner(
+    owner_ref_id: u32,
+    explosives: &mut Vec<ActiveExplosive>,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<DynamiteDetonation> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < explosives.len() {
+        let is_detonatable = matches!(
+            explosives[i].kind,
+            ExplosiveKind::ProximityMine | ExplosiveKind::RemoteCharge
+        );
+        if is_detonatable && (owner_ref_id == 0 || explosives[i].owner_ref_id == owner_ref_id) {
+            let d = explosives.swap_remove(i);
+            out.push(detonate_dynamite_ex(
+                d.pos,
+                d.radius,
+                d.base_damage,
+                d.blast_force,
+                d.owner_ref_id,
+                scene,
+                actors,
+                runtimes,
+                rpg,
+            ));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Advance all flying dynamite sticks with gravity, `SpatialCollider` 3D bounce, fuse countdown,
+/// and AOE splash detonation (back-compatible wrapper around [`step_explosives`]).
 pub fn step_dynamite_projectiles(
     dt: f32,
     dynamites: &mut Vec<ActiveDynamite>,
@@ -1819,53 +2157,7 @@ pub fn step_dynamite_projectiles(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> Vec<DynamiteDetonation> {
-    let dt = dt.clamp(0.0001, 0.05);
-    let mut detonations = Vec::new();
-    let mut i = 0;
-    while i < dynamites.len() {
-        let d = &mut dynamites[i];
-        d.fuse_remaining -= dt;
-        d.vel.z += DYNAMITE_GRAVITY * dt;
-        let step_vec = d.vel.scale(dt);
-        let step_len = step_vec.length();
-        if step_len > 1e-4 {
-            let dir = step_vec.scale(1.0 / step_len);
-            if let Some(hit_t) = scene.collider.raycast_distance(d.pos, dir, step_len + 6.0) {
-                let travel = (hit_t - 4.0).max(0.0);
-                d.pos = d.pos.add(dir.scale(travel));
-                // Bounce with damped horizontal dirt friction & vertical restitution
-                d.vel.x *= 0.26;
-                d.vel.y *= 0.26;
-                d.vel.z = (-d.vel.z * 0.28).max(0.0);
-                d.bounced = true;
-            } else {
-                let next_pos = d.pos.add(step_vec);
-                // Also clamp above terrain heightfield
-                if let Some(tz) = scene.collider.terrain().sample(next_pos.x, next_pos.y) {
-                    if next_pos.z <= tz + 4.0 {
-                        d.pos = Vec3::new(next_pos.x, next_pos.y, tz + 4.0);
-                        d.vel.x *= 0.26;
-                        d.vel.y *= 0.26;
-                        d.vel.z = (-d.vel.z * 0.28).max(0.0);
-                        d.bounced = true;
-                    } else {
-                        d.pos = next_pos;
-                    }
-                } else {
-                    d.pos = next_pos;
-                }
-            }
-        }
-
-        if d.fuse_remaining <= 0.0 {
-            let det = detonate_dynamite(d.pos, d.radius, d.base_damage, scene, actors, runtimes, rpg);
-            detonations.push(det);
-            dynamites.swap_remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    detonations
+    step_explosives(dt, dynamites, scene, actors, runtimes, rpg).detonations
 }
 
 pub fn detonate_dynamite(
@@ -1877,6 +2169,32 @@ pub fn detonate_dynamite(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> DynamiteDetonation {
+    detonate_dynamite_ex(
+        blast_pos,
+        radius,
+        base_damage,
+        12.0,
+        crate::script::PLAYER_REF_ID,
+        scene,
+        actors,
+        runtimes,
+        rpg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn detonate_dynamite_ex(
+    blast_pos: Vec3,
+    radius: f32,
+    base_damage: f32,
+    blast_force: f32,
+    owner_ref_id: u32,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> DynamiteDetonation {
+    rpg.push_noise_event(blast_pos, owner_ref_id, 100.0, 4.0);
     let mut hits = Vec::new();
     let mut xp_awarded = 0u32;
     let mut level_up_toast = None;
@@ -1905,6 +2223,8 @@ pub fn detonate_dynamite(
         rt.hostile = true;
         rt.hurt_flash = 1.0;
         rt.flinch_timer = 0.40;
+        let away = center.sub(blast_pos);
+        rt.apply_knockback(away, (blast_force * falloff).max(4.0));
         let mut killed = false;
         if rt.hp <= 0.0 {
             rt.state = ActorAiState::Dead;
@@ -2657,5 +2977,85 @@ mod tests {
         assert_eq!(dets.len(), 1);
         assert!(!dets[0].hits.is_empty(), "dynamite AOE should hit nearby Powder Ganger");
         assert!(runtimes[0].hp < 65.0);
+    }
+
+    #[test]
+    fn reflect_velocity_3d_handles_angled_wall_and_friction() {
+        let v = Vec3::new(100.0, 200.0, 0.0);
+        let n = Vec3::new(0.0, -1.0, 0.0);
+        let out = reflect_velocity_3d(v, n, 0.5, 0.25);
+        assert!((out.x - 75.0).abs() < 1e-3);
+        assert!((out.y + 100.0).abs() < 1e-3);
+        assert!(out.z.abs() < 1e-3);
+    }
+
+    #[test]
+    fn knockback_wall_slides_cycles_states_and_tumbles_directionally() {
+        use crate::physics::SpatialCollider;
+        let mut col = SpatialCollider::default();
+        // Floor at z = 0
+        col.add_triangle(Vec3::new(-400.0, -400.0, 0.0), Vec3::new(400.0, -400.0, 0.0), Vec3::new(400.0, 400.0, 0.0));
+        col.add_triangle(Vec3::new(-400.0, -400.0, 0.0), Vec3::new(400.0, 400.0, 0.0), Vec3::new(-400.0, 400.0, 0.0));
+        // Wall at y = 120
+        col.add_triangle(Vec3::new(-400.0, 120.0, 0.0), Vec3::new(400.0, 120.0, 0.0), Vec3::new(400.0, 120.0, 250.0));
+        col.add_triangle(Vec3::new(-400.0, 120.0, 0.0), Vec3::new(400.0, 120.0, 250.0), Vec3::new(-400.0, 120.0, 250.0));
+
+        let actor = ActorInstance {
+            form_id: 0x2001,
+            base_id: 0x2002,
+            race_id: None,
+            name: "Target".into(),
+            edid: "Target".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 200.0,
+            attack_damage: 10.0,
+            dt: 0.0,
+            hostile_by_default: true,
+            faction: crate::actors::FactionGroup::PowderGangers,
+            has_ranged_weapon: false,
+            raid_role: crate::actors::ActorRaidRole::Normal,
+            loot_items: Vec::new(),
+            transform: openbryo_formats::math::Transform {
+                translation: Vec3::new(0.0, 80.0, 0.0),
+                rotation: openbryo_formats::math::Mat3::IDENTITY,
+                scale: 1.0,
+            },
+            local_aabb: openbryo_formats::math::Aabb {
+                min: Vec3::new(-20.0, -20.0, 0.0),
+                max: Vec3::new(20.0, 20.0, 120.0),
+            },
+            local_height: 120.0,
+            aabb: openbryo_formats::math::Aabb {
+                min: Vec3::new(-20.0, 60.0, 0.0),
+                max: Vec3::new(20.0, 100.0, 120.0),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+        };
+        let rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&[actor], &rpg);
+        let rt = &mut rts[0];
+        rt.yaw_rad = 0.0;
+        assert_eq!(rt.knocked_state(), 0);
+        rt.apply_knockback(Vec3::new(0.5, 0.86, 0.0), 15.0);
+        assert!(rt.knock_dir_pitch < -0.5, "pushed forward -> negative pitch");
+        assert!(rt.knock_dir_roll > 0.3, "pushed right -> positive roll");
+
+        let mut seen = vec![0u8];
+        for _ in 0..160 {
+            rt.step_knockback(1.0 / 30.0, &col);
+            assert!(rt.pos.y <= 112.0, "tunneled past wall: y={}", rt.pos.y);
+            let s = rt.knocked_state();
+            if seen.last().copied() != Some(s) {
+                seen.push(s);
+            }
+        }
+        assert_eq!(seen, vec![0, 1, 2, 0]);
+        assert!(rt.pos.x > 10.0, "should slide along +X wall tangent, x={}", rt.pos.x);
+        assert!(rt.pos.z.abs() < 1.5, "should settle on floor z=0, z={}", rt.pos.z);
     }
 }

@@ -7,6 +7,7 @@ use openbryo_formats::esm::{
     eval_conditions, extract_skill_check, strip_dialogue_stage_tags, CompiledScript,
     ConditionContext, DialogueInfo, DoorOwner, EsmIndex,
 };
+use openbryo_formats::lip::LipPose;
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
 use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
@@ -15,7 +16,8 @@ use crate::layer3::{
     degrade_armor_condition, degrade_weapon_condition, resolve_hit_limb, ActiveEffect,
     ActorStatModifiers, GmstRules, Limb, PerkModifiers, RadiationStage,
 };
-use crate::physics::SpatialCollider;
+use crate::physics::{SpatialCollider, PLAYER_GRAVITY};
+use crate::polish::speaking_offsets_from_lip;
 use crate::portal::WorldActorRegistry;
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
@@ -4493,6 +4495,10 @@ pub struct ActorRuntime {
     pub home_pos: Vec3,
     pub yaw_rad: f32,
     pub death_pitch: f32,
+    /// Directional death collapse roll angle (radians) driven by impact impulse relative to facing.
+    pub death_roll: f32,
+    pub death_target_pitch: f32,
+    pub death_target_roll: f32,
     /// Seconds elapsed since this actor died (drives one-shot `.kf` / articulated death collapse).
     pub death_anim_time: f32,
     /// Brief hit-flinch reaction timer (`> 0.0` triggers `.kf` hit-flinch animation).
@@ -4506,6 +4512,8 @@ pub struct ActorRuntime {
     pub speaking_level: f32,
     /// Continuous conversational cadence phase (seconds) for head-nod & torso gesture rhythm.
     pub speaking_phase: f32,
+    /// Live sampled `.lip` (or PCM-envelope) facial/head pose during dialogue or `SayTo` speech.
+    pub lip_pose: LipPose,
     /// Furniture reference FormID this actor is currently sitting/lying on (`IsCurrentFurnitureRef`).
     pub current_furniture_ref_id: Option<u32>,
     /// Most recent `PlayIdle` EDID applied to this actor.
@@ -4527,6 +4535,13 @@ pub struct ActorRuntime {
     pub knocked_timer: f32,
     /// Visual tumble pitch angle (radians) interpolated while knocked down & getting back up.
     pub knocked_pitch: f32,
+    /// Visual tumble roll angle (radians) interpolated while knocked down & getting back up.
+    pub knocked_roll: f32,
+    /// Target knockdown pitch/roll derived from impact impulse relative to actor facing.
+    pub knock_dir_pitch: f32,
+    pub knock_dir_roll: f32,
+    /// True once the current knockdown launch has performed its single light ground bounce.
+    pub knockback_bounced: bool,
     /// Active scripted animation group (`PlayGroup`) and remaining timer.
     pub active_anim_group: Option<u16>,
     pub anim_group_timer: f32,
@@ -4553,6 +4568,8 @@ pub struct ActorRenderPose {
     pub speaking_nod: f32,
     /// Subtle speaking yaw cadence offset (radians) during voice playback.
     pub speaking_turn: f32,
+    /// Subtle speaking roll tilt offset (radians) driven by live `.lip` expression.
+    pub speaking_roll: f32,
 }
 
 impl ActorRuntime {
@@ -4572,7 +4589,7 @@ impl ActorRuntime {
     }
 
     /// Apply a physical knockback impulse (`PushActorAway` / `ApplyHavokImpulse`), launching
-    /// horizontal slide velocity and triggering a tumble/get-up knockdown timer when strong.
+    /// 3D slide/arc velocity and computing directional pitch+roll tumble relative to actor facing.
     pub fn apply_knockback(&mut self, dir: Vec3, force: f32) {
         let horiz = Vec3::new(dir.x, dir.y, 0.0);
         let hlen = horiz.length();
@@ -4581,14 +4598,159 @@ impl ActorRuntime {
         } else {
             Vec3::new(self.yaw_rad.sin(), self.yaw_rad.cos(), 0.0)
         };
-        let speed = (force.abs() * 26.0).clamp(40.0, 520.0);
+        let mag = force.abs();
+        let speed = (mag * 26.0).clamp(40.0, 520.0);
         let sign = if force < 0.0 { -1.0 } else { 1.0 };
-        self.knockback_vel = Vec3::new(unit.x * speed * sign, unit.y * speed * sign, 0.0);
-        if force.abs() >= 3.0 {
-            let dur = (1.1 + force.abs() * 0.08).clamp(1.2, 3.2);
+        let imp_dir = Vec3::new(unit.x * sign, unit.y * sign, 0.0);
+        let vz = if mag >= 3.0 {
+            (mag * 13.5 + dir.z.max(0.0) * 0.15).clamp(65.0, 235.0)
+        } else {
+            0.0
+        };
+        self.knockback_vel = Vec3::new(imp_dir.x * speed, imp_dir.y * speed, vz);
+        self.knockback_bounced = false;
+
+        // Project impulse onto actor-local forward (+Y rotated by yaw) and right (+X rotated by yaw).
+        let fwd = Vec3::new(self.yaw_rad.sin(), self.yaw_rad.cos(), 0.0);
+        let right = Vec3::new(self.yaw_rad.cos(), -self.yaw_rad.sin(), 0.0);
+        let fwd_dot = imp_dir.dot(fwd); // >0 pushed forward (face-down), <0 pushed backward (face-up)
+        let right_dot = imp_dir.dot(right);
+        let max_angle = std::f32::consts::FRAC_PI_2 * 0.92;
+        let len_2d = fwd_dot.hypot(right_dot).max(1e-4);
+        self.knock_dir_pitch = (-fwd_dot / len_2d) * max_angle;
+        self.knock_dir_roll = (right_dot / len_2d) * (std::f32::consts::FRAC_PI_2 * 0.85);
+        self.death_target_pitch = (-fwd_dot / len_2d) * std::f32::consts::FRAC_PI_2;
+        self.death_target_roll = (right_dot / len_2d) * std::f32::consts::FRAC_PI_2;
+
+        if mag >= 3.0 {
+            let dur = (1.1 + mag * 0.08).clamp(1.2, 3.2);
             self.knocked_timer = self.knocked_timer.max(dur);
         }
         self.flinch_timer = self.flinch_timer.max(0.35);
+    }
+
+    /// Integrate sub-stepped wall-sliding knockback, gravity, single light ground bounce,
+    /// directional knockdown tumble (`0 -> 1 -> 2 -> 0`), and dead-body settling.
+    /// Returns `true` if transform or tilt changed (caller should refresh `world_aabb`).
+    pub fn step_knockback(&mut self, dt: f32, collider: &SpatialCollider) -> bool {
+        let dt = dt.clamp(0.0, 0.1);
+        let is_dead = self.state == ActorAiState::Dead;
+        let has_vel = self.knockback_vel.length_sq() > 4.0;
+        let has_tilt = self.knocked_timer > 0.0
+            || self.knocked_pitch.abs() > 0.004
+            || self.knocked_roll.abs() > 0.004;
+        if !has_vel && !has_tilt {
+            self.knockback_vel = Vec3::ZERO;
+            return false;
+        }
+        let gz_here = collider
+            .ground_height_below(self.pos.x, self.pos.y, self.pos.z + 56.0, 320.0)
+            .map(|(z, _)| z)
+            .or_else(|| collider.terrain().sample(self.pos.x, self.pos.y));
+        let airborne_here = gz_here.map(|gz| self.pos.z > gz + 1.0).unwrap_or(false);
+
+        let mut changed = false;
+        let horiz_speed = self.knockback_vel.x.hypot(self.knockback_vel.y);
+        let substeps = ((horiz_speed * dt / 14.0).ceil() as usize).clamp(1, 12);
+        let sub_dt = dt / (substeps as f32);
+        const ACTOR_RADIUS: f32 = 24.0;
+
+        for _ in 0..substeps {
+            // Horizontal swept ray + capsule slide to prevent tunneling through thin saloon walls.
+            let dx = self.knockback_vel.x * sub_dt;
+            let dy = self.knockback_vel.y * sub_dt;
+            let step_h = dx.hypot(dy);
+            let mut next_x = self.pos.x + dx;
+            let mut next_y = self.pos.y + dy;
+            if step_h > 1e-4 {
+                let hdir = Vec3::new(dx / step_h, dy / step_h, 0.0);
+                let chest = Vec3::new(self.pos.x, self.pos.y, self.pos.z + 52.0);
+                if let Some((_pt, n, t)) = collider.raycast_hit(chest, hdir, step_h + ACTOR_RADIUS) {
+                    if n.z.abs() < 0.65 {
+                        let safe_t = (t - ACTOR_RADIUS).max(0.0);
+                        next_x = self.pos.x + hdir.x * safe_t;
+                        next_y = self.pos.y + hdir.y * safe_t;
+                        let hn = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
+                        let vn = self.knockback_vel.x * hn.x + self.knockback_vel.y * hn.y;
+                        if vn < 0.0 {
+                            // Slide along wall tangent with light impact damping.
+                            self.knockback_vel.x = (self.knockback_vel.x - hn.x * vn) * 0.78;
+                            self.knockback_vel.y = (self.knockback_vel.y - hn.y * vn) * 0.78;
+                        }
+                    }
+                }
+            }
+            let resolved = collider.resolve_capsule_horizontal(
+                Vec3::new(next_x, next_y, self.pos.z),
+                ACTOR_RADIUS,
+                90.0,
+                28.0,
+            );
+
+            // Vertical gravity + ground contact / single light bounce.
+            self.knockback_vel.z += PLAYER_GRAVITY * sub_dt;
+            let mut next_z = self.pos.z + self.knockback_vel.z * sub_dt;
+            let gz = collider
+                .ground_height_below(resolved.x, resolved.y, self.pos.z + 56.0, 320.0)
+                .map(|(z, _)| z)
+                .or_else(|| collider.terrain().sample(resolved.x, resolved.y))
+                .unwrap_or(self.pos.z.min(next_z));
+            let on_ground = next_z <= gz + 0.5;
+            if on_ground {
+                next_z = gz;
+                if self.knockback_vel.z < -115.0 && !self.knockback_bounced {
+                    self.knockback_vel.z = -self.knockback_vel.z * 0.25;
+                    self.knockback_bounced = true;
+                } else {
+                    self.knockback_vel.z = 0.0;
+                }
+                let damp = (1.0 - sub_dt * 5.2).max(0.0);
+                self.knockback_vel.x *= damp;
+                self.knockback_vel.y *= damp;
+            } else {
+                let air_damp = (1.0 - sub_dt * 0.6).max(0.0);
+                self.knockback_vel.x *= air_damp;
+                self.knockback_vel.y *= air_damp;
+            }
+
+            if (resolved.x - self.pos.x).abs() > 1e-4
+                || (resolved.y - self.pos.y).abs() > 1e-4
+                || (next_z - self.pos.z).abs() > 1e-4
+            {
+                self.pos = Vec3::new(resolved.x, resolved.y, next_z);
+                changed = true;
+            }
+        }
+        if self.knockback_vel.length_sq() <= 4.0 && !airborne_here {
+            self.knockback_vel = Vec3::ZERO;
+        }
+
+        if !is_dead {
+            if self.knocked_timer > 0.0 {
+                self.knocked_timer = (self.knocked_timer - dt).max(0.0);
+                let frac = if self.knocked_timer > 0.60 {
+                    1.0
+                } else {
+                    (self.knocked_timer / 0.60).clamp(0.0, 1.0)
+                };
+                let tp = self.knock_dir_pitch * frac;
+                let tr = self.knock_dir_roll * frac;
+                let alpha = (dt * 10.5).min(1.0);
+                self.knocked_pitch += (tp - self.knocked_pitch) * alpha;
+                self.knocked_roll += (tr - self.knocked_roll) * alpha;
+                changed = true;
+            } else if self.knocked_pitch.abs() > 0.004 || self.knocked_roll.abs() > 0.004 {
+                let decay = (1.0 - dt * 10.0).max(0.0);
+                self.knocked_pitch *= decay;
+                self.knocked_roll *= decay;
+                changed = true;
+            } else if self.knocked_pitch != 0.0 || self.knocked_roll != 0.0 {
+                self.knocked_pitch = 0.0;
+                self.knocked_roll = 0.0;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn from_scene_actors(actors: &[ActorInstance], rpg: &RpgState) -> Vec<Self> {
@@ -4687,6 +4849,13 @@ impl ActorRuntime {
                     } else {
                         0.0
                     },
+                    death_roll: 0.0,
+                    death_target_pitch: if a.skin_rig.is_none() {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.0
+                    },
+                    death_target_roll: 0.0,
                     death_anim_time: if is_dead { 1.5 } else { 0.0 },
                     flinch_timer: 0.0,
                     attack_cooldown: 0.35 + ((idx % 5) as f32) * 0.22,
@@ -4696,6 +4865,7 @@ impl ActorRuntime {
                     kf_animated: false,
                     speaking_level: 0.0,
                     speaking_phase: (idx as f32) * 0.71,
+                    lip_pose: LipPose::default(),
                     current_furniture_ref_id: None,
                     active_idle_edid: None,
                     limb_conditions: [100.0; 6],
@@ -4708,6 +4878,10 @@ impl ActorRuntime {
                     knockback_vel: Vec3::ZERO,
                     knocked_timer: 0.0,
                     knocked_pitch: 0.0,
+                    knocked_roll: 0.0,
+                    knock_dir_pitch: std::f32::consts::FRAC_PI_2 * 0.92,
+                    knock_dir_roll: 0.0,
+                    knockback_bounced: false,
                     active_anim_group: rpg.actor_anim_groups.get(&a.form_id).copied(),
                     anim_group_timer: 0.0,
                     sneaking: force_snk,
@@ -4721,22 +4895,33 @@ impl ActorRuntime {
     }
 
     pub fn to_render_pose(&self) -> ActorRenderPose {
-        let speak_nod = if self.speaking_level > 0.005 && self.state != ActorAiState::Dead {
-            let p = self.speaking_phase;
-            ((p * 11.5).sin() * 0.65 + (p * 16.2).sin() * 0.35) * 0.045 * self.speaking_level
-        } else {
-            0.0
-        };
-        let speak_turn = if self.speaking_level > 0.005 && self.state != ActorAiState::Dead {
-            (self.speaking_phase * 5.6).sin() * 0.055 * self.speaking_level
-        } else {
-            0.0
-        };
+        let (speak_nod, speak_turn, speak_roll) =
+            if (self.speaking_level > 0.005 || self.lip_pose.active)
+                && self.state != ActorAiState::Dead
+            {
+                let off = speaking_offsets_from_lip(
+                    self.lip_pose,
+                    self.speaking_level,
+                    self.speaking_phase,
+                );
+                if self.lip_pose.active {
+                    (off.head_pitch_rad * 0.65, off.head_yaw_rad * 0.75, off.head_roll_rad * 0.65)
+                } else {
+                    let p = self.speaking_phase;
+                    let nod = ((p * 11.5).sin() * 0.65 + (p * 16.2).sin() * 0.35)
+                        * 0.045
+                        * self.speaking_level;
+                    let turn = (p * 5.6).sin() * 0.055 * self.speaking_level;
+                    (nod, turn, 0.0)
+                }
+            } else {
+                (0.0, 0.0, 0.0)
+            };
         ActorRenderPose {
             translation: self.pos,
             yaw_rad: self.yaw_rad,
             pitch_rad: self.pitch_rad + self.knocked_pitch,
-            roll_rad: self.roll_rad,
+            roll_rad: self.roll_rad + self.knocked_roll + self.death_roll,
             death_pitch: self.death_pitch,
             scale: self.scale_override.clamp(0.1, 10.0),
             alpha: self.alpha.clamp(0.0, 1.0),
@@ -4747,6 +4932,7 @@ impl ActorRuntime {
             kf_animated: self.kf_animated,
             speaking_nod: speak_nod,
             speaking_turn: speak_turn,
+            speaking_roll: speak_roll,
         }
     }
 
@@ -4757,7 +4943,7 @@ impl ActorRuntime {
     fn update_aabb(&mut self, actor: &ActorInstance) {
         let rot = Mat3::from_refr_euler(
             self.death_pitch + self.pitch_rad + self.knocked_pitch,
-            self.roll_rad,
+            self.roll_rad + self.knocked_roll + self.death_roll,
             self.yaw_rad,
         );
         let xf = Transform {
@@ -4904,50 +5090,37 @@ pub fn step_actors_ai_with_esm(
         }
         if rt.state == ActorAiState::Dead {
             rt.death_anim_time += dt;
-            if actor.skin_rig.is_none() && rt.death_pitch < std::f32::consts::FRAC_PI_2 {
-                rt.death_pitch = (rt.death_pitch + dt * 4.5).min(std::f32::consts::FRAC_PI_2);
+            let mut moved = rt.step_knockback(dt, collider);
+            // Smoothly settle directional death collapse pose aligned with knockback impulse.
+            let scale = if actor.skin_rig.is_none() { 1.0 } else { 0.32 };
+            let tp = rt.death_target_pitch * scale;
+            let tr = rt.death_target_roll * scale;
+            let alpha = (dt * 6.5).min(1.0);
+            if actor.skin_rig.is_none() || rt.knockback_vel.length_sq() > 9.0 || rt.death_anim_time < 0.75 {
+                if (tp - rt.death_pitch).abs() > 0.004 || (tr - rt.death_roll).abs() > 0.004 {
+                    rt.death_pitch += (tp - rt.death_pitch) * alpha;
+                    rt.death_roll += (tr - rt.death_roll) * alpha;
+                    moved = true;
+                }
+            }
+            if rt.knocked_pitch != 0.0 || rt.knocked_roll != 0.0 {
+                let d = (1.0 - dt * 8.0).max(0.0);
+                rt.knocked_pitch *= d;
+                rt.knocked_roll *= d;
+                moved = true;
+            }
+            if moved {
                 rt.update_aabb(actor);
             }
             continue;
         }
 
-        // Integrate physical knockback velocity & knockdown/get-up tumble cycle (`PushActorAway` / `ApplyHavokImpulse`)
-        if rt.knockback_vel.length() > 2.0 || rt.knocked_timer > 0.0 {
-            if rt.knockback_vel.length() > 2.0 {
-                let nxt = Vec3::new(
-                    rt.pos.x + rt.knockback_vel.x * dt,
-                    rt.pos.y + rt.knockback_vel.y * dt,
-                    rt.pos.z,
-                );
-                let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
-                let gz = collider
-                    .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
-                    .map(|(z, _)| z)
-                    .or_else(|| collider.terrain().sample(res.x, res.y))
-                    .unwrap_or(rt.pos.z);
-                rt.pos = Vec3::new(res.x, res.y, gz);
-                let damp = (1.0 - dt * 4.8).max(0.0);
-                rt.knockback_vel = rt.knockback_vel.scale(damp);
-            } else {
-                rt.knockback_vel = Vec3::ZERO;
-            }
-            if rt.knocked_timer > 0.0 {
-                rt.knocked_timer = (rt.knocked_timer - dt).max(0.0);
-                let target_pitch = if rt.knocked_timer > 0.60 {
-                    std::f32::consts::FRAC_PI_2 * 0.92
-                } else {
-                    (rt.knocked_timer / 0.60).clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2 * 0.92
-                };
-                rt.knocked_pitch += (target_pitch - rt.knocked_pitch) * (dt * 10.0).min(1.0);
-                rt.update_aabb(actor);
-                continue;
-            } else if rt.knocked_pitch.abs() > 0.005 {
-                rt.knocked_pitch *= (1.0 - dt * 10.0).max(0.0);
-                rt.update_aabb(actor);
-            } else {
-                rt.knocked_pitch = 0.0;
-                rt.update_aabb(actor);
-            }
+        // Integrate physical knockback velocity & directional knockdown/get-up tumble cycle
+        if rt.step_knockback(dt, collider) {
+            rt.update_aabb(actor);
+        }
+        if rt.knocked_timer > 0.0 {
+            continue;
         }
 
         #[derive(Clone, Copy)]

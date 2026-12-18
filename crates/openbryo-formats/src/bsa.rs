@@ -428,6 +428,81 @@ impl Vfs {
         None
     }
 
+    /// Derive the paired `.lip` VFS path for a voice `.ogg` / `.wav` path, returning it if it exists.
+    pub fn find_paired_lip(&self, voice_vfs_path: &str) -> Option<String> {
+        let norm = normalize_vfs_path(voice_vfs_path);
+        let stem = norm
+            .strip_suffix(".ogg")
+            .or_else(|| norm.strip_suffix(".wav"))
+            .or_else(|| norm.strip_suffix(".mp3"))?;
+        let lip = format!("{stem}.lip");
+        if self.exists(&lip) {
+            Some(lip)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a paired Fallout: New Vegas `.lip` entry for `(voice_type_edid, info_form_id, resp_num)`.
+    pub fn find_voice_lip(
+        &self,
+        voice_type_edid: &str,
+        info_form_id: u32,
+        resp_num: u8,
+        exact_voice_candidate: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cand) = exact_voice_candidate {
+            if let Some(lip) = self.find_paired_lip(cand) {
+                return Some(lip);
+            }
+        }
+        let folder_prefix = format!(
+            "sound\\voice\\falloutnv.esm\\{}\\",
+            voice_type_edid.to_ascii_lowercase()
+        );
+        let suffix = format!("_{info_form_id:08x}_{resp_num}.lip");
+        for k in self.loose_files.keys() {
+            if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
+                return Some(k.clone());
+            }
+        }
+        for archive in &self.archives {
+            for k in archive.keys() {
+                if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
+                    return Some(k.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Collect up to `limit` normalized VFS paths starting with `prefix` (case-insensitive)
+    /// and ending with `suffix` (case-insensitive).
+    pub fn collect_matching_paths(&self, prefix: &str, suffix: &str, limit: usize) -> Vec<String> {
+        let pref = normalize_vfs_path(prefix);
+        let suf = suffix.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for k in self.loose_files.keys() {
+            if k.starts_with(&pref) && k.ends_with(&suf) {
+                out.push(k.clone());
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        for archive in &self.archives {
+            for k in archive.keys() {
+                if k.starts_with(&pref) && k.ends_with(&suf) {
+                    out.push(k.to_string());
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Build a fast O(1) lookup table `(voicetype_lower, info_form_id, resp_num) -> vfs_path`
     /// in a single scan over the given lowercase voice type folders (used by `openbryo pack`).
     pub fn build_voice_lookup_map(

@@ -447,6 +447,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(world.form_id);
         w.write_str(&world.edid);
         w.write_str(&world.full_name);
+        w.write_opt_u32(world.music_type_id);
         write_opt_span(&mut w, world.persistent_grup);
         w.write_u32(world.cells.len() as u32);
         for c in &world.cells {
@@ -847,6 +848,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(p.light_id);
         w.write_opt_u32(p.explosion_id);
         w.write_f32(p.impact_force);
+        w.write_f32(p.explosion_proximity);
+        w.write_f32(p.explosion_timer);
     }
 
     // 47. EXPL
@@ -1810,7 +1813,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     let n = r.read_u32()? as usize;
     let mut interior_cells = Vec::with_capacity(n);
     for _ in 0..n {
-        interior_cells.push(read_cell_meta(&mut r)?);
+        interior_cells.push(read_cell_meta(&mut r, version)?);
     }
 
     // 23. Worlds
@@ -1820,12 +1823,17 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let full_name = r.read_str()?;
+        let music_type_id = if version >= 15 {
+            r.read_opt_u32()?
+        } else {
+            None
+        };
         let persistent_grup = read_opt_span(&mut r)?;
         let cn = r.read_u32()? as usize;
         let mut cells = Vec::with_capacity(cn);
         let mut grid_index = HashMap::with_capacity(cn);
         for idx in 0..cn {
-            let cm = read_cell_meta(&mut r)?;
+            let cm = read_cell_meta(&mut r, version)?;
             if let Some(g) = cm.grid {
                 grid_index.insert(g, idx);
             }
@@ -1835,6 +1843,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             form_id,
             edid,
             full_name,
+            music_type_id,
             persistent_grup,
             cells,
             grid_index,
@@ -2400,6 +2409,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let light_id = r.read_opt_u32()?;
         let explosion_id = r.read_opt_u32()?;
         let impact_force = r.read_f32()?;
+        let (explosion_proximity, explosion_timer) = if version >= 15 {
+            (r.read_f32()?, r.read_f32()?)
+        } else {
+            (0.0, 0.0)
+        };
         projectiles.insert(
             form_id,
             ProjRecord {
@@ -2414,6 +2428,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 light_id,
                 explosion_id,
                 impact_force,
+                explosion_proximity,
+                explosion_timer,
             },
         );
     }
@@ -2997,9 +3013,10 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
         }
         None => w.write_u8(0),
     }
+    w.write_opt_u32(c.music_type_id);
 }
 
-fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
+fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
     let form_id = r.read_u32()?;
     let edid = r.read_str()?;
     let full_name = r.read_str()?;
@@ -3030,6 +3047,11 @@ fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
     } else {
         None
     };
+    let music_type_id = if version >= 15 {
+        r.read_opt_u32()?
+    } else {
+        None
+    };
     Ok(CellMeta {
         form_id,
         edid,
@@ -3043,6 +3065,7 @@ fn read_cell_meta(r: &mut BinReader<'_>) -> Result<CellMeta> {
         child_grup,
         owner_id,
         owner_rank,
+        music_type_id,
     })
 }
 
@@ -3498,11 +3521,13 @@ mod tests {
                 child_grup: Some(ByteSpan { offset: 100, len: 500 }),
                 owner_id: Some(0x104C78),
                 owner_rank: Some(1),
+                music_type_id: Some(0x00090907),
             }],
             vec![WorldMeta {
                 form_id: 0x000DA726,
                 edid: "WastelandNV".into(),
                 full_name: "Mojave Wasteland".into(),
+                music_type_id: None,
                 persistent_grup: None,
                 cells: vec![CellMeta {
                     form_id: 0xC002,
@@ -3517,6 +3542,7 @@ mod tests {
                     child_grup: None,
                     owner_id: None,
                     owner_rank: None,
+                    music_type_id: None,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
             }],
@@ -3829,6 +3855,8 @@ mod tests {
                 light_id: None,
                 explosion_id: Some(0x4002),
                 impact_force: 12.0,
+                explosion_proximity: 0.0,
+                explosion_timer: 2.5,
             },
         )]))
         .with_explosions(HashMap::from([(

@@ -24,6 +24,7 @@ use crate::binio::{BinReader, BinWriter};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBVOX_MAGIC: &[u8; 8] = b"OBVOX01\0";
+const OBLIP_MAGIC: &[u8; 8] = b"OBLIP01\0";
 const HEADER_SIZE: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +241,137 @@ impl VoicePack {
     }
 }
 
+/// Optional O(1) indexed compact lip-sync archive (`voices.oblip`).
+///
+/// Uses the same 24-byte header + aligned payload + sorted directory table layout as
+/// `voices.obvox`, storing compact 20 Hz `OLIP` curves from `openbryo_formats::lip::LipTrack`.
+pub struct LipPack {
+    path: PathBuf,
+    file: File,
+    entries: HashMap<String, (u64, u32)>,
+}
+
+/// Write `(canonical_voice_key, compact_olip_bytes)` entries into `voices.oblip`.
+pub fn write_lip_pack<P: AsRef<Path>>(
+    path: P,
+    mut entries: Vec<(String, Vec<u8>)>,
+) -> Result<usize> {
+    for (k, _) in &mut entries {
+        *k = k.trim().to_ascii_lowercase();
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = File::create(path.as_ref())?;
+    file.write_all(&[0u8; HEADER_SIZE])?;
+
+    let mut cur_offset = HEADER_SIZE as u64;
+    let mut table = BinWriter::with_capacity(entries.len() * 48);
+    for (key, payload) in &entries {
+        let pad = ((4 - (cur_offset % 4)) % 4) as usize;
+        if pad > 0 {
+            file.write_all(&[0u8; 4][..pad])?;
+            cur_offset += pad as u64;
+        }
+        let payload_offset = cur_offset;
+        file.write_all(payload)?;
+        cur_offset += payload.len() as u64;
+
+        table.write_str(key);
+        table.write_u64(payload_offset);
+        table.write_u32(payload.len() as u32);
+    }
+
+    let table_offset = cur_offset;
+    let table_bytes = table.as_bytes();
+    file.write_all(table_bytes)?;
+    let total_size = table_offset as usize + table_bytes.len();
+
+    let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
+    hdr.write_bytes(OBLIP_MAGIC);
+    hdr.write_u32(PACK_SCHEMA_VERSION);
+    hdr.write_u32(entries.len() as u32);
+    hdr.write_u64(table_offset);
+    write_all_at(&mut file, 0, hdr.as_bytes())?;
+
+    Ok(total_size)
+}
+
+impl LipPack {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < HEADER_SIZE as u64 {
+            return Err(FormatError::InvalidData("truncated .oblip header".into()));
+        }
+        let mut hdr = [0u8; HEADER_SIZE];
+        read_exact_at(&file, 0, &mut hdr)?;
+        let mut hr = BinReader::new(&hdr);
+        let magic = hr.read_array::<8>()?;
+        if &magic != OBLIP_MAGIC {
+            return Err(FormatError::InvalidData("bad .oblip magic".into()));
+        }
+        let version = hr.read_u32()?;
+        if !is_supported_pack_schema_version(version) {
+            return Err(FormatError::Unsupported(format!(
+                "unsupported .oblip schema version {version}"
+            )));
+        }
+        let entry_count = hr.read_u32()? as usize;
+        let table_offset = hr.read_u64()?;
+        if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
+            return Err(FormatError::InvalidData("invalid .oblip table offset".into()));
+        }
+        let table_len = (file_len - table_offset) as usize;
+        let mut table_buf = vec![0u8; table_len];
+        read_exact_at(&file, table_offset, &mut table_buf)?;
+        let mut tr = BinReader::new(&table_buf);
+        let mut entries = HashMap::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let key = tr.read_str()?;
+            let offset = tr.read_u64()?;
+            let byte_len = tr.read_u32()?;
+            entries.insert(key, (offset, byte_len));
+        }
+        Ok(Self {
+            path,
+            file,
+            entries,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn read_lip(
+        &self,
+        voice_type: &str,
+        info_id: u32,
+        response_num: u8,
+    ) -> Result<Option<openbryo_formats::lip::LipTrack>> {
+        let key = make_voice_pack_key(voice_type, info_id, response_num);
+        let Some(&(offset, byte_len)) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; byte_len as usize];
+        read_exact_at(&self.file, offset, &mut buf)?;
+        Ok(Some(openbryo_formats::lip::LipTrack::decode_compact(&buf)?))
+    }
+}
+
 #[cfg(unix)]
 fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -326,6 +458,37 @@ mod tests {
         assert_eq!(f2, VoiceFormat::Wav);
         assert_eq!(b2, p2);
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn oblip_roundtrip_reads_compact_lip_track() {
+        use openbryo_formats::lip::{LipFrame, LipTrack};
+        let tmp = std::env::temp_dir().join(format!(
+            "openbryo_oblip_test_{}.oblip",
+            std::process::id()
+        ));
+        let track = LipTrack {
+            duration: 0.5,
+            start_offset_s: 0.0,
+            samples: vec![
+                LipFrame { time_s: 0.0, jaw_open: 0.0, dominant_viseme: 2, ..Default::default() },
+                LipFrame { time_s: 0.25, jaw_open: 0.85, lip_round: 0.4, dominant_viseme: 0, ..Default::default() },
+                LipFrame { time_s: 0.5, jaw_open: 0.1, dominant_viseme: 2, ..Default::default() },
+            ],
+        };
+        let key = make_voice_pack_key("MaleUniqueDocMitchell", 0x0012_6ebc, 1);
+        let written = write_lip_pack(&tmp, vec![(key, track.encode_compact())]).unwrap();
+        assert!(written > HEADER_SIZE);
+        let pack = LipPack::open(&tmp).unwrap();
+        assert_eq!(pack.len(), 1);
+        let loaded = pack
+            .read_lip("maleuniquedocmitchell", 0x0012_6ebc, 1)
+            .unwrap()
+            .unwrap();
+        assert!((loaded.duration - 0.5).abs() < 0.01);
+        assert!(loaded.sample(0.25).jaw_open > 0.75);
+        assert!(pack.read_lip("maleuniquedocmitchell", 0x0012_6ebc, 2).unwrap().is_none());
         let _ = fs::remove_file(&tmp);
     }
 }

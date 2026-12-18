@@ -335,6 +335,10 @@ pub struct TracerVfx {
 pub struct DynamiteVfx {
     pub pos: Vec3,
     pub fuse_frac: f32,
+    pub rot_euler: Vec3,
+    pub is_mine: bool,
+    pub armed: bool,
+    pub beep_flash: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -349,6 +353,7 @@ pub struct ExplosionVfx {
 pub enum ImpactKind {
     Spark,
     Blood,
+    Dust,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -959,23 +964,109 @@ pub fn build_world_vfx_vertices(
                     );
                 }
             }
+            ImpactKind::Dust => {
+                let base_r = 9.0 + p * 24.0;
+                let lift = imp.normal.normalize_or_z().scale(p * 12.0);
+                push_radial_glow(
+                    &mut verts,
+                    imp.pos.add(lift),
+                    base_r,
+                    10,
+                    [198, 174, 138, (a * 145.0) as u8],
+                    [142, 120, 88, 0],
+                    cam_right,
+                    cam_up,
+                );
+                for dk in 0..4usize {
+                    let ang = (dk as f32 / 4.0) * std::f32::consts::TAU + 0.4;
+                    let off = cam_right
+                        .scale(ang.cos() * base_r * 0.45)
+                        .add(cam_up.scale(ang.sin() * base_r * 0.30));
+                    push_radial_glow(
+                        &mut verts,
+                        imp.pos.add(lift).add(off),
+                        base_r * 0.62,
+                        8,
+                        [178, 152, 118, (a * 110.0) as u8],
+                        [124, 102, 74, 0],
+                        cam_right,
+                        cam_up,
+                    );
+                }
+            }
         }
     }
 
-    // 3. Flying dynamite sticks + glowing fuse sparks
+    // 3. Flying/tumbling thrown explosives + armed proximity mines
     for d in &vfx.dynamites {
-        push_octa(&mut verts, d.pos, 7.0, [220, 48, 30, 245]);
-        let spark_r = 12.0 + (d.fuse_frac * 24.0).sin().abs() * 7.0;
-        push_radial_glow(
-            &mut verts,
-            d.pos.add(Vec3::new(0.0, 0.0, 9.0)),
-            spark_r,
-            10,
-            [255, 245, 165, 245],
-            [255, 130, 25, 0],
-            cam_right,
-            cam_up,
-        );
+        let mk = |pt: Vec3, col: [u8; 4]| Vertex {
+            pos: pt.to_array(),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+            color: col,
+        };
+        if d.is_mine {
+            // Flat metallic proximity mine disc + blinking armed LED beacon
+            let segs = 10usize;
+            let rad = 9.5f32;
+            let h = 2.6f32;
+            let body_col = [92, 98, 86, 250];
+            let rim_col = [58, 62, 54, 250];
+            for k in 0..segs {
+                let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let top = d.pos.add(Vec3::new(0.0, 0.0, h));
+                let p0 = d.pos.add(Vec3::new(a0.cos() * rad, a0.sin() * rad, h * 0.4));
+                let p1 = d.pos.add(Vec3::new(a1.cos() * rad, a1.sin() * rad, h * 0.4));
+                verts.extend_from_slice(&[mk(top, body_col), mk(p0, rim_col), mk(p1, rim_col)]);
+            }
+            if d.armed || d.beep_flash > 0.05 {
+                let glow_r = 7.5 + d.beep_flash.clamp(0.0, 1.0) * 14.0;
+                let led_a = (150.0 + d.beep_flash.clamp(0.0, 1.0) * 105.0) as u8;
+                push_radial_glow(
+                    &mut verts,
+                    d.pos.add(Vec3::new(0.0, 0.0, h + 2.5)),
+                    glow_r,
+                    10,
+                    [255, 62, 42, led_a],
+                    [220, 18, 12, 0],
+                    cam_right,
+                    cam_up,
+                );
+            }
+        } else {
+            // 3D tumbling stick/grenade capsule oriented by `rot_euler` + fuse spark at tip
+            let rot = Mat3::from_refr_euler(d.rot_euler.x, d.rot_euler.y, d.rot_euler.z);
+            let axis = rot.mul_vec3(Vec3::new(0.0, 0.0, 1.0)).normalize_or_z();
+            let side_a = rot.mul_vec3(Vec3::X).normalize_or_z();
+            let half_l = 9.0f32;
+            let rad = 3.2f32;
+            let tip_pos = d.pos.add(axis.scale(half_l));
+            let base_pos = d.pos.sub(axis.scale(half_l));
+            let c_body = [225, 48, 30, 248];
+            let c_band = [245, 195, 78, 248];
+            let perp = side_a.scale(rad);
+            verts.extend_from_slice(&[
+                mk(base_pos.sub(perp), c_body),
+                mk(base_pos.add(perp), c_body),
+                mk(tip_pos.add(perp), c_band),
+                mk(base_pos.sub(perp), c_body),
+                mk(tip_pos.add(perp), c_band),
+                mk(tip_pos.sub(perp), c_band),
+            ]);
+            push_octa(&mut verts, d.pos, 4.5, c_body);
+            let spark_r = 12.0 + (d.fuse_frac * 24.0).sin().abs() * 8.0;
+            push_radial_glow(
+                &mut verts,
+                tip_pos.add(axis.scale(3.0)),
+                spark_r,
+                10,
+                [255, 245, 165, 245],
+                [255, 130, 25, 0],
+                cam_right,
+                cam_up,
+            );
+        }
     }
 
     // 4. Expanding 3D Dynamite fireballs (feathered radial flame clouds + hot core + flying embers + shockwave ring)
@@ -1081,6 +1172,49 @@ pub fn build_world_vfx_vertices(
                 mk(p_in.add(perp_v.scale(hw)), c_hot),
                 mk(p_out, c_tip),
             ]);
+        }
+        // Crisp 3D tumbling debris shards & ballistic spark arcs (zero shader changes).
+        let t_p = exp.progress.clamp(0.0, 1.0);
+        for dk in 0..18usize {
+            let kf = dk as f32;
+            let az = (kf * 2.399963) + 0.17;
+            let elev = 0.28 + ((dk % 5) as f32) * 0.18;
+            let spd = (exp.radius * 1.15) * (0.65 + ((dk * 7) % 5) as f32 * 0.16);
+            let dir3 = Vec3::new(az.cos() * elev.cos(), az.sin() * elev.cos(), elev.sin());
+            let disp = dir3
+                .scale(spd * t_p)
+                .add(Vec3::new(0.0, 0.0, -240.0 * t_p * t_p));
+            let shard_p = center.add(disp);
+            let sz = (5.5 + (dk % 3) as f32 * 2.8) * (1.0 - t_p * 0.55);
+            let spin = kf * 1.7 + t_p * 14.0;
+            let u_axis = cam_right.scale(spin.cos()).add(cam_up.scale(spin.sin()));
+            let v_axis = cam_right.scale(-spin.sin()).add(cam_up.scale(spin.cos()));
+            let is_spark = dk % 2 == 0;
+            let col = if is_spark {
+                [255, 224, 112, (a * 235.0) as u8]
+            } else {
+                [88, 66, 48, (a * 215.0) as u8]
+            };
+            let mk = |pt: Vec3, c: [u8; 4]| Vertex {
+                pos: pt.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+                color: c,
+            };
+            if is_spark {
+                let tail = shard_p.sub(dir3.scale(sz * 3.2));
+                verts.extend_from_slice(&[
+                    mk(shard_p.add(v_axis.scale(sz * 0.28)), col),
+                    mk(shard_p.sub(v_axis.scale(sz * 0.28)), col),
+                    mk(tail, [255, 110, 20, 0]),
+                ]);
+            } else {
+                verts.extend_from_slice(&[
+                    mk(shard_p.add(u_axis.scale(sz)), col),
+                    mk(shard_p.add(v_axis.scale(sz * 0.72)), col),
+                    mk(shard_p.sub(u_axis.scale(sz * 0.85)), [52, 38, 28, (a * 180.0) as u8]),
+                ]);
+            }
         }
     }
 
@@ -3818,7 +3952,7 @@ fn actor_pose_model_matrix(
     };
     let rot = Mat3::from_refr_euler(
         pose.death_pitch + pose.pitch_rad + speak_pitch,
-        pose.roll_rad,
+        pose.roll_rad + if pose.alive { pose.speaking_roll * if pose.kf_animated { 0.25 } else { 1.0 } } else { 0.0 },
         pose.yaw_rad + sway + speak_yaw,
     );
     let eff_scale = if pose.ash_pile_kind > 0 {
