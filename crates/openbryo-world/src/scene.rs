@@ -634,6 +634,8 @@ pub struct StaticMeshPlacement {
     pub scale: f32,
     pub lod_tier: u8,
     pub collidable: bool,
+    /// True when this static placement is initially disabled (e.g. `InitiallyDisabled` / `XESP`).
+    pub initially_disabled: bool,
 }
 
 /// Recorded pickable `WorldItemInstance` NIF placement for offline instancing.
@@ -980,8 +982,11 @@ fn load_interior_scene(
         if let Some(tv) = try_extract_trigger_volume(esm, refr) {
             triggers.push(tv);
         }
-        if let Some(pl) = try_extract_point_light(esm, refr, idx) {
-            point_lights.push(pl);
+        let init_enabled = is_refr_initially_enabled(esm, refr);
+        if init_enabled {
+            if let Some(pl) = try_extract_point_light(esm, refr, idx) {
+                point_lights.push(pl);
+            }
         }
         let refr_aabb = emit_refr(
             vfs,
@@ -996,6 +1001,9 @@ fn load_interior_scene(
             &mut world_aabb,
             static_sink.as_deref_mut(),
         );
+        if !init_enabled {
+            continue;
+        }
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
             if refr.xtel.is_some() {
@@ -1048,6 +1056,8 @@ fn load_interior_scene(
                     linked_ref_id: None,
                     patrol_idle_secs: None,
                     enable_parent_id: None,
+                    enable_parent_flags: 0,
+                    initially_disabled: false,
                 });
             }
         }
@@ -1367,8 +1377,11 @@ fn load_exterior_scene(
         if let Some(tv) = try_extract_trigger_volume(esm, refr) {
             triggers.push(tv);
         }
-        if let Some(pl) = try_extract_point_light(esm, refr, idx) {
-            point_lights.push(pl);
+        let init_enabled = is_refr_initially_enabled(esm, refr);
+        if init_enabled {
+            if let Some(pl) = try_extract_point_light(esm, refr, idx) {
+                point_lights.push(pl);
+            }
         }
         let refr_aabb = emit_refr(
             vfs,
@@ -1383,6 +1396,18 @@ fn load_exterior_scene(
             &mut world_aabb,
             static_sink.as_deref_mut(),
         );
+        if !init_enabled {
+            if refr_aabb.is_some() {
+                try_promote_scripted_target_bottle(
+                    esm,
+                    refr,
+                    &mut world_items,
+                    &mut target_bottles,
+                    static_sink.as_deref_mut(),
+                );
+            }
+            continue;
+        }
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
             try_promote_scripted_target_bottle(
@@ -2086,7 +2111,12 @@ pub(crate) fn emit_refr(
     if refr.is_map_marker {
         return None;
     }
+    let initially_enabled = is_refr_initially_enabled(esm, refr);
     let base = esm.base_objects.get(&refr.base_id)?;
+    let is_pickable = is_pickable_item_sig(&base.sig);
+    if !initially_enabled && !is_pickable && static_sink.is_none() {
+        return None;
+    }
     let model_path = base.model.as_deref()?;
     if !model_path.ends_with(".nif") || is_marker_model_path(model_path) {
         return None;
@@ -2099,8 +2129,10 @@ pub(crate) fn emit_refr(
 
     let xform = refr_transform(refr.pos, refr.rot, refr.scale);
 
-    // Loose pickable items become individual WorldItemInstances so picking them up hides them immediately.
-    if is_pickable_item_sig(&base.sig) {
+    // Loose pickable items (including XESP-gated quest props & scripted target bottles) stay in
+    // `world_items` so runtime `Enable`/`Disable` (and `combined_hidden_refs`) toggles them live
+    // without reloading the cell.
+    if is_pickable {
         let mut item_batches = Vec::new();
         let mut item_aabb = Aabb::EMPTY;
         let mut resolved_alts: Vec<(u16, String)> = Vec::new();
@@ -2227,7 +2259,39 @@ pub(crate) fn emit_refr(
     let mut emitted_any = false;
     let capturing_instances = static_sink.is_some();
     let mut resolved_alts: Vec<(u16, String)> = Vec::new();
-    let mut can_instance = capturing_instances && nif.meshes.len() <= u16::MAX as usize;
+    let can_instance = capturing_instances && nif.meshes.len() <= u16::MAX as usize;
+    if !initially_enabled {
+        if can_instance {
+            for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
+                if mesh.positions.is_empty() || mesh.indices.is_empty() || base.alt_textures.is_empty() {
+                    continue;
+                }
+                if let Some(alt) = base.alt_textures.iter().find(|a| {
+                    (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
+                        || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
+                }) {
+                    if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                        resolved_alts.push((mesh_idx as u16, resolved));
+                    }
+                }
+            }
+            if let Some(sink) = static_sink.as_deref_mut() {
+                sink.static_placements.push(StaticMeshPlacement {
+                    refr_form_id: refr.form_id,
+                    model_path: normalize_vfs_path(model_path),
+                    alt_textures: resolved_alts,
+                    pos: refr.pos,
+                    rot: refr.rot,
+                    scale: refr.scale,
+                    lod_tier,
+                    collidable: add_to_collider,
+                    initially_disabled: true,
+                });
+            }
+        }
+        return None;
+    }
+    let mut can_instance = can_instance;
 
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -2352,6 +2416,7 @@ pub(crate) fn emit_refr(
                     scale: refr.scale,
                     lod_tier,
                     collidable: add_to_collider,
+                    initially_disabled: false,
                 });
             }
         }
@@ -2479,7 +2544,21 @@ pub(crate) fn finalize_stats(
     stats.collider_triangles = collider.triangle_count();
 }
 
-fn is_marker_model_path(model_path: &str) -> bool {
+pub(crate) fn is_refr_initially_enabled(esm: &EsmIndex, refr: &PlacedRef) -> bool {
+    if esm.enable_parents.contains_key(&refr.form_id) {
+        esm.is_ref_initially_enabled(refr.form_id)
+    } else if let Some(parent_id) = refr.enable_parent_id {
+        if parent_id != 0 && parent_id != refr.form_id {
+            esm.is_ref_initially_enabled(parent_id) ^ refr.xesp_opposite()
+        } else {
+            !refr.initially_disabled
+        }
+    } else {
+        !refr.initially_disabled && !esm.initially_disabled_refs.contains(&refr.form_id)
+    }
+}
+
+pub(crate) fn is_marker_model_path(model_path: &str) -> bool {
     model_path.contains("\\marker")
         || model_path.contains("editormarker")
         || model_path.starts_with("meshes\\markers\\")

@@ -185,7 +185,13 @@ pub fn stage_cobb_crosscell_outside(
         .position(|a| is_trudy(&a.edid, a.base_id, &a.name))
         .ok_or("Trudy missing in GSProspectorSaloonInterior")?;
     let cobb_ref_id = saloon_scene.actors[cobb_idx].form_id;
-    let _trudy_ref_id = saloon_scene.actors[trudy_idx].form_id;
+    let trudy_ref_id = saloon_scene.actors[trudy_idx].form_id;
+
+    // Unlock the post-`VCG02LastObjective` (`INFO 0x15F8B6`) Saloon standoff trio, which starts
+    // `InitiallyDisabled` (0x0800) in vanilla FalloutNV.esm while Sunny's tutorial is active.
+    rpg.set_ref_enabled(esm, cobb_ref_id, true);
+    rpg.set_ref_enabled(esm, trudy_ref_id, true);
+    rpg.set_ref_enabled(esm, 0x0010_521E, true);
 
     let mut runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, rpg);
     let mut radiant =

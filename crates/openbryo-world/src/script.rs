@@ -3355,17 +3355,25 @@ fn exec_builtin_call(
 
         // ---- World, Refs, Positions, Locks & Doors ----
         FN_ENABLE => {
-            rpg.disabled_refs.remove(&effective_target);
-            report.enabled_refs.push(effective_target);
+            if rpg.set_ref_enabled(esm, effective_target, true) {
+                report.enabled_refs.push(effective_target);
+            }
             0.0
         }
-        FN_DISABLE | FN_MARK_FOR_DELETE => {
+        FN_DISABLE => {
+            if rpg.set_ref_enabled(esm, effective_target, false) {
+                report.disabled_refs.push(effective_target);
+            }
+            0.0
+        }
+        FN_MARK_FOR_DELETE => {
+            let _ = rpg.set_ref_enabled(esm, effective_target, false);
             rpg.disabled_refs.insert(effective_target);
             report.disabled_refs.push(effective_target);
             0.0
         }
         FN_GET_DISABLED => {
-            if rpg.disabled_refs.contains(&effective_target) { 1.0 } else { 0.0 }
+            if rpg.is_ref_enabled(esm, effective_target) { 0.0 } else { 1.0 }
         }
         FN_UNLOCK => {
             rpg.unlocked_refs.insert(effective_target);

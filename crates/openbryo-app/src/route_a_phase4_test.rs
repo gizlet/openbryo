@@ -476,6 +476,9 @@ pub fn run_test_route_a_phase4(
             "Failed to recruit ED-E ({r_ede:?}) and Boone ({r_boone:?})"
         ));
     }
+    // `EDE1Ref` (0x001732D1) starts `InitiallyDisabled` (0x0800) in FalloutNV.esm until
+    // `EDEScriptDisabled` repairs/enables it; enable it here when recruiting directly.
+    rpg.set_ref_enabled(esm, 0x0017_32D1, true);
     rpg.player_teammates.insert(0x0017_32D1);
     rpg.player_teammates.insert(0x0009_6BCE);
 

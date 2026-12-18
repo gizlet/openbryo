@@ -19,7 +19,8 @@ use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, collect_unique_nif_paths, compact_building_footprints,
-    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats, try_build_activator,
+    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats,
+    is_refr_initially_enabled, try_build_activator,
     try_build_container, try_build_furniture, try_build_terminal, try_extract_building_footprint,
     try_extract_point_light, try_extract_scene_marker, try_extract_trigger_volume,
     try_promote_scripted_target_bottle, ActivatorInstance, BatchBuilder, BatchKey,
@@ -994,8 +995,11 @@ impl WorldStreamer {
             if let Some(tv) = try_extract_trigger_volume(esm, refr) {
                 triggers.push(tv);
             }
-            if let Some(pl) = try_extract_point_light(esm, refr, i) {
-                point_lights.push(pl);
+            let init_enabled = is_refr_initially_enabled(esm, refr);
+            if init_enabled {
+                if let Some(pl) = try_extract_point_light(esm, refr, i) {
+                    point_lights.push(pl);
+                }
             }
             let refr_aabb = emit_refr(
                 vfs,
@@ -1010,6 +1014,18 @@ impl WorldStreamer {
                 &mut world_aabb,
                 None,
             );
+            if !init_enabled {
+                if refr_aabb.is_some() {
+                    try_promote_scripted_target_bottle(
+                        esm,
+                        refr,
+                        &mut world_items,
+                        &mut target_bottles,
+                        None,
+                    );
+                }
+                continue;
+            }
             if let Some(aabb) = refr_aabb {
                 refrs_rendered += 1;
                 try_promote_scripted_target_bottle(

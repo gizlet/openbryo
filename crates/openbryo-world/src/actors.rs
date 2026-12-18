@@ -758,7 +758,10 @@ fn build_creature(
     skel_cache: &mut SkeletonCache,
 ) -> Option<ActorInstance> {
     let crea = resolve_creature(esm, placed.base_id)?;
-    let skel_path = crea.skeleton_model.as_deref()?;
+    let skel_path = crea
+        .skeleton_model
+        .as_deref()
+        .filter(|p| !is_marker_skeleton(p))?;
     let skeleton = skel_cache.get(vfs, skel_path, false)?.clone();
 
     // NIFZ parts live relative to the directory containing the skeleton MODL.
@@ -907,11 +910,19 @@ fn build_npc(
     skel_cache: &mut SkeletonCache,
 ) -> Option<ActorInstance> {
     let npc = resolve_npc(esm, placed.base_id, player_level, placed.form_id)?;
-    let skel_path = npc
+    const DEFAULT_HUMANOID_SKELETON: &str = "meshes\\characters\\_male\\skeleton.nif";
+    let mut skel_path = npc
         .skeleton_model
         .as_deref()
-        .unwrap_or("meshes\\characters\\_male\\skeleton.nif");
-    let skeleton = skel_cache.get(vfs, skel_path, true)?.clone();
+        .filter(|p| !is_marker_skeleton(p))
+        .unwrap_or(DEFAULT_HUMANOID_SKELETON);
+    let mut skeleton = skel_cache.get(vfs, skel_path, true)?.clone();
+    if skeleton.bones.is_empty() && !skel_path.eq_ignore_ascii_case(DEFAULT_HUMANOID_SKELETON) {
+        if let Some(fallback) = skel_cache.get(vfs, DEFAULT_HUMANOID_SKELETON, true) {
+            skel_path = DEFAULT_HUMANOID_SKELETON;
+            skeleton = fallback.clone();
+        }
+    }
 
     let race = npc.race_id.and_then(|id| esm.races.get(&id));
     let race_parts: Option<&RaceGenderParts> = race.map(|r| {
@@ -1299,14 +1310,28 @@ fn build_npc(
     })
 }
 
+/// Returns `true` when an actor's `MODL` path points to an editor/spawn-point placeholder NIF
+/// (e.g. `meshes\marker_creature.nif`) rather than a real articulated skeleton.
+fn is_marker_skeleton(path: &str) -> bool {
+    let norm = normalize_vfs_path(path);
+    norm.is_empty() || crate::scene::is_marker_model_path(&norm)
+}
+
 fn resolve_npc(esm: &EsmIndex, id: u32, player_level: u32, seed: u32) -> Option<NpcRecord> {
     let resolved_id = esm.resolve_leveled_npc(id, player_level, seed, 4)?;
     let base = esm.npcs.get(&resolved_id)?.clone();
-    if base.race_id.is_some() && !base.inventory.is_empty() {
+    let base_skel_valid = base
+        .skeleton_model
+        .as_deref()
+        .is_some_and(|p| !is_marker_skeleton(p));
+    if base.race_id.is_some() && !base.inventory.is_empty() && base_skel_valid {
         return Some(base);
     }
     // Fill missing appearance/inventory fields from TPLT template chain (resolving LVLN templates too).
     let mut merged = base;
+    if !base_skel_valid {
+        merged.skeleton_model = None;
+    }
     let mut cur_tplt = merged.template_id;
     for step in 0..4 {
         let Some(tid) = cur_tplt else {
@@ -1326,7 +1351,11 @@ fn resolve_npc(esm: &EsmIndex, id: u32, player_level: u32, seed: u32) -> Option<
             merged.race_id = tpl.race_id;
         }
         if merged.skeleton_model.is_none() {
-            merged.skeleton_model = tpl.skeleton_model.clone();
+            if let Some(ref ts) = tpl.skeleton_model {
+                if !is_marker_skeleton(ts) {
+                    merged.skeleton_model = Some(ts.clone());
+                }
+            }
         }
         if merged.hair_id.is_none() {
             merged.hair_id = tpl.hair_id;
@@ -1354,7 +1383,11 @@ fn resolve_npc(esm: &EsmIndex, id: u32, player_level: u32, seed: u32) -> Option<
 fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
     let resolved_id = esm.resolve_leveled_creature(id, 4)?;
     let base = esm.creatures.get(&resolved_id)?.clone();
-    if base.skeleton_model.is_some()
+    let base_skel_valid = base
+        .skeleton_model
+        .as_deref()
+        .is_some_and(|p| !is_marker_skeleton(p));
+    if base_skel_valid
         && !base.model_parts.is_empty()
         && !base.full_name.is_empty()
         && base.health > 0
@@ -1362,6 +1395,9 @@ fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
         return Some(base);
     }
     let mut merged = base;
+    if !base_skel_valid {
+        merged.skeleton_model = None;
+    }
     let mut cur_tplt = merged.template_id;
     for _ in 0..6 {
         let Some(tid) = cur_tplt else {
@@ -1377,7 +1413,11 @@ fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
             merged.full_name = tpl.full_name.clone();
         }
         if merged.skeleton_model.is_none() {
-            merged.skeleton_model = tpl.skeleton_model.clone();
+            if let Some(ref ts) = tpl.skeleton_model {
+                if !is_marker_skeleton(ts) {
+                    merged.skeleton_model = Some(ts.clone());
+                }
+            }
         }
         if merged.model_parts.is_empty() {
             merged.model_parts = tpl.model_parts.clone();

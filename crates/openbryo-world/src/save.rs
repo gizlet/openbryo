@@ -13,7 +13,7 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 10;
+pub const SAVE_FORMAT_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -71,6 +71,8 @@ pub struct SaveData {
     pub globals: Vec<(u32, f32)>,
     pub unlocked_refs: Vec<u32>,
     pub disabled_refs: Vec<u32>,
+    /// Engine Phase B3 (`SaveData` v11): explicit `Enable` overrides for `InitiallyDisabled` refs.
+    pub enabled_refs: Vec<u32>,
     pub destroyed_refs: Vec<u32>,
     pub said_infos: Vec<u32>,
     pub known_topics: Vec<u32>,
@@ -145,6 +147,12 @@ pub struct SaveData {
     pub caravan_losses: u32,
     pub caravan_deck_ids: Vec<u32>,
     pub casino_standings: Vec<(u32, u32, i64, u8, bool)>,
+    /// Engine Phase B3 (`SaveData` v11): cumulative in-game hours and cell delta/respawn timestamps.
+    pub total_game_hours: f64,
+    pub cell_last_visited_hours: Vec<(u32, f64)>,
+    pub cell_cleared_hours: Vec<(u32, f64)>,
+    pub looted_containers: Vec<(u32, u32, u32, f64)>,
+    pub dead_respawnable_actors: Vec<(u32, u32, u32, bool, f64)>,
 }
 
 impl SaveData {
@@ -204,6 +212,9 @@ impl SaveData {
 
         let mut disabled_refs: Vec<u32> = rpg.disabled_refs.iter().copied().collect();
         disabled_refs.sort_unstable();
+
+        let mut enabled_refs: Vec<u32> = rpg.enabled_refs.iter().copied().collect();
+        enabled_refs.sort_unstable();
 
         let mut destroyed_refs: Vec<u32> = rpg.destroyed_refs.iter().copied().collect();
         destroyed_refs.sort_unstable();
@@ -364,6 +375,34 @@ impl SaveData {
             .collect();
         casino_standings.sort_unstable_by_key(|(cid, _, _, _, _)| *cid);
 
+        let mut cell_last_visited_hours: Vec<(u32, f64)> = rpg
+            .cell_last_visited_hours
+            .iter()
+            .map(|(&cid, &h)| (cid, h))
+            .collect();
+        cell_last_visited_hours.sort_unstable_by_key(|(cid, _)| *cid);
+
+        let mut cell_cleared_hours: Vec<(u32, f64)> = rpg
+            .cell_cleared_hours
+            .iter()
+            .map(|(&cid, &h)| (cid, h))
+            .collect();
+        cell_cleared_hours.sort_unstable_by_key(|(cid, _)| *cid);
+
+        let mut looted_containers: Vec<(u32, u32, u32, f64)> = rpg
+            .looted_containers
+            .iter()
+            .map(|(&rid, &(cid, bid, h))| (rid, cid, bid, h))
+            .collect();
+        looted_containers.sort_unstable_by_key(|(rid, _, _, _)| *rid);
+
+        let mut dead_respawnable_actors: Vec<(u32, u32, u32, bool, f64)> = rpg
+            .dead_respawnable_actors
+            .iter()
+            .map(|(&rid, &(cid, bid, is_c, h))| (rid, cid, bid, is_c, h))
+            .collect();
+        dead_respawnable_actors.sort_unstable_by_key(|(rid, _, _, _, _)| *rid);
+
         let quest_title = rpg
             .quests
             .first()
@@ -438,6 +477,7 @@ impl SaveData {
             globals,
             unlocked_refs,
             disabled_refs,
+            enabled_refs,
             destroyed_refs,
             said_infos,
             known_topics,
@@ -503,6 +543,11 @@ impl SaveData {
             caravan_losses: rpg.caravan_losses,
             caravan_deck_ids: rpg.caravan_deck_ids.clone(),
             casino_standings,
+            total_game_hours: rpg.total_game_hours,
+            cell_last_visited_hours,
+            cell_cleared_hours,
+            looted_containers,
+            dead_respawnable_actors,
         }
     }
 
@@ -646,6 +691,7 @@ impl SaveData {
             globals,
             unlocked_refs: self.unlocked_refs.iter().copied().collect::<HashSet<_>>(),
             disabled_refs: self.disabled_refs.iter().copied().collect::<HashSet<_>>(),
+            enabled_refs: self.enabled_refs.iter().copied().collect::<HashSet<_>>(),
             destroyed_refs: self.destroyed_refs.iter().copied().collect::<HashSet<_>>(),
             said_infos: self.said_infos.iter().copied().collect::<HashSet<_>>(),
             known_topics: self.known_topics.iter().copied().collect::<HashSet<_>>(),
@@ -789,6 +835,19 @@ impl SaveData {
                 .collect(),
             active_image_space: None,
             pending_vats_target: None,
+            total_game_hours: self.total_game_hours,
+            cell_last_visited_hours: self.cell_last_visited_hours.iter().copied().collect(),
+            cell_cleared_hours: self.cell_cleared_hours.iter().copied().collect(),
+            looted_containers: self
+                .looted_containers
+                .iter()
+                .map(|&(rid, cid, bid, h)| (rid, (cid, bid, h)))
+                .collect(),
+            dead_respawnable_actors: self
+                .dead_respawnable_actors
+                .iter()
+                .map(|&(rid, cid, bid, is_c, h)| (rid, (cid, bid, is_c, h)))
+                .collect(),
         };
         if let Some(aid) = state.equipped_armor {
             if let Some(info) = crate::stage2::resolve_armor_disguise(esm, aid) {
@@ -974,6 +1033,8 @@ impl SaveData {
         write_u32_list(&mut out, "unlocked_refs", &self.unlocked_refs);
         out.push_str(",\n");
         write_u32_list(&mut out, "disabled_refs", &self.disabled_refs);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "enabled_refs", &self.enabled_refs);
         out.push_str(",\n");
         write_u32_list(&mut out, "destroyed_refs", &self.destroyed_refs);
         out.push_str(",\n");
@@ -1342,6 +1403,45 @@ impl SaveData {
                 format_args!("[{cid}, {chips}, {net}, {tier}, {banned}]"),
             );
         }
+        out.push_str("]");
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(",\n  \"total_game_hours\": {:.6}", self.total_game_hours),
+        );
+        out.push_str(",\n  \"cell_last_visited_hours\": [");
+        for (i, &(cid, h)) in self.cell_last_visited_hours.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:.6}]"));
+        }
+        out.push_str("],\n  \"cell_cleared_hours\": [");
+        for (i, &(cid, h)) in self.cell_cleared_hours.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:.6}]"));
+        }
+        out.push_str("],\n  \"looted_containers\": [");
+        for (i, &(rid, cid, bid, h)) in self.looted_containers.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("[{rid}, {cid}, {bid}, {h:.6}]"),
+            );
+        }
+        out.push_str("],\n  \"dead_respawnable_actors\": [");
+        for (i, &(rid, cid, bid, is_c, h)) in self.dead_respawnable_actors.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("[{rid}, {cid}, {bid}, {is_c}, {h:.6}]"),
+            );
+        }
         out.push_str("]\n}\n");
         out
     }
@@ -1357,6 +1457,12 @@ impl SaveData {
             match map.get(k) {
                 Some(JsonVal::Str(s)) => s.clone(),
                 _ => default.to_string(),
+            }
+        };
+        let get_f64 = |k: &str, default: f64| -> f64 {
+            match map.get(k) {
+                Some(JsonVal::Num(n)) if n.is_finite() => *n,
+                _ => default,
             }
         };
         let get_f32 = |k: &str, default: f32| -> f32 {
@@ -1678,6 +1784,7 @@ impl SaveData {
             globals,
             unlocked_refs: parse_u32s("unlocked_refs"),
             disabled_refs: parse_u32s("disabled_refs"),
+            enabled_refs: parse_u32s("enabled_refs"),
             destroyed_refs: parse_u32s("destroyed_refs"),
             said_infos: parse_u32s("said_infos"),
             known_topics: parse_u32s("known_topics"),
@@ -2080,6 +2187,79 @@ impl SaveData {
                                         tier.clamp(0.0, 255.0) as u8,
                                         banned,
                                     ));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            total_game_hours: get_f64("total_game_hours", get_f32("hour", 0.0).max(0.0) as f64)
+                .max(0.0),
+            cell_last_visited_hours: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("cell_last_visited_hours") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(cid), Some(h)) = (row[0].as_f64(), row[1].as_f64()) {
+                                    out.push((cid as u32, h.max(0.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            cell_cleared_hours: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("cell_cleared_hours") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(cid), Some(h)) = (row[0].as_f64(), row[1].as_f64()) {
+                                    out.push((cid as u32, h.max(0.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            looted_containers: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("looted_containers") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 4 {
+                                if let (Some(rid), Some(cid), Some(bid), Some(h)) = (
+                                    row[0].as_f64(),
+                                    row[1].as_f64(),
+                                    row[2].as_f64(),
+                                    row[3].as_f64(),
+                                ) {
+                                    out.push((rid as u32, cid as u32, bid as u32, h.max(0.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            dead_respawnable_actors: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("dead_respawnable_actors") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 5 {
+                                if let (Some(rid), Some(cid), Some(bid), Some(h)) = (
+                                    row[0].as_f64(),
+                                    row[1].as_f64(),
+                                    row[2].as_f64(),
+                                    row[4].as_f64(),
+                                ) {
+                                    let is_c = matches!(row[3], JsonVal::Bool(true));
+                                    out.push((rid as u32, cid as u32, bid as u32, is_c, h.max(0.0)));
                                 }
                             }
                         }
@@ -3548,7 +3728,7 @@ mod tests {
             12.0,
             &rpg,
         );
-        assert_eq!(sd.version, 10);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
         let json = sd.to_json();
         let parsed = SaveData::from_json(&json).expect("v10 parse");
         let restored = parsed.into_rpg_state(&esm);
@@ -3561,13 +3741,104 @@ mod tests {
         assert_eq!(st.highest_comp_tier, 4);
         assert!(st.banned);
 
-        // Simulate legacy v9 JSON lacking v10 fields
-        let legacy_json = json.replace("\"version\": 10", "\"version\": 9")
+        // Simulate legacy v9 JSON lacking v10/v11 fields
+        let legacy_json = json
+            .replace("\"version\": 11", "\"version\": 9")
             .replace("\"caravan_wins\":", "\"_old_cw\":")
-            .replace("\"casino_standings\":", "\"_old_cs\":");
+            .replace("\"casino_standings\":", "\"_old_cs\":")
+            .replace("\"total_game_hours\":", "\"_old_tgh\":")
+            .replace("\"enabled_refs\":", "\"_old_er\":");
         let legacy = SaveData::from_json(&legacy_json).expect("legacy v9 parse");
         assert_eq!(legacy.version, 9);
         assert_eq!(legacy.caravan_wins, 0);
         assert!(legacy.casino_standings.is_empty());
+        assert!(legacy.enabled_refs.is_empty());
+        assert!(legacy.cell_last_visited_hours.is_empty());
+    }
+
+    #[test]
+    fn save_data_v11_roundtrip_and_v10_compat() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::new_game(&esm);
+        rpg.enabled_refs.insert(0x0010_0001);
+        rpg.disabled_refs.insert(0x0010_0002);
+        rpg.total_game_hours = 123.5;
+        rpg.cell_last_visited_hours.insert(0x000A_0001, 100.25);
+        rpg.cell_cleared_hours.insert(0x000A_0002, 50.0);
+        rpg.looted_containers.insert(0x000B_0001, (0x000A_0001, 0x000C_0001, 99.0));
+        rpg.dead_respawnable_actors
+            .insert(0x000D_0001, (0x000A_0001, 0x000E_0001, true, 98.5));
+
+        let sd = SaveData::from_runtime(
+            "GSDocMitchellHouse",
+            "WastelandNV",
+            [1.0, 2.0, 3.0],
+            45.0,
+            0.0,
+            true,
+            15.5,
+            &rpg,
+        );
+        assert_eq!(sd.version, 11);
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v11 parse");
+        let restored = parsed.into_rpg_state(&esm);
+        assert!(restored.enabled_refs.contains(&0x0010_0001));
+        assert!(restored.disabled_refs.contains(&0x0010_0002));
+        assert!((restored.total_game_hours - 123.5).abs() < 1e-4);
+        assert!((restored.cell_last_visited_hours[&0x000A_0001] - 100.25).abs() < 1e-4);
+        assert!((restored.cell_cleared_hours[&0x000A_0002] - 50.0).abs() < 1e-4);
+        assert_eq!(
+            restored.looted_containers[&0x000B_0001],
+            (0x000A_0001, 0x000C_0001, 99.0)
+        );
+        assert_eq!(
+            restored.dead_respawnable_actors[&0x000D_0001],
+            (0x000A_0001, 0x000E_0001, true, 98.5)
+        );
+
+        let v10_json = json
+            .replace("\"version\": 11", "\"version\": 10")
+            .replace("\"total_game_hours\":", "\"_old_tgh\":")
+            .replace("\"enabled_refs\":", "\"_old_er\":")
+            .replace("\"cell_last_visited_hours\":", "\"_old_clv\":")
+            .replace("\"cell_cleared_hours\":", "\"_old_cch\":")
+            .replace("\"looted_containers\":", "\"_old_lc\":")
+            .replace("\"dead_respawnable_actors\":", "\"_old_dra\":");
+        let v10 = SaveData::from_json(&v10_json).expect("v10 compat parse");
+        assert_eq!(v10.version, 10);
+        assert!((v10.total_game_hours - 15.5).abs() < 1e-3);
+        assert!(v10.enabled_refs.is_empty());
+        assert!(v10.looted_containers.is_empty());
     }
 }

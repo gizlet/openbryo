@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
-    eval_conditions, extract_skill_check, strip_dialogue_stage_tags, CompiledScript,
+    eval_conditions_with_esm, extract_skill_check, strip_dialogue_stage_tags, CompiledScript,
     ConditionContext, DialogueInfo, DoorOwner, EsmIndex,
 };
 use openbryo_formats::lip::LipPose;
@@ -748,6 +748,8 @@ pub struct RpgState {
     pub unlocked_refs: HashSet<u32>,
     /// `REFR` FormIDs disabled via `Disable`/`MarkForDelete` script opcodes.
     pub disabled_refs: HashSet<u32>,
+    /// `REFR` FormIDs explicitly enabled via `Enable` script opcode (overrides `InitiallyDisabled`).
+    pub enabled_refs: HashSet<u32>,
     /// `REFR` FormIDs flagged destroyed/inoperable via `SetDestroyed` (e.g. clinic door during intro).
     pub destroyed_refs: HashSet<u32>,
     /// `SayOnce` dialogue `INFO` FormIDs already spoken in this playthrough.
@@ -935,6 +937,17 @@ pub struct RpgState {
     pub active_image_space: Option<u32>,
     /// Engine Stage 4: Pending V.A.T.S. target ref requested via `SetVATSTarget` (`0x11EB`).
     pub pending_vats_target: Option<u32>,
+    // ---- Engine Phase B3: Persistent cell deltas & generic `GMST` cell respawn ----
+    /// Cumulative elapsed in-game hours (monotonic across midnight/days, unlike `game_hour % 24.0`).
+    pub total_game_hours: f64,
+    /// Last visit timestamp (`total_game_hours`) per interior/exterior cell FormID.
+    pub cell_last_visited_hours: HashMap<u32, f64>,
+    /// Timestamp (`total_game_hours`) when a cell was marked cleared (uses `iHoursToRespawnCellCleared`).
+    pub cell_cleared_hours: HashMap<u32, f64>,
+    /// Looted containers tracked for cell respawn: `cont_ref_id -> (cell_form_id, cont_base_id, looted_at_hours)`.
+    pub looted_containers: HashMap<u32, (u32, u32, f64)>,
+    /// Slain actors tracked for cell respawn: `actor_ref_id -> (cell_form_id, base_id, is_creature, died_at_hours)`.
+    pub dead_respawnable_actors: HashMap<u32, (u32, u32, bool, f64)>,
 }
 
 impl Default for RpgState {
@@ -982,6 +995,7 @@ impl Default for RpgState {
             globals: HashMap::new(),
             unlocked_refs: HashSet::new(),
             disabled_refs: HashSet::new(),
+            enabled_refs: HashSet::new(),
             destroyed_refs: HashSet::new(),
             said_infos: HashSet::new(),
             known_topics: HashSet::new(),
@@ -1088,6 +1102,11 @@ impl Default for RpgState {
             casino_standings: HashMap::new(),
             active_image_space: None,
             pending_vats_target: None,
+            total_game_hours: 0.0,
+            cell_last_visited_hours: HashMap::new(),
+            cell_cleared_hours: HashMap::new(),
+            looted_containers: HashMap::new(),
+            dead_respawnable_actors: HashMap::new(),
         }
     }
 }
@@ -2582,7 +2601,7 @@ impl RpgState {
         let mut candidates: Vec<u32> = Vec::new();
         if !obj.target_conditions.is_empty() {
             for (ref_id, conds) in &obj.target_conditions {
-                if *ref_id != 0 && (conds.is_empty() || eval_conditions(conds, &ctx, true)) {
+                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, true, esm)) {
                     candidates.push(*ref_id);
                 }
             }
@@ -2616,7 +2635,7 @@ impl RpgState {
         // Pass 1: Prefer a target ref present and alive/active right inside the current scene!
         let mut best_in_scene: Option<(f32, Vec3, WaypointTargetKind)> = None;
         for &ref_id in &candidates {
-            if self.disabled_refs.contains(&ref_id) {
+            if !self.is_ref_enabled(esm, ref_id) {
                 continue;
             }
             let found = scene
@@ -2677,7 +2696,7 @@ impl RpgState {
 
         // Pass 2: Cross-cell generic routing via `esm.door_owners` + `esm.persistent_positions`!
         for &ref_id in &candidates {
-            if self.dead_actors.contains(&ref_id) || self.disabled_refs.contains(&ref_id) {
+            if self.dead_actors.contains(&ref_id) || !self.is_ref_enabled(esm, ref_id) {
                 continue;
             }
             match esm.door_owners.get(&ref_id) {
@@ -2793,6 +2812,73 @@ impl RpgState {
                     .map(|&(form_id, count)| InventoryItem::new(form_id, count))
                     .collect()
             })
+    }
+
+    /// Cycle-safe recursive `XESP` enable-parent resolver (max depth 16).
+    /// A reference with an `XESP` parent is strictly governed by its parent (`parent_enabled ^ opposite`).
+    /// Otherwise checks `enabled_refs` / `disabled_refs` overrides and falls back to `!InitiallyDisabled`.
+    pub fn is_ref_enabled(&self, esm: &EsmIndex, ref_id: u32) -> bool {
+        esm.is_ref_enabled_with_overrides(ref_id, &self.enabled_refs, &self.disabled_refs)
+    }
+
+    /// Apply `Enable` (`enabled = true`) or `Disable` (`enabled = false`) to `ref_id`.
+    /// Returns `false` (no-op) if `ref_id` has an `XESP` enable parent, matching vanilla Gamebryo.
+    pub fn set_ref_enabled(&mut self, esm: &EsmIndex, ref_id: u32, enabled: bool) -> bool {
+        if ref_id == 0 {
+            return false;
+        }
+        if let Some(&(parent_id, _)) = esm.enable_parents.get(&ref_id) {
+            if parent_id != 0 && parent_id != ref_id {
+                return false;
+            }
+        }
+        if enabled {
+            self.disabled_refs.remove(&ref_id);
+            if esm.initially_disabled_refs.contains(&ref_id) || esm.initially_disabled_refs.is_empty() {
+                self.enabled_refs.insert(ref_id);
+            } else {
+                self.enabled_refs.remove(&ref_id);
+            }
+        } else {
+            self.enabled_refs.remove(&ref_id);
+            self.disabled_refs.insert(ref_id);
+        }
+        true
+    }
+
+    /// Advance cumulative in-game hours monotonically (ignoring non-positive/non-finite deltas).
+    pub fn advance_game_hours(&mut self, delta_hours: f64) {
+        if delta_hours.is_finite() && delta_hours > 0.0 {
+            self.total_game_hours += delta_hours;
+        }
+    }
+
+    /// Record that a container in `cell_form_id` was looted/modified at the current `total_game_hours`.
+    pub fn record_container_looted(&mut self, cont_ref_id: u32, cell_form_id: u32, cont_base_id: u32) {
+        if cont_ref_id != 0 && cell_form_id != 0 {
+            self.looted_containers
+                .insert(cont_ref_id, (cell_form_id, cont_base_id, self.total_game_hours));
+        }
+    }
+
+    /// Record that an actor in `cell_form_id` died (only tracked for respawn if its `NPC_`/`CREA` has `ACBS` bit `0x08`).
+    pub fn record_actor_death_for_respawn(
+        &mut self,
+        esm: &EsmIndex,
+        actor_ref_id: u32,
+        actor_base_id: u32,
+        is_creature: bool,
+        cell_form_id: u32,
+    ) {
+        if actor_ref_id == 0 || cell_form_id == 0 {
+            return;
+        }
+        if is_actor_base_respawnable(esm, actor_base_id, is_creature) {
+            self.dead_respawnable_actors.insert(
+                actor_ref_id,
+                (cell_form_id, actor_base_id, is_creature, self.total_game_hours),
+            );
+        }
     }
 
     pub fn ensure_actor_loot_initialized(&mut self, actor: &ActorInstance) -> &mut Vec<InventoryItem> {
@@ -3072,6 +3158,7 @@ impl RpgState {
             dead_actors: self.dead_actors.clone(),
             dead_base_counts: HashMap::new(),
             disabled_refs: self.disabled_refs.clone(),
+            enabled_refs: self.enabled_refs.clone(),
             globals: self.globals.clone(),
             actor_values,
             player_tag_skills: self.tag_skills,
@@ -3353,11 +3440,11 @@ impl DialogueSession {
 
             let chosen = candidates
                 .iter()
-                .find(|(running, _, _, info)| *running && eval_conditions(&info.conditions, &ctx, true))
+                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
                 .or_else(|| {
                     candidates
                         .iter()
-                        .find(|(_, _, _, info)| eval_conditions(&info.conditions, &ctx, true))
+                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
                 })
                 .or_else(|| candidates.first())
                 .map(|(_, _, _, info)| *info);
@@ -3640,7 +3727,7 @@ impl DialogueSession {
                 .iter()
                 .find_map(|&fid| {
                     let info = db.infos.iter().find(|i| i.form_id == fid)?;
-                    if eval_conditions(&info.conditions, &cond_ctx, true) {
+                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, true, esm) {
                         Some(info)
                     } else {
                         None
@@ -3818,7 +3905,7 @@ impl DialogueSession {
                     } else if !strict_ctda {
                         continue;
                     }
-                    let ok = eval_conditions(&info.conditions, &ctx, true);
+                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, true, esm);
                     if strict_ctda && !ok {
                         continue;
                     }
@@ -4785,6 +4872,17 @@ impl ActorRuntime {
         changed
     }
 
+    /// Build actor runtimes and also enforce `XESP` / `InitiallyDisabled` states from `esm`.
+    pub fn from_scene_actors_with_esm(
+        actors: &[ActorInstance],
+        esm: &EsmIndex,
+        rpg: &RpgState,
+    ) -> Vec<Self> {
+        let mut runtimes = Self::from_scene_actors(actors, rpg);
+        sync_actor_list_enable_states(actors, esm, rpg, &mut runtimes);
+        runtimes
+    }
+
     pub fn from_scene_actors(actors: &[ActorInstance], rpg: &RpgState) -> Vec<Self> {
         actors
             .iter()
@@ -4815,7 +4913,7 @@ impl ActorRuntime {
                 };
                 let state = if is_dead {
                     ActorAiState::Dead
-                } else if !active_role {
+                } else if !active_role || rpg.disabled_refs.contains(&a.form_id) {
                     ActorAiState::Inactive
                 } else if comp_unconscious || comp_waiting {
                     ActorAiState::Idle
@@ -5557,7 +5655,9 @@ pub fn fire_hitscan_shot_with_esm(
 
     let mut best_bottle: Option<(usize, f32)> = None;
     for (idx, b) in scene.target_bottles.iter().enumerate() {
-        if rpg.broken_bottles.contains(&b.form_id) {
+        if rpg.broken_bottles.contains(&b.form_id)
+            || esm.is_some_and(|e| !rpg.is_ref_enabled(e, b.form_id))
+        {
             continue;
         }
         if let Some(t) = b.aabb.expanded(6.0).intersects_ray(origin, dir, wall_dist) {
@@ -5685,6 +5785,249 @@ pub fn fire_hitscan_shot_with_esm(
         level_up_toast,
         quest_toast,
     })
+}
+
+/// Summary returned by [`evaluate_cell_respawn`] / [`evaluate_scene_cell_respawn`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellRespawnReport {
+    pub cell_form_id: u32,
+    pub respawned: bool,
+    pub was_cleared: bool,
+    pub elapsed_hours: f64,
+    pub threshold_hours: f64,
+    pub containers_reset: Vec<u32>,
+    pub actors_respawned: Vec<u32>,
+    pub locks_reset: Vec<u32>,
+}
+
+/// Returns `true` when the given `NPC_` / `CREA` base record carries `ACBS` bit `0x08` (`Respawn`)
+/// and is not flagged `Essential` (`0x02`).
+pub fn is_actor_base_respawnable(esm: &EsmIndex, base_id: u32, is_creature: bool) -> bool {
+    if is_creature {
+        esm.creatures
+            .get(&base_id)
+            .map(|c| c.respawns() && !c.is_essential())
+            .unwrap_or(false)
+    } else {
+        esm.npcs
+            .get(&base_id)
+            .map(|n| n.respawns() && !n.is_essential())
+            .unwrap_or(false)
+    }
+}
+
+/// Synchronize `ActorRuntime` active/inactive visibility against `rpg.is_ref_enabled(esm, a.form_id)`.
+/// Dead actors remain `Dead`; disabled living actors become `Inactive` (non-combat, non-interactive);
+/// newly enabled actors transition from `Inactive` back to `Idle` (or `Follow` if a teammate).
+pub fn sync_actor_list_enable_states(
+    actors: &[ActorInstance],
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    runtimes: &mut [ActorRuntime],
+) {
+    let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
+    let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
+    let any_battle = good_battle || evil_battle;
+    for (a, rt) in actors.iter().zip(runtimes.iter_mut()) {
+        if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&a.form_id) {
+            continue;
+        }
+        let is_teammate = rpg.companions.get(a.form_id).is_some()
+            || rpg.player_teammates.contains(&a.form_id)
+            || rpg
+                .world_actors
+                .get(a.form_id)
+                .map(|p| p.is_following_player)
+                .unwrap_or(false);
+        let active_role = match a.raid_role {
+            ActorRaidRole::Normal => true,
+            ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
+            ActorRaidRole::CompanionFollower => (rpg.sunny_following || is_teammate) && !any_battle,
+        };
+        let enabled = active_role && rpg.is_ref_enabled(esm, a.form_id);
+        if !enabled {
+            rt.state = ActorAiState::Inactive;
+            rt.hostile = false;
+        } else if rt.state == ActorAiState::Inactive {
+            rt.state = if a.raid_role == ActorRaidRole::CompanionFollower || is_teammate {
+                ActorAiState::Follow
+            } else {
+                ActorAiState::Idle
+            };
+            rt.update_aabb_public(a);
+        }
+    }
+}
+
+/// Convenience wrapper over [`sync_actor_list_enable_states`] for a `Scene`.
+pub fn sync_actor_enable_states(
+    scene: &Scene,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    runtimes: &mut [ActorRuntime],
+) {
+    sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
+}
+
+/// Evaluate generic Bethesda `GMST` cell respawn (`iHoursToRespawnCell` / `iHoursToRespawnCellCleared`)
+/// when entering `cell_form_id` at cumulative in-game time `total_hours`.
+///
+/// - Non-respawning safe player containers (`CONT` `DATA` bit `0x02` clear) are never reset.
+/// - Unique / non-respawning / essential actors (`ACBS` bit `0x08` clear or `0x02` set) never respawn.
+/// - Quest-disabled refs (`!rpg.is_ref_enabled`) are never reset or resurrected.
+pub fn evaluate_cell_respawn(
+    esm: &EsmIndex,
+    rules: &GmstRules,
+    rpg: &mut RpgState,
+    cell_form_id: u32,
+    total_hours: f64,
+) -> CellRespawnReport {
+    let mut report = CellRespawnReport {
+        cell_form_id,
+        ..CellRespawnReport::default()
+    };
+    if cell_form_id == 0 || !total_hours.is_finite() {
+        return report;
+    }
+    let prev = rpg.cell_last_visited_hours.insert(cell_form_id, total_hours);
+    let Some(prev_hours) = prev else {
+        return report;
+    };
+    let elapsed = (total_hours - prev_hours).max(0.0);
+    let was_cleared = rpg.cell_cleared_hours.contains_key(&cell_form_id);
+    let threshold = if was_cleared {
+        rules.hours_to_respawn_cell_cleared.max(1) as f64
+    } else {
+        rules.hours_to_respawn_cell.max(1) as f64
+    };
+    report.elapsed_hours = elapsed;
+    report.was_cleared = was_cleared;
+    report.threshold_hours = threshold;
+    if elapsed < threshold {
+        return report;
+    }
+
+    report.respawned = true;
+    rpg.cell_cleared_hours.remove(&cell_form_id);
+
+    let mut reset_conts: Vec<u32> = Vec::new();
+    for (&cont_ref_id, &(cid, base_id, _)) in &rpg.looted_containers {
+        if cid != cell_form_id {
+            continue;
+        }
+        let respawns = esm
+            .containers
+            .get(&base_id)
+            .map(|c| c.respawns())
+            .unwrap_or(false);
+        if respawns && rpg.is_ref_enabled(esm, cont_ref_id) {
+            reset_conts.push(cont_ref_id);
+        }
+    }
+    reset_conts.sort_unstable();
+    for cont_ref_id in reset_conts {
+        rpg.looted_containers.remove(&cont_ref_id);
+        rpg.container_contents.remove(&cont_ref_id);
+        report.containers_reset.push(cont_ref_id);
+        let is_quest_obj = rpg
+            .quest_object_overrides
+            .get(&cont_ref_id)
+            .copied()
+            .unwrap_or(false);
+        if !is_quest_obj && rpg.unlocked_refs.remove(&cont_ref_id) {
+            report.locks_reset.push(cont_ref_id);
+        }
+    }
+
+    let mut reset_actors: Vec<u32> = Vec::new();
+    for (&actor_ref_id, &(cid, base_id, is_crea, _)) in &rpg.dead_respawnable_actors {
+        if cid != cell_form_id {
+            continue;
+        }
+        if is_actor_base_respawnable(esm, base_id, is_crea) && rpg.is_ref_enabled(esm, actor_ref_id) {
+            reset_actors.push(actor_ref_id);
+        }
+    }
+    reset_actors.sort_unstable();
+    for actor_ref_id in reset_actors {
+        rpg.dead_respawnable_actors.remove(&actor_ref_id);
+        rpg.dead_actors.remove(&actor_ref_id);
+        rpg.actor_loot.remove(&actor_ref_id);
+        rpg.ash_piles.remove(&actor_ref_id);
+        rpg.actor_killers.remove(&actor_ref_id);
+        rpg.actor_knocked_states.remove(&actor_ref_id);
+        if let Some(pl) = rpg.world_actors.placements.get_mut(&actor_ref_id) {
+            pl.is_dead = false;
+            pl.hp = 0.0;
+        }
+        report.actors_respawned.push(actor_ref_id);
+    }
+
+    report
+}
+
+/// Evaluate cell respawn for an opened `Scene`, also sweeping any respawning containers/actors
+/// currently present in `scene` whose state sits directly in `container_contents` / `dead_actors`.
+pub fn evaluate_scene_cell_respawn(
+    scene: &Scene,
+    esm: &EsmIndex,
+    rules: &GmstRules,
+    rpg: &mut RpgState,
+    total_hours: f64,
+) -> CellRespawnReport {
+    let Some(cell_form_id) = scene.cell_form_id else {
+        return CellRespawnReport::default();
+    };
+    let mut report = evaluate_cell_respawn(esm, rules, rpg, cell_form_id, total_hours);
+    if !report.respawned {
+        return report;
+    }
+    for cont in &scene.containers {
+        if report.containers_reset.contains(&cont.form_id) {
+            continue;
+        }
+        let respawns = esm
+            .containers
+            .get(&cont.base_id)
+            .map(|c| c.respawns())
+            .unwrap_or(false);
+        if respawns
+            && rpg.container_contents.contains_key(&cont.form_id)
+            && rpg.is_ref_enabled(esm, cont.form_id)
+        {
+            rpg.container_contents.remove(&cont.form_id);
+            report.containers_reset.push(cont.form_id);
+            let is_quest_obj = rpg
+                .quest_object_overrides
+                .get(&cont.form_id)
+                .copied()
+                .unwrap_or(false);
+            if !is_quest_obj && rpg.unlocked_refs.remove(&cont.form_id) {
+                report.locks_reset.push(cont.form_id);
+            }
+        }
+    }
+    for actor in &scene.actors {
+        if report.actors_respawned.contains(&actor.form_id) {
+            continue;
+        }
+        if rpg.dead_actors.contains(&actor.form_id)
+            && is_actor_base_respawnable(esm, actor.base_id, actor.is_creature)
+            && rpg.is_ref_enabled(esm, actor.form_id)
+        {
+            rpg.dead_actors.remove(&actor.form_id);
+            rpg.actor_loot.remove(&actor.form_id);
+            rpg.ash_piles.remove(&actor.form_id);
+            rpg.actor_killers.remove(&actor.form_id);
+            rpg.actor_knocked_states.remove(&actor.form_id);
+            if let Some(pl) = rpg.world_actors.placements.get_mut(&actor.form_id) {
+                pl.is_dead = false;
+                pl.hp = 0.0;
+            }
+            report.actors_respawned.push(actor.form_id);
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -6553,5 +6896,211 @@ mod tests {
             collider: &collider,
         });
         assert_eq!(ev_dng.state, StealthState::Danger);
+    }
+
+    #[test]
+    fn xesp_and_cell_respawn_rules() {
+        use openbryo_formats::esm::{
+            ContRecord, CreaRecord, NpcRecord, ACBS_FLAG_ESSENTIAL, ACBS_FLAG_RESPAWN,
+            CONT_FLAG_RESPAWN,
+        };
+        let mut npcs = HashMap::new();
+        npcs.insert(
+            0x101,
+            NpcRecord {
+                form_id: 0x101,
+                edid: "Raider".into(),
+                full_name: "Raider".into(),
+                is_female: false,
+                acbs_flags: ACBS_FLAG_RESPAWN,
+                level: 2,
+                base_health: 50,
+                aggression: 2,
+                services: 0,
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+            },
+        );
+        npcs.insert(
+            0x102,
+            NpcRecord {
+                form_id: 0x102,
+                edid: "DocUnique".into(),
+                full_name: "Doc".into(),
+                is_female: false,
+                acbs_flags: ACBS_FLAG_ESSENTIAL,
+                level: 5,
+                base_health: 100,
+                aggression: 0,
+                services: 0,
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+            },
+        );
+        let mut creatures = HashMap::new();
+        creatures.insert(
+            0x201,
+            CreaRecord {
+                form_id: 0x201,
+                edid: "Gecko".into(),
+                full_name: "Gecko".into(),
+                skeleton_model: None,
+                model_parts: Vec::new(),
+                voice_type_id: None,
+                template_id: None,
+                base_scale: 1.0,
+                acbs_flags: ACBS_FLAG_RESPAWN,
+                level: 1,
+                health: 30,
+                attack_damage: 6,
+                aggression: 2,
+                inventory: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+                body_part_data_id: None,
+            },
+        );
+        let mut containers = HashMap::new();
+        containers.insert(
+            0x301,
+            ContRecord {
+                form_id: 0x301,
+                edid: "RespawnBox".into(),
+                full_name: "Ammo Box".into(),
+                model: None,
+                items: Vec::new(),
+                open_sound_id: None,
+                flags: CONT_FLAG_RESPAWN,
+            },
+        );
+        containers.insert(
+            0x302,
+            ContRecord {
+                form_id: 0x302,
+                edid: "SafePlayerFootlocker".into(),
+                full_name: "Footlocker".into(),
+                model: None,
+                items: Vec::new(),
+                open_sound_id: None,
+                flags: 0,
+            },
+        );
+        let mut esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            npcs,
+            creatures,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            containers,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        // XESP: 0x1000 (initially disabled) <- 0x1001 (normal) & 0x1002 (opposite) <- 0x1003 (normal)
+        esm.initially_disabled_refs.insert(0x1000);
+        esm.enable_parents.insert(0x1001, (0x1000, false));
+        esm.enable_parents.insert(0x1002, (0x1000, true));
+        esm.enable_parents.insert(0x1003, (0x1002, false));
+
+        let mut rpg = RpgState::new_game(&esm);
+        assert!(!rpg.is_ref_enabled(&esm, 0x1000));
+        assert!(!rpg.is_ref_enabled(&esm, 0x1001));
+        assert!(rpg.is_ref_enabled(&esm, 0x1002));
+        assert!(rpg.is_ref_enabled(&esm, 0x1003));
+        // Direct toggle on XESP child must be ignored.
+        assert!(!rpg.set_ref_enabled(&esm, 0x1001, true));
+        assert!(!rpg.is_ref_enabled(&esm, 0x1001));
+        // Toggle root flips whole hierarchy.
+        assert!(rpg.set_ref_enabled(&esm, 0x1000, true));
+        assert!(rpg.is_ref_enabled(&esm, 0x1001));
+        assert!(!rpg.is_ref_enabled(&esm, 0x1002));
+        assert!(!rpg.is_ref_enabled(&esm, 0x1003));
+
+        // Cell respawn: cleared cell uses 720h, normal uses 72h; quest-disabled respawning ref stays disabled/dead.
+        let rules = GmstRules::authentic_fnv_defaults();
+        let cell = 0x5000;
+        let cleared_cell = 0x5001;
+        rpg.total_game_hours = 22.0; // near midnight
+        assert!(!evaluate_cell_respawn(&esm, &rules, &mut rpg, cell, 22.0).respawned);
+        assert!(!evaluate_cell_respawn(&esm, &rules, &mut rpg, cleared_cell, 22.0).respawned);
+        rpg.cell_cleared_hours.insert(cleared_cell, 22.0);
+
+        rpg.container_contents.insert(0xA1, Vec::new());
+        rpg.container_contents.insert(0xA2, Vec::new());
+        rpg.container_contents.insert(0xA3, Vec::new()); // quest-disabled respawning container
+        rpg.disabled_refs.insert(0xA3);
+        rpg.record_container_looted(0xA1, cell, 0x301);
+        rpg.record_container_looted(0xA2, cell, 0x302);
+        rpg.record_container_looted(0xA3, cell, 0x301);
+        rpg.dead_actors.insert(0xB1);
+        rpg.dead_actors.insert(0xB2);
+        rpg.dead_actors.insert(0xB3);
+        rpg.record_actor_death_for_respawn(&esm, 0xB1, 0x101, false, cell);
+        rpg.record_actor_death_for_respawn(&esm, 0xB2, 0x102, false, cell);
+        rpg.record_actor_death_for_respawn(&esm, 0xB3, 0x201, true, cleared_cell);
+
+        rpg.advance_game_hours(72.0); // crosses 3 midnights -> 94.0
+        let rep_norm = evaluate_cell_respawn(&esm, &rules, &mut rpg, cell, 94.0);
+        assert!(rep_norm.respawned);
+        assert_eq!(rep_norm.containers_reset, vec![0xA1]);
+        assert_eq!(rep_norm.actors_respawned, vec![0xB1]);
+        assert!(rpg.container_contents.contains_key(&0xA2)); // safe untouched
+        assert!(rpg.container_contents.contains_key(&0xA3)); // quest-disabled untouched
+        assert!(rpg.dead_actors.contains(&0xB2)); // essential untouched
+
+        // Cleared cell must NOT respawn at +72h
+        assert!(!evaluate_cell_respawn(&esm, &rules, &mut rpg, cleared_cell, 94.0).respawned);
+        assert!(rpg.dead_actors.contains(&0xB3));
+        // Cleared cell respawns at +720h since last visit (94.0 + 720.0 = 814.0)
+        let rep_clr = evaluate_cell_respawn(&esm, &rules, &mut rpg, cleared_cell, 814.0);
+        assert!(rep_clr.respawned && rep_clr.was_cleared);
+        assert_eq!(rep_clr.actors_respawned, vec![0xB3]);
+        assert!(!rpg.dead_actors.contains(&0xB3));
     }
 }

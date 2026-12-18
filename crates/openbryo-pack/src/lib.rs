@@ -3,6 +3,7 @@
 
 pub mod binio;
 pub use game_kit_pack::etc2;
+pub mod gzla;
 pub mod manifest;
 pub mod obanim;
 pub mod obcell;
@@ -17,7 +18,7 @@ pub mod optimize;
 pub mod packer;
 pub mod runtime;
 
-pub const PACK_SCHEMA_VERSION: u32 = 18;
+pub const PACK_SCHEMA_VERSION: u32 = 19;
 /// Minimum backward-compatible packed schema version still decoded cleanly by runtime loaders.
 pub const MIN_COMPAT_PACK_SCHEMA_VERSION: u32 = 13;
 pub const PACK_DIR_NAME: &str = ".openbryo";

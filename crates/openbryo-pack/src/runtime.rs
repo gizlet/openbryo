@@ -1,5 +1,6 @@
 //! Runtime auto-detection and zero-overhead loader for packed `.openbryo/` datasets.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::EsmIndex;
@@ -10,7 +11,8 @@ use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
 use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::AnimPack;
 use crate::obcell::{
-    inspect_scene_instances, read_scene_file_with_statics, SceneInstanceInspection,
+    inspect_scene_instances, read_scene_file_with_statics, read_scene_file_with_statics_filtered,
+    SceneInstanceInspection,
 };
 use crate::obidx::read_esm_index_file;
 use crate::oblod::LodPack;
@@ -20,10 +22,13 @@ use crate::obtex::TexturePack;
 use crate::obvox::{LipPack, VoicePack};
 use crate::PACK_DIR_NAME;
 
-/// Handle to an opened `<data_dir>/.openbryo/` packed dataset.
+/// Handle to an opened `<data_dir>/.openbryo/` packed dataset (including Gizlet Schema 4
+/// split-mount layouts where parts live under `<data_dir>/<part>/.openbryo/`).
 pub struct PackedDataset {
     data_dir: PathBuf,
     pack_dir: PathBuf,
+    extra_pack_dirs: Vec<PathBuf>,
+    extra_data_dirs: Vec<PathBuf>,
     manifest: PackManifest,
     textures: Option<TexturePack>,
     meshes: Option<MeshPack>,
@@ -35,69 +40,89 @@ pub struct PackedDataset {
 }
 
 impl PackedDataset {
-    /// Automatically detect and open `<data_dir>/.openbryo/pack.json` if present.
+    /// Automatically detect and open `<data_dir>/.openbryo/pack.json` (or a split-mount
+    /// `<data_dir>/<part>/.openbryo/pack.json` produced by `openbryo split-assets`).
     /// Returns `Ok(None)` when `<data_dir>` is a standard raw Bethesda `Data/` directory.
     pub fn try_open<P: AsRef<Path>>(data_dir: P) -> Result<Option<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let pack_dir = data_dir.join(PACK_DIR_NAME);
-        let manifest_path = pack_dir.join("pack.json");
-        if !manifest_path.is_file() {
-            return Ok(None);
+        let primary_pack_dir = data_dir.join(PACK_DIR_NAME);
+        let mut extra_pack_dirs: Vec<PathBuf> = Vec::new();
+        let mut extra_data_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&data_dir) {
+            let mut subdirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                let candidate_pack = sub.join(PACK_DIR_NAME);
+                if candidate_pack.is_dir() && candidate_pack != primary_pack_dir {
+                    extra_pack_dirs.push(candidate_pack);
+                    extra_data_dirs.push(sub);
+                } else if sub.join("Music").is_dir() || sub.join("Sound").is_dir() {
+                    extra_data_dirs.push(sub);
+                }
+            }
         }
-        let manifest = PackManifest::read_from_file(&manifest_path)?;
 
-        let tex_path = pack_dir.join("textures.obtex");
-        let textures = if tex_path.is_file() {
-            Some(TexturePack::open(&tex_path)?)
+        let pack_dir = if primary_pack_dir.join("pack.json").is_file() {
+            primary_pack_dir
+        } else if let Some(pos) = extra_pack_dirs
+            .iter()
+            .position(|d| d.join("pack.json").is_file())
+        {
+            extra_pack_dirs.remove(pos)
         } else {
-            None
+            return Ok(None);
+        };
+        let manifest = PackManifest::read_from_file(pack_dir.join("pack.json"))?;
+
+        let locate = |rel: &str| -> Option<PathBuf> {
+            let p = pack_dir.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+            extra_pack_dirs
+                .iter()
+                .map(|d| d.join(rel))
+                .find(|c| c.is_file())
         };
 
-        let msh_path = pack_dir.join("meshes.obmsh");
-        let meshes = if msh_path.is_file() {
-            Some(MeshPack::open(&msh_path)?)
-        } else {
-            None
+        let textures = match locate("textures.obtex") {
+            Some(p) => Some(TexturePack::open(&p)?),
+            None => None,
         };
-
-        let stm_path = pack_dir.join("statics.obstm");
-        let statics = if stm_path.is_file() {
-            Some(StaticMeshPack::open(&stm_path)?)
-        } else {
-            None
+        let meshes = match locate("meshes.obmsh") {
+            Some(p) => Some(MeshPack::open(&p)?),
+            None => None,
         };
-
-        let anim_path = pack_dir.join("anims.obanim");
-        let anims = if anim_path.is_file() {
-            Some(AnimPack::open(&anim_path)?)
-        } else {
-            None
+        let statics = match locate("statics.obstm") {
+            Some(p) => Some(StaticMeshPack::open(&p)?),
+            None => None,
         };
-
-        let vox_path = pack_dir.join("voices.obvox");
-        let voices = if vox_path.is_file() {
-            Some(VoicePack::open(&vox_path)?)
-        } else {
-            None
+        let anims = match locate("anims.obanim") {
+            Some(p) => Some(AnimPack::open(&p)?),
+            None => None,
         };
-
-        let lip_path = pack_dir.join("voices.oblip");
-        let lips = if lip_path.is_file() {
-            Some(LipPack::open(&lip_path)?)
-        } else {
-            None
+        let voices = match locate("voices.obvox") {
+            Some(p) => Some(VoicePack::open(&p)?),
+            None => None,
         };
-
-        let lod_path = pack_dir.join("world_lod.oblod");
-        let world_lod = if lod_path.is_file() {
-            Some(LodPack::open(&lod_path)?)
-        } else {
-            None
+        let lips = match locate("voices.oblip") {
+            Some(p) => Some(LipPack::open(&p)?),
+            None => None,
+        };
+        let world_lod = match locate("world_lod.oblod") {
+            Some(p) => Some(LodPack::open(&p)?),
+            None => None,
         };
 
         Ok(Some(Self {
             data_dir,
             pack_dir,
+            extra_pack_dirs,
+            extra_data_dirs,
             manifest,
             textures,
             meshes,
@@ -107,6 +132,35 @@ impl PackedDataset {
             lips,
             world_lod,
         }))
+    }
+
+    /// Resolve a relative file path inside `.openbryo/` across the primary pack dir and any
+    /// mounted split-asset companion directories.
+    pub fn resolve_pack_file(&self, rel: &str) -> PathBuf {
+        let primary = self.pack_dir.join(rel);
+        if primary.is_file() {
+            return primary;
+        }
+        for d in &self.extra_pack_dirs {
+            let cand = d.join(rel);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        primary
+    }
+
+    /// Resolve a data-root relative file/directory (e.g. `Music`, `Sound`) across `data_dir`
+    /// and any split-mount companion directories.
+    pub fn resolve_data_path(&self, rel: &str) -> Option<PathBuf> {
+        let primary = self.data_dir.join(rel);
+        if primary.exists() {
+            return Some(primary);
+        }
+        self.extra_data_dirs
+            .iter()
+            .map(|d| d.join(rel))
+            .find(|c| c.exists())
     }
 
     pub fn manifest(&self) -> &PackManifest {
@@ -160,9 +214,9 @@ impl PackedDataset {
         self.world_lod.as_ref()
     }
 
-    /// Return `<data_dir>/.openbryo/intro.obvid` if an optional packed intro video is present.
+    /// Return `intro.obvid` if an optional packed intro video is present.
     pub fn intro_video_path(&self) -> Option<PathBuf> {
-        let p = self.pack_dir.join("intro.obvid");
+        let p = self.resolve_pack_file("intro.obvid");
         if p.is_file() {
             Some(p)
         } else {
@@ -180,7 +234,7 @@ impl PackedDataset {
     /// Points `esm.path` to `<data_dir>/<source_plugin>` so unbaked cells still fall back cleanly
     /// when the source `.esm` is present.
     pub fn load_esm_index(&self) -> Result<EsmIndex> {
-        let idx_path = self.pack_dir.join("index.obidx");
+        let idx_path = self.resolve_pack_file("index.obidx");
         let fallback_esm = self.data_dir.join(&self.manifest.source_plugin);
         read_esm_index_file(&idx_path, fallback_esm)
     }
@@ -292,6 +346,20 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry(entry)?))
     }
 
+    /// Load a single 1×1 exterior tile `Scene` with `XESP` / `Disable` static instance filtering.
+    pub fn load_exterior_tile_filtered<F: Fn(u32) -> bool>(
+        &self,
+        world_edid: &str,
+        gx: i32,
+        gy: i32,
+        is_enabled: F,
+    ) -> Result<Option<Scene>> {
+        let Some(entry) = self.find_exterior_tile(world_edid, gx, gy) else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_scene_entry_filtered(entry, is_enabled)?))
+    }
+
     fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
         // 1. Exact center-grid match (preferring 1×1 tile if exact match exists)
         if let Some(exact) = self.manifest.cells.iter().find(|c| {
@@ -322,22 +390,26 @@ impl PackedDataset {
         best.map(|(_, c)| c)
     }
 
-    /// Load a pre-baked `Scene` from `cells/<entry.key>.obcell` (resolving Pack v17 static mesh
+    /// Load a pre-baked `Scene` from `cells/<entry.key>.obcell` (resolving Pack v17+ static mesh
     /// instances from `statics.obstm` when present, or decoding v13–v16 cells directly).
     pub fn load_scene_entry(&self, entry: &PackedCellEntry) -> Result<Scene> {
-        let cell_path = self
-            .pack_dir
-            .join("cells")
-            .join(format!("{}.obcell", entry.key));
+        let cell_path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
         read_scene_file_with_statics(&cell_path, self.statics.as_ref())
+    }
+
+    /// Load a pre-baked `Scene` while filtering v17+ `StaticMeshInstance` entries through `is_enabled`.
+    pub fn load_scene_entry_filtered<F: Fn(u32) -> bool>(
+        &self,
+        entry: &PackedCellEntry,
+        is_enabled: F,
+    ) -> Result<Scene> {
+        let cell_path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
+        read_scene_file_with_statics_filtered(&cell_path, self.statics.as_ref(), is_enabled)
     }
 
     /// Inspect schema version & static mesh instance records of a packed cell without decoding geometry.
     pub fn inspect_scene_instances(&self, entry: &PackedCellEntry) -> Result<SceneInstanceInspection> {
-        let cell_path = self
-            .pack_dir
-            .join("cells")
-            .join(format!("{}.obcell", entry.key));
+        let cell_path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
         let bytes = std::fs::read(&cell_path)?;
         inspect_scene_instances(&bytes)
     }
@@ -450,5 +522,114 @@ impl PackedDataset {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use openbryo_formats::esm::EsmIndex;
+
+    use crate::manifest::PackManifest;
+    use crate::obidx::write_esm_index_file;
+    use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
+
+    #[test]
+    fn try_open_discovers_split_mount_gizla_layout() {
+        let tmp = std::env::temp_dir().join(format!(
+            "openbryo-runtime-split-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let core_pack = tmp.join("core").join(PACK_DIR_NAME);
+        let cells_pack = tmp.join("cells-1").join(PACK_DIR_NAME).join("cells");
+        let music_dir = tmp.join("music").join("Music");
+        fs::create_dir_all(&core_pack).unwrap();
+        fs::create_dir_all(&cells_pack).unwrap();
+        fs::create_dir_all(&music_dir).unwrap();
+
+        let manifest = PackManifest {
+            version: PACK_SCHEMA_VERSION,
+            source_plugin: "Test.esm".into(),
+            mode: "standalone".into(),
+            max_tex: 512,
+            tex_format: "etc2".into(),
+            lod_ratio: 0.65,
+            radius: 1,
+            index_bytes: 0,
+            textures_bytes: 0,
+            meshes_bytes: 0,
+            statics_bytes: 0,
+            anims_bytes: 0,
+            voices_bytes: 0,
+            lips_bytes: 0,
+            lod_bytes: 0,
+            intro_video_bytes: 0,
+            texture_count: 0,
+            mesh_count: 0,
+            static_mesh_count: 0,
+            static_instance_count: 0,
+            anim_count: 0,
+            voice_count: 0,
+            lip_count: 0,
+            lod_tile_count: 0,
+            radio_count: 0,
+            loading_screen_count: 0,
+            frontend_music_count: 0,
+            music_count: 0,
+            raw_input_bytes: 0,
+            packed_output_bytes: 0,
+            worlds: Vec::new(),
+            cells: Vec::new(),
+        };
+        manifest.write_to_file(core_pack.join("pack.json")).unwrap();
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        write_esm_index_file(&esm, core_pack.join("index.obidx")).unwrap();
+        let dummy_cell = cells_pack.join("tile_demo.obcell");
+        fs::write(&dummy_cell, b"dummy").unwrap();
+        fs::write(music_dir.join("theme.mp3"), b"mp3").unwrap();
+
+        let ds = PackedDataset::try_open(&tmp)
+            .expect("try_open")
+            .expect("detected split pack");
+        assert_eq!(ds.manifest().version, PACK_SCHEMA_VERSION);
+        assert_eq!(ds.resolve_pack_file("cells/tile_demo.obcell"), dummy_cell);
+        assert!(ds.resolve_data_path("Music/theme.mp3").is_some());
+        let loaded = ds.load_esm_index().expect("load split obidx");
+        assert!(loaded.base_objects.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

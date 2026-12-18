@@ -1,6 +1,6 @@
 //! Streaming/indexed Bethesda ESM/ESP parser (Fallout 3 / Fallout: New Vegas).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -11,8 +11,20 @@ use flate2::read::ZlibDecoder;
 use crate::{normalize_vfs_path, FormatError, Result};
 
 pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
-const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
+pub const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
 const REC_FLAG_COMPRESSED: u32 = 0x0004_0000;
+
+/// `NPC_` / `CREA` `ACBS[0..4]` bitflags (Fallout 3 / Fallout: New Vegas).
+pub const ACBS_FLAG_FEMALE: u32 = 0x0000_0001;
+pub const ACBS_FLAG_ESSENTIAL: u32 = 0x0000_0002;
+pub const ACBS_FLAG_RESPAWN: u32 = 0x0000_0008;
+
+/// `CONT` `DATA[0]` bitflags (`0x02` = Respawns on cell reset).
+pub const CONT_FLAG_RESPAWN: u8 = 0x02;
+
+/// `REFR`/`ACHR`/`ACRE` `XESP` enable-parent flags.
+pub const XESP_FLAG_OPPOSITE: u8 = 0x01;
+pub const XESP_FLAG_POP_IN: u8 = 0x02;
 
 /// Base record types that can carry a `MODL` mesh (and optional `MODS` alternate textures).
 const BASE_OBJECT_TYPES: &[[u8; 4]] = &[
@@ -297,6 +309,8 @@ pub struct NpcRecord {
     pub edid: String,
     pub full_name: String,
     pub is_female: bool,
+    /// Raw `ACBS[0..4]` bitflags (`0x01` Female, `0x02` Essential, `0x08` Respawn).
+    pub acbs_flags: u32,
     pub level: i16,
     pub base_health: i32,
     pub aggression: u8,
@@ -326,6 +340,16 @@ impl NpcRecord {
     pub fn is_merchant(&self) -> bool {
         (self.services & AIDT_SERVICE_BARTER_MASK) != 0
     }
+
+    /// True when `ACBS` bit `0x08` (`Respawn`) is set (generic non-unique respawning NPCs).
+    pub fn respawns(&self) -> bool {
+        (self.acbs_flags & ACBS_FLAG_RESPAWN) != 0
+    }
+
+    /// True when `ACBS` bit `0x02` (`Essential`) is set.
+    pub fn is_essential(&self) -> bool {
+        (self.acbs_flags & ACBS_FLAG_ESSENTIAL) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +362,8 @@ pub struct CreaRecord {
     pub voice_type_id: Option<u32>,
     pub template_id: Option<u32>,
     pub base_scale: f32,
+    /// Raw `ACBS[0..4]` bitflags (`0x02` Essential, `0x08` Respawn).
+    pub acbs_flags: u32,
     pub level: i16,
     pub health: u16,
     pub attack_damage: i16,
@@ -353,6 +379,18 @@ pub struct CreaRecord {
     pub combat_style_id: Option<u32>,
     /// `PNAM` attached `BPTD` Body Part Data FormID.
     pub body_part_data_id: Option<u32>,
+}
+
+impl CreaRecord {
+    /// True when `ACBS` bit `0x08` (`Respawn`) is set.
+    pub fn respawns(&self) -> bool {
+        (self.acbs_flags & ACBS_FLAG_RESPAWN) != 0
+    }
+
+    /// True when `ACBS` bit `0x02` (`Essential`) is set.
+    pub fn is_essential(&self) -> bool {
+        (self.acbs_flags & ACBS_FLAG_ESSENTIAL) != 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -987,6 +1025,15 @@ pub struct ContRecord {
     pub model: Option<String>,
     pub items: Vec<(u32, i32)>,
     pub open_sound_id: Option<u32>,
+    /// `DATA[0]` container flags (`0x02` = Respawns on cell reset).
+    pub flags: u8,
+}
+
+impl ContRecord {
+    /// True when `DATA` bit `0x02` (`Respawns`) is set.
+    pub fn respawns(&self) -> bool {
+        (self.flags & CONT_FLAG_RESPAWN) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1583,6 +1630,7 @@ pub struct ConditionContext {
     pub dead_actors: std::collections::HashSet<u32>,
     pub dead_base_counts: HashMap<u32, u32>,
     pub disabled_refs: std::collections::HashSet<u32>,
+    pub enabled_refs: std::collections::HashSet<u32>,
     pub talking_refs: std::collections::HashSet<u32>,
     pub globals: HashMap<u32, f32>,
     pub actor_values: HashMap<u32, f32>,
@@ -1738,6 +1786,23 @@ pub fn fnv_voice_rel_path(
 /// Evaluate a single `CTDA` condition. Returns `Some(bool)` for supported functions,
 /// or `None` for unknown/untracked engine functions so callers can decide strict vs lenient handling.
 pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> {
+    eval_condition_inner(cond, ctx, None)
+}
+
+/// Evaluate a single `CTDA` condition with full `EsmIndex` `XESP` enable-parent resolution.
+pub fn eval_condition_with_esm(
+    cond: &Condition,
+    ctx: &ConditionContext,
+    esm: &EsmIndex,
+) -> Option<bool> {
+    eval_condition_inner(cond, ctx, Some(esm))
+}
+
+fn eval_condition_inner(
+    cond: &Condition,
+    ctx: &ConditionContext,
+    esm: Option<&EsmIndex>,
+) -> Option<bool> {
     let val = match cond.func_id {
         CTDA_GET_DISTANCE => ctx.distance_to_player.unwrap_or(200.0),
         CTDA_GET_IS_ID => {
@@ -1825,7 +1890,12 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
             } else {
                 ctx.speaker_ref_id
             };
-            if ctx.disabled_refs.contains(&target) {
+            let disabled = if let Some(idx) = esm {
+                !idx.is_ref_enabled_with_overrides(target, &ctx.enabled_refs, &ctx.disabled_refs)
+            } else {
+                ctx.disabled_refs.contains(&target) && !ctx.enabled_refs.contains(&target)
+            };
+            if disabled {
                 1.0
             } else {
                 0.0
@@ -1982,12 +2052,31 @@ pub fn eval_conditions(
     ctx: &ConditionContext,
     unknown_default: bool,
 ) -> bool {
+    eval_conditions_inner(conditions, ctx, unknown_default, None)
+}
+
+/// Evaluate a full `CTDA` condition list respecting OR-chaining and `EsmIndex` `XESP` chains.
+pub fn eval_conditions_with_esm(
+    conditions: &[Condition],
+    ctx: &ConditionContext,
+    unknown_default: bool,
+    esm: &EsmIndex,
+) -> bool {
+    eval_conditions_inner(conditions, ctx, unknown_default, Some(esm))
+}
+
+fn eval_conditions_inner(
+    conditions: &[Condition],
+    ctx: &ConditionContext,
+    unknown_default: bool,
+    esm: Option<&EsmIndex>,
+) -> bool {
     let mut i = 0usize;
     while i < conditions.len() {
         let mut group_ok = false;
         loop {
             let c = &conditions[i];
-            let res = eval_condition(c, ctx).unwrap_or(unknown_default);
+            let res = eval_condition_inner(c, ctx, esm).unwrap_or(unknown_default);
             group_ok |= res;
             let chained_or = c.is_or();
             i += 1;
@@ -2490,11 +2579,25 @@ pub struct PlacedRef {
     pub is_patrol_point: bool,
     /// `INAM` Patrol idle animation FormID (when present on a patrol marker).
     pub patrol_idle_id: Option<u32>,
-    /// `XESP` Enable parent FormID + flags (`bit 0 = Set Enable State to Opposite of Parent`).
+    /// `XESP` Enable parent FormID + flags (`bit 0 = Set Enable State to Opposite of Parent`, `bit 1 = PopIn`).
     pub enable_parent_id: Option<u32>,
     pub enable_parent_flags: u8,
+    /// Record header flag `0x0000_0800` (`InitiallyDisabled`).
+    pub initially_disabled: bool,
     /// `XPRM` Primitive trigger volume bounds (`1=Box, 2=Sphere, 3=PortalBox`).
     pub primitive: Option<PrimitiveBounds>,
+}
+
+impl PlacedRef {
+    #[inline]
+    pub fn xesp_opposite(&self) -> bool {
+        (self.enable_parent_flags & XESP_FLAG_OPPOSITE) != 0
+    }
+
+    #[inline]
+    pub fn xesp_pop_in(&self) -> bool {
+        (self.enable_parent_flags & XESP_FLAG_POP_IN) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2509,6 +2612,31 @@ pub struct PlacedActor {
     pub linked_ref_id: Option<u32>,
     pub patrol_idle_secs: Option<f32>,
     pub enable_parent_id: Option<u32>,
+    pub enable_parent_flags: u8,
+    pub initially_disabled: bool,
+}
+
+impl PlacedActor {
+    #[inline]
+    pub fn xesp_opposite(&self) -> bool {
+        (self.enable_parent_flags & XESP_FLAG_OPPOSITE) != 0
+    }
+
+    #[inline]
+    pub fn xesp_pop_in(&self) -> bool {
+        (self.enable_parent_flags & XESP_FLAG_POP_IN) != 0
+    }
+}
+
+/// Summary statistics for `XESP` enable-parent graph analysis (`EsmIndex::analyze_xesp_chains`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XespAuditStats {
+    pub total_links: usize,
+    pub opposite_links: usize,
+    pub initially_disabled_count: usize,
+    pub max_depth: usize,
+    pub cycle_count: usize,
+    pub sample_cycles: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2618,6 +2746,10 @@ pub struct EsmIndex {
     pub persistent_positions: HashMap<u32, [f32; 3]>,
     /// Route A Phase 4: All persistent Worldspace Map Marker `REFR`s (`XMRK` + `FULL`/`FNAM`/`TNAM`).
     pub map_markers: Vec<MapMarkerRecord>,
+    /// Engine Phase B3: `REFR`/`ACHR`/`ACRE` `XESP` enable-parent links (`child -> (parent, opposite)`).
+    pub enable_parents: HashMap<u32, (u32, bool)>,
+    /// Engine Phase B3: `REFR`/`ACHR`/`ACRE` FormIDs flagged `0x0000_0800` (`InitiallyDisabled`).
+    pub initially_disabled_refs: HashSet<u32>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -2765,6 +2897,7 @@ impl EsmIndex {
         let mut persistent_actors = HashMap::new();
         let mut persistent_positions = HashMap::new();
         let mut map_markers = Vec::new();
+        let mut enable_idx = RefEnableIndex::default();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -2956,6 +3089,7 @@ impl EsmIndex {
                         &mut persistent_actors,
                         &mut persistent_positions,
                         &mut map_markers,
+                        &mut enable_idx,
                     )?;
                 } else if &label == b"WRLD" {
                     index_wrld_group(
@@ -2968,6 +3102,7 @@ impl EsmIndex {
                         &mut persistent_actors,
                         &mut persistent_positions,
                         &mut map_markers,
+                        &mut enable_idx,
                     )?;
                 }
                 pos = group_end;
@@ -3102,6 +3237,8 @@ impl EsmIndex {
             persistent_actors,
             persistent_positions,
             map_markers,
+            enable_parents: enable_idx.enable_parents,
+            initially_disabled_refs: enable_idx.initially_disabled,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -3224,6 +3361,8 @@ impl EsmIndex {
             persistent_actors: HashMap::new(),
             persistent_positions: HashMap::new(),
             map_markers: Vec::new(),
+            enable_parents: HashMap::new(),
+            initially_disabled_refs: HashSet::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -3586,6 +3725,142 @@ impl EsmIndex {
     pub fn with_map_markers(mut self, map_markers: Vec<MapMarkerRecord>) -> Self {
         self.map_markers = map_markers;
         self
+    }
+
+    pub fn with_enable_parents(mut self, enable_parents: HashMap<u32, (u32, bool)>) -> Self {
+        self.enable_parents = enable_parents;
+        self
+    }
+
+    pub fn with_initially_disabled_refs(mut self, initially_disabled_refs: HashSet<u32>) -> Self {
+        self.initially_disabled_refs = initially_disabled_refs;
+        self
+    }
+
+    /// Resolve whether `ref_id` is enabled by walking up its `XESP` enable-parent chain
+    /// (cycle-safe, max depth 16). Children with an `XESP` parent are strictly governed by their
+    /// root parent (`parent_enabled ^ opposite`); explicit overrides apply to the root reference.
+    pub fn is_ref_enabled_with_overrides(
+        &self,
+        ref_id: u32,
+        enabled_refs: &HashSet<u32>,
+        disabled_refs: &HashSet<u32>,
+    ) -> bool {
+        if ref_id == 0 {
+            return true;
+        }
+        const MAX_DEPTH: usize = 16;
+        let mut visited = [0u32; MAX_DEPTH + 1];
+        let mut visited_len = 0usize;
+        let mut cur = ref_id;
+        let mut flip = false;
+        for _ in 0..MAX_DEPTH {
+            if visited[..visited_len].contains(&cur) {
+                return !flip;
+            }
+            visited[visited_len] = cur;
+            visited_len += 1;
+            if let Some(&(parent_id, opposite)) = self.enable_parents.get(&cur) {
+                if parent_id == 0 || parent_id == cur {
+                    break;
+                }
+                flip ^= opposite;
+                cur = parent_id;
+            } else {
+                break;
+            }
+        }
+        let root_enabled = if enabled_refs.contains(&cur) {
+            true
+        } else if disabled_refs.contains(&cur) {
+            false
+        } else {
+            !self.initially_disabled_refs.contains(&cur)
+        };
+        root_enabled ^ flip
+    }
+
+    /// Resolve whether `ref_id` is enabled at fresh-game startup (no runtime overrides).
+    pub fn is_ref_initially_enabled(&self, ref_id: u32) -> bool {
+        if ref_id == 0 {
+            return true;
+        }
+        const MAX_DEPTH: usize = 16;
+        let mut visited = [0u32; MAX_DEPTH + 1];
+        let mut visited_len = 0usize;
+        let mut cur = ref_id;
+        let mut flip = false;
+        for _ in 0..MAX_DEPTH {
+            if visited[..visited_len].contains(&cur) {
+                return !flip;
+            }
+            visited[visited_len] = cur;
+            visited_len += 1;
+            if let Some(&(parent_id, opposite)) = self.enable_parents.get(&cur) {
+                if parent_id == 0 || parent_id == cur {
+                    break;
+                }
+                flip ^= opposite;
+                cur = parent_id;
+            } else {
+                break;
+            }
+        }
+        (!self.initially_disabled_refs.contains(&cur)) ^ flip
+    }
+
+    /// Analyze the full `XESP` enable-parent graph (counts, max chain depth, and cycle detection).
+    pub fn analyze_xesp_chains(&self) -> XespAuditStats {
+        let mut stats = XespAuditStats {
+            total_links: self.enable_parents.len(),
+            opposite_links: self.enable_parents.values().filter(|&&(_, opp)| opp).count(),
+            initially_disabled_count: self.initially_disabled_refs.len(),
+            ..XespAuditStats::default()
+        };
+        let mut reported_cycle_nodes: HashSet<u32> = HashSet::new();
+        let mut path: Vec<u32> = Vec::with_capacity(16);
+        let mut keys: Vec<u32> = self.enable_parents.keys().copied().collect();
+        keys.sort_unstable();
+        for start in keys {
+            path.clear();
+            let mut cur = start;
+            let mut depth = 0usize;
+            while let Some(&(parent, _)) = self.enable_parents.get(&cur) {
+                if parent == 0 {
+                    break;
+                }
+                if parent == cur {
+                    if reported_cycle_nodes.insert(cur) {
+                        stats.cycle_count += 1;
+                        if stats.sample_cycles.len() < 16 {
+                            stats.sample_cycles.push(cur);
+                        }
+                    }
+                    break;
+                }
+                if let Some(cycle_start) = path.iter().position(|&x| x == cur) {
+                    if let Some(&min_id) = path[cycle_start..].iter().min() {
+                        if reported_cycle_nodes.insert(min_id) {
+                            stats.cycle_count += 1;
+                            if stats.sample_cycles.len() < 16 {
+                                stats.sample_cycles.push(min_id);
+                            }
+                        }
+                    }
+                    break;
+                }
+                path.push(cur);
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+                cur = parent;
+            }
+            if depth > stats.max_depth {
+                stats.max_depth = depth;
+            }
+        }
+        stats
     }
 
     /// Return all parsed `MapMarkerRecord`s belonging to `world_edid` (case-insensitive).
@@ -5607,6 +5882,7 @@ fn merge_container_record(
     let mut model = None;
     let mut items = Vec::new();
     let mut open_sound_id = None;
+    let mut cont_flags: Option<u8> = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
@@ -5628,6 +5904,9 @@ fn merge_container_record(
             b"SNAM" if sub_data.len() >= 4 && open_sound_id.is_none() => {
                 open_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
             }
+            b"DATA" if !sub_data.is_empty() => {
+                cont_flags = Some(sub_data[0]);
+            }
             _ => {}
         }
     }
@@ -5648,6 +5927,9 @@ fn merge_container_record(
         if let Some(s) = open_sound_id {
             existing.open_sound_id = Some(s);
         }
+        if let Some(f) = cont_flags {
+            existing.flags = f;
+        }
     } else {
         out.insert(
             form_id,
@@ -5658,6 +5940,7 @@ fn merge_container_record(
                 model,
                 items,
                 open_sound_id,
+                flags: cont_flags.unwrap_or(0),
             },
         );
     }
@@ -5759,7 +6042,7 @@ fn apply_npcs_plugin(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut full_name = String::new();
-        let mut acbs: Option<(bool, Option<i16>)> = None;
+        let mut acbs: Option<(u32, Option<i16>)> = None;
         let mut base_health = None;
         let mut aidt: Option<(u8, Option<u32>)> = None;
         let mut race_id = None;
@@ -5784,13 +6067,13 @@ fn apply_npcs_plugin(
                     script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
                 }
                 b"ACBS" if sub_data.len() >= 4 => {
-                    let is_fem = (u32_le(&sub_data[0..4]) & 0x0001) != 0;
+                    let acbs_flags = u32_le(&sub_data[0..4]);
                     let lvl = if sub_data.len() >= 10 {
                         Some(i16::from_le_bytes([sub_data[8], sub_data[9]]))
                     } else {
                         None
                     };
-                    acbs = Some((is_fem, lvl));
+                    acbs = Some((acbs_flags, lvl));
                 }
                 b"DATA" if sub_data.len() >= 4 => {
                     let h = i32_le(&sub_data[0..4]);
@@ -5868,8 +6151,9 @@ fn apply_npcs_plugin(
             if !full_name.is_empty() {
                 existing.full_name = full_name;
             }
-            if let Some((is_fem, lvl)) = acbs {
-                existing.is_female = is_fem;
+            if let Some((aflags, lvl)) = acbs {
+                existing.acbs_flags = aflags;
+                existing.is_female = (aflags & ACBS_FLAG_FEMALE) != 0;
                 if let Some(l) = lvl {
                     existing.level = l;
                 }
@@ -5921,9 +6205,10 @@ fn apply_npcs_plugin(
                 existing.script_id = Some(s);
             }
         } else {
-            let (is_female, level) = acbs
+            let (acbs_flags, level) = acbs
                 .map(|(f, l)| (f, l.unwrap_or(1)))
-                .unwrap_or((false, 1));
+                .unwrap_or((0, 1));
+            let is_female = (acbs_flags & ACBS_FLAG_FEMALE) != 0;
             let (aggression, services) = aidt.map(|(a, s)| (a, s.unwrap_or(0))).unwrap_or((0, 0));
             out.insert(
                 form_id,
@@ -5932,6 +6217,7 @@ fn apply_npcs_plugin(
                     edid,
                     full_name,
                     is_female,
+                    acbs_flags,
                     level,
                     base_health: base_health.unwrap_or(50),
                     aggression,
@@ -5982,6 +6268,7 @@ fn apply_creatures_plugin(
         let mut voice_type_id = None;
         let mut template_id = None;
         let mut base_scale = None;
+        let mut acbs_flags: Option<u32> = None;
         let mut level = None;
         let mut data_stats: Option<(u16, i16)> = None;
         let mut aggression = None;
@@ -6022,8 +6309,11 @@ fn apply_creatures_plugin(
                         base_scale = Some(sc);
                     }
                 }
-                b"ACBS" if sub_data.len() >= 10 => {
-                    level = Some(i16::from_le_bytes([sub_data[8], sub_data[9]]));
+                b"ACBS" if sub_data.len() >= 4 => {
+                    acbs_flags = Some(u32_le(&sub_data[0..4]));
+                    if sub_data.len() >= 10 {
+                        level = Some(i16::from_le_bytes([sub_data[8], sub_data[9]]));
+                    }
                 }
                 b"DATA" if sub_data.len() >= 10 => {
                     data_stats = Some((
@@ -6074,6 +6364,9 @@ fn apply_creatures_plugin(
             if let Some(sc) = base_scale {
                 existing.base_scale = sc;
             }
+            if let Some(af) = acbs_flags {
+                existing.acbs_flags = af;
+            }
             if let Some(lvl) = level {
                 existing.level = lvl;
             }
@@ -6109,6 +6402,7 @@ fn apply_creatures_plugin(
                     voice_type_id,
                     template_id,
                     base_scale: base_scale.unwrap_or(1.0),
+                    acbs_flags: acbs_flags.unwrap_or(0),
                     level: level.unwrap_or(1),
                     health,
                     attack_damage,
@@ -7665,6 +7959,43 @@ impl BufferedCursor {
         self.pos += len;
         Ok(buf)
     }
+
+    fn read_into_at(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        self.seek_to(offset)?;
+        buf.resize(len, 0);
+        self.reader.read_exact(buf)?;
+        self.pos += len as u64;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RefEnableIndex {
+    enable_parents: HashMap<u32, (u32, bool)>,
+    initially_disabled: HashSet<u32>,
+    scratch: Vec<u8>,
+}
+
+/// Fast subrecord scanner extracting `(parent_ref_id, opposite)` from an `XESP` subrecord if present.
+fn find_xesp_in_record(flags: u32, raw: &[u8]) -> Option<(u32, bool)> {
+    let scan = |body: &[u8]| -> Option<(u32, bool)> {
+        for (sig, data) in SubrecordIter::new(body) {
+            if &sig == b"XESP" && data.len() >= 4 {
+                let parent = u32_le(&data[0..4]);
+                if parent != 0 {
+                    let opposite = data.len() >= 5 && (data[4] & XESP_FLAG_OPPOSITE) != 0;
+                    return Some((parent, opposite));
+                }
+            }
+        }
+        None
+    };
+    if (flags & REC_FLAG_COMPRESSED) != 0 {
+        let body = maybe_decompress(flags, raw).ok()?;
+        scan(&body)
+    } else {
+        scan(raw)
+    }
 }
 
 pub fn ensure_sound_prefix(raw: &str) -> String {
@@ -7718,6 +8049,7 @@ fn index_cell_group(
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
+    enable_idx: &mut RefEnableIndex,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     let mut last_cell_was_persistent = false;
@@ -7749,6 +8081,7 @@ fn index_cell_group(
                         persistent_actors,
                         persistent_positions,
                         map_markers,
+                        enable_idx,
                     )?;
                 }
                 6 => {
@@ -7773,6 +8106,7 @@ fn index_cell_group(
                                 persistent_actors,
                                 persistent_positions,
                                 map_markers,
+                                enable_idx,
                             )?;
                         }
                     } else if !out_cells.is_empty() {
@@ -7793,9 +8127,11 @@ fn index_cell_group(
                                 persistent_actors,
                                 persistent_positions,
                                 map_markers,
+                                enable_idx,
                             )?;
                         } else {
-                            out_cells[cell_idx].ref_count = count_refs_in_child_grup(reader, span)?;
+                            out_cells[cell_idx].ref_count =
+                                count_refs_in_child_grup(reader, span, enable_idx)?;
                         }
                     }
                     last_cell_was_persistent = false;
@@ -7828,9 +8164,13 @@ fn index_cell_group(
     Ok(())
 }
 
-/// Count non-deleted `REFR`/`ACHR`/`ACRE` records inside a cell child `GRUP` by scanning
-/// 24-byte record headers sequentially (no record payloads read).
-fn count_refs_in_child_grup(reader: &mut BufferedCursor, span: ByteSpan) -> Result<u32> {
+/// Count non-deleted `REFR`/`ACHR`/`ACRE` records inside a cell child `GRUP` and collect their
+/// `InitiallyDisabled` flags and `XESP` enable-parent links (skipping `LAND`/`NAVM` payloads).
+fn count_refs_in_child_grup(
+    reader: &mut BufferedCursor,
+    span: ByteSpan,
+    enable_idx: &mut RefEnableIndex,
+) -> Result<u32> {
     let mut pos = span.offset;
     let end = span.offset + span.len;
     let mut hdr = [0u8; 24];
@@ -7849,18 +8189,33 @@ fn count_refs_in_child_grup(reader: &mut BufferedCursor, span: ByteSpan) -> Resu
                     offset: pos + 24,
                     len: size - 24,
                 },
+                enable_idx,
             )?);
             pos += size;
         } else {
             let flags = u32_le(&hdr[8..12]);
+            let form_id = u32_le(&hdr[12..16]);
+            let rec_end = pos + 24 + size;
+            if rec_end > end {
+                break;
+            }
             if (&sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE")
                 && (flags & REC_FLAG_DELETED) == 0
             {
                 count = count.saturating_add(1);
-            }
-            let rec_end = pos + 24 + size;
-            if rec_end > end {
-                break;
+                if (flags & REC_FLAG_INITIALLY_DISABLED) != 0 {
+                    enable_idx.initially_disabled.insert(form_id);
+                }
+                // `XESP` needs at least 6-byte header + 4-byte FormID; cap single-ref scan at 1 MiB.
+                if (10..=1_048_576).contains(&size)
+                    && reader
+                        .read_into_at(pos + 24, size as usize, &mut enable_idx.scratch)
+                        .is_ok()
+                {
+                    if let Some(link) = find_xesp_in_record(flags, &enable_idx.scratch) {
+                        enable_idx.enable_parents.insert(form_id, link);
+                    }
+                }
             }
             pos = rec_end;
         }
@@ -7884,6 +8239,7 @@ fn index_persistent_refrs_in_child_grup(
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
+    enable_idx: &mut RefEnableIndex,
 ) -> Result<u32> {
     let mut pos = span.offset;
     let end = span.offset + span.len;
@@ -7911,6 +8267,7 @@ fn index_persistent_refrs_in_child_grup(
                     persistent_actors,
                     persistent_positions,
                     map_markers,
+                    enable_idx,
                 ));
             } else {
                 total_refs = total_refs.saturating_add(count_refs_in_child_grup(
@@ -7919,6 +8276,7 @@ fn index_persistent_refrs_in_child_grup(
                         offset: pos + 24,
                         len: size - 24,
                     },
+                    enable_idx,
                 )?);
             }
             pos += size;
@@ -7953,6 +8311,7 @@ fn index_refr_headers_buf(
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
+    enable_idx: &mut RefEnableIndex,
 ) -> u32 {
     let mut pos = 0usize;
     let mut count = 0u32;
@@ -7974,6 +8333,7 @@ fn index_refr_headers_buf(
                 persistent_actors,
                 persistent_positions,
                 map_markers,
+                enable_idx,
             ));
             pos += size;
             continue;
@@ -7988,6 +8348,9 @@ fn index_refr_headers_buf(
         {
             count = count.saturating_add(1);
             door_owners.insert(form_id, owner);
+            if (flags & REC_FLAG_INITIALLY_DISABLED) != 0 {
+                enable_idx.initially_disabled.insert(form_id);
+            }
             let is_actor = &sig == b"ACHR" || &sig == b"ACRE";
             let is_creature = &sig == b"ACRE";
             let raw = &buf[pos + 24..pos + 24 + size];
@@ -8006,6 +8369,14 @@ fn index_refr_headers_buf(
                         b"EDID" => edid = read_cstr(sub_data),
                         b"NAME" if sub_data.len() >= 4 => {
                             base_id = u32_le(&sub_data[0..4]);
+                        }
+                        b"XESP" if sub_data.len() >= 4 => {
+                            let parent = u32_le(&sub_data[0..4]);
+                            if parent != 0 {
+                                let opposite =
+                                    sub_data.len() >= 5 && (sub_data[4] & XESP_FLAG_OPPOSITE) != 0;
+                                enable_idx.enable_parents.insert(form_id, (parent, opposite));
+                            }
                         }
                         b"XMRK" if !is_actor => is_map_marker = true,
                         b"FULL" if !is_actor => marker_name = read_cstr(sub_data),
@@ -8135,6 +8506,7 @@ fn index_wrld_group(
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
+    enable_idx: &mut RefEnableIndex,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     while pos + 24 <= end {
@@ -8169,6 +8541,7 @@ fn index_wrld_group(
                         persistent_actors,
                         persistent_positions,
                         map_markers,
+                        enable_idx,
                     )?;
                     for (idx, cell) in world.cells.iter().enumerate() {
                         if let Some(g) = cell.grid {
@@ -8588,6 +8961,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut edid = String::new();
         let mut full_name = String::new();
         let mut is_female = false;
+        let mut acbs_flags = 0u32;
         let mut level = 1i16;
         let mut base_health = 50i32;
         let mut aggression = 0u8;
@@ -8624,7 +8998,8 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                     }
                 }
                 b"ACBS" if sub_data.len() >= 4 => {
-                    is_female = (u32_le(&sub_data[0..4]) & 0x0001) != 0;
+                    acbs_flags = u32_le(&sub_data[0..4]);
+                    is_female = (acbs_flags & ACBS_FLAG_FEMALE) != 0;
                     if sub_data.len() >= 10 {
                         level = i16::from_le_bytes([sub_data[8], sub_data[9]]);
                     }
@@ -8721,6 +9096,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 edid,
                 full_name,
                 is_female,
+                acbs_flags,
                 level,
                 base_health,
                 aggression,
@@ -8758,6 +9134,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut voice_type_id = None;
         let mut template_id = None;
         let mut base_scale = 1.0f32;
+        let mut acbs_flags = 0u32;
         let mut level = 1i16;
         let mut health = 0u16;
         let mut attack_damage = 0i16;
@@ -8822,8 +9199,11 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         base_scale = sc;
                     }
                 }
-                b"ACBS" if sub_data.len() >= 10 => {
-                    level = i16::from_le_bytes([sub_data[8], sub_data[9]]);
+                b"ACBS" if sub_data.len() >= 4 => {
+                    acbs_flags = u32_le(&sub_data[0..4]);
+                    if sub_data.len() >= 10 {
+                        level = i16::from_le_bytes([sub_data[8], sub_data[9]]);
+                    }
                 }
                 b"DATA" if sub_data.len() >= 10 => {
                     health = u16::from_le_bytes([sub_data[4], sub_data[5]]);
@@ -8866,6 +9246,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 voice_type_id,
                 template_id,
                 base_scale,
+                acbs_flags,
                 level,
                 health,
                 attack_damage,
@@ -10800,6 +11181,7 @@ fn parse_containers_buf(buf: &[u8], out: &mut HashMap<u32, ContRecord>) -> Resul
         let mut model = None;
         let mut items = Vec::new();
         let mut open_sound_id = None;
+        let mut cont_flags = 0u8;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -10824,6 +11206,9 @@ fn parse_containers_buf(buf: &[u8], out: &mut HashMap<u32, ContRecord>) -> Resul
                         open_sound_id = Some(id);
                     }
                 }
+                b"DATA" if !sub_data.is_empty() => {
+                    cont_flags = sub_data[0];
+                }
                 _ => {}
             }
         }
@@ -10836,6 +11221,7 @@ fn parse_containers_buf(buf: &[u8], out: &mut HashMap<u32, ContRecord>) -> Resul
                 model,
                 items,
                 open_sound_id,
+                flags: cont_flags,
             },
         );
         Ok(())
@@ -12512,10 +12898,11 @@ fn parse_cell_children_buf(
             match &sig {
                 b"REFR" => {
                     let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(refr) = parse_refr(form_id, &body) {
-                        // Skip initially-disabled static clutter, but preserve initially-disabled
-                        // `XPRM` trigger volumes (e.g. `GSJoeCobbTriggerRef`) for the ScriptDirector!
-                        if init_disabled && refr.primitive.is_none() {
+                    if let Some(refr) = parse_refr(form_id, init_disabled, &body) {
+                        // Skip initially-disabled static clutter that has no primitive trigger
+                        // and no XESP enable parent. Preserve XPRM trigger volumes and XESP-linked
+                        // references (which callers filter via `is_ref_enabled`).
+                        if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none() {
                             pos += 24 + size;
                             continue;
                         }
@@ -12535,7 +12922,7 @@ fn parse_cell_children_buf(
                 }
                 b"ACHR" | b"ACRE" => {
                     let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(actor) = parse_actor_ref(form_id, &sig == b"ACRE", &body) {
+                    if let Some(actor) = parse_actor_ref(form_id, &sig == b"ACRE", init_disabled, &body) {
                         // Preserve named interior actors enabled post-clinic (TrudyRef & GSJoeCobbRef
                         // in GSProspectorSaloonInterior) while keeping anonymous initially-disabled
                         // post-takeover spawns hidden.
@@ -12575,7 +12962,7 @@ fn parse_cell_children_buf(
     Ok(())
 }
 
-fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
+fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<PlacedRef> {
     let mut edid = String::new();
     let mut base_id = None;
     let mut pos_rot = None;
@@ -12663,11 +13050,11 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
                     patrol_idle_id = Some(id);
                 }
             }
-            b"XESP" if data.len() >= 5 => {
+            b"XESP" if data.len() >= 4 => {
                 let id = u32_le(&data[0..4]);
                 if id != 0 {
                     enable_parent_id = Some(id);
-                    enable_parent_flags = data[4];
+                    enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
                 }
             }
             b"XPRM" if data.len() >= 32 => {
@@ -12735,11 +13122,17 @@ fn parse_refr(form_id: u32, body: &[u8]) -> Option<PlacedRef> {
         patrol_idle_id,
         enable_parent_id,
         enable_parent_flags,
+        initially_disabled,
         primitive,
     })
 }
 
-fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<PlacedActor> {
+fn parse_actor_ref(
+    form_id: u32,
+    is_creature: bool,
+    initially_disabled: bool,
+    body: &[u8],
+) -> Option<PlacedActor> {
     let mut edid = String::new();
     let mut base_id = None;
     let mut pos_rot = None;
@@ -12747,6 +13140,7 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
     let mut linked_ref_id = None;
     let mut patrol_idle_secs = None;
     let mut enable_parent_id = None;
+    let mut enable_parent_flags = 0u8;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -12788,6 +13182,7 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
                 let id = u32_le(&data[0..4]);
                 if id != 0 {
                     enable_parent_id = Some(id);
+                    enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
                 }
             }
             _ => {}
@@ -12807,6 +13202,8 @@ fn parse_actor_ref(form_id: u32, is_creature: bool, body: &[u8]) -> Option<Place
         linked_ref_id,
         patrol_idle_secs,
         enable_parent_id,
+        enable_parent_flags,
+        initially_disabled,
     })
 }
 
@@ -16061,5 +16458,96 @@ mod tests {
             assert!(!fnv.find_world("TestMap01").unwrap().is_playable_worldspace());
             assert!(!fnv.find_world("WastelandNVmini").unwrap().is_playable_worldspace());
         }
+    }
+
+    #[test]
+    fn xesp_chain_resolution_cycles_and_respawn_flags() {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        // Chain: root(1) [disabled] <- mid(2, opposite=true) <- leaf(3, opposite=false)
+        esm.initially_disabled_refs.insert(1);
+        esm.enable_parents.insert(2, (1, true));
+        esm.enable_parents.insert(3, (2, false));
+        // Cycle: 10 -> 11 -> 10, plus tail 12 -> 10; self-loop: 20 -> 20
+        esm.enable_parents.insert(10, (11, false));
+        esm.enable_parents.insert(11, (10, false));
+        esm.enable_parents.insert(12, (10, false));
+        esm.enable_parents.insert(20, (20, false));
+
+        assert!(!esm.is_ref_initially_enabled(1));
+        assert!(esm.is_ref_initially_enabled(2));
+        assert!(esm.is_ref_initially_enabled(3));
+
+        let mut enabled = HashSet::new();
+        let disabled = HashSet::new();
+        enabled.insert(1);
+        assert!(esm.is_ref_enabled_with_overrides(1, &enabled, &disabled));
+        assert!(!esm.is_ref_enabled_with_overrides(2, &enabled, &disabled));
+        assert!(!esm.is_ref_enabled_with_overrides(3, &enabled, &disabled));
+
+        // Cycle termination check (must never infinite-loop)
+        let _ = esm.is_ref_initially_enabled(10);
+        let _ = esm.is_ref_initially_enabled(12);
+        let _ = esm.is_ref_initially_enabled(20);
+
+        let stats = esm.analyze_xesp_chains();
+        assert_eq!(stats.total_links, 6);
+        assert_eq!(stats.opposite_links, 1);
+        assert_eq!(stats.initially_disabled_count, 1);
+        assert_eq!(stats.cycle_count, 2); // {10,11} (even with tail 12) + {20}
+
+        // Parse CONT DATA respawn flag 0x02 & ACHR XESP opposite flag 0x01
+        let mut cont_body = Vec::new();
+        cont_body.extend_from_slice(&sub(b"EDID", b"RespCrate\0"));
+        cont_body.extend_from_slice(&sub(b"DATA", &[CONT_FLAG_RESPAWN, 0, 0, 0, 0]));
+        let mut cont_rec = Vec::new();
+        cont_rec.extend_from_slice(b"CONT");
+        cont_rec.extend_from_slice(&(cont_body.len() as u32).to_le_bytes());
+        cont_rec.extend_from_slice(&0u32.to_le_bytes());
+        cont_rec.extend_from_slice(&0x0050_0001u32.to_le_bytes());
+        cont_rec.extend_from_slice(&[0u8; 8]);
+        cont_rec.extend_from_slice(&cont_body);
+        let mut conts = HashMap::new();
+        parse_containers_buf(&cont_rec, &mut conts).unwrap();
+        assert!(conts[&0x0050_0001].respawns());
+
+        let mut achr_body = Vec::new();
+        achr_body.extend_from_slice(&sub(b"NAME", &0x0000_0007u32.to_le_bytes()));
+        achr_body.extend_from_slice(&sub(b"DATA", &[0u8; 24]));
+        achr_body.extend_from_slice(&sub(b"XESP", &[0x01, 0x00, 0x00, 0x00, 0x03, 0, 0, 0]));
+        let actor = parse_actor_ref(0x0050_0002, false, true, &achr_body).unwrap();
+        assert!(actor.initially_disabled);
+        assert_eq!(actor.enable_parent_id, Some(1));
+        assert!(actor.xesp_opposite());
+        assert!(actor.xesp_pop_in());
     }
 }

@@ -954,6 +954,13 @@ pub fn run_test_route_a_phase1(
         &mut nif_cache,
     )
     .map_err(|e| format!("failed to enter Prospector Saloon: {e}"))?;
+    // In vanilla FalloutNV.esm, `GSJoeCobbRef` (0x104C68), `TrudyRef` (0x104C6D), and
+    // `GSJoeCobbTriggerRef` (0x10521E) carry `InitiallyDisabled` (0x0800) until `VCG02LastObjective`
+    // (`INFO 0x15F8B6`) unlocks the post-tutorial Saloon standoff. Because this step jumps straight
+    // from Doc Mitchell's exit (`VCG02` Stage 5) to the Saloon standoff, enable that trio here.
+    rpg.set_ref_enabled(esm, 0x0010_4C68, true);
+    rpg.set_ref_enabled(esm, 0x0010_4C6D, true);
+    rpg.set_ref_enabled(esm, 0x0010_521E, true);
     let mut sal_runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, &rpg);
     let mut sal_rad = RadiantAiState::new(&saloon_scene, esm);
     let mut sal_dir = ScriptDirector::new();

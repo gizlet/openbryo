@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    eval_conditions, DoorOwner, EsmIndex, PackageRecord, PlacedActor, PACK_TYPE_ACCOMPANY,
+    eval_conditions_with_esm, DoorOwner, EsmIndex, PackageRecord, PlacedActor, PACK_TYPE_ACCOMPANY,
     PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW,
     PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL,
 };
@@ -654,7 +654,7 @@ where
         if scene.actors.iter().any(|a| a.form_id == pl.actor_ref_id) {
             continue;
         }
-        if rpg.disabled_refs.contains(&pl.actor_ref_id) {
+        if !rpg.is_ref_enabled(esm, pl.actor_ref_id) {
             continue;
         }
         let landed_pos = snap_to_scene_ground(scene, Vec3::from_array(pl.pos));
@@ -673,6 +673,8 @@ where
                     linked_ref_id: None,
                     patrol_idle_secs: None,
                     enable_parent_id: None,
+                    enable_parent_flags: 0,
+                    initially_disabled: false,
                 };
                 build_actor_instances(v, esm, &[placed], &empty_terrain)
                     .into_iter()
@@ -995,7 +997,7 @@ pub fn simulate_scheduled_portal_transitions(
     let mut candidates: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
     for (&aid, meta) in &esm.persistent_actors {
-        if rpg.dead_actors.contains(&aid) || rpg.disabled_refs.contains(&aid) {
+        if rpg.dead_actors.contains(&aid) || !rpg.is_ref_enabled(esm, aid) {
             continue;
         }
         let Some(home_node) = PortalNode::from_owner(esm, meta.home_owner) else {
@@ -1026,7 +1028,7 @@ pub fn simulate_scheduled_portal_transitions(
     }
     for &aid in rpg.world_actors.placements.keys() {
         if !rpg.dead_actors.contains(&aid)
-            && !rpg.disabled_refs.contains(&aid)
+            && rpg.is_ref_enabled(esm, aid)
             && seen.insert(aid)
         {
             candidates.push(aid);
@@ -1094,7 +1096,7 @@ pub fn simulate_scheduled_portal_transitions(
                     if !pack.schedule.is_active_at_hour(game_hour) {
                         return None;
                     }
-                    if !eval_conditions(&pack.conditions, &cond_ctx, true) {
+                    if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, true, esm) {
                         return None;
                     }
                     Some(pack)

@@ -1932,28 +1932,30 @@ fn bake_and_write_instanced_cell(
         )? else {
             continue;
         };
-        let inst_anchor = Vec3::from_array(p.pos);
-        let is_prop_tier = !is_interior && p.lod_tier > 0;
-        for spec in &reg.batch_specs {
-            let (bx, by) = compute_rebatch_bucket(
-                inst_anchor,
-                is_interior,
-                is_prop_tier,
-                spec.alpha_mode,
-                spec.layer,
-            );
-            rebatch_keys.insert(RebatchKey {
-                bucket_x: bx,
-                bucket_y: by,
-                is_prop_tier,
-                texture: spec.texture.clone(),
-                alpha_mode: spec.alpha_mode,
-                double_sided: spec.double_sided,
-                unlit: spec.unlit,
-                layer: spec.layer,
-            });
+        if !p.initially_disabled {
+            let inst_anchor = Vec3::from_array(p.pos);
+            let is_prop_tier = !is_interior && p.lod_tier > 0;
+            for spec in &reg.batch_specs {
+                let (bx, by) = compute_rebatch_bucket(
+                    inst_anchor,
+                    is_interior,
+                    is_prop_tier,
+                    spec.alpha_mode,
+                    spec.layer,
+                );
+                rebatch_keys.insert(RebatchKey {
+                    bucket_x: bx,
+                    bucket_y: by,
+                    is_prop_tier,
+                    texture: spec.texture.clone(),
+                    alpha_mode: spec.alpha_mode,
+                    double_sided: spec.double_sided,
+                    unlit: spec.unlit,
+                    layer: spec.layer,
+                });
+            }
+            inst_tris_after += reg.triangle_count;
         }
-        inst_tris_after += reg.triangle_count;
         static_instances.push(StaticMeshInstance {
             mesh_id: reg.mesh_id,
             refr_form_id: p.refr_form_id,
@@ -1962,6 +1964,7 @@ fn bake_and_write_instanced_cell(
             scale: p.scale,
             lod_tier: p.lod_tier,
             collidable: p.collidable,
+            initially_disabled: p.initially_disabled,
         });
     }
 
