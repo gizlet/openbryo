@@ -12,12 +12,13 @@ use crate::radiant::{
     actor_facing_yaw_rad, slerp_yaw_rad, PackageLifecycleKind, PortalTransitionEvent,
     RadiantAiState, RadiantTickEvents,
 };
-use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, RpgState};
+use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, RpgState};
 use crate::scene::Scene;
 use crate::script::{
-    reputation_tier_for_score, CharGenHookRequest, PlayBinkRequest, PlayerControlFlags,
-    ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext, ScriptExecReport,
-    ScriptVm, SwapTextureEvent, BLOCK_GAME_MODE, BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
+    reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand, PlayBinkRequest,
+    PlayerControlFlags, ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext,
+    ScriptExecReport, ScriptVm, ScriptWeaponFire, SwapTextureEvent, BLOCK_GAME_MODE,
+    BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
     BLOCK_ON_ACTOR_EQUIP, BLOCK_ON_ADD, BLOCK_ON_COMBAT_END, BLOCK_ON_DEATH,
     BLOCK_ON_DESTRUCTION_STAGE_CHANGE, BLOCK_ON_DROP, BLOCK_ON_EQUIP, BLOCK_ON_HIT,
     BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_PACKAGE_CHANGE, BLOCK_ON_PACKAGE_DONE,
@@ -472,6 +473,12 @@ pub struct DirectorTickOutput {
     pub portal_transitions: Vec<PortalTransitionEvent>,
     pub open_teammate_container: Option<u32>,
     pub open_caravan_menu: Option<(u32, i32, f32)>,
+    pub weapon_fires: Vec<ScriptWeaponFire>,
+    pub detonate_explosives: Vec<u32>,
+    pub request_autosave: bool,
+    pub pipboy_radio_cmd: Option<PipBoyRadioCommand>,
+    pub detection_events: Vec<DetectionNoiseEvent>,
+    pub player_force_sneak: Option<bool>,
     pub toasts: Vec<String>,
     pub sounds: Vec<String>,
     pub blocks_executed: usize,
@@ -500,6 +507,16 @@ impl DirectorTickOutput {
         }
         if other.open_caravan_menu.is_some() {
             self.open_caravan_menu = other.open_caravan_menu;
+        }
+        self.weapon_fires.extend(other.weapon_fires);
+        self.detonate_explosives.extend(other.detonate_explosives);
+        self.request_autosave |= other.request_autosave;
+        if other.pipboy_radio_cmd.is_some() {
+            self.pipboy_radio_cmd = other.pipboy_radio_cmd;
+        }
+        self.detection_events.extend(other.detection_events);
+        if other.player_force_sneak.is_some() {
+            self.player_force_sneak = other.player_force_sneak;
         }
         self.toasts.extend(other.toasts);
         self.sounds.extend(other.sounds);
@@ -1451,6 +1468,22 @@ impl ScriptDirector {
         // 0. Step `IMAD` curves & splatter decay (zero FBO overhead!)
         self.imad_state.step(dt, esm);
 
+        // 0a. Decay active 3D detection noise pulses & sync live actor knockdown / anim state into `rpg`
+        rpg.step_noise_events(dt);
+        for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
+            let ks = rt.knocked_state();
+            if ks > 0 {
+                rpg.actor_knocked_states.insert(a.form_id, ks);
+            } else {
+                rpg.actor_knocked_states.remove(&a.form_id);
+            }
+            if let Some(g) = rt.active_anim_group {
+                rpg.actor_anim_groups.insert(a.form_id, g);
+            } else if rt.anim_group_timer <= 0.0 {
+                rpg.actor_anim_groups.remove(&a.form_id);
+            }
+        }
+
         // 0b. Step active timed scripted magic effects (`ScriptEffectStart`/`Update`/`Finish`)!
         self.step_script_effects(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
 
@@ -2348,8 +2381,32 @@ impl ScriptDirector {
         let mut combat_refs = Vec::new();
         let mut alerted_refs = Vec::new();
         let mut actor_positions = Vec::with_capacity(scene.actors.len());
+        let mut actor_angles = Vec::with_capacity(scene.actors.len());
+        let mut actor_knocked_states = Vec::new();
+        let mut actor_limb_conditions = Vec::with_capacity(scene.actors.len());
+        let mut playing_anims = Vec::new();
+        let mut playing_idles = Vec::new();
         for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
             actor_positions.push((a.form_id, rt.pos.to_array()));
+            actor_angles.push((
+                a.form_id,
+                [
+                    rt.pitch_rad.to_degrees().rem_euclid(360.0),
+                    rt.roll_rad.to_degrees().rem_euclid(360.0),
+                    rt.yaw_rad.to_degrees().rem_euclid(360.0),
+                ],
+            ));
+            let ks = rt.knocked_state();
+            if ks > 0 {
+                actor_knocked_states.push((a.form_id, ks));
+            }
+            actor_limb_conditions.push((a.form_id, rt.limb_conditions));
+            if let Some(g) = rt.active_anim_group {
+                playing_anims.push((a.form_id, g));
+            }
+            if rt.active_idle_edid.is_some() {
+                playing_idles.push(a.form_id);
+            }
             if rt.is_alive_active() && rt.hostile {
                 combat_refs.push((a.form_id, PLAYER_REF_ID));
                 alerted_refs.push(a.form_id);
@@ -2380,6 +2437,11 @@ impl ScriptDirector {
             self_pos,
             player_pos: player_pos.to_array(),
             actor_positions,
+            actor_angles,
+            actor_knocked_states,
+            actor_limb_conditions,
+            playing_anims,
+            playing_idles,
             talking_refs,
             combat_refs,
             alerted_refs,
@@ -2530,6 +2592,92 @@ impl ScriptDirector {
                 runtimes[idx].update_aabb_public(&scene.actors[idx]);
             }
         }
+        for (actor_ref, axis, deg) in rep.set_angles {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                let rad = deg.to_radians();
+                match axis {
+                    b'X' => runtimes[idx].pitch_rad = rad,
+                    b'Y' => runtimes[idx].roll_rad = rad,
+                    _ => runtimes[idx].yaw_rad = rad,
+                }
+                runtimes[idx].update_aabb_public(&scene.actors[idx]);
+            }
+        }
+        for (actor_ref, sc) in rep.set_scales {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].scale_override = sc.clamp(0.1, 10.0);
+                runtimes[idx].update_aabb_public(&scene.actors[idx]);
+            }
+        }
+        for kb in rep.knockbacks {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == kb.target_ref_id) {
+                if runtimes[idx].is_alive_active() {
+                    runtimes[idx].apply_knockback(Vec3::from_array(kb.dir), kb.force);
+                    let ks = runtimes[idx].knocked_state();
+                    if ks > 0 {
+                        rpg.actor_knocked_states.insert(kb.target_ref_id, ks);
+                    }
+                }
+            }
+        }
+        for (actor_ref, kind) in rep.ash_piles {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].ash_pile_kind = kind;
+                runtimes[idx].state = ActorAiState::Dead;
+                runtimes[idx].hp = 0.0;
+                runtimes[idx].hostile = false;
+                runtimes[idx].death_anim_time = 2.0;
+                rpg.dead_actors.insert(actor_ref);
+                let _ = rpg.ensure_actor_loot_initialized(&scene.actors[idx]);
+                runtimes[idx].update_aabb_public(&scene.actors[idx]);
+            }
+        }
+        for (actor_ref, csty_id) in rep.combat_style_overrides {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].combat_style_override = (csty_id != 0).then_some(csty_id);
+            }
+        }
+        for (actor_ref, group_id) in rep.play_anim_groups {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].active_anim_group = Some(group_id);
+                runtimes[idx].anim_group_timer = 2.5;
+            }
+        }
+        for actor_ref in rep.skip_anim_refs {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].active_anim_group = None;
+                runtimes[idx].anim_group_timer = 0.0;
+                runtimes[idx].active_idle_edid = None;
+            }
+        }
+        for (actor_ref, alpha) in rep.actor_alphas {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].alpha = alpha.clamp(0.0, 1.0);
+            }
+        }
+        for (actor_ref, sneak) in rep.force_sneak_updates {
+            if actor_ref == PLAYER_REF_ID {
+                out.player_force_sneak = Some(sneak);
+            } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].sneaking = sneak;
+            }
+        }
+        for nt in rep.navmesh_toggles {
+            if let Some(fid) = nt.form_id {
+                radiant.navmesh.set_navmesh_enabled(fid, nt.enabled);
+            }
+        }
+        for (ref_id, enabled) in rep.path_link_toggles {
+            radiant.navmesh.set_path_link_enabled(ref_id, enabled);
+        }
+        out.weapon_fires.extend(rep.weapon_fires);
+        out.detonate_explosives
+            .extend(rep.detonate_placed_explosives);
+        out.request_autosave |= rep.request_autosave;
+        if rep.pipboy_radio_cmd.is_some() {
+            out.pipboy_radio_cmd = rep.pipboy_radio_cmd;
+        }
+        out.detection_events.extend(rep.detection_events);
         for (attacker_ref, _target_ref) in rep.combat_starts {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == attacker_ref) {
                 if runtimes[idx].is_alive_active() {

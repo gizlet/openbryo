@@ -2,7 +2,7 @@
 //! A* pathfinding across stitched interior/exterior cells (`NVEX`), and 2D funnel string-pulling.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use openbryo_formats::esm::NavMeshRecord;
 use openbryo_formats::math::Vec3;
@@ -12,6 +12,7 @@ const ASTAR_MAX_EXPANSIONS: usize = 2048;
 
 #[derive(Clone, Debug)]
 struct NavTri {
+    navm_form_id: u32,
     verts: [u32; 3],
     /// Adjacent triangle indices in unified graph space (`u32::MAX` = border / unconnected).
     neighbors: [u32; 3],
@@ -54,6 +55,10 @@ pub struct NavMeshGraph {
     triangles: Vec<NavTri>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     external_links_stitched: usize,
+    /// Runtime-disabled `NAVM` FormIDs toggled via `EnableNavmesh`.
+    pub disabled_navmeshes: HashSet<u32>,
+    /// Runtime-disabled linked path point / portal refs toggled via `DisableLinkedPathPoints`/`EnableLinkedPathPoints`.
+    pub disabled_path_links: HashSet<u32>,
 }
 
 impl NavMeshGraph {
@@ -148,6 +153,7 @@ impl NavMeshGraph {
                 }
 
                 triangles.push(NavTri {
+                    navm_form_id: rec.form_id,
                     verts,
                     neighbors,
                     centroid,
@@ -163,7 +169,33 @@ impl NavMeshGraph {
             triangles,
             grid,
             external_links_stitched,
+            disabled_navmeshes: HashSet::new(),
+            disabled_path_links: HashSet::new(),
         }
+    }
+
+    pub fn set_navmesh_enabled(&mut self, navm_id: u32, enabled: bool) {
+        if enabled {
+            self.disabled_navmeshes.remove(&navm_id);
+        } else if navm_id != 0 {
+            self.disabled_navmeshes.insert(navm_id);
+        }
+    }
+
+    pub fn is_navmesh_enabled(&self, navm_id: u32) -> bool {
+        !self.disabled_navmeshes.contains(&navm_id)
+    }
+
+    pub fn set_path_link_enabled(&mut self, ref_id: u32, enabled: bool) {
+        if enabled {
+            self.disabled_path_links.remove(&ref_id);
+        } else if ref_id != 0 {
+            self.disabled_path_links.insert(ref_id);
+        }
+    }
+
+    pub fn is_path_link_enabled(&self, ref_id: u32) -> bool {
+        !self.disabled_path_links.contains(&ref_id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -212,6 +244,11 @@ impl NavMeshGraph {
                 };
                 for &ti_u32 in bucket {
                     let ti = ti_u32 as usize;
+                    if !self.disabled_navmeshes.is_empty()
+                        && self.disabled_navmeshes.contains(&self.triangles[ti].navm_form_id)
+                    {
+                        continue;
+                    }
                     let (a, b, c) = self.tri_verts(ti);
                     if let Some(z_on_tri) = point_in_tri_2d_z(pos.x, pos.y, a, b, c) {
                         let dz = (z_on_tri - pos.z).abs();
@@ -240,6 +277,11 @@ impl NavMeshGraph {
 
         // 2. Fallback scan across all triangles when actor is outside immediate 3x3 buckets
         for ti in 0..self.triangles.len() {
+            if !self.disabled_navmeshes.is_empty()
+                && self.disabled_navmeshes.contains(&self.triangles[ti].navm_form_id)
+            {
+                continue;
+            }
             let (a, b, c) = self.tri_verts(ti);
             let q = closest_point_on_tri_2d(pos, a, b, c);
             let d2 = weighted_dist_sq(pos, q);
@@ -312,6 +354,11 @@ impl NavMeshGraph {
                 }
                 let ni = nb_u32 as usize;
                 if ni >= n || closed[ni] {
+                    continue;
+                }
+                if !self.disabled_navmeshes.is_empty()
+                    && self.disabled_navmeshes.contains(&self.triangles[ni].navm_form_id)
+                {
                     continue;
                 }
                 let step_cost = dist_3d(cur_centroid, self.triangles[ni].centroid).max(1.0);

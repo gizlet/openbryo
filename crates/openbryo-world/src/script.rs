@@ -10,7 +10,7 @@
 
 use openbryo_formats::esm::{CompiledScript, EsmIndex, ScriptRecord};
 
-use crate::rpg::{QuestProgress, RpgState, Skill};
+use crate::rpg::{DetectionNoiseEvent, QuestProgress, RpgState, Skill};
 
 pub const PLAYER_REF_ID: u32 = 0x0000_0014;
 pub const CAPS_FORM_ID: u32 = 0x0000_000F;
@@ -563,6 +563,41 @@ pub enum SayKind {
     StartConversation,
 }
 
+/// Physical knockback / Havok impulse emitted by `PushActorAway` (`0x118A`) or `ApplyHavokImpulse` (`0x113F`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnockbackEvent {
+    pub target_ref_id: u32,
+    pub dir: [f32; 3],
+    pub force: f32,
+}
+
+/// Script-triggered weapon fire emitted by `FireWeapon` (`0x11E2`) or `UseWeapon` (`0x119C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptWeaponFire {
+    pub shooter_ref_id: u32,
+    pub weapon_id: u32,
+    pub target_ref_id: Option<u32>,
+    pub num_shots: u32,
+}
+
+/// Pip-Boy radio control command emitted by `PipBoyRadio` (`0x11A7`) / `PipBoyRadioOff` (`0x1224`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipBoyRadioCommand {
+    Tune {
+        station: String,
+        station_ref_id: Option<u32>,
+    },
+    Off,
+}
+
+/// Navmesh toggle emitted by `EnableNavmesh` (`0x11C0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavmeshToggleEvent {
+    pub key: String,
+    pub form_id: Option<u32>,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SayRequest {
     pub kind: SayKind,
@@ -689,6 +724,16 @@ pub struct ScriptContext {
     pub player_pos: [f32; 3],
     /// Known world positions `(ref_id, pos)` of active scene actors/markers.
     pub actor_positions: Vec<(u32, [f32; 3])>,
+    /// Known actor Euler angles in degrees `(ref_id, [pitch_x, roll_y, yaw_z])` for `GetAngle`/`GetHeadingAngle`.
+    pub actor_angles: Vec<(u32, [f32; 3])>,
+    /// Live actor knockdown states `(ref_id, 0=standing|1=knocked_down|2=getting_up)` for `GetKnockedState`.
+    pub actor_knocked_states: Vec<(u32, u8)>,
+    /// Live actor 6-limb conditions `(ref_id, limb_conditions)` for `IsLimbGone`.
+    pub actor_limb_conditions: Vec<(u32, [f32; 6])>,
+    /// Live active animation groups `(ref_id, group_id)` for `IsAnimPlaying` / `GetAnimAction`.
+    pub playing_anims: Vec<(u32, u16)>,
+    /// Live actors currently playing an idle for `IsIdlePlaying`.
+    pub playing_idles: Vec<u32>,
     /// Currently talking actor reference FormIDs for `IsTalking`.
     pub talking_refs: Vec<u32>,
     /// Currently in-combat pairs `(actor_ref_id, target_ref_id)` for `IsInCombat` / `GetCombatTarget`.
@@ -733,6 +778,11 @@ impl Default for ScriptContext {
             self_pos: [0.0; 3],
             player_pos: [0.0; 3],
             actor_positions: Vec::new(),
+            actor_angles: Vec::new(),
+            actor_knocked_states: Vec::new(),
+            actor_limb_conditions: Vec::new(),
+            playing_anims: Vec::new(),
+            playing_idles: Vec::new(),
             talking_refs: Vec::new(),
             combat_refs: Vec::new(),
             alerted_refs: Vec::new(),
@@ -777,6 +827,23 @@ pub struct ScriptExecReport {
     pub moved_refs: Vec<(u32, u32)>,
     pub fade_move_refs: Vec<(u32, u32)>,
     pub set_positions: Vec<(u32, u8, f32)>,
+    pub set_angles: Vec<(u32, u8, f32)>,
+    pub set_scales: Vec<(u32, f32)>,
+    pub knockbacks: Vec<KnockbackEvent>,
+    pub weapon_fires: Vec<ScriptWeaponFire>,
+    pub detonate_placed_explosives: Vec<u32>,
+    pub ash_piles: Vec<(u32, u8)>,
+    pub combat_style_overrides: Vec<(u32, u32)>,
+    pub play_anim_groups: Vec<(u32, u16)>,
+    pub skip_anim_refs: Vec<u32>,
+    pub actor_alphas: Vec<(u32, f32)>,
+    pub actor_name_overrides: Vec<(u32, String)>,
+    pub force_sneak_updates: Vec<(u32, bool)>,
+    pub request_autosave: bool,
+    pub pipboy_radio_cmd: Option<PipBoyRadioCommand>,
+    pub detection_events: Vec<DetectionNoiseEvent>,
+    pub navmesh_toggles: Vec<NavmeshToggleEvent>,
+    pub path_link_toggles: Vec<(u32, bool)>,
     pub added_topics: Vec<u32>,
     pub script_packages: Vec<(u32, Option<u32>)>,
     pub evaluate_package_refs: Vec<u32>,
@@ -853,6 +920,28 @@ impl ScriptExecReport {
         self.moved_refs.extend(other.moved_refs);
         self.fade_move_refs.extend(other.fade_move_refs);
         self.set_positions.extend(other.set_positions);
+        self.set_angles.extend(other.set_angles);
+        self.set_scales.extend(other.set_scales);
+        self.knockbacks.extend(other.knockbacks);
+        self.weapon_fires.extend(other.weapon_fires);
+        self.detonate_placed_explosives
+            .extend(other.detonate_placed_explosives);
+        self.ash_piles.extend(other.ash_piles);
+        self.combat_style_overrides
+            .extend(other.combat_style_overrides);
+        self.play_anim_groups.extend(other.play_anim_groups);
+        self.skip_anim_refs.extend(other.skip_anim_refs);
+        self.actor_alphas.extend(other.actor_alphas);
+        self.actor_name_overrides
+            .extend(other.actor_name_overrides);
+        self.force_sneak_updates.extend(other.force_sneak_updates);
+        self.request_autosave |= other.request_autosave;
+        if other.pipboy_radio_cmd.is_some() {
+            self.pipboy_radio_cmd = other.pipboy_radio_cmd;
+        }
+        self.detection_events.extend(other.detection_events);
+        self.navmesh_toggles.extend(other.navmesh_toggles);
+        self.path_link_toggles.extend(other.path_link_toggles);
         self.added_topics.extend(other.added_topics);
         self.script_packages.extend(other.script_packages);
         self.evaluate_package_refs.extend(other.evaluate_package_refs);
@@ -2251,6 +2340,8 @@ fn exec_builtin_call(
             if let Some(arg) = args.first() {
                 let idle = arg.as_text();
                 if !idle.is_empty() {
+                    rpg.actor_playing_idles
+                        .insert(effective_target, idle.to_string());
                     report.play_idles.push((effective_target, idle.to_string()));
                 }
             }
@@ -3386,7 +3477,50 @@ fn exec_builtin_call(
             report.set_positions.push((effective_target, axis, val));
             0.0
         }
-        FN_GET_ANGLE | FN_GET_HEADING_ANGLE => 0.0,
+        FN_GET_ANGLE => {
+            let axis = args.first().map(|a| a.as_axis()).unwrap_or(b'Z');
+            let ang = rpg
+                .ref_angles
+                .get(&effective_target)
+                .copied()
+                .or_else(|| {
+                    ctx.actor_angles
+                        .iter()
+                        .find(|&&(id, _)| id == effective_target)
+                        .map(|&(_, a)| a)
+                })
+                .unwrap_or([0.0; 3]);
+            match axis {
+                b'X' => ang[0] as f64,
+                b'Y' => ang[1] as f64,
+                _ => ang[2] as f64,
+            }
+        }
+        FN_GET_HEADING_ANGLE => {
+            let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            if let (Some(a), Some(b)) = (
+                lookup_ref_pos(effective_target, ctx),
+                lookup_ref_pos(other, ctx),
+            ) {
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let bearing = dx.atan2(dy).to_degrees().rem_euclid(360.0);
+                let self_yaw = rpg
+                    .ref_angles
+                    .get(&effective_target)
+                    .map(|ang| ang[2])
+                    .or_else(|| {
+                        ctx.actor_angles
+                            .iter()
+                            .find(|&&(id, _)| id == effective_target)
+                            .map(|&(_, ang)| ang[2])
+                    })
+                    .unwrap_or(0.0);
+                crate::rpg::wrap_angle_deg(bearing - self_yaw) as f64
+            } else {
+                0.0
+            }
+        }
         FN_GET_DISTANCE => {
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
             if let (Some(a), Some(b)) = (
@@ -3761,13 +3895,27 @@ fn exec_builtin_call(
         FN_SET_WEAPON_HEALTH_PERC => {
             let v = args.first().map(|a| a.as_f32()).unwrap_or(100.0).clamp(0.0, 100.0);
             rpg.script_locals.insert((effective_target, 0xFF26), v);
+            if is_player {
+                if let Some(wid) = rpg.equipped_weapon {
+                    rpg.set_item_condition(wid, v);
+                }
+            }
             0.0
         }
         FN_MOD_WEAPON_HEALTH_PERC => {
             let delta = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
-            let key = (effective_target, 0xFF26);
-            let cur = *rpg.script_locals.get(&key).unwrap_or(&100.0);
-            rpg.script_locals.insert(key, (cur + delta).clamp(0.0, 100.0));
+            let cur = if is_player {
+                rpg.equipped_weapon_condition()
+            } else {
+                *rpg.script_locals.get(&(effective_target, 0xFF26)).unwrap_or(&100.0)
+            };
+            let next = (cur + delta).clamp(0.0, 100.0);
+            rpg.script_locals.insert((effective_target, 0xFF26), next);
+            if is_player {
+                if let Some(wid) = rpg.equipped_weapon {
+                    rpg.set_item_condition(wid, next);
+                }
+            }
             0.0
         }
         FN_SET_GHOST => {
@@ -3902,18 +4050,28 @@ fn exec_builtin_call(
             if rpg.dead_actors.contains(&base_id) { 1.0 } else { 0.0 }
         }
         FN_KILL => {
-            let victim = args
-                .first()
-                .map(|a| a.as_u32())
-                .filter(|&id| id != 0)
-                .unwrap_or(effective_target);
+            let arg0 = args.first().map(|a| a.as_u32()).filter(|&id| id != 0);
+            let (victim, killer) = if target_ref.is_some() {
+                (effective_target, arg0.unwrap_or(PLAYER_REF_ID))
+            } else if let Some(a0) = arg0 {
+                if effective_target == PLAYER_REF_ID && a0 != PLAYER_REF_ID {
+                    (a0, PLAYER_REF_ID)
+                } else {
+                    (effective_target, a0)
+                }
+            } else {
+                (effective_target, PLAYER_REF_ID)
+            };
             if victim != PLAYER_REF_ID {
                 rpg.dead_actors.insert(victim);
+                rpg.record_actor_killer(victim, ctx.self_base_id, killer);
             }
             0.0
         }
         FN_RESURRECT => {
             rpg.dead_actors.remove(&effective_target);
+            rpg.actor_killers.remove(&effective_target);
+            rpg.ash_piles.remove(&effective_target);
             0.0
         }
         FN_GET_RANDOM_PERCENT => {
@@ -3954,7 +4112,16 @@ fn exec_builtin_call(
         }
         FN_ABS => args.first().map(|a| a.as_f32().abs() as f64).unwrap_or(0.0),
         FN_IS_SNEAKING => {
-            if is_player && ctx.player_sneaking { 1.0 } else { 0.0 }
+            let forced = rpg
+                .actor_force_sneak
+                .get(&effective_target)
+                .copied()
+                .unwrap_or(false);
+            if forced || (is_player && ctx.player_sneaking) {
+                1.0
+            } else {
+                0.0
+            }
         }
         FN_IS_WEAPON_OUT => {
             if is_player && rpg.equipped_weapon.is_some() && !rpg.weapon_holstered {
@@ -3963,21 +4130,108 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_GET_WEAPON_HEALTH_PERC => 1.0,
-        FN_IS_KILLER => 0.0,
+        FN_GET_WEAPON_HEALTH_PERC => {
+            if is_player {
+                let cond = rpg
+                    .equipped_weapon
+                    .map(|wid| rpg.item_condition(wid))
+                    .unwrap_or(100.0);
+                (cond / 100.0).clamp(0.0, 1.0) as f64
+            } else {
+                let raw = *rpg
+                    .script_locals
+                    .get(&(effective_target, 0xFF26))
+                    .unwrap_or(&100.0);
+                (raw / 100.0).clamp(0.0, 1.0) as f64
+            }
+        }
+        FN_IS_KILLER => {
+            let killer_query = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            let matched = rpg.actor_killers.get(&effective_target) == Some(&killer_query)
+                || (ctx.self_base_id != 0
+                    && rpg.actor_killers.get(&ctx.self_base_id) == Some(&killer_query));
+            if matched { 1.0 } else { 0.0 }
+        }
         FN_IS_PS3 => 0.0,
         FN_IS_WIN32 => 1.0,
         FN_IS_HARDCORE => {
             if rpg.is_hardcore { 1.0 } else { 0.0 }
         }
-        FN_GET_SCALE => 1.0,
-        FN_GET_KNOCKED_STATE
-        | FN_GET_FRIEND_HIT
-        | FN_GET_ANIM_ACTION
-        | FN_IS_ANIM_PLAYING
-        | FN_IS_IDLE_PLAYING
+        FN_GET_SCALE => *rpg.ref_scales.get(&effective_target).unwrap_or(&1.0) as f64,
+        FN_GET_KNOCKED_STATE => {
+            let state = ctx
+                .actor_knocked_states
+                .iter()
+                .find(|&&(id, _)| id == effective_target)
+                .map(|&(_, s)| s)
+                .or_else(|| rpg.actor_knocked_states.get(&effective_target).copied())
+                .unwrap_or(0);
+            state as f64
+        }
+        FN_IS_ANIM_PLAYING => {
+            let req_group = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            let active = ctx
+                .playing_anims
+                .iter()
+                .find(|&&(id, _)| id == effective_target)
+                .map(|&(_, g)| g)
+                .or_else(|| rpg.actor_anim_groups.get(&effective_target).copied());
+            match active {
+                Some(g) if req_group == 0 || g == req_group => 1.0,
+                _ => 0.0,
+            }
+        }
+        FN_IS_IDLE_PLAYING => {
+            if ctx.playing_idles.contains(&effective_target)
+                || rpg.actor_playing_idles.contains_key(&effective_target)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_ANIM_ACTION => {
+            let active = ctx
+                .playing_anims
+                .iter()
+                .find(|&&(id, _)| id == effective_target)
+                .map(|&(_, g)| g)
+                .or_else(|| rpg.actor_anim_groups.get(&effective_target).copied());
+            match active {
+                None => 0.0,
+                Some(g) => match g {
+                    2 | 26..=50 => 2.0,  // Attack
+                    5 | 67..=76 => 5.0,  // Reload
+                    9 | 14..=17 => 9.0,  // Stagger / Hit
+                    12..=25 => 1.0,      // Equip / Unequip
+                    other => (other as f64).clamp(1.0, 15.0),
+                },
+            }
+        }
+        FN_IS_LIMB_GONE => {
+            let part = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            let limb_idx = match part {
+                0 => 1,         // Torso
+                1 | 2 => 0,     // Head1 / Head2
+                3 | 4 => 2,     // LeftArm1 / LeftArm2
+                5 | 6 => 3,     // RightArm1 / RightArm2
+                7..=9 => 4,     // LeftLeg1..3
+                10..=12 => 5,   // RightLeg1..3
+                _ => 1,
+            };
+            let conds = if is_player {
+                rpg.limb_conditions
+            } else {
+                ctx.actor_limb_conditions
+                    .iter()
+                    .find(|&&(id, _)| id == effective_target)
+                    .map(|&(_, c)| c)
+                    .unwrap_or([100.0; 6])
+            };
+            if conds[limb_idx] <= 0.0 { 1.0 } else { 0.0 }
+        }
+        FN_GET_FRIEND_HIT
         | FN_HAS_BEEN_EATEN
-        | FN_IS_LIMB_GONE
         | FN_IS_GORE_DISABLED
         | FN_IS_DLC_INSTALLED
         | FN_IS_PLAYER_MOVING_INTO_NEW_SPACE
@@ -4018,61 +4272,500 @@ fn exec_builtin_call(
             if rpg.notes.contains(&nid) { 1.0 } else { 0.0 }
         }
 
+        // ---- Engine Stage 1: Real Transforms, Physics/Knockdown, Animation, Ownership, Persistence & Noise ----
+        FN_SET_ANGLE => {
+            let axis = args.first().map(|a| a.as_axis()).unwrap_or(b'Z');
+            let deg = args.get(1).map(|a| a.as_f32()).unwrap_or(0.0).rem_euclid(360.0);
+            let entry = rpg.ref_angles.entry(effective_target).or_insert([0.0; 3]);
+            match axis {
+                b'X' => entry[0] = deg,
+                b'Y' => entry[1] = deg,
+                _ => entry[2] = deg,
+            }
+            report.set_angles.push((effective_target, axis, deg));
+            0.0
+        }
+        FN_ROTATE => {
+            let axis = args.first().map(|a| a.as_axis()).unwrap_or(b'Z');
+            let speed = args.get(1).map(|a| a.as_f32()).unwrap_or(0.0);
+            let dt = if ctx.seconds_passed > 0.0 {
+                ctx.seconds_passed
+            } else {
+                1.0
+            };
+            let entry = rpg.ref_angles.entry(effective_target).or_insert([0.0; 3]);
+            let next = match axis {
+                b'X' => {
+                    entry[0] = (entry[0] + speed * dt).rem_euclid(360.0);
+                    entry[0]
+                }
+                b'Y' => {
+                    entry[1] = (entry[1] + speed * dt).rem_euclid(360.0);
+                    entry[1]
+                }
+                _ => {
+                    entry[2] = (entry[2] + speed * dt).rem_euclid(360.0);
+                    entry[2]
+                }
+            };
+            report.set_angles.push((effective_target, axis, next));
+            0.0
+        }
+        FN_SET_SCALE => {
+            let sc = args.first().map(|a| a.as_f32()).unwrap_or(1.0).clamp(0.1, 10.0);
+            rpg.ref_scales.insert(effective_target, sc);
+            report.set_scales.push((effective_target, sc));
+            0.0
+        }
+        FN_PUSH_ACTOR_AWAY => {
+            let pushed_ref = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let force = args.get(1).map(|a| a.as_f32()).unwrap_or(10.0);
+            let origin = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.self_pos);
+            let dest = lookup_ref_pos(pushed_ref, ctx).unwrap_or(ctx.player_pos);
+            let dx = dest[0] - origin[0];
+            let dy = dest[1] - origin[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            let dir = if len > 1e-3 {
+                [dx / len, dy / len, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            if force.abs() >= 3.0 {
+                rpg.actor_knocked_states.insert(pushed_ref, 1);
+            }
+            report.knockbacks.push(KnockbackEvent {
+                target_ref_id: pushed_ref,
+                dir,
+                force,
+            });
+            0.0
+        }
+        FN_APPLY_HAVOK_IMPULSE => {
+            let x = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
+            let y = args.get(1).map(|a| a.as_f32()).unwrap_or(1.0);
+            let z = args.get(2).map(|a| a.as_f32()).unwrap_or(0.0);
+            let mag = args.get(3).map(|a| a.as_f32()).unwrap_or(8.0);
+            let len = (x * x + y * y + z * z).sqrt();
+            let dir = if len > 1e-3 {
+                [x / len, y / len, z / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            if mag.abs() >= 3.0 {
+                rpg.actor_knocked_states.insert(effective_target, 1);
+            }
+            report.knockbacks.push(KnockbackEvent {
+                target_ref_id: effective_target,
+                dir,
+                force: mag,
+            });
+            0.0
+        }
+        FN_FIRE_WEAPON => {
+            let weapon_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            report.weapon_fires.push(ScriptWeaponFire {
+                shooter_ref_id: effective_target,
+                weapon_id,
+                target_ref_id: None,
+                num_shots: 1,
+            });
+            let pos = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.self_pos);
+            let ev = DetectionNoiseEvent {
+                pos: openbryo_formats::math::Vec3::from_array(pos),
+                owner_ref_id: effective_target,
+                sound_level: 80.0,
+                ttl_secs: 3.0,
+            };
+            rpg.push_noise_event(ev.pos, ev.owner_ref_id, ev.sound_level, ev.ttl_secs);
+            report.detection_events.push(ev);
+            0.0
+        }
+        FN_USE_WEAPON => {
+            let weapon_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let tgt = args.get(2).map(|a| a.as_u32()).filter(|&id| id != 0);
+            let num_shots = args
+                .get(3)
+                .map(|a| a.as_i32().clamp(1, 12) as u32)
+                .unwrap_or(1);
+            report.weapon_fires.push(ScriptWeaponFire {
+                shooter_ref_id: effective_target,
+                weapon_id,
+                target_ref_id: tgt,
+                num_shots,
+            });
+            let pos = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.self_pos);
+            let ev = DetectionNoiseEvent {
+                pos: openbryo_formats::math::Vec3::from_array(pos),
+                owner_ref_id: effective_target,
+                sound_level: 80.0,
+                ttl_secs: 3.0,
+            };
+            rpg.push_noise_event(ev.pos, ev.owner_ref_id, ev.sound_level, ev.ttl_secs);
+            report.detection_events.push(ev);
+            0.0
+        }
+        FN_DETONATE_PLACED_EXPLOSIVES => {
+            report.detonate_placed_explosives.push(effective_target);
+            let pos = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.player_pos);
+            let ev = DetectionNoiseEvent {
+                pos: openbryo_formats::math::Vec3::from_array(pos),
+                owner_ref_id: effective_target,
+                sound_level: 100.0,
+                ttl_secs: 4.0,
+            };
+            rpg.push_noise_event(ev.pos, ev.owner_ref_id, ev.sound_level, ev.ttl_secs);
+            report.detection_events.push(ev);
+            0.0
+        }
+        FN_ATTACH_ASH_PILE => {
+            let kind = args
+                .first()
+                .map(|a| a.as_i32().clamp(1, 2) as u8)
+                .unwrap_or(1);
+            if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                rpg.ash_piles.insert(effective_target, kind);
+                rpg.dead_actors.insert(effective_target);
+                report.ash_piles.push((effective_target, kind));
+            }
+            0.0
+        }
+        FN_SET_COMBAT_STYLE => {
+            let csty_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if csty_id != 0 {
+                rpg.actor_combat_styles.insert(effective_target, csty_id);
+            } else {
+                rpg.actor_combat_styles.remove(&effective_target);
+            }
+            report
+                .combat_style_overrides
+                .push((effective_target, csty_id));
+            0.0
+        }
+        FN_PLAY_GROUP => {
+            let group_id = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            rpg.actor_anim_groups.insert(effective_target, group_id);
+            report.play_anim_groups.push((effective_target, group_id));
+            0.0
+        }
+        FN_PICK_IDLE => {
+            let idle_name = args
+                .first()
+                .map(|a| a.as_text())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Idle")
+                .to_string();
+            rpg.actor_playing_idles
+                .insert(effective_target, idle_name.clone());
+            report.play_idles.push((effective_target, idle_name));
+            0.0
+        }
+        FN_SKIP_ANIM => {
+            rpg.actor_anim_groups.remove(&effective_target);
+            rpg.actor_playing_idles.remove(&effective_target);
+            report.skip_anim_refs.push(effective_target);
+            0.0
+        }
+        FN_SET_ACTOR_ALPHA => {
+            let alpha = args.first().map(|a| a.as_f32()).unwrap_or(1.0).clamp(0.0, 1.0);
+            rpg.actor_alphas.insert(effective_target, alpha);
+            report.actor_alphas.push((effective_target, alpha));
+            0.0
+        }
+        FN_SET_ACTOR_FULL_NAME => {
+            let new_name = if let Some(arg0) = args.first() {
+                match arg0 {
+                    ArgVal::Text(s) if !s.trim().is_empty() => s.trim().to_string(),
+                    _ => {
+                        let mid = arg0.as_u32();
+                        esm.messages
+                            .get(&mid)
+                            .map(|m| {
+                                if !m.title.trim().is_empty() {
+                                    m.title.trim().to_string()
+                                } else {
+                                    m.desc.trim().to_string()
+                                }
+                            })
+                            .or_else(|| {
+                                esm.base_objects
+                                    .get(&mid)
+                                    .map(|b| b.full_name.trim().to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Actor 0x{mid:08x}"))
+                    }
+                }
+            } else {
+                String::new()
+            };
+            if !new_name.is_empty() && effective_target != 0 {
+                rpg.actor_full_names
+                    .insert(effective_target, new_name.clone());
+                report
+                    .actor_name_overrides
+                    .push((effective_target, new_name));
+            }
+            0.0
+        }
+        FN_SET_DISPOSITION => {
+            let val = if args.len() >= 2 {
+                args[1].as_i32()
+            } else {
+                args.first().map(|a| a.as_i32()).unwrap_or(50)
+            }
+            .clamp(0, 100);
+            rpg.actor_dispositions.insert(effective_target, val);
+            0.0
+        }
+        FN_SET_FORCE_SNEAK => {
+            let sneak = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            rpg.actor_force_sneak.insert(effective_target, sneak);
+            report.force_sneak_updates.push((effective_target, sneak));
+            0.0
+        }
+        FN_SET_OWNERSHIP => {
+            let owner_id = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(PLAYER_REF_ID);
+            if effective_target != 0 {
+                rpg.ref_ownership_overrides
+                    .insert(effective_target, Some(owner_id));
+            }
+            0.0
+        }
+        FN_CLEAR_OWNERSHIP => {
+            if effective_target != 0 {
+                rpg.ref_ownership_overrides.insert(effective_target, None);
+            }
+            0.0
+        }
+        FN_SET_CELL_OWNERSHIP => {
+            let cell_id = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .or(ctx.current_cell_id)
+                .unwrap_or(0);
+            let owner_id = args
+                .get(1)
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(PLAYER_REF_ID);
+            if cell_id != 0 {
+                rpg.cell_ownership_overrides.insert(cell_id, Some(owner_id));
+            }
+            0.0
+        }
+        FN_SET_CELL_PUBLIC_FLAG | FN_SET_CELL_PUBLIC_FLAG_EX => {
+            let cell_id = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .or(ctx.current_cell_id)
+                .unwrap_or(0);
+            if cell_id != 0 {
+                match args.get(1) {
+                    // Authentic FNV `0x1119` (`SetCellOwnership` in some ESM scripts) passes a 2nd FormID ref!
+                    Some(ArgVal::Form(owner_id)) => {
+                        let oid = if *owner_id != 0 {
+                            *owner_id
+                        } else {
+                            PLAYER_REF_ID
+                        };
+                        rpg.cell_ownership_overrides.insert(cell_id, Some(oid));
+                    }
+                    Some(flag_arg) => {
+                        let is_public = flag_arg.as_i32() != 0;
+                        rpg.cell_public_overrides.insert(cell_id, is_public);
+                    }
+                    None => {
+                        if func_op == FN_SET_CELL_PUBLIC_FLAG {
+                            rpg.cell_ownership_overrides
+                                .insert(cell_id, Some(PLAYER_REF_ID));
+                        } else {
+                            rpg.cell_public_overrides.insert(cell_id, true);
+                        }
+                    }
+                }
+            }
+            0.0
+        }
+        FN_SET_ALL_VISIBLE => {
+            let vis = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            rpg.map_all_visible = vis;
+            if vis {
+                crate::worldmap::reveal_all_map_markers(esm, rpg, false);
+            }
+            0.0
+        }
+        FN_SET_ALL_REACHABLE => {
+            let reach = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            rpg.map_all_reachable = reach;
+            if reach {
+                rpg.map_all_visible = true;
+                crate::worldmap::reveal_all_map_markers(esm, rpg, true);
+            }
+            0.0
+        }
+        FN_SET_QUEST_OBJECT => {
+            let obj_id = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let is_quest = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
+            if obj_id != 0 {
+                rpg.quest_object_overrides.insert(obj_id, is_quest);
+            }
+            0.0
+        }
+        FN_SET_ITEM_VALUE => {
+            let (item_id, val) = if args.len() >= 2 {
+                (args[0].as_u32(), args[1].as_i32().max(0) as u32)
+            } else {
+                (
+                    effective_target,
+                    args.first().map(|a| a.as_i32().max(0) as u32).unwrap_or(0),
+                )
+            };
+            if item_id != 0 {
+                rpg.item_value_overrides.insert(item_id, val);
+            }
+            0.0
+        }
+        FN_SET_PACK_DURATION => {
+            let dur = args
+                .first()
+                .map(|a| a.as_f32().round().clamp(0.0, 24.0) as i32)
+                .unwrap_or(1);
+            if effective_target != 0 {
+                rpg.pack_duration_overrides.insert(effective_target, dur);
+            }
+            0.0
+        }
+        FN_AUTOSAVE | FN_FORCE_SAVE | FN_SYSTEM_SAVE => {
+            report.request_autosave = true;
+            0.0
+        }
+        FN_PIPBOY_RADIO => {
+            let raw = args
+                .first()
+                .map(|a| a.as_text())
+                .unwrap_or("1")
+                .trim()
+                .to_string();
+            let low = raw.to_ascii_lowercase();
+            let station_ref_id = args.get(1).map(|a| a.as_u32()).filter(|&id| id != 0);
+            if low == "0" || low == "off" {
+                report.pipboy_radio_cmd = Some(PipBoyRadioCommand::Off);
+            } else {
+                report.pipboy_radio_cmd = Some(PipBoyRadioCommand::Tune {
+                    station: raw,
+                    station_ref_id,
+                });
+            }
+            0.0
+        }
+        FN_PIPBOY_RADIO_OFF => {
+            report.pipboy_radio_cmd = Some(PipBoyRadioCommand::Off);
+            0.0
+        }
+        FN_CREATE_DETECTION_EVENT => {
+            let owner = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let sound_level = args
+                .get(1)
+                .map(|a| a.as_f32())
+                .unwrap_or(100.0)
+                .clamp(0.0, 100.0);
+            let pos = lookup_ref_pos(effective_target, ctx)
+                .or_else(|| lookup_ref_pos(owner, ctx))
+                .unwrap_or(ctx.player_pos);
+            let ev = DetectionNoiseEvent {
+                pos: openbryo_formats::math::Vec3::from_array(pos),
+                owner_ref_id: owner,
+                sound_level,
+                ttl_secs: 3.5,
+            };
+            rpg.push_noise_event(ev.pos, ev.owner_ref_id, ev.sound_level, ev.ttl_secs);
+            report.detection_events.push(ev);
+            0.0
+        }
+        FN_ENABLE_NAVMESH => {
+            let key = args
+                .first()
+                .map(|a| match a {
+                    ArgVal::Text(s) => s.trim().to_string(),
+                    ArgVal::Form(id) => format!("{id:08X}"),
+                    ArgVal::Num(n) => format!("{:08X}", n.max(0.0) as u32),
+                    ArgVal::Axis(b) => (*b as char).to_string(),
+                })
+                .unwrap_or_default();
+            let enabled = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
+            let parsed_id = u32::from_str_radix(key.trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+            if !key.is_empty() {
+                rpg.enabled_navmesh_keys.insert(key.clone(), enabled);
+            }
+            if let Some(fid) = parsed_id {
+                if enabled {
+                    rpg.disabled_navmeshes.remove(&fid);
+                } else {
+                    rpg.disabled_navmeshes.insert(fid);
+                }
+            }
+            report.navmesh_toggles.push(NavmeshToggleEvent {
+                key,
+                form_id: parsed_id,
+                enabled,
+            });
+            0.0
+        }
+        FN_ENABLE_LINKED_PATH_POINTS | FN_DISABLE_LINKED_PATH_POINTS => {
+            let target = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let enabled = func_op == FN_ENABLE_LINKED_PATH_POINTS;
+            if target != 0 {
+                if enabled {
+                    rpg.disabled_path_links.remove(&target);
+                } else {
+                    rpg.disabled_path_links.insert(target);
+                }
+                report.path_link_toggles.push((target, enabled));
+            }
+            0.0
+        }
+
         // ---- Benign recognized FNV decorative / Havok / platform opcodes (cleanly accounted for) ----
-        FN_SET_ANGLE
-        | FN_ROTATE
-        | FN_PLAY_GROUP
-        | FN_SKIP_ANIM
-        | FN_PICK_IDLE
-        | FN_SET_COMBAT_STYLE
-        | FN_SET_OWNERSHIP
-        | FN_SET_CELL_OWNERSHIP
-        | FN_CLEAR_OWNERSHIP
-        | FN_SET_CELL_PUBLIC_FLAG
-        | FN_SET_CELL_PUBLIC_FLAG_EX
-        | FN_SET_SCALE
-        | FN_RESET_3D_STATE
+        FN_RESET_3D_STATE
         | FN_ADD_ACHIEVEMENT
-        | FN_SET_ALL_REACHABLE
-        | FN_SET_ALL_VISIBLE
-        | FN_AUTOSAVE
-        | FN_FORCE_SAVE
-        | FN_SYSTEM_SAVE
-        | FN_SET_DISPOSITION
-        | FN_PIPBOY_RADIO
-        | FN_PIPBOY_RADIO_OFF
         | FN_AGE_RACE
         | FN_AUTO_DISPLAY_OBJECTIVES
-        | FN_CREATE_DETECTION_EVENT
-        | FN_SET_FORCE_SNEAK
         | FN_TRAP_UPDATE
-        | FN_SET_QUEST_OBJECT
-        | FN_SET_ACTOR_FULL_NAME
-        | FN_SET_PACK_DURATION
         | FN_PLAY_MAGIC_SHADER_VISUALS
         | FN_STOP_MAGIC_SHADER_VISUALS
-        | FN_SET_ACTOR_ALPHA
-        | FN_APPLY_HAVOK_IMPULSE
         | FN_SET_IMAGE_SPACE
-        | FN_SET_ITEM_VALUE
         | FN_SET_NO_AVOIDANCE
         | FN_SET_SCENE_IS_COMPLEX
         | FN_PRELOAD_MAGIC_EFFECT
         | FN_SET_RIGID_BODY_MASS
         | FN_TRIGGER_HIT_SHADER
         | FN_PURGE_CELL_BUFFERS
-        | FN_PUSH_ACTOR_AWAY
-        | FN_USE_WEAPON
         | FN_EXIT_GAME
-        | FN_ENABLE_NAVMESH
-        | FN_ENABLE_LINKED_PATH_POINTS
-        | FN_DISABLE_LINKED_PATH_POINTS
-        | FN_FIRE_WEAPON
         | FN_SET_VATS_TARGET
         | FN_SET_RUMBLE
-        | FN_ATTACH_ASH_PILE
         | FN_SET_MINIMAL_USE
-        | FN_DETONATE_PLACED_EXPLOSIVES
         | FN_REMOVE_RECURRING_FROM_CHALLENGE
         | FN_ENABLE_LOADING_MENU => 0.0,
 
@@ -5572,5 +6265,166 @@ mod tests {
         assert_eq!(audit.stmt_covered_calls, 12);
         assert!((audit.stmt_coverage_pct - 100.0).abs() < 1e-6);
         assert!(audit.top_missing.is_empty());
+    }
+
+    #[test]
+    fn stage1_promoted_opcodes_real_side_effects() {
+        let mut esm = empty_esm();
+        esm.messages.insert(
+            0x0010_7001,
+            openbryo_formats::esm::MessageRecord {
+                form_id: 0x0010_7001,
+                edid: "RenamedActorMsg".into(),
+                title: "Masked Stranger".into(),
+                desc: "Renamed".into(),
+                flags: 0,
+                display_time: 0,
+                icon_id: None,
+                buttons: Vec::new(),
+            },
+        );
+        let mut rpg = RpgState::default();
+        rpg.add_item(&esm, 0x0000_433F, 1);
+        rpg.equipped_weapon = Some(0x0000_433F);
+        rpg.set_item_condition(0x0000_433F, 40.0);
+        rpg.limb_conditions[0] = 0.0; // Head crippled
+
+        let mut bc = Vec::new();
+        let push_call = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(payload);
+        };
+        let push_set_from = |buf: &mut Vec<u8>, var_idx: u16, op: u16, params: &[u8]| {
+            let mut expr = Vec::new();
+            expr.push(b' ');
+            expr.push(b'X');
+            expr.extend_from_slice(&op.to_le_bytes());
+            expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            expr.extend_from_slice(params);
+            let mut pl = Vec::new();
+            pl.push(b's');
+            pl.extend_from_slice(&var_idx.to_le_bytes());
+            pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+            pl.extend_from_slice(&expr);
+            push_call(buf, OP_SET, &pl);
+        };
+
+        // SetAngle Z 60, Rotate Z 30 (dt=1 -> 90), SetScale 1.5, GetScale, GetAngle Z
+        let mut p_ang = vec![2, 0, b'Z', b'z'];
+        p_ang.extend_from_slice(&60.0f64.to_le_bytes());
+        push_call(&mut bc, FN_SET_ANGLE, &p_ang);
+        let mut p_rot = vec![2, 0, b'Z', b'z'];
+        p_rot.extend_from_slice(&30.0f64.to_le_bytes());
+        push_call(&mut bc, FN_ROTATE, &p_rot);
+        let mut p_sc = vec![1, 0, b'z'];
+        p_sc.extend_from_slice(&1.5f64.to_le_bytes());
+        push_call(&mut bc, FN_SET_SCALE, &p_sc);
+        push_set_from(&mut bc, 1, FN_GET_SCALE, &[0, 0]);
+        push_set_from(&mut bc, 2, FN_GET_ANGLE, &[1, 0, b'Z']);
+
+        // PushActorAway ref1 10 -> GetKnockedState == 1
+        let mut p_push = vec![2, 0, b'r', 1, 0, b'n'];
+        p_push.extend_from_slice(&10i32.to_le_bytes());
+        push_call(&mut bc, FN_PUSH_ACTOR_AWAY, &p_push);
+        push_set_from(&mut bc, 3, FN_GET_KNOCKED_STATE, &[0, 0]);
+
+        // PlayGroup 26 -> IsAnimPlaying == 1, GetAnimAction == 2; PickIdle -> IsIdlePlaying == 1; SkipAnim -> 0
+        let mut p_pg = vec![1, 0];
+        p_pg.extend_from_slice(&26u16.to_le_bytes());
+        push_call(&mut bc, FN_PLAY_GROUP, &p_pg);
+        push_set_from(&mut bc, 4, FN_IS_ANIM_PLAYING, &[0, 0]);
+        push_set_from(&mut bc, 5, FN_GET_ANIM_ACTION, &[0, 0]);
+        push_call(&mut bc, FN_PICK_IDLE, &[0, 0]);
+        push_set_from(&mut bc, 6, FN_IS_IDLE_PLAYING, &[0, 0]);
+        push_call(&mut bc, FN_SKIP_ANIM, &[0, 0]);
+        push_set_from(&mut bc, 7, FN_IS_ANIM_PLAYING, &[0, 0]);
+
+        // SetActorFullName, SetActorAlpha, SetCombatStyle, SetDisposition, SetForceSneak, AttachAshPile
+        push_call(&mut bc, FN_SET_ACTOR_FULL_NAME, &[1, 0, b'r', 2, 0]);
+        let mut p_al = vec![1, 0, b'z'];
+        p_al.extend_from_slice(&0.35f64.to_le_bytes());
+        push_call(&mut bc, FN_SET_ACTOR_ALPHA, &p_al);
+        push_call(&mut bc, FN_SET_COMBAT_STYLE, &[1, 0, b'r', 3, 0]);
+        let mut p_disp = vec![1, 0, b'n'];
+        p_disp.extend_from_slice(&88i32.to_le_bytes());
+        push_call(&mut bc, FN_SET_DISPOSITION, &p_disp);
+        let mut p_fs = vec![1, 0, b'n'];
+        p_fs.extend_from_slice(&1i32.to_le_bytes());
+        push_call(&mut bc, FN_SET_FORCE_SNEAK, &p_fs);
+        let mut p_ash = vec![1, 0, b'n'];
+        p_ash.extend_from_slice(&1i32.to_le_bytes());
+        push_call(&mut bc, FN_ATTACH_ASH_PILE, &p_ash);
+
+        // Ownership, Autosave, PipBoyRadio, CreateDetectionEvent, EnableNavmesh, DetonatePlacedExplosives
+        push_call(&mut bc, FN_CLEAR_OWNERSHIP, &[0, 0]);
+        push_call(&mut bc, FN_AUTOSAVE, &[0, 0]);
+        let mut p_rad = vec![1, 0];
+        p_rad.extend_from_slice(&1u16.to_le_bytes());
+        p_rad.push(b'1');
+        push_call(&mut bc, FN_PIPBOY_RADIO, &p_rad);
+        let mut p_det = vec![2, 0, b'r', 1, 0, b'n'];
+        p_det.extend_from_slice(&90i32.to_le_bytes());
+        push_call(&mut bc, FN_CREATE_DETECTION_EVENT, &p_det);
+        let mut p_nav = vec![2, 0];
+        p_nav.extend_from_slice(&5u16.to_le_bytes());
+        p_nav.extend_from_slice(b"BE880");
+        p_nav.push(b'n');
+        p_nav.extend_from_slice(&0i32.to_le_bytes());
+        push_call(&mut bc, FN_ENABLE_NAVMESH, &p_nav);
+        push_call(&mut bc, FN_DETONATE_PLACED_EXPLOSIVES, &[0, 0]);
+
+        let actor_ref = 0x0010_8801;
+        let ctx = ScriptContext {
+            owner_id: 0x0010_9900,
+            self_ref_id: actor_ref,
+            seconds_passed: 1.0,
+            ..ScriptContext::default()
+        };
+        let rep = ScriptVm::execute(
+            &bc,
+            &[actor_ref, 0x0010_7001, 0x0002_A110],
+            &esm,
+            &mut rpg,
+            &ctx,
+        );
+        assert!(rep.unknown_opcodes.is_empty());
+        assert!((rpg.script_locals[&(0x0010_9900, 1)] - 1.5).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9900, 2)] - 90.0).abs() < 1e-2);
+        assert!((rpg.script_locals[&(0x0010_9900, 3)] - 1.0).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9900, 4)] - 1.0).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9900, 5)] - 2.0).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9900, 6)] - 1.0).abs() < 1e-3);
+        assert!(rpg.script_locals[&(0x0010_9900, 7)].abs() < 1e-3);
+        assert_eq!(
+            rpg.actor_full_names.get(&actor_ref).map(String::as_str),
+            Some("Masked Stranger")
+        );
+        assert!((rpg.actor_alphas[&actor_ref] - 0.35).abs() < 1e-3);
+        assert_eq!(rpg.actor_combat_styles.get(&actor_ref), Some(&0x0002_A110));
+        assert_eq!(rpg.actor_dispositions.get(&actor_ref), Some(&88));
+        assert_eq!(rpg.actor_force_sneak.get(&actor_ref), Some(&true));
+        assert_eq!(rpg.ash_piles.get(&actor_ref), Some(&1));
+        assert_eq!(rpg.ref_ownership_overrides.get(&actor_ref), Some(&None));
+        assert!(rep.request_autosave);
+        assert!(matches!(rep.pipboy_radio_cmd, Some(PipBoyRadioCommand::Tune { .. })));
+        assert_eq!(rpg.active_noise_events.len(), 2); // CreateDetectionEvent + DetonatePlacedExplosives
+        assert!(rpg.disabled_navmeshes.contains(&0x000B_E880));
+        assert_eq!(rep.detonate_placed_explosives, vec![actor_ref]);
+
+        // Verify player GetWeaponHealthPerc (0.40) and IsLimbGone(1=Head) == 1.0
+        let mut p_bc = Vec::new();
+        push_set_from(&mut p_bc, 10, FN_GET_WEAPON_HEALTH_PERC, &[0, 0]);
+        let mut lp = vec![1, 0, b'n'];
+        lp.extend_from_slice(&1i32.to_le_bytes());
+        push_set_from(&mut p_bc, 11, FN_IS_LIMB_GONE, &lp);
+        let p_ctx = ScriptContext {
+            owner_id: 0x0010_9901,
+            self_ref_id: PLAYER_REF_ID,
+            ..ScriptContext::default()
+        };
+        let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
+        assert!((rpg.script_locals[&(0x0010_9901, 10)] - 0.40).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9901, 11)] - 1.0).abs() < 1e-3);
     }
 }

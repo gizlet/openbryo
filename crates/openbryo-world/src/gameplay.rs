@@ -576,6 +576,7 @@ impl VatsSession {
                 rt.death_anim_time = 0.0;
                 killed = true;
                 rpg.dead_actors.insert(actor.form_id);
+                rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
                 xp_awarded = 25;
                 level_up_toast = rpg.award_xp(xp_awarded);
                 quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
@@ -1902,6 +1903,7 @@ pub fn detonate_dynamite(
             rt.death_anim_time = 0.0;
             killed = true;
             rpg.dead_actors.insert(actor.form_id);
+            rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
             xp_awarded = xp_awarded.saturating_add(25);
             if let Some(lu) = rpg.award_xp(25) {
                 level_up_toast = Some(lu);
@@ -1935,6 +1937,233 @@ pub fn detonate_dynamite(
         level_up_toast,
         quest_toast,
     }
+}
+
+/// Active placed mine, C-4 charge, or live reverse-pickpocketed explosive in the scene.
+/// Detonates automatically on fuse expiry OR immediately via `DetonatePlacedExplosives` (`0x124D`)
+/// using real `FalloutNV.esm` `EXPL` radius & damage.
+#[derive(Clone, Debug)]
+pub struct PlacedExplosive {
+    pub pos: Vec3,
+    pub owner_ref_id: u32,
+    pub weapon_id: Option<u32>,
+    pub expl_id: Option<u32>,
+    pub radius: f32,
+    pub base_damage: f32,
+    /// Optional countdown fuse in seconds (`Some` for planted live explosives; `None` for remote C-4/mines).
+    pub fuse_remaining: Option<f32>,
+    /// When reverse-pickpocketed onto an actor, tracks their live ref FormID & explodes right on them.
+    pub attached_actor_ref_id: Option<u32>,
+}
+
+impl PlacedExplosive {
+    /// Resolve authentic `EXPL` radius & damage from `EsmIndex` (via `expl_id` or `weapon_id` -> `PROJ` -> `EXPL`).
+    pub fn from_weapon_esm(
+        esm: &EsmIndex,
+        pos: Vec3,
+        owner_ref_id: u32,
+        weapon_id: u32,
+        fuse_remaining: Option<f32>,
+        attached_actor_ref_id: Option<u32>,
+    ) -> Self {
+        let weap = esm.weapons.get(&weapon_id);
+        let expl_id = weap
+            .and_then(|w| w.projectile_id)
+            .and_then(|pid| esm.projectiles.get(&pid))
+            .and_then(|p| p.explosion_id);
+        let (radius, base_damage) = expl_id
+            .and_then(|eid| esm.explosions.get(&eid))
+            .map(|ex| (ex.radius.max(180.0), ex.damage.max(75.0)))
+            .unwrap_or_else(|| {
+                let w_dmg = weap.map(|w| w.base_damage.max(55) as f32).unwrap_or(85.0);
+                (DYNAMITE_BLAST_RADIUS, w_dmg.max(95.0))
+            });
+        // Reverse-pickpocketed live explosive in someone's pants deals iconic lethal damage!
+        let final_dmg = if attached_actor_ref_id.is_some() {
+            base_damage.max(160.0)
+        } else {
+            base_damage
+        };
+        Self {
+            pos,
+            owner_ref_id,
+            weapon_id: Some(weapon_id),
+            expl_id,
+            radius,
+            base_damage: final_dmg,
+            fuse_remaining,
+            attached_actor_ref_id,
+        }
+    }
+}
+
+/// Detonate one `PlacedExplosive` with real `EXPL` radius & damage (always hitting an attached
+/// reverse-pickpocket target and emitting a `100.0` loud Stealth noise pulse!).
+#[allow(clippy::too_many_arguments)]
+pub fn detonate_placed_explosive(
+    ex: &PlacedExplosive,
+    esm: &EsmIndex,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> DynamiteDetonation {
+    let blast_pos = ex
+        .attached_actor_ref_id
+        .and_then(|aid| {
+            actors
+                .iter()
+                .zip(runtimes.iter())
+                .find(|(a, _)| a.form_id == aid)
+                .map(|(_, rt)| rt.world_aabb.center())
+        })
+        .unwrap_or(ex.pos);
+    let (radius, base_damage) = ex
+        .expl_id
+        .and_then(|eid| esm.explosions.get(&eid))
+        .map(|rec| (rec.radius.max(ex.radius), rec.damage.max(ex.base_damage)))
+        .unwrap_or((ex.radius.max(140.0), ex.base_damage.max(60.0)));
+
+    // Emit loud 3D acoustic detection pulse (`100.0`)
+    rpg.push_noise_event(blast_pos, ex.owner_ref_id, 100.0, 4.0);
+
+    let mut hits = Vec::new();
+    let mut xp_awarded = 0u32;
+    let mut level_up_toast = None;
+    let mut quest_toast = None;
+
+    for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
+        if !rt.is_alive_active() {
+            continue;
+        }
+        let is_attached = ex.attached_actor_ref_id == Some(actor.form_id);
+        if !is_attached && actor.faction == crate::actors::FactionGroup::PlayerAllies && !rt.hostile {
+            continue;
+        }
+        let center = rt.world_aabb.center();
+        let dist = center.sub(blast_pos).length();
+        if !is_attached && dist > radius {
+            continue;
+        }
+        let falloff = if is_attached {
+            1.25
+        } else {
+            (1.0 - 0.65 * (dist / radius.max(1.0))).clamp(0.35, 1.0)
+        };
+        let dmg = compute_damage(
+            base_damage * rpg.explosive_damage_multiplier() * falloff,
+            actor.dt,
+            false,
+        );
+        rt.hp = (rt.hp - dmg).max(0.0);
+        rt.hostile = true;
+        rt.hurt_flash = 1.0;
+        rt.flinch_timer = 0.45;
+        let away = center.sub(blast_pos);
+        rt.apply_knockback(away, (12.0 * falloff).max(4.0));
+        let mut killed = false;
+        if rt.hp <= 0.0 {
+            rt.state = ActorAiState::Dead;
+            rt.hostile = false;
+            rt.death_anim_time = 0.0;
+            killed = true;
+            rpg.dead_actors.insert(actor.form_id);
+            rpg.record_actor_killer(actor.form_id, actor.base_id, ex.owner_ref_id);
+            xp_awarded = xp_awarded.saturating_add(25);
+            if let Some(lu) = rpg.award_xp(25) {
+                level_up_toast = Some(lu);
+            }
+            if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
+                quest_toast = Some(qt);
+            }
+        }
+        hits.push((idx, actor.name.clone(), dmg, killed));
+    }
+
+    let mut bottles_shattered = Vec::new();
+    for b in &scene.target_bottles {
+        if rpg.broken_bottles.contains(&b.form_id) {
+            continue;
+        }
+        if b.pos.sub(blast_pos).length() <= radius {
+            if let Some(toast) = rpg.on_bottle_shattered(b.form_id) {
+                bottles_shattered.push((b.form_id, toast));
+            }
+        }
+    }
+
+    DynamiteDetonation {
+        pos: blast_pos,
+        radius,
+        hits,
+        bottles_shattered,
+        xp_awarded,
+        level_up_toast,
+        quest_toast,
+    }
+}
+
+/// Step timed placed explosives (such as reverse-pickpocketed live dynamite/grenades).
+#[allow(clippy::too_many_arguments)]
+pub fn step_placed_explosives(
+    dt: f32,
+    placed: &mut Vec<PlacedExplosive>,
+    esm: &EsmIndex,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<DynamiteDetonation> {
+    let dt = dt.clamp(0.0, 0.1);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < placed.len() {
+        // Keep attached explosive synced to the moving NPC
+        if let Some(aid) = placed[i].attached_actor_ref_id {
+            if let Some((_, rt)) = actors.iter().zip(runtimes.iter()).find(|(a, _)| a.form_id == aid)
+            {
+                placed[i].pos = rt.world_aabb.center();
+            }
+        }
+        let expired = if let Some(f) = placed[i].fuse_remaining.as_mut() {
+            *f -= dt;
+            *f <= 0.0
+        } else {
+            false
+        };
+        if expired {
+            let ex = placed.swap_remove(i);
+            out.push(detonate_placed_explosive(&ex, esm, scene, actors, runtimes, rpg));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Immediately detonate all placed explosives owned by `owner_ref_id` (or all when `owner_ref_id == 0`),
+/// backing `DetonatePlacedExplosives` (`0x124D`)!
+#[allow(clippy::too_many_arguments)]
+pub fn detonate_placed_explosives_for_owner(
+    owner_ref_id: u32,
+    placed: &mut Vec<PlacedExplosive>,
+    esm: &EsmIndex,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<DynamiteDetonation> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < placed.len() {
+        if owner_ref_id == 0 || placed[i].owner_ref_id == owner_ref_id {
+            let ex = placed.swap_remove(i);
+            out.push(detonate_placed_explosive(&ex, esm, scene, actors, runtimes, rpg));
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

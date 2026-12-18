@@ -51,6 +51,21 @@ pub struct GmstRules {
     pub weapon_wear_gun_mult: f32,
     pub move_leg_cond_mult: f32,
     pub vats_crit_bonus: f32,
+    // Engine Stage 1: Real Stealth & Pickpocket `GMST` constants
+    pub pickpocket_actor_skill_base: f32,
+    pub pickpocket_actor_skill_mult: f32,
+    pub pickpocket_target_skill_mult: f32,
+    pub pickpocket_amount_mult: f32,
+    pub pickpocket_max_chance: f32,
+    pub sneak_base_value: f32,
+    pub sneak_skill_mult: f32,
+    pub sneak_light_mult: f32,
+    pub sneak_max_distance: f32,
+    pub sneak_running_mult: f32,
+    pub sneak_boot_weight_base: f32,
+    pub sneak_boot_weight_mult: f32,
+    pub sneak_sound_los_mult: f32,
+    pub sneak_exterior_dist_mult: f32,
 }
 
 impl Default for GmstRules {
@@ -90,6 +105,20 @@ impl GmstRules {
             weapon_wear_gun_mult: 0.03,
             move_leg_cond_mult: 0.90,
             vats_crit_bonus: 5.0,
+            pickpocket_actor_skill_base: 40.0,
+            pickpocket_actor_skill_mult: 0.60,
+            pickpocket_target_skill_mult: -0.60,
+            pickpocket_amount_mult: -0.50,
+            pickpocket_max_chance: 85.0,
+            sneak_base_value: -35.0,
+            sneak_skill_mult: 0.50,
+            sneak_light_mult: 1.40,
+            sneak_max_distance: 2500.0,
+            sneak_running_mult: 1.50,
+            sneak_boot_weight_base: 12.0,
+            sneak_boot_weight_mult: 0.50,
+            sneak_sound_los_mult: 0.10,
+            sneak_exterior_dist_mult: 2.0,
         }
     }
 
@@ -123,6 +152,20 @@ impl GmstRules {
             weapon_wear_gun_mult: 0.03,
             move_leg_cond_mult: 0.90,
             vats_crit_bonus: 5.0,
+            pickpocket_actor_skill_base: 40.0,
+            pickpocket_actor_skill_mult: 0.60,
+            pickpocket_target_skill_mult: -0.60,
+            pickpocket_amount_mult: -0.50,
+            pickpocket_max_chance: 85.0,
+            sneak_base_value: -35.0,
+            sneak_skill_mult: 0.50,
+            sneak_light_mult: 1.40,
+            sneak_max_distance: 2500.0,
+            sneak_running_mult: 1.50,
+            sneak_boot_weight_base: 12.0,
+            sneak_boot_weight_mult: 0.50,
+            sneak_sound_los_mult: 0.10,
+            sneak_exterior_dist_mult: 2.0,
         }
     }
 
@@ -186,6 +229,48 @@ impl GmstRules {
             vats_crit_bonus: esm
                 .gmst_float("fVATSCriticalChanceBonus", def.vats_crit_bonus)
                 .clamp(0.0, 50.0),
+            pickpocket_actor_skill_base: esm
+                .gmst_float("fPickPocketActorSkillBase", def.pickpocket_actor_skill_base)
+                .clamp(0.0, 80.0),
+            pickpocket_actor_skill_mult: esm
+                .gmst_float("fPickPocketActorSkillMult", def.pickpocket_actor_skill_mult)
+                .clamp(0.1, 2.0),
+            pickpocket_target_skill_mult: esm
+                .gmst_float("fPickPocketTargetSkillMult", def.pickpocket_target_skill_mult)
+                .clamp(-2.0, -0.05),
+            pickpocket_amount_mult: esm
+                .gmst_float("fPickPocketAmountMult", def.pickpocket_amount_mult)
+                .clamp(-5.0, 0.0),
+            pickpocket_max_chance: esm
+                .gmst_float("fPickPocketMaxChance", def.pickpocket_max_chance)
+                .clamp(50.0, 95.0),
+            sneak_base_value: esm
+                .gmst_float("fSneakBaseValue", def.sneak_base_value)
+                .clamp(-80.0, 0.0),
+            sneak_skill_mult: esm
+                .gmst_float("fSneakSkillMult", def.sneak_skill_mult)
+                .clamp(0.1, 2.0),
+            sneak_light_mult: esm
+                .gmst_float("fSneakLightMult", def.sneak_light_mult)
+                .clamp(0.5, 3.0),
+            sneak_max_distance: esm
+                .gmst_float("fSneakMaxDistance", def.sneak_max_distance)
+                .clamp(800.0, 4000.0),
+            sneak_running_mult: esm
+                .gmst_float("fSneakRunningMult", def.sneak_running_mult)
+                .clamp(1.0, 3.0),
+            sneak_boot_weight_base: esm
+                .gmst_float("fSneakBootWeightBase", def.sneak_boot_weight_base)
+                .clamp(2.0, 40.0),
+            sneak_boot_weight_mult: esm
+                .gmst_float("fSneakBootWeightMult", def.sneak_boot_weight_mult)
+                .clamp(0.05, 2.0),
+            sneak_sound_los_mult: esm
+                .gmst_float("fSneakSoundLosMult", def.sneak_sound_los_mult)
+                .clamp(0.02, 1.0),
+            sneak_exterior_dist_mult: esm
+                .gmst_float("fSneakExteriorDistanceMult", def.sneak_exterior_dist_mult)
+                .clamp(1.0, 3.5),
         }
     }
 
@@ -1244,7 +1329,9 @@ pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, weapon_id: u
     let wear = (65.0 / weap_hp).clamp(0.25, 0.60);
     if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == weapon_id) {
         it.condition = (it.condition - wear).clamp(5.0, 100.0);
-        return it.condition;
+        let c = it.condition;
+        rpg.item_conditions.insert(weapon_id, c);
+        return c;
     }
     100.0
 }
@@ -1263,7 +1350,9 @@ pub fn degrade_armor_condition(esm: &EsmIndex, rpg: &mut RpgState) -> Option<f32
     let wear = (70.0 / armor_hp).clamp(0.35, 0.65);
     if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == aid) {
         it.condition = (it.condition - wear).clamp(5.0, 100.0);
-        return Some(it.condition);
+        let c = it.condition;
+        rpg.item_conditions.insert(aid, c);
+        return Some(c);
     }
     None
 }
@@ -1329,6 +1418,7 @@ pub fn repair_inventory_item(esm: &EsmIndex, rpg: &mut RpgState, target_form_id:
     if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == target_form_id) {
         it.condition = new_cond;
     }
+    rpg.item_conditions.insert(target_form_id, new_cond);
     RepairOutcome::Repaired {
         item_name,
         donor_name,
@@ -1583,6 +1673,9 @@ fn resolve_projectile_impact(
                 rt.death_anim_time = 0.0;
                 killed = true;
                 rpg.dead_actors.insert(actor.form_id);
+                if proj.from_player {
+                    rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+                }
                 xp_awarded = xp_awarded.saturating_add(25);
                 if let Some(lu) = rpg.award_xp(25) {
                     level_up_toast = Some(lu);
@@ -1649,6 +1742,9 @@ fn resolve_projectile_impact(
                 rt.death_anim_time = 0.0;
                 killed = true;
                 rpg.dead_actors.insert(actor.form_id);
+                if proj.from_player {
+                    rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+                }
                 xp_awarded = 25;
                 level_up_toast = rpg.award_xp(25);
                 quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);

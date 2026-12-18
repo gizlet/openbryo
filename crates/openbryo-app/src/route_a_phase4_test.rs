@@ -722,8 +722,8 @@ pub fn run_test_route_a_phase4(
         14.25,
         &rpg,
     );
-    if sd.version != SAVE_FORMAT_VERSION || sd.version != 7 {
-        return Err(format!("Expected SaveData version 7, got {}", sd.version));
+    if sd.version != SAVE_FORMAT_VERSION || sd.version < 7 {
+        return Err(format!("Expected SaveData version >= 7, got {}", sd.version));
     }
     let json = sd.to_json();
     let parsed = SaveData::from_json(&json).map_err(|e| format!("SaveData v7 parse failed: {e}"))?;

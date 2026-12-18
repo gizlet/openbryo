@@ -997,7 +997,11 @@ impl RadiantAiState {
             let Some(pack) = esm.packages.get(&pid) else {
                 continue;
             };
-            if !pack.schedule.is_active_at_hour(game_hour) {
+            let mut sched = pack.schedule;
+            if let Some(&dur_override) = rpg.pack_duration_overrides.get(&pid) {
+                sched.duration = dur_override.clamp(0, 24) as u8;
+            }
+            if !sched.is_active_at_hour(game_hour) {
                 continue;
             }
 
@@ -1027,11 +1031,12 @@ impl RadiantAiState {
             if target_in_scene {
                 return Some(pack);
             }
-            if self
-                .resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm)
-                .is_some()
-            {
-                return Some(pack);
+            if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm) {
+                if self.navmesh.is_path_link_enabled(hop.door_ref_id)
+                    && !rpg.disabled_path_links.contains(&hop.door_ref_id)
+                {
+                    return Some(pack);
+                }
             }
             if fallback_out_of_scene.is_none()
                 && !matches!(pack.package_type, PACK_TYPE_SLEEP | PACK_TYPE_TRAVEL)
