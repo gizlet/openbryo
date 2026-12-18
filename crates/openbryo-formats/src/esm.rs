@@ -447,6 +447,36 @@ pub struct AlchRecord {
     pub rad_delta: f32,
 }
 
+/// Single `EFID`/`EFIT` effect entry attached to a `SPEL` or `ALCH` record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpellEffectEntry {
+    pub mgef_id: u32,
+    pub magnitude: f32,
+    pub area: u32,
+    pub duration: u32,
+}
+
+/// Bethesda `MGEF` magic/actor effect record (`EDID`, `FULL`, `DATA` archetype + associated `SCPT` FormID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MagicEffectRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `DATA[64..68]`: `1` = Script archetype (`Begin ScriptEffectStart`/`Update`/`Finish`).
+    pub archetype: u32,
+    /// `DATA[8..12]`: associated `SCPT` FormID when `archetype == 1`.
+    pub script_id: Option<u32>,
+}
+
+/// Bethesda `SPEL` actor-effect / spell record (`EDID`, `FULL`, `EFID`/`EFIT` list).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpellRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub effects: Vec<SpellEffectEntry>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AmmoRecord {
     pub form_id: u32,
@@ -1054,7 +1084,12 @@ pub const CTDA_GET_DEAD_COUNT: u16 = 84;
 pub const CTDA_GET_IS_REFERENCE: u16 = 136;
 pub const CTDA_IS_TALKING: u16 = 141;
 pub const CTDA_GET_UNCONSCIOUS: u16 = 242;
+pub const CTDA_IS_IN_INTERIOR_ALT: u16 = 300;
 pub const CTDA_IS_IN_INTERIOR: u16 = 309;
+pub const CTDA_GET_IN_SAME_CELL: u16 = 32;
+pub const CTDA_GET_PC_ENEMY_OF_FACTION: u16 = 197;
+pub const CTDA_GET_PLAYER_TEAMMATE: u16 = 454;
+pub const CTDA_GET_DESTRUCTION_STAGE: u16 = 471;
 pub const CTDA_GET_IN_WORLDSPACE: u16 = 310;
 pub const CTDA_GET_HAS_NOTE: u16 = 382;
 pub const CTDA_GET_OBJECTIVE_COMPLETED: u16 = 420;
@@ -1236,7 +1271,7 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
                 0.0
             }
         }
-        CTDA_IS_IN_INTERIOR => {
+        CTDA_IS_IN_INTERIOR | CTDA_IS_IN_INTERIOR_ALT => {
             if ctx.is_interior { 1.0 } else { 0.0 }
         }
         CTDA_GET_IN_WORLDSPACE => {
@@ -1652,6 +1687,32 @@ pub enum DoorOwner {
     World { world_idx: usize },
 }
 
+/// Persistent `XTEL` teleport door record indexed once during `EsmIndex::open` for generic
+/// cross-cell BFS portal pathfinding (`CellPortalGraph`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoorPortalRecord {
+    pub door_ref_id: u32,
+    pub source_owner: DoorOwner,
+    pub source_pos: [f32; 3],
+    pub dest_door_ref_id: u32,
+    pub dest_pos: [f32; 3],
+    pub dest_rot: [f32; 3],
+    pub flags: u32,
+}
+
+/// Persistent `ACHR`/`ACRE` actor metadata indexed once during `EsmIndex::open` so cross-cell
+/// `WorldActorRegistry` & Radiant AI can identify and spawn persistent NPCs in any cell cleanly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentActorMeta {
+    pub ref_id: u32,
+    pub base_id: u32,
+    pub is_creature: bool,
+    pub edid: String,
+    pub home_owner: DoorOwner,
+    pub home_pos: [f32; 3],
+    pub home_rot_z: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlacedRef {
     pub form_id: u32,
@@ -1762,13 +1823,20 @@ pub struct EsmIndex {
     pub imgs: HashMap<u32, ImgsRecord>,
     pub idles: HashMap<u32, IdleRecord>,
     pub musics: HashMap<u32, MuscRecord>,
+    pub magic_effects: HashMap<u32, MagicEffectRecord>,
+    pub spells: HashMap<u32, SpellRecord>,
+    pub alch_effects: HashMap<u32, Vec<SpellEffectEntry>>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
     pub worlds: Vec<WorldMeta>,
     /// O(1) persistent `REFR`/`ACHR`/`ACRE` -> owning cell/worldspace index built once at open time.
     pub door_owners: HashMap<u32, DoorOwner>,
-    /// O(1) world positions for quest-objective (`QSTA`) & script-referenced persistent refs.
+    /// Complete Mojave-wide `XTEL` teleport door edges (`source -> dest`) for generic BFS routing.
+    pub door_portals: Vec<DoorPortalRecord>,
+    /// Persistent `ACHR`/`ACRE` actor metadata (`ref_id -> base_id, home_owner, home_pos`).
+    pub persistent_actors: HashMap<u32, PersistentActorMeta>,
+    /// O(1) world positions for quest-objective (`QSTA`), `PACK`, & script-referenced persistent refs.
     pub persistent_positions: HashMap<u32, [f32; 3]>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
@@ -1886,11 +1954,16 @@ impl EsmIndex {
         let mut imgs = HashMap::new();
         let mut idles = HashMap::new();
         let mut musics = HashMap::new();
+        let mut magic_effects = HashMap::new();
+        let mut spells = HashMap::new();
+        let mut alch_effects = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
         let mut worlds = Vec::new();
         let mut door_owners = HashMap::new();
+        let mut door_portals = Vec::new();
+        let mut persistent_actors = HashMap::new();
         let mut persistent_positions = HashMap::new();
         let mut dial_grup = None;
 
@@ -1916,7 +1989,7 @@ impl EsmIndex {
                         b"LIGH" => parse_lights_buf(&data, &mut lights)?,
                         b"ARMO" => parse_armors_buf(&data, &mut armors)?,
                         b"WEAP" => parse_weapons_buf(&data, &mut weapons)?,
-                        b"ALCH" => parse_alchs_buf(&data, &mut alchs)?,
+                        b"ALCH" => parse_alchs_buf(&data, &mut alchs, &mut alch_effects)?,
                         b"AMMO" => parse_ammos_buf(&data, &mut ammos)?,
                         b"MISC" => parse_miscs_buf(&data, &mut miscs)?,
                         b"CONT" => parse_containers_buf(&data, &mut containers)?,
@@ -1995,6 +2068,12 @@ impl EsmIndex {
                 } else if &label == b"MUSC" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_muscs_buf(&data, &mut musics)?;
+                } else if &label == b"MGEF" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_magic_effects_buf(&data, &mut magic_effects)?;
+                } else if &label == b"SPEL" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_spells_buf(&data, &mut spells)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -2017,6 +2096,8 @@ impl EsmIndex {
                         &mut interior_cells,
                         None,
                         &mut door_owners,
+                        &mut door_portals,
+                        &mut persistent_actors,
                         &mut persistent_positions,
                     )?;
                 } else if &label == b"WRLD" {
@@ -2026,6 +2107,8 @@ impl EsmIndex {
                         group_end,
                         &mut worlds,
                         &mut door_owners,
+                        &mut door_portals,
+                        &mut persistent_actors,
                         &mut persistent_positions,
                     )?;
                 }
@@ -2059,6 +2142,25 @@ impl EsmIndex {
             for &r in &sc.refs {
                 needed_refs.insert(r);
             }
+        }
+        for pk in packages.values() {
+            if let Some(loc) = pk.location {
+                if loc.loc_id != 0 {
+                    needed_refs.insert(loc.loc_id);
+                }
+            }
+            if let Some(tgt) = pk.target {
+                if tgt.target_id != 0 {
+                    needed_refs.insert(tgt.target_id);
+                }
+            }
+        }
+        for dp in &door_portals {
+            needed_refs.insert(dp.door_ref_id);
+            needed_refs.insert(dp.dest_door_ref_id);
+        }
+        for &aid in persistent_actors.keys() {
+            needed_refs.insert(aid);
         }
         persistent_positions.retain(|id, _| needed_refs.contains(id));
 
@@ -2101,11 +2203,16 @@ impl EsmIndex {
             imgs,
             idles,
             musics,
+            magic_effects,
+            spells,
+            alch_effects,
             texture_sets,
             land_textures,
             interior_cells,
             worlds,
             door_owners,
+            door_portals,
+            persistent_actors,
             persistent_positions,
             loaded_plugins: vec![master_name],
             dial_grup,
@@ -2197,11 +2304,16 @@ impl EsmIndex {
             imgs: HashMap::new(),
             idles: HashMap::new(),
             musics: HashMap::new(),
+            magic_effects: HashMap::new(),
+            spells: HashMap::new(),
+            alch_effects: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
             worlds,
             door_owners,
+            door_portals: Vec::new(),
+            persistent_actors: HashMap::new(),
             persistent_positions: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
@@ -2226,6 +2338,34 @@ impl EsmIndex {
 
     pub fn with_musics(mut self, musics: HashMap<u32, MuscRecord>) -> Self {
         self.musics = musics;
+        self
+    }
+
+    pub fn with_magic_effects(mut self, magic_effects: HashMap<u32, MagicEffectRecord>) -> Self {
+        self.magic_effects = magic_effects;
+        self
+    }
+
+    pub fn with_spells(mut self, spells: HashMap<u32, SpellRecord>) -> Self {
+        self.spells = spells;
+        self
+    }
+
+    pub fn with_alch_effects(mut self, alch_effects: HashMap<u32, Vec<SpellEffectEntry>>) -> Self {
+        self.alch_effects = alch_effects;
+        self
+    }
+
+    pub fn with_door_portals(mut self, door_portals: Vec<DoorPortalRecord>) -> Self {
+        self.door_portals = door_portals;
+        self
+    }
+
+    pub fn with_persistent_actors(
+        mut self,
+        persistent_actors: HashMap<u32, PersistentActorMeta>,
+    ) -> Self {
+        self.persistent_actors = persistent_actors;
         self
     }
 
@@ -5706,6 +5846,8 @@ fn index_cell_group(
     out_cells: &mut Vec<CellMeta>,
     mut persistent_out: Option<&mut Option<ByteSpan>>,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    door_portals: &mut Vec<DoorPortalRecord>,
+    persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
@@ -5732,6 +5874,8 @@ fn index_cell_group(
                         out_cells,
                         None,
                         door_owners,
+                        door_portals,
+                        persistent_actors,
                         persistent_positions,
                     )?;
                 }
@@ -5750,6 +5894,8 @@ fn index_cell_group(
                                 span,
                                 DoorOwner::World { world_idx: wi },
                                 door_owners,
+                                door_portals,
+                                persistent_actors,
                                 persistent_positions,
                             )?;
                         }
@@ -5763,6 +5909,8 @@ fn index_cell_group(
                                 span,
                                 DoorOwner::Interior { cell_idx },
                                 door_owners,
+                                door_portals,
+                                persistent_actors,
                                 persistent_positions,
                             )?;
                         }
@@ -5797,13 +5945,16 @@ fn index_cell_group(
     Ok(())
 }
 
-/// Index ONLY `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs & positions inside a cell
-/// child `GRUP` (`gtype == 6`), skipping `gtype == 9` (Temporary Children) without reading their bytes.
+/// Index ONLY `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs, `XTEL` portals,
+/// actor metadata, and positions inside a cell child `GRUP` (`gtype == 6`), skipping `gtype == 9`
+/// (Temporary Children) without reading their bytes.
 fn index_persistent_refrs_in_child_grup(
     reader: &mut BufferedCursor,
     span: ByteSpan,
     owner: DoorOwner,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    door_portals: &mut Vec<DoorPortalRecord>,
+    persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut pos = span.offset;
@@ -5820,7 +5971,14 @@ fn index_persistent_refrs_in_child_grup(
             let gtype = u32_le(&hdr[12..16]);
             if gtype == 8 {
                 let buf = reader.read_span(pos + 24, size - 24)?;
-                index_refr_headers_buf(&buf, owner, door_owners, persistent_positions);
+                index_refr_headers_buf(
+                    &buf,
+                    owner,
+                    door_owners,
+                    door_portals,
+                    persistent_actors,
+                    persistent_positions,
+                );
             }
             pos += size;
         } else {
@@ -5842,6 +6000,8 @@ fn index_refr_headers_buf(
     buf: &[u8],
     owner: DoorOwner,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    door_portals: &mut Vec<DoorPortalRecord>,
+    persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) {
     let mut pos = 0usize;
@@ -5856,6 +6016,8 @@ fn index_refr_headers_buf(
                 &buf[pos + 24..pos + size],
                 owner,
                 door_owners,
+                door_portals,
+                persistent_actors,
                 persistent_positions,
             );
             pos += size;
@@ -5870,19 +6032,96 @@ fn index_refr_headers_buf(
             && (flags & REC_FLAG_DELETED) == 0
         {
             door_owners.insert(form_id, owner);
+            let is_actor = &sig == b"ACHR" || &sig == b"ACRE";
+            let is_creature = &sig == b"ACRE";
             let raw = &buf[pos + 24..pos + 24 + size];
             if let Ok(body) = maybe_decompress(flags, raw) {
+                let mut ref_pos: Option<[f32; 3]> = None;
+                let mut ref_rot_z: f32 = 0.0;
+                let mut xtel: Option<DoorTeleport> = None;
+                let mut base_id: u32 = 0;
+                let mut edid = String::new();
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-                    if &sub_sig == b"DATA" && sub_data.len() >= 12 {
-                        let p = [
-                            f32_le(&sub_data[0..4]),
-                            f32_le(&sub_data[4..8]),
-                            f32_le(&sub_data[8..12]),
-                        ];
-                        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                            persistent_positions.insert(form_id, p);
+                    match &sub_sig {
+                        b"EDID" if is_actor => edid = read_cstr(sub_data),
+                        b"NAME" if is_actor && sub_data.len() >= 4 => {
+                            base_id = u32_le(&sub_data[0..4]);
                         }
-                        break;
+                        b"DATA" if sub_data.len() >= 12 => {
+                            let p = [
+                                f32_le(&sub_data[0..4]),
+                                f32_le(&sub_data[4..8]),
+                                f32_le(&sub_data[8..12]),
+                            ];
+                            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                                ref_pos = Some(p);
+                                persistent_positions.insert(form_id, p);
+                            }
+                            if sub_data.len() >= 24 {
+                                let rz = f32_le(&sub_data[20..24]);
+                                if rz.is_finite() {
+                                    ref_rot_z = rz;
+                                }
+                            }
+                        }
+                        b"XTEL" if !is_actor && sub_data.len() >= 28 => {
+                            let dest_door = u32_le(&sub_data[0..4]);
+                            let dp = [
+                                f32_le(&sub_data[4..8]),
+                                f32_le(&sub_data[8..12]),
+                                f32_le(&sub_data[12..16]),
+                            ];
+                            let dr = [
+                                f32_le(&sub_data[16..20]),
+                                f32_le(&sub_data[20..24]),
+                                f32_le(&sub_data[24..28]),
+                            ];
+                            let dflags = if sub_data.len() >= 32 {
+                                u32_le(&sub_data[28..32])
+                            } else {
+                                0
+                            };
+                            if dest_door != 0
+                                && dp[0].is_finite()
+                                && dp[1].is_finite()
+                                && dp[2].is_finite()
+                            {
+                                xtel = Some(DoorTeleport {
+                                    dest_door_ref_id: dest_door,
+                                    dest_pos: dp,
+                                    dest_rot: dr,
+                                    flags: dflags,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(xt), Some(sp)) = (xtel, ref_pos) {
+                    door_portals.push(DoorPortalRecord {
+                        door_ref_id: form_id,
+                        source_owner: owner,
+                        source_pos: sp,
+                        dest_door_ref_id: xt.dest_door_ref_id,
+                        dest_pos: xt.dest_pos,
+                        dest_rot: xt.dest_rot,
+                        flags: xt.flags,
+                    });
+                }
+                if is_actor && base_id != 0 {
+                    if let Some(sp) = ref_pos {
+                        persistent_actors.insert(
+                            form_id,
+                            PersistentActorMeta {
+                                ref_id: form_id,
+                                base_id,
+                                is_creature,
+                                edid,
+                                home_owner: owner,
+                                home_pos: sp,
+                                home_rot_z: ref_rot_z,
+                            },
+                        );
                     }
                 }
             }
@@ -5897,6 +6136,8 @@ fn index_wrld_group(
     end: u64,
     out_worlds: &mut Vec<WorldMeta>,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    door_portals: &mut Vec<DoorPortalRecord>,
+    persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
@@ -5924,6 +6165,8 @@ fn index_wrld_group(
                         &mut world.cells,
                         Some(&mut world.persistent_grup),
                         door_owners,
+                        door_portals,
+                        persistent_actors,
                         persistent_positions,
                     )?;
                     for (idx, cell) in world.cells.iter().enumerate() {
@@ -6830,7 +7073,11 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
     })
 }
 
-fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()> {
+fn parse_alchs_buf(
+    buf: &[u8],
+    out: &mut HashMap<u32, AlchRecord>,
+    alch_effects: &mut HashMap<u32, Vec<SpellEffectEntry>>,
+) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"ALCH" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
@@ -6844,6 +7091,7 @@ fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()>
         let mut cur_efid = 0u32;
         let mut max_heal_hp = 0.0f32;
         let mut rad_delta = 0.0f32;
+        let mut effects = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -6869,8 +7117,17 @@ fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()>
                 }
                 b"EFIT" if sub_data.len() >= 20 => {
                     let mag = u32_le(&sub_data[0..4]);
+                    let area = u32_le(&sub_data[4..8]);
                     let dur = u32_le(&sub_data[8..12]);
                     let actor_val = i32_le(&sub_data[16..20]);
+                    if cur_efid != 0 {
+                        effects.push(SpellEffectEntry {
+                            mgef_id: cur_efid,
+                            magnitude: mag as f32,
+                            area,
+                            duration: dur,
+                        });
+                    }
                     let total = (mag as f32) * (dur.max(1) as f32);
                     // ActorValue 16 = Health; MGEF 0x0000014e = RestoreHealth; 0x0009fe63 = Stimpak
                     if actor_val == 16 || cur_efid == 0x0000_014e || cur_efid == 0x0009_fe63 {
@@ -6889,6 +7146,9 @@ fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()>
                 _ => {}
             }
         }
+        if !effects.is_empty() {
+            alch_effects.insert(form_id, effects);
+        }
         out.insert(
             form_id,
             AlchRecord {
@@ -6900,6 +7160,90 @@ fn parse_alchs_buf(buf: &[u8], out: &mut HashMap<u32, AlchRecord>) -> Result<()>
                 value,
                 heal_hp: max_heal_hp,
                 rad_delta,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_magic_effects_buf(buf: &[u8], out: &mut HashMap<u32, MagicEffectRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"MGEF" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut archetype = 0u32;
+        let mut script_id = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 68 => {
+                    let assoc = u32_le(&sub_data[8..12]);
+                    archetype = u32_le(&sub_data[64..68]);
+                    if archetype == 1 && assoc != 0 {
+                        script_id = Some(assoc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            MagicEffectRecord {
+                form_id,
+                edid,
+                full_name,
+                archetype,
+                script_id,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_spells_buf(buf: &[u8], out: &mut HashMap<u32, SpellRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"SPEL" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut cur_efid = 0u32;
+        let mut effects = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"EFID" if sub_data.len() >= 4 => {
+                    cur_efid = u32_le(&sub_data[0..4]);
+                }
+                b"EFIT" if sub_data.len() >= 12 => {
+                    let mag = u32_le(&sub_data[0..4]);
+                    let area = u32_le(&sub_data[4..8]);
+                    let dur = u32_le(&sub_data[8..12]);
+                    if cur_efid != 0 {
+                        effects.push(SpellEffectEntry {
+                            mgef_id: cur_efid,
+                            magnitude: mag as f32,
+                            area,
+                            duration: dur,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            SpellRecord {
+                form_id,
+                edid,
+                full_name,
+                effects,
             },
         );
         Ok(())

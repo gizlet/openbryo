@@ -16,6 +16,7 @@ use openbryo_formats::math::Vec3;
 use crate::actors::ActorInstance;
 use crate::navmesh::NavMeshGraph;
 use crate::physics::SpatialCollider;
+use crate::portal::{CellPortalGraph, PortalHop, PortalNode};
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::{Scene, SceneMarker};
 use crate::script::PLAYER_REF_ID;
@@ -79,12 +80,55 @@ pub struct PackageScriptEvent {
     pub script: CompiledScript,
 }
 
+/// Actor `SCRI` `Begin OnPackageStart` / `OnPackageDone` / `OnPackageEnd` / `OnPackageChange` lifecycle kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageLifecycleKind {
+    Start,
+    Done,
+    End,
+    Change,
+}
+
+/// Lifecycle notification emitted when an actor starts, finishes, or leaves a Radiant AI `PACK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageLifecycleEvent {
+    pub actor_ref_id: u32,
+    pub actor_base_id: u32,
+    pub pack_id: u32,
+    pub kind: PackageLifecycleKind,
+}
+
+/// Generic cross-cell portal transition emitted when an NPC reaches an `XTEL` door on foot!
+#[derive(Clone, Debug)]
+pub struct PortalTransitionEvent {
+    pub actor_idx: usize,
+    pub actor_ref_id: u32,
+    pub actor_base_id: u32,
+    pub is_creature: bool,
+    pub edid: String,
+    pub door_ref_id: u32,
+    pub door_pos: Vec3,
+    pub dest_cell_id: u32,
+    pub dest_cell_name: String,
+    pub dest_world_edid: String,
+    pub dest_pos: Vec3,
+    pub dest_yaw_rad: f32,
+    pub active_pack_id: Option<u32>,
+    pub is_following_player: bool,
+    pub hp: f32,
+    pub door_sound_path: Option<String>,
+}
+
 /// Output events emitted from a single `RadiantAiState::step` call.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
     pub force_greets: Vec<ForceGreetEvent>,
     pub package_scripts: Vec<PackageScriptEvent>,
+    /// Actor `SCRI` package lifecycle transitions (`OnPackageStart`, `OnPackageDone`, `OnPackageEnd`, `OnPackageChange`).
+    pub package_lifecycle: Vec<PackageLifecycleEvent>,
+    /// Cross-cell `XTEL` door crossings executed by Radiant AI NPCs walking out of the current scene.
+    pub portal_transitions: Vec<PortalTransitionEvent>,
     /// Furniture occupancy updates `(actor_ref_id, Option<furniture_ref_id>)` for `IsCurrentFurnitureRef`.
     pub furniture_updates: Vec<(u32, Option<u32>)>,
 }
@@ -126,6 +170,7 @@ struct RadiantActorState {
     bark_cooldown: f32,
     was_near_player: bool,
     forcegreet_done: bool,
+    pack_done_emitted: bool,
     rng_state: u64,
     total_distance_moved: f32,
 }
@@ -160,6 +205,7 @@ impl RadiantActorState {
             bark_cooldown: 0.0,
             was_near_player: false,
             forcegreet_done: false,
+            pack_done_emitted: false,
             rng_state: seed.max(1),
             total_distance_moved: 0.0,
         }
@@ -190,6 +236,7 @@ impl RadiantActorState {
 #[derive(Clone, Debug, Default)]
 pub struct RadiantAiState {
     pub navmesh: NavMeshGraph,
+    pub portal_graph: Option<CellPortalGraph>,
     marker_by_id: HashMap<u32, usize>,
     furniture_indices: Vec<usize>,
     patrol_indices: Vec<usize>,
@@ -198,8 +245,18 @@ pub struct RadiantAiState {
 }
 
 impl RadiantAiState {
-    /// Build a `RadiantAiState` from a loaded `Scene`'s `NAVM` records, `SceneMarker`s, and actors.
-    pub fn new(scene: &Scene, _esm: &EsmIndex) -> Self {
+    /// Build a `RadiantAiState` from a loaded `Scene`'s `NAVM` records, `SceneMarker`s, `XTEL` portals, and actors.
+    pub fn new(scene: &Scene, esm: &EsmIndex) -> Self {
+        let portal_graph = if !esm.door_portals.is_empty() {
+            Some(CellPortalGraph::from_esm(esm))
+        } else {
+            None
+        };
+        Self::new_with_portal_graph(scene, portal_graph)
+    }
+
+    /// Build a `RadiantAiState` reusing a prebuilt `CellPortalGraph` (zero rebuild cost across cell switches).
+    pub fn new_with_portal_graph(scene: &Scene, portal_graph: Option<CellPortalGraph>) -> Self {
         let navmesh = NavMeshGraph::from_records(&scene.navmeshes);
         let mut marker_by_id = HashMap::with_capacity(scene.markers.len());
         let mut furniture_indices = Vec::new();
@@ -224,12 +281,18 @@ impl RadiantAiState {
 
         Self {
             navmesh,
+            portal_graph,
             marker_by_id,
             furniture_indices,
             patrol_indices,
             global_bark_cooldown: 0.0,
             actors,
         }
+    }
+
+    /// Attach or override the `CellPortalGraph` used for cross-cell NPC portal walking.
+    pub fn set_portal_graph(&mut self, graph: CellPortalGraph) {
+        self.portal_graph = Some(graph);
     }
 
     /// Set a script/quest-level override `PACK` FormID on an actor (highest priority, `AddScriptPackage`).
@@ -458,7 +521,8 @@ impl RadiantAiState {
                 };
 
             if self.actors[i].active_pack_id != pack_id {
-                // Emit `POEA` (OnEnd) for previous package and `POBA` (OnBegin) for new package!
+                // Emit `POEA` (OnEnd) + `OnPackageEnd`/`OnPackageChange` for previous package
+                // and `POBA` (OnBegin) + `OnPackageStart` for new package!
                 if let Some(old_pid) = self.actors[i].active_pack_id {
                     if let Some(old_pack) = esm.packages.get(&old_pid) {
                         if let Some(sc) = &old_pack.on_end_script {
@@ -468,6 +532,20 @@ impl RadiantAiState {
                                 script: sc.clone(),
                             });
                         }
+                    }
+                    events.package_lifecycle.push(PackageLifecycleEvent {
+                        actor_ref_id: actor.form_id,
+                        actor_base_id: actor.base_id,
+                        pack_id: old_pid,
+                        kind: PackageLifecycleKind::End,
+                    });
+                    if !self.actors[i].pack_done_emitted {
+                        events.package_lifecycle.push(PackageLifecycleEvent {
+                            actor_ref_id: actor.form_id,
+                            actor_base_id: actor.base_id,
+                            pack_id: old_pid,
+                            kind: PackageLifecycleKind::Change,
+                        });
                     }
                 }
                 if let Some(new_pid) = pack_id {
@@ -480,6 +558,12 @@ impl RadiantAiState {
                             });
                         }
                     }
+                    events.package_lifecycle.push(PackageLifecycleEvent {
+                        actor_ref_id: actor.form_id,
+                        actor_base_id: actor.base_id,
+                        pack_id: new_pid,
+                        kind: PackageLifecycleKind::Start,
+                    });
                 }
                 self.actors[i].active_pack_id = pack_id;
                 self.actors[i].active_pack_edid = pack_edid;
@@ -487,9 +571,71 @@ impl RadiantAiState {
                 self.actors[i].clear_path();
                 self.actors[i].waiting_for_player = false;
                 self.actors[i].forcegreet_done = false;
+                self.actors[i].pack_done_emitted = false;
                 self.actors[i].is_seated = false;
                 self.actors[i].seated_furniture_ref_id = None;
                 self.actors[i].claimed_furniture_idx = None;
+            }
+
+            // 2b. Generic Cross-Cell Portal Navigation: if the active `PACK`'s target resolves to a
+            //     DIFFERENT cell reachable via `CellPortalGraph`, walk along `NAVM` straight to the
+            //     first hop's `XTEL` door (`dist <= 65u`), exit the current scene, and emit
+            //     `PortalTransitionEvent` so `WorldActorRegistry` persists the actor in the destination!
+            if let Some(pack) = chosen_pack {
+                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm) {
+                    let scene_door = scene.doors.iter().find(|d| d.form_id == hop.door_ref_id);
+                    let door_goal = scene_door
+                        .map(|d| d.pos)
+                        .unwrap_or(hop.door_pos);
+                    let door_sound = scene_door.and_then(|d| d.open_sound_path.clone());
+                    let walk_speed = if pack_type == PACK_TYPE_FLEE_NOT_COMBAT {
+                        148.0
+                    } else {
+                        118.0
+                    };
+                    let arrived = self.step_travel_or_escort(
+                        i,
+                        dt,
+                        door_goal,
+                        false,
+                        player_foot_pos,
+                        walk_speed,
+                        65.0,
+                        actor,
+                        rt,
+                        &scene.collider,
+                    );
+                    if arrived || horiz_dist(rt.pos, door_goal) <= 65.0 {
+                        self.actors[i].clear_path();
+                        self.actors[i].is_seated = false;
+                        self.actors[i].seated_furniture_ref_id = None;
+                        self.actors[i].claimed_furniture_idx = None;
+                        rt.current_furniture_ref_id = None;
+                        rt.state = ActorAiState::Inactive;
+                        events.portal_transitions.push(PortalTransitionEvent {
+                            actor_idx: i,
+                            actor_ref_id: actor.form_id,
+                            actor_base_id: actor.base_id,
+                            is_creature: actor.is_creature,
+                            edid: actor.edid.clone(),
+                            door_ref_id: hop.door_ref_id,
+                            door_pos: door_goal,
+                            dest_cell_id: hop.dest_cell_id,
+                            dest_cell_name: hop.dest_cell_name,
+                            dest_world_edid: hop.dest_world_edid,
+                            dest_pos: hop.dest_pos,
+                            dest_yaw_rad: hop.dest_yaw_rad,
+                            active_pack_id: self.actors[i].override_pack_id,
+                            is_following_player: rt.following_player,
+                            hp: rt.hp.max(1.0),
+                            door_sound_path: door_sound,
+                        });
+                        if prev_seated_furn.is_some() {
+                            events.furniture_updates.push((actor.form_id, None));
+                        }
+                    }
+                    continue;
+                }
             }
 
             match pack_type {
@@ -520,6 +666,17 @@ impl RadiantAiState {
                         &scene.collider,
                     );
                     if arrived {
+                        if !self.actors[i].pack_done_emitted {
+                            self.actors[i].pack_done_emitted = true;
+                            if let Some(pid) = pack_id {
+                                events.package_lifecycle.push(PackageLifecycleEvent {
+                                    actor_ref_id: actor.form_id,
+                                    actor_base_id: actor.base_id,
+                                    pack_id: pid,
+                                    kind: PackageLifecycleKind::Done,
+                                });
+                            }
+                        }
                         if let Some(fid) = target_furn_id {
                             self.actors[i].is_seated = true;
                             self.actors[i].seated_furniture_ref_id = Some(fid);
@@ -554,7 +711,7 @@ impl RadiantAiState {
                         .resolve_ref_position(loc_ref_id, &actor_positions, scene)
                         .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
                         .unwrap_or(rt.home_pos);
-                    self.step_travel_or_escort(
+                    let arrived = self.step_travel_or_escort(
                         i,
                         dt,
                         dest,
@@ -566,6 +723,17 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
+                    if arrived && !self.actors[i].pack_done_emitted {
+                        self.actors[i].pack_done_emitted = true;
+                        if let Some(pid) = pack_id {
+                            events.package_lifecycle.push(PackageLifecycleEvent {
+                                actor_ref_id: actor.form_id,
+                                actor_base_id: actor.base_id,
+                                pack_id: pid,
+                                kind: PackageLifecycleKind::Done,
+                            });
+                        }
+                    }
                 }
                 PACK_TYPE_DIALOGUE => {
                     // Generic Bethesda ForceGreet (`PACK_TYPE_DIALOGUE`): walk to the player/marker
@@ -592,6 +760,15 @@ impl RadiantAiState {
                                     actor_form_id: actor.form_id,
                                     pack_id: pid,
                                 });
+                                if !self.actors[i].pack_done_emitted {
+                                    self.actors[i].pack_done_emitted = true;
+                                    events.package_lifecycle.push(PackageLifecycleEvent {
+                                        actor_ref_id: actor.form_id,
+                                        actor_base_id: actor.base_id,
+                                        pack_id: pid,
+                                        kind: PackageLifecycleKind::Done,
+                                    });
+                                }
                             }
                         } else if dist_to_player < 950.0 {
                             self.step_travel_or_escort(
@@ -829,7 +1006,8 @@ impl RadiantAiState {
                 continue;
             }
 
-            // Prefer packages whose `PLDT` reference actually exists in the current scene.
+            // Prefer packages whose `PLDT` reference exists in the current scene OR resolves cleanly
+            // to a reachable cross-cell destination via `CellPortalGraph`!
             let target_in_scene = match pack.location.as_ref() {
                 None => true,
                 Some(loc) => match loc.loc_type {
@@ -848,7 +1026,14 @@ impl RadiantAiState {
 
             if target_in_scene {
                 return Some(pack);
-            } else if fallback_out_of_scene.is_none()
+            }
+            if self
+                .resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm)
+                .is_some()
+            {
+                return Some(pack);
+            }
+            if fallback_out_of_scene.is_none()
                 && !matches!(pack.package_type, PACK_TYPE_SLEEP | PACK_TYPE_TRAVEL)
             {
                 fallback_out_of_scene = Some(pack);
@@ -858,6 +1043,38 @@ impl RadiantAiState {
         }
 
         fallback_out_of_scene.or(fallback_sleep)
+    }
+
+    /// If `pack` targets a location in a DIFFERENT cell that is reachable through `self.portal_graph`,
+    /// return the first `PortalHop` door to walk toward in `scene`!
+    fn resolve_cross_cell_first_hop(
+        &self,
+        pack: &PackageRecord,
+        scene: &Scene,
+        actor_pos: Vec3,
+        esm: &EsmIndex,
+    ) -> Option<PortalHop> {
+        if !matches!(
+            pack.package_type,
+            PACK_TYPE_TRAVEL
+                | PACK_TYPE_EAT
+                | PACK_TYPE_SLEEP
+                | PACK_TYPE_SANDBOX
+                | PACK_TYPE_FLEE_NOT_COMBAT
+                | PACK_TYPE_DIALOGUE
+                | PACK_TYPE_ESCORT
+                | PACK_TYPE_GUARD
+        ) {
+            return None;
+        }
+        let graph = self.portal_graph.as_ref()?;
+        let cur_node = PortalNode::from_scene(scene, esm)?;
+        let dest = graph.resolve_package_destination(pack, esm)?;
+        if dest.node == cur_node {
+            return None;
+        }
+        let hops = graph.find_portal_path_nodes(cur_node, dest.node, Some(actor_pos), dest.pos)?;
+        hops.into_iter().next()
     }
 
     fn resolve_ref_position(

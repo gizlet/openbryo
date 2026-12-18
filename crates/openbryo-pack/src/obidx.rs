@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, ByteSpan, CellLighting, CellMeta,
     CompiledScript, Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo,
-    DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
-    HeadPartRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, LandTexture,
-    LeveledCreatureRecord, LeveledItemRecord, LightRecord, LoadingScreenRecord, MessageRecord,
-    MiscRecord, MuscRecord, NpcRecord, PackageLocation, PackageRecord, PackageSchedule,
-    PackageTarget, QuestObjective, QuestRecord, QuestStage, RaceGenderParts, RaceRecord,
-    ReputationRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem, TerminalRecord,
+    DialogueTopic, DoorOwner, DoorPortalRecord, EsmIndex, EyesRecord, FormListRecord, GlobalRecord,
+    HairRecord, HeadPartRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord,
+    LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord, LoadingScreenRecord,
+    MagicEffectRecord, MessageRecord, MiscRecord, MuscRecord, NpcRecord, PackageLocation,
+    PackageRecord, PackageSchedule, PackageTarget, PersistentActorMeta, QuestObjective,
+    QuestRecord, QuestStage, RaceGenderParts, RaceRecord, ReputationRecord, ScriptRecord,
+    ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TerminalMenuItem, TerminalRecord,
     TextureSet, WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
@@ -615,12 +616,100 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&m.filename);
     }
 
-    // 37. Persistent ref positions (for QSTA compass & MoveTo resolution)
+    // 37. Persistent ref positions (for QSTA compass, PACK targets & MoveTo resolution)
     let ppos_keys = sorted_keys(&esm.persistent_positions);
     w.write_u32(ppos_keys.len() as u32);
     for k in ppos_keys {
         w.write_u32(k);
         w.write_f32x3(esm.persistent_positions[&k]);
+    }
+
+    // 38. Magic Effects (`MGEF`)
+    let mgef_keys = sorted_keys(&esm.magic_effects);
+    w.write_u32(mgef_keys.len() as u32);
+    for k in mgef_keys {
+        let m = &esm.magic_effects[&k];
+        w.write_u32(m.form_id);
+        w.write_str(&m.edid);
+        w.write_str(&m.full_name);
+        w.write_u32(m.archetype);
+        w.write_opt_u32(m.script_id);
+    }
+
+    // 39. Spells (`SPEL`)
+    let spel_keys = sorted_keys(&esm.spells);
+    w.write_u32(spel_keys.len() as u32);
+    for k in spel_keys {
+        let s = &esm.spells[&k];
+        w.write_u32(s.form_id);
+        w.write_str(&s.edid);
+        w.write_str(&s.full_name);
+        w.write_u32(s.effects.len() as u32);
+        for ef in &s.effects {
+            w.write_u32(ef.mgef_id);
+            w.write_f32(ef.magnitude);
+            w.write_u32(ef.area);
+            w.write_u32(ef.duration);
+        }
+    }
+
+    // 40. Alchemy scripted/effect lists (`ALCH` `EFID`/`EFIT`)
+    let alch_ef_keys = sorted_keys(&esm.alch_effects);
+    w.write_u32(alch_ef_keys.len() as u32);
+    for k in alch_ef_keys {
+        let list = &esm.alch_effects[&k];
+        w.write_u32(k);
+        w.write_u32(list.len() as u32);
+        for ef in list {
+            w.write_u32(ef.mgef_id);
+            w.write_f32(ef.magnitude);
+            w.write_u32(ef.area);
+            w.write_u32(ef.duration);
+        }
+    }
+
+    // 41. Cross-cell `XTEL` Door Portals (`CellPortalGraph`)
+    w.write_u32(esm.door_portals.len() as u32);
+    for dp in &esm.door_portals {
+        w.write_u32(dp.door_ref_id);
+        match dp.source_owner {
+            DoorOwner::Interior { cell_idx } => {
+                w.write_u8(0);
+                w.write_u32(cell_idx as u32);
+            }
+            DoorOwner::World { world_idx } => {
+                w.write_u8(1);
+                w.write_u32(world_idx as u32);
+            }
+        }
+        w.write_f32x3(dp.source_pos);
+        w.write_u32(dp.dest_door_ref_id);
+        w.write_f32x3(dp.dest_pos);
+        w.write_f32x3(dp.dest_rot);
+        w.write_u32(dp.flags);
+    }
+
+    // 42. Persistent Actor Metadata (`ACHR`/`ACRE`)
+    let pa_keys = sorted_keys(&esm.persistent_actors);
+    w.write_u32(pa_keys.len() as u32);
+    for k in pa_keys {
+        let pa = &esm.persistent_actors[&k];
+        w.write_u32(pa.ref_id);
+        w.write_u32(pa.base_id);
+        w.write_bool(pa.is_creature);
+        w.write_str(&pa.edid);
+        match pa.home_owner {
+            DoorOwner::Interior { cell_idx } => {
+                w.write_u8(0);
+                w.write_u32(cell_idx as u32);
+            }
+            DoorOwner::World { world_idx } => {
+                w.write_u8(1);
+                w.write_u32(world_idx as u32);
+            }
+        }
+        w.write_f32x3(pa.home_pos);
+        w.write_f32(pa.home_rot_z);
     }
 
     w.into_bytes()
@@ -1640,6 +1729,132 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         persistent_positions.insert(fid, pos);
     }
 
+    // 38. Magic Effects (`MGEF`)
+    let mgef_n = r.read_u32()? as usize;
+    let mut magic_effects = HashMap::with_capacity(mgef_n);
+    for _ in 0..mgef_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let archetype = r.read_u32()?;
+        let script_id = r.read_opt_u32()?;
+        magic_effects.insert(
+            form_id,
+            MagicEffectRecord {
+                form_id,
+                edid,
+                full_name,
+                archetype,
+                script_id,
+            },
+        );
+    }
+
+    // 39. Spells (`SPEL`)
+    let spel_n = r.read_u32()? as usize;
+    let mut spells = HashMap::with_capacity(spel_n);
+    for _ in 0..spel_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let full_name = r.read_str()?;
+        let en = r.read_u32()? as usize;
+        let mut effects = Vec::with_capacity(en);
+        for _ in 0..en {
+            effects.push(SpellEffectEntry {
+                mgef_id: r.read_u32()?,
+                magnitude: r.read_f32()?,
+                area: r.read_u32()?,
+                duration: r.read_u32()?,
+            });
+        }
+        spells.insert(
+            form_id,
+            SpellRecord {
+                form_id,
+                edid,
+                full_name,
+                effects,
+            },
+        );
+    }
+
+    // 40. Alchemy effect lists (`ALCH`)
+    let alch_ef_n = r.read_u32()? as usize;
+    let mut alch_effects = HashMap::with_capacity(alch_ef_n);
+    for _ in 0..alch_ef_n {
+        let form_id = r.read_u32()?;
+        let en = r.read_u32()? as usize;
+        let mut effects = Vec::with_capacity(en);
+        for _ in 0..en {
+            effects.push(SpellEffectEntry {
+                mgef_id: r.read_u32()?,
+                magnitude: r.read_f32()?,
+                area: r.read_u32()?,
+                duration: r.read_u32()?,
+            });
+        }
+        alch_effects.insert(form_id, effects);
+    }
+
+    // 41. Cross-cell `XTEL` Door Portals
+    let dp_n = r.read_u32()? as usize;
+    let mut door_portals = Vec::with_capacity(dp_n);
+    for _ in 0..dp_n {
+        let door_ref_id = r.read_u32()?;
+        let kind = r.read_u8()?;
+        let idx = r.read_u32()? as usize;
+        let source_owner = if kind == 0 {
+            DoorOwner::Interior { cell_idx: idx }
+        } else {
+            DoorOwner::World { world_idx: idx }
+        };
+        let source_pos = r.read_f32x3()?;
+        let dest_door_ref_id = r.read_u32()?;
+        let dest_pos = r.read_f32x3()?;
+        let dest_rot = r.read_f32x3()?;
+        let flags = r.read_u32()?;
+        door_portals.push(DoorPortalRecord {
+            door_ref_id,
+            source_owner,
+            source_pos,
+            dest_door_ref_id,
+            dest_pos,
+            dest_rot,
+            flags,
+        });
+    }
+
+    // 42. Persistent Actor Metadata
+    let pa_n = r.read_u32()? as usize;
+    let mut persistent_actors = HashMap::with_capacity(pa_n);
+    for _ in 0..pa_n {
+        let ref_id = r.read_u32()?;
+        let base_id = r.read_u32()?;
+        let is_creature = r.read_bool()?;
+        let edid = r.read_str()?;
+        let kind = r.read_u8()?;
+        let idx = r.read_u32()? as usize;
+        let home_owner = if kind == 0 {
+            DoorOwner::Interior { cell_idx: idx }
+        } else {
+            DoorOwner::World { world_idx: idx }
+        };
+        let home_pos = r.read_f32x3()?;
+        let home_rot_z = r.read_f32()?;
+        persistent_actors.insert(
+            ref_id,
+            PersistentActorMeta {
+                ref_id,
+                base_id,
+                is_creature,
+                edid,
+                home_owner,
+                home_pos,
+                home_rot_z,
+            },
+        );
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1682,6 +1897,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_imgs(imgs)
     .with_idles(idles)
     .with_musics(musics)
+    .with_magic_effects(magic_effects)
+    .with_spells(spells)
+    .with_alch_effects(alch_effects)
+    .with_door_portals(door_portals)
+    .with_persistent_actors(persistent_actors)
     .with_persistent_positions(persistent_positions))
 }
 

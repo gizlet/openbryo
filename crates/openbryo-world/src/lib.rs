@@ -6,6 +6,7 @@ pub mod identity;
 pub mod navmesh;
 pub mod physics;
 pub mod polish;
+pub mod portal;
 pub mod radiant;
 pub mod rpg;
 pub mod save;
