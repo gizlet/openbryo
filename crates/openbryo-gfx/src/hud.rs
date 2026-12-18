@@ -151,6 +151,7 @@ pub struct PipBoyItemRow {
     pub name: String,
     pub count: u32,
     pub equipped: bool,
+    pub condition: Option<f32>,
     pub stats_short: String,
     pub detail_lines: Vec<String>,
     pub action_hint: String,
@@ -223,6 +224,13 @@ pub struct PipBoyUiState {
     pub radio_station: u8,
     pub radio_track: Option<String>,
     pub local_map: Option<PipBoyLocalMapUi>,
+    /// Route A Phase 3: Radiation (`0..=1000`), Radiation Sickness tier label, 6-limb health (`0..=100`),
+    /// active `MGEF` timed buffs `(label, remaining_secs)`, and real ESM `PERK` names.
+    pub rads: f32,
+    pub rad_stage_label: String,
+    pub limb_conditions: [f32; 6],
+    pub active_effects: Vec<(String, f32)>,
+    pub esm_perk_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -247,9 +255,19 @@ pub struct CharGenUiState {
     pub status_line: String,
 }
 
+/// Real `FalloutNV.esm` playable `PERK` row rendered in Level-Up Step 2.
+#[derive(Clone, Debug)]
+pub struct LevelUpPerkRow {
+    pub form_id: u32,
+    pub name: String,
+    pub desc: String,
+    pub min_level: u8,
+    pub rank_label: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LevelUpUiState {
-    /// `0` = Allocate skill points across 13 skills, `1` = Pick 1 starter Perk.
+    /// `0` = Allocate skill points across 13 skills, `1` = Pick 1 real ESM Perk.
     pub step: u8,
     pub new_level: u32,
     pub points_remaining: u32,
@@ -258,6 +276,7 @@ pub struct LevelUpUiState {
     pub skill_selected: usize,
     pub perk_selected: usize,
     pub owned_perks: Vec<u8>,
+    pub esm_perks: Vec<LevelUpPerkRow>,
     pub has_pending_perk: bool,
     pub status_line: String,
 }
@@ -649,13 +668,15 @@ pub struct CraftIngredientRow {
 pub struct CraftRecipeRow {
     pub name: String,
     pub effect: String,
-    pub req_survival: u8,
+    pub req_skill_label: String,
+    pub skill_met: bool,
     pub craftable: bool,
     pub ingredients: Vec<CraftIngredientRow>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CraftUiState {
+    pub station_title: String,
     pub survival_skill: u8,
     pub recipes: Vec<CraftRecipeRow>,
     pub selected: usize,
@@ -731,6 +752,10 @@ pub struct HudState {
     pub imad_vignette_alpha: f32,
     /// Generic zero-FBO `TriggerScreenSplatter` peripheral crimson splatter alpha `[0.0..=1.0]`.
     pub imad_splatter_alpha: f32,
+    /// Route A Phase 3: Player radiation (`0..=1000`), sickness label, and active weather indicator.
+    pub rads: f32,
+    pub rad_stage_label: Option<String>,
+    pub weather_badge: Option<String>,
     pub toast: Option<String>,
     pub overlay: UiOverlay,
 }
@@ -770,6 +795,9 @@ impl Default for HudState {
             imad_tint_rgba: [0.0; 4],
             imad_vignette_alpha: 0.0,
             imad_splatter_alpha: 0.0,
+            rads: 0.0,
+            rad_stage_label: None,
+            weather_badge: None,
             toast: None,
             overlay: UiOverlay::None,
         }
@@ -1555,6 +1583,54 @@ fn draw_ingame_hud(
     let bl_h = (th * 2.0 + 38.0 * s).max(58.0 * s);
     let bl_x = 10.0 * s;
     let bl_y = (h - bl_h - 10.0 * s).floor();
+
+    // Route A Phase 3: Compact Fallout `RAD` / Weather badge neatly above bottom-left HP bar
+    let mut badge_y = bl_y - 4.0 * s;
+    if state.rads > 0.5 {
+        let rad_h = th + 8.0 * s;
+        badge_y -= rad_h;
+        let rad_col = if state.rads >= 600.0 {
+            COL_RED
+        } else if state.rads >= 200.0 {
+            COL_AMBER_BRIGHT
+        } else {
+            COL_GREEN
+        };
+        let rad_txt = match state.rad_stage_label.as_deref() {
+            Some(lbl) if !lbl.is_empty() && state.rads >= 200.0 => {
+                format!("RAD {:.0} · {}", state.rads, lbl)
+            }
+            _ => format!("RAD {:.0}", state.rads),
+        };
+        let rw = (cv.measure(&rad_txt, s) + 16.0 * s).min(bl_w);
+        cv.panel(bl_x, badge_y, rw, rad_h, 1.2 * s, COL_BG, rad_col);
+        cv.text_shadow(
+            bl_x + 8.0 * s,
+            badge_y + 4.0 * s,
+            s,
+            &cv.truncate(&rad_txt, s, rw - 12.0 * s),
+            rad_col,
+            COL_SHADOW,
+        );
+        badge_y -= 4.0 * s;
+    }
+    if let Some(wb) = state.weather_badge.as_deref() {
+        if !wb.is_empty() {
+            let wh = th + 7.0 * s;
+            badge_y -= wh;
+            let ww = (cv.measure(wb, s) + 14.0 * s).min(bl_w);
+            cv.panel(bl_x, badge_y, ww, wh, 1.0 * s, COL_BG, COL_AMBER_DIM);
+            cv.text_shadow(
+                bl_x + 7.0 * s,
+                badge_y + 3.5 * s,
+                s,
+                &cv.truncate(wb, s, ww - 10.0 * s),
+                COL_AMBER,
+                COL_SHADOW,
+            );
+        }
+    }
+
     let hp_frac = (state.hp / state.max_hp.max(1.0)).clamp(0.0, 1.0);
     let hp_col = if hp_frac < 0.30 { COL_RED } else { COL_AMBER };
     cv.panel(bl_x, bl_y, bl_w, bl_h, 1.5 * s, COL_BG, hp_col);
@@ -2458,8 +2534,90 @@ fn draw_levelup_overlay(
         };
         let col = if lu.points_remaining == 0 { COL_GREEN_TEXT } else { COL_AMBER_DIM };
         cv.text_shadow(right_x + 2.0 * s, next_y + 2.0 * s, s, &cv.truncate(next_msg, s, col_w), col, COL_SHADOW);
+    } else if !lu.esm_perks.is_empty() {
+        // Step 2 (Route A Phase 3): Real scrollable `FalloutNV.esm` playable `PERK` picker!
+        let left_w = ((pw - pad * 3.0) * 0.48).floor();
+        let right_x = px + pad * 2.0 + left_w;
+        let right_w = (px + pw - pad - right_x).max(100.0 * s);
+        cv.rect(
+            right_x - 6.0 * s,
+            content_top,
+            (1.0 * s).max(1.0),
+            footer_y - content_top - 8.0 * s,
+            COL_AMBER_DIM,
+        );
+
+        let avail_h = (footer_y - content_top - 22.0 * s).max(120.0 * s);
+        let row_h = (th + 7.0 * s).max(22.0 * s);
+        let max_rows = ((avail_h / row_h).floor() as usize).clamp(4, 11);
+        let sel = lu.perk_selected.min(lu.esm_perks.len() - 1);
+        let scroll = if sel >= max_rows {
+            sel + 1 - max_rows
+        } else {
+            0
+        };
+
+        for (vi, idx) in (scroll..(scroll + max_rows).min(lu.esm_perks.len())).enumerate() {
+            let p = &lu.esm_perks[idx];
+            let ry = content_top + 4.0 * s + (vi as f32) * row_h;
+            let is_sel = idx == sel;
+            let lbl = format!("{} [Lv.{}]", p.name, p.min_level);
+            let clip = cv.truncate(&lbl, s, left_w - 6.0 * s);
+            if is_sel {
+                cv.rect(
+                    px + pad - 2.0 * s,
+                    ry - 1.5 * s,
+                    left_w + 4.0 * s,
+                    row_h - 3.0 * s,
+                    COL_GREEN,
+                );
+                cv.text(px + pad + 2.0 * s, ry + 2.0 * s, s, &clip, COL_DARK_TEXT);
+            } else {
+                cv.text_shadow(px + pad + 2.0 * s, ry + 2.0 * s, s, &clip, COL_AMBER_BRIGHT, COL_SHADOW);
+            }
+        }
+
+        if lu.esm_perks.len() > max_rows {
+            let count_txt = format!("{}/{}", sel + 1, lu.esm_perks.len());
+            let cw = cv.measure(&count_txt, s);
+            cv.text_shadow(
+                px + pad + left_w - cw,
+                footer_y - th - 10.0 * s,
+                s,
+                &count_txt,
+                COL_AMBER_DIM,
+                COL_SHADOW,
+            );
+        }
+
+        let sp = &lu.esm_perks[sel];
+        let mut ry = content_top + 6.0 * s;
+        for line in cv.wrap(&sp.name, s, right_w).into_iter().take(2) {
+            cv.text_shadow(right_x, ry, s, &line, COL_GREEN_TEXT, COL_SHADOW);
+            ry += line_h + 1.0 * s;
+        }
+        let meta = match lang {
+            UiLang::En => format!("Req. Lv.{}  |  {}  |  ESM PERK", sp.min_level, sp.rank_label),
+            UiLang::Zh => format!("需要等级 {}  |  {}  |  ESM 专长", sp.min_level, sp.rank_label),
+        };
+        cv.text_shadow(right_x, ry, s, &cv.truncate(&meta, s, right_w), COL_AMBER, COL_SHADOW);
+        ry += line_h + 3.0 * s;
+        cv.rect(right_x, ry, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        ry += 7.0 * s;
+        let desc_txt = if sp.desc.trim().is_empty() {
+            lang.pick("Applies permanent Fallout: New Vegas perk bonus.", "提供永久废土专长加成。")
+        } else {
+            sp.desc.as_str()
+        };
+        for line in cv.wrap(desc_txt, s, right_w).into_iter().take(7) {
+            if ry + th >= footer_y - 18.0 * s {
+                break;
+            }
+            cv.text_shadow(right_x, ry, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
+            ry += line_h + 2.0 * s;
+        }
     } else {
-        // Step 2: 7 starter Perks on left, full effect description on right
+        // Fallback: 7 starter Perks on left, full effect description on right
         let left_w = ((pw - pad * 3.0) * 0.48).floor();
         let right_x = px + pad * 2.0 + left_w;
         let right_w = (px + pw - pad - right_x).max(100.0 * s);
@@ -2529,7 +2687,7 @@ fn draw_pipboy_overlay(
     let row_h = cv.row_h(s);
 
     let pw = (w - 20.0 * s).min(612.0 * s);
-    let ph = (h - 20.0 * s).min(360.0 * s);
+    let ph = (h - 20.0 * s).min(412.0 * s);
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
     cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
@@ -2594,39 +2752,97 @@ fn draw_pipboy_overlay(
 
             let hp_line = format!("{}: {:.0} / {:.0}", lang.pick("HP", "生命"), pb.hp.ceil(), pb.max_hp);
             cv.text_shadow(px + pad_x, y, s, &hp_line, COL_AMBER_BRIGHT, COL_SHADOW);
-            cv.bar(px + pad_x, y + th + 2.0 * s, left_w, 6.0 * s, (pb.hp / pb.max_hp.max(1.0)).clamp(0.0, 1.0), COL_AMBER);
-            y += th + 12.0 * s;
+            cv.bar(px + pad_x, y + th + 2.0 * s, left_w, 5.5 * s, (pb.hp / pb.max_hp.max(1.0)).clamp(0.0, 1.0), COL_AMBER);
+            y += th + 10.0 * s;
 
             let ap_line = format!("{}: {:.0} / {:.0}", lang.pick("AP", "行动"), pb.ap.ceil(), pb.max_ap);
             cv.text_shadow(px + pad_x, y, s, &ap_line, COL_AMBER_BRIGHT, COL_SHADOW);
-            cv.bar(px + pad_x, y + th + 2.0 * s, left_w, 6.0 * s, (pb.ap / pb.max_ap.max(1.0)).clamp(0.0, 1.0), COL_AMBER);
-            y += th + 14.0 * s;
+            cv.bar(px + pad_x, y + th + 2.0 * s, left_w, 5.5 * s, (pb.ap / pb.max_ap.max(1.0)).clamp(0.0, 1.0), COL_AMBER);
+            y += th + 10.0 * s;
+
+            // Route A Phase 3: Radiation Meter + Sickness Tier (`0..=1000` RADs)
+            let rad_col = if pb.rads >= 600.0 {
+                COL_RED
+            } else if pb.rads >= 200.0 {
+                COL_AMBER_BRIGHT
+            } else {
+                COL_GREEN
+            };
+            let rad_line = if pb.rads > 0.5 && !pb.rad_stage_label.is_empty() {
+                format!("{}: {:.0}/1000 ({})", lang.pick("RAD", "辐射"), pb.rads, pb.rad_stage_label)
+            } else {
+                format!("{}: {:.0} / 1000", lang.pick("RAD", "辐射"), pb.rads)
+            };
+            cv.text_shadow(px + pad_x, y, s, &cv.truncate(&rad_line, s, left_w), rad_col, COL_SHADOW);
+            cv.bar(px + pad_x, y + th + 2.0 * s, left_w, 5.5 * s, (pb.rads / 1000.0).clamp(0.0, 1.0), rad_col);
+            y += th + 11.0 * s;
+
+            // Route A Phase 3: 6-Limb Condition Grid (`BPTD` Head / Torso / Arms / Legs)
+            cv.rect(px + pad_x, y, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+            y += 4.0 * s;
+            let limb_hdr = lang.pick("LIMB CONDITION (BPTD)", "肢体健康度");
+            cv.text_shadow(px + pad_x, y, s, limb_hdr, COL_GREEN_TEXT, COL_SHADOW);
+            y += line_h + 1.0 * s;
+            let limb_names_en = ["HEAD", "TORSO", "L.ARM", "R.ARM", "L.LEG", "R.LEG"];
+            let limb_names_zh = ["头部", "躯干", "左臂", "右臂", "左腿", "右腿"];
+            let half_lw = (left_w - 8.0 * s) * 0.5;
+            for row in 0..3 {
+                if y + th + 6.0 * s >= footer_y - 36.0 * s {
+                    break;
+                }
+                for col in 0..2 {
+                    let li = row * 2 + col;
+                    let lx = px + pad_x + (col as f32) * (half_lw + 8.0 * s);
+                    let cond = pb.limb_conditions[li].clamp(0.0, 100.0);
+                    let crippled = cond <= 0.5;
+                    let lcol = if crippled {
+                        COL_RED
+                    } else if cond < 50.0 {
+                        COL_AMBER_BRIGHT
+                    } else {
+                        COL_GREEN
+                    };
+                    let lname = match lang {
+                        UiLang::En => limb_names_en[li],
+                        UiLang::Zh => limb_names_zh[li],
+                    };
+                    let ltxt = if crippled {
+                        format!("{lname} {}", lang.pick("CRIP!", "残废!"))
+                    } else {
+                        format!("{lname} {:.0}%", cond)
+                    };
+                    cv.text_shadow(lx, y, s, &cv.truncate(&ltxt, s, half_lw), lcol, COL_SHADOW);
+                    cv.bar(lx, y + th + 1.5 * s, half_lw, 4.0 * s, cond / 100.0, lcol);
+                }
+                y += th + 8.5 * s;
+            }
+
+            cv.rect(px + pad_x, y + 1.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+            y += 5.0 * s;
 
             let rows = [
-                format!("{}: {}", lang.pick("LEVEL", "等级"), pb.level),
-                format!("{}: {} / {}", lang.pick("XP", "经验"), pb.xp, pb.xp_next),
-                format!("{}: {:.1}", lang.pick("DT", "护甲阈值"), pb.dt),
-                format!("{}: {}", lang.pick("CAPS", "瓶盖"), pb.caps),
-                format!("{}: {:.1} / {:.0}", lang.pick("WEIGHT", "负重"), pb.weight, pb.max_weight),
+                format!("{}: {}   {}: {}/{}", lang.pick("LV", "等级"), pb.level, lang.pick("XP", "经验"), pb.xp, pb.xp_next),
+                format!("{}: {:.1}   {}: {}", lang.pick("DT", "护甲"), pb.dt, lang.pick("CAPS", "瓶盖"), pb.caps),
+                format!("{}: {:.1} / {:.0}", lang.pick("WEIGHT", "负重"), pb.weight.max(0.0), pb.max_weight),
             ];
             for r in &rows {
-                if y + th < footer_y - 24.0 * s {
+                if y + th < footer_y - 8.0 * s {
                     cv.text_shadow(px + pad_x, y, s, &cv.truncate(r, s, left_w), COL_AMBER, COL_SHADOW);
-                    y += line_h + 1.0 * s;
+                    y += line_h;
                 }
             }
 
-            if pb.pending_level_up && y + th + 6.0 * s < footer_y - 6.0 * s {
+            if pb.pending_level_up && y + th + 6.0 * s < footer_y - 4.0 * s {
                 let lu_txt = lang.pick("> [A/Enter] LEVEL UP READY!", "> [A/Enter] 升级加点已就绪!");
-                cv.rect(px + pad_x - 2.0 * s, y + 2.0 * s, left_w + 4.0 * s, th + 6.0 * s, COL_GREEN);
-                cv.text(px + pad_x + 2.0 * s, y + 5.0 * s, s, &cv.truncate(lu_txt, s, left_w - 4.0 * s), COL_DARK_TEXT);
-                y += th + 12.0 * s;
+                cv.rect(px + pad_x - 2.0 * s, y + 1.0 * s, left_w + 4.0 * s, th + 5.0 * s, COL_GREEN);
+                cv.text(px + pad_x + 2.0 * s, y + 3.5 * s, s, &cv.truncate(lu_txt, s, left_w - 4.0 * s), COL_DARK_TEXT);
+                y += th + 10.0 * s;
             }
 
-            // Faction Reputation standings (`REPU`) inside Pip-Boy STATS tab
-            if !pb.reputations.is_empty() && y + line_h * 2.0 < footer_y - 6.0 * s {
-                cv.rect(px + pad_x, y + 2.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
-                y += 6.0 * s;
+            // Faction Reputation standings (`REPU`) inside Pip-Boy STATS tab (when room allows)
+            if !pb.reputations.is_empty() && y + line_h * 2.0 < footer_y - 4.0 * s {
+                cv.rect(px + pad_x, y + 1.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                y += 4.0 * s;
                 cv.text_shadow(
                     px + pad_x,
                     y,
@@ -2635,9 +2851,9 @@ fn draw_pipboy_overlay(
                     COL_GREEN_TEXT,
                     COL_SHADOW,
                 );
-                y += line_h + 1.0 * s;
-                for rep in pb.reputations.iter().take(4) {
-                    if y + th >= footer_y - 6.0 * s {
+                y += line_h;
+                for rep in pb.reputations.iter().take(2) {
+                    if y + th >= footer_y - 4.0 * s {
                         break;
                     }
                     let row_txt = format!("{}: {}", rep.faction_name, rep.title);
@@ -2660,7 +2876,7 @@ fn draw_pipboy_overlay(
                 }
             }
 
-            // Right column: S.P.E.C.I.A.L. + Top Skills & Perks
+            // Right column: S.P.E.C.I.A.L. + Active MGEF Buffs + Top Skills & Real ESM Perks
             let mut sy = content_top + 4.0 * s;
             cv.text_shadow(right_x, sy, s, "S.P.E.C.I.A.L.", COL_AMBER_BRIGHT, COL_SHADOW);
             sy += line_h + 1.0 * s;
@@ -2671,17 +2887,48 @@ fn draw_pipboy_overlay(
                 let lw = cv.measure("力量 10", s).max(52.0 * s);
                 let bar_x = right_x + lw + 6.0 * s;
                 let bar_w = (right_w - lw - 8.0 * s).max(36.0 * s);
-                cv.bar(bar_x, sy + 2.0 * s, bar_w, 6.5 * s, (v as f32 / 10.0).clamp(0.0, 1.0), COL_AMBER);
+                cv.bar(bar_x, sy + 2.0 * s, bar_w, 6.0 * s, (v as f32 / 10.0).clamp(0.0, 1.0), COL_AMBER);
                 sy += line_h;
             }
 
-            // Show top 6 skills (prioritizing tag skills) below SPECIAL
-            sy += 4.0 * s;
-            if sy + line_h * 2.0 < footer_y - 8.0 * s {
+            // Route A Phase 3: Active `MGEF`/`ALCH` Timed Buffs (`ActiveEffect`s)
+            if !pb.active_effects.is_empty() && sy + line_h * 2.0 < footer_y - 8.0 * s {
+                sy += 3.0 * s;
                 cv.rect(right_x, sy, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
-                sy += 5.0 * s;
-                cv.text_shadow(right_x, sy, s, lang.pick("TOP SKILLS & PERKS", "核心技能与特长"), COL_GREEN_TEXT, COL_SHADOW);
-                sy += line_h + 1.0 * s;
+                sy += 4.0 * s;
+                cv.text_shadow(
+                    right_x,
+                    sy,
+                    s,
+                    lang.pick("ACTIVE EFFECTS (MGEF)", "生效状态效果"),
+                    COL_GREEN_TEXT,
+                    COL_SHADOW,
+                );
+                sy += line_h;
+                for (label, rem_secs) in pb.active_effects.iter().take(3) {
+                    if sy + th >= footer_y - 8.0 * s {
+                        break;
+                    }
+                    let txt = format!("• {label} ({:.0}s)", rem_secs.ceil());
+                    cv.text_shadow(
+                        right_x,
+                        sy,
+                        s,
+                        &cv.truncate(&txt, s, right_w),
+                        COL_AMBER_BRIGHT,
+                        COL_SHADOW,
+                    );
+                    sy += line_h;
+                }
+            }
+
+            // Show top 6 skills (prioritizing tag skills) & ESM Perks below
+            sy += 3.0 * s;
+            if sy + line_h * 2.0 < footer_y - 6.0 * s {
+                cv.rect(right_x, sy, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                sy += 4.0 * s;
+                cv.text_shadow(right_x, sy, s, lang.pick("TOP SKILLS & PERKS", "核心技能与专长"), COL_GREEN_TEXT, COL_SHADOW);
+                sy += line_h;
 
                 let mut order: Vec<usize> = (0..13).collect();
                 order.sort_by(|&a, &b| {
@@ -2690,7 +2937,8 @@ fn draw_pipboy_overlay(
                         .then_with(|| pb.skills[b].cmp(&pb.skills[a]))
                 });
                 let half_rw = (right_w - 6.0 * s) * 0.5;
-                for (k, &sidx) in order.iter().take(6).enumerate() {
+                let max_skill_rows = if pb.active_effects.is_empty() { 3 } else { 2 };
+                for (k, &sidx) in order.iter().take(max_skill_rows * 2).enumerate() {
                     let col = k % 2;
                     let row = k / 2;
                     let sx = right_x + (col as f32) * (half_rw + 6.0 * s);
@@ -2702,16 +2950,22 @@ fn draw_pipboy_overlay(
                         cv.text_shadow(sx, r_y, s, &cv.truncate(&sline, s, half_rw), scol, COL_SHADOW);
                     }
                 }
-                let mut extra_y = sy + 3.0 * line_h + 2.0 * s;
+                let mut extra_y = sy + (max_skill_rows as f32) * line_h + 2.0 * s;
                 if !pb.traits.is_empty() && extra_y + th < footer_y - 5.0 * s {
                     let tnames: Vec<&str> = pb.traits.iter().map(|&id| lang.trait_name(id)).collect();
                     let tline = format!("{}: {}", lang.pick("Traits", "特质"), tnames.join(", "));
                     cv.text_shadow(right_x, extra_y, s, &cv.truncate(&tline, s, right_w), COL_GREEN_TEXT, COL_SHADOW);
                     extra_y += line_h;
                 }
-                if !pb.perks.is_empty() && extra_y + th < footer_y - 5.0 * s {
-                    let pnames: Vec<&str> = pb.perks.iter().map(|&id| lang.perk_name(id)).collect();
-                    let pline = format!("{}: {}", lang.pick("Perks", "特长"), pnames.join(", "));
+                let mut all_perks: Vec<String> = pb.esm_perk_names.clone();
+                for &id in &pb.perks {
+                    let s_name = lang.perk_name(id).to_string();
+                    if !all_perks.contains(&s_name) {
+                        all_perks.push(s_name);
+                    }
+                }
+                if !all_perks.is_empty() && extra_y + th < footer_y - 5.0 * s {
+                    let pline = format!("{}: {}", lang.pick("Perks", "专长"), all_perks.join(", "));
                     cv.text_shadow(right_x, extra_y, s, &cv.truncate(&pline, s, right_w), COL_AMBER_BRIGHT, COL_SHADOW);
                 }
             }
@@ -2789,6 +3043,20 @@ fn draw_pipboy_overlay(
                 if sel.equipped {
                     cv.text_shadow(right_x, dy, s, lang.pick("[EQUIPPED]", "[已装备]"), COL_GREEN_TEXT, COL_SHADOW);
                     dy += line_h;
+                }
+                if let Some(cond) = sel.condition {
+                    let c = cond.clamp(0.0, 100.0);
+                    let ccol = if c < 35.0 {
+                        COL_RED
+                    } else if c < 70.0 {
+                        COL_AMBER_BRIGHT
+                    } else {
+                        COL_GREEN
+                    };
+                    let clbl = format!("{}: {:.0}%", lang.pick("CND", "耐久度"), c);
+                    cv.text_shadow(right_x, dy, s, &clbl, ccol, COL_SHADOW);
+                    cv.bar(right_x, dy + th + 2.0 * s, right_w, 5.0 * s, c / 100.0, ccol);
+                    dy += th + 10.0 * s;
                 }
                 cv.rect(right_x, dy + 2.0 * s, right_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
                 dy += 7.0 * s;
@@ -4406,11 +4674,15 @@ fn draw_craft_overlay(
     let inner_w = pw - 28.0 * s;
     let mut y = py + 12.0 * s;
 
-    let title = lang.pick("CAMPFIRE CRAFTING", "篝火制作 · 废土生存");
+    let title = if !craft.station_title.trim().is_empty() {
+        craft.station_title.as_str()
+    } else {
+        lang.pick("CAMPFIRE CRAFTING", "篝火制作台 · 废土生存")
+    };
     cv.text_shadow(inner_x, y, s, title, COL_AMBER_BRIGHT, COL_SHADOW);
     let surv = match lang {
-        UiLang::En => format!("SURVIVAL: {}", craft.survival_skill),
-        UiLang::Zh => format!("生存技能: {}", craft.survival_skill),
+        UiLang::En => format!("SURVIVAL: {}  ({} RCPE)", craft.survival_skill, craft.recipes.len()),
+        UiLang::Zh => format!("生存: {}  ({} 配方)", craft.survival_skill, craft.recipes.len()),
     };
     let sw = cv.measure(&surv, s);
     cv.text_shadow(inner_x + inner_w - sw, y, s, &surv, COL_AMBER, COL_SHADOW);
@@ -4426,14 +4698,20 @@ fn draw_craft_overlay(
     let right_x = inner_x + left_w + 10.0 * s;
     let right_w = (inner_w - left_w - 10.0 * s).max(90.0);
 
-    // Left pane: Recipes list
+    // Left pane: Scrollable real ESM `RCPE` recipes list
     cv.panel(inner_x, y, left_w, content_h, 1.2 * s, COL_BG, COL_AMBER_DIM);
+    let step_h = rh + 4.0 * s;
+    let max_rows = (((content_h - 12.0 * s) / step_h).floor() as usize).clamp(3, 14);
+    let sel_idx = craft.selected.min(craft.recipes.len().saturating_sub(1));
+    let scroll = if sel_idx >= max_rows {
+        sel_idx + 1 - max_rows
+    } else {
+        0
+    };
     let mut ry = y + 8.0 * s;
-    for (i, rec) in craft.recipes.iter().enumerate() {
-        if ry + rh > y + content_h - 4.0 * s {
-            break;
-        }
-        let is_sel = i == craft.selected;
+    for idx in scroll..(scroll + max_rows).min(craft.recipes.len()) {
+        let rec = &craft.recipes[idx];
+        let is_sel = idx == sel_idx;
         let badge = if rec.craftable { "[+] " } else { "[ ] " };
         let line = format!("{badge}{}", rec.name);
         let tr = cv.truncate(&line, s, left_w - 16.0 * s);
@@ -4444,12 +4722,12 @@ fn draw_craft_overlay(
             let col = if rec.craftable { COL_GREEN_TEXT } else { COL_AMBER_DIM };
             cv.text_shadow(inner_x + 10.0 * s, ry + 2.0 * s, s, &tr, col, COL_SHADOW);
         }
-        ry += rh + 4.0 * s;
+        ry += step_h;
     }
 
-    // Right pane: Selected recipe details & ingredients
+    // Right pane: Selected recipe details & real `RCIL`/`RCQY` ingredients
     cv.panel(right_x, y, right_w, content_h, 1.2 * s, COL_BG, COL_AMBER_DIM);
-    if let Some(rec) = craft.recipes.get(craft.selected) {
+    if let Some(rec) = craft.recipes.get(sel_idx) {
         let mut dy = y + 8.0 * s;
         let name_tr = cv.truncate(&rec.name, s, right_w - 16.0 * s);
         cv.text_shadow(right_x + 8.0 * s, dy, s, &name_tr, COL_AMBER_BRIGHT, COL_SHADOW);
@@ -4459,16 +4737,15 @@ fn draw_craft_overlay(
         cv.text_shadow(right_x + 8.0 * s, dy, s, &eff_tr, COL_GREEN_TEXT, COL_SHADOW);
         dy += lh + 3.0 * s;
 
-        let req_str = match lang {
-            UiLang::En => format!("Req. Survival: {}", rec.req_survival),
-            UiLang::Zh => format!("需要生存: {}", rec.req_survival),
-        };
-        let req_col = if craft.survival_skill >= rec.req_survival {
-            COL_AMBER
-        } else {
-            COL_RED_BRIGHT
-        };
-        cv.text_shadow(right_x + 8.0 * s, dy, s, &req_str, req_col, COL_SHADOW);
+        let req_col = if rec.skill_met { COL_AMBER } else { COL_RED_BRIGHT };
+        cv.text_shadow(
+            right_x + 8.0 * s,
+            dy,
+            s,
+            &cv.truncate(&rec.req_skill_label, s, right_w - 16.0 * s),
+            req_col,
+            COL_SHADOW,
+        );
         dy += lh + 6.0 * s;
         cv.rect(right_x + 8.0 * s, dy, right_w - 16.0 * s, 1.0, COL_AMBER_DIM);
         dy += 6.0 * s;
@@ -6077,11 +6354,13 @@ mod tests {
             1.0,
             UiLang::En,
             &CraftUiState {
+                station_title: "CAMPFIRE CRAFTING".into(),
                 survival_skill: 25,
                 recipes: vec![CraftRecipeRow {
                     name: "Healing Powder".into(),
                     effect: "Restores 36 HP".into(),
-                    req_survival: 0,
+                    req_skill_label: "No Skill Required".into(),
+                    skill_met: true,
                     craftable: true,
                     ingredients: vec![
                         CraftIngredientRow { name: "Broc Flower".into(), have: 1, need: 1 },
@@ -6197,6 +6476,11 @@ mod tests {
             radio_station: 1,
             radio_track: None,
             local_map: Some(map),
+            rads: 265.0,
+            rad_stage_label: "轻微辐射病 (-1 耐力)".into(),
+            limb_conditions: [100.0, 88.0, 100.0, 72.0, 0.0, 100.0],
+            active_effects: vec![("猛犸之力 +2 力量".into(), 180.0)],
+            esm_perk_names: vec!["坚韧 (Toughness)".into()],
         };
         draw_pipboy_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &pb);
         assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);

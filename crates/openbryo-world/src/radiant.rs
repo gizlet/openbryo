@@ -2040,6 +2040,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0050_0001],
                 script_id: None,
+                combat_style_id: None,
             },
         );
 

@@ -318,6 +318,8 @@ pub struct NpcRecord {
     pub packages: Vec<u32>,
     /// `SCRI` attached NPC object script FormID (e.g. `OnDeath` / `GameMode` handlers).
     pub script_id: Option<u32>,
+    /// `ZNAM` attached `CSTY` Combat Style FormID.
+    pub combat_style_id: Option<u32>,
 }
 
 impl NpcRecord {
@@ -347,6 +349,10 @@ pub struct CreaRecord {
     pub packages: Vec<u32>,
     /// `SCRI` attached creature object script FormID.
     pub script_id: Option<u32>,
+    /// `ZNAM` attached `CSTY` Combat Style FormID.
+    pub combat_style_id: Option<u32>,
+    /// `PNAM` attached `BPTD` Body Part Data FormID.
+    pub body_part_data_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -386,6 +392,10 @@ pub struct ArmorRecord {
     pub weight: f32,
     pub ar: i16,
     pub dt: f32,
+    /// `EITM` attached `ENCH` object enchantment FormID (bonus SPECIAL/skills/DT/RadResist).
+    pub enchantment_id: Option<u32>,
+    /// `REPL` attached `FLST` repair item list FormID.
+    pub repair_list_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -408,6 +418,16 @@ pub struct WeaponRecord {
     pub fire_sound_id: Option<u32>,
     pub dry_fire_sound_id: Option<u32>,
     pub equip_sound_id: Option<u32>,
+    /// `DNAM[36..40]` attached `PROJ` projectile FormID.
+    pub projectile_id: Option<u32>,
+    /// `EITM` attached `ENCH` object enchantment FormID.
+    pub enchantment_id: Option<u32>,
+    /// `REPL` attached `FLST` repair item list FormID.
+    pub repair_list_id: Option<u32>,
+    /// `CRDT[0..2]` critical hit bonus damage.
+    pub crit_damage: i16,
+    /// `CRDT[4..8]` critical hit chance multiplier.
+    pub crit_mult: f32,
 }
 
 impl WeaponRecord {
@@ -445,27 +465,57 @@ pub struct AlchRecord {
     pub value: i32,
     pub heal_hp: f32,
     pub rad_delta: f32,
+    /// `ENIT[4..8]` ingestible flags (e.g. `0x02` = Food, `0x04` = Medicine).
+    pub enit_flags: u32,
+    /// `ENIT[8..12]` optional addiction `SPEL` FormID.
+    pub addiction_id: Option<u32>,
+    /// `ENIT[12..16]` addiction probability (`0.0..=1.0`).
+    pub addiction_chance: f32,
+    /// `ENIT[16..20]` consume sound / withdrawal reference FormID.
+    pub withdrawal_effect_id: Option<u32>,
 }
 
-/// Single `EFID`/`EFIT` effect entry attached to a `SPEL` or `ALCH` record.
+/// Single `EFID`/`EFIT` effect entry attached to a `SPEL`, `ENCH`, or `ALCH` record.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpellEffectEntry {
     pub mgef_id: u32,
     pub magnitude: f32,
     pub area: u32,
     pub duration: u32,
+    /// `EFIT[16..20]` Actor Value override (`-1` when unused / inherited from `MGEF`).
+    pub actor_value: i32,
 }
 
-/// Bethesda `MGEF` magic/actor effect record (`EDID`, `FULL`, `DATA` archetype + associated `SCPT` FormID).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Bethesda `MGEF` magic/actor effect record (`EDID`, `FULL`, `DATA` flags, base cost, associated item, archetype, AV).
+#[derive(Clone, Debug, PartialEq)]
 pub struct MagicEffectRecord {
     pub form_id: u32,
     pub edid: String,
     pub full_name: String,
-    /// `DATA[64..68]`: `1` = Script archetype (`Begin ScriptEffectStart`/`Update`/`Finish`).
+    /// `DATA[0..4]` raw MGEF flags (`0x0000_0004` = Detrimental, `0x0000_0001` = Hostile, `0x0000_0002` = Recover).
+    pub flags: u32,
+    /// `DATA[4..8]` base casting cost.
+    pub base_cost: f32,
+    /// `DATA[8..12]` associated FormID (e.g. `SCPT` when `archetype == 1`).
+    pub associated_item: u32,
+    /// `DATA[64..68]`: `0` = Value Modifier, `1` = Script (`Begin ScriptEffectStart`/`Update`/`Finish`), `31` = Cure Addiction, `34` = Stimpak.
     pub archetype: u32,
+    /// `DATA[68..72]` affected FNV Actor Value index (`-1` if none).
+    pub actor_value: i32,
     /// `DATA[8..12]`: associated `SCPT` FormID when `archetype == 1`.
     pub script_id: Option<u32>,
+}
+
+impl MagicEffectRecord {
+    #[inline]
+    pub fn is_detrimental(&self) -> bool {
+        (self.flags & 0x0000_0004) != 0
+    }
+
+    #[inline]
+    pub fn is_recover(&self) -> bool {
+        (self.flags & 0x0000_0002) != 0
+    }
 }
 
 /// Bethesda `SPEL` actor-effect / spell record (`EDID`, `FULL`, `EFID`/`EFIT` list).
@@ -475,6 +525,295 @@ pub struct SpellRecord {
     pub edid: String,
     pub full_name: String,
     pub effects: Vec<SpellEffectEntry>,
+}
+
+/// Bethesda `ENCH` object enchantment record (`ARMO`/`WEAP` via `EITM`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnchRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `ENIT[0..4]`: `2` = Weapon, `3` = Apparel.
+    pub ench_type: u32,
+    pub effects: Vec<SpellEffectEntry>,
+}
+
+/// Typed `GMST` (Game Setting) payload parsed from `EDID` prefix (`f*`/`i*`/`s*`) + `DATA`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GmstValue {
+    Float(f32),
+    Int(i32),
+    Str(String),
+}
+
+/// Bethesda `GMST` Game Setting record (`EDID` + typed `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GmstRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub value: GmstValue,
+}
+
+/// Bethesda `PERK` `PRKE` effect entry payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PerkEntryKind {
+    /// `PRKE[0] == 0`: advance a quest stage.
+    Quest { quest_id: u32, stage: u8 },
+    /// `PRKE[0] == 1`: grant a passive `SPEL` ability (e.g. `StrongBack`, `LifeGiver`, `Finesse`).
+    Ability { spell_id: u32 },
+    /// `PRKE[0] == 2`: engine entry point (`DATA[0]` entry_point, `DATA[1]` function, `EPFD` float).
+    EntryPoint {
+        entry_point: u8,
+        function: u8,
+        value: f32,
+    },
+}
+
+/// Single `PRKE..PRKF` effect entry inside a `PERK` record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerkEffectEntry {
+    pub rank: u8,
+    pub priority: u8,
+    pub kind: PerkEntryKind,
+    pub conditions: Vec<Condition>,
+}
+
+/// Bethesda `PERK` record (`EDID`, `FULL`, `DESC`, `DATA`, top-level `CTDA`, `PRKE` entries).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerkRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    pub is_trait: bool,
+    pub min_level: u8,
+    pub num_ranks: u8,
+    pub is_playable: bool,
+    pub is_hidden: bool,
+    pub conditions: Vec<Condition>,
+    pub entries: Vec<PerkEffectEntry>,
+}
+
+/// Bethesda `PROJ` Projectile record (`EDID`, `FULL`, `DATA` flags/type/gravity/speed/range/explosion/light/force).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `DATA[0..2]` flags (`0x0001`=Hitscan, `0x0002`=Explosion, `0x0004`=AltTrigger, `0x0008`=MuzzleFlash).
+    pub flags: u16,
+    /// `DATA[2..4]` projectile type (`1`=Missile, `2`=Lobber, `4`=Beam, `8`=Flame, `16`=ContinuousBeam).
+    pub proj_type: u16,
+    pub gravity: f32,
+    pub speed: f32,
+    pub range: f32,
+    pub light_id: Option<u32>,
+    pub explosion_id: Option<u32>,
+    pub impact_force: f32,
+}
+
+impl ProjRecord {
+    #[inline]
+    pub fn is_hitscan(&self) -> bool {
+        (self.flags & 0x0001) != 0
+    }
+
+    #[inline]
+    pub fn has_explosion(&self) -> bool {
+        (self.flags & 0x0002) != 0 || self.explosion_id.is_some()
+    }
+
+    #[inline]
+    pub fn is_alt_trigger(&self) -> bool {
+        (self.flags & 0x0004) != 0
+    }
+
+    #[inline]
+    pub fn has_muzzle_flash(&self) -> bool {
+        (self.flags & 0x0008) != 0
+    }
+
+    #[inline]
+    pub fn is_beam(&self) -> bool {
+        self.proj_type == 4 || self.proj_type == 16
+    }
+
+    #[inline]
+    pub fn is_lobber(&self) -> bool {
+        self.proj_type == 2
+    }
+}
+
+/// Bethesda `EXPL` Explosion record (`EDID`, `FULL`, `DATA` force/damage/radius/is_radius/flags).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub force: f32,
+    pub damage: f32,
+    pub radius: f32,
+    pub light_id: Option<u32>,
+    pub sound_id: Option<u32>,
+    pub flags: u32,
+    pub is_radius: f32,
+}
+
+/// Single body part entry inside a `BPTD` record (`BPTN`/`BPNN`/`BPNT`/`BPNI`/`BPND`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyPartEntry {
+    pub name: String,
+    pub node_name: String,
+    pub vats_target: String,
+    pub ik_data_start: String,
+    pub damage_mult: f32,
+    pub flags: u8,
+    /// `BPND[5]`: `0=Torso, 1=Head1, 2=Head2, 3=LeftArm1, 5=RightArm1, 7=LeftLeg1, 10=RightLeg1, ...`
+    pub part_type: u8,
+    /// `BPND[6]` limb health percentage of actor max HP (e.g. `20` Head, `60` Torso, `25` Limbs).
+    pub health_percent: u8,
+    /// `BPND[7]` Actor Value (`25=Head, 26=Torso, 27=LeftArm, 28=RightArm, 29=LeftLeg, 30=RightLeg`).
+    pub actor_value: u8,
+    /// `BPND[8]` base V.A.T.S. to-hit chance percentage (`0..=100`).
+    pub to_hit_chance: u8,
+}
+
+/// Bethesda `BPTD` Body Part Data record (`EDID`, `MODL`, body parts list).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BptdRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub parts: Vec<BodyPartEntry>,
+}
+
+/// Bethesda `CSTY` Combat Style record (`EDID`, `CSTD` + `CSSD` tactical combat parameters).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CstyRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// `CSTD[0]` dodge chance (`0..=100`).
+    pub dodge_chance: u8,
+    /// `CSTD[1]` left/right dodge bias (`0..=100`).
+    pub lr_chance: u8,
+    /// Strafe speed / frequency multiplier derived from `CSTD`/`CSSD`.
+    pub strafe_mult: f32,
+    /// Preferred ranged distance multiplier from `CSSD`.
+    pub ranged_mult: f32,
+    /// `CSSD[0..4]` cover search radius (world units).
+    pub cover_search_radius: f32,
+    /// `CSSD[4..8]` take cover chance (`0.0..=100.0`).
+    pub take_cover_chance: f32,
+}
+
+/// Bethesda `RCCT` Recipe Category record (`Campfire`, `Workbench`, `Reloading Bench`, subcategories).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcctRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub flags: u8,
+}
+
+/// Bethesda `RCPE` Crafting Recipe record (`EDID`, `FULL`, `DATA`, `CTDA`, `RCIL`/`RCOD`/`RCQY`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RcpeRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `DATA[0..4]` required Skill Actor Value (`-1` = none, `44` = Survival, `39` = Repair, `40` = Science).
+    pub skill_av: i32,
+    /// `DATA[4..8]` minimum skill level required.
+    pub skill_level: u32,
+    /// `DATA[8..12]` workbench `RCCT` category FormID (`Campfire`, `Workbench`, `Reloading Bench`).
+    pub category_id: u32,
+    /// `DATA[12..16]` `RCCT` subcategory FormID.
+    pub subcategory_id: u32,
+    pub conditions: Vec<Condition>,
+    /// Input ingredients `(item_form_id, quantity)`.
+    pub inputs: Vec<(u32, u32)>,
+    /// Output products `(item_form_id, quantity)`.
+    pub outputs: Vec<(u32, u32)>,
+}
+
+/// Bethesda `IMOD` Weapon Item Modification record (`EDID`, `FULL`, `DESC`, `DATA` value/weight).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImodRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    pub value: i32,
+    pub weight: f32,
+}
+
+/// RGBA color keyframes for one `WTHR::NAM0` channel across Sunrise / Day / Sunset / Night.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WthrColorSlots {
+    pub sunrise: [u8; 4],
+    pub day: [u8; 4],
+    pub sunset: [u8; 4],
+    pub night: [u8; 4],
+}
+
+/// Bethesda `WTHR` Weather record (`EDID`, `NAM0` sky/fog/clouds/ambient/sunlight/horizon colors, `FNAM` fog distances, `DATA` wind/precip).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WthrRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub sky_upper: WthrColorSlots,
+    pub fog: WthrColorSlots,
+    pub clouds_lower: WthrColorSlots,
+    pub ambient: WthrColorSlots,
+    pub sunlight: WthrColorSlots,
+    pub sun: WthrColorSlots,
+    pub stars: WthrColorSlots,
+    pub sky_lower: WthrColorSlots,
+    pub horizon: WthrColorSlots,
+    pub clouds_upper: WthrColorSlots,
+    pub fog_day_near: f32,
+    pub fog_day_far: f32,
+    pub fog_night_near: f32,
+    pub fog_night_far: f32,
+    pub wind_speed: u8,
+    pub cloud_speed: u8,
+    pub trans_delta: u8,
+    pub sun_glare: u8,
+    pub sun_damage: u8,
+    pub precip_flags: u8,
+}
+
+/// Bethesda `CLMT` Climate record (`EDID`, `WLST` weather chance table, `TNAM` sunrise/sunset times).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClmtRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// `(weather_form_id, chance_weight)` entries from `WLST`.
+    pub weather_chances: Vec<(u32, u32)>,
+    /// `TNAM[0..4]` encoded in 10-minute increments since midnight (e.g. `36` = 06:00).
+    pub sunrise_begin: u8,
+    pub sunrise_end: u8,
+    pub sunset_begin: u8,
+    pub sunset_end: u8,
+    pub volatility: u8,
+}
+
+/// Single `LVLO` leveled entry inside an `LVLN` Leveled NPC list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeveledNpcEntry {
+    pub level: u16,
+    pub npc_id: u32,
+    pub count: u16,
+}
+
+/// Bethesda `LVLN` Leveled NPC record (`EDID`, `LVLF` flags, `LVLO` entries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeveledNpcRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// `LVLF`: bit `0x01` = Calculate from all levels <= player level, bit `0x02` = Calculate for each item.
+    pub flags: u8,
+    pub entries: Vec<LeveledNpcEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -1060,6 +1399,8 @@ pub struct ConditionContext {
     pub reputations: HashMap<u32, (f32, f32)>,
     pub is_hardcore: bool,
     pub distance_to_player: Option<f32>,
+    /// Player character level (`GetLevel` `CTDA 80`, defaults to `1` when `0`).
+    pub player_level: u32,
 }
 
 /// Key FNV CTDA function IDs.
@@ -1080,16 +1421,19 @@ pub const CTDA_GET_IN_FACTION: u16 = 71;
 pub const CTDA_GET_IS_ID: u16 = 72;
 pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
 pub const CTDA_GET_QUEST_VARIABLE: u16 = 79;
+pub const CTDA_GET_LEVEL: u16 = 80;
 pub const CTDA_GET_DEAD_COUNT: u16 = 84;
 pub const CTDA_GET_IS_REFERENCE: u16 = 136;
 pub const CTDA_IS_TALKING: u16 = 141;
 pub const CTDA_GET_UNCONSCIOUS: u16 = 242;
+pub const CTDA_GET_BASE_ACTOR_VALUE: u16 = 277;
 pub const CTDA_IS_IN_INTERIOR_ALT: u16 = 300;
 pub const CTDA_IS_IN_INTERIOR: u16 = 309;
 pub const CTDA_GET_IN_SAME_CELL: u16 = 32;
 pub const CTDA_GET_PC_ENEMY_OF_FACTION: u16 = 197;
 pub const CTDA_GET_PLAYER_TEAMMATE: u16 = 454;
 pub const CTDA_GET_DESTRUCTION_STAGE: u16 = 471;
+pub const CTDA_GET_PERMANENT_ACTOR_VALUE: u16 = 495;
 pub const CTDA_GET_IN_WORLDSPACE: u16 = 310;
 pub const CTDA_GET_HAS_NOTE: u16 = 382;
 pub const CTDA_GET_OBJECTIVE_COMPLETED: u16 = 420;
@@ -1361,7 +1705,10 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
             }
         }
         CTDA_GET_GLOBAL_VALUE => *ctx.globals.get(&cond.param1).unwrap_or(&0.0),
-        CTDA_GET_ACTOR_VALUE => *ctx.actor_values.get(&cond.param1).unwrap_or(&50.0),
+        CTDA_GET_LEVEL => ctx.player_level.max(1) as f32,
+        CTDA_GET_ACTOR_VALUE | CTDA_GET_BASE_ACTOR_VALUE | CTDA_GET_PERMANENT_ACTOR_VALUE => {
+            *ctx.actor_values.get(&cond.param1).unwrap_or(&50.0)
+        }
         CTDA_GET_ITEM_COUNT => *ctx.item_counts.get(&cond.param1).unwrap_or(&0) as f32,
         CTDA_IS_TALKING => {
             if ctx.talking_refs.contains(&ctx.speaker_ref_id) {
@@ -1826,6 +2173,21 @@ pub struct EsmIndex {
     pub magic_effects: HashMap<u32, MagicEffectRecord>,
     pub spells: HashMap<u32, SpellRecord>,
     pub alch_effects: HashMap<u32, Vec<SpellEffectEntry>>,
+    /// Route A Phase 3 Layer-3 ESM subsystems (`GMST`, `PERK`, `ENCH`, `PROJ`, `EXPL`, `BPTD`, `CSTY`, `RCCT`, `RCPE`, `IMOD`, `WTHR`, `CLMT`, `LVLN`).
+    pub gmsts: HashMap<u32, GmstRecord>,
+    pub gmst_by_name: HashMap<String, GmstValue>,
+    pub perks: HashMap<u32, PerkRecord>,
+    pub enchantments: HashMap<u32, EnchRecord>,
+    pub projectiles: HashMap<u32, ProjRecord>,
+    pub explosions: HashMap<u32, ExplRecord>,
+    pub body_part_datas: HashMap<u32, BptdRecord>,
+    pub combat_styles: HashMap<u32, CstyRecord>,
+    pub recipe_categories: HashMap<u32, RcctRecord>,
+    pub recipes: HashMap<u32, RcpeRecord>,
+    pub item_mods: HashMap<u32, ImodRecord>,
+    pub weathers: HashMap<u32, WthrRecord>,
+    pub climates: HashMap<u32, ClmtRecord>,
+    pub leveled_npcs: HashMap<u32, LeveledNpcRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
@@ -1957,6 +2319,19 @@ impl EsmIndex {
         let mut magic_effects = HashMap::new();
         let mut spells = HashMap::new();
         let mut alch_effects = HashMap::new();
+        let mut gmsts = HashMap::new();
+        let mut perks = HashMap::new();
+        let mut enchantments = HashMap::new();
+        let mut projectiles = HashMap::new();
+        let mut explosions = HashMap::new();
+        let mut body_part_datas = HashMap::new();
+        let mut combat_styles = HashMap::new();
+        let mut recipe_categories = HashMap::new();
+        let mut recipes = HashMap::new();
+        let mut item_mods = HashMap::new();
+        let mut weathers = HashMap::new();
+        let mut climates = HashMap::new();
+        let mut leveled_npcs = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
@@ -2074,6 +2449,45 @@ impl EsmIndex {
                 } else if &label == b"SPEL" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_spells_buf(&data, &mut spells)?;
+                } else if &label == b"GMST" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_gmsts_buf(&data, &mut gmsts)?;
+                } else if &label == b"PERK" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_perks_buf(&data, &mut perks)?;
+                } else if &label == b"ENCH" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_enchs_buf(&data, &mut enchantments)?;
+                } else if &label == b"PROJ" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_projs_buf(&data, &mut projectiles)?;
+                } else if &label == b"EXPL" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_expls_buf(&data, &mut explosions)?;
+                } else if &label == b"BPTD" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_bptds_buf(&data, &mut body_part_datas)?;
+                } else if &label == b"CSTY" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_cstys_buf(&data, &mut combat_styles)?;
+                } else if &label == b"RCCT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_rccts_buf(&data, &mut recipe_categories)?;
+                } else if &label == b"RCPE" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_rcpes_buf(&data, &mut recipes)?;
+                } else if &label == b"IMOD" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_imods_buf(&data, &mut item_mods)?;
+                } else if &label == b"WTHR" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_wthrs_buf(&data, &mut weathers)?;
+                } else if &label == b"CLMT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_clmts_buf(&data, &mut climates)?;
+                } else if &label == b"LVLN" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_leveled_npcs_buf(&data, &mut leveled_npcs)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -2164,6 +2578,12 @@ impl EsmIndex {
         }
         persistent_positions.retain(|id, _| needed_refs.contains(id));
 
+        let mut gmst_by_name = HashMap::with_capacity(gmsts.len());
+        for rec in gmsts.values() {
+            if !rec.edid.is_empty() {
+                gmst_by_name.insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
+            }
+        }
         let master_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2206,6 +2626,20 @@ impl EsmIndex {
             magic_effects,
             spells,
             alch_effects,
+            gmsts,
+            gmst_by_name,
+            perks,
+            enchantments,
+            projectiles,
+            explosions,
+            body_part_datas,
+            combat_styles,
+            recipe_categories,
+            recipes,
+            item_mods,
+            weathers,
+            climates,
+            leveled_npcs,
             texture_sets,
             land_textures,
             interior_cells,
@@ -2307,6 +2741,20 @@ impl EsmIndex {
             magic_effects: HashMap::new(),
             spells: HashMap::new(),
             alch_effects: HashMap::new(),
+            gmsts: HashMap::new(),
+            gmst_by_name: HashMap::new(),
+            perks: HashMap::new(),
+            enchantments: HashMap::new(),
+            projectiles: HashMap::new(),
+            explosions: HashMap::new(),
+            body_part_datas: HashMap::new(),
+            combat_styles: HashMap::new(),
+            recipe_categories: HashMap::new(),
+            recipes: HashMap::new(),
+            item_mods: HashMap::new(),
+            weathers: HashMap::new(),
+            climates: HashMap::new(),
+            leveled_npcs: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
@@ -2354,6 +2802,258 @@ impl EsmIndex {
     pub fn with_alch_effects(mut self, alch_effects: HashMap<u32, Vec<SpellEffectEntry>>) -> Self {
         self.alch_effects = alch_effects;
         self
+    }
+
+    pub fn with_gmsts(mut self, gmsts: HashMap<u32, GmstRecord>) -> Self {
+        self.gmst_by_name.clear();
+        for rec in gmsts.values() {
+            if !rec.edid.is_empty() {
+                self.gmst_by_name
+                    .insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
+            }
+        }
+        self.gmsts = gmsts;
+        self
+    }
+
+    pub fn with_perks(mut self, perks: HashMap<u32, PerkRecord>) -> Self {
+        self.perks = perks;
+        self
+    }
+
+    pub fn with_enchantments(mut self, enchantments: HashMap<u32, EnchRecord>) -> Self {
+        self.enchantments = enchantments;
+        self
+    }
+
+    pub fn with_projectiles(mut self, projectiles: HashMap<u32, ProjRecord>) -> Self {
+        self.projectiles = projectiles;
+        self
+    }
+
+    pub fn with_explosions(mut self, explosions: HashMap<u32, ExplRecord>) -> Self {
+        self.explosions = explosions;
+        self
+    }
+
+    pub fn with_body_part_datas(mut self, body_part_datas: HashMap<u32, BptdRecord>) -> Self {
+        self.body_part_datas = body_part_datas;
+        self
+    }
+
+    pub fn with_combat_styles(mut self, combat_styles: HashMap<u32, CstyRecord>) -> Self {
+        self.combat_styles = combat_styles;
+        self
+    }
+
+    pub fn with_recipe_categories(mut self, recipe_categories: HashMap<u32, RcctRecord>) -> Self {
+        self.recipe_categories = recipe_categories;
+        self
+    }
+
+    pub fn with_recipes(mut self, recipes: HashMap<u32, RcpeRecord>) -> Self {
+        self.recipes = recipes;
+        self
+    }
+
+    pub fn with_item_mods(mut self, item_mods: HashMap<u32, ImodRecord>) -> Self {
+        self.item_mods = item_mods;
+        self
+    }
+
+    pub fn with_weathers(mut self, weathers: HashMap<u32, WthrRecord>) -> Self {
+        self.weathers = weathers;
+        self
+    }
+
+    pub fn with_climates(mut self, climates: HashMap<u32, ClmtRecord>) -> Self {
+        self.climates = climates;
+        self
+    }
+
+    pub fn with_leveled_npcs(mut self, leveled_npcs: HashMap<u32, LeveledNpcRecord>) -> Self {
+        self.leveled_npcs = leveled_npcs;
+        self
+    }
+
+    /// Look up a `GMST` float value by case-insensitive EDID, falling back to `default`.
+    pub fn gmst_float(&self, edid: &str, default: f32) -> f32 {
+        match self.gmst_by_name.get(&edid.to_ascii_lowercase()) {
+            Some(GmstValue::Float(v)) if v.is_finite() => *v,
+            Some(GmstValue::Int(i)) => *i as f32,
+            _ => default,
+        }
+    }
+
+    /// Look up a `GMST` integer value by case-insensitive EDID, falling back to `default`.
+    pub fn gmst_int(&self, edid: &str, default: i32) -> i32 {
+        match self.gmst_by_name.get(&edid.to_ascii_lowercase()) {
+            Some(GmstValue::Int(v)) => *v,
+            Some(GmstValue::Float(f)) if f.is_finite() => f.round() as i32,
+            _ => default,
+        }
+    }
+
+    /// Look up a `GMST` localized string by case-insensitive EDID.
+    pub fn gmst_str(&self, edid: &str) -> Option<&str> {
+        match self.gmst_by_name.get(&edid.to_ascii_lowercase()) {
+            Some(GmstValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn find_perk_by_edid(&self, edid: &str) -> Option<&PerkRecord> {
+        self.perks
+            .values()
+            .find(|p| p.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_weather_by_edid(&self, edid: &str) -> Option<&WthrRecord> {
+        self.weathers
+            .values()
+            .find(|w| w.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_climate_by_edid(&self, edid: &str) -> Option<&ClmtRecord> {
+        self.climates
+            .values()
+            .find(|c| c.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_bptd_by_edid(&self, edid: &str) -> Option<&BptdRecord> {
+        self.body_part_datas
+            .values()
+            .find(|b| b.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_recipe_category_by_edid(&self, edid: &str) -> Option<&RcctRecord> {
+        self.recipe_categories
+            .values()
+            .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_recipe_by_edid(&self, edid: &str) -> Option<&RcpeRecord> {
+        self.recipes
+            .values()
+            .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    /// Resolve a possibly leveled NPC (`LVLN`) FormID dynamically against `player_level`!
+    /// Honors `LVLF` bit `0x01` (calculate from all levels `<= player_level`) vs highest eligible tier,
+    /// using deterministic `seed` selection and following nested `LVLN` lists up to `depth` hops.
+    pub fn resolve_leveled_npc(
+        &self,
+        id: u32,
+        player_level: u32,
+        seed: u32,
+        depth: u8,
+    ) -> Option<u32> {
+        if self.npcs.contains_key(&id) {
+            return Some(id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let lvln = self.leveled_npcs.get(&id)?;
+        if lvln.entries.is_empty() {
+            return None;
+        }
+        let plvl = player_level.clamp(1, u16::MAX as u32) as u16;
+        let all_le = (lvln.flags & 0x01) != 0;
+        let mut eligible: Vec<u32> = Vec::new();
+        if all_le {
+            for e in &lvln.entries {
+                if e.level <= plvl {
+                    eligible.push(e.npc_id);
+                }
+            }
+        } else {
+            let best_lvl = lvln
+                .entries
+                .iter()
+                .filter(|e| e.level <= plvl)
+                .map(|e| e.level)
+                .max();
+            if let Some(bl) = best_lvl {
+                for e in &lvln.entries {
+                    if e.level == bl {
+                        eligible.push(e.npc_id);
+                    }
+                }
+            }
+        }
+        if eligible.is_empty() {
+            // Fall back to lowest-level entry when player is below all listed thresholds
+            let min_lvl = lvln.entries.iter().map(|e| e.level).min().unwrap_or(1);
+            for e in &lvln.entries {
+                if e.level == min_lvl {
+                    eligible.push(e.npc_id);
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+        let start = (seed as usize) % eligible.len();
+        for off in 0..eligible.len() {
+            let cand = eligible[(start + off) % eligible.len()];
+            if let Some(resolved) =
+                self.resolve_leveled_npc(cand, player_level, seed.wrapping_mul(31).wrapping_add(7), depth - 1)
+            {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    /// Resolve an actor's `CSTY` Combat Style record, following up to 3 `TPLT` hops.
+    pub fn resolve_actor_combat_style(&self, base_id: u32, is_creature: bool) -> Option<&CstyRecord> {
+        let mut cur = base_id;
+        for _ in 0..4 {
+            if is_creature {
+                let c = self.creatures.get(&cur)?;
+                if let Some(cid) = c.combat_style_id {
+                    if let Some(cs) = self.combat_styles.get(&cid) {
+                        return Some(cs);
+                    }
+                }
+                cur = c.template_id?;
+            } else {
+                let n = self.npcs.get(&cur)?;
+                if let Some(cid) = n.combat_style_id {
+                    if let Some(cs) = self.combat_styles.get(&cid) {
+                        return Some(cs);
+                    }
+                }
+                cur = n.template_id?;
+            }
+        }
+        None
+    }
+
+    /// Resolve an actor's `BPTD` Body Part Data record (creatures via `CREA::PNAM`, humanoids via `DefaultBodyPartData`).
+    pub fn resolve_actor_bptd(&self, base_id: u32, is_creature: bool) -> Option<&BptdRecord> {
+        if is_creature {
+            let mut cur = base_id;
+            for _ in 0..4 {
+                if let Some(c) = self.creatures.get(&cur) {
+                    if let Some(bid) = c.body_part_data_id {
+                        if let Some(bp) = self.body_part_datas.get(&bid) {
+                            return Some(bp);
+                        }
+                    }
+                    match c.template_id {
+                        Some(t) => cur = t,
+                        None => break,
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.body_part_datas
+            .get(&0x0000_001d)
+            .or_else(|| self.find_bptd_by_edid("DefaultBodyPartData"))
     }
 
     pub fn with_door_portals(mut self, door_portals: Vec<DoorPortalRecord>) -> Self {
@@ -3026,6 +3726,52 @@ impl EsmIndex {
                     apply_voice_types_plugin(data, &remapper, &mut self.voice_types, &mut report)?;
                 } else if &label == b"SOUN" {
                     apply_sounds_plugin(data, &remapper, &mut self.sounds, &mut report)?;
+                } else if &label == b"GMST" {
+                    let before = self.gmsts.len();
+                    parse_gmsts_buf(data, &mut self.gmsts)?;
+                    for rec in self.gmsts.values() {
+                        if !rec.edid.is_empty() {
+                            self.gmst_by_name
+                                .insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
+                        }
+                    }
+                    report.records_applied += self.gmsts.len().saturating_sub(before).max(1);
+                } else if &label == b"PERK" {
+                    parse_perks_buf(data, &mut self.perks)?;
+                    report.records_applied += 1;
+                } else if &label == b"ENCH" {
+                    parse_enchs_buf(data, &mut self.enchantments)?;
+                    report.records_applied += 1;
+                } else if &label == b"PROJ" {
+                    parse_projs_buf(data, &mut self.projectiles)?;
+                    report.records_applied += 1;
+                } else if &label == b"EXPL" {
+                    parse_expls_buf(data, &mut self.explosions)?;
+                    report.records_applied += 1;
+                } else if &label == b"BPTD" {
+                    parse_bptds_buf(data, &mut self.body_part_datas)?;
+                    report.records_applied += 1;
+                } else if &label == b"CSTY" {
+                    parse_cstys_buf(data, &mut self.combat_styles)?;
+                    report.records_applied += 1;
+                } else if &label == b"RCCT" {
+                    parse_rccts_buf(data, &mut self.recipe_categories)?;
+                    report.records_applied += 1;
+                } else if &label == b"RCPE" {
+                    parse_rcpes_buf(data, &mut self.recipes)?;
+                    report.records_applied += 1;
+                } else if &label == b"IMOD" {
+                    parse_imods_buf(data, &mut self.item_mods)?;
+                    report.records_applied += 1;
+                } else if &label == b"WTHR" {
+                    parse_wthrs_buf(data, &mut self.weathers)?;
+                    report.records_applied += 1;
+                } else if &label == b"CLMT" {
+                    parse_clmts_buf(data, &mut self.climates)?;
+                    report.records_applied += 1;
+                } else if &label == b"LVLN" {
+                    parse_leveled_npcs_buf(data, &mut self.leveled_npcs)?;
+                    report.records_applied += 1;
                 } else if &label == b"CELL" {
                     apply_cells_plugin(data, &remapper, self, &mut report)?;
                 } else if &label == b"WRLD" {
@@ -3352,11 +4098,19 @@ fn merge_armor_record(
     let mut female_alt_textures = Vec::new();
     let mut data_stats: Option<(i32, i32, f32)> = None;
     let mut dnam_stats: Option<(i16, Option<f32>)> = None;
+    let mut enchantment_id = None;
+    let mut repair_list_id = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
             b"EDID" => edid = read_cstr(sub_data),
             b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"EITM" if sub_data.len() >= 4 => {
+                enchantment_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"REPL" if sub_data.len() >= 4 => {
+                repair_list_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
             b"BMDT" if sub_data.len() >= 4 => biped_flags = Some(u32_le(&sub_data[0..4])),
             b"MODL" if male_model.is_none() => {
                 let s = read_cstr(sub_data);
@@ -3449,6 +4203,12 @@ fn merge_armor_record(
                 existing.dt = d;
             }
         }
+        if let Some(e) = enchantment_id {
+            existing.enchantment_id = Some(e);
+        }
+        if let Some(r) = repair_list_id {
+            existing.repair_list_id = Some(r);
+        }
     } else {
         let (value, health, weight) = data_stats.unwrap_or((0, 100, 0.0));
         let (ar, dt_opt) = dnam_stats.unwrap_or((0, None));
@@ -3469,6 +4229,8 @@ fn merge_armor_record(
                 weight,
                 ar,
                 dt: dt_opt.unwrap_or(0.0),
+                enchantment_id,
+                repair_list_id,
             },
         );
     }
@@ -3490,11 +4252,26 @@ fn merge_weapon_record(
     let mut xnam_sound = None;
     let mut dry_fire_sound_id = None;
     let mut equip_sound_id = None;
+    let mut projectile_id = None;
+    let mut enchantment_id = None;
+    let mut repair_list_id = None;
+    let mut crit_stats: Option<(i16, f32)> = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
             b"EDID" => edid = read_cstr(sub_data),
             b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"EITM" if sub_data.len() >= 4 => {
+                enchantment_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"REPL" if sub_data.len() >= 4 => {
+                repair_list_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"CRDT" if sub_data.len() >= 8 => {
+                let cd = i16::from_le_bytes([sub_data[0], sub_data[1]]);
+                let cm = f32_le(&sub_data[4..8]);
+                crit_stats = Some((cd, if cm.is_finite() { cm } else { 1.0 }));
+            }
             b"MODL" if model.is_none() => {
                 let s = read_cstr(sub_data);
                 if !s.is_empty() {
@@ -3524,6 +4301,9 @@ fn merge_weapon_record(
                 let sp = f32_le(&sub_data[20..24]);
                 let spread = if sp.is_finite() { sp } else { 1.0 };
                 dnam_stats = Some((anim_type, anim_mult, reach, min_spread, spread));
+                if sub_data.len() >= 40 {
+                    projectile_id = remapper.remap_nz(u32_le(&sub_data[36..40]));
+                }
             }
             b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
                 xnam_sound = remapper.remap_nz(u32_le(&sub_data[0..4]));
@@ -3578,11 +4358,25 @@ fn merge_weapon_record(
         if let Some(s) = equip_sound_id {
             existing.equip_sound_id = Some(s);
         }
+        if let Some(p) = projectile_id {
+            existing.projectile_id = Some(p);
+        }
+        if let Some(e) = enchantment_id {
+            existing.enchantment_id = Some(e);
+        }
+        if let Some(r) = repair_list_id {
+            existing.repair_list_id = Some(r);
+        }
+        if let Some((cd, cm)) = crit_stats {
+            existing.crit_damage = cd;
+            existing.crit_mult = cm;
+        }
     } else {
         let (value, health, weight, base_damage, clip_size) =
             data_stats.unwrap_or((0, 100, 0.0, 10, 0));
         let (anim_type, anim_mult, reach, min_spread, spread) =
             dnam_stats.unwrap_or((3, 1.0, 1.0, 0.5, 1.0));
+        let (crit_damage, crit_mult) = crit_stats.unwrap_or((0, 1.0));
         out.insert(
             form_id,
             WeaponRecord {
@@ -3604,6 +4398,11 @@ fn merge_weapon_record(
                 fire_sound_id,
                 dry_fire_sound_id,
                 equip_sound_id,
+                projectile_id,
+                enchantment_id,
+                repair_list_id,
+                crit_damage,
+                crit_mult,
             },
         );
     }
@@ -3701,6 +4500,10 @@ fn merge_alch_record(
                 value: value.unwrap_or(0),
                 heal_hp: max_heal_hp,
                 rad_delta,
+                enit_flags: 0,
+                addiction_id: None,
+                addiction_chance: 0.0,
+                withdrawal_effect_id: None,
             },
         );
     }
@@ -4183,6 +4986,7 @@ fn apply_npcs_plugin(
                     factions,
                     packages,
                     script_id,
+                    combat_style_id: None,
                 },
             );
         }
@@ -4350,6 +5154,8 @@ fn apply_creatures_plugin(
                     factions,
                     packages,
                     script_id,
+                    combat_style_id: None,
+                    body_part_data_id: None,
                 },
             );
         }
@@ -6521,6 +7327,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut factions = Vec::new();
         let mut packages = Vec::new();
         let mut script_id = None;
+        let mut combat_style_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -6530,6 +7337,12 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
                         script_id = Some(id);
+                    }
+                }
+                b"ZNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        combat_style_id = Some(id);
                     }
                 }
                 b"ACBS" if sub_data.len() >= 4 => {
@@ -6647,6 +7460,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 factions,
                 packages,
                 script_id,
+                combat_style_id,
             },
         );
         Ok(())
@@ -6674,6 +7488,8 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut factions = Vec::new();
         let mut packages = Vec::new();
         let mut script_id = None;
+        let mut combat_style_id = None;
+        let mut body_part_data_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -6683,6 +7499,18 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
                         script_id = Some(id);
+                    }
+                }
+                b"ZNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        combat_style_id = Some(id);
+                    }
+                }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        body_part_data_id = Some(id);
                     }
                 }
                 b"MODL" if skeleton_model.is_none() => {
@@ -6768,6 +7596,8 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 factions,
                 packages,
                 script_id,
+                combat_style_id,
+                body_part_data_id,
             },
         );
         Ok(())
@@ -6880,11 +7710,25 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
         let mut weight = 0.0f32;
         let mut ar = 0i16;
         let mut dt = 0.0f32;
+        let mut enchantment_id = None;
+        let mut repair_list_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"EITM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        enchantment_id = Some(id);
+                    }
+                }
+                b"REPL" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        repair_list_id = Some(id);
+                    }
+                }
                 b"BMDT" if sub_data.len() >= 4 => biped_flags = u32_le(&sub_data[0..4]),
                 b"MODL" if male_model.is_none() => {
                     let s = read_cstr(sub_data);
@@ -6943,6 +7787,8 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
                 weight,
                 ar,
                 dt,
+                enchantment_id,
+                repair_list_id,
             },
         );
         Ok(())
@@ -6973,11 +7819,35 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
         let mut xnam_sound = None;
         let mut dry_fire_sound_id = None;
         let mut equip_sound_id = None;
+        let mut projectile_id = None;
+        let mut enchantment_id = None;
+        let mut repair_list_id = None;
+        let mut crit_damage = 0i16;
+        let mut crit_mult = 1.0f32;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"EITM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        enchantment_id = Some(id);
+                    }
+                }
+                b"REPL" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        repair_list_id = Some(id);
+                    }
+                }
+                b"CRDT" if sub_data.len() >= 8 => {
+                    crit_damage = i16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    let cm = f32_le(&sub_data[4..8]);
+                    if cm.is_finite() && cm >= 0.0 {
+                        crit_mult = cm;
+                    }
+                }
                 b"MODL" if model.is_none() => {
                     let s = read_cstr(sub_data);
                     if !s.is_empty() {
@@ -7017,6 +7887,12 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                     let sp = f32_le(&sub_data[20..24]);
                     if sp.is_finite() {
                         spread = sp;
+                    }
+                    if sub_data.len() >= 40 {
+                        let pid = u32_le(&sub_data[36..40]);
+                        if pid != 0 {
+                            projectile_id = Some(pid);
+                        }
                     }
                 }
                 b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
@@ -7067,6 +7943,11 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                 fire_sound_id: xnam_sound.or(snam_sound),
                 dry_fire_sound_id,
                 equip_sound_id,
+                projectile_id,
+                enchantment_id,
+                repair_list_id,
+                crit_damage,
+                crit_mult,
             },
         );
         Ok(())
@@ -7088,6 +7969,10 @@ fn parse_alchs_buf(
         let mut model = None;
         let mut weight = 0.0f32;
         let mut value = 0i32;
+        let mut enit_flags = 0u32;
+        let mut addiction_id = None;
+        let mut addiction_chance = 0.0f32;
+        let mut withdrawal_effect_id = None;
         let mut cur_efid = 0u32;
         let mut max_heal_hp = 0.0f32;
         let mut rad_delta = 0.0f32;
@@ -7111,6 +7996,27 @@ fn parse_alchs_buf(
                 }
                 b"ENIT" if sub_data.len() >= 4 => {
                     value = i32_le(&sub_data[0..4]);
+                    if sub_data.len() >= 8 {
+                        enit_flags = u32_le(&sub_data[4..8]);
+                    }
+                    if sub_data.len() >= 12 {
+                        let aid = u32_le(&sub_data[8..12]);
+                        if aid != 0 {
+                            addiction_id = Some(aid);
+                        }
+                    }
+                    if sub_data.len() >= 16 {
+                        let ac = f32_le(&sub_data[12..16]);
+                        if ac.is_finite() && ac >= 0.0 {
+                            addiction_chance = ac;
+                        }
+                    }
+                    if sub_data.len() >= 20 {
+                        let wid = u32_le(&sub_data[16..20]);
+                        if wid != 0 {
+                            withdrawal_effect_id = Some(wid);
+                        }
+                    }
                 }
                 b"EFID" if sub_data.len() >= 4 => {
                     cur_efid = u32_le(&sub_data[0..4]);
@@ -7126,6 +8032,7 @@ fn parse_alchs_buf(
                             magnitude: mag as f32,
                             area,
                             duration: dur,
+                            actor_value: actor_val,
                         });
                     }
                     let total = (mag as f32) * (dur.max(1) as f32);
@@ -7160,6 +8067,10 @@ fn parse_alchs_buf(
                 value,
                 heal_hp: max_heal_hp,
                 rad_delta,
+                enit_flags,
+                addiction_id,
+                addiction_chance,
+                withdrawal_effect_id,
             },
         );
         Ok(())
@@ -7174,17 +8085,29 @@ fn parse_magic_effects_buf(buf: &[u8], out: &mut HashMap<u32, MagicEffectRecord>
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut full_name = String::new();
+        let mut mgef_flags = 0u32;
+        let mut base_cost = 0.0f32;
+        let mut associated_item = 0u32;
         let mut archetype = 0u32;
+        let mut actor_value = -1i32;
         let mut script_id = None;
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
                 b"DATA" if sub_data.len() >= 68 => {
-                    let assoc = u32_le(&sub_data[8..12]);
+                    mgef_flags = u32_le(&sub_data[0..4]);
+                    let bc = f32_le(&sub_data[4..8]);
+                    if bc.is_finite() {
+                        base_cost = bc;
+                    }
+                    associated_item = u32_le(&sub_data[8..12]);
                     archetype = u32_le(&sub_data[64..68]);
-                    if archetype == 1 && assoc != 0 {
-                        script_id = Some(assoc);
+                    if sub_data.len() >= 72 {
+                        actor_value = i32_le(&sub_data[68..72]);
+                    }
+                    if archetype == 1 && associated_item != 0 {
+                        script_id = Some(associated_item);
                     }
                 }
                 _ => {}
@@ -7196,7 +8119,11 @@ fn parse_magic_effects_buf(buf: &[u8], out: &mut HashMap<u32, MagicEffectRecord>
                 form_id,
                 edid,
                 full_name,
+                flags: mgef_flags,
+                base_cost,
+                associated_item,
                 archetype,
+                actor_value,
                 script_id,
             },
         );
@@ -7225,12 +8152,18 @@ fn parse_spells_buf(buf: &[u8], out: &mut HashMap<u32, SpellRecord>) -> Result<(
                     let mag = u32_le(&sub_data[0..4]);
                     let area = u32_le(&sub_data[4..8]);
                     let dur = u32_le(&sub_data[8..12]);
+                    let actor_value = if sub_data.len() >= 20 {
+                        i32_le(&sub_data[16..20])
+                    } else {
+                        -1
+                    };
                     if cur_efid != 0 {
                         effects.push(SpellEffectEntry {
                             mgef_id: cur_efid,
                             magnitude: mag as f32,
                             area,
                             duration: dur,
+                            actor_value,
                         });
                     }
                 }
@@ -7244,6 +8177,936 @@ fn parse_spells_buf(buf: &[u8], out: &mut HashMap<u32, SpellRecord>) -> Result<(
                 edid,
                 full_name,
                 effects,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_ctda_subrecord(sub_data: &[u8]) -> Option<Condition> {
+    if sub_data.len() < 20 {
+        return None;
+    }
+    Some(Condition {
+        operator: sub_data[0],
+        comp_val: f32_le(&sub_data[4..8]),
+        func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
+        param1: u32_le(&sub_data[12..16]),
+        param2: u32_le(&sub_data[16..20]),
+        run_on: if sub_data.len() >= 24 {
+            u32_le(&sub_data[20..24])
+        } else {
+            0
+        },
+    })
+}
+
+fn parse_gmsts_buf(buf: &[u8], out: &mut HashMap<u32, GmstRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"GMST" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut raw_data: Option<&[u8]> = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DATA" => raw_data = Some(sub_data),
+                _ => {}
+            }
+        }
+        if edid.is_empty() {
+            return Ok(());
+        }
+        let first = edid.as_bytes()[0];
+        let value = match (first, raw_data) {
+            (b'f' | b'F', Some(d)) if d.len() >= 4 => {
+                let v = f32_le(&d[0..4]);
+                GmstValue::Float(if v.is_finite() { v } else { 0.0 })
+            }
+            (b'i' | b'I', Some(d)) if d.len() >= 4 => GmstValue::Int(i32_le(&d[0..4])),
+            (b's' | b'S', Some(d)) => GmstValue::Str(read_cstr(d)),
+            (_, Some(d)) if d.len() == 4 => GmstValue::Int(i32_le(&d[0..4])),
+            (_, Some(d)) => GmstValue::Str(read_cstr(d)),
+            (_, None) => GmstValue::Str(String::new()),
+        };
+        out.insert(form_id, GmstRecord { form_id, edid, value });
+        Ok(())
+    })
+}
+
+fn parse_perks_buf(buf: &[u8], out: &mut HashMap<u32, PerkRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"PERK" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut desc = String::new();
+        let mut is_trait = false;
+        let mut min_level = 0u8;
+        let mut num_ranks = 1u8;
+        let mut is_playable = false;
+        let mut is_hidden = false;
+        let mut conditions = Vec::new();
+        let mut entries = Vec::new();
+
+        struct PendingPrke {
+            prke_type: u8,
+            rank: u8,
+            priority: u8,
+            quest_id: u32,
+            quest_stage: u8,
+            ability_id: u32,
+            entry_point: u8,
+            function: u8,
+            epft: u8,
+            epfd_float: f32,
+            conditions: Vec<Condition>,
+        }
+        let mut cur: Option<PendingPrke> = None;
+
+        let flush_prke = |cur: &mut Option<PendingPrke>, entries: &mut Vec<PerkEffectEntry>| {
+            if let Some(p) = cur.take() {
+                let kind = match p.prke_type {
+                    0 => PerkEntryKind::Quest {
+                        quest_id: p.quest_id,
+                        stage: p.quest_stage,
+                    },
+                    1 => PerkEntryKind::Ability {
+                        spell_id: p.ability_id,
+                    },
+                    _ => PerkEntryKind::EntryPoint {
+                        entry_point: p.entry_point,
+                        function: p.function,
+                        value: p.epfd_float,
+                    },
+                };
+                entries.push(PerkEffectEntry {
+                    rank: p.rank,
+                    priority: p.priority,
+                    kind,
+                    conditions: p.conditions,
+                });
+            }
+        };
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
+                b"PRKE" if sub_data.len() >= 3 => {
+                    flush_prke(&mut cur, &mut entries);
+                    cur = Some(PendingPrke {
+                        prke_type: sub_data[0],
+                        rank: sub_data[1],
+                        priority: sub_data[2],
+                        quest_id: 0,
+                        quest_stage: 0,
+                        ability_id: 0,
+                        entry_point: 0,
+                        function: 0,
+                        epft: 0,
+                        epfd_float: 0.0,
+                        conditions: Vec::new(),
+                    });
+                }
+                b"PRKF" => {
+                    flush_prke(&mut cur, &mut entries);
+                }
+                b"DATA" => {
+                    if let Some(p) = cur.as_mut() {
+                        match p.prke_type {
+                            0 if sub_data.len() >= 5 => {
+                                p.quest_id = u32_le(&sub_data[0..4]);
+                                p.quest_stage = sub_data[4];
+                            }
+                            1 if sub_data.len() >= 4 => {
+                                p.ability_id = u32_le(&sub_data[0..4]);
+                            }
+                            2 if sub_data.len() >= 2 => {
+                                p.entry_point = sub_data[0];
+                                p.function = sub_data[1];
+                            }
+                            _ => {}
+                        }
+                    } else if sub_data.len() >= 5 {
+                        is_trait = sub_data[0] != 0;
+                        min_level = sub_data[1];
+                        num_ranks = sub_data[2].max(1);
+                        is_playable = sub_data[3] != 0;
+                        is_hidden = sub_data[4] != 0;
+                    }
+                }
+                b"EPFT" if !sub_data.is_empty() => {
+                    if let Some(p) = cur.as_mut() {
+                        p.epft = sub_data[0];
+                    }
+                }
+                b"EPFD" if sub_data.len() >= 4 => {
+                    if let Some(p) = cur.as_mut() {
+                        if p.epft == 1 || p.epft == 2 {
+                            let v = f32_le(&sub_data[0..4]);
+                            if v.is_finite() {
+                                p.epfd_float = v;
+                            }
+                        }
+                    }
+                }
+                b"CTDA" => {
+                    if let Some(c) = parse_ctda_subrecord(sub_data) {
+                        if let Some(p) = cur.as_mut() {
+                            p.conditions.push(c);
+                        } else {
+                            conditions.push(c);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_prke(&mut cur, &mut entries);
+
+        out.insert(
+            form_id,
+            PerkRecord {
+                form_id,
+                edid,
+                full_name,
+                desc,
+                is_trait,
+                min_level,
+                num_ranks,
+                is_playable,
+                is_hidden,
+                conditions,
+                entries,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_enchs_buf(buf: &[u8], out: &mut HashMap<u32, EnchRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"ENCH" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut ench_type = 0u32;
+        let mut cur_efid = 0u32;
+        let mut effects = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"ENIT" if sub_data.len() >= 4 => ench_type = u32_le(&sub_data[0..4]),
+                b"EFID" if sub_data.len() >= 4 => cur_efid = u32_le(&sub_data[0..4]),
+                b"EFIT" if sub_data.len() >= 12 => {
+                    let mag = u32_le(&sub_data[0..4]);
+                    let area = u32_le(&sub_data[4..8]);
+                    let dur = u32_le(&sub_data[8..12]);
+                    let actor_value = if sub_data.len() >= 20 {
+                        i32_le(&sub_data[16..20])
+                    } else {
+                        -1
+                    };
+                    if cur_efid != 0 {
+                        effects.push(SpellEffectEntry {
+                            mgef_id: cur_efid,
+                            magnitude: mag as f32,
+                            area,
+                            duration: dur,
+                            actor_value,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            EnchRecord {
+                form_id,
+                edid,
+                full_name,
+                ench_type,
+                effects,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_projs_buf(buf: &[u8], out: &mut HashMap<u32, ProjRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"PROJ" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut proj_flags = 0u16;
+        let mut proj_type = 1u16;
+        let mut gravity = 0.0f32;
+        let mut speed = 3000.0f32;
+        let mut range = 5000.0f32;
+        let mut light_id = None;
+        let mut explosion_id = None;
+        let mut impact_force = 0.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 16 => {
+                    proj_flags = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    proj_type = u16::from_le_bytes([sub_data[2], sub_data[3]]);
+                    let g = f32_le(&sub_data[4..8]);
+                    if g.is_finite() {
+                        gravity = g;
+                    }
+                    let s = f32_le(&sub_data[8..12]);
+                    if s.is_finite() && s > 0.0 {
+                        speed = s;
+                    }
+                    let r = f32_le(&sub_data[12..16]);
+                    if r.is_finite() && r > 0.0 {
+                        range = r;
+                    }
+                    if sub_data.len() >= 20 {
+                        let lid = u32_le(&sub_data[16..20]);
+                        if lid != 0 {
+                            light_id = Some(lid);
+                        }
+                    }
+                    if sub_data.len() >= 40 {
+                        let eid = u32_le(&sub_data[36..40]);
+                        if eid != 0 {
+                            explosion_id = Some(eid);
+                        }
+                    }
+                    if sub_data.len() >= 64 {
+                        let imp = f32_le(&sub_data[60..64]);
+                        if imp.is_finite() {
+                            impact_force = imp;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ProjRecord {
+                form_id,
+                edid,
+                full_name,
+                flags: proj_flags,
+                proj_type,
+                gravity,
+                speed,
+                range,
+                light_id,
+                explosion_id,
+                impact_force,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_expls_buf(buf: &[u8], out: &mut HashMap<u32, ExplRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"EXPL" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut force = 0.0f32;
+        let mut damage = 0.0f32;
+        let mut radius = 250.0f32;
+        let mut light_id = None;
+        let mut sound_id = None;
+        let mut expl_flags = 0u32;
+        let mut is_radius = 0.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 12 => {
+                    let f = f32_le(&sub_data[0..4]);
+                    if f.is_finite() {
+                        force = f;
+                    }
+                    let d = f32_le(&sub_data[4..8]);
+                    if d.is_finite() && d >= 0.0 {
+                        damage = d;
+                    }
+                    let r = f32_le(&sub_data[8..12]);
+                    if r.is_finite() && r >= 0.0 {
+                        radius = r;
+                    }
+                    if sub_data.len() >= 16 {
+                        let lid = u32_le(&sub_data[12..16]);
+                        if lid != 0 {
+                            light_id = Some(lid);
+                        }
+                    }
+                    if sub_data.len() >= 20 {
+                        let sid = u32_le(&sub_data[16..20]);
+                        if sid != 0 {
+                            sound_id = Some(sid);
+                        }
+                    }
+                    if sub_data.len() >= 24 {
+                        expl_flags = u32_le(&sub_data[20..24]);
+                    }
+                    if sub_data.len() >= 28 {
+                        let ir = f32_le(&sub_data[24..28]);
+                        if ir.is_finite() {
+                            is_radius = ir;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ExplRecord {
+                form_id,
+                edid,
+                full_name,
+                force,
+                damage,
+                radius,
+                light_id,
+                sound_id,
+                flags: expl_flags,
+                is_radius,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_bptds_buf(buf: &[u8], out: &mut HashMap<u32, BptdRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"BPTD" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut model = None;
+        let mut parts = Vec::new();
+        let mut cur_name = String::new();
+        let mut cur_node = String::new();
+        let mut cur_vats = String::new();
+        let mut cur_ik = String::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" if model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"BPTN" => {
+                    cur_name = read_cstr(sub_data);
+                    cur_node.clear();
+                    cur_vats.clear();
+                    cur_ik.clear();
+                }
+                b"BPNN" => cur_node = read_cstr(sub_data),
+                b"BPNT" => cur_vats = read_cstr(sub_data),
+                b"BPNI" => cur_ik = read_cstr(sub_data),
+                b"BPND" if sub_data.len() >= 9 => {
+                    let dm = f32_le(&sub_data[0..4]);
+                    let damage_mult = if dm.is_finite() && dm > 0.0 { dm } else { 1.0 };
+                    let bp_flags = sub_data[4];
+                    let part_type = sub_data[5];
+                    let health_percent = sub_data[6];
+                    let actor_value = sub_data[7];
+                    let to_hit_chance = sub_data[8];
+                    parts.push(BodyPartEntry {
+                        name: std::mem::take(&mut cur_name),
+                        node_name: std::mem::take(&mut cur_node),
+                        vats_target: std::mem::take(&mut cur_vats),
+                        ik_data_start: std::mem::take(&mut cur_ik),
+                        damage_mult,
+                        flags: bp_flags,
+                        part_type,
+                        health_percent,
+                        actor_value,
+                        to_hit_chance,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            BptdRecord {
+                form_id,
+                edid,
+                model,
+                parts,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_cstys_buf(buf: &[u8], out: &mut HashMap<u32, CstyRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CSTY" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut dodge_chance = 50u8;
+        let mut lr_chance = 50u8;
+        let mut strafe_mult = 1.0f32;
+        let mut ranged_mult = 1.0f32;
+        let mut cover_search_radius = 1024.0f32;
+        let mut take_cover_chance = 50.0f32;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"CSTD" if sub_data.len() >= 2 => {
+                    dodge_chance = sub_data[0];
+                    lr_chance = sub_data[1];
+                    if sub_data.len() >= 68 {
+                        let dodge_lr_timer_max = f32_le(&sub_data[8..12]);
+                        if dodge_lr_timer_max.is_finite() && dodge_lr_timer_max > 0.05 {
+                            strafe_mult = (1.5 / dodge_lr_timer_max).clamp(0.4, 2.5);
+                        }
+                    }
+                }
+                b"CSSD" if sub_data.len() >= 8 => {
+                    let csr = f32_le(&sub_data[0..4]);
+                    if csr.is_finite() && csr >= 0.0 {
+                        cover_search_radius = csr;
+                    }
+                    let tcc = f32_le(&sub_data[4..8]);
+                    if tcc.is_finite() && tcc >= 0.0 {
+                        take_cover_chance = tcc;
+                    }
+                    if sub_data.len() >= 36 {
+                        let rm = f32_le(&sub_data[32..36]);
+                        if rm.is_finite() && rm > 0.05 {
+                            ranged_mult = rm;
+                        }
+                    }
+                    if sub_data.len() >= 48 {
+                        let sm = f32_le(&sub_data[44..48]);
+                        if sm.is_finite() && sm > 0.05 {
+                            strafe_mult = sm.clamp(0.3, 3.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CstyRecord {
+                form_id,
+                edid,
+                dodge_chance,
+                lr_chance,
+                strafe_mult,
+                ranged_mult,
+                cover_search_radius,
+                take_cover_chance,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_rccts_buf(buf: &[u8], out: &mut HashMap<u32, RcctRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"RCCT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut rc_flags = 0u8;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if !sub_data.is_empty() => rc_flags = sub_data[0],
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            RcctRecord {
+                form_id,
+                edid,
+                full_name,
+                flags: rc_flags,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_rcpes_buf(buf: &[u8], out: &mut HashMap<u32, RcpeRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"RCPE" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut skill_av = -1i32;
+        let mut skill_level = 0u32;
+        let mut category_id = 0u32;
+        let mut subcategory_id = 0u32;
+        let mut conditions = Vec::new();
+        let mut inputs: Vec<(u32, u32)> = Vec::new();
+        let mut outputs: Vec<(u32, u32)> = Vec::new();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            None,
+            Input(u32),
+            Output(u32),
+        }
+        let mut mode = Mode::None;
+
+        let flush_pending = |mode: &mut Mode, inputs: &mut Vec<(u32, u32)>, outputs: &mut Vec<(u32, u32)>| {
+            match *mode {
+                Mode::Input(id) if id != 0 => inputs.push((id, 1)),
+                Mode::Output(id) if id != 0 => outputs.push((id, 1)),
+                _ => {}
+            }
+            *mode = Mode::None;
+        };
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 16 => {
+                    skill_av = i32_le(&sub_data[0..4]);
+                    skill_level = u32_le(&sub_data[4..8]);
+                    category_id = u32_le(&sub_data[8..12]);
+                    subcategory_id = u32_le(&sub_data[12..16]);
+                }
+                b"CTDA" => {
+                    if let Some(c) = parse_ctda_subrecord(sub_data) {
+                        conditions.push(c);
+                    }
+                }
+                b"RCIL" if sub_data.len() >= 4 => {
+                    flush_pending(&mut mode, &mut inputs, &mut outputs);
+                    mode = Mode::Input(u32_le(&sub_data[0..4]));
+                }
+                b"RCOD" if sub_data.len() >= 4 => {
+                    flush_pending(&mut mode, &mut inputs, &mut outputs);
+                    mode = Mode::Output(u32_le(&sub_data[0..4]));
+                }
+                b"RCQY" if sub_data.len() >= 4 => {
+                    let qty = u32_le(&sub_data[0..4]).max(1);
+                    match mode {
+                        Mode::Input(id) if id != 0 => inputs.push((id, qty)),
+                        Mode::Output(id) if id != 0 => outputs.push((id, qty)),
+                        _ => {}
+                    }
+                    mode = Mode::None;
+                }
+                _ => {}
+            }
+        }
+        flush_pending(&mut mode, &mut inputs, &mut outputs);
+
+        out.insert(
+            form_id,
+            RcpeRecord {
+                form_id,
+                edid,
+                full_name,
+                skill_av,
+                skill_level,
+                category_id,
+                subcategory_id,
+                conditions,
+                inputs,
+                outputs,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_imods_buf(buf: &[u8], out: &mut HashMap<u32, ImodRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"IMOD" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut desc = String::new();
+        let mut value = 0i32;
+        let mut weight = 0.0f32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 8 => {
+                    value = i32_le(&sub_data[0..4]);
+                    let w = f32_le(&sub_data[4..8]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ImodRecord {
+                form_id,
+                edid,
+                full_name,
+                desc,
+                value,
+                weight,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_wthr_color_row(nam0: &[u8], row: usize, stride: usize) -> WthrColorSlots {
+    let base = row * stride;
+    if base + 16 > nam0.len() {
+        return WthrColorSlots::default();
+    }
+    let read_rgba = |slot: usize| -> [u8; 4] {
+        let off = base + slot * 4;
+        [nam0[off], nam0[off + 1], nam0[off + 2], nam0[off + 3]]
+    };
+    WthrColorSlots {
+        sunrise: read_rgba(0),
+        day: read_rgba(1),
+        sunset: read_rgba(2),
+        night: read_rgba(3),
+    }
+}
+
+fn parse_wthrs_buf(buf: &[u8], out: &mut HashMap<u32, WthrRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"WTHR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut sky_upper = WthrColorSlots::default();
+        let mut fog = WthrColorSlots::default();
+        let mut clouds_lower = WthrColorSlots::default();
+        let mut ambient = WthrColorSlots::default();
+        let mut sunlight = WthrColorSlots::default();
+        let mut sun = WthrColorSlots::default();
+        let mut stars = WthrColorSlots::default();
+        let mut sky_lower = WthrColorSlots::default();
+        let mut horizon = WthrColorSlots::default();
+        let mut clouds_upper = WthrColorSlots::default();
+        let mut fog_day_near = 0.0f32;
+        let mut fog_day_far = 100000.0f32;
+        let mut fog_night_near = 0.0f32;
+        let mut fog_night_far = 100000.0f32;
+        let mut wind_speed = 0u8;
+        let mut cloud_speed = 0u8;
+        let mut trans_delta = 50u8;
+        let mut sun_glare = 0u8;
+        let mut sun_damage = 0u8;
+        let mut precip_flags = 0u8;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"NAM0" if sub_data.len() >= 160 => {
+                    let stride = if sub_data.len() >= 240 { 24 } else { 16 };
+                    sky_upper = parse_wthr_color_row(sub_data, 0, stride);
+                    fog = parse_wthr_color_row(sub_data, 1, stride);
+                    clouds_lower = parse_wthr_color_row(sub_data, 2, stride);
+                    ambient = parse_wthr_color_row(sub_data, 3, stride);
+                    sunlight = parse_wthr_color_row(sub_data, 4, stride);
+                    sun = parse_wthr_color_row(sub_data, 5, stride);
+                    stars = parse_wthr_color_row(sub_data, 6, stride);
+                    sky_lower = parse_wthr_color_row(sub_data, 7, stride);
+                    horizon = parse_wthr_color_row(sub_data, 8, stride);
+                    clouds_upper = parse_wthr_color_row(sub_data, 9, stride);
+                }
+                b"FNAM" if sub_data.len() >= 16 => {
+                    let dn = f32_le(&sub_data[0..4]);
+                    let df = f32_le(&sub_data[4..8]);
+                    let nn = f32_le(&sub_data[8..12]);
+                    let nf = f32_le(&sub_data[12..16]);
+                    if dn.is_finite() {
+                        fog_day_near = dn;
+                    }
+                    if df.is_finite() {
+                        fog_day_far = df;
+                    }
+                    if nn.is_finite() {
+                        fog_night_near = nn;
+                    }
+                    if nf.is_finite() {
+                        fog_night_far = nf;
+                    }
+                }
+                b"DATA" if sub_data.len() >= 12 => {
+                    wind_speed = sub_data[0];
+                    cloud_speed = sub_data[1];
+                    trans_delta = sub_data[3];
+                    sun_glare = sub_data[4];
+                    sun_damage = sub_data[5];
+                    precip_flags = sub_data[11];
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            WthrRecord {
+                form_id,
+                edid,
+                sky_upper,
+                fog,
+                clouds_lower,
+                ambient,
+                sunlight,
+                sun,
+                stars,
+                sky_lower,
+                horizon,
+                clouds_upper,
+                fog_day_near,
+                fog_day_far,
+                fog_night_near,
+                fog_night_far,
+                wind_speed,
+                cloud_speed,
+                trans_delta,
+                sun_glare,
+                sun_damage,
+                precip_flags,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_clmts_buf(buf: &[u8], out: &mut HashMap<u32, ClmtRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CLMT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut weather_chances = Vec::new();
+        let mut sunrise_begin = 36u8;
+        let mut sunrise_end = 48u8;
+        let mut sunset_begin = 108u8;
+        let mut sunset_end = 120u8;
+        let mut volatility = 0u8;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"WLST" => {
+                    let mut i = 0usize;
+                    while i + 12 <= sub_data.len() {
+                        let wid = u32_le(&sub_data[i..i + 4]);
+                        let chance = u32_le(&sub_data[i + 4..i + 8]);
+                        if wid != 0 {
+                            weather_chances.push((wid, chance));
+                        }
+                        i += 12;
+                    }
+                }
+                b"TNAM" if sub_data.len() >= 5 => {
+                    sunrise_begin = sub_data[0];
+                    sunrise_end = sub_data[1];
+                    sunset_begin = sub_data[2];
+                    sunset_end = sub_data[3];
+                    volatility = sub_data[4];
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ClmtRecord {
+                form_id,
+                edid,
+                weather_chances,
+                sunrise_begin,
+                sunrise_end,
+                sunset_begin,
+                sunset_end,
+                volatility,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_leveled_npcs_buf(buf: &[u8], out: &mut HashMap<u32, LeveledNpcRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"LVLN" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut lvlf = 0u8;
+        let mut entries = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"LVLF" if !sub_data.is_empty() => lvlf = sub_data[0],
+                b"LVLO" if sub_data.len() >= 10 => {
+                    let level = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    let npc_id = u32_le(&sub_data[4..8]);
+                    let count = u16::from_le_bytes([sub_data[8], sub_data[9]]).max(1);
+                    if npc_id != 0 {
+                        entries.push(LeveledNpcEntry {
+                            level,
+                            npc_id,
+                            count,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            LeveledNpcRecord {
+                form_id,
+                edid,
+                flags: lvlf,
+                entries,
             },
         );
         Ok(())
@@ -11811,5 +13674,193 @@ mod tests {
         assert_eq!(term.items[0].result_text, "权限已批准，正在解锁。");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_layer3_records_parse_synthetic_and_real_esm() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_phase3_esm_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = |sig: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(6 + data.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let rec = |sig: &[u8; 4], form_id: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&form_id.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        // GMST (float, int, str)
+        let gmsts = [
+            rec(b"GMST", 0x1001, &[sub(b"EDID", b"fBarterBuyBase\0"), sub(b"DATA", &1.65f32.to_le_bytes())].concat()),
+            rec(b"GMST", 0x1002, &[sub(b"EDID", b"iXPBase\0"), sub(b"DATA", &250i32.to_le_bytes())].concat()),
+            rec(b"GMST", 0x1003, &[sub(b"EDID", b"sMojaveTag\0"), sub(b"DATA", b"New Vegas\0")].concat()),
+        ].concat();
+        esm.extend_from_slice(&grup(b"GMST", &gmsts));
+
+        // PERK with PRKE EntryPoint (+3 DT)
+        let perk_body = [
+            sub(b"EDID", b"Toughness\0"),
+            sub(b"FULL", b"Toughness\0"),
+            sub(b"DESC", "获得“坚韧”专长，护甲阈值 +3。".as_bytes()),
+            sub(b"DATA", &[0u8, 6, 2, 1, 0]),
+            sub(b"PRKE", &[2u8, 0, 0]),
+            sub(b"DATA", &[0x38u8, 2, 1]),
+            sub(b"EPFT", &[1u8]),
+            sub(b"EPFD", &3.0f32.to_le_bytes()),
+            sub(b"PRKF", &[]),
+        ].concat();
+        esm.extend_from_slice(&grup(b"PERK", &rec(b"PERK", 0x2001, &perk_body)));
+
+        // ENCH
+        let mut efit = vec![0u8; 20];
+        efit[0..4].copy_from_slice(&5u32.to_le_bytes());
+        efit[16..20].copy_from_slice(&43i32.to_le_bytes()); // Speech +5
+        let ench_body = [
+            sub(b"EDID", b"EnchVault21\0"),
+            sub(b"FULL", b"Vault 21 Bonus\0"),
+            sub(b"ENIT", &3u32.to_le_bytes()),
+            sub(b"EFID", &0x3001u32.to_le_bytes()),
+            sub(b"EFIT", &efit),
+        ].concat();
+        esm.extend_from_slice(&grup(b"ENCH", &rec(b"ENCH", 0x3002, &ench_body)));
+
+        // PROJ + EXPL
+        let mut proj_d = vec![0u8; 64];
+        proj_d[0..2].copy_from_slice(&0x0002u16.to_le_bytes()); // explosion
+        proj_d[4..8].copy_from_slice(&0.5f32.to_le_bytes());
+        proj_d[8..12].copy_from_slice(&1400.0f32.to_le_bytes());
+        proj_d[12..16].copy_from_slice(&4000.0f32.to_le_bytes());
+        proj_d[36..40].copy_from_slice(&0x4002u32.to_le_bytes());
+        esm.extend_from_slice(&grup(b"PROJ", &rec(b"PROJ", 0x4001, &[sub(b"EDID", b"PlasmaBolt\0"), sub(b"DATA", &proj_d)].concat())));
+        let mut expl_d = vec![0u8; 40];
+        expl_d[0..4].copy_from_slice(&60.0f32.to_le_bytes());
+        expl_d[4..8].copy_from_slice(&90.0f32.to_le_bytes());
+        expl_d[8..12].copy_from_slice(&280.0f32.to_le_bytes());
+        esm.extend_from_slice(&grup(b"EXPL", &rec(b"EXPL", 0x4002, &[sub(b"EDID", b"PlasmaExpl\0"), sub(b"DATA", &expl_d)].concat())));
+
+        // BPTD
+        let mut bpnd = vec![0u8; 24];
+        bpnd[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        bpnd[5] = 1; // Head1
+        bpnd[6] = 20;
+        bpnd[7] = 25; // AV Head
+        bpnd[8] = 65;
+        esm.extend_from_slice(&grup(b"BPTD", &rec(b"BPTD", 0x5001, &[sub(b"EDID", b"DefaultBodyPartData\0"), sub(b"BPTN", b"Head\0"), sub(b"BPND", &bpnd)].concat())));
+
+        // CSTY
+        let mut cstd = vec![0u8; 80];
+        cstd[0] = 40;
+        cstd[1] = 55;
+        cstd[60..64].copy_from_slice(&1.25f32.to_le_bytes());
+        cstd[68..72].copy_from_slice(&0.85f32.to_le_bytes());
+        esm.extend_from_slice(&grup(b"CSTY", &rec(b"CSTY", 0x5002, &[sub(b"EDID", b"Gunfighter\0"), sub(b"CSTD", &cstd)].concat())));
+
+        // RCCT + RCPE + IMOD
+        esm.extend_from_slice(&grup(b"RCCT", &rec(b"RCCT", 0x6001, &[sub(b"EDID", b"CampfireRecipes\0"), sub(b"FULL", b"Campfire\0")].concat())));
+        let mut rcpe_d = vec![0u8; 16];
+        rcpe_d[0..4].copy_from_slice(&44i32.to_le_bytes());
+        rcpe_d[4..8].copy_from_slice(&25u32.to_le_bytes());
+        rcpe_d[8..12].copy_from_slice(&0x6001u32.to_le_bytes());
+        let rcpe_body = [
+            sub(b"EDID", b"RecipeGeckoSteak\0"),
+            sub(b"FULL", b"Gecko Steak\0"),
+            sub(b"DATA", &rcpe_d),
+            sub(b"RCIL", &0x6101u32.to_le_bytes()),
+            sub(b"RCQY", &1u32.to_le_bytes()),
+            sub(b"RCOD", &0x6102u32.to_le_bytes()),
+            sub(b"RCQY", &1u32.to_le_bytes()),
+        ].concat();
+        esm.extend_from_slice(&grup(b"RCPE", &rec(b"RCPE", 0x6002, &rcpe_body)));
+        let mut imod_d = vec![0u8; 8];
+        imod_d[0..4].copy_from_slice(&120u32.to_le_bytes());
+        imod_d[4..8].copy_from_slice(&0.5f32.to_le_bytes());
+        esm.extend_from_slice(&grup(b"IMOD", &rec(b"IMOD", 0x6003, &[sub(b"EDID", b"ModScope\0"), sub(b"FULL", b"Scope\0"), sub(b"DATA", &imod_d)].concat())));
+
+        // WTHR + CLMT + LVLN
+        let mut nam0 = vec![0u8; 240];
+        nam0[4..8].copy_from_slice(&[60, 110, 210, 255]); // sky_upper day
+        let mut fnam = vec![0u8; 16];
+        fnam[0..4].copy_from_slice(&500.0f32.to_le_bytes());
+        fnam[4..8].copy_from_slice(&8000.0f32.to_le_bytes());
+        let mut wdata = vec![0u8; 15];
+        wdata[0] = 45;
+        esm.extend_from_slice(&grup(b"WTHR", &rec(b"WTHR", 0x7001, &[sub(b"EDID", b"NVWastelandGS\0"), sub(b"NAM0", &nam0), sub(b"FNAM", &fnam), sub(b"DATA", &wdata)].concat())));
+        let mut wlst = vec![0u8; 12];
+        wlst[0..4].copy_from_slice(&0x7001u32.to_le_bytes());
+        wlst[4..8].copy_from_slice(&100u32.to_le_bytes());
+        esm.extend_from_slice(&grup(b"CLMT", &rec(b"CLMT", 0x7002, &[sub(b"EDID", b"MojaveClimate\0"), sub(b"WLST", &wlst), sub(b"TNAM", &[36, 48, 108, 120, 4, 0])].concat())));
+        let mut lvlo = vec![0u8; 12];
+        lvlo[0..2].copy_from_slice(&1u16.to_le_bytes());
+        lvlo[4..8].copy_from_slice(&0x8001u32.to_le_bytes());
+        lvlo[8..10].copy_from_slice(&1u16.to_le_bytes());
+        esm.extend_from_slice(&grup(b"LVLN", &rec(b"LVLN", 0x7003, &[sub(b"EDID", b"LvlRaider\0"), sub(b"LVLF", &[1]), sub(b"LVLO", &lvlo)].concat())));
+
+        let path = dir.join("phase3_synth.esm");
+        std::fs::write(&path, &esm).unwrap();
+        let idx = EsmIndex::open_at_path(&path).unwrap();
+        assert!((idx.gmst_float("fBarterBuyBase", 0.0) - 1.65).abs() < 1e-4);
+        assert_eq!(idx.gmst_int("iXPBase", 0), 250);
+        assert_eq!(idx.gmst_str("sMojaveTag"), Some("New Vegas"));
+        assert_eq!(idx.perks[&0x2001].entries.len(), 1);
+        assert_eq!(idx.enchantments[&0x3002].effects.len(), 1);
+        assert_eq!(idx.projectiles[&0x4001].explosion_id, Some(0x4002));
+        assert!((idx.explosions[&0x4002].radius - 280.0).abs() < 1e-3);
+        assert!((idx.body_part_datas[&0x5001].parts[0].damage_mult - 2.0).abs() < 1e-3);
+        assert_eq!(idx.combat_styles[&0x5002].dodge_chance, 40);
+        assert_eq!(idx.recipe_categories[&0x6001].edid, "CampfireRecipes");
+        assert_eq!(idx.recipes[&0x6002].inputs, vec![(0x6101, 1)]);
+        assert_eq!(idx.recipes[&0x6002].outputs, vec![(0x6102, 1)]);
+        assert_eq!(idx.item_mods[&0x6003].value, 120);
+        assert_eq!(idx.weathers[&0x7001].sky_upper.day[2], 210);
+        assert_eq!(idx.climates[&0x7002].weather_chances, vec![(0x7001, 100)]);
+        assert_eq!(idx.leveled_npcs[&0x7003].entries[0].npc_id, 0x8001);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // If local real `FalloutNV.esm` is available, verify authentic Layer-3 record counts!
+        let real_esm = std::path::Path::new("/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm");
+        if real_esm.is_file() {
+            let real = EsmIndex::open_at_path(real_esm).unwrap();
+            assert!(real.gmsts.len() >= 600, "GMST={}", real.gmsts.len());
+            assert!(real.perks.len() > 100, "PERK={}", real.perks.len());
+            assert!(real.enchantments.len() > 100, "ENCH={}", real.enchantments.len());
+            assert!(real.projectiles.len() > 50, "PROJ={}", real.projectiles.len());
+            assert!(real.explosions.len() > 100, "EXPL={}", real.explosions.len());
+            assert!(real.body_part_datas.len() > 30, "BPTD={}", real.body_part_datas.len());
+            assert!(real.combat_styles.len() > 50, "CSTY={}", real.combat_styles.len());
+            assert!(real.recipes.len() > 50, "RCPE={}", real.recipes.len());
+            assert!(real.recipe_categories.len() >= 5, "RCCT={}", real.recipe_categories.len());
+            assert!(real.item_mods.len() > 30, "IMOD={}", real.item_mods.len());
+            assert!(real.weathers.len() > 15, "WTHR={}", real.weathers.len());
+            assert!(real.climates.len() > 10, "CLMT={}", real.climates.len());
+            assert!(real.leveled_npcs.len() > 100, "LVLN={}", real.leveled_npcs.len());
+        }
     }
 }

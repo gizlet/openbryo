@@ -1,0 +1,2236 @@
+//! Route A · Phase 3 Layer-3 Data-Driven RPG, Combat, Crafting & World Subsystems:
+//! - `GmstRules`: live `FalloutNV.esm` `GMST` formula engine (HP/AP/Carry/Barter/XP/Condition/Sneak).
+//! - `ActiveEffect`, `RadiationStage`, `ENCH` bonuses & real `PERK` (`PRKE` EntryPoint + Ability `SPEL`).
+//! - 6-Limb `BPTD` damage multipliers & crippling (`Head`, `Torso`, `LeftArm`, `RightArm`, `LeftLeg`, `RightLeg`).
+//! - Live simulated `PROJ` ballistic/energy projectiles & `EXPL` AOE detonation.
+//! - Weapon/Armor condition degradation & Pip-Boy `Skill::Repair` field repair (`REPL` `FLST` / spare copy).
+//! - Dynamic `WeatherEngine` (`WTHR::NAM0`/`FNAM`/`DATA` + `CLMT::WLST`, wired to `ForceWeather`/`ReleaseWeatherOverride`).
+
+use openbryo_formats::esm::{
+    eval_conditions, EsmIndex, PerkEntryKind, PerkRecord, ProjRecord, SpellEffectEntry,
+    WthrColorSlots, WthrRecord,
+};
+use openbryo_formats::math::Vec3;
+
+use crate::actors::{ActorInstance, FactionGroup};
+use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, RpgState, Skill};
+use crate::scene::Scene;
+
+// ============================================================================
+// 1. GMST Formula Engine (`GmstRules`)
+// ============================================================================
+
+/// Live Fallout: New Vegas game-rule constants resolved from `FalloutNV.esm` `GMST` records,
+/// with authentic engine fallback constants for GMSTs that keep their executable default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GmstRules {
+    pub health_start: f32,
+    pub health_endurance_mult: f32,
+    pub health_level_mult: f32,
+    pub ap_base: f32,
+    pub ap_agility_mult: f32,
+    pub ap_level_mult: f32,
+    pub carry_weight_base: f32,
+    pub carry_weight_mult: f32,
+    pub barter_buy_base: f32,
+    pub barter_buy_mult: f32,
+    pub barter_sell_base: f32,
+    pub barter_sell_mult: f32,
+    pub weapon_cond_base: f32,
+    pub weapon_cond_mult: f32,
+    pub melee_cond_base: f32,
+    pub armor_cond_base: f32,
+    pub armor_cond_mult: f32,
+    pub sneak_crit_mult: f32,
+    pub melee_sneak_crit_mult: f32,
+    pub xp_base: u32,
+    pub xp_bump_base: u32,
+    pub level_up_skill_base: u32,
+    pub tag_skill_bonus: u8,
+    pub medicine_skill_mult: f32,
+    pub weapon_wear_gun_mult: f32,
+    pub move_leg_cond_mult: f32,
+    pub vats_crit_bonus: f32,
+}
+
+impl Default for GmstRules {
+    fn default() -> Self {
+        Self::authentic_fnv_defaults()
+    }
+}
+
+impl GmstRules {
+    /// Authentic Fallout: New Vegas defaults (matching `FalloutNV.esm` + engine defaults).
+    pub fn authentic_fnv_defaults() -> Self {
+        Self {
+            health_start: 100.0,
+            health_endurance_mult: 20.0,
+            health_level_mult: 5.0,
+            ap_base: 65.0,
+            ap_agility_mult: 3.0,
+            ap_level_mult: 0.0,
+            carry_weight_base: 150.0,
+            carry_weight_mult: 10.0,
+            barter_buy_base: 1.55,
+            barter_buy_mult: -0.45,
+            barter_sell_base: 0.45,
+            barter_sell_mult: 0.45,
+            weapon_cond_base: 0.66,
+            weapon_cond_mult: 0.34,
+            melee_cond_base: 0.50,
+            armor_cond_base: 0.50,
+            armor_cond_mult: 0.50,
+            sneak_crit_mult: 2.0,
+            melee_sneak_crit_mult: 2.0,
+            xp_base: 200,
+            xp_bump_base: 150,
+            level_up_skill_base: 11,
+            tag_skill_bonus: 15,
+            medicine_skill_mult: 2.0,
+            weapon_wear_gun_mult: 0.03,
+            move_leg_cond_mult: 0.90,
+            vats_crit_bonus: 5.0,
+        }
+    }
+
+    /// Legacy unit-test defaults used ONLY by `RpgState::default()` without an `EsmIndex`.
+    pub fn legacy_default() -> Self {
+        Self {
+            health_start: 95.0,
+            health_endurance_mult: 5.0,
+            health_level_mult: 15.0,
+            ap_base: 65.0,
+            ap_agility_mult: 4.0,
+            ap_level_mult: 5.0,
+            carry_weight_base: 150.0,
+            carry_weight_mult: 10.0,
+            barter_buy_base: 1.35,
+            barter_buy_mult: -0.45,
+            barter_sell_base: 0.45,
+            barter_sell_mult: 0.45,
+            weapon_cond_base: 0.66,
+            weapon_cond_mult: 0.34,
+            melee_cond_base: 0.50,
+            armor_cond_base: 0.50,
+            armor_cond_mult: 0.50,
+            sneak_crit_mult: 2.0,
+            melee_sneak_crit_mult: 2.0,
+            xp_base: 200,
+            xp_bump_base: 0,
+            level_up_skill_base: 10,
+            tag_skill_bonus: 15,
+            medicine_skill_mult: 2.0,
+            weapon_wear_gun_mult: 0.03,
+            move_leg_cond_mult: 0.90,
+            vats_crit_bonus: 5.0,
+        }
+    }
+
+    /// Resolve all formulas live from `esm.gmsts` / `esm.gmst_by_name` with authentic FNV fallbacks.
+    pub fn from_esm(esm: &EsmIndex) -> Self {
+        let def = Self::authentic_fnv_defaults();
+        let wcond_base = esm.gmst_float(
+            "fDamageWeaponConditionBase",
+            esm.gmst_float("fDamageGunWeapCondBase", def.weapon_cond_base),
+        );
+        let wcond_mult = esm.gmst_float(
+            "fDamageWeaponConditionMult",
+            esm.gmst_float("fDamageGunWeapCondMult", def.weapon_cond_mult),
+        );
+        let sneak_mult = esm.gmst_float("fCombatDamageBonusSneakingMult", def.sneak_crit_mult);
+        let melee_sneak = esm.gmst_float("fCombatDamageBonusMeleeSneakMult", sneak_mult);
+        Self {
+            health_start: esm.gmst_float("fAVDHealthStart", def.health_start),
+            health_endurance_mult: esm.gmst_float("fAVDHealthEnduranceMult", def.health_endurance_mult),
+            health_level_mult: esm.gmst_float("fAVDHealthLevelMult", def.health_level_mult),
+            ap_base: esm.gmst_float("fAVDActionPointsBase", def.ap_base),
+            ap_agility_mult: esm.gmst_float("fAVDActionPointsMult", def.ap_agility_mult),
+            ap_level_mult: 0.0,
+            carry_weight_base: esm.gmst_float("fAVDCarryWeightsBase", def.carry_weight_base),
+            carry_weight_mult: esm.gmst_float("fAVDCarryWeightMult", def.carry_weight_mult),
+            barter_buy_base: esm.gmst_float("fBarterBuyBase", def.barter_buy_base),
+            barter_buy_mult: esm.gmst_float("fBarterBuyMult", def.barter_buy_mult),
+            barter_sell_base: esm.gmst_float("fBarterSellBase", def.barter_sell_base),
+            barter_sell_mult: esm.gmst_float("fBarterSellMult", def.barter_sell_mult),
+            weapon_cond_base: wcond_base.clamp(0.25, 1.0),
+            weapon_cond_mult: wcond_mult.clamp(0.0, 1.0),
+            melee_cond_base: esm
+                .gmst_float("fDamageMeleeWeapCondBase", def.melee_cond_base)
+                .clamp(0.25, 1.0),
+            armor_cond_base: esm
+                .gmst_float("fArmorRatingConditionBase", def.armor_cond_base)
+                .clamp(0.25, 1.0),
+            armor_cond_mult: esm
+                .gmst_float("fArmorRatingConditionMult", def.armor_cond_mult)
+                .clamp(0.0, 1.0),
+            sneak_crit_mult: sneak_mult.clamp(1.25, 5.0),
+            melee_sneak_crit_mult: melee_sneak.clamp(1.25, 5.0),
+            xp_base: esm.gmst_int("iXPBase", def.xp_base as i32).max(50) as u32,
+            xp_bump_base: esm.gmst_int("iXPBumpBase", def.xp_bump_base as i32).max(0) as u32,
+            level_up_skill_base: esm
+                .gmst_int("iLevelUpSkillPointsBase", def.level_up_skill_base as i32)
+                .clamp(5, 25) as u32,
+            tag_skill_bonus: esm
+                .gmst_float("fAVDTagSkillBonus", def.tag_skill_bonus as f32)
+                .round()
+                .clamp(5.0, 30.0) as u8,
+            medicine_skill_mult: esm
+                .gmst_float("fMagicMedicineSkillMult", def.medicine_skill_mult)
+                .clamp(0.5, 4.0),
+            weapon_wear_gun_mult: esm
+                .gmst_float("fDamageToWeaponGunMult", def.weapon_wear_gun_mult)
+                .clamp(0.005, 0.25),
+            move_leg_cond_mult: esm
+                .gmst_float("fMoveLegConditionMult", def.move_leg_cond_mult)
+                .clamp(0.5, 1.0),
+            vats_crit_bonus: esm
+                .gmst_float("fVATSCriticalChanceBonus", def.vats_crit_bonus)
+                .clamp(0.0, 50.0),
+        }
+    }
+
+    pub fn max_hp(&self, endurance: u8, level: u32, bonus_hp: f32) -> f32 {
+        let lvl_bonus = level.saturating_sub(1) as f32;
+        (self.health_start
+            + (endurance as f32) * self.health_endurance_mult
+            + lvl_bonus * self.health_level_mult
+            + bonus_hp)
+            .max(20.0)
+    }
+
+    pub fn max_ap(&self, agility: u8, level: u32, bonus_ap: f32) -> f32 {
+        let lvl_bonus = level.saturating_sub(1) as f32;
+        (self.ap_base
+            + (agility as f32) * self.ap_agility_mult
+            + lvl_bonus * self.ap_level_mult
+            + bonus_ap)
+            .max(20.0)
+    }
+
+    pub fn max_carry_weight(&self, strength: u8, bonus_weight: f32) -> f32 {
+        (self.carry_weight_base + (strength as f32) * self.carry_weight_mult + bonus_weight)
+            .max(50.0)
+    }
+
+    /// Barter buy price multiplier from `fBarterBuyBase` + `fBarterBuyMult * (Barter / 100)`.
+    pub fn barter_buy_factor(&self, barter_skill: u8) -> f32 {
+        let frac = (barter_skill.min(100) as f32) / 100.0;
+        (self.barter_buy_base + self.barter_buy_mult * frac).clamp(0.85, 1.85)
+    }
+
+    /// Barter sell price multiplier from `fBarterSellBase` + `fBarterSellMult * (Barter / 100)`.
+    pub fn barter_sell_factor(&self, barter_skill: u8) -> f32 {
+        let frac = (barter_skill.min(100) as f32) / 100.0;
+        (self.barter_sell_base + self.barter_sell_mult * frac).clamp(0.35, 0.95)
+    }
+
+    /// Weapon damage condition scalar for `cond` in `0.0..=100.0`.
+    pub fn weapon_condition_damage_mult(&self, cond: f32, is_melee: bool) -> f32 {
+        let c = (cond / 100.0).clamp(0.0, 1.0);
+        if is_melee {
+            (self.melee_cond_base + (1.0 - self.melee_cond_base) * c).clamp(0.35, 1.0)
+        } else {
+            (self.weapon_cond_base + self.weapon_cond_mult * c).clamp(0.35, 1.0)
+        }
+    }
+
+    /// Armor DT condition scalar for `cond` in `0.0..=100.0`.
+    pub fn armor_condition_dt_mult(&self, cond: f32) -> f32 {
+        let c = (cond / 100.0).clamp(0.0, 1.0);
+        (self.armor_cond_base + self.armor_cond_mult * c).clamp(0.35, 1.0)
+    }
+
+    /// XP required to advance past `level` (`iXPBase + (level - 1) * iXPBumpBase` when `xp_bump_base > 0`,
+    /// or `level * xp_base` for legacy mode).
+    pub fn xp_for_next_level(&self, level: u32) -> u32 {
+        let lv = level.max(1);
+        if self.xp_bump_base == 0 {
+            lv.saturating_mul(self.xp_base)
+        } else {
+            self.xp_base
+                .saturating_add(lv.saturating_sub(1).saturating_mul(self.xp_bump_base))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Active Effects (`MGEF`/`ALCH`/`ENCH`), Radiation Sickness & Real `PERK`s
+// ============================================================================
+
+/// Timed active magic/ingestible effect persisted across frames and saves (`SaveData` v6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveEffect {
+    pub source_form_id: u32,
+    pub source_name: String,
+    pub mgef_id: u32,
+    pub effect_name: String,
+    /// FNV Actor Value index (`5..=11`=SPECIAL, `12`=AP, `13`=CarryWeight, `16`=HP, `20`=RadResist, `32/34..=45`=Skills, `54`=Rads, `76`=DT).
+    pub actor_value: i32,
+    /// Magnitude per second (for HoT) or flat stat delta (for timed buffs).
+    pub magnitude: f32,
+    pub remaining_secs: f32,
+    pub duration_secs: f32,
+    /// True for Heal-over-Time (`RestoreHealth` / `RestoreAP` over `duration_secs`).
+    pub is_restore_over_time: bool,
+    pub is_detrimental: bool,
+}
+
+/// Authentic Fallout: New Vegas Radiation Sickness progression tiers (`0..=1000` RADs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RadiationStage {
+    #[default]
+    None = 0,
+    Minor = 1,
+    Advanced = 2,
+    Critical = 3,
+    Deadly = 4,
+    Fatal = 5,
+}
+
+impl RadiationStage {
+    pub fn from_rads(rads: f32) -> Self {
+        if rads >= 1000.0 {
+            Self::Fatal
+        } else if rads >= 800.0 {
+            Self::Deadly
+        } else if rads >= 600.0 {
+            Self::Critical
+        } else if rads >= 400.0 {
+            Self::Advanced
+        } else if rads >= 200.0 {
+            Self::Minor
+        } else {
+            Self::None
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::None => "Clear",
+            Self::Minor => "Minor Rad Poisoning (-1 END)",
+            Self::Advanced => "Advanced Rad Poisoning (-2 END, -1 AGI)",
+            Self::Critical => "Critical Rad Poisoning (-3 END, -2 AGI, -1 STR)",
+            Self::Deadly => "Deadly Rad Poisoning (-3 END, -2 AGI, -2 STR)",
+            Self::Fatal => "Fatal Radiation!",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::None => "正常",
+            Self::Minor => "轻微辐射病 (-1 耐力)",
+            Self::Advanced => "中度辐射病 (-2 耐力, -1 敏捷)",
+            Self::Critical => "重度辐射病 (-3 耐力, -2 敏捷, -1 力量)",
+            Self::Deadly => "致命辐射病 (-3 耐力, -2 敏捷, -2 力量)",
+            Self::Fatal => "辐射致死!",
+        }
+    }
+
+    /// S.P.E.C.I.A.L. penalties `[STR, PER, END, CHA, INT, AGI, LCK]`.
+    pub fn special_penalties(self) -> [i32; 7] {
+        match self {
+            Self::None => [0, 0, 0, 0, 0, 0, 0],
+            Self::Minor => [0, 0, -1, 0, 0, 0, 0],
+            Self::Advanced => [0, 0, -2, 0, 0, -1, 0],
+            Self::Critical => [-1, 0, -3, 0, 0, -2, 0],
+            Self::Deadly | Self::Fatal => [-2, 0, -3, 0, 0, -2, 0],
+        }
+    }
+}
+
+/// Aggregated stat deltas from equipped `ENCH` items, timed `ActiveEffect`s, Radiation Sickness, and `PERK` Abilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActorStatModifiers {
+    pub special_delta: [i32; 7],
+    pub skill_delta: [i32; 13],
+    pub dt_bonus: f32,
+    pub carry_weight_bonus: f32,
+    pub rad_resist_bonus: f32,
+    pub max_hp_bonus: f32,
+    pub max_ap_bonus: f32,
+    pub crit_chance_bonus: f32,
+}
+
+impl ActorStatModifiers {
+    pub fn add_assign(&mut self, other: &Self) {
+        for i in 0..7 {
+            self.special_delta[i] += other.special_delta[i];
+        }
+        for i in 0..13 {
+            self.skill_delta[i] += other.skill_delta[i];
+        }
+        self.dt_bonus += other.dt_bonus;
+        self.carry_weight_bonus += other.carry_weight_bonus;
+        self.rad_resist_bonus += other.rad_resist_bonus;
+        self.max_hp_bonus += other.max_hp_bonus;
+        self.max_ap_bonus += other.max_ap_bonus;
+        self.crit_chance_bonus += other.crit_chance_bonus;
+    }
+
+    pub fn apply_av_delta(&mut self, av: i32, delta: f32) {
+        match av {
+            5..=11 => {
+                self.special_delta[(av - 5) as usize] += delta.round() as i32;
+            }
+            12 => self.max_ap_bonus += delta,
+            13 => self.carry_weight_bonus += delta,
+            14 => self.crit_chance_bonus += delta,
+            16 => self.max_hp_bonus += delta,
+            20 => self.rad_resist_bonus += delta,
+            76 => self.dt_bonus += delta,
+            _ => {
+                if av >= 0 {
+                    if let Some(sk) = Skill::from_av_index(av as u32) {
+                        self.skill_delta[sk.index()] += delta.round() as i32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Aggregated mechanical entry-point modifiers from owned real ESM `PERK`s (`PRKE` type 2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerkModifiers {
+    pub weapon_damage_mult: f32,
+    pub crit_chance_add: f32,
+    pub crit_damage_mult: f32,
+    pub incoming_damage_mult: f32,
+    pub incoming_limb_damage_mult: f32,
+    pub vats_hit_mult: f32,
+    pub vats_ap_cost_mult: f32,
+    pub xp_mult: f32,
+    pub level_up_skill_pts_add: i32,
+    pub reload_speed_mult: f32,
+    pub run_speed_mult: f32,
+    pub ingested_rad_mult: f32,
+    pub dt_add: f32,
+    pub barter_buy_mult: f32,
+    pub barter_sell_mult: f32,
+    pub explosion_radius_mult: f32,
+    pub carry_weight_add: f32,
+}
+
+impl Default for PerkModifiers {
+    fn default() -> Self {
+        Self {
+            weapon_damage_mult: 1.0,
+            crit_chance_add: 0.0,
+            crit_damage_mult: 1.0,
+            incoming_damage_mult: 1.0,
+            incoming_limb_damage_mult: 1.0,
+            vats_hit_mult: 1.0,
+            vats_ap_cost_mult: 1.0,
+            xp_mult: 1.0,
+            level_up_skill_pts_add: 0,
+            reload_speed_mult: 1.0,
+            run_speed_mult: 1.0,
+            ingested_rad_mult: 1.0,
+            dt_add: 0.0,
+            barter_buy_mult: 1.0,
+            barter_sell_mult: 1.0,
+            explosion_radius_mult: 1.0,
+            carry_weight_add: 0.0,
+        }
+    }
+}
+
+/// Candidate real ESM playable `PERK` returned by `eligible_esm_perks` for Level-Up UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EligibleEsmPerk {
+    pub form_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub desc: String,
+    pub min_level: u8,
+    pub current_rank: u8,
+    pub max_ranks: u8,
+}
+
+/// Apply one `EFID`/`EFIT` entry from an `ENCH` or `SPEL` into `ActorStatModifiers`.
+fn accumulate_passive_effect(esm: &EsmIndex, ef: &SpellEffectEntry, mods: &mut ActorStatModifiers) {
+    let mgef = esm.magic_effects.get(&ef.mgef_id);
+    let av = if ef.actor_value >= 0 {
+        ef.actor_value
+    } else {
+        mgef.map(|m| m.actor_value).unwrap_or(-1)
+    };
+    if av < 0 {
+        return;
+    }
+    let detrimental = mgef.map(|m| m.is_detrimental()).unwrap_or(false);
+    let signed = if detrimental {
+        -ef.magnitude.abs()
+    } else {
+        ef.magnitude
+    };
+    mods.apply_av_delta(av, signed);
+}
+
+/// Collect passive stat bonuses from equipped `ARMO`/`WEAP` `EITM` `ENCH` records.
+pub fn collect_equipment_enchantment_bonuses(esm: &EsmIndex, rpg: &RpgState) -> ActorStatModifiers {
+    let mut mods = ActorStatModifiers::default();
+    let mut ench_ids = Vec::new();
+    if let Some(aid) = rpg.equipped_armor {
+        if let Some(eid) = esm.armors.get(&aid).and_then(|a| a.enchantment_id) {
+            ench_ids.push(eid);
+        }
+    }
+    if let Some(wid) = rpg.equipped_weapon {
+        if let Some(eid) = esm.weapons.get(&wid).and_then(|w| w.enchantment_id) {
+            ench_ids.push(eid);
+        }
+    }
+    for eid in ench_ids {
+        if let Some(ench) = esm.enchantments.get(&eid) {
+            for ef in &ench.effects {
+                accumulate_passive_effect(esm, ef, &mut mods);
+            }
+        }
+    }
+    mods
+}
+
+/// Evaluate all owned real ESM `PERK`s (`rpg.esm_perks`) and legacy starter `Perk`s into
+/// `(PerkModifiers, ActorStatModifiers)`.
+pub fn compute_perk_modifiers(esm: &EsmIndex, rpg: &RpgState) -> (PerkModifiers, ActorStatModifiers) {
+    let mut pm = PerkModifiers::default();
+    let mut sm = ActorStatModifiers::default();
+
+    for (&perk_id, &rank) in &rpg.esm_perks {
+        if rank == 0 {
+            continue;
+        }
+        let Some(perk) = esm.perks.get(&perk_id) else {
+            continue;
+        };
+        let active_rank_idx = rank.saturating_sub(1);
+        for entry in &perk.entries {
+            match entry.kind {
+                PerkEntryKind::Ability { spell_id } => {
+                    // Apply ability entries up to the current rank
+                    if entry.rank <= active_rank_idx {
+                        if let Some(spel) = esm.spells.get(&spell_id) {
+                            for ef in &spel.effects {
+                                accumulate_passive_effect(esm, ef, &mut sm);
+                            }
+                        }
+                    }
+                }
+                PerkEntryKind::EntryPoint {
+                    entry_point,
+                    function,
+                    value,
+                } => {
+                    // For multi-rank EntryPoint perks (e.g. SwiftLearner rank 0=1.1, rank 1=1.2, Toughness rank 0=3, rank 1=6),
+                    // apply the highest entry whose `entry.rank <= active_rank_idx` for this `(perk_id, entry_point)`!
+                    let has_higher_same_ep = perk.entries.iter().any(|other| {
+                        other.rank <= active_rank_idx
+                            && other.rank > entry.rank
+                            && matches!(
+                                other.kind,
+                                PerkEntryKind::EntryPoint {
+                                    entry_point: ep2,
+                                    ..
+                                } if ep2 == entry_point
+                            )
+                    });
+                    if entry.rank > active_rank_idx || has_higher_same_ep {
+                        continue;
+                    }
+                    apply_perk_entry_point(&mut pm, entry_point, function, value);
+                }
+                PerkEntryKind::Quest { .. } => {}
+            }
+        }
+    }
+
+    sm.carry_weight_bonus += pm.carry_weight_add;
+    sm.dt_bonus += pm.dt_add;
+    sm.crit_chance_bonus += pm.crit_chance_add;
+    (pm, sm)
+}
+
+fn apply_perk_entry_point(pm: &mut PerkModifiers, ep: u8, func: u8, val: f32) {
+    if !val.is_finite() {
+        return;
+    }
+    match ep {
+        0x00 => {
+            // Calculate Weapon Damage
+            match func {
+                2 => pm.weapon_damage_mult += val * 0.01,
+                3 => pm.weapon_damage_mult *= val.clamp(0.25, 3.0),
+                _ => {}
+            }
+        }
+        0x01 => {
+            // Calculate My Critical Hit Chance
+            match func {
+                2 => pm.crit_chance_add += val,
+                3 => pm.crit_chance_add += (val - 1.0) * 15.0,
+                _ => {}
+            }
+        }
+        0x02 => {
+            // Calculate My Critical Hit Damage
+            match func {
+                3 => pm.crit_damage_mult *= val.clamp(0.5, 3.0),
+                2 => pm.crit_damage_mult += val * 0.01,
+                _ => {}
+            }
+        }
+        0x05 => {
+            // Incoming Damage
+            if func == 3 {
+                pm.incoming_damage_mult *= val.clamp(0.1, 2.0);
+            }
+        }
+        0x06 => {
+            // Incoming Limb Damage (e.g. Adamantium Skeleton = 0.5)
+            if func == 3 {
+                pm.incoming_limb_damage_mult *= val.clamp(0.1, 2.0);
+            }
+        }
+        0x08 => {
+            // V.A.T.S. Hit Chance (e.g. Gunslinger / Commando = 1.25)
+            match func {
+                3 => pm.vats_hit_mult *= val.clamp(0.5, 2.0),
+                2 => pm.vats_hit_mult += val * 0.01,
+                _ => {}
+            }
+        }
+        0x09 => {
+            // Modify Experience (e.g. Swift Learner = 1.1 / 1.2 / 1.3)
+            if func == 3 {
+                pm.xp_mult *= val.clamp(0.5, 2.5);
+            }
+        }
+        0x0a => {
+            // Modify Level-Up Skill Points (e.g. Educated = +2)
+            if func == 2 {
+                pm.level_up_skill_pts_add += val.round() as i32;
+            }
+        }
+        0x16 => {
+            // Barter Buy Mult
+            if func == 3 {
+                pm.barter_buy_mult *= val.clamp(0.5, 1.5);
+            }
+        }
+        0x17 => {
+            // Barter Sell Mult
+            if func == 3 {
+                pm.barter_sell_mult *= val.clamp(0.5, 1.5);
+            }
+        }
+        0x25 => {
+            // Reload Speed (Rapid Reload = 1.25)
+            if func == 3 {
+                pm.reload_speed_mult *= val.clamp(0.5, 2.5);
+            }
+        }
+        0x28 => {
+            // V.A.T.S. AP Cost (Math Wrath = 0.9)
+            if func == 3 {
+                pm.vats_ap_cost_mult *= val.clamp(0.4, 1.5);
+            }
+        }
+        0x2a => {
+            // Run Speed (Travel Light = 1.1)
+            if func == 3 {
+                pm.run_speed_mult *= val.clamp(0.5, 1.8);
+            }
+        }
+        0x2c => {
+            // Ingested Radiation (Lead Belly = 0.5)
+            if func == 3 {
+                pm.ingested_rad_mult *= val.clamp(0.0, 1.5);
+            }
+        }
+        0x38 => {
+            // Modify Damage Threshold (Toughness = +3 / +6, Stonewall = +5)
+            match func {
+                2 => pm.dt_add += val,
+                3 => pm.dt_add += (val - 1.0) * 5.0,
+                _ => {}
+            }
+        }
+        0x48 => {
+            // Explosion Radius (Splash Damage = 1.25)
+            if func == 3 {
+                pm.explosion_radius_mult *= val.clamp(0.5, 2.5);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Combine `ENCH` equipment bonuses, timed `ActiveEffect`s, Radiation Sickness penalties,
+/// and real ESM `PERK` effects into one snapshot cached on `RpgState`.
+pub fn compute_combined_modifiers(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+) -> (ActorStatModifiers, PerkModifiers) {
+    let mut mods = collect_equipment_enchantment_bonuses(esm, rpg);
+    let (pm, perk_sm) = compute_perk_modifiers(esm, rpg);
+    mods.add_assign(&perk_sm);
+
+    // Timed `ActiveEffect` stat modifiers
+    for eff in &rpg.active_effects {
+        if eff.remaining_secs <= 0.0 || eff.is_restore_over_time {
+            continue;
+        }
+        let signed = if eff.is_detrimental {
+            -eff.magnitude.abs()
+        } else {
+            eff.magnitude
+        };
+        mods.apply_av_delta(eff.actor_value, signed);
+    }
+
+    // Radiation Sickness SPECIAL penalties
+    let rad_pen = RadiationStage::from_rads(rpg.rads).special_penalties();
+    for i in 0..7 {
+        mods.special_delta[i] += rad_pen[i];
+    }
+
+    (mods, pm)
+}
+
+/// Query all eligible real ESM playable `PERK`s (`is_playable && !is_trait && !is_hidden`,
+/// `min_level <= rpg.level`, `rank < num_ranks`, and `CTDA` requirements satisfied!).
+pub fn eligible_esm_perks(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    current_cell_id: Option<u32>,
+) -> Vec<EligibleEsmPerk> {
+    let ctx = rpg.build_condition_context(0x0000_0007, None, false, current_cell_id);
+    let mut out: Vec<EligibleEsmPerk> = Vec::new();
+
+    for perk in esm.perks.values() {
+        if !perk.is_playable || perk.is_trait || perk.is_hidden {
+            continue;
+        }
+        // Exclude Lv.0 challenge-reward perks from regular level-up picker (authentic FNV perks start at Lv.2+)
+        if perk.min_level < 2 || (perk.min_level as u32) > rpg.level {
+            continue;
+        }
+        let cur_rank = rpg.esm_perks.get(&perk.form_id).copied().unwrap_or(0);
+        let max_ranks = perk.num_ranks.max(1);
+        if cur_rank >= max_ranks {
+            continue;
+        }
+        if !perk.conditions.is_empty() && !eval_conditions(&perk.conditions, &ctx, true) {
+            continue;
+        }
+        let name = if !perk.full_name.trim().is_empty() {
+            perk.full_name.clone()
+        } else {
+            perk.edid.clone()
+        };
+        out.push(EligibleEsmPerk {
+            form_id: perk.form_id,
+            edid: perk.edid.clone(),
+            name,
+            desc: perk.desc.clone(),
+            min_level: perk.min_level,
+            current_rank: cur_rank,
+            max_ranks,
+        });
+    }
+
+    // Sort by `(min_level ASC, name ASC)` so iconic low-level perks appear right at the top.
+    out.sort_by(|a, b| {
+        a.min_level
+            .cmp(&b.min_level)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.form_id.cmp(&b.form_id))
+    });
+    out
+}
+
+/// Format a concise localized display name for an ESM `PerkRecord` (in ZH mode, extracts the
+/// authentic Chinese title inside `“...”` from localized `DESC` if `FULL` is still English!).
+pub fn localized_esm_perk_name(perk: &PerkRecord, is_zh: bool) -> String {
+    let base = if !perk.full_name.trim().is_empty() {
+        perk.full_name.as_str()
+    } else {
+        perk.edid.as_str()
+    };
+    if !is_zh || crate::identity::has_non_ascii(base) {
+        return base.to_string();
+    }
+    // Many community ZH ESMs preserve English `PERK::FULL` while translating `DESC` as `“坚韧”专长...`
+    if let Some(start) = perk.desc.find('“') {
+        let rest = &perk.desc[start + '“'.len_utf8()..];
+        if let Some(end) = rest.find('”') {
+            let zh_title = rest[..end].trim();
+            if !zh_title.is_empty() && zh_title.chars().count() <= 14 {
+                return format!("{zh_title} ({base})");
+            }
+        }
+    }
+    base.to_string()
+}
+
+/// Result summary of consuming an `ALCH` ingestible via real ESM `EFID`/`EFIT` effects.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AlchApplyOutcome {
+    pub hp_restored: f32,
+    pub ap_restored: f32,
+    pub rads_delta: f32,
+    pub added_buffs: Vec<String>,
+    pub limbs_healed: bool,
+    pub addiction_cured: bool,
+    pub spawned_script_effects: usize,
+}
+
+/// Execute ALL real `FalloutNV.esm` `EFID`/`EFIT` effects on an `ALCH` item!
+pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> AlchApplyOutcome {
+    let mut out = AlchApplyOutcome::default();
+    let Some(alch) = esm.alchs.get(&form_id) else {
+        return out;
+    };
+    let source_name = if !alch.full_name.is_empty() {
+        alch.full_name.clone()
+    } else {
+        alch.edid.clone()
+    };
+    let edid_low = alch.edid.to_ascii_lowercase();
+    let is_stimpak = edid_low.contains("stimpak");
+    let is_doctors_bag = edid_low.contains("doctorbag") || edid_low.contains("doctorsbag");
+
+    // Authentic Fallout: New Vegas Medicine scaling (`fMagicMedicineSkillMult = 2.0`):
+    // `30.0 * (1.0 + (Medicine / 100.0) * 2.0) == 30.0 + Medicine * 0.6`!
+    let medicine_scale = 1.0 + ((rpg.skill(Skill::Medicine) as f32) / 100.0) * rpg.gmst.medicine_skill_mult;
+
+    if let Some(effects) = esm.alch_effects.get(&form_id).cloned() {
+        let mut applied_heal_instant = false;
+        let mut applied_rad_cure = false;
+        for ef in &effects {
+            let mgef = esm.magic_effects.get(&ef.mgef_id);
+            let mgef_edid = mgef.map(|m| m.edid.as_str()).unwrap_or("");
+            let mgef_low = mgef_edid.to_ascii_lowercase();
+            let mgef_name = mgef
+                .map(|m| {
+                    if !m.full_name.is_empty() {
+                        m.full_name.clone()
+                    } else {
+                        m.edid.clone()
+                    }
+                })
+                .unwrap_or_else(|| source_name.clone());
+            let archetype = mgef.map(|m| m.archetype).unwrap_or(0);
+            let detrimental = mgef.map(|m| m.is_detrimental()).unwrap_or(false);
+            let av = if ef.actor_value >= 0 {
+                ef.actor_value
+            } else {
+                mgef.map(|m| m.actor_value).unwrap_or(-1)
+            };
+
+            // 1. Scripted MGEF archetype (`Begin ScriptEffectStart`/`Update`/`Finish`)
+            if archetype == 1 {
+                if let Some(sc_id) = mgef.and_then(|m| m.script_id) {
+                    rpg.active_script_effects.push(crate::rpg::ActiveScriptEffect {
+                        target_ref_id: crate::script::PLAYER_REF_ID,
+                        target_base_id: 0x0000_0007,
+                        source_form_id: form_id,
+                        mgef_id: ef.mgef_id,
+                        script_id: sc_id,
+                        duration_secs: (ef.duration as f32).max(0.5),
+                        elapsed_secs: 0.0,
+                        started: false,
+                    });
+                    out.spawned_script_effects += 1;
+                }
+                continue;
+            }
+
+            // 2. Cure Addiction (`archetype == 31` or `CureAddiction`)
+            if archetype == 31 || mgef_low.contains("cureaddiction") {
+                let before = rpg.active_effects.len();
+                rpg.active_effects.retain(|ae| !ae.is_detrimental);
+                if rpg.active_effects.len() < before || mgef_low.contains("cureaddiction") {
+                    out.addiction_cured = true;
+                }
+                continue;
+            }
+
+            // Skip Hardcore-only dehydration/hunger/sleep AVs (73, 74, 75) when not in Hardcore
+            if (73..=75).contains(&av) {
+                continue;
+            }
+
+            // 3. Health (`AV 16` or `RestoreHealth` / `RestoreHealthStimpak`)
+            if av == 16 || ef.mgef_id == 0x0000_014e || ef.mgef_id == 0x0009_fe63 {
+                let is_max_hp_buff = mgef_low.contains("increasehealth")
+                    || (ef.duration >= 30 && !mgef_low.contains("restore"));
+                if is_max_hp_buff {
+                    upsert_active_effect(
+                        &mut rpg.active_effects,
+                        ActiveEffect {
+                            source_form_id: form_id,
+                            source_name: source_name.clone(),
+                            mgef_id: ef.mgef_id,
+                            effect_name: mgef_name.clone(),
+                            actor_value: 16,
+                            magnitude: ef.magnitude,
+                            remaining_secs: (ef.duration as f32).max(15.0),
+                            duration_secs: (ef.duration as f32).max(15.0),
+                            is_restore_over_time: false,
+                            is_detrimental: detrimental,
+                        },
+                    );
+                    out.added_buffs.push(format!("{mgef_name} +{:.0}", ef.magnitude));
+                } else if !applied_heal_instant {
+                    // Instant or smooth HoT heal (Stimpak / food / Healing Powder)
+                    // Prefer the primary non-hardcore effect (avoid double-counting Hardcore duplicate entries)
+                    let raw = if ef.duration > 1 && ef.duration <= 30 {
+                        ef.magnitude * (ef.duration as f32)
+                    } else {
+                        ef.magnitude.max(1.0)
+                    };
+                    let scaled = if is_stimpak {
+                        raw * medicine_scale
+                    } else {
+                        raw
+                    };
+                    let before = rpg.hp;
+                    rpg.hp = (rpg.hp + scaled).min(rpg.max_hp);
+                    out.hp_restored += (rpg.hp - before).max(0.0);
+                    applied_heal_instant = true;
+                }
+                continue;
+            }
+
+            // 4. Radiation (`AV 54`)
+            if av == 54 {
+                let is_radaway = ef.mgef_id == 0x0001_517a || mgef_low.contains("restorerad");
+                if is_radaway {
+                    if !applied_rad_cure {
+                        let cure = (ef.magnitude * (ef.duration.max(1) as f32)) * medicine_scale;
+                        let before = rpg.rads;
+                        rpg.rads = (rpg.rads - cure).max(0.0);
+                        out.rads_delta += rpg.rads - before;
+                        applied_rad_cure = true;
+                    }
+                } else {
+                    // Incoming ingested radiation (mitigated by RadResist & LeadBelly perk)
+                    let rad_res = rpg.rad_resistance().clamp(0.0, 85.0) / 100.0;
+                    let perk_mult = rpg.cached_perk_mods.ingested_rad_mult;
+                    let gain = (ef.magnitude * (ef.duration.max(1) as f32))
+                        * (1.0 - rad_res)
+                        * perk_mult;
+                    let before = rpg.rads;
+                    rpg.rads = (rpg.rads + gain).clamp(0.0, 1000.0);
+                    out.rads_delta += rpg.rads - before;
+                }
+                continue;
+            }
+
+            // 5. Action Points (`AV 12`)
+            if av == 12 {
+                if ef.duration >= 15 {
+                    upsert_active_effect(
+                        &mut rpg.active_effects,
+                        ActiveEffect {
+                            source_form_id: form_id,
+                            source_name: source_name.clone(),
+                            mgef_id: ef.mgef_id,
+                            effect_name: mgef_name.clone(),
+                            actor_value: 12,
+                            magnitude: ef.magnitude,
+                            remaining_secs: ef.duration as f32,
+                            duration_secs: ef.duration as f32,
+                            is_restore_over_time: false,
+                            is_detrimental: detrimental,
+                        },
+                    );
+                    out.added_buffs.push(format!("{mgef_name} +{:.0}", ef.magnitude));
+                } else {
+                    let before = rpg.ap;
+                    rpg.ap = (rpg.ap + ef.magnitude).min(rpg.max_ap);
+                    out.ap_restored += (rpg.ap - before).max(0.0);
+                }
+                continue;
+            }
+
+            // 6. Timed ModAV buffs (SPECIAL 5..=11, CarryWeight 13, RadResist 20, Skills 32/34..=45, DT 76)
+            let is_stat_av = (5..=11).contains(&av)
+                || av == 13
+                || av == 20
+                || av == 76
+                || (av >= 0 && Skill::from_av_index(av as u32).is_some());
+            if is_stat_av && ef.magnitude > 0.0 {
+                let dur = (ef.duration as f32).max(30.0);
+                upsert_active_effect(
+                    &mut rpg.active_effects,
+                    ActiveEffect {
+                        source_form_id: form_id,
+                        source_name: source_name.clone(),
+                        mgef_id: ef.mgef_id,
+                        effect_name: mgef_name.clone(),
+                        actor_value: av,
+                        magnitude: ef.magnitude,
+                        remaining_secs: dur,
+                        duration_secs: dur,
+                        is_restore_over_time: false,
+                        is_detrimental: detrimental,
+                    },
+                );
+                let sign = if detrimental { "-" } else { "+" };
+                out.added_buffs
+                    .push(format!("{mgef_name} {sign}{:.0}", ef.magnitude));
+            }
+        }
+    } else {
+        // Fallback for minimal synthetic test `AlchRecord`s without `alch_effects`
+        let heal = if is_stimpak {
+            rpg.stimpak_heal_amount()
+        } else if alch.heal_hp > 0.0 {
+            alch.heal_hp
+        } else {
+            15.0
+        };
+        let before = rpg.hp;
+        rpg.hp = (rpg.hp + heal).min(rpg.max_hp);
+        out.hp_restored = (rpg.hp - before).max(0.0);
+        if alch.rad_delta.abs() > 0.01 {
+            let before_r = rpg.rads;
+            rpg.rads = (rpg.rads + alch.rad_delta).clamp(0.0, 1000.0);
+            out.rads_delta = rpg.rads - before_r;
+        }
+    }
+
+    // Stimpaks heal crippled limbs (+35%); Doctor's Bag fully restores all 6 limbs!
+    if is_doctors_bag {
+        if rpg.limb_conditions.iter().any(|&c| c < 100.0) {
+            rpg.limb_conditions = [100.0; 6];
+            out.limbs_healed = true;
+        }
+    } else if is_stimpak {
+        if rpg.limb_conditions.iter().any(|&c| c < 100.0) {
+            heal_limbs(&mut rpg.limb_conditions, 35.0);
+            out.limbs_healed = true;
+        }
+    }
+
+    rpg.refresh_modifiers(esm);
+    out
+}
+
+fn upsert_active_effect(list: &mut Vec<ActiveEffect>, eff: ActiveEffect) {
+    if let Some(ex) = list
+        .iter_mut()
+        .find(|e| e.source_form_id == eff.source_form_id && e.mgef_id == eff.mgef_id && e.actor_value == eff.actor_value)
+    {
+        ex.magnitude = eff.magnitude;
+        ex.remaining_secs = eff.remaining_secs.max(ex.remaining_secs);
+        ex.duration_secs = eff.duration_secs.max(ex.duration_secs);
+    } else {
+        list.push(eff);
+    }
+}
+
+// ============================================================================
+// 3. 6-Limb Health & Crippling (`BPTD`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Limb {
+    Head = 0,
+    Torso = 1,
+    LeftArm = 2,
+    RightArm = 3,
+    LeftLeg = 4,
+    RightLeg = 5,
+}
+
+impl Limb {
+    pub const ALL: [Self; 6] = [
+        Self::Head,
+        Self::Torso,
+        Self::LeftArm,
+        Self::RightArm,
+        Self::LeftLeg,
+        Self::RightLeg,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Exact FNV Actor Value index (`25..=30`) matching `BPTD::BPND[7]`.
+    #[inline]
+    pub const fn actor_value(self) -> u8 {
+        match self {
+            Self::Head => 25,
+            Self::Torso => 26,
+            Self::LeftArm => 27,
+            Self::RightArm => 28,
+            Self::LeftLeg => 29,
+            Self::RightLeg => 30,
+        }
+    }
+
+    pub const fn from_actor_value(av: u32) -> Option<Self> {
+        match av {
+            25 => Some(Self::Head),
+            26 => Some(Self::Torso),
+            27 => Some(Self::LeftArm),
+            28 => Some(Self::RightArm),
+            29 => Some(Self::LeftLeg),
+            30 => Some(Self::RightLeg),
+            _ => None,
+        }
+    }
+
+    pub const fn short_en(self) -> &'static str {
+        match self {
+            Self::Head => "HEAD",
+            Self::Torso => "TORSO",
+            Self::LeftArm => "L.ARM",
+            Self::RightArm => "R.ARM",
+            Self::LeftLeg => "L.LEG",
+            Self::RightLeg => "R.LEG",
+        }
+    }
+
+    pub const fn short_zh(self) -> &'static str {
+        match self {
+            Self::Head => "头部",
+            Self::Torso => "躯干",
+            Self::LeftArm => "左臂",
+            Self::RightArm => "右臂",
+            Self::LeftLeg => "左腿",
+            Self::RightLeg => "右腿",
+        }
+    }
+}
+
+/// Resolve a world-space hit point against an actor's AABB into one of the 6 `Limb`s.
+pub fn resolve_hit_limb(
+    hit_point: Vec3,
+    world_aabb: openbryo_formats::math::Aabb,
+    actor_yaw_rad: f32,
+) -> Limb {
+    let h = (world_aabb.max.z - world_aabb.min.z).max(16.0);
+    let rel_z = ((hit_point.z - world_aabb.min.z) / h).clamp(0.0, 1.0);
+    let center_x = (world_aabb.min.x + world_aabb.max.x) * 0.5;
+    let center_y = (world_aabb.min.y + world_aabb.max.y) * 0.5;
+    let half_w = ((world_aabb.max.x - world_aabb.min.x)
+        .hypot(world_aabb.max.y - world_aabb.min.y)
+        * 0.25)
+        .max(6.0);
+    // Actor right vector from yaw (`fwd = (sin, cos)` -> `right = (cos, -sin)`)
+    let rx = actor_yaw_rad.cos();
+    let ry = -actor_yaw_rad.sin();
+    let lat = (hit_point.x - center_x) * rx + (hit_point.y - center_y) * ry;
+
+    if rel_z >= 0.72 {
+        Limb::Head
+    } else if rel_z <= 0.36 {
+        if lat < 0.0 {
+            Limb::LeftLeg
+        } else {
+            Limb::RightLeg
+        }
+    } else if lat.abs() > half_w * 0.55 {
+        if lat < 0.0 {
+            Limb::LeftArm
+        } else {
+            Limb::RightArm
+        }
+    } else {
+        Limb::Torso
+    }
+}
+
+/// Query real `FalloutNV.esm` `BPTD` `(damage_mult, health_percent)` for `(base_id, is_creature, limb)`.
+pub fn bptd_part_stats(
+    esm: &EsmIndex,
+    base_id: u32,
+    is_creature: bool,
+    limb: Limb,
+) -> (f32, f32) {
+    let default_pair = match limb {
+        Limb::Head => (2.0, 20.0),
+        Limb::Torso => (1.0, 60.0),
+        Limb::LeftArm | Limb::RightArm | Limb::LeftLeg | Limb::RightLeg => (1.0, 25.0),
+    };
+    let Some(bptd) = esm.resolve_actor_bptd(base_id, is_creature) else {
+        return default_pair;
+    };
+    let wanted_av = limb.actor_value();
+    if let Some(part) = bptd.parts.iter().find(|p| p.actor_value == wanted_av) {
+        return (
+            part.damage_mult.clamp(0.5, 4.0),
+            (part.health_percent as f32).clamp(10.0, 100.0),
+        );
+    }
+    // Secondary match by `part_type` (`0=Torso, 1=Head1, 3=LeftArm1, 5=RightArm1, 7=LeftLeg1, 10=RightLeg1`)
+    let wanted_pt = match limb {
+        Limb::Torso => 0,
+        Limb::Head => 1,
+        Limb::LeftArm => 3,
+        Limb::RightArm => 5,
+        Limb::LeftLeg => 7,
+        Limb::RightLeg => 10,
+    };
+    if let Some(part) = bptd.parts.iter().find(|p| p.part_type == wanted_pt) {
+        return (
+            part.damage_mult.clamp(0.5, 4.0),
+            (part.health_percent as f32).clamp(10.0, 100.0),
+        );
+    }
+    default_pair
+}
+
+/// Apply limb damage to `limb_conds[limb]`; returns `true` if this hit freshly crippled the limb (`>0` -> `0`).
+pub fn apply_limb_damage(
+    limb_conds: &mut [f32; 6],
+    limb: Limb,
+    dmg: f32,
+    max_hp: f32,
+    limb_health_pct: f32,
+    incoming_limb_mult: f32,
+) -> bool {
+    let idx = limb.index();
+    let was_intact = limb_conds[idx] > 0.0;
+    let pool = (max_hp.max(20.0) * (limb_health_pct.clamp(10.0, 100.0) / 100.0)).max(12.0);
+    let pct_loss = (dmg.max(0.0) * incoming_limb_mult.clamp(0.1, 2.0) / pool) * 100.0;
+    limb_conds[idx] = (limb_conds[idx] - pct_loss).clamp(0.0, 100.0);
+    was_intact && limb_conds[idx] <= 0.0
+}
+
+/// Restore all 6 limbs by `amount` percentage points (capped at `100.0`).
+pub fn heal_limbs(limb_conds: &mut [f32; 6], amount: f32) {
+    for c in limb_conds.iter_mut() {
+        *c = (*c + amount).clamp(0.0, 100.0);
+    }
+}
+
+// ============================================================================
+// 4. Weapon & Armor Condition Wear + Pip-Boy Field Repair
+// ============================================================================
+
+/// Outcome of pressing `[R]` / `[X]` to field-repair a weapon or armor in Pip-Boy ITEMS.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepairOutcome {
+    Repaired {
+        item_name: String,
+        donor_name: String,
+        old_cond: f32,
+        new_cond: f32,
+    },
+    AlreadyFull(String),
+    NoDonorAvailable(String),
+    NotRepairable,
+}
+
+/// Gently degrade weapon condition on fire (`0.25..=0.60%` per shot, scaled by `weapon.health` & `GMST`).
+pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, weapon_id: u32) -> f32 {
+    if rpg.god_mode {
+        return 100.0;
+    }
+    let weap_hp = esm
+        .weapons
+        .get(&weapon_id)
+        .map(|w| w.health.max(40) as f32)
+        .unwrap_or(150.0);
+    let wear = (65.0 / weap_hp).clamp(0.25, 0.60);
+    if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == weapon_id) {
+        it.condition = (it.condition - wear).clamp(5.0, 100.0);
+        return it.condition;
+    }
+    100.0
+}
+
+/// Gently degrade equipped armor condition when absorbing a hit (`0.35..=0.65%`).
+pub fn degrade_armor_condition(esm: &EsmIndex, rpg: &mut RpgState) -> Option<f32> {
+    if rpg.god_mode {
+        return None;
+    }
+    let aid = rpg.equipped_armor?;
+    let armor_hp = esm
+        .armors
+        .get(&aid)
+        .map(|a| a.health.max(50) as f32)
+        .unwrap_or(150.0);
+    let wear = (70.0 / armor_hp).clamp(0.35, 0.65);
+    if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == aid) {
+        it.condition = (it.condition - wear).clamp(5.0, 100.0);
+        return Some(it.condition);
+    }
+    None
+}
+
+/// Locate a valid repair donor item in `rpg.inventory` for `target_form_id`:
+/// either a spare copy of the exact same item (`count >= 2`) or a compatible item in the
+/// weapon/armor's `REPL` (`FormList`) repair list.
+pub fn find_repair_donor(esm: &EsmIndex, rpg: &RpgState, target_form_id: u32) -> Option<(u32, String)> {
+    let target_item = rpg.inventory.iter().find(|i| i.form_id == target_form_id)?;
+    if target_item.count >= 2 {
+        return Some((target_form_id, esm.item_display_name(target_form_id)));
+    }
+    let repl_id = esm
+        .weapons
+        .get(&target_form_id)
+        .and_then(|w| w.repair_list_id)
+        .or_else(|| esm.armors.get(&target_form_id).and_then(|a| a.repair_list_id));
+    if let Some(flst_id) = repl_id {
+        if let Some(flst) = esm.form_lists.get(&flst_id) {
+            for &cand in &flst.entries {
+                if cand == target_form_id {
+                    continue;
+                }
+                if rpg.item_count(cand) > 0 {
+                    return Some((cand, esm.item_display_name(cand)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Field-repair `target_form_id` using a matching spare item in `rpg.inventory`, restoring
+/// condition scaled by `Skill::Repair` (`+18%` at Repair 0 up to `+75%` at Repair 100).
+pub fn repair_inventory_item(esm: &EsmIndex, rpg: &mut RpgState, target_form_id: u32) -> RepairOutcome {
+    let is_repairable =
+        esm.weapons.contains_key(&target_form_id) || esm.armors.contains_key(&target_form_id);
+    if !is_repairable {
+        return RepairOutcome::NotRepairable;
+    }
+    let item_name = esm.item_display_name(target_form_id);
+    let Some(cur_cond) = rpg
+        .inventory
+        .iter()
+        .find(|i| i.form_id == target_form_id)
+        .map(|i| i.condition)
+    else {
+        return RepairOutcome::NotRepairable;
+    };
+    if cur_cond >= 99.5 {
+        return RepairOutcome::AlreadyFull(item_name);
+    }
+    let Some((donor_id, donor_name)) = find_repair_donor(esm, rpg, target_form_id) else {
+        return RepairOutcome::NoDonorAvailable(item_name);
+    };
+
+    if !rpg.remove_item(donor_id, 1) {
+        return RepairOutcome::NoDonorAvailable(item_name);
+    }
+    let repair_skill = rpg.skill(Skill::Repair) as f32;
+    let gain = (18.0 + repair_skill * 0.57).clamp(18.0, 80.0);
+    let new_cond = (cur_cond + gain).clamp(0.0, 100.0);
+    if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == target_form_id) {
+        it.condition = new_cond;
+    }
+    RepairOutcome::Repaired {
+        item_name,
+        donor_name,
+        old_cond: cur_cond,
+        new_cond,
+    }
+}
+
+// ============================================================================
+// 5. Live Ballistic / Energy Projectiles (`PROJ`) & Explosions (`EXPL`)
+// ============================================================================
+
+/// Live simulated non-hitscan/energy/explosive projectile advancing at `PROJ.speed` with `PROJ.gravity`.
+#[derive(Clone, Debug)]
+pub struct ActiveProjectile {
+    pub pos: Vec3,
+    pub prev_pos: Vec3,
+    pub vel: Vec3,
+    pub gravity: f32,
+    pub max_range: f32,
+    pub traveled: f32,
+    pub base_damage: f32,
+    pub weapon_id: Option<u32>,
+    pub proj_id: u32,
+    pub explosion_id: Option<u32>,
+    pub explosion_radius: f32,
+    pub explosion_damage: f32,
+    pub color: [f32; 3],
+    pub from_player: bool,
+    pub shooter_idx: Option<usize>,
+    pub sneak_crit: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectileActorHit {
+    pub actor_idx: usize,
+    pub actor_name: String,
+    pub limb: Limb,
+    pub crippled_limb: bool,
+    pub damage: f32,
+    pub killed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectileImpactEvent {
+    pub pos: Vec3,
+    pub color: [f32; 3],
+    pub exploded: bool,
+    pub explosion_radius: f32,
+    pub hits: Vec<ProjectileActorHit>,
+    pub bottles_shattered: Vec<(u32, String)>,
+    pub xp_awarded: u32,
+    pub level_up_toast: Option<String>,
+    pub quest_toast: Option<String>,
+}
+
+/// Returns `Some(&ProjRecord)` when `weapon_id` uses a non-hitscan, lobbed, energy-plasma,
+/// or explosive `PROJ` that should be simulated as a live flying `ActiveProjectile`.
+pub fn live_projectile_for_weapon<'a>(esm: &'a EsmIndex, weapon_id: u32) -> Option<&'a ProjRecord> {
+    let weap = esm.weapons.get(&weapon_id)?;
+    let pid = weap.projectile_id?;
+    let proj = esm.projectiles.get(&pid)?;
+    let edid_low = proj.edid.to_ascii_lowercase();
+    let is_energy = edid_low.contains("plasma") || edid_low.contains("flame") || edid_low.contains("incinerator");
+    if !proj.is_hitscan() || proj.has_explosion() || proj.is_lobber() || is_energy {
+        // High-speed pure bullet tracers with `speed >= 5000` and no explosion stay snappy hitscan
+        if proj.is_hitscan() && !proj.has_explosion() && !is_energy && proj.speed >= 5000.0 {
+            return None;
+        }
+        Some(proj)
+    } else {
+        None
+    }
+}
+
+/// Spawn a live `ActiveProjectile` driven by real `PROJ` & `EXPL` records from `FalloutNV.esm`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_projectile_from_esm(
+    esm: &EsmIndex,
+    proj: &ProjRecord,
+    weapon_id: Option<u32>,
+    origin: Vec3,
+    dir: Vec3,
+    base_damage: f32,
+    sneak_crit: bool,
+    from_player: bool,
+    shooter_idx: Option<usize>,
+) -> ActiveProjectile {
+    let d = dir.normalize_or_z();
+    let speed = proj.speed.clamp(450.0, 9000.0);
+    let grav_acc = if proj.gravity > 0.01 {
+        -proj.gravity * 386.0
+    } else {
+        0.0
+    };
+    let edid_low = proj.edid.to_ascii_lowercase();
+    let color = if edid_low.contains("plasma") || edid_low.contains("green") {
+        [0.24, 1.0, 0.36]
+    } else if edid_low.contains("laser") || edid_low.contains("beam") {
+        [1.0, 0.22, 0.16]
+    } else if edid_low.contains("flame") || edid_low.contains("incinerator") {
+        [1.0, 0.56, 0.12]
+    } else {
+        [1.0, 0.88, 0.42]
+    };
+    let (expl_rad, expl_dmg) = proj
+        .explosion_id
+        .and_then(|eid| esm.explosions.get(&eid))
+        .map(|ex| (ex.radius.max(120.0), ex.damage.max(base_damage)))
+        .unwrap_or((0.0, 0.0));
+    let launch = origin.add(d.scale(24.0));
+    ActiveProjectile {
+        pos: launch,
+        prev_pos: launch,
+        vel: d.scale(speed),
+        gravity: grav_acc,
+        max_range: proj.range.clamp(400.0, 12000.0),
+        traveled: 0.0,
+        base_damage,
+        weapon_id,
+        proj_id: proj.form_id,
+        explosion_id: proj.explosion_id,
+        explosion_radius: expl_rad,
+        explosion_damage: expl_dmg,
+        color,
+        from_player,
+        shooter_idx,
+        sneak_crit,
+    }
+}
+
+/// Step all flying `ActiveProjectile`s against terrain, walls (`SpatialCollider`), and actors
+/// (applying `BPTD` limb multipliers & crippling, plus `EXPL` AOE splash on impact!).
+pub fn step_active_projectiles(
+    dt: f32,
+    projectiles: &mut Vec<ActiveProjectile>,
+    esm: &EsmIndex,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<ProjectileImpactEvent> {
+    let dt = dt.clamp(0.0001, 0.05);
+    let mut impacts = Vec::new();
+    let mut i = 0;
+    while i < projectiles.len() {
+        let p = &mut projectiles[i];
+        p.prev_pos = p.pos;
+        p.vel.z += p.gravity * dt;
+        let step_vec = p.vel.scale(dt);
+        let step_len = step_vec.length();
+        let mut hit_pos: Option<Vec3> = None;
+        let mut direct_actor: Option<(usize, f32)> = None;
+
+        if step_len > 1e-4 {
+            let dir = step_vec.scale(1.0 / step_len);
+            let wall_t = scene.collider.raycast_distance(p.pos, dir, step_len);
+            let limit = wall_t.unwrap_or(step_len);
+
+            // Check actors along the segment
+            for (aidx, rt) in runtimes.iter().enumerate() {
+                if !rt.is_alive_active() || p.shooter_idx == Some(aidx) {
+                    continue;
+                }
+                if let Some(t) = rt.world_aabb.expanded(6.0).intersects_ray(p.pos, dir, limit) {
+                    if direct_actor.map(|(_, bt)| t < bt).unwrap_or(true) {
+                        direct_actor = Some((aidx, t));
+                    }
+                }
+            }
+
+            if let Some((_, at)) = direct_actor {
+                hit_pos = Some(p.pos.add(dir.scale(at)));
+            } else if let Some(wt) = wall_t {
+                hit_pos = Some(p.pos.add(dir.scale(wt)));
+            } else {
+                let next = p.pos.add(step_vec);
+                if let Some(tz) = scene.collider.terrain().sample(next.x, next.y) {
+                    if next.z <= tz + 2.0 {
+                        hit_pos = Some(Vec3::new(next.x, next.y, tz + 2.0));
+                    } else {
+                        p.pos = next;
+                    }
+                } else {
+                    p.pos = next;
+                }
+            }
+            p.traveled += step_len;
+        }
+
+        if let Some(imp_pos) = hit_pos {
+            let proj = projectiles.swap_remove(i);
+            let ev = resolve_projectile_impact(&proj, imp_pos, direct_actor.map(|(a, _)| a), esm, scene, actors, runtimes, rpg);
+            impacts.push(ev);
+        } else if p.traveled >= p.max_range {
+            projectiles.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    impacts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_projectile_impact(
+    proj: &ActiveProjectile,
+    imp_pos: Vec3,
+    direct_actor: Option<usize>,
+    esm: &EsmIndex,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> ProjectileImpactEvent {
+    let mut hits = Vec::new();
+    let mut xp_awarded = 0u32;
+    let mut level_up_toast = None;
+    let mut quest_toast = None;
+    let mut bottles_shattered = Vec::new();
+
+    if proj.explosion_radius > 1.0 {
+        let rad = proj.explosion_radius * rpg.cached_perk_mods.explosion_radius_mult;
+        let base_expl = proj.explosion_damage.max(proj.base_damage);
+        for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
+            if !rt.is_alive_active() {
+                continue;
+            }
+            if proj.from_player && actor.faction == FactionGroup::PlayerAllies && !rt.hostile {
+                continue;
+            }
+            let dist = rt.world_aabb.center().sub(imp_pos).length();
+            if dist > rad {
+                continue;
+            }
+            let falloff = (1.0 - 0.65 * (dist / rad.max(1.0))).clamp(0.35, 1.0);
+            let dmg = compute_damage(
+                base_expl * rpg.explosive_damage_multiplier() * falloff,
+                actor.dt,
+                false,
+            );
+            let limb = Limb::Torso;
+            let (_, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
+            let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
+            rt.hp = (rt.hp - dmg).max(0.0);
+            rt.hostile = true;
+            rt.hurt_flash = 1.0;
+            rt.flinch_timer = 0.40;
+            let mut killed = false;
+            if rt.hp <= 0.0 {
+                rt.state = ActorAiState::Dead;
+                rt.hostile = false;
+                rt.death_anim_time = 0.0;
+                killed = true;
+                rpg.dead_actors.insert(actor.form_id);
+                xp_awarded = xp_awarded.saturating_add(25);
+                if let Some(lu) = rpg.award_xp(25) {
+                    level_up_toast = Some(lu);
+                }
+                if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
+                    quest_toast = Some(qt);
+                }
+            }
+            hits.push(ProjectileActorHit {
+                actor_idx: idx,
+                actor_name: actor.name.clone(),
+                limb,
+                crippled_limb: crippled,
+                damage: dmg,
+                killed,
+            });
+        }
+        for b in &scene.target_bottles {
+            if rpg.broken_bottles.contains(&b.form_id) {
+                continue;
+            }
+            if b.pos.sub(imp_pos).length() <= rad {
+                if let Some(toast) = rpg.on_bottle_shattered(b.form_id) {
+                    bottles_shattered.push((b.form_id, toast));
+                }
+            }
+        }
+        return ProjectileImpactEvent {
+            pos: imp_pos,
+            color: proj.color,
+            exploded: true,
+            explosion_radius: rad,
+            hits,
+            bottles_shattered,
+            xp_awarded,
+            level_up_toast,
+            quest_toast,
+        };
+    }
+
+    if let Some(idx) = direct_actor {
+        if let (Some(actor), Some(rt)) = (actors.get(idx), runtimes.get_mut(idx)) {
+            let limb = resolve_hit_limb(imp_pos, rt.world_aabb, rt.yaw_rad);
+            let (part_mult, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
+            let sneak_mult = if proj.sneak_crit {
+                rpg.adjust_crit_multiplier(rpg.gmst.sneak_crit_mult)
+            } else {
+                1.0
+            };
+            let base = compute_damage(proj.base_damage, actor.dt, false);
+            let dmg = base * part_mult * sneak_mult;
+            let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
+            rt.hp = (rt.hp - dmg).max(0.0);
+            rt.hostile = true;
+            rt.hurt_flash = 1.0;
+            rt.flinch_timer = 0.34;
+            if crippled && matches!(limb, Limb::LeftLeg | Limb::RightLeg) && rt.hp > 0.0 {
+                rt.attack_cooldown = rt.attack_cooldown.max(1.8);
+            }
+            let mut killed = false;
+            if rt.hp <= 0.0 {
+                rt.state = ActorAiState::Dead;
+                rt.hostile = false;
+                rt.death_anim_time = 0.0;
+                killed = true;
+                rpg.dead_actors.insert(actor.form_id);
+                xp_awarded = 25;
+                level_up_toast = rpg.award_xp(25);
+                quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+            }
+            hits.push(ProjectileActorHit {
+                actor_idx: idx,
+                actor_name: actor.name.clone(),
+                limb,
+                crippled_limb: crippled,
+                damage: dmg,
+                killed,
+            });
+        }
+    }
+
+    ProjectileImpactEvent {
+        pos: imp_pos,
+        color: proj.color,
+        exploded: false,
+        explosion_radius: 0.0,
+        hits,
+        bottles_shattered,
+        xp_awarded,
+        level_up_toast,
+        quest_toast,
+    }
+}
+
+// ============================================================================
+// 6. Dynamic Mojave Sky & Weather Engine (`WTHR` / `CLMT`)
+// ============================================================================
+
+/// Sampled frame-by-frame atmosphere derived directly from active `WTHR` records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherAtmosphere {
+    pub weather_id: u32,
+    pub weather_edid: String,
+    pub sky_top: [f32; 3],
+    pub sky_mid: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub ground_color: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub ambient_color: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub fog_near: f32,
+    pub fog_far: f32,
+    pub wind_speed: f32,
+    pub is_dust_storm: bool,
+    pub night_factor: f32,
+}
+
+/// Live `WTHR`/`CLMT` Weather state machine wired to `ScriptDirector`'s `ForceWeather` & `ReleaseWeatherOverride`.
+#[derive(Clone, Debug)]
+pub struct WeatherEngine {
+    pub active_weather_id: u32,
+    pub previous_weather_id: Option<u32>,
+    pub override_weather_id: Option<u32>,
+    pub blend: f32,
+    pub transition_secs: f32,
+    pub default_weather_id: u32,
+}
+
+impl Default for WeatherEngine {
+    fn default() -> Self {
+        Self {
+            active_weather_id: 0x0012_37D7, // NVWastelandGS
+            previous_weather_id: None,
+            override_weather_id: None,
+            blend: 1.0,
+            transition_secs: 4.0,
+            default_weather_id: 0x0012_37D7,
+        }
+    }
+}
+
+impl WeatherEngine {
+    /// Initialize from `EsmIndex` (`NVWastelandGS` / `NVWastelandClear` / default climate `WLST`).
+    pub fn from_esm(esm: &EsmIndex) -> Self {
+        let default_id = esm
+            .find_weather_by_edid("NVWastelandGS")
+            .or_else(|| esm.find_weather_by_edid("NVWastelandClear"))
+            .or_else(|| esm.find_weather_by_edid("NVGoodspringsWeather"))
+            .or_else(|| {
+                esm.find_climate_by_edid("NVDefaultClimateGSTest")
+                    .or_else(|| esm.climates.values().next())
+                    .and_then(|c| c.weather_chances.first())
+                    .and_then(|&(wid, _)| esm.weathers.get(&wid))
+            })
+            .or_else(|| esm.weathers.values().next())
+            .map(|w| w.form_id)
+            .unwrap_or(0x0012_37D7);
+        Self {
+            active_weather_id: default_id,
+            previous_weather_id: None,
+            override_weather_id: None,
+            blend: 1.0,
+            transition_secs: 4.0,
+            default_weather_id: default_id,
+        }
+    }
+
+    /// Trigger a smooth (or immediate) weather override (`ForceWeather` / `SetWeather`).
+    pub fn force_weather(&mut self, weather_id: u32, immediate: bool) {
+        if weather_id == 0 {
+            return;
+        }
+        self.override_weather_id = Some(weather_id);
+        if self.active_weather_id != weather_id {
+            self.previous_weather_id = Some(self.active_weather_id);
+            self.active_weather_id = weather_id;
+            self.blend = if immediate { 1.0 } else { 0.0 };
+        } else if immediate {
+            self.blend = 1.0;
+            self.previous_weather_id = None;
+        }
+    }
+
+    /// Release any forced weather override (`ReleaseWeatherOverride`) and smoothly transition back to default Mojave weather.
+    pub fn release_override(&mut self) {
+        self.override_weather_id = None;
+        if self.active_weather_id != self.default_weather_id {
+            self.previous_weather_id = Some(self.active_weather_id);
+            self.active_weather_id = self.default_weather_id;
+            self.blend = 0.0;
+        }
+    }
+
+    /// Synchronize with `rpg.forced_weather_id` (updated by `SCDA` `ForceWeather` / `ReleaseWeatherOverride`).
+    pub fn sync_from_rpg(&mut self, rpg_forced_weather: Option<u32>) {
+        match rpg_forced_weather {
+            Some(wid) if self.override_weather_id != Some(wid) => {
+                self.force_weather(wid, false);
+            }
+            None if self.override_weather_id.is_some() => {
+                self.release_override();
+            }
+            _ => {}
+        }
+    }
+
+    /// Advance smooth cross-fade interpolation between previous and active `WTHR`.
+    pub fn step(&mut self, dt: f32) {
+        if self.blend < 1.0 {
+            let rate = 1.0 / self.transition_secs.max(0.25);
+            self.blend = (self.blend + dt.max(0.0) * rate).min(1.0);
+            if self.blend >= 0.999 {
+                self.blend = 1.0;
+                self.previous_weather_id = None;
+            }
+        }
+    }
+
+    /// Sample blended sky, sunlight, ambient, and fog parameters from `WTHR` records at `hour` (`0.0..24.0`).
+    pub fn sample(&self, esm: &EsmIndex, hour: f32) -> Option<WeatherAtmosphere> {
+        let active = esm
+            .weathers
+            .get(&self.active_weather_id)
+            .or_else(|| esm.weathers.get(&self.default_weather_id))?;
+        let cur = sample_single_wthr(active, hour);
+        if self.blend < 0.999 {
+            if let Some(prev_id) = self.previous_weather_id {
+                if let Some(prev_w) = esm.weathers.get(&prev_id) {
+                    let prev = sample_single_wthr(prev_w, hour);
+                    let t = self.blend.clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t);
+                    return Some(WeatherAtmosphere {
+                        weather_id: cur.weather_id,
+                        weather_edid: cur.weather_edid,
+                        sky_top: lerp3(prev.sky_top, cur.sky_top, s),
+                        sky_mid: lerp3(prev.sky_mid, cur.sky_mid, s),
+                        sky_horizon: lerp3(prev.sky_horizon, cur.sky_horizon, s),
+                        ground_color: lerp3(prev.ground_color, cur.ground_color, s),
+                        sun_color: lerp3(prev.sun_color, cur.sun_color, s),
+                        ambient_color: lerp3(prev.ambient_color, cur.ambient_color, s),
+                        fog_color: lerp3(prev.fog_color, cur.fog_color, s),
+                        fog_near: prev.fog_near + (cur.fog_near - prev.fog_near) * s,
+                        fog_far: prev.fog_far + (cur.fog_far - prev.fog_far) * s,
+                        wind_speed: prev.wind_speed + (cur.wind_speed - prev.wind_speed) * s,
+                        is_dust_storm: cur.is_dust_storm || (prev.is_dust_storm && s < 0.5),
+                        night_factor: prev.night_factor + (cur.night_factor - prev.night_factor) * s,
+                    });
+                }
+            }
+        }
+        Some(cur)
+    }
+}
+
+fn sample_single_wthr(w: &WthrRecord, hour: f32) -> WeatherAtmosphere {
+    let h = hour.rem_euclid(24.0);
+    // Authentic Mojave time-of-day weights across Sunrise (6:00), Day (12:30), Sunset (18:30), Night (22:00..4:30)
+    let eval_slot = |slots: WthrColorSlots| -> [f32; 3] {
+        let to_f = |c: [u8; 4]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+        let sr = to_f(slots.sunrise);
+        let dy = to_f(slots.day);
+        let ss = to_f(slots.sunset);
+        let nt = to_f(slots.night);
+        if h < 4.5 {
+            nt
+        } else if h < 6.5 {
+            lerp3(nt, sr, smoothstep((h - 4.5) / 2.0))
+        } else if h < 9.0 {
+            lerp3(sr, dy, smoothstep((h - 6.5) / 2.5))
+        } else if h < 16.5 {
+            dy
+        } else if h < 18.8 {
+            lerp3(dy, ss, smoothstep((h - 16.5) / 2.3))
+        } else if h < 21.0 {
+            lerp3(ss, nt, smoothstep((h - 18.8) / 2.2))
+        } else {
+            nt
+        }
+    };
+
+    let night_factor = if h < 4.5 || h >= 21.0 {
+        1.0
+    } else if h < 6.5 {
+        1.0 - smoothstep((h - 4.5) / 2.0)
+    } else if h < 18.5 {
+        0.0
+    } else {
+        smoothstep((h - 18.5) / 2.5)
+    };
+
+    let edid_low = w.edid.to_ascii_lowercase();
+    let is_dust_storm = edid_low.contains("dust")
+        || edid_low.contains("sand")
+        || edid_low.contains("storm")
+        || edid_low.contains("hazy")
+        || w.wind_speed >= 150;
+
+    let mut sky_top = eval_slot(w.sky_upper);
+    let mut sky_mid = eval_slot(w.sky_lower);
+    let mut sky_horizon = eval_slot(w.horizon);
+    let mut sun_color = eval_slot(w.sunlight);
+    let mut ambient_color = eval_slot(w.ambient);
+    let mut fog_color = eval_slot(w.fog);
+
+    // Ensure readable Mojave desert brightness even for dark specialized dust storm records (e.g. HVDustStorm has 0,0,0 sky_upper)
+    if is_dust_storm && sky_top[0] + sky_top[1] + sky_top[2] < 0.08 && night_factor < 0.5 {
+        sky_top = [0.46, 0.34, 0.22];
+        sky_mid = [0.64, 0.48, 0.30];
+        sky_horizon = [0.76, 0.56, 0.34];
+        fog_color = [0.72, 0.54, 0.34];
+        sun_color = [0.85, 0.62, 0.36];
+        ambient_color = [0.46, 0.36, 0.26];
+    } else {
+        // Keep ambient/sun well-balanced for Mali-G31 vertex lighting (never pitch-black during day)
+        let min_amb = 0.22 + (1.0 - night_factor) * 0.16;
+        for c in 0..3 {
+            ambient_color[c] = ambient_color[c].max(min_amb);
+        }
+        if sky_mid[0] + sky_mid[1] + sky_mid[2] < 0.05 && night_factor < 0.5 {
+            sky_mid = lerp3(sky_top, sky_horizon, 0.5);
+        }
+    }
+
+    let ground_color = lerp3(
+        [0.54, 0.42, 0.30],
+        fog_color,
+        if is_dust_storm { 0.65 } else { 0.30 },
+    );
+    let fog_near = if is_dust_storm {
+        320.0
+    } else {
+        (w.fog_day_near * (1.0 - night_factor) + w.fog_night_near * night_factor).max(200.0)
+    };
+    let fog_far = if is_dust_storm {
+        2600.0
+    } else {
+        (w.fog_day_far * (1.0 - night_factor) + w.fog_night_far * night_factor).clamp(3200.0, 20000.0)
+    };
+
+    WeatherAtmosphere {
+        weather_id: w.form_id,
+        weather_edid: w.edid.clone(),
+        sky_top,
+        sky_mid,
+        sky_horizon,
+        ground_color,
+        sun_color,
+        ambient_color,
+        fog_color,
+        fog_near,
+        fog_far,
+        wind_speed: (w.wind_speed as f32) / 255.0,
+        is_dust_storm,
+        night_factor,
+    }
+}
+
+#[inline]
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use openbryo_formats::esm::{
+        AlchRecord, ArmorRecord, BodyPartEntry, BptdRecord, EnchRecord, ExplRecord, FormListRecord,
+        GmstRecord, GmstValue, MagicEffectRecord, PerkEffectEntry, PerkEntryKind, PerkRecord,
+        ProjRecord, SpellEffectEntry, WeaponRecord, WthrColorSlots, WthrRecord,
+    };
+    use openbryo_formats::math::{Aabb, Mat3, Transform};
+
+    use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+    use crate::physics::SpatialCollider;
+    use crate::save::{SaveData, SAVE_FORMAT_VERSION};
+    use crate::scene::{CameraSpawn, SceneStats};
+
+    fn empty_esm() -> EsmIndex {
+        EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn gmst_rules_drive_hp_ap_carry_barter_xp_and_condition() {
+        let esm = empty_esm().with_gmsts(HashMap::from([
+            (1, GmstRecord { form_id: 1, edid: "fAVDHealthStart".into(), value: GmstValue::Float(100.0) }),
+            (2, GmstRecord { form_id: 2, edid: "fAVDHealthEnduranceMult".into(), value: GmstValue::Float(20.0) }),
+            (3, GmstRecord { form_id: 3, edid: "fAVDCarryWeightsBase".into(), value: GmstValue::Float(150.0) }),
+            (4, GmstRecord { form_id: 4, edid: "fAVDCarryWeightMult".into(), value: GmstValue::Float(10.0) }),
+            (5, GmstRecord { form_id: 5, edid: "fBarterBuyBase".into(), value: GmstValue::Float(1.55) }),
+            (6, GmstRecord { form_id: 6, edid: "fBarterSellBase".into(), value: GmstValue::Float(0.45) }),
+            (7, GmstRecord { form_id: 7, edid: "fDamageWeaponConditionBase".into(), value: GmstValue::Float(0.66) }),
+            (8, GmstRecord { form_id: 8, edid: "fDamageWeaponConditionMult".into(), value: GmstValue::Float(0.34) }),
+            (9, GmstRecord { form_id: 9, edid: "iXPBase".into(), value: GmstValue::Int(200) }),
+            (10, GmstRecord { form_id: 10, edid: "iXPBumpBase".into(), value: GmstValue::Int(150) }),
+        ]));
+        let g = GmstRules::from_esm(&esm);
+        assert!((g.max_hp(5, 1, 0.0) - 200.0).abs() < 1e-3);
+        assert!((g.max_carry_weight(6, 0.0) - 210.0).abs() < 1e-3);
+        assert!(g.barter_buy_factor(0) > g.barter_buy_factor(100));
+        assert!(g.barter_sell_factor(100) > g.barter_sell_factor(0));
+        assert!((g.weapon_condition_damage_mult(100.0, false) - 1.0).abs() < 1e-3);
+        assert!(g.weapon_condition_damage_mult(0.0, false) < 0.70);
+        assert_eq!(g.xp_for_next_level(1), 200);
+        assert_eq!(g.xp_for_next_level(2), 350);
+    }
+
+    #[test]
+    fn active_effects_radiation_tiers_and_ench_bonuses_work_end_to_end() {
+        let mut esm = empty_esm();
+        esm.magic_effects.insert(0x101, MagicEffectRecord { form_id: 0x101, edid: "IncreaseStr".into(), full_name: "Strength+".into(), archetype: 0, script_id: None, flags: 0, base_cost: 0.0, associated_item: 0, actor_value: 5 });
+        esm.magic_effects.insert(0x102, MagicEffectRecord { form_id: 0x102, edid: "RestoreRads".into(), full_name: "RadAway".into(), archetype: 0, script_id: None, flags: 0, base_cost: 0.0, associated_item: 0, actor_value: 54 });
+        esm.alchs.insert(0x201, AlchRecord { form_id: 0x201, edid: "Buffout".into(), full_name: "Buffout".into(), model: None, weight: 0.1, value: 20, heal_hp: 0.0, rad_delta: 0.0, enit_flags: 0, addiction_id: None, addiction_chance: 0.0, withdrawal_effect_id: None });
+        esm.alch_effects.insert(0x201, vec![SpellEffectEntry { mgef_id: 0x101, magnitude: 2.0, area: 0, duration: 120, actor_value: 5 }]);
+        esm.alchs.insert(0x202, AlchRecord { form_id: 0x202, edid: "RadAway".into(), full_name: "RadAway".into(), model: None, weight: 0.1, value: 20, heal_hp: 0.0, rad_delta: -150.0, enit_flags: 0, addiction_id: None, addiction_chance: 0.0, withdrawal_effect_id: None });
+        esm.alch_effects.insert(0x202, vec![SpellEffectEntry { mgef_id: 0x102, magnitude: 150.0, area: 0, duration: 1, actor_value: 54 }]);
+        esm.enchantments.insert(0x301, EnchRecord { form_id: 0x301, edid: "EnchSpeech".into(), full_name: "Speech+5".into(), ench_type: 3, effects: vec![SpellEffectEntry { mgef_id: 0, magnitude: 5.0, area: 0, duration: 0, actor_value: 43 }] });
+        esm.armors.insert(0x401, ArmorRecord { form_id: 0x401, edid: "VaultSuit".into(), full_name: "Vault Suit".into(), biped_flags: 4, male_model: None, female_model: None, world_model: None, male_alt_textures: Vec::new(), female_alt_textures: Vec::new(), value: 50, health: 100, weight: 2.0, ar: 4, dt: 4.0, enchantment_id: Some(0x301), repair_list_id: None });
+
+        let mut rpg = RpgState::new_game(&esm);
+        let str0 = rpg.effective_special()[0];
+        let speech0 = rpg.skill(Skill::Speech);
+        rpg.add_item(&esm, 0x201, 1);
+        rpg.add_item(&esm, 0x202, 1);
+        rpg.add_item(&esm, 0x401, 1);
+
+        let _ = rpg.equip_or_use(&esm, 0x201);
+        assert_eq!(rpg.effective_special()[0], str0 + 2);
+        assert_eq!(rpg.active_effects.len(), 1);
+
+        // Equip ENCH armor
+        let _ = rpg.equip_or_use(&esm, 0x401);
+        assert_eq!(rpg.skill(Skill::Speech), speech0 + 5);
+
+        // Radiation tiers: 220 -> Minor (-1 END), 620 -> Critical (-3 END, -2 AGI, -1 STR)
+        rpg.add_rads(620.0, &esm);
+        assert_eq!(rpg.radiation_stage(), RadiationStage::Critical);
+        assert_eq!(rpg.effective_special()[2], 2); // 5 - 3
+        let _ = rpg.equip_or_use(&esm, 0x202); // RadAway
+        assert!(rpg.rads < 500.0);
+
+        // Expire Buffout after 130s
+        for _ in 0..600 {
+            rpg.step_active_effects(0.25, &esm);
+        }
+        assert!(rpg.active_effects.is_empty());
+    }
+
+    #[test]
+    fn real_esm_perks_eligibility_and_prke_modifiers_apply() {
+        let mut esm = empty_esm();
+        esm.perks.insert(
+            0x9001,
+            PerkRecord {
+                form_id: 0x9001,
+                edid: "Toughness".into(),
+                full_name: "Toughness".into(),
+                desc: "获得“坚韧”专长，护甲阈值 +3。".into(),
+                is_trait: false,
+                min_level: 6,
+                num_ranks: 2,
+                is_playable: true,
+                is_hidden: false,
+                conditions: Vec::new(),
+                entries: vec![
+                    PerkEffectEntry {
+                        rank: 0,
+                        priority: 0,
+                        kind: PerkEntryKind::EntryPoint { entry_point: 0x38, function: 2, value: 3.0 },
+                        conditions: Vec::new(),
+                    },
+                    PerkEffectEntry {
+                        rank: 1,
+                        priority: 0,
+                        kind: PerkEntryKind::EntryPoint { entry_point: 0x38, function: 2, value: 6.0 },
+                        conditions: Vec::new(),
+                    },
+                ],
+            },
+        );
+        esm.perks.insert(
+            0x9002,
+            PerkRecord {
+                form_id: 0x9002,
+                edid: "BloodyMess".into(),
+                full_name: "Bloody Mess".into(),
+                desc: "+5% all damage".into(),
+                is_trait: false,
+                min_level: 6,
+                num_ranks: 1,
+                is_playable: true,
+                is_hidden: false,
+                conditions: Vec::new(),
+                entries: vec![PerkEffectEntry {
+                    rank: 0,
+                    priority: 0,
+                    kind: PerkEntryKind::EntryPoint { entry_point: 0x00, function: 3, value: 1.05 },
+                    conditions: Vec::new(),
+                }],
+            },
+        );
+
+        let mut rpg = RpgState::new_game(&esm);
+        assert!(eligible_esm_perks(&esm, &rpg, None).is_empty()); // Lv.1 < min_level 6
+        rpg.level = 6;
+        let elig = eligible_esm_perks(&esm, &rpg, None);
+        assert_eq!(elig.len(), 2);
+        assert!(localized_esm_perk_name(&esm.perks[&0x9001], true).contains("坚韧"));
+
+        let dt0 = rpg.player_dt(&esm);
+        let dmg0 = rpg.weapon_damage_multiplier(false);
+        rpg.add_esm_perk(&esm, 0x9001);
+        assert!((rpg.player_dt(&esm) - (dt0 + 3.0)).abs() < 1e-3);
+        rpg.add_esm_perk(&esm, 0x9001); // Rank 2 -> +6 DT total
+        assert!((rpg.player_dt(&esm) - (dt0 + 6.0)).abs() < 1e-3);
+        rpg.add_esm_perk(&esm, 0x9002);
+        assert!(rpg.weapon_damage_multiplier(false) > dmg0 * 1.04);
+    }
+
+    #[test]
+    fn proj_expl_bptd_limbs_weapon_repair_weather_and_save_v6_roundtrip() {
+        let mut esm = empty_esm();
+        esm.explosions.insert(0x4002, ExplRecord { form_id: 0x4002, edid: "TestBoom".into(), full_name: "Boom".into(), force: 50.0, damage: 60.0, radius: 260.0, light_id: None, sound_id: None, flags: 2, is_radius: 100.0 });
+        esm.projectiles.insert(0x4001, ProjRecord { form_id: 0x4001, edid: "TestPlasma".into(), full_name: "Plasma".into(), flags: 0x0002, proj_type: 1, gravity: 0.4, speed: 900.0, range: 3000.0, light_id: None, explosion_id: Some(0x4002), impact_force: 10.0 });
+        esm.body_part_datas.insert(0x5001, BptdRecord { form_id: 0x5001, edid: "DefaultBodyPartData".into(), model: None, parts: vec![BodyPartEntry { name: "Head".into(), node_name: "Head".into(), vats_target: "Head".into(), ik_data_start: String::new(), damage_mult: 2.0, flags: 1, part_type: 1, health_percent: 20, actor_value: 25, to_hit_chance: 60 }] });
+        esm.form_lists.insert(0x6100, FormListRecord { form_id: 0x6100, edid: "RepairPistols".into(), entries: vec![0x7001, 0x7002] });
+        esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0 });
+        esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0 });
+        esm.weathers.insert(0x8001, WthrRecord { form_id: 0x8001, edid: "NVWastelandGS".into(), sky_upper: WthrColorSlots { sunrise: [80, 90, 140, 255], day: [60, 120, 220, 255], sunset: [140, 80, 70, 255], night: [10, 16, 36, 255] }, fog: WthrColorSlots { sunrise: [180, 140, 100, 255], day: [210, 190, 160, 255], sunset: [200, 120, 80, 255], night: [20, 24, 40, 255] }, clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 400.0, fog_day_far: 9500.0, fog_night_near: 300.0, fog_night_far: 6000.0, wind_speed: 24, cloud_speed: 10, trans_delta: 8, sun_glare: 100, sun_damage: 0, precip_flags: 0 });
+        esm.weathers.insert(0x8002, WthrRecord { form_id: 0x8002, edid: "HVDustStorm".into(), sky_upper: WthrColorSlots::default(), fog: WthrColorSlots::default(), clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 250.0, fog_day_far: 2400.0, fog_night_near: 200.0, fog_night_far: 2000.0, wind_speed: 220, cloud_speed: 180, trans_delta: 12, sun_glare: 40, sun_damage: 0, precip_flags: 2 });
+
+        let mut rpg = RpgState::new_game(&esm);
+        rpg.add_item(&esm, 0x7001, 1);
+        rpg.add_item(&esm, 0x7002, 1); // REPL FLST donor!
+        for _ in 0..40 {
+            let _ = degrade_weapon_condition(&esm, &mut rpg, 0x7001);
+        }
+        let worn = rpg.item_condition(0x7001);
+        assert!(worn < 85.0);
+        match repair_inventory_item(&esm, &mut rpg, 0x7001) {
+            RepairOutcome::Repaired { old_cond, new_cond, .. } => {
+                assert!(new_cond > old_cond + 15.0);
+            }
+            other => panic!("expected Repaired, got {other:?}"),
+        }
+        assert_eq!(rpg.item_count(0x7002), 0);
+
+        // Live PROJ + EXPL flight & detonation against actor
+        let mut collider = SpatialCollider::default();
+        collider.add_triangle(Vec3::new(-500.0, -500.0, 0.0), Vec3::new(500.0, -500.0, 0.0), Vec3::new(500.0, 500.0, 0.0));
+        collider.add_triangle(Vec3::new(-500.0, -500.0, 0.0), Vec3::new(500.0, 500.0, 0.0), Vec3::new(-500.0, 500.0, 0.0));
+        let raider = ActorInstance {
+            form_id: 0xF100, base_id: 0xF101, race_id: None, name: "Raider".into(), edid: "Raider".into(),
+            is_creature: false, is_female: false, services: 0, max_hp: 80.0, attack_damage: 10.0, dt: 2.0,
+            hostile_by_default: true, faction: FactionGroup::PowderGangers, has_ranged_weapon: true,
+            raid_role: ActorRaidRole::Normal, loot_items: Vec::new(),
+            transform: Transform { translation: Vec3::new(0.0, 240.0, 0.0), rotation: Mat3::IDENTITY, scale: 1.0 },
+            local_aabb: Aabb { min: Vec3::new(-20.0, -20.0, 0.0), max: Vec3::new(20.0, 20.0, 120.0) },
+            local_height: 120.0,
+            aabb: Aabb { min: Vec3::new(-20.0, 220.0, 0.0), max: Vec3::new(20.0, 260.0, 120.0) },
+            triangle_count: 0, phase: 0.0, batches: Vec::new(), skin_rig: None,
+        };
+        let scene = Scene {
+            name: "Test".into(), display_name: "Test".into(), cell_form_id: None, cell_owner_id: None, is_interior: false,
+            sun_dir: Vec3::Z, sun_color: [1.0; 3], ambient_color: [0.5; 3], sky_color: [0.5; 3], ground_color: [0.3; 3],
+            fog_color: [0.5; 3], fog_near: 1000.0, fog_far: 5000.0, batches: Vec::new(), point_lights: Vec::new(),
+            doors: Vec::new(), actors: vec![raider], world_items: Vec::new(), containers: Vec::new(), activators: Vec::new(),
+            terminals: Vec::new(), furniture: Vec::new(), target_bottles: Vec::new(), navmeshes: Vec::new(), markers: Vec::new(),
+            triggers: Vec::new(), building_footprints: Vec::new(), water: None, collider,
+            default_camera: CameraSpawn { pos: Vec3::new(0.0, 0.0, 100.0), yaw_deg: 0.0, pitch_deg: 0.0 },
+            stats: SceneStats::default(),
+        };
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut projs = vec![spawn_projectile_from_esm(&esm, &esm.projectiles[&0x4001], Some(0x7001), Vec3::new(0.0, 0.0, 80.0), Vec3::new(0.0, 1.0, -0.05), 35.0, false, true, None)];
+        let mut exploded = false;
+        for _ in 0..80 {
+            let imps = step_active_projectiles(0.02, &mut projs, &esm, &scene, &scene.actors, &mut runtimes, &mut rpg);
+            if imps.iter().any(|e| e.exploded && !e.hits.is_empty()) {
+                exploded = true;
+                break;
+            }
+        }
+        assert!(exploded, "PROJ/EXPL must impact & splash raider");
+        assert!(runtimes[0].hp < 80.0);
+
+        // WeatherEngine blending & ForceWeather / ReleaseWeatherOverride
+        let mut we = WeatherEngine::from_esm(&esm);
+        let c0 = we.sample(&esm, 14.0).unwrap();
+        assert!(!c0.is_dust_storm);
+        we.sync_from_rpg(Some(0x8002));
+        for _ in 0..30 { we.step(0.2); }
+        let d0 = we.sample(&esm, 14.0).unwrap();
+        assert!(d0.is_dust_storm && d0.fog_far < c0.fog_far);
+        we.sync_from_rpg(None);
+        for _ in 0..30 { we.step(0.2); }
+        assert!(!we.sample(&esm, 14.0).unwrap().is_dust_storm);
+
+        // SaveData v6 lossless roundtrip
+        rpg.rads = 240.0;
+        rpg.forced_weather_id = Some(0x8002);
+        rpg.limb_conditions[Limb::LeftLeg.index()] = 0.0;
+        let sd = SaveData::from_runtime("Goodsprings", "WastelandNV", [0.0; 3], 0.0, 0.0, true, 14.0, &rpg);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
+        let dec = SaveData::from_json(&sd.to_json()).unwrap().into_rpg_state(&esm);
+        assert!((dec.rads - 240.0).abs() < 0.2);
+        assert_eq!(dec.forced_weather_id, Some(0x8002));
+        assert!(dec.limb_conditions[Limb::LeftLeg.index()] <= 0.1);
+    }
+}

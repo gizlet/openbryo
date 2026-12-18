@@ -28,7 +28,7 @@ use openbryo_world::actors::{ActorRaidRole, FactionGroup};
 use openbryo_world::cheats;
 use openbryo_world::gameplay::{
     step_dynamite_projectiles, throw_dynamite, CampfireCraftSession, CraftOutcome,
-    TerminalGuessOutcome, TerminalHackSession,
+    CraftStationKind, TerminalGuessOutcome, TerminalHackSession,
 };
 use openbryo_world::rpg::{
     compute_stealth_state, fire_hitscan_shot_ex, step_actors_ai, ActorAiState, ActorRuntime,
@@ -383,9 +383,16 @@ pub fn run_test_phase_b(
     rpg.add_item(esm, broc_id, 1);
     rpg.add_item(esm, xander_id, 1);
     rpg.add_item(esm, meat_id, 1);
+    // Real FalloutNV.esm `RecipeGeckoSteak` requires Survival 25!
+    rpg.skill_points_spent[Skill::Survival.index()] = 15;
 
-    let mut craft = CampfireCraftSession::new();
-    craft.selected = 0; // Healing Powder
+    let mut craft = CampfireCraftSession::from_esm(esm, &rpg, CraftStationKind::Campfire);
+    let hp_idx = craft
+        .recipes
+        .iter()
+        .position(|r| r.edid.eq_ignore_ascii_case("RecipeHealingPowder"))
+        .ok_or("RecipeHealingPowder missing in Campfire RCPE table")?;
+    craft.selected = hp_idx;
     match craft.craft_selected(esm, &mut rpg) {
         CraftOutcome::Crafted {
             quest_completed: true,
@@ -393,7 +400,12 @@ pub fn run_test_phase_b(
         } => {}
         other => return Err(format!("expected Healing Powder craft quest completion, got {other:?}")),
     }
-    craft.selected = 1; // Gecko Steak
+    let steak_idx = craft
+        .recipes
+        .iter()
+        .position(|r| r.edid.eq_ignore_ascii_case("RecipeGeckoSteak"))
+        .ok_or("RecipeGeckoSteak missing in Campfire RCPE table")?;
+    craft.selected = steak_idx;
     match craft.craft_selected(esm, &mut rpg) {
         CraftOutcome::Crafted { .. } => {}
         other => return Err(format!("expected Gecko Steak craft success, got {other:?}")),

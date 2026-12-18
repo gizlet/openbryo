@@ -11,6 +11,7 @@ mod phase_b_test;
 mod pr15_authentic_test;
 mod route_a_phase1_test;
 mod route_a_phase2_test;
+mod route_a_phase3_test;
 mod script_director_test;
 
 use std::collections::HashSet;
@@ -32,11 +33,12 @@ use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CharGenUiState, CheatsUiState, CompassState, CraftIngredientRow,
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
-    HitMarkerState, HudState, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState, LootItemRow,
-    LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState, PauseUiState,
-    PipBoyItemRow, PipBoyLocalMapDoorUi, PipBoyLocalMapNpcUi, PipBoyLocalMapUi, PipBoyQuestRow,
-    PipBoyReputationRow, PipBoyTab, PipBoyUiState, ReputationBannerUi, SaveLoadMode, SettingsRow,
-    SleepWaitUiState, StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState,
+    HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState,
+    LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
+    PauseUiState, PipBoyItemRow, PipBoyLocalMapDoorUi, PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
+    PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState, ReputationBannerUi,
+    SaveLoadMode, SettingsRow, SleepWaitUiState, StealthHudState, TerminalUiState, UiOverlay,
+    VatsPartRow, VatsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
@@ -76,8 +78,14 @@ use openbryo_world::director::{
 use openbryo_world::gameplay::{
     required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
     BarterActionOutcome, BarterPane, BarterSession, CampfireCraftSession, CraftOutcome,
-    ExplosionEffect, LockpickOutcome, LockpickSession, LockpickTargetKind, TerminalGuessOutcome,
-    TerminalHackSession, VatsBodyPart, VatsSession, CRAFT_RECIPES, DYNAMITE_FUSE_SECS,
+    CraftStationKind, ExplosionEffect, LockpickOutcome, LockpickSession, LockpickTargetKind,
+    TerminalGuessOutcome, TerminalHackSession, VatsBodyPart, VatsSession, DYNAMITE_FUSE_SECS,
+};
+use openbryo_world::layer3::{
+    apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, find_repair_donor,
+    live_projectile_for_weapon, localized_esm_perk_name, repair_inventory_item,
+    spawn_projectile_from_esm, step_active_projectiles, ActiveProjectile, Limb, RadiationStage,
+    RepairOutcome, WeatherEngine,
 };
 use openbryo_world::identity::{
     door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
@@ -99,10 +107,11 @@ use openbryo_world::portal::{
 use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
-    compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_ex, step_actors_ai,
-    step_actors_ai_ex, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory,
-    Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait, UseItemOutcome,
-    WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
+    compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai,
+    step_actors_ai_with_esm, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession,
+    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait,
+    UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH,
+    FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::script::{CharGenHookRequest, PLAYER_REF_ID};
 use openbryo_world::save::{
@@ -177,6 +186,7 @@ struct CliArgs {
     test_pr15_authentic: bool,
     test_route_a_phase1: bool,
     test_route_a_phase2: bool,
+    test_route_a_phase3: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -229,6 +239,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_pr15_authentic = false;
     let mut test_route_a_phase1 = false;
     let mut test_route_a_phase2 = false;
+    let mut test_route_a_phase3 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -353,6 +364,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-pr15-authentic" => test_pr15_authentic = true,
             "--test-route-a-phase1" => test_route_a_phase1 = true,
             "--test-route-a-phase2" => test_route_a_phase2 = true,
+            "--test-route-a-phase3" => test_route_a_phase3 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -411,6 +423,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_pr15_authentic,
         test_route_a_phase1,
         test_route_a_phase2,
+        test_route_a_phase3,
         bench_pack,
         cam_override,
     })
@@ -984,12 +997,41 @@ struct LevelUpOverlayState {
     added_skills: [u8; 13],
     skill_selected: usize,
     perk_selected: usize,
+    esm_perks: Vec<LevelUpPerkRow>,
     has_pending_perk: bool,
     status: String,
 }
 
 impl LevelUpOverlayState {
-    fn from_rpg(rpg: &RpgState) -> Self {
+    fn from_rpg_with_esm(
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        cell_form_id: Option<u32>,
+        lang: UiLang,
+    ) -> Self {
+        let is_zh = lang.is_zh();
+        let esm_perks: Vec<LevelUpPerkRow> = eligible_esm_perks(esm, rpg, cell_form_id)
+            .into_iter()
+            .map(|ep| {
+                let name = esm
+                    .perks
+                    .get(&ep.form_id)
+                    .map(|p| localized_esm_perk_name(p, is_zh))
+                    .unwrap_or(ep.name);
+                let rank_label = if is_zh {
+                    format!("等级 {}/{}", ep.current_rank + 1, ep.max_ranks)
+                } else {
+                    format!("Rank {}/{}", ep.current_rank + 1, ep.max_ranks)
+                };
+                LevelUpPerkRow {
+                    form_id: ep.form_id,
+                    name,
+                    desc: ep.desc,
+                    min_level: ep.min_level,
+                    rank_label,
+                }
+            })
+            .collect();
         Self {
             step: if rpg.pending_skill_points > 0 { 0 } else { 1 },
             points_remaining: rpg.pending_skill_points,
@@ -997,6 +1039,7 @@ impl LevelUpOverlayState {
             added_skills: [0; 13],
             skill_selected: 0,
             perk_selected: 0,
+            esm_perks,
             has_pending_perk: rpg.pending_perks > 0,
             status: String::new(),
         }
@@ -1012,6 +1055,7 @@ impl LevelUpOverlayState {
             skill_selected: self.skill_selected,
             perk_selected: self.perk_selected,
             owned_perks: rpg.perks.iter().map(|p| p.id()).collect(),
+            esm_perks: self.esm_perks.clone(),
             has_pending_perk: self.has_pending_perk,
             status_line: self.status.clone(),
         }
@@ -1665,28 +1709,52 @@ fn build_craft_ui(
     craft: &CampfireCraftSession,
     lang: UiLang,
 ) -> CraftUiState {
-    let recipes = CRAFT_RECIPES
+    let is_zh = lang.is_zh();
+    let station_title = if is_zh {
+        craft.station.title_zh().to_string()
+    } else {
+        craft.station.title_en().to_string()
+    };
+    let recipes = craft
+        .recipes
         .iter()
         .map(|r| {
             let ingredients = r
-                .ingredients
+                .inputs
                 .iter()
                 .map(|ing| CraftIngredientRow {
-                    name: lang.pick(ing.name_en, ing.name_zh).to_string(),
-                    have: CampfireCraftSession::ingredient_have(esm, rpg, ing.edid),
+                    name: esm.item_display_name(ing.form_id),
+                    have: rpg.item_count(ing.form_id),
                     need: ing.qty,
                 })
                 .collect();
+            let (req_skill_label, skill_met) = if let Some((sk, req)) = r.required_skill() {
+                let cur = rpg.skill(sk);
+                let sk_name = lang.skill_name(sk.index());
+                let lbl = if is_zh {
+                    format!("需要 {sk_name}: {req} (当前 {cur})")
+                } else {
+                    format!("Req. {sk_name}: {req} (Cur {cur})")
+                };
+                (lbl, cur >= req)
+            } else {
+                (
+                    lang.pick("No Skill Required", "无技能要求").to_string(),
+                    true,
+                )
+            };
             CraftRecipeRow {
-                name: lang.pick(r.name_en, r.name_zh).to_string(),
-                effect: lang.pick(r.effect_en, r.effect_zh).to_string(),
-                req_survival: r.req_survival,
-                craftable: CampfireCraftSession::can_craft(esm, rpg, r),
+                name: r.display_name(esm, is_zh),
+                effect: r.effect_summary(esm, is_zh),
+                req_skill_label,
+                skill_met,
+                craftable: CampfireCraftSession::can_craft_recipe(rpg, r),
                 ingredients,
             }
         })
         .collect();
     CraftUiState {
+        station_title,
         survival_skill: rpg.skill(Skill::Survival),
         recipes,
         selected: craft.selected,
@@ -2147,6 +2215,9 @@ fn build_pipboy_ui(
             } else {
                 lang.pick("[Enter/A] Equip", "[Enter/A] 装备").into()
             };
+            if rpg.item_condition(fid) < 99.5 && find_repair_donor(esm, rpg, fid).is_some() {
+                action_hint.push_str(lang.pick("  [R/X] Repair", "  [R/X] 修理"));
+            }
         } else if let Some(a) = esm.armors.get(&fid) {
             stats_short = format!("DT {:.0}", a.dt);
             detail_lines.push(format!(
@@ -2167,6 +2238,9 @@ fn build_pipboy_ui(
             } else {
                 lang.pick("[Enter/A] Equip", "[Enter/A] 装备").into()
             };
+            if rpg.item_condition(fid) < 99.5 && find_repair_donor(esm, rpg, fid).is_some() {
+                action_hint.push_str(lang.pick("  [R/X] Repair", "  [R/X] 修理"));
+            }
         } else if let Some(a) = esm.alchs.get(&fid) {
             let heal = if a.heal_hp > 0.0 { a.heal_hp } else { 15.0 };
             stats_short = format!("+{:.0} HP", heal);
@@ -2218,10 +2292,16 @@ fn build_pipboy_ui(
             ));
         }
 
+        let item_cond = if esm.weapons.contains_key(&fid) || esm.armors.contains_key(&fid) {
+            Some(rpg.item_condition(fid))
+        } else {
+            None
+        };
         items.push(PipBoyItemRow {
             name,
             count,
             equipped,
+            condition: item_cond,
             stats_short,
             detail_lines,
             action_hint,
@@ -2289,6 +2369,62 @@ fn build_pipboy_ui(
         })
         .collect();
 
+    let is_zh = lang.is_zh();
+    let rad_stage = rpg.radiation_stage();
+    let rad_stage_label = if rad_stage == RadiationStage::None {
+        String::new()
+    } else if is_zh {
+        rad_stage.label_zh().to_string()
+    } else {
+        rad_stage.label_en().to_string()
+    };
+    let active_effects: Vec<(String, f32)> = rpg
+        .active_effects
+        .iter()
+        .filter(|e| e.remaining_secs > 0.0)
+        .map(|e| {
+            let sign = if e.is_detrimental { "-" } else { "+" };
+            let av_lbl = if (5..=11).contains(&e.actor_value) {
+                lang.special_short((e.actor_value - 5) as usize).to_string()
+            } else if e.actor_value == 16 {
+                lang.pick("Max HP", "最大生命").to_string()
+            } else if e.actor_value == 76 {
+                lang.pick("DT", "护甲").to_string()
+            } else if e.actor_value == 13 {
+                lang.pick("Carry", "负重").to_string()
+            } else if e.actor_value == 20 {
+                lang.pick("RadRes", "辐射抗性").to_string()
+            } else if let Some(sk) = Skill::from_av_index(e.actor_value.max(0) as u32) {
+                lang.skill_name(sk.index()).to_string()
+            } else {
+                e.effect_name.clone()
+            };
+            (
+                format!("{} {sign}{:.0} {av_lbl}", e.source_name, e.magnitude),
+                e.remaining_secs,
+            )
+        })
+        .collect();
+    let mut esm_perk_pairs: Vec<(u32, u8)> = rpg
+        .esm_perks
+        .iter()
+        .filter(|&(_, &r)| r > 0)
+        .map(|(&id, &r)| (id, r))
+        .collect();
+    esm_perk_pairs.sort_unstable_by_key(|(id, _)| *id);
+    let esm_perk_names: Vec<String> = esm_perk_pairs
+        .into_iter()
+        .filter_map(|(pid, rank)| {
+            let p = esm.perks.get(&pid)?;
+            let name = localized_esm_perk_name(p, is_zh);
+            Some(if rank > 1 {
+                format!("{name} x{rank}")
+            } else {
+                name
+            })
+        })
+        .collect();
+
     PipBoyUiState {
         tab: pb.tab,
         courier_name: rpg.courier_name.clone(),
@@ -2325,6 +2461,11 @@ fn build_pipboy_ui(
         } else {
             None
         },
+        rads: rpg.rads,
+        rad_stage_label,
+        limb_conditions: rpg.limb_conditions,
+        active_effects,
+        esm_perk_names,
     }
 }
 
@@ -2867,6 +3008,15 @@ fn build_hud_state(
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
     };
 
+    let rad_stage = rpg.radiation_stage();
+    let rad_stage_label = if rad_stage == RadiationStage::None {
+        None
+    } else if lang.is_zh() {
+        Some(rad_stage.label_zh().to_string())
+    } else {
+        Some(rad_stage.label_en().to_string())
+    };
+
     HudState {
         lang,
         telemetry,
@@ -2898,8 +3048,11 @@ fn build_hud_state(
         scene_fade_warm: false,
         imad_fade_rgba: [0.0; 4],
         imad_tint_rgba: [0.0; 4],
-        imad_vignette_alpha: 0.0,
+        imad_vignette_alpha: (rpg.head_cripple_blur_timer * 0.35).clamp(0.0, 0.55),
         imad_splatter_alpha: 0.0,
+        rads: rpg.rads,
+        rad_stage_label,
+        weather_badge: None,
         toast: toast.map(ToString::to_string),
         overlay: ui_overlay,
     }
@@ -4548,6 +4701,19 @@ fn main() {
         return;
     }
 
+    if args.test_route_a_phase3 {
+        if let Err(e) = route_a_phase3_test::run_test_route_a_phase3(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Route A Phase 3 Layer-3 RPG/Combat/World E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -5054,7 +5220,227 @@ fn main() {
         let mut shot_fade_warm = false;
         let mut shot_imad = openbryo_world::director::ImadComposite::default();
         let mut shot_hide_telemetry = false;
+        let mut shot_weather_env: Option<MojaveEnvironment> = None;
+        let mut shot_weather_badge: Option<String> = None;
         let overlay = match args.screenshot_ui.as_deref() {
+            Some("pr19-esm-perks") => {
+                // Route A Phase 3: Real `FalloutNV.esm` playable `PERK` Level-Up Step 2 picker!
+                rpg = RpgState::new_game(&esm);
+                rpg.level = 6;
+                rpg.special = [6, 6, 6, 5, 7, 6, 5];
+                rpg.skill_points_spent = [25; 13];
+                rpg.pending_perks = 1;
+                rpg.refresh_modifiers(&esm);
+                let mut lu = LevelUpOverlayState::from_rpg_with_esm(
+                    &esm,
+                    &rpg,
+                    scene.cell_form_id,
+                    lang,
+                );
+                lu.step = 1;
+                if let Some(tidx) = lu.esm_perks.iter().position(|p| {
+                    p.name.contains("坚韧") || p.name.contains("Toughness")
+                }) {
+                    lu.perk_selected = tidx;
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::LevelUp(lu)
+            }
+            Some("pr19-rcpe-craft") => {
+                // Route A Phase 3: Real `FalloutNV.esm` `RCPE`/`RCCT` Campfire Crafting!
+                rpg = RpgState::new_game(&esm);
+                rpg.skill_points_spent[Skill::Survival.index()] = 20;
+                for (edid, qty) in [
+                    ("BrocFlower", 2u32),
+                    ("XanderRoot", 2u32),
+                    ("NVGeckoMeat", 2u32),
+                    ("WaterUnpurified", 2u32),
+                ] {
+                    if let Some(a) = esm.find_alch_by_edid(edid) {
+                        rpg.add_item(&esm, a.form_id, qty);
+                    }
+                }
+                if args.cam_override.is_none() {
+                    if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire()) {
+                        let c = cf.aabb.center();
+                        let eye = Vec3::new(c.x - 105.0, c.y - 120.0, c.z + 78.0);
+                        let dir = c.sub(eye).normalize_or_z();
+                        camera.pos = eye;
+                        camera.yaw_deg = dir.x.atan2(dir.y).to_degrees();
+                        camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
+                    }
+                }
+                let mut craft =
+                    CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Campfire);
+                if let Some(hidx) = craft
+                    .recipes
+                    .iter()
+                    .position(|r| r.edid.eq_ignore_ascii_case("RecipeHealingPowder"))
+                {
+                    craft.selected = hidx;
+                }
+                craft.status_line = lang
+                    .pick(
+                        "Live FalloutNV.esm RCPE recipes — press [Enter/A] to craft!",
+                        "实时读取 FalloutNV.esm 配方表 (RCPE) — 按 [Enter/A] 制作物品!",
+                    )
+                    .to_string();
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::Craft(craft)
+            }
+            Some("pr19-pipboy-stats") => {
+                // Route A Phase 3: Pip-Boy 3000 STATS showing RADs, 6-limb health, active MGEF Buffs & ESM Perks!
+                rpg = RpgState::new_game(&esm);
+                rpg.has_pipboy = true;
+                if lang.is_zh() {
+                    rpg.courier_name = "六号信使".to_string();
+                }
+                rpg.level = 5;
+                rpg.xp_next = rpg.gmst.xp_for_next_level(rpg.level);
+                rpg.xp = 420;
+                rpg.caps = 285;
+                rpg.special = [6, 6, 6, 5, 7, 6, 5];
+                rpg.tag_skills[Skill::Guns.index()] = true;
+                rpg.tag_skills[Skill::Medicine.index()] = true;
+                rpg.tag_skills[Skill::Survival.index()] = true;
+                rpg.skill_points_spent[Skill::Guns.index()] = 24;
+                rpg.skill_points_spent[Skill::Medicine.index()] = 18;
+                rpg.skill_points_spent[Skill::Repair.index()] = 20;
+                if let Some(pistol) = esm.find_weapon_by_edid("WeapNV9mmPistol") {
+                    rpg.add_item(&esm, pistol.form_id, 1);
+                    rpg.equipped_weapon = Some(pistol.form_id);
+                }
+                if let Some(suit) = esm.find_armor_by_edid("VaultSuit21") {
+                    rpg.add_item(&esm, suit.form_id, 1);
+                    rpg.equipped_armor = Some(suit.form_id);
+                }
+                if let Some(buffout) = esm.find_alch_by_edid("Buffout") {
+                    rpg.add_item(&esm, buffout.form_id, 1);
+                    let _ = rpg.equip_or_use(&esm, buffout.form_id);
+                }
+                if let Some(mentats) = esm.find_alch_by_edid("Mentats") {
+                    rpg.add_item(&esm, mentats.form_id, 1);
+                    let _ = rpg.equip_or_use(&esm, mentats.form_id);
+                }
+                if let Some(tough) = esm.find_perk_by_edid("Toughness") {
+                    rpg.add_esm_perk(&esm, tough.form_id);
+                }
+                if let Some(sb) = esm.find_perk_by_edid("StrongBack") {
+                    rpg.add_esm_perk(&esm, sb.form_id);
+                }
+                rpg.add_rads(265.0, &esm);
+                rpg.hp = (rpg.max_hp * 0.78).round();
+                // Show 1 crippled leg (0%) and 1 damaged right arm (62%) for clear BPTD visualization
+                let _ = apply_limb_damage(&mut rpg.limb_conditions, Limb::LeftLeg, 500.0, rpg.max_hp, 25.0, 1.0);
+                let _ = apply_limb_damage(&mut rpg.limb_conditions, Limb::RightArm, 24.0, rpg.max_hp, 25.0, 1.0);
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Stats,
+                    ..PipBoyState::default()
+                })
+            }
+            Some("pr19-wthr-dust-combat") => {
+                // Route A Phase 3: Goodsprings under `ForceWeather(HVDustStorm)` + glowing PROJ bolt + BPTD headshot!
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.add_rads(235.0, &esm);
+                let mut w_eng = WeatherEngine::from_esm(&esm);
+                if let Some(dust) = esm
+                    .find_weather_by_edid("HVDustStorm")
+                    .or_else(|| esm.weathers.values().find(|w| w.edid.to_ascii_lowercase().contains("dust")))
+                {
+                    rpg.forced_weather_id = Some(dust.form_id);
+                    w_eng.force_weather(dust.form_id, true);
+                }
+                if let Some(atmo) = w_eng.sample(&esm, hour) {
+                    shot_weather_env = Some(MojaveEnvironment::from_weather(hour, &atmo));
+                    shot_weather_badge = Some(
+                        lang.pick("DUST STORM (WTHR)", "莫哈韦沙尘暴 (WTHR)")
+                            .to_string(),
+                    );
+                }
+                if let Some(w) = esm
+                    .find_weapon_by_edid("WeapNVPlasmaPistol")
+                    .or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol"))
+                {
+                    rpg.add_item(&esm, w.form_id, 1);
+                    rpg.equipped_weapon = Some(w.form_id);
+                    rpg.weapon_holstered = false;
+                    rpg.ammo_in_clip.insert(w.form_id, w.clip_size as u32);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                // Frame a live upright humanoid actor in Goodsprings under the dust storm with a glowing plasma bolt & BPTD headshot!
+                let target_idx = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(i, a)| !a.is_creature && a.local_height >= 85.0 && runtimes[*i].is_alive_active())
+                    .map(|(i, _)| i);
+                if let Some(tidx) = target_idx {
+                    let tpos = runtimes[tidx].pos;
+                    if args.cam_override.is_none() {
+                        if let Some(clean_p) = find_clean_actor_spawn(scene, runtimes, tidx, 225.0, false) {
+                            *player = clean_p;
+                        }
+                        let eye = player.eye_pos();
+                        let aabb = runtimes[tidx].world_aabb;
+                        let head = Vec3::new(
+                            (aabb.min.x + aabb.max.x) * 0.5,
+                            (aabb.min.y + aabb.max.y) * 0.5,
+                            aabb.min.z + (aabb.max.z - aabb.min.z) * 0.85,
+                        );
+                        let dir = head.sub(eye).normalize_or_z();
+                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                        player.pitch_deg = dir.z.clamp(-0.35, 0.35).asin().to_degrees();
+                        camera = camera_from_player(player, scene, 68.0);
+                        let muzzle = eye.add(dir.scale(26.0)).add(camera.right().scale(7.0));
+                        shot_vfx.tracers.push(TracerVfx {
+                            start: muzzle,
+                            end: head,
+                            color: [0.24, 1.0, 0.36],
+                            alpha: 1.0,
+                        });
+                        shot_vfx.impacts.push(ImpactVfx {
+                            pos: head,
+                            normal: dir.scale(-1.0),
+                            kind: ImpactKind::Spark,
+                            progress: 0.25,
+                            alpha: 0.95,
+                        });
+                    }
+                    let _ = tpos;
+                    runtimes[tidx].hostile = true;
+                    runtimes[tidx].hp = (runtimes[tidx].max_hp * 0.42).max(12.0);
+                    shot_viewmodel.muzzle_flash = 0.85;
+                    shot_hitmarker = Some(HitMarkerState {
+                        label: lang
+                            .pick("HEADSHOT 2.0x · HEAD CRIPPLED! -58", "BPTD 爆头 2.0x · 头部重创! -58")
+                            .to_string(),
+                        headshot: true,
+                        sneak_crit: false,
+                        alpha: 1.0,
+                    });
+                    shot_corner_notifs.push(
+                        lang.pick(
+                            "ForceWeather: HVDustStorm active",
+                            "动态天气触发: 莫哈韦沙尘暴 (HVDustStorm)",
+                        )
+                        .to_string(),
+                    );
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
             Some("pr17-vcg00-imad-wakeup") => {
                 // Real zero-glue `StartQuest VCG00` -> `VCG01` Stage 0 IMAD wake-up + locked-movement look-around check!
                 rpg = RpgState::new_game(&esm);
@@ -5854,7 +6240,8 @@ fn main() {
                         camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
                     }
                 }
-                let mut craft = CampfireCraftSession::new();
+                let mut craft =
+                    CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Campfire);
                 craft.status_line = lang
                     .pick(
                         "Craft Healing Powder to finish By a Campfire on the Trail!",
@@ -6271,7 +6658,12 @@ fn main() {
                 tags[Skill::Speech.index()] = true;
                 rpg.apply_chargen([6, 7, 6, 5, 7, 6, 3], tags);
                 let _ = rpg.award_xp(rpg.xp_next);
-                let mut lu = LevelUpOverlayState::from_rpg(&rpg);
+                let mut lu = LevelUpOverlayState::from_rpg_with_esm(
+                    &esm,
+                    &rpg,
+                    scene.cell_form_id,
+                    lang,
+                );
                 let spend = lu.points_remaining.min(5);
                 lu.added_skills[Skill::Guns.index()] = spend.min(3) as u8;
                 lu.added_skills[Skill::Speech.index()] = spend.saturating_sub(3) as u8;
@@ -6924,6 +7316,9 @@ fn main() {
             None
         };
         if let Some(hs) = hud_state.as_mut() {
+            if let Some(wb) = shot_weather_badge {
+                hs.weather_badge = Some(wb);
+            }
             if let Some(st_ov) = shot_stealth_override {
                 hs.stealth = Some(st_ov);
             }
@@ -6966,6 +7361,7 @@ fn main() {
             viewmodel: shot_viewmodel,
             vfx: if has_shot_vfx { Some(&shot_vfx) } else { None },
             hud: hud_state.as_ref(),
+            weather_env: shot_weather_env,
         };
         match renderer.render_to_ppm(&camera, args.width, args.height, &params, &shot_path) {
             Ok(fstats) => {
@@ -7331,6 +7727,8 @@ fn main() {
     let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
     let mut live_impacts: Vec<(Vec3, Vec3, ImpactKind, f32, f32)> = Vec::new();
     let mut active_dynamites: Vec<ActiveDynamite> = Vec::new();
+    let mut active_projectiles: Vec<ActiveProjectile> = Vec::new();
+    let mut weather_engine = WeatherEngine::from_esm(&esm);
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
     let mut prev_r2_pressed = false;
@@ -9063,30 +9461,50 @@ fn main() {
                         close_overlay = true;
                     }
                 } else {
-                    if nav_up {
+                    let perk_len = if !lu.esm_perks.is_empty() {
+                        lu.esm_perks.len()
+                    } else {
+                        Perk::ALL.len()
+                    };
+                    if nav_up && perk_len > 0 {
                         lu.perk_selected = if lu.perk_selected == 0 {
-                            Perk::ALL.len() - 1
+                            perk_len - 1
                         } else {
                             lu.perk_selected - 1
                         };
                     }
-                    if nav_down {
-                        lu.perk_selected = (lu.perk_selected + 1) % Perk::ALL.len();
+                    if nav_down && perk_len > 0 {
+                        lu.perk_selected = (lu.perk_selected + 1) % perk_len;
                     }
                     if nav_accept {
-                        let chosen = Perk::ALL
-                            .get(lu.perk_selected)
-                            .copied()
-                            .unwrap_or(Perk::Toughness);
-                        let _ = rpg.apply_level_up(lu.added_skills, Some(chosen));
+                        let pname = if let Some(ep) = lu.esm_perks.get(lu.perk_selected) {
+                            let _ = rpg.apply_level_up_with_esm(
+                                &esm,
+                                lu.added_skills,
+                                Some(ep.form_id),
+                                None,
+                            );
+                            ep.name.clone()
+                        } else {
+                            let chosen = Perk::ALL
+                                .get(lu.perk_selected)
+                                .copied()
+                                .unwrap_or(Perk::Toughness);
+                            let _ = rpg.apply_level_up_with_esm(
+                                &esm,
+                                lu.added_skills,
+                                None,
+                                Some(chosen),
+                            );
+                            lang.perk_name(chosen.id()).to_string()
+                        };
                         if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
                             audio.play_vfs_wav(&vfs, sfx, 0.85);
                         }
-                        let pname = lang.perk_name(chosen.id());
                         toast_msg = Some((
                             match lang {
                                 UiLang::En => format!("Level-Up Complete! Perk: {pname}"),
-                                UiLang::Zh => format!("升级加点完成! 获得特长: {pname}"),
+                                UiLang::Zh => format!("升级加点完成! 获得专长: {pname}"),
                             },
                             now + 3.0,
                         ));
@@ -9123,8 +9541,14 @@ fn main() {
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.65);
                                 }
-                                next_overlay_override =
-                                    Some(AppOverlay::LevelUp(LevelUpOverlayState::from_rpg(&rpg)));
+                                next_overlay_override = Some(AppOverlay::LevelUp(
+                                    LevelUpOverlayState::from_rpg_with_esm(
+                                        &esm,
+                                        &rpg,
+                                        scene.cell_form_id,
+                                        lang,
+                                    ),
+                                ));
                             }
                         }
                         PipBoyTab::Items => {
@@ -9231,7 +9655,13 @@ fn main() {
                                             toast_msg =
                                                 Some((format!("Unequipped {name}"), now + 2.0));
                                         }
-                                        UseItemOutcome::Healed { name, amount } => {
+                                        UseItemOutcome::Healed {
+                                            name,
+                                            amount,
+                                            rads_delta,
+                                            buffs,
+                                            limbs_healed,
+                                        } => {
                                             let _ = director.enqueue_script_effects_for_form(
                                                 PLAYER_REF_ID,
                                                 0x0000_0007,
@@ -9242,12 +9672,89 @@ fn main() {
                                             if let Some(sfx) = heal_wav.as_deref() {
                                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
                                             }
+                                            let mut parts: Vec<String> = Vec::new();
+                                            if amount > 0.5 {
+                                                parts.push(format!("+{:.0} HP", amount));
+                                            }
+                                            if rads_delta < -0.5 {
+                                                parts.push(format!("{:.0} RAD", rads_delta));
+                                            } else if rads_delta > 0.5 {
+                                                parts.push(format!("+{:.0} RAD", rads_delta));
+                                            }
+                                            if !buffs.is_empty() {
+                                                parts.push(buffs.join(", "));
+                                            }
+                                            if limbs_healed {
+                                                parts.push(
+                                                    lang.pick("Limbs Healed", "肢体恢复")
+                                                        .to_string(),
+                                                );
+                                            }
+                                            let detail = if parts.is_empty() {
+                                                name
+                                            } else {
+                                                format!("{name} ({})", parts.join(" · "))
+                                            };
+                                            toast_msg = Some((detail, now + 2.6));
+                                        }
+                                        UseItemOutcome::NoOp(_) => {}
+                                    }
+                                    let new_len =
+                                        filtered_inventory_ids(&esm, &rpg, pb.item_cat_idx).len();
+                                    if new_len == 0 {
+                                        pb.item_selected = 0;
+                                    } else if pb.item_selected >= new_len {
+                                        pb.item_selected = new_len - 1;
+                                    }
+                                } else if nav_take_all {
+                                    // Route A Phase 3: `[R]` / `[X]` Pip-Boy Field Repair (`Skill::Repair`)!
+                                    let fid = ids[pb.item_selected];
+                                    match repair_inventory_item(&esm, &mut rpg, fid) {
+                                        RepairOutcome::Repaired {
+                                            item_name,
+                                            old_cond,
+                                            new_cond,
+                                            ..
+                                        } => {
+                                            if let Some(sfx) = ui_ok_wav.as_deref() {
+                                                audio.play_vfs_wav(&vfs, sfx, 0.78);
+                                            }
                                             toast_msg = Some((
-                                                format!("Used {name} (+{:.0} HP)", amount),
+                                                if lang.is_zh() {
+                                                    format!(
+                                                        "已修理 {item_name}: {:.0}% -> {:.0}%",
+                                                        old_cond, new_cond
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Repaired {item_name}: {:.0}% -> {:.0}%",
+                                                        old_cond, new_cond
+                                                    )
+                                                },
+                                                now + 2.6,
+                                            ));
+                                        }
+                                        RepairOutcome::AlreadyFull(item_name) => {
+                                            toast_msg = Some((
+                                                if lang.is_zh() {
+                                                    format!("{item_name} 耐久度已满")
+                                                } else {
+                                                    format!("{item_name} is at full condition")
+                                                },
+                                                now + 1.8,
+                                            ));
+                                        }
+                                        RepairOutcome::NoDonorAvailable(item_name) => {
+                                            toast_msg = Some((
+                                                if lang.is_zh() {
+                                                    format!("缺少用于修理 {item_name} 的同款备件")
+                                                } else {
+                                                    format!("No matching spare item to repair {item_name}")
+                                                },
                                                 now + 2.2,
                                             ));
                                         }
-                                        UseItemOutcome::NoOp(_) => {}
+                                        RepairOutcome::NotRepairable => {}
                                     }
                                     let new_len =
                                         filtered_inventory_ids(&esm, &rpg, pb.item_cat_idx).len();
@@ -10225,7 +10732,12 @@ fn main() {
                             PauseAction::LevelUp => {
                                 if rpg.has_pending_level_up() {
                                     next_overlay_override = Some(AppOverlay::LevelUp(
-                                        LevelUpOverlayState::from_rpg(&rpg),
+                                        LevelUpOverlayState::from_rpg_with_esm(
+                                            &esm,
+                                            &rpg,
+                                            scene.cell_form_id,
+                                            lang,
+                                        ),
                                     ));
                                 } else {
                                     next_overlay_override = Some(AppOverlay::PipBoy(PipBoyState {
@@ -11185,6 +11697,7 @@ fn main() {
                     live_tracers.clear();
                     live_impacts.clear();
                     active_dynamites.clear();
+                    active_projectiles.clear();
                     active_explosions.clear();
                     scene_fade_timer = 0.35;
                     scene_fade_duration = 0.35;
@@ -11517,12 +12030,44 @@ fn main() {
                         let sneak_crit = stealth_now == StealthState::Hidden;
                         let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
                         let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
-                        match fire_hitscan_shot_ex(
+                        // Route A Phase 3: Launch real simulated `PROJ` for non-hitscan/energy/explosive weapons!
+                        let live_proj = rpg
+                            .equipped_weapon
+                            .and_then(|wid| live_projectile_for_weapon(&esm, wid).map(|p| (wid, p)));
+                        if let Some((wid, proj_rec)) = live_proj {
+                            let cond = degrade_weapon_condition(&esm, &mut rpg, wid);
+                            let cond_dmg = scaled_dmg * rpg.gmst.weapon_condition_damage_mult(cond, is_melee);
+                            let aim_dir = if rpg.has_crippled_arm() {
+                                let sw = (now as f32 * 5.3).sin() * 0.022;
+                                cam.forward().add(cam.right().scale(sw)).normalize_or_z()
+                            } else {
+                                cam.forward()
+                            };
+                            active_projectiles.push(spawn_projectile_from_esm(
+                                &esm,
+                                proj_rec,
+                                Some(wid),
+                                muzzle_start,
+                                aim_dir,
+                                cond_dmg,
+                                sneak_crit,
+                                true,
+                                None,
+                            ));
+                        } else {
+                        let aim_dir = if rpg.has_crippled_arm() && !is_melee {
+                            let sw = (now as f32 * 5.3).sin() * 0.022;
+                            cam.forward().add(cam.right().scale(sw)).normalize_or_z()
+                        } else {
+                            cam.forward()
+                        };
+                        match fire_hitscan_shot_with_esm(
                             cam.pos,
-                            cam.forward(),
+                            aim_dir,
                             scaled_dmg,
                             max_range,
                             sneak_crit,
+                            Some(&esm),
                             scene,
                             runtimes,
                             &mut rpg,
@@ -11543,24 +12088,35 @@ fn main() {
                                     0.30,
                                     0.30,
                                 ));
+                                let crip_tag = if hit.crippled_limb {
+                                    if lang.is_zh() {
+                                        format!(" · {}残废!", hit.limb.short_zh())
+                                    } else {
+                                        format!(" · {} CRIPPLED!", hit.limb.short_en())
+                                    }
+                                } else {
+                                    String::new()
+                                };
                                 let label = if hit.sneak_crit && hit.headshot {
                                     if lang.is_zh() {
-                                        format!("潜行爆头 2.0x -{:.0}", hit.damage)
+                                        format!("潜行爆头 2.0x{crip_tag} -{:.0}", hit.damage)
                                     } else {
-                                        format!("SNEAK HEADSHOT 2.0x -{:.0}", hit.damage)
+                                        format!("SNEAK HEADSHOT 2.0x{crip_tag} -{:.0}", hit.damage)
                                     }
                                 } else if hit.sneak_crit {
                                     if lang.is_zh() {
-                                        format!("潜行暴击 2.0x -{:.0}", hit.damage)
+                                        format!("潜行暴击 2.0x{crip_tag} -{:.0}", hit.damage)
                                     } else {
-                                        format!("SNEAK CRIT 2.0x -{:.0}", hit.damage)
+                                        format!("SNEAK CRIT 2.0x{crip_tag} -{:.0}", hit.damage)
                                     }
                                 } else if hit.headshot {
                                     if lang.is_zh() {
-                                        format!("爆头 -{:.0}", hit.damage)
+                                        format!("爆头{crip_tag} -{:.0}", hit.damage)
                                     } else {
-                                        format!("HEADSHOT -{:.0}", hit.damage)
+                                        format!("HEADSHOT{crip_tag} -{:.0}", hit.damage)
                                     }
+                                } else if hit.crippled_limb {
+                                    format!("{crip_tag} -{:.0}", hit.damage)
                                 } else {
                                     format!("-{:.0}", hit.damage)
                                 };
@@ -11739,6 +12295,7 @@ fn main() {
                                 }
                             }
                         }
+                        }
                     }
                 } else {
                     // Empty clip -> auto-attempt reload!
@@ -11915,6 +12472,7 @@ fn main() {
                                         live_tracers.clear();
                                         live_impacts.clear();
                                         active_dynamites.clear();
+                    active_projectiles.clear();
                                         active_explosions.clear();
                                         scene_fade_timer = 0.35;
                                         scene_fade_duration = 0.35;
@@ -12213,7 +12771,11 @@ fn main() {
                             let act_fid = act.form_id;
                             let act_bid = act.base_id;
                             let act_name = act.name.clone();
+                            let act_edid = act.edid.clone();
                             let act_is_campfire = act.is_campfire();
+                            let act_is_station = act_is_campfire
+                                || act_edid.to_ascii_lowercase().contains("workbench")
+                                || act_edid.to_ascii_lowercase().contains("reloadingbench");
                             let act_is_vigor = act.is_vigor_tester();
                             let dir_act = director.on_activate(
                                 act_fid,
@@ -12253,7 +12815,7 @@ fn main() {
                                     hook, &rpg, lang,
                                 ));
                             } else if director.pop_recipe_menu().is_some()
-                                || (act_is_campfire && dir_act.blocks_executed == 0)
+                                || (act_is_station && dir_act.blocks_executed == 0)
                             {
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
@@ -12262,7 +12824,10 @@ fn main() {
                                 mouse_captured = false;
                                 window.set_relative_mouse(false);
                                 hint_dismissed_by_action = true;
-                                overlay = AppOverlay::Craft(CampfireCraftSession::new());
+                                let station = CraftStationKind::from_activator_edid(&act_edid);
+                                overlay = AppOverlay::Craft(CampfireCraftSession::from_esm(
+                                    &esm, &rpg, station,
+                                ));
                             } else if act_is_vigor && dir_act.blocks_executed == 0 {
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
@@ -12526,16 +13091,26 @@ fn main() {
             }
             last_frame_sprinting = sprinting_active && player.walk_mode;
 
+            // Route A Phase 3: Step timed ActiveEffects & Dynamic WeatherEngine (`WTHR`/`CLMT`)
+            rpg.step_active_effects(dt, &esm);
+            weather_engine.sync_from_rpg(rpg.forced_weather_id);
+            weather_engine.step(dt);
+
+            let leg_speed_mult = if player.walk_mode {
+                rpg.leg_speed_multiplier()
+            } else {
+                1.0
+            };
             let step_sfx = if wakeup_active || player.is_seated {
                 false
             } else {
                 player.step(
                     dt,
                     MoveInput {
-                        forward: fwd_in,
-                        strafe: strafe_in,
+                        forward: fwd_in * leg_speed_mult,
+                        strafe: strafe_in * leg_speed_mult,
                         fly_vertical: fly_v,
-                        sprint: sprinting_active,
+                        sprint: sprinting_active && leg_speed_mult >= 0.95,
                         crouch: crouch_toggled,
                         jump_pressed,
                     },
@@ -12636,8 +13211,8 @@ fn main() {
                 }
             }
 
-            // Step Hostile, Allied Ranged Gunfire & fallback Companion Follow AI
-            let ai_events = step_actors_ai_ex(
+            // Step Hostile, Allied Ranged Gunfire & CSTY Tactical Combat AI
+            let ai_events = step_actors_ai_with_esm(
                 dt,
                 player.foot_pos,
                 rpg.player_dt(&esm),
@@ -12645,6 +13220,7 @@ fn main() {
                 runtimes,
                 &scene.collider,
                 radiant.navmesh.is_empty(),
+                Some(&esm),
             );
 
             // Step generic Radiant AI (`PACK` schedules, `NAVM` A* pathing, `AddScriptPackage`/`evp`,
@@ -12786,7 +13362,11 @@ fn main() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
-                    overlay = AppOverlay::Craft(CampfireCraftSession::new());
+                    overlay = AppOverlay::Craft(CampfireCraftSession::from_esm(
+                        &esm,
+                        &rpg,
+                        CraftStationKind::Campfire,
+                    ));
                 } else if let Some(mesg_id) = director.pop_pending_mesg() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -12884,9 +13464,22 @@ fn main() {
                 }
             }
             if ai_events.player_damage_taken > 0.0 {
-                let taken = rpg.apply_player_damage(ai_events.player_damage_taken);
+                let limb_idx = ((elapsed * 13.0) as usize) % Limb::ALL.len();
+                let hit_limb = Limb::ALL[limb_idx];
+                let (taken, newly_crippled) =
+                    rpg.apply_player_damage_with_limbs(&esm, ai_events.player_damage_taken, hit_limb);
                 if taken > 0.0 {
                     damage_flash = 1.0;
+                    if newly_crippled {
+                        toast_msg = Some((
+                            if lang.is_zh() {
+                                format!("警告: {}残废!", hit_limb.short_zh())
+                            } else {
+                                format!("WARNING: {} CRIPPLED!", hit_limb.short_en())
+                            },
+                            now + 2.8,
+                        ));
+                    }
                     if let Some(sfx) =
                         resolve_sfx_fallback(&vfs, &["sound\\fx\\phy\\impact\\flesh\\"])
                     {
@@ -12903,6 +13496,63 @@ fn main() {
                             &scene.display_name,
                         ));
                     }
+                }
+            }
+
+            // Route A Phase 3: Step live simulated `PROJ` ballistic/energy projectiles & `EXPL` detonations!
+            let proj_impacts = step_active_projectiles(
+                dt,
+                &mut active_projectiles,
+                &esm,
+                scene,
+                &scene.actors,
+                runtimes,
+                &mut rpg,
+            );
+            for imp in proj_impacts {
+                if imp.exploded {
+                    active_explosions.push(ExplosionEffect {
+                        pos: imp.pos,
+                        max_radius: (imp.explosion_radius * 0.72).clamp(60.0, 260.0),
+                        age: 0.0,
+                        duration: 0.60,
+                    });
+                    if let Some(sfx) = explosion_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.90);
+                    }
+                } else {
+                    live_impacts.push((
+                        imp.pos,
+                        Vec3::Z,
+                        if imp.hits.is_empty() {
+                            ImpactKind::Spark
+                        } else {
+                            ImpactKind::Blood
+                        },
+                        0.28,
+                        0.28,
+                    ));
+                }
+                if let Some(first_hit) = imp.hits.first() {
+                    let lbl = if first_hit.crippled_limb {
+                        if lang.is_zh() {
+                            format!("{}残废! -{:.0}", first_hit.limb.short_zh(), first_hit.damage)
+                        } else {
+                            format!("{} CRIPPLED! -{:.0}", first_hit.limb.short_en(), first_hit.damage)
+                        }
+                    } else if first_hit.limb == Limb::Head {
+                        if lang.is_zh() {
+                            format!("爆头 -{:.0}", first_hit.damage)
+                        } else {
+                            format!("HEADSHOT -{:.0}", first_hit.damage)
+                        }
+                    } else {
+                        format!("-{:.0}", first_hit.damage)
+                    };
+                    hitmarker = Some((lbl, first_hit.limb == Limb::Head || imp.exploded, imp.exploded, now + 0.65));
+                }
+                if let Some(lu) = imp.level_up_toast {
+                    toast_msg = Some((lu, now + 3.2));
                 }
             }
 
@@ -13226,19 +13876,49 @@ fn main() {
                 }
             }
 
+            let sampled_weather = if !scene.is_interior {
+                weather_engine.sample(&esm, hour)
+            } else {
+                None
+            };
+            if let Some(hs) = hud_state.as_mut() {
+                if let Some(ref w) = sampled_weather {
+                    if w.is_dust_storm {
+                        hs.weather_badge = Some(
+                            lang.pick("DUST STORM (WTHR)", "莫哈韦沙尘暴 (WTHR)")
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            let live_weather_env = sampled_weather
+                .as_ref()
+                .map(|w| MojaveEnvironment::from_weather(hour, w));
+
             let poses: Vec<ActorRenderPose> =
                 runtimes.iter().map(ActorRuntime::to_render_pose).collect();
             let hidden_refs = combined_hidden_refs(&rpg);
+            let mut all_tracers: Vec<TracerVfx> = live_tracers
+                .iter()
+                .map(|&(start, end, color, rem, max_life)| TracerVfx {
+                    start,
+                    end,
+                    color,
+                    alpha: (rem / max_life.max(0.01)).clamp(0.0, 1.0),
+                })
+                .collect();
+            for p in &active_projectiles {
+                let dir = p.vel.normalize_or_z();
+                let tail = p.pos.sub(dir.scale(34.0));
+                all_tracers.push(TracerVfx {
+                    start: tail,
+                    end: p.pos,
+                    color: p.color,
+                    alpha: 1.0,
+                });
+            }
             let vfx_frame = WorldVfxFrame {
-                tracers: live_tracers
-                    .iter()
-                    .map(|&(start, end, color, rem, max_life)| TracerVfx {
-                        start,
-                        end,
-                        color,
-                        alpha: (rem / max_life.max(0.01)).clamp(0.0, 1.0),
-                    })
-                    .collect(),
+                tracers: all_tracers,
                 dynamites: active_dynamites
                     .iter()
                     .map(|d| DynamiteVfx {
@@ -13283,6 +13963,7 @@ fn main() {
                 viewmodel: vm_anim,
                 vfx: if has_vfx { Some(&vfx_frame) } else { None },
                 hud: hud_state.as_ref(),
+                weather_env: live_weather_env,
             };
 
             let fstats = renderer.render(&camera, dw, dh, &params);

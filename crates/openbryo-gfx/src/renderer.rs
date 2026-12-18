@@ -81,6 +81,8 @@ pub struct MojaveEnvironment {
     pub sky_horizon: [f32; 3],
     pub ground_color: [f32; 3],
     pub fog_color: [f32; 3],
+    pub fog_near: f32,
+    pub fog_far: f32,
     pub night_factor: f32,
 }
 
@@ -258,7 +260,30 @@ impl MojaveEnvironment {
             sky_horizon: lerp3(a.hor, b.hor),
             ground_color: lerp3(a.gnd, b.gnd),
             fog_color: lerp3(a.fog, b.fog),
+            fog_near: 4500.0,
+            fog_far: 16500.0,
             night_factor,
+        }
+    }
+
+    /// Build a live exterior `MojaveEnvironment` directly from a sampled `FalloutNV.esm` `WTHR`
+    /// `WeatherAtmosphere` blended with authentic solar/lunar direction for `hour`.
+    pub fn from_weather(hour: f32, w: &openbryo_world::layer3::WeatherAtmosphere) -> Self {
+        let base = Self::from_hour(hour);
+        Self {
+            sun_dir: base.sun_dir,
+            light_dir: base.light_dir,
+            moon_dir: base.moon_dir,
+            sun_color: w.sun_color,
+            ambient_color: w.ambient_color,
+            sky_top: w.sky_top,
+            sky_mid: w.sky_mid,
+            sky_horizon: w.sky_horizon,
+            ground_color: w.ground_color,
+            fog_color: w.fog_color,
+            fog_near: w.fog_near,
+            fog_far: w.fog_far,
+            night_factor: w.night_factor,
         }
     }
 
@@ -1068,6 +1093,7 @@ pub struct RenderParams<'a> {
     pub viewmodel: ViewmodelAnim,
     pub vfx: Option<&'a WorldVfxFrame>,
     pub hud: Option<&'a HudState>,
+    pub weather_env: Option<MojaveEnvironment>,
 }
 
 /// Pure distance check against an AABB; returns `true` when the batch should be distance-culled.
@@ -2694,8 +2720,10 @@ impl Renderer {
         let vp = proj.mul(&view);
         let frustum = Frustum::from_view_proj(&vp);
 
-        let env = MojaveEnvironment::from_hour(hour);
-        let (sun_dir, sun_color, ambient_color, sky_color, ground_color, fog_color) =
+        let env = params
+            .weather_env
+            .unwrap_or_else(|| MojaveEnvironment::from_hour(hour));
+        let (sun_dir, sun_color, ambient_color, sky_color, ground_color, fog_color, fog_near, fog_far) =
             if self.lighting.is_interior {
                 (
                     self.lighting.sun_dir,
@@ -2704,8 +2732,15 @@ impl Renderer {
                     self.lighting.sky_color,
                     self.lighting.ground_color,
                     self.lighting.fog_color,
+                    self.lighting.fog_near,
+                    self.lighting.fog_far,
                 )
             } else {
+                let (fn_, ff_) = if params.weather_env.is_some() {
+                    (env.fog_near, env.fog_far)
+                } else {
+                    (self.lighting.fog_near, self.lighting.fog_far)
+                };
                 (
                     env.light_dir,
                     env.sun_color,
@@ -2713,6 +2748,8 @@ impl Renderer {
                     env.sky_mid,
                     env.ground_color,
                     env.fog_color,
+                    fn_,
+                    ff_,
                 )
             };
 
@@ -2851,6 +2888,8 @@ impl Renderer {
                 sky_color,
                 ground_color,
                 fog_color,
+                fog_near,
+                fog_far,
                 active_lights,
                 &light_rel_rad,
                 &light_col_int,
@@ -2905,6 +2944,8 @@ impl Renderer {
                 sky_color,
                 ground_color,
                 fog_color,
+                fog_near,
+                fog_far,
                 active_lights,
                 &light_rel_rad,
                 &light_col_int,
@@ -3458,6 +3499,8 @@ impl Renderer {
         sky_color: [f32; 3],
         ground_color: [f32; 3],
         fog_color: [f32; 3],
+        fog_near: f32,
+        fog_far: f32,
         active_lights: usize,
         light_rel_rad: &[f32; MAX_POINT_LIGHTS * 4],
         light_col_int: &[f32; MAX_POINT_LIGHTS * 4],
@@ -3483,11 +3526,7 @@ impl Renderer {
             ground_color[2],
         );
         (self.gl.Uniform3f)(prog.u_fog_color, fog_color[0], fog_color[1], fog_color[2]);
-        (self.gl.Uniform2f)(
-            prog.u_fog_range,
-            self.lighting.fog_near,
-            self.lighting.fog_far,
-        );
+        (self.gl.Uniform2f)(prog.u_fog_range, fog_near, fog_far);
         (self.gl.Uniform1i)(prog.u_num_lights, active_lights as GLint);
         if active_lights > 0 {
             (self.gl.Uniform4fv)(
