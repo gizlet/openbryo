@@ -85,6 +85,7 @@ pub const SCANCODE_E: usize = 8;
 pub const SCANCODE_F: usize = 9;
 pub const SCANCODE_H: usize = 11;
 pub const SCANCODE_J: usize = 13;
+pub const SCANCODE_L: usize = 15;
 pub const SCANCODE_M: usize = 16;
 pub const SCANCODE_P: usize = 19;
 pub const SCANCODE_Q: usize = 20;

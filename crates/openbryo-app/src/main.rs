@@ -1,5 +1,6 @@
 mod authentic_polish_test;
 mod ch1_complete_test;
+mod engine_stage1_test;
 mod frontend;
 mod frontend_test;
 mod living_world_test;
@@ -37,7 +38,8 @@ use openbryo_gfx::hud::{
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
     HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState,
     LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
-    PauseUiState, PipBoyItemRow, PipBoyLocalMapDoorUi, PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
+    PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyItemRow, PipBoyLocalMapDoorUi,
+    PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
     PipBoyMapMode, PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState,
     PipBoyWorldMapUi, ReputationBannerUi, SaveLoadMode, SettingsRow, SleepWaitUiState,
     StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WorldMapMarkerUi,
@@ -58,7 +60,8 @@ use openbryo_gfx::sdl::{
     CONTROLLER_BUTTON_Y, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_4, SCANCODE_A,
     SCANCODE_BACKSPACE,
     SCANCODE_C, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_F1,
-    SCANCODE_F2, SCANCODE_F5, SCANCODE_F9, SCANCODE_H, SCANCODE_J, SCANCODE_LCTRL, SCANCODE_LEFT,
+    SCANCODE_F2, SCANCODE_F5, SCANCODE_F9, SCANCODE_H, SCANCODE_J, SCANCODE_L, SCANCODE_LCTRL,
+    SCANCODE_LEFT,
     SCANCODE_LEFTBRACKET, SCANCODE_LSHIFT,
     SCANCODE_M, SCANCODE_P, SCANCODE_Q, SCANCODE_R, SCANCODE_RCTRL, SCANCODE_RETURN,
     SCANCODE_RIGHT, SCANCODE_RIGHTBRACKET, SCANCODE_RSHIFT, SCANCODE_S, SCANCODE_SPACE,
@@ -79,10 +82,11 @@ use openbryo_world::director::{
     ScriptDirector,
 };
 use openbryo_world::gameplay::{
-    required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
-    BarterActionOutcome, BarterPane, BarterSession, CampfireCraftSession, CraftOutcome,
-    CraftStationKind, ExplosionEffect, LockpickOutcome, LockpickSession, LockpickTargetKind,
-    TerminalGuessOutcome, TerminalHackSession, VatsBodyPart, VatsSession, DYNAMITE_FUSE_SECS,
+    detonate_placed_explosives_for_owner, required_lockpick_skill, step_dynamite_projectiles,
+    step_placed_explosives, throw_dynamite, ActiveDynamite, BarterActionOutcome, BarterPane,
+    BarterSession, CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect,
+    LockpickOutcome, LockpickSession, LockpickTargetKind, PlacedExplosive, TerminalGuessOutcome,
+    TerminalHackSession, VatsBodyPart, VatsSession, DYNAMITE_FUSE_SECS,
 };
 use openbryo_world::layer3::{
     apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, find_repair_donor,
@@ -99,9 +103,11 @@ use openbryo_world::physics::{
     PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
 use openbryo_world::polish::{
-    apply_sleep_or_wait, commit_theft, is_bed_owned, is_container_stealing, is_item_stealing,
+    apply_sleep_or_wait, attempt_pickpocket_plant, attempt_pickpocket_steal, build_pickpocket_rows,
+    commit_theft, ensure_npc_pickpocket_inventory, is_bed_owned, is_bed_owned_with_rpg,
+    is_container_stealing_with_rpg, is_item_stealing, is_item_stealing_with_rpg,
     is_world_radio_on, step_speaking_motion, toggle_world_radio, ClinicWakeupState, LocalMapData,
-    LocalMapNpcKind, SleepWaitState, TheftOutcome,
+    LocalMapNpcKind, PickpocketMode, PickpocketOutcome, SleepWaitState, TheftOutcome,
 };
 use openbryo_world::portal::{
     reconcile_scene_actors, simulate_scheduled_portal_transitions, sync_reconciled_runtimes,
@@ -109,14 +115,14 @@ use openbryo_world::portal::{
 };
 use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
 use openbryo_world::rpg::{
-    collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
-    compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai,
-    step_actors_ai_with_esm, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession,
-    ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait,
-    UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH,
-    FAST_TRAVEL_LOCATIONS,
+    actor_perception, collect_hostile_compass_bearings, compute_base_skill,
+    compute_dialogue_camera_target, compute_stealth_state_full, fire_hitscan_shot,
+    fire_hitscan_shot_with_esm, step_actors_ai, step_actors_ai_with_esm, ActorAiState,
+    ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
+    Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
+    WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
 };
-use openbryo_world::script::{CharGenHookRequest, PLAYER_REF_ID};
+use openbryo_world::script::{CharGenHookRequest, PipBoyRadioCommand, PLAYER_REF_ID};
 use openbryo_world::save::{
     now_unix_secs, resolve_save_dir, resolve_save_path, SaveData, SaveManager, SaveSlotId,
     UserSettings,
@@ -195,6 +201,7 @@ struct CliArgs {
     test_route_a_phase2: bool,
     test_route_a_phase3: bool,
     test_route_a_phase4: bool,
+    test_engine_stage1: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -249,6 +256,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_route_a_phase2 = false;
     let mut test_route_a_phase3 = false;
     let mut test_route_a_phase4 = false;
+    let mut test_engine_stage1 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -375,6 +383,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-route-a-phase2" => test_route_a_phase2 = true,
             "--test-route-a-phase3" => test_route_a_phase3 = true,
             "--test-route-a-phase4" => test_route_a_phase4 = true,
+            "--test-engine-stage1" => test_engine_stage1 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -435,6 +444,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_route_a_phase2,
         test_route_a_phase3,
         test_route_a_phase4,
+        test_engine_stage1,
         bench_pack,
         cam_override,
     })
@@ -497,7 +507,7 @@ fn print_usage() {
            --height <PX>           Viewport height (default: 720)\n\
            --cam <X,Y,Z,YAW,PITCH> Override camera pose (degrees)\n\
            --screenshot <FILE.ppm> Render a single frame to PPM and exit\n\
-           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|terminal-hack|campfire-craft|gunfight-sneak|dynamite-boom|kf-pose\n\
+           --screenshot-ui <MODE>  Capture UI overlay: hud|main-menu|intro|loading|saveload|settings|death|pause|dialogue|pipboy-*|vats|barter|lockpick|pickpocket|stealth-detected|terminal-hack|campfire-craft|gunfight-sneak|dynamite-boom|kf-pose\n\
            --anim-time <SEC>       Evaluate .kf skeletal pose at timestamp SEC for screenshot\n\
            --aim-actor <NAME>      Position camera in front of matching actor for screenshot\n\
            --weapon <EDID>         Override starting equipped weapon EDID\n\
@@ -515,6 +525,7 @@ fn print_usage() {
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
           --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
           --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
+          --test-engine-stage1    Run automated Generic Engine Stage 1 SCDA Opcodes, Light+Noise+Witness Stealth & Pickpocket tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -1303,6 +1314,13 @@ impl CheatsOverlayState {
     }
 }
 
+struct PickpocketOverlayState {
+    actor_idx: usize,
+    mode: PickpocketMode,
+    selected: usize,
+    status: String,
+}
+
 enum AppOverlay {
     None,
     MainMenu(MainMenuState),
@@ -1314,6 +1332,7 @@ enum AppOverlay {
     LevelUp(LevelUpOverlayState),
     PipBoy(PipBoyState),
     Loot(LootOverlayState),
+    Pickpocket(PickpocketOverlayState),
     SleepWait(SleepWaitState),
     Vats {
         session: VatsSession,
@@ -1859,6 +1878,7 @@ fn stealth_to_hud(st: StealthState) -> Option<StealthHudState> {
     match st {
         StealthState::Standing => None,
         StealthState::Hidden => Some(StealthHudState::Hidden),
+        StealthState::Detected => Some(StealthHudState::Detected),
         StealthState::Caution => Some(StealthHudState::Caution),
         StealthState::Danger => Some(StealthHudState::Danger),
     }
@@ -2837,7 +2857,7 @@ fn build_loot_ui(
     let (title, raw_items, is_steal) = match loot.source {
         LootSource::Container(idx) => {
             let cont = &scene.containers[idx];
-            let steal = is_container_stealing(cont, scene, runtimes);
+            let steal = is_container_stealing_with_rpg(cont, scene, runtimes, rpg);
             let items = rpg.ensure_container_initialized(cont).clone();
             let title = if steal {
                 format!("{}: {}", lang.pick("Steal from", "偷窃容器"), cont.name)
@@ -2848,12 +2868,15 @@ fn build_loot_ui(
         }
         LootSource::Actor(idx) => {
             let actor = &scene.actors[idx];
+            let disp = rpg.actor_display_name(actor).to_string();
             let items = rpg.ensure_actor_loot_initialized(actor).clone();
-            (
-                format!("{}: {}", lang.pick("Loot", "搜刮"), actor.name),
-                items,
-                false,
-            )
+            let ash_kind = runtimes.get(idx).map(|rt| rt.ash_pile_kind).unwrap_or(0);
+            let title = match ash_kind {
+                1 => format!("{} ({})", lang.pick("Ash Pile", "灰烬堆"), disp),
+                2 => format!("{} ({})", lang.pick("Goo Pile", "黏液堆"), disp),
+                _ => format!("{}: {}", lang.pick("Loot", "搜刮"), disp),
+            };
+            (title, items, false)
         }
     };
     let rows = raw_items
@@ -2862,7 +2885,7 @@ fn build_loot_ui(
             name: esm.item_display_name(it.form_id),
             count: it.count,
             weight: esm.item_weight(it.form_id),
-            value: esm.item_value(it.form_id),
+            value: rpg.item_value_for(esm, it.form_id) as i32,
         })
         .collect();
     LootUiState {
@@ -2870,6 +2893,72 @@ fn build_loot_ui(
         items: rows,
         selected: loot.selected,
         is_steal,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pickpocket_ui(
+    esm: &EsmIndex,
+    scene: &Scene,
+    player: &PlayerController,
+    runtimes: &[ActorRuntime],
+    rpg: &mut RpgState,
+    hour: f32,
+    pipboy_light_on: bool,
+    pp: &PickpocketOverlayState,
+) -> PickpocketUiState {
+    let actor = &scene.actors[pp.actor_idx];
+    let target_name = rpg.actor_display_name(actor).to_string();
+    let stealth_state = compute_stealth_state_full(
+        true,
+        player.foot_pos,
+        player.eye_pos(),
+        rpg.skill(Skill::Sneak),
+        hour,
+        scene.is_interior,
+        pipboy_light_on,
+        StealthMovementKind::Still,
+        rpg.equipped_armor_weight(esm),
+        &rpg.active_noise_events,
+        &rpg.gmst,
+        Some(esm),
+        &scene.actors,
+        runtimes,
+        &scene.collider,
+    );
+    let steal_rows = build_pickpocket_rows(esm, rpg, actor, PickpocketMode::Steal, stealth_state);
+    let plant_rows = build_pickpocket_rows(esm, rpg, actor, PickpocketMode::Plant, stealth_state);
+    let active_rows = match pp.mode {
+        PickpocketMode::Steal => &steal_rows,
+        PickpocketMode::Plant => &plant_rows,
+    };
+    let items: Vec<PickpocketRowUi> = active_rows
+        .iter()
+        .map(|r| PickpocketRowUi {
+            name: r.name.clone(),
+            count: r.count,
+            weight: r.weight,
+            value: r.value,
+            chance_pct: r.chance_pct,
+            is_live_explosive: r.is_live_explosive,
+        })
+        .collect();
+    let sel = if items.is_empty() {
+        0
+    } else {
+        pp.selected.min(items.len() - 1)
+    };
+    PickpocketUiState {
+        target_name,
+        is_plant_mode: pp.mode == PickpocketMode::Plant,
+        sneak_skill: rpg.skill(Skill::Sneak),
+        target_perception: actor_perception(Some(esm), actor),
+        stealth: stealth_to_hud(stealth_state).unwrap_or(StealthHudState::Hidden),
+        steal_count: steal_rows.len(),
+        plant_count: plant_rows.len(),
+        items,
+        selected: sel,
+        status_line: pp.status.clone(),
     }
 }
 
@@ -3000,6 +3089,8 @@ fn build_hud_state(
     viewport_width: i32,
     show_telemetry: bool,
     sprinting: bool,
+    pipboy_light_on: bool,
+    movement: StealthMovementKind,
     look_hit: LookHit,
     hitmarker: Option<HitMarkerState>,
     damage_flash: f32,
@@ -3038,11 +3129,19 @@ fn build_hud_state(
     };
 
     let stealth = if player.walk_mode && player.crouching {
-        stealth_to_hud(compute_stealth_state(
+        stealth_to_hud(compute_stealth_state_full(
             true,
             player.foot_pos,
             player.eye_pos(),
             rpg.skill(Skill::Sneak),
+            hour,
+            scene.is_interior,
+            pipboy_light_on,
+            movement,
+            rpg.equipped_armor_weight(esm),
+            &rpg.active_noise_events,
+            &rpg.gmst,
+            Some(esm),
             &scene.actors,
             runtimes,
             &scene.collider,
@@ -3111,7 +3210,7 @@ fn build_hud_state(
         }
         LookHit::WorldItem(i) => {
             let item = &scene.world_items[i];
-            if is_item_stealing(item, scene, runtimes) {
+            if is_item_stealing_with_rpg(item, scene, runtimes, rpg) {
                 (
                     CrosshairTarget::Steal,
                     Some(format!(
@@ -3135,7 +3234,7 @@ fn build_hud_state(
             let c = &scene.containers[i];
             let unlocked = rpg.unlocked_refs.contains(&c.form_id);
             let is_locked = c.lock.map(|l| l.is_locked() && !unlocked).unwrap_or(false);
-            if !is_locked && is_container_stealing(c, scene, runtimes) {
+            if !is_locked && is_container_stealing_with_rpg(c, scene, runtimes, rpg) {
                 (
                     CrosshairTarget::Steal,
                     Some(format!("[A/E] {} {}", lang.pick("Steal", "偷窃"), c.name)),
@@ -3188,7 +3287,7 @@ fn build_hud_state(
             let furn = &scene.furniture[i];
             match furn.kind {
                 FurnitureKind::Bed => {
-                    if is_bed_owned(furn, scene, runtimes) {
+                    if is_bed_owned_with_rpg(furn, scene, runtimes, rpg) {
                         (
                             CrosshairTarget::Steal,
                             Some(
@@ -3246,16 +3345,29 @@ fn build_hud_state(
         LookHit::Actor { index, dist } => {
             let actor = &scene.actors[index];
             let rt = &runtimes[index];
+            let actor_disp = rpg.actor_display_name(actor).to_string();
             if rt.state == ActorAiState::Dead {
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[A/E] {} {}", lang.pick("Loot", "搜刮"), actor.name))
+                    match rt.ash_pile_kind {
+                        1 => Some(format!(
+                            "[A/E] {} ({})",
+                            lang.pick("Search Ash Pile", "搜索灰烬堆"),
+                            actor_disp
+                        )),
+                        2 => Some(format!(
+                            "[A/E] {} ({})",
+                            lang.pick("Search Goo Pile", "搜索黏液堆"),
+                            actor_disp
+                        )),
+                        _ => Some(format!("[A/E] {} {}", lang.pick("Loot", "搜刮"), actor_disp)),
+                    }
                 } else {
                     None
                 };
                 (CrosshairTarget::Actor, p)
             } else if rt.hostile || rt.hp < rt.max_hp {
                 enemy_bar = Some(EnemyBarState {
-                    name: actor.name.clone(),
+                    name: actor_disp,
                     hp: rt.hp,
                     max_hp: rt.max_hp,
                     hostile: rt.hostile,
@@ -3264,20 +3376,31 @@ fn build_hud_state(
             } else {
                 let is_comp = rpg.companions.is_companion(actor.form_id)
                     || rpg.player_teammates.contains(&actor.form_id);
-                let p = if dist <= ACTOR_INTERACT_REACH {
-                    if is_comp {
+                if dist <= ACTOR_INTERACT_REACH && player.crouching && !actor.is_creature && !is_comp {
+                    (
+                        CrosshairTarget::Steal,
                         Some(format!(
-                            "[A/E] {} · {}",
-                            lang.pick("Companion Wheel", "同伴轮盘"),
-                            actor.name
-                        ))
-                    } else {
-                        Some(format!("[A/E] {} {}", lang.pick("Talk to", "对话"), actor.name))
-                    }
+                            "[A] {} {}",
+                            lang.pick("Pickpocket", "扒窃"),
+                            actor_disp
+                        )),
+                    )
                 } else {
-                    Some(actor.name.clone())
-                };
-                (CrosshairTarget::Actor, p)
+                    let p = if dist <= ACTOR_INTERACT_REACH {
+                        if is_comp {
+                            Some(format!(
+                                "[A/E] {} · {}",
+                                lang.pick("Companion Wheel", "同伴轮盘"),
+                                actor_disp
+                            ))
+                        } else {
+                            Some(format!("[A/E] {} {}", lang.pick("Talk to", "对话"), actor_disp))
+                        }
+                    } else {
+                        Some(actor_disp)
+                    };
+                    (CrosshairTarget::Actor, p)
+                }
             }
         }
         LookHit::None => {
@@ -3343,6 +3466,16 @@ fn build_hud_state(
             radio_track,
         )),
         AppOverlay::Loot(loot) => UiOverlay::Loot(build_loot_ui(esm, scene, runtimes, rpg, loot, lang)),
+        AppOverlay::Pickpocket(pp) => UiOverlay::Pickpocket(build_pickpocket_ui(
+            esm,
+            scene,
+            player,
+            runtimes,
+            rpg,
+            hour,
+            pipboy_light_on,
+            pp,
+        )),
         AppOverlay::SleepWait(sw) => {
             UiOverlay::SleepWait(build_sleep_wait_ui(sw, &scene.display_name, lang))
         }
@@ -5095,6 +5228,19 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Route A Phase 4 Mojave World & Companions E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_stage1 {
+        if let Err(e) = engine_stage1_test::run_test_engine_stage1(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Generic Engine Stage 1 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7740,6 +7886,120 @@ fn main() {
                 shot_hide_telemetry = true;
                 AppOverlay::SleepWait(sw)
             }
+            Some("pickpocket") => {
+                // Authentic Fallout Pickpocket Overlay framing a living non-hostile Goodsprings NPC!
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.skill_points_spent[Skill::Sneak.index()] = 45;
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                // Ensure player carries a live Dynamite so Plant tab shows authentic reverse-pickpocket option
+                if let Some(dyn_w) = esm.find_weapon_by_edid("WeapDynamite") {
+                    if rpg.item_count(dyn_w.form_id) == 0 {
+                        rpg.add_item(&esm, dyn_w.form_id, 2);
+                    }
+                }
+                let npc_idx = scene
+                    .actors
+                    .iter()
+                    .zip(runtimes.iter())
+                    .enumerate()
+                    .find(|(_, (a, rt))| !a.is_creature && rt.is_alive_active() && !rt.hostile)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if let Some(actor) = scene.actors.get(npc_idx) {
+                    let _ = ensure_npc_pickpocket_inventory(&esm, &mut rpg, actor);
+                    if args.cam_override.is_none() {
+                        if let Some(mut p) =
+                            find_clean_actor_spawn(scene, runtimes, npc_idx, 108.0, false)
+                        {
+                            p.crouching = true;
+                            let rt = &runtimes[npc_idx];
+                            let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(20.0);
+                            let aim_pt = Vec3::new(
+                                (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+                                (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+                                rt.world_aabb.min.z + h * 0.68,
+                            );
+                            let dir = aim_pt.sub(p.eye_pos()).normalize_or_z();
+                            p.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                            p.pitch_deg = dir.z.clamp(-0.6, 0.6).asin().to_degrees();
+                            *player = p;
+                        } else {
+                            player.crouching = true;
+                        }
+                        camera = camera_from_player(player, scene, 62.0);
+                    } else {
+                        player.crouching = true;
+                    }
+                    shot_hide_telemetry = true;
+                    AppOverlay::Pickpocket(PickpocketOverlayState {
+                        actor_idx: npc_idx,
+                        mode: PickpocketMode::Steal,
+                        selected: 0,
+                        status: String::new(),
+                    })
+                } else {
+                    shot_hide_telemetry = true;
+                    AppOverlay::None
+                }
+            }
+            Some("stealth-detected") => {
+                // Live Sneak `[已被发现]` / `[DETECTED]` + crimson `[A] 扒窃` crosshair prompt on Goodsprings NPC!
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let npc_idx = scene
+                    .actors
+                    .iter()
+                    .zip(runtimes.iter())
+                    .enumerate()
+                    .find(|(_, (a, rt))| !a.is_creature && rt.is_alive_active() && !rt.hostile)
+                    .map(|(i, _)| i);
+                if let Some(aidx) = npc_idx {
+                    if args.cam_override.is_none() {
+                        if let Some(mut p) =
+                            find_clean_actor_spawn(scene, runtimes, aidx, 108.0, false)
+                        {
+                            p.crouching = true;
+                            let rt = &runtimes[aidx];
+                            let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(20.0);
+                            let aim_pt = Vec3::new(
+                                (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+                                (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+                                rt.world_aabb.min.z + h * 0.72,
+                            );
+                            let dir = aim_pt.sub(p.eye_pos()).normalize_or_z();
+                            p.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                            p.pitch_deg = dir.z.clamp(-0.6, 0.6).asin().to_degrees();
+                            *player = p;
+                        } else {
+                            player.crouching = true;
+                        }
+                        camera = camera_from_player(player, scene, 64.0);
+                    } else {
+                        player.crouching = true;
+                    }
+                    let dist = runtimes[aidx].pos.sub(player.foot_pos).length();
+                    look_hit = LookHit::Actor { index: aidx, dist };
+                }
+                hour = 13.0;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
             _ => AppOverlay::None,
         };
         let shot_hint = if matches!(overlay, AppOverlay::None)
@@ -7766,6 +8026,8 @@ fn main() {
                 args.width,
                 !shot_hide_telemetry,
                 false,
+                false,
+                StealthMovementKind::Still,
                 look_hit,
                 shot_hitmarker,
                 0.0,
@@ -8194,10 +8456,14 @@ fn main() {
     let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
     let mut live_impacts: Vec<(Vec3, Vec3, ImpactKind, f32, f32)> = Vec::new();
     let mut active_dynamites: Vec<ActiveDynamite> = Vec::new();
+    let mut placed_explosives: Vec<PlacedExplosive> = Vec::new();
     let mut active_projectiles: Vec<ActiveProjectile> = Vec::new();
     let mut weather_engine = WeatherEngine::from_esm(&esm);
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
+    let mut last_script_autosave = -60.0f64;
+    let mut pipboy_light_on = false;
+    let mut last_frame_movement = StealthMovementKind::Still;
     let mut prev_r2_pressed = false;
     let mut prev_l2_pressed = false;
     let mut mouse_rmb_held = false;
@@ -8328,7 +8594,11 @@ fn main() {
                             SCANCODE_V if !repeat && in_vats => nav_back = true,
                             SCANCODE_ESCAPE | SCANCODE_BACKSPACE if !repeat => nav_back = true,
                             SCANCODE_TAB | SCANCODE_P if !repeat && !in_pause && !in_frontend_modal => {
-                                toggle_pipboy = true
+                                if matches!(overlay, AppOverlay::Pickpocket(_)) {
+                                    nav_tab_next = true;
+                                } else {
+                                    toggle_pipboy = true;
+                                }
                             }
                             SCANCODE_R if !repeat => nav_take_all = true,
                             SCANCODE_Y if !repeat => nav_center_map = true,
@@ -8358,6 +8628,19 @@ fn main() {
                             SCANCODE_J => open_quests_tab = true,
                             SCANCODE_M => open_map_tab = true,
                             SCANCODE_T => open_wait_menu = true,
+                            SCANCODE_L => {
+                                pipboy_light_on = !pipboy_light_on;
+                                toast_msg = Some((
+                                    if pipboy_light_on {
+                                        lang.pick("Pip-Boy Light ON", "哔哔小子照明：开启")
+                                            .to_string()
+                                    } else {
+                                        lang.pick("Pip-Boy Light OFF", "哔哔小子照明：关闭")
+                                            .to_string()
+                                    },
+                                    now + 1.8,
+                                ));
+                            }
                             SCANCODE_F1 if args.cheats => toggle_cheats = true,
                             SCANCODE_F2 => {
                                 show_compact_hint = !show_compact_hint;
@@ -9046,6 +9329,7 @@ fn main() {
                 | AppOverlay::Craft(_)
                 | AppOverlay::PipBoy(_)
                 | AppOverlay::Loot(_)
+                | AppOverlay::Pickpocket(_)
                 | AppOverlay::Barter { .. }
                 | AppOverlay::CharGen(_)
                 | AppOverlay::LevelUp(_)
@@ -10607,7 +10891,7 @@ fn main() {
                         if nav_take_all {
                             let is_steal_cont = match loot.source {
                                 LootSource::Container(idx) => {
-                                    is_container_stealing(&scene.containers[idx], scene, runtimes)
+                                    is_container_stealing_with_rpg(&scene.containers[idx], scene, runtimes, &rpg)
                                 }
                                 LootSource::Actor(_) => false,
                             };
@@ -10693,7 +10977,7 @@ fn main() {
                         } else if nav_accept {
                             let is_steal_cont = match loot.source {
                                 LootSource::Container(idx) => {
-                                    is_container_stealing(&scene.containers[idx], scene, runtimes)
+                                    is_container_stealing_with_rpg(&scene.containers[idx], scene, runtimes, &rpg)
                                 }
                                 LootSource::Actor(_) => false,
                             };
@@ -10776,6 +11060,193 @@ fn main() {
                             }
                         }
                     } else if nav_accept || nav_take_all {
+                        close_overlay = true;
+                    }
+                }
+            }
+            AppOverlay::Pickpocket(pp) => {
+                if nav_back || pp.actor_idx >= scene.actors.len() {
+                    close_overlay = true;
+                } else {
+                    if nav_left || nav_right || nav_tab_prev || nav_tab_next {
+                        pp.mode = pp.mode.toggle();
+                        pp.selected = 0;
+                        pp.status.clear();
+                    }
+                    let stealth_now = compute_stealth_state_full(
+                        true,
+                        player.foot_pos,
+                        player.eye_pos(),
+                        rpg.skill(Skill::Sneak),
+                        hour,
+                        scene.is_interior,
+                        pipboy_light_on,
+                        StealthMovementKind::Still,
+                        rpg.equipped_armor_weight(&esm),
+                        &rpg.active_noise_events,
+                        &rpg.gmst,
+                        Some(&esm),
+                        &scene.actors,
+                        runtimes,
+                        &scene.collider,
+                    );
+                    let rows = build_pickpocket_rows(
+                        &esm,
+                        &mut rpg,
+                        &scene.actors[pp.actor_idx],
+                        pp.mode,
+                        stealth_now,
+                    );
+                    let list_len = rows.len();
+                    if list_len > 0 {
+                        if pp.selected >= list_len {
+                            pp.selected = list_len - 1;
+                        }
+                        if nav_up {
+                            pp.selected = if pp.selected == 0 {
+                                list_len - 1
+                            } else {
+                                pp.selected - 1
+                            };
+                        }
+                        if nav_down {
+                            pp.selected = (pp.selected + 1) % list_len;
+                        }
+                        if nav_accept {
+                            let outcome = match pp.mode {
+                                PickpocketMode::Steal => attempt_pickpocket_steal(
+                                    pp.actor_idx,
+                                    pp.selected,
+                                    stealth_now,
+                                    player.foot_pos,
+                                    &esm,
+                                    scene,
+                                    runtimes,
+                                    &mut rpg,
+                                    None,
+                                ),
+                                PickpocketMode::Plant => attempt_pickpocket_plant(
+                                    pp.actor_idx,
+                                    pp.selected,
+                                    stealth_now,
+                                    player.foot_pos,
+                                    &esm,
+                                    scene,
+                                    runtimes,
+                                    &mut rpg,
+                                    None,
+                                ),
+                            };
+                            match outcome {
+                                PickpocketOutcome::SuccessSteal {
+                                    item_id,
+                                    item_name,
+                                    count,
+                                    xp_awarded,
+                                    level_up_toast,
+                                } => {
+                                    let _ = director.on_item_add(
+                                        item_id,
+                                        PLAYER_REF_ID,
+                                        scene,
+                                        &esm,
+                                        &mut rpg,
+                                        radiant,
+                                        runtimes,
+                                        player.foot_pos,
+                                        hour,
+                                    );
+                                    if let Some(sfx) = pickup_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                    }
+                                    pp.status = if lang.is_zh() {
+                                        format!("已窃取 {item_name} x{count} (+{xp_awarded} XP)")
+                                    } else {
+                                        format!("Stolen {item_name} x{count} (+{xp_awarded} XP)")
+                                    };
+                                    if let Some(lu) = level_up_toast {
+                                        if let Some(sfx) = levelup_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.85);
+                                        }
+                                        toast_msg = Some((lu, now + 3.2));
+                                    }
+                                }
+                                PickpocketOutcome::SuccessPlant {
+                                    item_name,
+                                    planted_live_explosive,
+                                    ..
+                                } => {
+                                    if let Some(sfx) = pickup_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.50);
+                                    }
+                                    if let Some(expl) = planted_live_explosive {
+                                        placed_explosives.push(expl);
+                                        let msg = lang
+                                            .pick(
+                                                "Live Explosive Planted! (3s fuse)",
+                                                "已植入引信炸药！（3秒后引爆）",
+                                            )
+                                            .to_string();
+                                        pp.status = msg.clone();
+                                        toast_msg = Some((msg, now + 2.8));
+                                        close_overlay = true;
+                                    } else {
+                                        pp.status = if lang.is_zh() {
+                                            format!("已悄悄塞入 {item_name}")
+                                        } else {
+                                            format!("Planted {item_name}")
+                                        };
+                                    }
+                                }
+                                PickpocketOutcome::Caught {
+                                    target_idx,
+                                    target_name,
+                                    turned_hostile,
+                                    rep_banner,
+                                    bark_en,
+                                    bark_zh,
+                                } => {
+                                    reputation_banner = Some((rep_banner, now + 4.8));
+                                    let bark = if lang.is_zh() { bark_zh } else { bark_en };
+                                    ambient_subtitle =
+                                        Some((target_name.clone(), bark.to_string(), now + 3.8));
+                                    bark_speaker = Some((target_idx, now + 3.6));
+                                    let msg = if turned_hostile {
+                                        if lang.is_zh() {
+                                            format!("扒窃败露！{target_name} 发动了攻击！")
+                                        } else {
+                                            format!("Caught pickpocketing! {target_name} turned hostile!")
+                                        }
+                                    } else if lang.is_zh() {
+                                        format!("扒窃被 {target_name} 当场发现！")
+                                    } else {
+                                        format!("Caught pickpocketing by {target_name}!")
+                                    };
+                                    toast_msg = Some((msg, now + 3.2));
+                                    close_overlay = true;
+                                }
+                                PickpocketOutcome::BlockedAlreadyCaught { target_name } => {
+                                    toast_msg = Some((
+                                        if lang.is_zh() {
+                                            format!("{target_name} 已经抓到过你扒窃。")
+                                        } else {
+                                            format!("{target_name} already caught you pickpocketing.")
+                                        },
+                                        now + 2.6,
+                                    ));
+                                    close_overlay = true;
+                                }
+                                PickpocketOutcome::BlockedQuestItem { item_name } => {
+                                    pp.status = if lang.is_zh() {
+                                        format!("{item_name} 为任务物品，无法操作")
+                                    } else {
+                                        format!("{item_name} is a quest item")
+                                    };
+                                }
+                                PickpocketOutcome::NothingToTransfer => {}
+                            }
+                        }
+                    } else if nav_accept {
                         close_overlay = true;
                     }
                 }
@@ -12488,6 +12959,7 @@ fn main() {
                     live_tracers.clear();
                     live_impacts.clear();
                     active_dynamites.clear();
+                    placed_explosives.clear();
                     active_projectiles.clear();
                     active_explosions.clear();
                     scene_fade_timer = 0.35;
@@ -12598,6 +13070,7 @@ fn main() {
                     live_tracers.clear();
                     live_impacts.clear();
                     active_dynamites.clear();
+                    placed_explosives.clear();
                     active_projectiles.clear();
                     active_explosions.clear();
                     scene_fade_timer = 0.35;
@@ -12919,16 +13392,26 @@ fn main() {
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.85);
 
-                        let stealth_now = compute_stealth_state(
+                        let stealth_now = compute_stealth_state_full(
                             player.walk_mode && player.crouching,
                             player.foot_pos,
                             player.eye_pos(),
                             rpg.skill(Skill::Sneak),
+                            hour,
+                            scene.is_interior,
+                            pipboy_light_on,
+                            last_frame_movement,
+                            rpg.equipped_armor_weight(&esm),
+                            &rpg.active_noise_events,
+                            &rpg.gmst,
+                            Some(&esm),
                             &scene.actors,
                             runtimes,
                             &scene.collider,
                         );
                         let sneak_crit = stealth_now == StealthState::Hidden;
+                        let shot_noise = if is_melee { 22.0 } else { 82.0 };
+                        rpg.push_noise_event(player.foot_pos, PLAYER_REF_ID, shot_noise, 3.0);
                         let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
                         let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
                         // Route A Phase 3: Launch real simulated `PROJ` for non-hitscan/energy/explosive weapons!
@@ -13373,6 +13856,7 @@ fn main() {
                                         live_tracers.clear();
                                         live_impacts.clear();
                                         active_dynamites.clear();
+                                        placed_explosives.clear();
                     active_projectiles.clear();
                                         active_explosions.clear();
                                         scene_fade_timer = 0.35;
@@ -13480,7 +13964,7 @@ fn main() {
                         let item = &scene.world_items[idx];
                         let item_base_id = item.base_id;
                         let item_name = item.name.clone();
-                        let is_steal = is_item_stealing(item, scene, runtimes);
+                        let is_steal = is_item_stealing_with_rpg(item, scene, runtimes, &rpg);
                         rpg.add_item(&esm, item_base_id, 1);
                         rpg.picked_up_refs.insert(item.form_id);
                         let _ = director.on_item_add(
@@ -13813,7 +14297,7 @@ fn main() {
                                 ));
                             }
                             FurnitureKind::Bed => {
-                                if is_bed_owned(furn, scene, runtimes) {
+                                if is_bed_owned_with_rpg(furn, scene, runtimes, &rpg) {
                                     toast_msg = Some((
                                         lang.pick(
                                             "You cannot sleep in an owned bed.",
@@ -13892,6 +14376,30 @@ fn main() {
                                     selected_slot: 0,
                                     status: String::new(),
                                 });
+                            } else if player.crouching && !actor.is_creature {
+                                let disp = rpg.actor_display_name(actor).to_string();
+                                if rpg.pickpocket_caught_refs.contains(&actor.form_id) {
+                                    toast_msg = Some((
+                                        if lang.is_zh() {
+                                            format!("{disp} 已经抓到过你扒窃，无法再次下手。")
+                                        } else {
+                                            format!("{disp} has already caught you pickpocketing.")
+                                        },
+                                        now + 2.6,
+                                    ));
+                                } else {
+                                    let _ = ensure_npc_pickpocket_inventory(&esm, &mut rpg, actor);
+                                    saved_capture_before_modal = mouse_captured;
+                                    mouse_captured = false;
+                                    window.set_relative_mouse(false);
+                                    hint_dismissed_by_action = true;
+                                    overlay = AppOverlay::Pickpocket(PickpocketOverlayState {
+                                        actor_idx: index,
+                                        mode: PickpocketMode::Steal,
+                                        selected: 0,
+                                        status: String::new(),
+                                    });
+                                }
                             } else {
                                 let (sess, greet_rep) = DialogueSession::start_interactive(
                                     &esm,
@@ -14021,6 +14529,16 @@ fn main() {
                 rpg.spend_ap(dt * 11.0);
             }
             last_frame_sprinting = sprinting_active && player.walk_mode;
+            let moving_input = fwd_in.abs() > 0.05 || strafe_in.abs() > 0.05;
+            last_frame_movement = if !moving_input || wakeup_active || player.is_seated {
+                StealthMovementKind::Still
+            } else if last_frame_sprinting {
+                StealthMovementKind::Sprint
+            } else if player.crouching {
+                StealthMovementKind::SneakWalk
+            } else {
+                StealthMovementKind::Run
+            };
 
             // Route A Phase 3: Step timed ActiveEffects & Dynamic WeatherEngine (`WTHR`/`CLMT`)
             rpg.step_active_effects(dt, &esm);
@@ -14352,6 +14870,92 @@ fn main() {
                     toast_msg = Some((msg, now + 2.8));
                 }
             }
+            if let Some(force_snk) = dir_out.player_force_sneak {
+                player.crouching = force_snk;
+            }
+            if dir_out.request_autosave && now - last_script_autosave >= 15.0 {
+                last_script_autosave = now;
+                trigger_autosave = true;
+            }
+            if let Some(rcmd) = dir_out.pipboy_radio_cmd {
+                match rcmd {
+                    PipBoyRadioCommand::Tune { .. } => {
+                        radio_station = if !mojave_radio_tracks.is_empty() {
+                            RadioStation::MojaveRadio
+                        } else if ambient_music_path.is_some() {
+                            RadioStation::Ambient
+                        } else {
+                            RadioStation::Off
+                        };
+                    }
+                    PipBoyRadioCommand::Off => {
+                        radio_station = RadioStation::Off;
+                    }
+                }
+                apply_radio_station(
+                    radio_station,
+                    ambient_music_path.as_deref(),
+                    &mojave_radio_tracks,
+                    &mut audio,
+                );
+            }
+            for wf in dir_out.weapon_fires {
+                let shooter_pos = if wf.shooter_ref_id == PLAYER_REF_ID {
+                    player.eye_pos()
+                } else {
+                    scene
+                        .actors
+                        .iter()
+                        .zip(runtimes.iter())
+                        .find(|(a, _)| a.form_id == wf.shooter_ref_id)
+                        .map(|(a, rt)| {
+                            Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (a.local_height * 0.76).max(60.0))
+                        })
+                        .unwrap_or(player.eye_pos())
+                };
+                let target_pos = wf
+                    .target_ref_id
+                    .and_then(|tid| {
+                        if tid == PLAYER_REF_ID {
+                            Some(player.eye_pos())
+                        } else {
+                            scene
+                                .actors
+                                .iter()
+                                .zip(runtimes.iter())
+                                .find(|(a, _)| a.form_id == tid)
+                                .map(|(_, rt)| rt.world_aabb.center())
+                        }
+                    })
+                    .unwrap_or_else(|| shooter_pos.add(Vec3::new(0.0, 420.0, 0.0)));
+                live_tracers.push((shooter_pos, target_pos, [1.0, 0.85, 0.35], 0.14, 0.14));
+                if now - last_npc_gun_sfx > 0.12 {
+                    let sfx = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
+                    audio.play_vfs_wav(&vfs, &sfx, 0.65);
+                    last_npc_gun_sfx = now;
+                }
+            }
+            for owner_ref in dir_out.detonate_explosives {
+                for det in detonate_placed_explosives_for_owner(
+                    owner_ref,
+                    &mut placed_explosives,
+                    &esm,
+                    scene,
+                    &scene.actors,
+                    runtimes,
+                    &mut rpg,
+                ) {
+                    active_explosions.push(ExplosionEffect {
+                        pos: det.pos,
+                        max_radius: det.radius * 0.72,
+                        age: 0.0,
+                        duration: 0.65,
+                    });
+                    if let Some(sfx) = explosion_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.95);
+                    }
+                }
+            }
             if let Some(mate_ref) = dir_out.open_teammate_container {
                 if matches!(overlay, AppOverlay::None) {
                     let aidx = scene.actors.iter().position(|a| a.form_id == mate_ref);
@@ -14597,7 +15201,7 @@ fn main() {
             }
 
             // Step flying Dynamite sticks, bounce physics & AOE fireball detonations!
-            let detonations = step_dynamite_projectiles(
+            let mut detonations = step_dynamite_projectiles(
                 dt,
                 &mut active_dynamites,
                 scene,
@@ -14605,6 +15209,15 @@ fn main() {
                 runtimes,
                 &mut rpg,
             );
+            detonations.extend(step_placed_explosives(
+                dt,
+                &mut placed_explosives,
+                &esm,
+                scene,
+                &scene.actors,
+                runtimes,
+                &mut rpg,
+            ));
             for det in detonations {
                 active_explosions.push(ExplosionEffect {
                     pos: det.pos,
@@ -14660,6 +15273,7 @@ fn main() {
             reload_hold_secs = 0.0;
             reload_hold_fired = false;
             last_frame_sprinting = false;
+            last_frame_movement = StealthMovementKind::Still;
         }
 
         // Advance active tracer, impact & explosion visual decay
@@ -14836,6 +15450,8 @@ fn main() {
                     dw,
                     show_telemetry,
                     last_frame_sprinting,
+                    pipboy_light_on,
+                    last_frame_movement,
                     look_hit,
                     active_hitmarker,
                     damage_flash,
@@ -15039,6 +15655,7 @@ fn main() {
             live_tracers.clear();
             live_impacts.clear();
             active_dynamites.clear();
+            placed_explosives.clear();
             active_explosions.clear();
             renderer.clear_scene();
             active_world = None;

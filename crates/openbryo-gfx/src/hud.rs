@@ -61,6 +61,7 @@ pub struct EnemyBarState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StealthHudState {
     Hidden,
+    Detected,
     Caution,
     Danger,
 }
@@ -766,6 +767,30 @@ pub struct CraftUiState {
     pub status_line: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PickpocketRowUi {
+    pub name: String,
+    pub count: u32,
+    pub weight: f32,
+    pub value: u32,
+    pub chance_pct: u8,
+    pub is_live_explosive: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickpocketUiState {
+    pub target_name: String,
+    pub is_plant_mode: bool,
+    pub sneak_skill: u8,
+    pub target_perception: u8,
+    pub stealth: StealthHudState,
+    pub steal_count: usize,
+    pub plant_count: usize,
+    pub items: Vec<PickpocketRowUi>,
+    pub selected: usize,
+    pub status_line: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
@@ -778,6 +803,7 @@ pub enum UiOverlay {
     LevelUp(LevelUpUiState),
     PipBoy(PipBoyUiState),
     Loot(LootUiState),
+    Pickpocket(PickpocketUiState),
     Vats(VatsUiState),
     Barter(BarterUiState),
     Lockpick(LockpickUiState),
@@ -1387,6 +1413,7 @@ impl HudRenderer {
                     UiOverlay::LevelUp(lu) => draw_levelup_overlay(&mut cv, w, h, s, lang, lu),
                     UiOverlay::PipBoy(pb) => draw_pipboy_overlay(&mut cv, w, h, s, lang, pb),
                     UiOverlay::Loot(loot) => draw_loot_overlay(&mut cv, w, h, s, lang, loot),
+                    UiOverlay::Pickpocket(pp) => draw_pickpocket_overlay(&mut cv, w, h, s, lang, pp),
                     UiOverlay::Vats(vats) => draw_vats_overlay(&mut cv, w, h, s, lang, vats, telemetry_bottom),
                     UiOverlay::Barter(barter) => draw_barter_overlay(&mut cv, w, h, s, lang, barter),
                     UiOverlay::Lockpick(lp) => draw_lockpick_overlay(&mut cv, w, h, s, lang, lp),
@@ -1590,6 +1617,11 @@ fn draw_ingame_hud(
                 lang.pick("[ HIDDEN ]", "[ 隐藏 ]"),
                 COL_GREEN_TEXT,
                 COL_GREEN,
+            ),
+            StealthHudState::Detected => (
+                lang.pick("[ DETECTED ]", "[ 已被发现 ]"),
+                [255, 238, 148, 255],
+                COL_AMBER_BRIGHT,
             ),
             StealthHudState::Caution => (
                 lang.pick("[ CAUTION ]", "[ 注意 ]"),
@@ -4837,6 +4869,186 @@ fn draw_loot_overlay(
     cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(hint, s, inner_w), COL_AMBER_DIM, COL_SHADOW);
 }
 
+fn draw_pickpocket_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    pp: &PickpocketUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let row_h = cv.row_h(s);
+
+    let pw = (w - 28.0 * s).min(490.0 * s);
+    let ph = (h - 28.0 * s).min(312.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_RED);
+
+    let pad_x = 12.0 * s;
+    let inner_w = pw - pad_x * 2.0;
+
+    // Header row: Crimson Pickpocket title + right-aligned Sneak & Stealth badge
+    let (st_label, st_col) = match pp.stealth {
+        StealthHudState::Hidden => (lang.pick("[HIDDEN]", "[隐藏]"), COL_GREEN_TEXT),
+        StealthHudState::Detected => (lang.pick("[DETECTED]", "[已被发现]"), [255, 238, 148, 255]),
+        StealthHudState::Caution => (lang.pick("[CAUTION]", "[注意]"), COL_AMBER_BRIGHT),
+        StealthHudState::Danger => (lang.pick("[DANGER]", "[危险]"), COL_RED_BRIGHT),
+    };
+    let skill_badge = match lang {
+        UiLang::En => format!("SNEAK {}  {}", pp.sneak_skill, st_label),
+        UiLang::Zh => format!("潜行 {}  {}", pp.sneak_skill, st_label),
+    };
+    let badge_w = cv.measure(&skill_badge, s);
+    let title_raw = match lang {
+        UiLang::En => format!("PICKPOCKET · {}", pp.target_name),
+        UiLang::Zh => format!("扒窃 · {}", pp.target_name),
+    };
+    let title = cv.truncate(&title_raw, s, (inner_w - badge_w - 10.0 * s).max(80.0 * s));
+    cv.text_shadow(px + pad_x, py + 8.0 * s, s, &title, COL_RED_BRIGHT, COL_SHADOW);
+    cv.text_shadow(px + pw - pad_x - badge_w, py + 8.0 * s, s, &skill_badge, st_col, COL_SHADOW);
+
+    // Mode tabs: [ STEAL ] vs [ PLANT ]
+    let tab_y = py + th + 14.0 * s;
+    let tab_h = th + 6.0 * s;
+    let tab_w = ((inner_w - 8.0 * s) * 0.5).floor();
+    let steal_lbl = match lang {
+        UiLang::En => format!("STEAL ({})", pp.steal_count),
+        UiLang::Zh => format!("窃取 ({})", pp.steal_count),
+    };
+    let plant_lbl = match lang {
+        UiLang::En => format!("PLANT ({})", pp.plant_count),
+        UiLang::Zh => format!("塞入 / 反向扒窃 ({})", pp.plant_count),
+    };
+    for (ti, (lbl, active)) in [
+        (&steal_lbl, !pp.is_plant_mode),
+        (&plant_lbl, pp.is_plant_mode),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tx = px + pad_x + (ti as f32) * (tab_w + 8.0 * s);
+        let fill = if *active { COL_RED } else { [24, 14, 12, 210] };
+        let edge = if *active { COL_RED_BRIGHT } else { COL_AMBER_DIM };
+        cv.panel(tx, tab_y, tab_w, tab_h, 1.2 * s, fill, edge);
+        let t_trunc = cv.truncate(lbl, s, tab_w - 10.0 * s);
+        let tw = cv.measure(&t_trunc, s);
+        let tcol = if *active { [255, 245, 225, 255] } else { COL_AMBER };
+        cv.text_shadow(
+            (tx + (tab_w - tw) * 0.5).floor(),
+            tab_y + 3.0 * s,
+            s,
+            &t_trunc,
+            tcol,
+            COL_SHADOW,
+        );
+    }
+
+    // Column header divider
+    let col_hdr_y = tab_y + tab_h + 6.0 * s;
+    let col_left = lang.pick("ITEM", "物品");
+    let col_right = lang.pick("WT   VAL   CHANCE", "重量   价值   成功率");
+    let col_rw = cv.measure(col_right, s);
+    cv.text(px + pad_x, col_hdr_y, s, col_left, COL_AMBER_DIM);
+    cv.text(px + pw - pad_x - col_rw, col_hdr_y, s, col_right, COL_AMBER_DIM);
+
+    let list_y = col_hdr_y + th + 5.0 * s;
+    cv.rect(px + 8.0 * s, list_y - 3.0 * s, pw - 16.0 * s, (1.2 * s).max(1.0), COL_RED);
+
+    let has_status = !pp.status_line.is_empty();
+    let footer_y = py + ph - th - 8.0 * s;
+    let status_y = if has_status {
+        footer_y - th - 6.0 * s
+    } else {
+        footer_y
+    };
+    cv.rect(px + 8.0 * s, status_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    let list_h = (status_y - list_y - 6.0 * s).max(32.0 * s);
+    let max_rows = ((list_h / row_h).floor() as usize).clamp(3, 10);
+
+    if pp.items.is_empty() {
+        let empty = if pp.is_plant_mode {
+            lang.pick("(No plantable items)", "(没有可塞入的物品)")
+        } else {
+            lang.pick("(Pockets Empty)", "(口袋空空如也)")
+        };
+        cv.text_shadow(px + pad_x, list_y + 8.0 * s, s, empty, COL_AMBER_DIM, COL_SHADOW);
+    } else {
+        let scroll = if pp.selected >= max_rows {
+            pp.selected + 1 - max_rows
+        } else {
+            0
+        };
+        for (vi, idx) in (scroll..(scroll + max_rows).min(pp.items.len())).enumerate() {
+            let it = &pp.items[idx];
+            let ry = list_y + (vi as f32) * row_h;
+            let is_sel = idx == pp.selected;
+            let qty = if it.count > 1 {
+                format!(" x{}", it.count)
+            } else {
+                String::new()
+            };
+            let expl_tag = if it.is_live_explosive {
+                lang.pick(" [LIVE!]", " [引信!]")
+            } else {
+                ""
+            };
+            let chance_str = format!("{:>3}%", it.chance_pct);
+            let meta_str = format!("{:>4.1}  {:>4}  ", it.weight, it.value);
+            let chance_w = cv.measure(&chance_str, s);
+            let meta_w = cv.measure(&meta_str, s);
+            let right_total = meta_w + chance_w;
+            let left_raw = format!("{}{}{}", it.name, qty, expl_tag);
+            let left = cv.truncate(&left_raw, s, (inner_w - right_total - 10.0 * s).max(40.0 * s));
+
+            let chance_col = if it.chance_pct >= 60 {
+                COL_GREEN_TEXT
+            } else if it.chance_pct >= 35 {
+                COL_AMBER_BRIGHT
+            } else {
+                COL_RED_BRIGHT
+            };
+
+            if is_sel {
+                cv.rect(px + 8.0 * s, ry - 1.0 * s, pw - 16.0 * s, row_h - 1.0 * s, COL_RED);
+                cv.text(px + pad_x, ry + 1.5 * s, s, &left, [255, 248, 232, 255]);
+                cv.text(px + pw - pad_x - right_total, ry + 1.5 * s, s, &meta_str, [255, 224, 175, 255]);
+                cv.text(px + pw - pad_x - chance_w, ry + 1.5 * s, s, &chance_str, [255, 255, 255, 255]);
+            } else {
+                let name_col = if it.is_live_explosive {
+                    COL_RED_BRIGHT
+                } else {
+                    COL_AMBER_BRIGHT
+                };
+                cv.text_shadow(px + pad_x, ry + 1.5 * s, s, &left, name_col, COL_SHADOW);
+                cv.text_shadow(px + pw - pad_x - right_total, ry + 1.5 * s, s, &meta_str, COL_AMBER, COL_SHADOW);
+                cv.text_shadow(px + pw - pad_x - chance_w, ry + 1.5 * s, s, &chance_str, chance_col, COL_SHADOW);
+            }
+        }
+    }
+
+    if has_status {
+        let st_trunc = cv.truncate(&pp.status_line, s, inner_w);
+        cv.text_shadow(px + pad_x, status_y, s, &st_trunc, COL_AMBER_BRIGHT, COL_SHADOW);
+    }
+
+    let hint = if pp.is_plant_mode {
+        lang.pick(
+            "[A/E] Plant Item   [L1/R1/Tab] Steal Mode   [B/Esc] Close",
+            "[A/E] 塞入物品   [L1/R1/Tab] 切换窃取   [B/Esc] 关闭",
+        )
+    } else {
+        lang.pick(
+            "[A/E] Steal Item   [L1/R1/Tab] Plant Mode   [B/Esc] Close",
+            "[A/E] 窃取物品   [L1/R1/Tab] 切换塞入   [B/Esc] 关闭",
+        )
+    };
+    cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(hint, s, inner_w), COL_AMBER_DIM, COL_SHADOW);
+}
+
 fn draw_vats_overlay(
     cv: &mut HudCanvas<'_>,
     w: f32,
@@ -7470,5 +7682,59 @@ mod tests {
         };
         draw_companion_transfer_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &xfer);
         assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+    }
+
+    #[test]
+    fn stage1_pickpocket_and_stealth_detected_hud_render_cleanly() {
+        let mut font = FontAtlas::bitmap_only();
+        let mut cv = HudCanvas::new(&mut font);
+        let state = HudState {
+            lang: UiLang::Zh,
+            stealth: Some(StealthHudState::Detected),
+            target: CrosshairTarget::Steal,
+            prompt: Some("[A] 扒窃 切特".into()),
+            ..HudState::default()
+        };
+        draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &state, 20.0);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let pp = PickpocketUiState {
+            target_name: "切特".into(),
+            is_plant_mode: false,
+            sneak_skill: 65,
+            target_perception: 5,
+            stealth: StealthHudState::Hidden,
+            steal_count: 2,
+            plant_count: 1,
+            items: vec![
+                PickpocketRowUi {
+                    name: "瓶盖".into(),
+                    count: 35,
+                    weight: 0.0,
+                    value: 1,
+                    chance_pct: 82,
+                    is_live_explosive: false,
+                },
+                PickpocketRowUi {
+                    name: "炸药".into(),
+                    count: 1,
+                    weight: 0.5,
+                    value: 30,
+                    chance_pct: 74,
+                    is_live_explosive: true,
+                },
+            ],
+            selected: 0,
+            status_line: "已窃取 治疗针 (+10 XP)".into(),
+        };
+        let mut cv_zh = HudCanvas::new(&mut font);
+        draw_pickpocket_overlay(&mut cv_zh, 640.0, 480.0, 1.0, UiLang::Zh, &pp);
+        assert!(!cv_zh.verts.is_empty() && cv_zh.verts.len() % 3 == 0);
+
+        let mut pp_plant = pp.clone();
+        pp_plant.is_plant_mode = true;
+        let mut cv_en = HudCanvas::new(&mut font);
+        draw_pickpocket_overlay(&mut cv_en, 640.0, 480.0, 1.0, UiLang::En, &pp_plant);
+        assert!(!cv_en.verts.is_empty() && cv_en.verts.len() % 3 == 0);
     }
 }

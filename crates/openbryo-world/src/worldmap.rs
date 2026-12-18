@@ -234,11 +234,13 @@ impl WorldMapData {
         // Resolve active tracked quest `QSTA` exterior position (if any) to pulse the matching landmark!
         let quest_target_pos = resolve_tracked_quest_exterior_xy(esm, rpg);
 
-        let show_all_flag = *rpg
-            .script_locals
-            .get(&(crate::script::PLAYER_REF_ID, 0xFF29))
-            .unwrap_or(&0.0)
-            > 0.5;
+        let show_all_flag = rpg.map_all_visible
+            || rpg.map_all_reachable
+            || *rpg
+                .script_locals
+                .get(&(crate::script::PLAYER_REF_ID, 0xFF29))
+                .unwrap_or(&0.0)
+                > 0.5;
 
         let mut markers = Vec::with_capacity(all_world_markers.len());
         let mut discovered_count = 0usize;
@@ -253,7 +255,8 @@ impl WorldMapData {
 
             let legacy_disc = rpg.discovered_locations.contains(&display_name)
                 || (!m.edid.is_empty() && rpg.discovered_locations.contains(&m.edid));
-            let discovered = rpg.discovered_map_markers.contains(&m.form_id)
+            let discovered = rpg.map_all_reachable
+                || rpg.discovered_map_markers.contains(&m.form_id)
                 || (m.is_initially_visible() && m.can_initially_travel())
                 || legacy_disc;
             let visible = discovered
@@ -478,7 +481,8 @@ pub fn validate_fast_travel(
     let marker = esm
         .find_map_marker_by_id(marker_id)
         .ok_or(FastTravelBlockReason::MarkerNotFound)?;
-    let discovered = rpg.discovered_map_markers.contains(&marker.form_id)
+    let discovered = rpg.map_all_reachable
+        || rpg.discovered_map_markers.contains(&marker.form_id)
         || (marker.is_initially_visible() && marker.can_initially_travel());
     if !discovered {
         return Err(FastTravelBlockReason::Undiscovered);

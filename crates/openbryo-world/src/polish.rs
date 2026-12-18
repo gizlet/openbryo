@@ -9,14 +9,18 @@
 use openbryo_formats::esm::{EsmIndex, FurnitureKind};
 use openbryo_formats::math::Vec3;
 
-use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID};
+use crate::actors::{ActorInstance, FactionGroup};
+use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID, REPU_POWDER_GANGERS_ID};
+use crate::gameplay::PlacedExplosive;
+use crate::layer3::GmstRules;
 use crate::physics::{PlayerController, PLAYER_STAND_EYE};
 use crate::radiant::{actor_facing_yaw_rad, RadiantAiState};
 use crate::rpg::{
-    compute_stealth_state, ActorAiState, ActorRuntime, RpgState, Skill, StealthState,
+    actor_perception, compute_stealth_state, ActorAiState, ActorRuntime, InventoryItem, RpgState,
+    Skill, StealthState,
 };
 use crate::scene::{ActivatorInstance, ContainerInstance, FurnitureInstance, Scene, WorldItemInstance};
-use crate::script::PLAYER_REF_ID;
+use crate::script::{CAPS_FORM_ID, PLAYER_REF_ID};
 
 pub const PLAYER_BASE_ID: u32 = 0x0000_0007;
 pub const WITNESS_ALERT_RADIUS: f32 = 550.0;
@@ -539,8 +543,52 @@ pub fn is_theft_for_owner(
     true
 }
 
+/// Resolve effective ownership for a world ref considering runtime `SetOwnership`,
+/// `ClearOwnership`, `SetCellOwnership`, and `SetCellPublicFlag` overrides in `rpg`.
+pub fn resolve_effective_owner(
+    ref_id: u32,
+    static_owner_id: Option<u32>,
+    scene: &Scene,
+    rpg: &RpgState,
+) -> Option<u32> {
+    if let Some(&override_opt) = rpg.ref_ownership_overrides.get(&ref_id) {
+        return override_opt;
+    }
+    if let Some(cid) = scene.cell_form_id {
+        if let Some(&is_public) = rpg.cell_public_overrides.get(&cid) {
+            if is_public && static_owner_id.is_none() {
+                return None;
+            }
+        }
+        if let Some(&cell_ov) = rpg.cell_ownership_overrides.get(&cid) {
+            return cell_ov;
+        }
+        if let Some(&is_public) = rpg.cell_public_overrides.get(&cid) {
+            if is_public {
+                return None;
+            }
+        }
+    }
+    static_owner_id.or(scene.cell_owner_id)
+}
+
 pub fn is_item_stealing(item: &WorldItemInstance, scene: &Scene, runtimes: &[ActorRuntime]) -> bool {
     is_theft_for_owner(item.owner_id, scene, runtimes, true)
+}
+
+pub fn is_item_stealing_with_rpg(
+    item: &WorldItemInstance,
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    rpg: &RpgState,
+) -> bool {
+    let eff_owner = resolve_effective_owner(item.form_id, item.owner_id, scene, rpg);
+    let allow_clinic_free = !rpg.ref_ownership_overrides.contains_key(&item.form_id)
+        && scene
+            .cell_form_id
+            .map(|cid| !rpg.cell_ownership_overrides.contains_key(&cid))
+            .unwrap_or(true);
+    is_theft_for_owner(eff_owner, scene, runtimes, allow_clinic_free)
 }
 
 pub fn is_container_stealing(
@@ -549,6 +597,21 @@ pub fn is_container_stealing(
     runtimes: &[ActorRuntime],
 ) -> bool {
     is_theft_for_owner(cont.owner_id, scene, runtimes, true)
+}
+
+pub fn is_container_stealing_with_rpg(
+    cont: &ContainerInstance,
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    rpg: &RpgState,
+) -> bool {
+    let eff_owner = resolve_effective_owner(cont.form_id, cont.owner_id, scene, rpg);
+    let allow_clinic_free = !rpg.ref_ownership_overrides.contains_key(&cont.form_id)
+        && scene
+            .cell_form_id
+            .map(|cid| !rpg.cell_ownership_overrides.contains_key(&cid))
+            .unwrap_or(true);
+    is_theft_for_owner(eff_owner, scene, runtimes, allow_clinic_free)
 }
 
 pub fn is_bed_owned(
@@ -560,6 +623,19 @@ pub fn is_bed_owned(
         return false;
     }
     is_theft_for_owner(furn.owner_id, scene, runtimes, false)
+}
+
+pub fn is_bed_owned_with_rpg(
+    furn: &FurnitureInstance,
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    rpg: &RpgState,
+) -> bool {
+    if !furn.kind.is_bed() {
+        return false;
+    }
+    let eff_owner = resolve_effective_owner(furn.form_id, furn.owner_id, scene, rpg);
+    is_theft_for_owner(eff_owner, scene, runtimes, false)
 }
 
 #[derive(Clone, Debug)]
@@ -825,6 +901,484 @@ pub fn step_speaking_motion(
         head_pitch_rad: nod_wave * 6.5_f32.to_radians() * *level,
         head_yaw_rad: yaw_wave * 4.2_f32.to_radians() * *level,
         spine_pitch_rad: spine_wave * 2.5_f32.to_radians() * *level,
+    }
+}
+
+// ============================================================================
+// 7. Generic Bethesda Pickpocket System (Steal + Reverse-Pickpocket Plant)
+// ============================================================================
+
+/// Active tab inside the Pickpocket overlay (`Steal` from NPC vs `Plant` into NPC).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PickpocketMode {
+    #[default]
+    Steal,
+    Plant,
+}
+
+impl PickpocketMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Steal => Self::Plant,
+            Self::Plant => Self::Steal,
+        }
+    }
+}
+
+/// One candidate item row shown in the Pickpocket overlay (`Steal` or `Plant`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickpocketItemRow {
+    pub form_id: u32,
+    pub name: String,
+    pub count: u32,
+    pub weight: f32,
+    pub value: u32,
+    pub chance_pct: u8,
+    pub is_live_explosive: bool,
+}
+
+/// Result of attempting to Steal or Reverse-Pickpocket (Plant) an item on a living NPC.
+#[derive(Clone, Debug)]
+pub enum PickpocketOutcome {
+    SuccessSteal {
+        item_id: u32,
+        item_name: String,
+        count: u32,
+        xp_awarded: u32,
+        level_up_toast: Option<String>,
+    },
+    SuccessPlant {
+        item_id: u32,
+        item_name: String,
+        count: u32,
+        planted_live_explosive: Option<PlacedExplosive>,
+    },
+    Caught {
+        target_idx: usize,
+        target_name: String,
+        turned_hostile: bool,
+        rep_banner: ReputationBannerEvent,
+        bark_en: &'static str,
+        bark_zh: &'static str,
+    },
+    BlockedAlreadyCaught {
+        target_name: String,
+    },
+    BlockedQuestItem {
+        item_name: String,
+    },
+    NothingToTransfer,
+}
+
+/// Returns `true` when `form_id` is a live explosive weapon (Dynamite, Grenade, Mine, C-4, Powder Charge)
+/// eligible for iconic Fallout reverse-pickpocket detonation!
+pub fn is_live_explosive_item(esm: &EsmIndex, form_id: u32) -> bool {
+    if let Some(weap) = esm.weapons.get(&form_id) {
+        if weap.is_explosive() {
+            return true;
+        }
+        let low = weap.edid.to_ascii_lowercase();
+        if low.contains("dynamite")
+            || low.contains("grenade")
+            || low.contains("mine")
+            || low.contains("c4")
+            || low.contains("powdercharge")
+            || low.contains("timebomb")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministically seed & return a living NPC's persistent pocket inventory from real ESM
+/// `NPC_` `CNTO` / `LVLI` records + caps + practical pocket items, stored in `rpg.actor_loot`
+/// keyed by `actor.form_id` so stolen items stay gone across reloads & Save/Load!
+pub fn ensure_npc_pickpocket_inventory<'a>(
+    esm: &EsmIndex,
+    rpg: &'a mut RpgState,
+    actor: &ActorInstance,
+) -> &'a mut Vec<InventoryItem> {
+    rpg.actor_loot.entry(actor.form_id).or_insert_with(|| {
+        fn push_item(items: &mut Vec<InventoryItem>, fid: u32, qty: u32) {
+            if fid == 0 || qty == 0 {
+                return;
+            }
+            if let Some(ex) = items.iter_mut().find(|it| it.form_id == fid) {
+                ex.count = ex.count.saturating_add(qty);
+            } else {
+                items.push(InventoryItem::new(fid, qty));
+            }
+        }
+        let mut items: Vec<InventoryItem> = Vec::new();
+
+        // 1. Pre-resolved actor loot items (from ESM NPC_/CREA CNTO + LVLI at scene build time)
+        for &(fid, qty) in &actor.loot_items {
+            push_item(&mut items, fid, qty);
+        }
+
+        // 2. Also inspect raw ESM `NPC_` `item_counts` for any non-leveled pocket items / ammo / aid / keys
+        if let Some(npc) = esm.npcs.get(&actor.base_id) {
+            for &(raw_id, raw_cnt) in &npc.item_counts {
+                let qty = raw_cnt.clamp(1, 25) as u32;
+                let concrete = esm.resolve_leveled_item(raw_id, 3).unwrap_or(raw_id);
+                // Keep real inventory items (ignore bare outfit/armor records already worn visually if too many)
+                let is_valid = esm.weapons.contains_key(&concrete)
+                    || esm.alchs.contains_key(&concrete)
+                    || esm.ammos.contains_key(&concrete)
+                    || esm.miscs.contains_key(&concrete)
+                    || esm.armors.contains_key(&concrete);
+                if is_valid && items.len() < 10 {
+                    push_item(&mut items, concrete, qty);
+                }
+            }
+        }
+
+        // 3. Ensure every living humanoid carries deterministic pocket Caps (authentic wasteland pockets!)
+        let caps_id = esm
+            .find_misc_by_edid("Caps001")
+            .map(|m| m.form_id)
+            .unwrap_or(CAPS_FORM_ID);
+        if !items.iter().any(|it| it.form_id == caps_id || it.form_id == CAPS_FORM_ID) {
+            let level_bonus = esm
+                .npcs
+                .get(&actor.base_id)
+                .map(|n| n.level.clamp(1, 30) as u32 * 3)
+                .unwrap_or(9);
+            let merchant_bonus = if actor.services != 0 { 25 } else { 0 };
+            let seed_hash = (actor.form_id.wrapping_mul(2654435761) >> 24) % 15;
+            push_item(&mut items, caps_id, 8 + level_bonus + merchant_bonus + seed_hash);
+        }
+
+        // 4. If NPC still has only 1 entry (just Caps), add one deterministic ESM consumable/ammo pocket fallback
+        if items.len() < 2 {
+            if let Some(stimpak) = esm.find_alch_by_edid("Stimpak") {
+                push_item(&mut items, stimpak.form_id, 1);
+            } else if let Some(first_alch) = esm.alchs.values().next() {
+                push_item(&mut items, first_alch.form_id, 1);
+            }
+        }
+
+        items
+    })
+}
+
+/// Compute authentic Fallout: New Vegas pickpocket success chance (`5..=fPickPocketMaxChance`)
+/// from `GMST` (`fPickPocket*`), player `Sneak`, target `Perception`, item weight/value/count,
+/// and live `[HIDDEN]` vs `[DETECTED]` stealth state!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pickpocket_chance(
+    gmst: &GmstRules,
+    player_sneak: u8,
+    target_perception: u8,
+    item_weight: f32,
+    item_value: u32,
+    count: u32,
+    stealth_state: StealthState,
+    is_plant: bool,
+) -> u8 {
+    let actor_term =
+        gmst.pickpocket_actor_skill_base + (player_sneak.min(100) as f32) * gmst.pickpocket_actor_skill_mult;
+    let target_skill = (target_perception.clamp(1, 10) as f32) * 8.0;
+    let target_term = target_skill * gmst.pickpocket_target_skill_mult;
+    let qty_eff = count.max(1);
+    let weight_pen = (item_weight.max(0.0) * (qty_eff.min(8) as f32)) * 4.5;
+    let value_pen = ((item_value as f32) / 18.0).min(28.0);
+    let amount_term = gmst.pickpocket_amount_mult * ((qty_eff.saturating_sub(1).min(20)) as f32);
+    let stealth_mod = match stealth_state {
+        StealthState::Hidden => 20.0,
+        StealthState::Detected => -32.0,
+        StealthState::Caution => -25.0,
+        StealthState::Danger | StealthState::Standing => -45.0,
+    };
+    let plant_bonus = if is_plant { 5.0 } else { 0.0 };
+    let max_chance = gmst.pickpocket_max_chance.clamp(50.0, 95.0);
+    let raw = actor_term + target_term - weight_pen - value_pen + amount_term + stealth_mod + plant_bonus;
+    raw.round().clamp(5.0, max_chance) as u8
+}
+
+/// Build the live pickpocket item list (with calculated `%` chance per item) for `Steal` or `Plant` mode.
+pub fn build_pickpocket_rows(
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    actor: &ActorInstance,
+    mode: PickpocketMode,
+    stealth_state: StealthState,
+) -> Vec<PickpocketItemRow> {
+    let target_per = actor_perception(Some(esm), actor);
+    let sneak = rpg.skill(Skill::Sneak);
+    let gmst = rpg.gmst;
+
+    let raw_list: Vec<InventoryItem> = match mode {
+        PickpocketMode::Steal => ensure_npc_pickpocket_inventory(esm, rpg, actor).clone(),
+        PickpocketMode::Plant => rpg
+            .inventory
+            .iter()
+            .filter(|it| it.count > 0 && !rpg.is_quest_item(it.form_id))
+            .cloned()
+            .collect(),
+    };
+
+    raw_list
+        .into_iter()
+        .filter(|it| it.count > 0)
+        .map(|it| {
+            let name = esm.item_display_name(it.form_id);
+            let weight = esm.item_weight(it.form_id).max(0.0);
+            let value = rpg.item_value_for(esm, it.form_id);
+            let transfer_qty = if mode == PickpocketMode::Plant {
+                1
+            } else if it.form_id == CAPS_FORM_ID
+                || esm.ammos.contains_key(&it.form_id)
+                || weight <= 0.01
+            {
+                it.count
+            } else {
+                1
+            };
+            let chance_pct = compute_pickpocket_chance(
+                &gmst,
+                sneak,
+                target_per,
+                weight,
+                value,
+                transfer_qty,
+                stealth_state,
+                mode == PickpocketMode::Plant,
+            );
+            PickpocketItemRow {
+                form_id: it.form_id,
+                name,
+                count: it.count,
+                weight,
+                value,
+                chance_pct,
+                is_live_explosive: mode == PickpocketMode::Plant
+                    && is_live_explosive_item(esm, it.form_id),
+            }
+        })
+        .collect()
+}
+
+fn next_pickpocket_roll(rpg: &RpgState, target_ref_id: u32, item_id: u32, forced_roll: Option<u8>) -> u8 {
+    if let Some(r) = forced_roll {
+        return r.clamp(1, 100);
+    }
+    let mut h = target_ref_id
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(item_id.wrapping_mul(0x85EB_CA77))
+        .wrapping_add(rpg.stolen_items_count.wrapping_mul(0xC2B2_AE3D))
+        .wrapping_add(rpg.xp.wrapping_mul(31))
+        .wrapping_add(rpg.local_theft_count.wrapping_mul(97));
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    ((h % 100) as u8) + 1
+}
+
+fn trigger_pickpocket_caught(
+    target_idx: usize,
+    player_foot_pos: Vec3,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> PickpocketOutcome {
+    let actor = &scene.actors[target_idx];
+    let target_name = rpg.actor_display_name(actor).to_string();
+    rpg.pickpocket_caught_refs.insert(actor.form_id);
+    rpg.local_theft_count = rpg.local_theft_count.saturating_add(1);
+
+    let rt = &mut runtimes[target_idx];
+    rt.yaw_rad = actor_facing_yaw_rad(
+        player_foot_pos.x - rt.pos.x,
+        player_foot_pos.y - rt.pos.y,
+        actor.is_creature,
+    );
+    rt.update_aabb_public(actor);
+
+    // Emit witness alert noise & faction infamy (Powder Gangers vs Goodsprings / local town)
+    rpg.push_noise_event(rt.pos, actor.form_id, 70.0, 3.0);
+    let rep_id = if actor.faction == FactionGroup::PowderGangers {
+        REPU_POWDER_GANGERS_ID
+    } else {
+        REPU_GOODSPRINGS_ID
+    };
+    let rep_banner = rpg.apply_reputation_simple(rep_id, false, 4.0);
+    let turned_hostile =
+        actor.faction == FactionGroup::PowderGangers || rpg.local_theft_count >= 2;
+    if turned_hostile {
+        rt.hostile = true;
+        rt.state = ActorAiState::Chase;
+    }
+
+    let (bark_en, bark_zh) = if turned_hostile {
+        (
+            "Keep your hands off me — thief! You're dead!",
+            "拿开你的脏手——小偷！受死吧！",
+        )
+    } else {
+        (
+            "Hey! Get your hands out of my pockets!",
+            "嘿！把你的手从我口袋里拿出去！",
+        )
+    };
+
+    PickpocketOutcome::Caught {
+        target_idx,
+        target_name,
+        turned_hostile,
+        rep_banner,
+        bark_en,
+        bark_zh,
+    }
+}
+
+/// Attempt to steal item at `row_idx` from living NPC `target_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn attempt_pickpocket_steal(
+    target_idx: usize,
+    row_idx: usize,
+    stealth_state: StealthState,
+    player_foot_pos: Vec3,
+    esm: &EsmIndex,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+    forced_roll: Option<u8>,
+) -> PickpocketOutcome {
+    let Some(actor) = scene.actors.get(target_idx) else {
+        return PickpocketOutcome::NothingToTransfer;
+    };
+    let target_name = rpg.actor_display_name(actor).to_string();
+    if rpg.pickpocket_caught_refs.contains(&actor.form_id) {
+        return PickpocketOutcome::BlockedAlreadyCaught { target_name };
+    }
+    let rows = build_pickpocket_rows(esm, rpg, actor, PickpocketMode::Steal, stealth_state);
+    let Some(row) = rows.get(row_idx) else {
+        return PickpocketOutcome::NothingToTransfer;
+    };
+    if rpg.is_quest_item(row.form_id) {
+        return PickpocketOutcome::BlockedQuestItem {
+            item_name: row.name.clone(),
+        };
+    }
+
+    let roll = next_pickpocket_roll(rpg, actor.form_id, row.form_id, forced_roll);
+    if roll > row.chance_pct {
+        return trigger_pickpocket_caught(target_idx, player_foot_pos, scene, runtimes, rpg);
+    }
+
+    let transfer_qty = if row.form_id == CAPS_FORM_ID
+        || esm.ammos.contains_key(&row.form_id)
+        || row.weight <= 0.01
+    {
+        row.count
+    } else {
+        1
+    };
+
+    // Remove from persistent NPC inventory (`rpg.actor_loot`)
+    let mut removed = false;
+    if let Some(list) = rpg.actor_loot.get_mut(&actor.form_id) {
+        if let Some(pos) = list.iter().position(|it| it.form_id == row.form_id) {
+            if list[pos].count > transfer_qty {
+                list[pos].count -= transfer_qty;
+            } else {
+                list.remove(pos);
+            }
+            removed = true;
+        }
+    }
+    if !removed {
+        return PickpocketOutcome::NothingToTransfer;
+    }
+
+    // Transfer silently to player (Caps -> `rpg.caps`, other items -> `rpg.inventory`)
+    rpg.add_item(esm, row.form_id, transfer_qty);
+    rpg.stolen_items_count = rpg.stolen_items_count.saturating_add(1);
+    *rpg.pc_misc_stats.entry(16).or_insert(0) += 1; // FNV MiscStat 16: Pockets Picked
+
+    let sneak = rpg.skill(Skill::Sneak) as u32;
+    let xp_awarded = (5 + (row.value / 25).min(15) + (sneak / 20)).clamp(5, 25);
+    let level_up_toast = rpg.award_xp(xp_awarded);
+
+    PickpocketOutcome::SuccessSteal {
+        item_id: row.form_id,
+        item_name: row.name.clone(),
+        count: transfer_qty,
+        xp_awarded,
+        level_up_toast,
+    }
+}
+
+/// Attempt to reverse-pickpocket (plant) player item at `row_idx` into living NPC `target_idx`.
+/// Planting a live explosive (Dynamite, Grenade, Mine, C-4) arms a delayed `3.0s` detonation on the NPC!
+#[allow(clippy::too_many_arguments)]
+pub fn attempt_pickpocket_plant(
+    target_idx: usize,
+    row_idx: usize,
+    stealth_state: StealthState,
+    player_foot_pos: Vec3,
+    esm: &EsmIndex,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+    forced_roll: Option<u8>,
+) -> PickpocketOutcome {
+    let Some(actor) = scene.actors.get(target_idx) else {
+        return PickpocketOutcome::NothingToTransfer;
+    };
+    let target_name = rpg.actor_display_name(actor).to_string();
+    if rpg.pickpocket_caught_refs.contains(&actor.form_id) {
+        return PickpocketOutcome::BlockedAlreadyCaught { target_name };
+    }
+    let rows = build_pickpocket_rows(esm, rpg, actor, PickpocketMode::Plant, stealth_state);
+    let Some(row) = rows.get(row_idx) else {
+        return PickpocketOutcome::NothingToTransfer;
+    };
+    if rpg.is_quest_item(row.form_id) {
+        return PickpocketOutcome::BlockedQuestItem {
+            item_name: row.name.clone(),
+        };
+    }
+
+    let roll = next_pickpocket_roll(rpg, actor.form_id, row.form_id, forced_roll);
+    if roll > row.chance_pct {
+        return trigger_pickpocket_caught(target_idx, player_foot_pos, scene, runtimes, rpg);
+    }
+
+    if !rpg.remove_item(row.form_id, 1) {
+        return PickpocketOutcome::NothingToTransfer;
+    }
+
+    let planted_live_explosive = if row.is_live_explosive {
+        let pos = runtimes
+            .get(target_idx)
+            .map(|rt| rt.world_aabb.center())
+            .unwrap_or(actor.transform.translation);
+        Some(PlacedExplosive::from_weapon_esm(
+            esm,
+            pos,
+            PLAYER_REF_ID,
+            row.form_id,
+            Some(3.0),
+            Some(actor.form_id),
+        ))
+    } else {
+        let list = ensure_npc_pickpocket_inventory(esm, rpg, actor);
+        if let Some(ex) = list.iter_mut().find(|it| it.form_id == row.form_id) {
+            ex.count = ex.count.saturating_add(1);
+        } else {
+            list.push(InventoryItem::new(row.form_id, 1));
+        }
+        None
+    };
+
+    PickpocketOutcome::SuccessPlant {
+        item_id: row.form_id,
+        item_name: row.name.clone(),
+        count: 1,
+        planted_live_explosive,
     }
 }
 
@@ -1307,5 +1861,196 @@ mod tests {
             radiant.actor_snapshot(0).unwrap().active_pack_edid,
             "GSChetSleep22x8"
         );
+    }
+
+    #[test]
+    fn stage1_dynamic_ownership_and_pickpocket_steal_plant_caught() {
+        use std::collections::HashMap;
+        use openbryo_formats::esm::{AlchRecord, MiscRecord, WeaponRecord};
+
+        let mut miscs = HashMap::new();
+        miscs.insert(
+            CAPS_FORM_ID,
+            MiscRecord {
+                form_id: CAPS_FORM_ID,
+                edid: "Caps001".into(),
+                full_name: "Bottle Cap".into(),
+                model: None,
+                weight: 0.0,
+                value: 1,
+            },
+        );
+        let mut alchs = HashMap::new();
+        alchs.insert(
+            0x0001_5169,
+            AlchRecord {
+                form_id: 0x0001_5169,
+                edid: "Stimpak".into(),
+                full_name: "Stimpak".into(),
+                model: None,
+                weight: 0.0,
+                value: 25,
+                heal_hp: 36.0,
+                rad_delta: 0.0,
+                enit_flags: 0,
+                addiction_id: None,
+                addiction_chance: 0.0,
+                withdrawal_effect_id: None,
+            },
+        );
+        let mut weapons = HashMap::new();
+        weapons.insert(
+            0x0010_8899,
+            WeaponRecord {
+                form_id: 0x0010_8899,
+                edid: "WeapDynamite".into(),
+                full_name: "Dynamite".into(),
+                model: None,
+                ammo_id: None,
+                value: 20,
+                health: 50,
+                weight: 0.5,
+                base_damage: 85,
+                clip_size: 1,
+                anim_type: 10, // Explosive thrown
+                anim_mult: 1.0,
+                reach: 1.0,
+                min_spread: 0.5,
+                spread: 1.0,
+                fire_sound_id: None,
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+                projectile_id: None,
+                enchantment_id: None,
+                repair_list_id: None,
+                crit_damage: 0,
+                crit_mult: 1.0,
+            },
+        );
+        let esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            weapons,
+            alchs,
+            HashMap::new(),
+            miscs,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+
+        let mut chet = dummy_actor(0x0010_4C79, 0x0010_4C78, "Chet", Vec3::new(160.0, 160.0, 0.0));
+        chet.loot_items = vec![(0x0001_5169, 2), (CAPS_FORM_ID, 25)];
+        let store = make_polish_scene("GSGeneralStore", vec![chet]);
+        let mut rpg = RpgState::default();
+        rpg.skill_points_spent[Skill::Sneak.index()] = 60;
+        let mut rts = ActorRuntime::from_scene_actors(&store.actors, &rpg);
+
+        // 1. Dynamic ClearOwnership / SetOwnership overrides XOWN stealing check
+        assert!(is_item_stealing_with_rpg(&store.world_items[0], &store, &rts, &rpg));
+        rpg.ref_ownership_overrides
+            .insert(store.world_items[0].form_id, None);
+        assert!(!is_item_stealing_with_rpg(&store.world_items[0], &store, &rts, &rpg));
+        rpg.ref_ownership_overrides
+            .insert(store.world_items[0].form_id, Some(0x0010_4C78));
+        assert!(is_item_stealing_with_rpg(&store.world_items[0], &store, &rts, &rpg));
+
+        // 2. Pickpocket chance math: Hidden >> Detected
+        let c_hid = compute_pickpocket_chance(&rpg.gmst, 80, 5, 0.5, 25, 1, StealthState::Hidden, false);
+        let c_det = compute_pickpocket_chance(&rpg.gmst, 80, 5, 0.5, 25, 1, StealthState::Detected, false);
+        assert!(c_hid > c_det + 25);
+
+        // 3. Steal success transfers item + awards Sneak XP + stays removed
+        let xp0 = rpg.xp;
+        let res = attempt_pickpocket_steal(
+            0,
+            0,
+            StealthState::Hidden,
+            Vec3::new(120.0, 120.0, 0.0),
+            &esm,
+            &store,
+            &mut rts,
+            &mut rpg,
+            Some(5),
+        );
+        assert!(matches!(res, PickpocketOutcome::SuccessSteal { .. }));
+        assert!(rpg.xp > xp0);
+        assert_eq!(rpg.item_count(0x0001_5169), 2);
+
+        // 4. Reverse-pickpocket live Dynamite arms delayed PlacedExplosive
+        rpg.add_item(&esm, 0x0010_8899, 1);
+        let plant_rows = build_pickpocket_rows(&esm, &mut rpg, &store.actors[0], PickpocketMode::Plant, StealthState::Hidden);
+        let d_idx = plant_rows
+            .iter()
+            .position(|r| r.form_id == 0x0010_8899 && r.is_live_explosive)
+            .expect("live dynamite plant row");
+        let pres = attempt_pickpocket_plant(
+            0,
+            d_idx,
+            StealthState::Hidden,
+            Vec3::new(120.0, 120.0, 0.0),
+            &esm,
+            &store,
+            &mut rts,
+            &mut rpg,
+            Some(5),
+        );
+        match pres {
+            PickpocketOutcome::SuccessPlant {
+                planted_live_explosive: Some(ex),
+                ..
+            } => {
+                assert_eq!(ex.attached_actor_ref_id, Some(0x0010_4C79));
+                assert!(ex.fuse_remaining.unwrap_or(0.0) > 0.0);
+            }
+            other => panic!("expected live explosive plant, got {other:?}"),
+        }
+
+        // 5. Caught pickpocketing records pickpocket_caught_refs & blocks retry
+        let cres = attempt_pickpocket_steal(
+            0,
+            0,
+            StealthState::Detected,
+            Vec3::new(120.0, 120.0, 0.0),
+            &esm,
+            &store,
+            &mut rts,
+            &mut rpg,
+            Some(99),
+        );
+        assert!(matches!(cres, PickpocketOutcome::Caught { .. }));
+        assert!(rpg.pickpocket_caught_refs.contains(&0x0010_4C79));
+        let retry = attempt_pickpocket_steal(
+            0,
+            0,
+            StealthState::Hidden,
+            Vec3::new(120.0, 120.0, 0.0),
+            &esm,
+            &store,
+            &mut rts,
+            &mut rpg,
+            Some(1),
+        );
+        assert!(matches!(retry, PickpocketOutcome::BlockedAlreadyCaught { .. }));
     }
 }

@@ -12,7 +12,7 @@ use crate::layer3::{ActiveEffect, ActorStatModifiers, GmstRules, PerkModifiers};
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 7;
+pub const SAVE_FORMAT_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -115,6 +115,20 @@ pub struct SaveData {
     pub visible_map_markers: Vec<u32>,
     pub discovered_map_markers: Vec<u32>,
     pub companions: Vec<CompanionState>,
+    /// Engine Stage 1 (`SaveData` v8): dynamic ownership, actor transforms/scale, ash piles & pickpocket state.
+    pub ref_ownership_overrides: Vec<(u32, Option<u32>)>,
+    pub cell_ownership_overrides: Vec<(u32, Option<u32>)>,
+    pub cell_public_overrides: Vec<(u32, bool)>,
+    pub ref_scales: Vec<(u32, f32)>,
+    pub ref_angles: Vec<(u32, [f32; 3])>,
+    pub ash_piles: Vec<(u32, u8)>,
+    pub pickpocket_caught_refs: Vec<u32>,
+    pub actor_combat_styles: Vec<(u32, u32)>,
+    pub actor_alphas: Vec<(u32, f32)>,
+    pub actor_full_names: Vec<(u32, String)>,
+    pub map_all_visible: bool,
+    pub map_all_reachable: bool,
+    pub stolen_items_count: u32,
 }
 
 impl SaveData {
@@ -251,7 +265,66 @@ impl SaveData {
             .filter(|i| (i.condition - 100.0).abs() > 0.05)
             .map(|i| (i.form_id, i.condition))
             .collect();
+        for (&fid, &cond) in &rpg.item_conditions {
+            if (cond - 100.0).abs() > 0.05 && !item_conditions.iter().any(|(id, _)| *id == fid) {
+                item_conditions.push((fid, cond));
+            }
+        }
         item_conditions.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut ref_ownership_overrides: Vec<(u32, Option<u32>)> = rpg
+            .ref_ownership_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        ref_ownership_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut cell_ownership_overrides: Vec<(u32, Option<u32>)> = rpg
+            .cell_ownership_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        cell_ownership_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut cell_public_overrides: Vec<(u32, bool)> = rpg
+            .cell_public_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        cell_public_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut ref_scales: Vec<(u32, f32)> =
+            rpg.ref_scales.iter().map(|(&k, &v)| (k, v)).collect();
+        ref_scales.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut ref_angles: Vec<(u32, [f32; 3])> =
+            rpg.ref_angles.iter().map(|(&k, &v)| (k, v)).collect();
+        ref_angles.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut ash_piles: Vec<(u32, u8)> = rpg.ash_piles.iter().map(|(&k, &v)| (k, v)).collect();
+        ash_piles.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut pickpocket_caught_refs: Vec<u32> =
+            rpg.pickpocket_caught_refs.iter().copied().collect();
+        pickpocket_caught_refs.sort_unstable();
+
+        let mut actor_combat_styles: Vec<(u32, u32)> = rpg
+            .actor_combat_styles
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        actor_combat_styles.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut actor_alphas: Vec<(u32, f32)> =
+            rpg.actor_alphas.iter().map(|(&k, &v)| (k, v)).collect();
+        actor_alphas.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut actor_full_names: Vec<(u32, String)> = rpg
+            .actor_full_names
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        actor_full_names.sort_unstable_by_key(|(k, _)| *k);
 
         let quest_title = rpg
             .quests
@@ -368,6 +441,19 @@ impl SaveData {
             visible_map_markers,
             discovered_map_markers,
             companions: rpg.companions.active.clone(),
+            ref_ownership_overrides,
+            cell_ownership_overrides,
+            cell_public_overrides,
+            ref_scales,
+            ref_angles,
+            ash_piles,
+            pickpocket_caught_refs,
+            actor_combat_styles,
+            actor_alphas,
+            actor_full_names,
+            map_all_visible: rpg.map_all_visible,
+            map_all_reachable: rpg.map_all_reachable,
+            stolen_items_count: rpg.stolen_items_count,
         }
     }
 
@@ -590,6 +676,33 @@ impl SaveData {
             cached_stat_mods: ActorStatModifiers::default(),
             cached_perk_mods: PerkModifiers::default(),
             head_cripple_blur_timer: 0.0,
+            item_conditions: cond_map,
+            ref_scales: self.ref_scales.iter().copied().collect(),
+            ref_angles: self.ref_angles.iter().copied().collect(),
+            ref_ownership_overrides: self.ref_ownership_overrides.iter().copied().collect(),
+            cell_ownership_overrides: self.cell_ownership_overrides.iter().copied().collect(),
+            cell_public_overrides: self.cell_public_overrides.iter().copied().collect(),
+            ash_piles: self.ash_piles.iter().copied().collect(),
+            actor_combat_styles: self.actor_combat_styles.iter().copied().collect(),
+            actor_alphas: self.actor_alphas.iter().copied().collect(),
+            actor_full_names: self.actor_full_names.iter().cloned().collect(),
+            actor_dispositions: HashMap::new(),
+            actor_force_sneak: HashMap::new(),
+            actor_killers: HashMap::new(),
+            actor_knocked_states: HashMap::new(),
+            actor_anim_groups: HashMap::new(),
+            actor_playing_idles: HashMap::new(),
+            map_all_visible: self.map_all_visible,
+            map_all_reachable: self.map_all_reachable,
+            quest_object_overrides: HashMap::new(),
+            item_value_overrides: HashMap::new(),
+            pack_duration_overrides: HashMap::new(),
+            disabled_navmeshes: HashSet::new(),
+            enabled_navmesh_keys: HashMap::new(),
+            disabled_path_links: HashSet::new(),
+            active_noise_events: Vec::new(),
+            pickpocket_caught_refs: self.pickpocket_caught_refs.iter().copied().collect(),
+            stolen_items_count: self.stolen_items_count,
         };
         let saved_hp = state.hp;
         let saved_ap = state.ap;
@@ -1010,7 +1123,90 @@ impl SaveData {
         if !self.companions.is_empty() {
             out.push_str("\n  ");
         }
-        out.push_str("]\n}\n");
+        out.push_str("],\n  \"ref_ownership_overrides\": [");
+        for (i, &(k, v)) in self.ref_ownership_overrides.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match v {
+                Some(oid) => {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {oid}]"));
+                }
+                None => {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, null]"));
+                }
+            }
+        }
+        out.push_str("],\n  \"cell_ownership_overrides\": [");
+        for (i, &(k, v)) in self.cell_ownership_overrides.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match v {
+                Some(oid) => {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {oid}]"));
+                }
+                None => {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, null]"));
+                }
+            }
+        }
+        out.push_str("],\n  \"cell_public_overrides\": [");
+        for (i, &(k, v)) in self.cell_public_overrides.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v}]"));
+        }
+        out.push_str("],\n  \"ref_scales\": [");
+        for (i, &(k, v)) in self.ref_scales.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+        }
+        out.push_str("],\n  \"ref_angles\": [");
+        for (i, &(k, a)) in self.ref_angles.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("[{k}, {:.3}, {:.3}, {:.3}]", a[0], a[1], a[2]),
+            );
+        }
+        out.push_str("],\n  \"ash_piles\": [");
+        for (i, &(k, v)) in self.ash_piles.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v}]"));
+        }
+        out.push_str("],\n");
+        write_u32_list(&mut out, "pickpocket_caught_refs", &self.pickpocket_caught_refs);
+        out.push_str(",\n");
+        write_pair_list(&mut out, "actor_combat_styles", &self.actor_combat_styles);
+        out.push_str(",\n  \"actor_alphas\": [");
+        for (i, &(k, v)) in self.actor_alphas.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.3}]"));
+        }
+        out.push_str("],\n  \"actor_full_names\": [");
+        for (i, (k, name)) in self.actor_full_names.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {}]", json_str(name)));
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "],\n  \"map_all_visible\": {},\n  \"map_all_reachable\": {},\n  \"stolen_items_count\": {}\n}}\n",
+                self.map_all_visible, self.map_all_reachable, self.stolen_items_count
+            ),
+        );
         out
     }
 
@@ -1563,6 +1759,138 @@ impl SaveData {
                 }
                 out
             },
+            ref_ownership_overrides: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("ref_ownership_overrides") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let Some(k) = p[0].as_f64() {
+                                    let v = p[1].as_f64().map(|n| n as u32);
+                                    out.push((k as u32, v));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            cell_ownership_overrides: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("cell_ownership_overrides") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let Some(k) = p[0].as_f64() {
+                                    let v = p[1].as_f64().map(|n| n as u32);
+                                    out.push((k as u32, v));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            cell_public_overrides: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("cell_public_overrides") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(k), Some(b)) = (p[0].as_f64(), p[1].as_bool()) {
+                                    out.push((k as u32, b));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            ref_scales: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("ref_scales") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
+                                    out.push((k as u32, (v as f32).clamp(0.1, 10.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            ref_angles: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("ref_angles") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 4 {
+                                if let (Some(k), Some(ax), Some(ay), Some(az)) = (
+                                    p[0].as_f64(),
+                                    p[1].as_f64(),
+                                    p[2].as_f64(),
+                                    p[3].as_f64(),
+                                ) {
+                                    out.push((k as u32, [ax as f32, ay as f32, az as f32]));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            ash_piles: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("ash_piles") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
+                                    out.push((k as u32, (v as u8).clamp(1, 2)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            pickpocket_caught_refs: parse_u32s("pickpocket_caught_refs"),
+            actor_combat_styles: parse_pairs("actor_combat_styles"),
+            actor_alphas: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("actor_alphas") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
+                                    out.push((k as u32, (v as f32).clamp(0.0, 1.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            actor_full_names: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("actor_full_names") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(k), Some(s)) = (p[0].as_f64(), p[1].as_str()) {
+                                    out.push((k as u32, s.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            map_all_visible: get_bool("map_all_visible", false),
+            map_all_reachable: get_bool("map_all_reachable", false),
+            stolen_items_count: get_u32("stolen_items_count", 0),
         })
     }
 
@@ -2788,10 +3116,11 @@ mod tests {
             11.0,
             &rpg,
         );
-        assert_eq!(sd.version, 7);
+        assert!(sd.version >= 7);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
         let json = sd.to_json();
-        let parsed = SaveData::from_json(&json).expect("v7 JSON parse");
-        assert_eq!(parsed.version, 7);
+        let parsed = SaveData::from_json(&json).expect("v7+ JSON parse");
+        assert_eq!(parsed.version, SAVE_FORMAT_VERSION);
         assert_eq!(parsed.discovered_map_markers, vec![0x0009_289B, 0x000C_DF46]);
         assert_eq!(parsed.companions.len(), 1);
         assert_eq!(parsed.companions[0].name, "ED-E");
@@ -2804,5 +3133,91 @@ mod tests {
         assert_eq!(ede.home_cell_name, "PrimmNashResidence");
         assert_eq!(ede.inventory.len(), 1);
         assert!((ede.hp - 195.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn stage1_save_v8_ownership_transforms_ash_and_pickpocket_roundtrip() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        rpg.ref_ownership_overrides.insert(0x0010_6001, Some(0x0000_0014));
+        rpg.ref_ownership_overrides.insert(0x0010_6002, None);
+        rpg.cell_ownership_overrides.insert(0x0010_0010, Some(0x0000_0014));
+        rpg.cell_public_overrides.insert(0x0010_0010, true);
+        rpg.ref_scales.insert(0x0010_4C0F, 1.35);
+        rpg.ref_angles.insert(0x0010_4C0F, [10.0, 0.0, 180.0]);
+        rpg.ash_piles.insert(0x0010_4C68, 2);
+        rpg.pickpocket_caught_refs.insert(0x0010_4C79);
+        rpg.actor_combat_styles.insert(0x0010_4C68, 0x0002_A110);
+        rpg.actor_alphas.insert(0x0010_4C0F, 0.45);
+        rpg.actor_full_names
+            .insert(0x0010_4C0F, "Doc Mitchell (Renamed)".into());
+        rpg.map_all_visible = true;
+        rpg.map_all_reachable = true;
+        rpg.stolen_items_count = 3;
+
+        let sd = SaveData::from_runtime(
+            "GSGeneralStore",
+            "WastelandNV",
+            [120.0, 240.0, 10.0],
+            90.0,
+            0.0,
+            true,
+            13.5,
+            &rpg,
+        );
+        assert_eq!(sd.version, 8);
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v8 JSON parse");
+        let restored = parsed.into_rpg_state(&esm);
+
+        assert_eq!(
+            restored.ref_ownership_overrides.get(&0x0010_6001),
+            Some(&Some(0x0000_0014))
+        );
+        assert_eq!(restored.ref_ownership_overrides.get(&0x0010_6002), Some(&None));
+        assert_eq!(restored.cell_public_overrides.get(&0x0010_0010), Some(&true));
+        assert!((restored.ref_scales[&0x0010_4C0F] - 1.35).abs() < 0.01);
+        assert!((restored.ref_angles[&0x0010_4C0F][2] - 180.0).abs() < 0.1);
+        assert_eq!(restored.ash_piles.get(&0x0010_4C68), Some(&2));
+        assert!(restored.pickpocket_caught_refs.contains(&0x0010_4C79));
+        assert_eq!(restored.actor_combat_styles.get(&0x0010_4C68), Some(&0x0002_A110));
+        assert!((restored.actor_alphas[&0x0010_4C0F] - 0.45).abs() < 0.01);
+        assert_eq!(
+            restored.actor_full_names.get(&0x0010_4C0F).map(String::as_str),
+            Some("Doc Mitchell (Renamed)")
+        );
+        assert!(restored.map_all_visible);
+        assert!(restored.map_all_reachable);
+        assert_eq!(restored.stolen_items_count, 3);
     }
 }

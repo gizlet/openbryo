@@ -3139,6 +3139,7 @@ impl Renderer {
                         | UiOverlay::LevelUp(_)
                         | UiOverlay::PipBoy(_)
                         | UiOverlay::Loot(_)
+                        | UiOverlay::Pickpocket(_)
                         | UiOverlay::Barter(_)
                         | UiOverlay::Lockpick(_)
                         | UiOverlay::Terminal(_)
@@ -3815,7 +3816,16 @@ fn actor_pose_model_matrix(
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };
-    let rot = Mat3::from_refr_euler(pose.death_pitch + speak_pitch, 0.0, pose.yaw_rad + sway + speak_yaw);
+    let rot = Mat3::from_refr_euler(
+        pose.death_pitch + pose.pitch_rad + speak_pitch,
+        pose.roll_rad,
+        pose.yaw_rad + sway + speak_yaw,
+    );
+    let eff_scale = if pose.ash_pile_kind > 0 {
+        actor.transform.scale * pose.scale.clamp(0.1, 10.0) * 0.28
+    } else {
+        actor.transform.scale * pose.scale.clamp(0.1, 10.0)
+    };
     Mat4::from_transform(&Transform {
         translation: Vec3::new(
             pose.translation.x,
@@ -3823,7 +3833,7 @@ fn actor_pose_model_matrix(
             pose.translation.z + breathe,
         ),
         rotation: rot,
-        scale: actor.transform.scale,
+        scale: eff_scale,
     })
 }
 

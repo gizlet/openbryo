@@ -844,6 +844,58 @@ pub struct RpgState {
     pub cached_perk_mods: PerkModifiers,
     /// Brief subtle visual blur pulse timer triggered when the player's Head limb is crippled.
     pub head_cripple_blur_timer: f32,
+    // ---- Engine Stage 1: Generic runtime state for promoted SCDA opcodes, Stealth & Pickpocket ----
+    /// Explicit per-item condition map (`form_id -> 0.0..=100.0`) kept in sync with `inventory`.
+    pub item_conditions: HashMap<u32, f32>,
+    /// Per-ref scale overrides (`SetScale` / `GetScale`).
+    pub ref_scales: HashMap<u32, f32>,
+    /// Per-ref Euler angle overrides in degrees `[pitch_x, roll_y, yaw_z]` (`SetAngle` / `Rotate` / `GetAngle`).
+    pub ref_angles: HashMap<u32, [f32; 3]>,
+    /// Dynamic per-ref ownership overrides (`SetOwnership` -> `Some(owner_id)`, `ClearOwnership` -> `None`).
+    pub ref_ownership_overrides: HashMap<u32, Option<u32>>,
+    /// Dynamic per-cell ownership overrides (`SetCellOwnership`).
+    pub cell_ownership_overrides: HashMap<u32, Option<u32>>,
+    /// Dynamic per-cell public flags (`SetCellPublicFlag` / `SetCellPublicFlagEx`).
+    pub cell_public_overrides: HashMap<u32, bool>,
+    /// Slain actor refs converted to energy ash/goo piles (`AttachAshPile`: `1=Ash, 2=Goo`).
+    pub ash_piles: HashMap<u32, u8>,
+    /// Dynamic per-actor `CSTY` Combat Style overrides (`SetCombatStyle`).
+    pub actor_combat_styles: HashMap<u32, u32>,
+    /// Dynamic per-actor visibility alpha (`SetActorAlpha`, `0.0..=1.0`).
+    pub actor_alphas: HashMap<u32, f32>,
+    /// Dynamic per-actor display name overrides (`SetActorFullName`).
+    pub actor_full_names: HashMap<u32, String>,
+    /// Dynamic per-actor disposition values (`SetDisposition`, `0..=100`).
+    pub actor_dispositions: HashMap<u32, i32>,
+    /// Dynamic per-actor force-sneak flags (`SetForceSneak`).
+    pub actor_force_sneak: HashMap<u32, bool>,
+    /// Slain actor killer registry (`victim_ref_or_base -> killer_ref_id`) backing `IsKiller`.
+    pub actor_killers: HashMap<u32, u32>,
+    /// Live actor knockdown states (`0=standing, 1=knocked_down, 2=getting_up`) backing `GetKnockedState`.
+    pub actor_knocked_states: HashMap<u32, u8>,
+    /// Active scripted animation group IDs (`PlayGroup`) backing `IsAnimPlaying` & `GetAnimAction`.
+    pub actor_anim_groups: HashMap<u32, u16>,
+    /// Active scripted idle EDIDs (`PlayIdle` / `PickIdle`) backing `IsIdlePlaying`.
+    pub actor_playing_idles: HashMap<u32, String>,
+    /// Global World Map visibility / reachability flags (`SetAllVisible` / `SetAllReachable`).
+    pub map_all_visible: bool,
+    pub map_all_reachable: bool,
+    /// Dynamic quest-object flags (`SetQuestObject`).
+    pub quest_object_overrides: HashMap<u32, bool>,
+    /// Dynamic item value overrides (`SetItemValue`).
+    pub item_value_overrides: HashMap<u32, u32>,
+    /// Dynamic Radiant AI package duration overrides in hours (`SetPackDuration`).
+    pub pack_duration_overrides: HashMap<u32, i32>,
+    /// Live navmesh / portal availability overrides (`EnableNavmesh`, `EnableLinkedPathPoints`, `DisableLinkedPathPoints`).
+    pub disabled_navmeshes: HashSet<u32>,
+    pub enabled_navmesh_keys: HashMap<String, bool>,
+    pub disabled_path_links: HashSet<u32>,
+    /// Active timed 3D acoustic noise pulses (`CreateDetectionEvent`, gunfire, explosions) consumed by Stealth.
+    pub active_noise_events: Vec<DetectionNoiseEvent>,
+    /// Living NPC reference FormIDs who caught the player pickpocketing (blocks retry until reset).
+    pub pickpocket_caught_refs: HashSet<u32>,
+    /// Lifetime count of items stolen or pickpocketed.
+    pub stolen_items_count: u32,
 }
 
 impl Default for RpgState {
@@ -951,6 +1003,33 @@ impl Default for RpgState {
             cached_stat_mods: ActorStatModifiers::default(),
             cached_perk_mods: PerkModifiers::default(),
             head_cripple_blur_timer: 0.0,
+            item_conditions: HashMap::new(),
+            ref_scales: HashMap::new(),
+            ref_angles: HashMap::new(),
+            ref_ownership_overrides: HashMap::new(),
+            cell_ownership_overrides: HashMap::new(),
+            cell_public_overrides: HashMap::new(),
+            ash_piles: HashMap::new(),
+            actor_combat_styles: HashMap::new(),
+            actor_alphas: HashMap::new(),
+            actor_full_names: HashMap::new(),
+            actor_dispositions: HashMap::new(),
+            actor_force_sneak: HashMap::new(),
+            actor_killers: HashMap::new(),
+            actor_knocked_states: HashMap::new(),
+            actor_anim_groups: HashMap::new(),
+            actor_playing_idles: HashMap::new(),
+            map_all_visible: false,
+            map_all_reachable: false,
+            quest_object_overrides: HashMap::new(),
+            item_value_overrides: HashMap::new(),
+            pack_duration_overrides: HashMap::new(),
+            disabled_navmeshes: HashSet::new(),
+            enabled_navmesh_keys: HashMap::new(),
+            disabled_path_links: HashSet::new(),
+            active_noise_events: Vec::new(),
+            pickpocket_caught_refs: HashSet::new(),
+            stolen_items_count: 0,
         }
     }
 }
@@ -1136,6 +1215,9 @@ impl RpgState {
     }
 
     pub fn item_condition(&self, form_id: u32) -> f32 {
+        if let Some(&cond) = self.item_conditions.get(&form_id) {
+            return cond.clamp(0.0, 100.0);
+        }
         self.inventory
             .iter()
             .find(|i| i.form_id == form_id)
@@ -1143,10 +1225,89 @@ impl RpgState {
             .unwrap_or(100.0)
     }
 
+    pub fn set_item_condition(&mut self, form_id: u32, cond: f32) {
+        let clamped = cond.clamp(0.0, 100.0);
+        self.item_conditions.insert(form_id, clamped);
+        if let Some(it) = self.inventory.iter_mut().find(|i| i.form_id == form_id) {
+            it.condition = clamped;
+        }
+    }
+
     pub fn equipped_weapon_condition(&self) -> f32 {
         self.equipped_weapon
             .map(|wid| self.item_condition(wid))
             .unwrap_or(100.0)
+    }
+
+    pub fn record_actor_killer(&mut self, victim_ref: u32, victim_base: u32, killer_ref: u32) {
+        if victim_ref != 0 {
+            self.actor_killers.insert(victim_ref, killer_ref);
+        }
+        if victim_base != 0 {
+            self.actor_killers.insert(victim_base, killer_ref);
+        }
+    }
+
+    pub fn push_noise_event(
+        &mut self,
+        pos: Vec3,
+        owner_ref_id: u32,
+        sound_level: f32,
+        ttl_secs: f32,
+    ) {
+        if sound_level <= 0.0 || ttl_secs <= 0.0 {
+            return;
+        }
+        if self.active_noise_events.len() >= 32 {
+            self.active_noise_events.remove(0);
+        }
+        self.active_noise_events.push(DetectionNoiseEvent {
+            pos,
+            owner_ref_id,
+            sound_level: sound_level.clamp(0.0, 100.0),
+            ttl_secs: ttl_secs.clamp(0.05, 15.0),
+        });
+    }
+
+    pub fn step_noise_events(&mut self, dt: f32) {
+        let dt = dt.max(0.0);
+        for ev in &mut self.active_noise_events {
+            ev.ttl_secs -= dt;
+        }
+        self.active_noise_events.retain(|ev| ev.ttl_secs > 0.0);
+    }
+
+    pub fn item_value_for(&self, esm: &EsmIndex, form_id: u32) -> u32 {
+        if let Some(&ov) = self.item_value_overrides.get(&form_id) {
+            return ov;
+        }
+        esm.item_value(form_id).max(0) as u32
+    }
+
+    pub fn is_quest_item(&self, form_id: u32) -> bool {
+        if form_id == crate::script::PIPBOY_FORM_ID
+            || form_id == crate::script::PIPBOY_GLOVE_FORM_ID
+        {
+            return true;
+        }
+        self.quest_object_overrides
+            .get(&form_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn actor_display_name<'a>(&'a self, actor: &'a ActorInstance) -> &'a str {
+        self.actor_full_names
+            .get(&actor.form_id)
+            .map(|s| s.as_str())
+            .unwrap_or(actor.name.as_str())
+    }
+
+    pub fn equipped_armor_weight(&self, esm: &EsmIndex) -> f32 {
+        self.equipped_armor
+            .and_then(|aid| esm.armors.get(&aid))
+            .map(|a| a.weight.max(0.0))
+            .unwrap_or(0.0)
     }
 
     /// Apply incoming damage with `PERK` incoming damage reduction, armor wear, and limb damage/crippling.
@@ -3655,12 +3816,353 @@ pub enum StealthState {
     #[default]
     Standing,
     Hidden,
+    Detected,
     Caution,
     Danger,
 }
 
-/// Compute live Fallout Stealth state (`[HIDDEN]` / `[CAUTION]` / `[DANGER]`) from crouch stance,
-/// `Sneak` skill (`0..=100`), distance to living hostiles, hostile facing direction, and LOS raycasts.
+/// Timed 3D acoustic pulse emitted by `CreateDetectionEvent`, gunfire, explosions, or footsteps
+/// and consumed by the Light + Noise + Witness Stealth Detection engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectionNoiseEvent {
+    pub pos: Vec3,
+    pub owner_ref_id: u32,
+    /// Sound loudness (`0.0..=100.0`: ~20 quiet/melee, ~75 gunshot, 100 explosion/script).
+    pub sound_level: f32,
+    pub ttl_secs: f32,
+}
+
+/// Player locomotion noise tier while evaluating Fallout stealth detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StealthMovementKind {
+    #[default]
+    Still,
+    SneakWalk,
+    Walk,
+    Run,
+    Sprint,
+}
+
+/// Complete environmental + acoustic + observer query for the Light + Noise + Witness Stealth engine.
+#[derive(Clone, Copy)]
+pub struct StealthQuery<'a> {
+    pub crouching: bool,
+    pub player_pos: Vec3,
+    pub player_eye: Vec3,
+    pub sneak_skill: u8,
+    pub game_hour: f32,
+    pub is_interior: bool,
+    pub pipboy_light_on: bool,
+    pub movement: StealthMovementKind,
+    pub equipped_armor_weight: f32,
+    pub noise_events: &'a [DetectionNoiseEvent],
+    pub gmst: &'a GmstRules,
+    pub esm: Option<&'a EsmIndex>,
+    pub actors: &'a [ActorInstance],
+    pub runtimes: &'a [ActorRuntime],
+    pub collider: &'a SpatialCollider,
+}
+
+/// Detailed diagnostic result from `evaluate_stealth` (state + light/noise/observer breakdown).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StealthEvaluation {
+    pub state: StealthState,
+    pub light_factor: f32,
+    pub noise_factor: f32,
+    pub max_detection_score: f32,
+    pub detected_by_hostile: bool,
+    pub detected_by_witness: bool,
+}
+
+/// Compute illumination visibility factor (`~0.34` midnight exterior .. `1.05` noon .. `1.55` Pip-Boy light on).
+pub fn compute_stealth_light_factor(
+    game_hour: f32,
+    is_interior: bool,
+    pipboy_light_on: bool,
+) -> f32 {
+    let base = if is_interior {
+        0.68
+    } else {
+        let h = game_hour.rem_euclid(24.0);
+        if !(5.0..21.0).contains(&h) {
+            0.34
+        } else if h < 8.0 {
+            let u = ((h - 5.0) / 3.0).clamp(0.0, 1.0);
+            0.34 + 0.66 * u
+        } else if h <= 17.0 {
+            let noon_u = (1.0 - ((h - 12.5).abs() / 4.5)).clamp(0.0, 1.0);
+            0.96 + 0.12 * noon_u
+        } else {
+            let u = ((21.0 - h) / 4.0).clamp(0.0, 1.0);
+            0.34 + 0.66 * u
+        }
+    };
+    let light_pen = if pipboy_light_on { 0.55 } else { 0.0 };
+    (base + light_pen).clamp(0.25, 1.60)
+}
+
+/// Compute player acoustic noise factor (`0.0` still/silent .. `1.5+` sprinting/heavy armor/gunfire pulse).
+pub fn compute_stealth_noise_factor(
+    movement: StealthMovementKind,
+    armor_weight: f32,
+    player_pos: Vec3,
+    noise_events: &[DetectionNoiseEvent],
+    gmst: &GmstRules,
+) -> f32 {
+    let run_scale = (gmst.sneak_running_mult / 1.5).clamp(0.6, 2.0);
+    let move_noise = match movement {
+        StealthMovementKind::Still => 0.0,
+        StealthMovementKind::SneakWalk => 0.18,
+        StealthMovementKind::Walk => 0.42,
+        StealthMovementKind::Run => 0.72 * run_scale,
+        StealthMovementKind::Sprint => 1.10 * run_scale,
+    };
+    let boot_noise = if movement == StealthMovementKind::Still {
+        0.0
+    } else {
+        let denom = (gmst.sneak_boot_weight_base.max(4.0)) * 2.5;
+        ((armor_weight.max(0.0) * gmst.sneak_boot_weight_mult) / denom).clamp(0.0, 0.85)
+    };
+    let mut pulse_noise = 0.0f32;
+    for ev in noise_events {
+        if ev.ttl_secs <= 0.0 || ev.sound_level <= 0.0 {
+            continue;
+        }
+        let d = ev.pos.sub(player_pos).length();
+        if d <= 1600.0 {
+            let atten = (1.0 - d / 1600.0).clamp(0.15, 1.0);
+            let contrib = (ev.sound_level / 100.0) * 1.15 * atten;
+            pulse_noise = pulse_noise.max(contrib);
+        }
+    }
+    (move_noise + boot_noise + pulse_noise).clamp(0.0, 2.2)
+}
+
+/// Resolve an actor's effective Perception (`1..=10`, default `5`) from ESM NPC/CREA metadata.
+pub fn actor_perception(esm: Option<&EsmIndex>, actor: &ActorInstance) -> u8 {
+    if actor.is_creature {
+        return esm
+            .and_then(|e| e.creatures.get(&actor.base_id))
+            .map(|c| (4 + (c.level.clamp(1, 24) / 6)) as u8)
+            .unwrap_or(5)
+            .clamp(3, 9);
+    }
+    esm.and_then(|e| e.npcs.get(&actor.base_id))
+        .map(|n| (4 + (n.level.clamp(1, 24) / 6)) as u8)
+        .unwrap_or(5)
+        .clamp(3, 9)
+}
+
+/// Evaluate live Fallout Light + Noise + Witness Stealth Detection from illumination, acoustic
+/// noise pulses, target Perception, player Sneak skill, `GMST` multipliers, distance, facing cone,
+/// and LOS raycasts!
+pub fn evaluate_stealth(q: &StealthQuery<'_>) -> StealthEvaluation {
+    let light_factor = compute_stealth_light_factor(q.game_hour, q.is_interior, q.pipboy_light_on);
+    let noise_factor = compute_stealth_noise_factor(
+        q.movement,
+        q.equipped_armor_weight,
+        q.player_pos,
+        q.noise_events,
+        q.gmst,
+    );
+    if !q.crouching {
+        return StealthEvaluation {
+            state: StealthState::Standing,
+            light_factor,
+            noise_factor,
+            max_detection_score: 0.0,
+            detected_by_hostile: false,
+            detected_by_witness: false,
+        };
+    }
+
+    let skill_coeff = (q.gmst.sneak_skill_mult * 0.0124).clamp(0.004, 0.012);
+    let sneak_factor = (1.0 - (q.sneak_skill.min(100) as f32) * skill_coeff).clamp(0.28, 1.0);
+    let light_mult = (light_factor * (q.gmst.sneak_light_mult / 1.4)).clamp(0.25, 2.0);
+    let max_dist = if q.is_interior {
+        q.gmst.sneak_max_distance.min(1450.0)
+    } else {
+        q.gmst.sneak_max_distance.clamp(1400.0, 2600.0)
+    };
+    let sound_los_mult = q.gmst.sneak_sound_los_mult.clamp(0.05, 0.50);
+
+    let mut best = StealthState::Hidden;
+    let mut max_score = 0.0f32;
+    let mut detected_by_hostile = false;
+    let mut detected_by_witness = false;
+
+    for (actor, rt) in q.actors.iter().zip(q.runtimes.iter()) {
+        if !rt.is_alive_active() {
+            continue;
+        }
+        let is_threat = rt.hostile
+            || actor.faction == FactionGroup::PowderGangers
+            || actor.faction == FactionGroup::Wildlife;
+        let is_witness = !is_threat && !actor.is_creature;
+        if !is_threat && !is_witness {
+            continue;
+        }
+
+        let to_player = q.player_pos.sub(rt.pos);
+        let dist = to_player.length();
+        if dist > max_dist {
+            continue;
+        }
+
+        let target_per = actor_perception(q.esm, actor);
+        let perc_mult = 0.70 + (target_per as f32) * 0.06;
+
+        let actor_eye = Vec3::new(
+            rt.pos.x,
+            rt.pos.y,
+            rt.pos.z + (actor.local_height * 0.82).max(40.0),
+        );
+        let eye_delta = q.player_eye.sub(actor_eye);
+        let eye_dist = eye_delta.length().max(1.0);
+        let dir = eye_delta.scale(1.0 / eye_dist);
+        let has_los = q
+            .collider
+            .raycast_distance(actor_eye, dir, (eye_dist - 24.0).max(1.0))
+            .map(|hit_d| hit_d >= eye_dist - 26.0)
+            .unwrap_or(true);
+
+        let fwd = Vec3::new(rt.yaw_rad.sin(), rt.yaw_rad.cos(), 0.0);
+        let horiz = Vec3::new(to_player.x, to_player.y, 0.0).normalize_or_z();
+        let facing_dot = fwd.dot(horiz);
+        let facing_mult = if facing_dot > 0.35 {
+            1.30
+        } else if facing_dot > -0.2 {
+            0.85
+        } else {
+            0.48
+        };
+
+        // Acoustic proximity to any active 3D noise event (even if emitted away from player)
+        let mut local_noise = noise_factor;
+        for ev in q.noise_events {
+            if ev.ttl_secs <= 0.0 || ev.sound_level <= 0.0 {
+                continue;
+            }
+            let ed = ev.pos.sub(rt.pos).length();
+            if ed <= 1600.0 {
+                let atten = (1.0 - ed / 1600.0).clamp(0.15, 1.0);
+                let heard = (ev.sound_level / 100.0) * 1.25 * atten;
+                local_noise = local_noise.max(heard);
+            }
+        }
+        let acoustic_los = if has_los { 1.0 } else { (sound_los_mult * 4.5).clamp(0.30, 0.85) };
+        let acoustic_reach = (local_noise * 760.0 * perc_mult * sneak_factor * acoustic_los).max(0.0);
+        let visual_mult = if has_los {
+            light_mult * facing_mult * perc_mult
+        } else {
+            0.18 * perc_mult
+        };
+
+        if is_threat {
+            let danger_dist = (320.0 * sneak_factor * visual_mult).max(
+                if local_noise >= 0.85 && has_los {
+                    (acoustic_reach * 0.42).min(340.0)
+                } else {
+                    0.0
+                },
+            );
+            let caution_dist = (780.0 * sneak_factor * visual_mult).max(acoustic_reach);
+            let score = if caution_dist > 1.0 {
+                (1.0 - dist / (caution_dist * 1.2)).clamp(0.0, 1.0) * 100.0
+            } else {
+                0.0
+            };
+            max_score = max_score.max(score);
+
+            if has_los
+                && (dist <= danger_dist
+                    || (rt.state == ActorAiState::Attack && dist <= caution_dist))
+            {
+                return StealthEvaluation {
+                    state: StealthState::Danger,
+                    light_factor,
+                    noise_factor: local_noise,
+                    max_detection_score: 100.0,
+                    detected_by_hostile: true,
+                    detected_by_witness,
+                };
+            }
+            if dist <= caution_dist
+                || (rt.state == ActorAiState::Chase && dist <= caution_dist * 1.25)
+            {
+                detected_by_hostile = true;
+                best = StealthState::Caution;
+            }
+        } else if is_witness {
+            // Living non-hostile witnesses produce `[DETECTED]` when spotting or hearing the sneaking player.
+            let witness_visual = if has_los {
+                460.0 * sneak_factor * light_mult * facing_mult * perc_mult
+            } else {
+                0.0
+            };
+            let witness_reach = witness_visual.max(acoustic_reach * 0.88);
+            if witness_reach > 1.0 && dist <= witness_reach {
+                let score = (1.0 - dist / (witness_reach * 1.25)).clamp(0.0, 1.0) * 85.0;
+                max_score = max_score.max(score);
+                detected_by_witness = true;
+                if best == StealthState::Hidden {
+                    best = StealthState::Detected;
+                }
+            }
+        }
+    }
+
+    StealthEvaluation {
+        state: best,
+        light_factor,
+        noise_factor,
+        max_detection_score: max_score,
+        detected_by_hostile,
+        detected_by_witness,
+    }
+}
+
+/// Full Light + Noise + Witness Stealth helper returning the live `StealthState`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_stealth_state_full(
+    crouching: bool,
+    player_pos: Vec3,
+    player_eye: Vec3,
+    sneak_skill: u8,
+    game_hour: f32,
+    is_interior: bool,
+    pipboy_light_on: bool,
+    movement: StealthMovementKind,
+    equipped_armor_weight: f32,
+    noise_events: &[DetectionNoiseEvent],
+    gmst: &GmstRules,
+    esm: Option<&EsmIndex>,
+    actors: &[ActorInstance],
+    runtimes: &[ActorRuntime],
+    collider: &SpatialCollider,
+) -> StealthState {
+    evaluate_stealth(&StealthQuery {
+        crouching,
+        player_pos,
+        player_eye,
+        sneak_skill,
+        game_hour,
+        is_interior,
+        pipboy_light_on,
+        movement,
+        equipped_armor_weight,
+        noise_events,
+        gmst,
+        esm,
+        actors,
+        runtimes,
+        collider,
+    })
+    .state
+}
+
+/// Compute live Fallout Stealth state (`[HIDDEN]` / `[DETECTED]` / `[CAUTION]` / `[DANGER]`)
+/// with sensible daytime/still defaults (backwards-compatible wrapper over `evaluate_stealth`).
 pub fn compute_stealth_state(
     crouching: bool,
     player_pos: Vec3,
@@ -3670,60 +4172,25 @@ pub fn compute_stealth_state(
     runtimes: &[ActorRuntime],
     collider: &SpatialCollider,
 ) -> StealthState {
-    if !crouching {
-        return StealthState::Standing;
-    }
-    let sneak_factor = (1.0 - (sneak_skill.min(100) as f32) * 0.0062).clamp(0.32, 1.0);
-    let mut best = StealthState::Hidden;
-
-    for (actor, rt) in actors.iter().zip(runtimes.iter()) {
-        if !rt.is_alive_active() {
-            continue;
-        }
-        let is_threat = rt.hostile
-            || actor.faction == FactionGroup::PowderGangers
-            || actor.faction == FactionGroup::Wildlife;
-        if !is_threat {
-            continue;
-        }
-        let to_player = player_pos.sub(rt.pos);
-        let dist = to_player.length();
-        if dist > 1400.0 {
-            continue;
-        }
-        let actor_eye = Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (actor.local_height * 0.82).max(40.0));
-        let eye_delta = player_eye.sub(actor_eye);
-        let eye_dist = eye_delta.length().max(1.0);
-        let dir = eye_delta.scale(1.0 / eye_dist);
-        let has_los = collider
-            .raycast_distance(actor_eye, dir, (eye_dist - 24.0).max(1.0))
-            .map(|hit_d| hit_d >= eye_dist - 26.0)
-            .unwrap_or(true);
-
-        let fwd = Vec3::new(rt.yaw_rad.sin(), rt.yaw_rad.cos(), 0.0);
-        let horiz = Vec3::new(to_player.x, to_player.y, 0.0).normalize_or_z();
-        let facing_dot = fwd.dot(horiz);
-        let facing_mult = if facing_dot > 0.35 {
-            1.28
-        } else if facing_dot > -0.2 {
-            0.85
-        } else {
-            0.52
-        };
-
-        let los_mult = if has_los { 1.0 } else { 0.25 };
-        let danger_dist = 320.0 * sneak_factor * facing_mult * los_mult;
-        let caution_dist = 780.0 * sneak_factor * facing_mult * los_mult;
-
-        if has_los && (dist <= danger_dist || (rt.state == ActorAiState::Attack && dist <= caution_dist)) {
-            return StealthState::Danger;
-        }
-        if dist <= caution_dist || (rt.state == ActorAiState::Chase && dist <= caution_dist * 1.25) {
-            best = StealthState::Caution;
-        }
-    }
-
-    best
+    let gmst = GmstRules::authentic_fnv_defaults();
+    evaluate_stealth(&StealthQuery {
+        crouching,
+        player_pos,
+        player_eye,
+        sneak_skill,
+        game_hour: 12.0,
+        is_interior: false,
+        pipboy_light_on: false,
+        movement: StealthMovementKind::Still,
+        equipped_armor_weight: 0.0,
+        noise_events: &[],
+        gmst: &gmst,
+        esm: None,
+        actors,
+        runtimes,
+        collider,
+    })
+    .state
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3770,6 +4237,26 @@ pub struct ActorRuntime {
     pub active_idle_edid: Option<String>,
     /// Route A Phase 3: 6-limb condition percentages `[Head, Torso, LeftArm, RightArm, LeftLeg, RightLeg]` (`0..=100`).
     pub limb_conditions: [f32; 6],
+    // ---- Engine Stage 1: Transforms, Physics Knockdown, Animation & Visual Overrides ----
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub scale_override: f32,
+    pub alpha: f32,
+    /// `0` = normal, `1` = Energy Ash Pile, `2` = Plasma Goo Pile (`AttachAshPile`).
+    pub ash_pile_kind: u8,
+    /// Dynamic `CSTY` Combat Style FormID override (`SetCombatStyle`).
+    pub combat_style_override: Option<u32>,
+    /// Live horizontal/vertical knockback impulse velocity (`PushActorAway` / `ApplyHavokImpulse`).
+    pub knockback_vel: Vec3,
+    /// Remaining knockdown duration in seconds (`>0.6` => knocked down `1`, `0..=0.6` => getting up `2`, `0` => standing `0`).
+    pub knocked_timer: f32,
+    /// Visual tumble pitch angle (radians) interpolated while knocked down & getting back up.
+    pub knocked_pitch: f32,
+    /// Active scripted animation group (`PlayGroup`) and remaining timer.
+    pub active_anim_group: Option<u16>,
+    pub anim_group_timer: f32,
+    /// Dynamic actor sneaking state (`SetForceSneak`).
+    pub sneaking: bool,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -3777,7 +4264,12 @@ pub struct ActorRuntime {
 pub struct ActorRenderPose {
     pub translation: Vec3,
     pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
     pub death_pitch: f32,
+    pub scale: f32,
+    pub alpha: f32,
+    pub ash_pile_kind: u8,
     pub alive: bool,
     pub visible: bool,
     pub world_aabb: Aabb,
@@ -3791,6 +4283,37 @@ pub struct ActorRenderPose {
 impl ActorRuntime {
     pub fn is_alive_active(&self) -> bool {
         !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
+    }
+
+    /// Authentic Fallout `GetKnockedState` value: `0=standing, 1=knocked_down, 2=getting_up`.
+    pub fn knocked_state(&self) -> u8 {
+        if self.knocked_timer > 0.60 {
+            1
+        } else if self.knocked_timer > 0.0 {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Apply a physical knockback impulse (`PushActorAway` / `ApplyHavokImpulse`), launching
+    /// horizontal slide velocity and triggering a tumble/get-up knockdown timer when strong.
+    pub fn apply_knockback(&mut self, dir: Vec3, force: f32) {
+        let horiz = Vec3::new(dir.x, dir.y, 0.0);
+        let hlen = horiz.length();
+        let unit = if hlen > 1e-4 {
+            horiz.scale(1.0 / hlen)
+        } else {
+            Vec3::new(self.yaw_rad.sin(), self.yaw_rad.cos(), 0.0)
+        };
+        let speed = (force.abs() * 26.0).clamp(40.0, 520.0);
+        let sign = if force < 0.0 { -1.0 } else { 1.0 };
+        self.knockback_vel = Vec3::new(unit.x * speed * sign, unit.y * speed * sign, 0.0);
+        if force.abs() >= 3.0 {
+            let dur = (1.1 + force.abs() * 0.08).clamp(1.2, 3.2);
+            self.knocked_timer = self.knocked_timer.max(dur);
+        }
+        self.flinch_timer = self.flinch_timer.max(0.35);
     }
 
     pub fn from_scene_actors(actors: &[ActorInstance], rpg: &RpgState) -> Vec<Self> {
@@ -3849,7 +4372,28 @@ impl ActorRuntime {
                 } else {
                     max_hp
                 };
-                Self {
+                    let saved_angles = rpg.ref_angles.get(&a.form_id).copied();
+                    let yaw_rad_eff = saved_angles
+                        .map(|ang| ang[2].to_radians())
+                        .unwrap_or(yaw_rad);
+                    let pitch_rad_eff = saved_angles.map(|ang| ang[0].to_radians()).unwrap_or(0.0);
+                    let roll_rad_eff = saved_angles.map(|ang| ang[1].to_radians()).unwrap_or(0.0);
+                    let scale_ov = rpg
+                        .ref_scales
+                        .get(&a.form_id)
+                        .copied()
+                        .unwrap_or(1.0)
+                        .clamp(0.1, 10.0);
+                    let alpha_ov = rpg
+                        .actor_alphas
+                        .get(&a.form_id)
+                        .copied()
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
+                    let ash_kind = rpg.ash_piles.get(&a.form_id).copied().unwrap_or(0);
+                    let csty_ov = rpg.actor_combat_styles.get(&a.form_id).copied();
+                    let force_snk = rpg.actor_force_sneak.get(&a.form_id).copied().unwrap_or(false);
+                    let mut rt = Self {
                     form_id: a.form_id,
                     hp,
                     max_hp,
@@ -3862,7 +4406,7 @@ impl ActorRuntime {
                     state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
-                    yaw_rad,
+                    yaw_rad: yaw_rad_eff,
                     death_pitch: if is_dead && a.skin_rig.is_none() {
                         std::f32::consts::FRAC_PI_2
                     } else {
@@ -3880,7 +4424,23 @@ impl ActorRuntime {
                     current_furniture_ref_id: None,
                     active_idle_edid: None,
                     limb_conditions: [100.0; 6],
+                    pitch_rad: pitch_rad_eff,
+                    roll_rad: roll_rad_eff,
+                    scale_override: scale_ov,
+                    alpha: alpha_ov,
+                    ash_pile_kind: ash_kind,
+                    combat_style_override: csty_ov,
+                    knockback_vel: Vec3::ZERO,
+                    knocked_timer: 0.0,
+                    knocked_pitch: 0.0,
+                    active_anim_group: rpg.actor_anim_groups.get(&a.form_id).copied(),
+                    anim_group_timer: 0.0,
+                    sneaking: force_snk,
+                };
+                if (scale_ov - 1.0).abs() > 1e-3 || saved_angles.is_some() {
+                    rt.update_aabb(a);
                 }
+                rt
             })
             .collect()
     }
@@ -3900,9 +4460,14 @@ impl ActorRuntime {
         ActorRenderPose {
             translation: self.pos,
             yaw_rad: self.yaw_rad,
+            pitch_rad: self.pitch_rad + self.knocked_pitch,
+            roll_rad: self.roll_rad,
             death_pitch: self.death_pitch,
+            scale: self.scale_override.clamp(0.1, 10.0),
+            alpha: self.alpha.clamp(0.0, 1.0),
+            ash_pile_kind: self.ash_pile_kind,
             alive: self.state != ActorAiState::Dead,
-            visible: self.state != ActorAiState::Inactive,
+            visible: self.state != ActorAiState::Inactive && self.alpha > 0.02,
             world_aabb: self.world_aabb,
             kf_animated: self.kf_animated,
             speaking_nod: speak_nod,
@@ -3915,11 +4480,15 @@ impl ActorRuntime {
     }
 
     fn update_aabb(&mut self, actor: &ActorInstance) {
-        let rot = Mat3::from_refr_euler(self.death_pitch, 0.0, self.yaw_rad);
+        let rot = Mat3::from_refr_euler(
+            self.death_pitch + self.pitch_rad + self.knocked_pitch,
+            self.roll_rad,
+            self.yaw_rad,
+        );
         let xf = Transform {
             translation: self.pos,
             rotation: rot,
-            scale: actor.transform.scale,
+            scale: actor.transform.scale * self.scale_override.clamp(0.1, 10.0),
         };
         let local = actor.local_aabb;
         let corners = [
@@ -4048,6 +4617,12 @@ pub fn step_actors_ai_with_esm(
         if rt.attack_cooldown > 0.0 {
             rt.attack_cooldown = (rt.attack_cooldown - dt).max(0.0);
         }
+        if rt.anim_group_timer > 0.0 {
+            rt.anim_group_timer = (rt.anim_group_timer - dt).max(0.0);
+            if rt.anim_group_timer <= 0.0 {
+                rt.active_anim_group = None;
+            }
+        }
 
         if rt.state == ActorAiState::Inactive {
             continue;
@@ -4059,6 +4634,45 @@ pub fn step_actors_ai_with_esm(
                 rt.update_aabb(actor);
             }
             continue;
+        }
+
+        // Integrate physical knockback velocity & knockdown/get-up tumble cycle (`PushActorAway` / `ApplyHavokImpulse`)
+        if rt.knockback_vel.length() > 2.0 || rt.knocked_timer > 0.0 {
+            if rt.knockback_vel.length() > 2.0 {
+                let nxt = Vec3::new(
+                    rt.pos.x + rt.knockback_vel.x * dt,
+                    rt.pos.y + rt.knockback_vel.y * dt,
+                    rt.pos.z,
+                );
+                let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                let gz = collider
+                    .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
+                    .map(|(z, _)| z)
+                    .or_else(|| collider.terrain().sample(res.x, res.y))
+                    .unwrap_or(rt.pos.z);
+                rt.pos = Vec3::new(res.x, res.y, gz);
+                let damp = (1.0 - dt * 4.8).max(0.0);
+                rt.knockback_vel = rt.knockback_vel.scale(damp);
+            } else {
+                rt.knockback_vel = Vec3::ZERO;
+            }
+            if rt.knocked_timer > 0.0 {
+                rt.knocked_timer = (rt.knocked_timer - dt).max(0.0);
+                let target_pitch = if rt.knocked_timer > 0.60 {
+                    std::f32::consts::FRAC_PI_2 * 0.92
+                } else {
+                    (rt.knocked_timer / 0.60).clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2 * 0.92
+                };
+                rt.knocked_pitch += (target_pitch - rt.knocked_pitch) * (dt * 10.0).min(1.0);
+                rt.update_aabb(actor);
+                continue;
+            } else if rt.knocked_pitch.abs() > 0.005 {
+                rt.knocked_pitch *= (1.0 - dt * 10.0).max(0.0);
+                rt.update_aabb(actor);
+            } else {
+                rt.knocked_pitch = 0.0;
+                rt.update_aabb(actor);
+            }
         }
 
         #[derive(Clone, Copy)]
@@ -4154,7 +4768,10 @@ pub fn step_actors_ai_with_esm(
         }
 
         if actor.has_ranged_weapon && !actor.is_creature {
-            let csty = esm.and_then(|e| e.resolve_actor_combat_style(actor.base_id, actor.is_creature));
+            let csty = rt
+                .combat_style_override
+                .and_then(|cid| esm.and_then(|e| e.combat_styles.get(&cid)))
+                .or_else(|| esm.and_then(|e| e.resolve_actor_combat_style(actor.base_id, actor.is_creature)));
             let strafe_mult = csty
                 .map(|c| c.strafe_mult.clamp(0.25, 1.5))
                 .unwrap_or(0.55);
@@ -4543,6 +5160,7 @@ pub fn fire_hitscan_shot_with_esm(
         rt.death_anim_time = 0.0;
         killed = true;
         rpg.dead_actors.insert(actor.form_id);
+        rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
         xp_awarded = 25;
         level_up_toast = rpg.award_xp(xp_awarded);
         quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
@@ -5288,5 +5906,143 @@ mod tests {
         assert_eq!(sf.effective_special()[5], 6);
         assert!((sf.max_ap - (base.max_ap + 4.0)).abs() < 1e-3);
         assert!((sf.max_weight() - (base.max_weight() - 15.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage1_light_noise_witness_stealth_transitions() {
+        let gmst = GmstRules::authentic_fnv_defaults();
+        let noon = compute_stealth_light_factor(13.0, false, false);
+        let night = compute_stealth_light_factor(2.0, false, false);
+        let night_light = compute_stealth_light_factor(2.0, false, true);
+        assert!(noon > night * 2.5);
+        assert!(night_light > night + 0.50);
+
+        let collider = SpatialCollider::default();
+        let witness = ActorInstance {
+            form_id: 0x10_4C79,
+            base_id: 0x10_4C78,
+            race_id: None,
+            name: "Chet".into(),
+            edid: "GSChet".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 100.0,
+            attack_damage: 8.0,
+            dt: 0.0,
+            hostile_by_default: false,
+            faction: FactionGroup::Neutral,
+            has_ranged_weapon: false,
+            raid_role: ActorRaidRole::Normal,
+            loot_items: Vec::new(),
+            transform: Transform {
+                translation: Vec3::new(0.0, 200.0, 0.0),
+                rotation: Mat3::from_refr_euler(0.0, 0.0, std::f32::consts::PI), // facing -Y toward origin
+                scale: 1.0,
+            },
+            local_aabb: Aabb {
+                min: Vec3::new(-20.0, -20.0, 0.0),
+                max: Vec3::new(20.0, 20.0, 112.0),
+            },
+            local_height: 112.0,
+            aabb: Aabb {
+                min: Vec3::new(-20.0, 180.0, 0.0),
+                max: Vec3::new(20.0, 220.0, 112.0),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+        };
+        let rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&[witness.clone()], &rpg);
+        rts[0].yaw_rad = std::f32::consts::PI; // facing -Y
+
+        // 1. Far away at night -> Hidden
+        let ev_hidden = evaluate_stealth(&StealthQuery {
+            crouching: true,
+            player_pos: Vec3::new(0.0, -700.0, 0.0),
+            player_eye: Vec3::new(0.0, -700.0, 64.0),
+            sneak_skill: 60,
+            game_hour: 1.0,
+            is_interior: false,
+            pipboy_light_on: false,
+            movement: StealthMovementKind::Still,
+            equipped_armor_weight: 0.0,
+            noise_events: &[],
+            gmst: &gmst,
+            esm: None,
+            actors: &[witness.clone()],
+            runtimes: &rts,
+            collider: &collider,
+        });
+        assert_eq!(ev_hidden.state, StealthState::Hidden);
+
+        // 2. Close in front of living non-hostile witness -> Detected!
+        let ev_det = evaluate_stealth(&StealthQuery {
+            crouching: true,
+            player_pos: Vec3::new(0.0, 90.0, 0.0),
+            player_eye: Vec3::new(0.0, 90.0, 64.0),
+            sneak_skill: 30,
+            game_hour: 13.0,
+            is_interior: false,
+            pipboy_light_on: false,
+            movement: StealthMovementKind::Still,
+            equipped_armor_weight: 0.0,
+            noise_events: &[],
+            gmst: &gmst,
+            esm: None,
+            actors: &[witness.clone()],
+            runtimes: &rts,
+            collider: &collider,
+        });
+        assert_eq!(ev_det.state, StealthState::Detected);
+        assert!(ev_det.detected_by_witness);
+
+        // 3. Hostile at mid range with loud noise pulse -> Caution; close daytime -> Danger!
+        rts[0].hostile = true;
+        let pulse = [DetectionNoiseEvent {
+            pos: Vec3::new(0.0, -250.0, 0.0),
+            owner_ref_id: crate::script::PLAYER_REF_ID,
+            sound_level: 100.0,
+            ttl_secs: 3.0,
+        }];
+        let ev_caut = evaluate_stealth(&StealthQuery {
+            crouching: true,
+            player_pos: Vec3::new(0.0, -250.0, 0.0),
+            player_eye: Vec3::new(0.0, -250.0, 64.0),
+            sneak_skill: 35,
+            game_hour: 1.0,
+            is_interior: false,
+            pipboy_light_on: false,
+            movement: StealthMovementKind::Still,
+            equipped_armor_weight: 0.0,
+            noise_events: &pulse,
+            gmst: &gmst,
+            esm: None,
+            actors: &[witness.clone()],
+            runtimes: &rts,
+            collider: &collider,
+        });
+        assert_eq!(ev_caut.state, StealthState::Caution);
+
+        let ev_dng = evaluate_stealth(&StealthQuery {
+            crouching: true,
+            player_pos: Vec3::new(0.0, 100.0, 0.0),
+            player_eye: Vec3::new(0.0, 100.0, 64.0),
+            sneak_skill: 20,
+            game_hour: 13.0,
+            is_interior: false,
+            pipboy_light_on: true,
+            movement: StealthMovementKind::Sprint,
+            equipped_armor_weight: 18.0,
+            noise_events: &pulse,
+            gmst: &gmst,
+            esm: None,
+            actors: &[witness],
+            runtimes: &rts,
+            collider: &collider,
+        });
+        assert_eq!(ev_dng.state, StealthState::Danger);
     }
 }
