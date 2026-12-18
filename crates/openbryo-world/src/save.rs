@@ -7,13 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::rpg::{
-    InventoryItem, Perk, QuestProgress, RpgState, Trait, DOC_CLINIC_STAGE_BEDSIDE,
-    DOC_CLINIC_STAGE_COMPLETE, DOC_CLINIC_STAGE_TO_FRONT_DOOR, GUIDED_STAGE_MEET_SUNNY,
-    GUIDED_STAGE_TALK_DOC,
-};
+use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 3;
+pub const SAVE_FORMAT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -40,6 +36,7 @@ pub struct SaveData {
     pub caps: u32,
     pub special: [u8; 7],
     pub courier_name: String,
+    pub player_is_female: bool,
     pub traits: Vec<u8>,
     pub tag_skills: [bool; 13],
     pub skill_points_spent: [u8; 13],
@@ -59,17 +56,20 @@ pub struct SaveData {
     pub actor_loot: Vec<(u32, Vec<(u32, u32)>)>,
     pub talked_to_npcs: Vec<u32>,
     pub geckos_killed: u32,
-    pub guided_stage: u16,
-    pub doc_clinic_stage: u8,
     pub has_pipboy: bool,
+    pub is_hardcore: bool,
     pub discovered_locations: Vec<String>,
     pub tracked_quest_id: Option<u32>,
-    pub starter_kit_announced: bool,
-    pub special_tuned_at_clinic: bool,
     pub quests: Vec<(u32, String, String, i16, bool, String)>,
+    pub completed_stages: Vec<(u32, i16)>,
+    pub displayed_objectives: Vec<(u32, i32)>,
+    pub completed_objectives: Vec<(u32, i32)>,
     pub globals: Vec<(u32, f32)>,
     pub unlocked_refs: Vec<u32>,
     pub disabled_refs: Vec<u32>,
+    pub destroyed_refs: Vec<u32>,
+    pub said_infos: Vec<u32>,
+    pub known_topics: Vec<u32>,
     pub script_locals: Vec<(u32, u16, f32)>,
     pub hacked_terminals: Vec<u32>,
     pub broken_bottles: Vec<u32>,
@@ -154,6 +154,26 @@ impl SaveData {
         let mut disabled_refs: Vec<u32> = rpg.disabled_refs.iter().copied().collect();
         disabled_refs.sort_unstable();
 
+        let mut destroyed_refs: Vec<u32> = rpg.destroyed_refs.iter().copied().collect();
+        destroyed_refs.sort_unstable();
+
+        let mut said_infos: Vec<u32> = rpg.said_infos.iter().copied().collect();
+        said_infos.sort_unstable();
+
+        let mut known_topics: Vec<u32> = rpg.known_topics.iter().copied().collect();
+        known_topics.sort_unstable();
+
+        let mut completed_stages: Vec<(u32, i16)> = rpg.completed_stages.iter().copied().collect();
+        completed_stages.sort_unstable();
+
+        let mut displayed_objectives: Vec<(u32, i32)> =
+            rpg.displayed_objectives.iter().copied().collect();
+        displayed_objectives.sort_unstable();
+
+        let mut completed_objectives: Vec<(u32, i32)> =
+            rpg.completed_objectives.iter().copied().collect();
+        completed_objectives.sort_unstable();
+
         let mut script_locals: Vec<(u32, u16, f32)> = rpg
             .script_locals
             .iter()
@@ -211,6 +231,7 @@ impl SaveData {
             caps: rpg.caps,
             special: rpg.special,
             courier_name: rpg.courier_name.clone(),
+            player_is_female: rpg.player_is_female,
             traits,
             tag_skills: rpg.tag_skills,
             skill_points_spent: rpg.skill_points_spent,
@@ -230,13 +251,10 @@ impl SaveData {
             actor_loot,
             talked_to_npcs,
             geckos_killed: rpg.geckos_killed,
-            guided_stage: rpg.guided_stage,
-            doc_clinic_stage: rpg.doc_clinic_stage,
             has_pipboy: rpg.has_pipboy,
+            is_hardcore: rpg.is_hardcore,
             discovered_locations,
             tracked_quest_id: rpg.tracked_quest_id,
-            starter_kit_announced: rpg.starter_kit_announced,
-            special_tuned_at_clinic: rpg.special_tuned_at_clinic,
             quests: rpg
                 .quests
                 .iter()
@@ -251,9 +269,15 @@ impl SaveData {
                     )
                 })
                 .collect(),
+            completed_stages,
+            displayed_objectives,
+            completed_objectives,
             globals,
             unlocked_refs,
             disabled_refs,
+            destroyed_refs,
+            said_infos,
+            known_topics,
             script_locals,
             hacked_terminals,
             broken_bottles,
@@ -333,6 +357,15 @@ impl SaveData {
             reputations.insert(rep_id, (fame, infamy));
         }
 
+        let mut tag_skill_slots = [None; 3];
+        let mut slot_i = 0usize;
+        for sk in Skill::ALL {
+            if self.tag_skills[sk.index()] && slot_i < 3 {
+                tag_skill_slots[slot_i] = Some(sk);
+                slot_i += 1;
+            }
+        }
+
         RpgState {
             hp: self.hp.clamp(1.0, self.max_hp.max(1.0)),
             max_hp: self.max_hp.max(10.0),
@@ -348,8 +381,11 @@ impl SaveData {
             } else {
                 self.courier_name.clone()
             },
+            player_is_female: self.player_is_female,
+            player_furniture_ref_id: None,
             traits: self.traits.iter().filter_map(|&id| Trait::from_id(id)).collect(),
             tag_skills: self.tag_skills,
+            tag_skill_slots,
             skill_points_spent: self.skill_points_spent,
             perks: self.perks.iter().filter_map(|&id| Perk::from_id(id)).collect(),
             pending_skill_points: self.pending_skill_points,
@@ -385,23 +421,24 @@ impl SaveData {
                     objective: objective.clone(),
                 })
                 .collect(),
-            guided_stage: self.guided_stage,
-            doc_clinic_stage: self.doc_clinic_stage,
             has_pipboy: self.has_pipboy,
             discovered_locations: self.discovered_locations.iter().cloned().collect(),
             god_mode: false,
             tracked_quest_id: self.tracked_quest_id,
-            starter_kit_announced: self.starter_kit_announced,
-            special_tuned_at_clinic: self.special_tuned_at_clinic,
+            is_hardcore: self.is_hardcore,
+            time_scale: 1.0,
             talked_to_npcs: self.talked_to_npcs.iter().copied().collect::<HashSet<_>>(),
             geckos_killed: self.geckos_killed,
             globals,
             unlocked_refs: self.unlocked_refs.iter().copied().collect::<HashSet<_>>(),
             disabled_refs: self.disabled_refs.iter().copied().collect::<HashSet<_>>(),
+            destroyed_refs: self.destroyed_refs.iter().copied().collect::<HashSet<_>>(),
+            said_infos: self.said_infos.iter().copied().collect::<HashSet<_>>(),
+            known_topics: self.known_topics.iter().copied().collect::<HashSet<_>>(),
             script_locals,
-            completed_stages: HashSet::new(),
-            displayed_objectives: HashSet::new(),
-            completed_objectives: HashSet::new(),
+            completed_stages: self.completed_stages.iter().copied().collect(),
+            displayed_objectives: self.displayed_objectives.iter().copied().collect(),
+            completed_objectives: self.completed_objectives.iter().copied().collect(),
             notes: HashSet::new(),
             reputations,
             merchant_caps: HashMap::new(),
@@ -480,7 +517,11 @@ impl SaveData {
         }
         let _ = std::fmt::Write::write_fmt(
             &mut out,
-            format_args!("],\n  \"courier_name\": {},\n  \"traits\": [", json_str(&self.courier_name)),
+            format_args!(
+                "],\n  \"courier_name\": {},\n  \"player_is_female\": {},\n  \"traits\": [",
+                json_str(&self.courier_name),
+                self.player_is_female,
+            ),
         );
         for (i, &v) in self.traits.iter().enumerate() {
             if i > 0 {
@@ -527,13 +568,10 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"doc_clinic_stage\": {},\n  \"has_pipboy\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
+                ",\n  \"weapon_holstered\": {},\n  \"has_pipboy\": {},\n  \"is_hardcore\": {}",
                 self.weapon_holstered,
-                self.guided_stage,
-                self.doc_clinic_stage,
                 self.has_pipboy,
-                self.starter_kit_announced,
-                self.special_tuned_at_clinic,
+                self.is_hardcore,
             ),
         );
         out.push_str(",\n  \"discovered_locations\": [");
@@ -601,7 +639,34 @@ impl SaveData {
         write_u32_list(&mut out, "unlocked_refs", &self.unlocked_refs);
         out.push_str(",\n");
         write_u32_list(&mut out, "disabled_refs", &self.disabled_refs);
-        out.push_str(",\n  \"globals\": [");
+        out.push_str(",\n");
+        write_u32_list(&mut out, "destroyed_refs", &self.destroyed_refs);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "said_infos", &self.said_infos);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "known_topics", &self.known_topics);
+        out.push_str(",\n  \"completed_stages\": [");
+        for (i, &(q, s)) in self.completed_stages.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{q}, {s}]"));
+        }
+        out.push_str("],\n  \"displayed_objectives\": [");
+        for (i, &(q, o)) in self.displayed_objectives.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{q}, {o}]"));
+        }
+        out.push_str("],\n  \"completed_objectives\": [");
+        for (i, &(q, o)) in self.completed_objectives.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{q}, {o}]"));
+        }
+        out.push_str("],\n  \"globals\": [");
         for (i, &(k, v)) in self.globals.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -893,15 +958,6 @@ impl SaveData {
 
         let has_pipboy_val = get_bool("has_pipboy", true);
         let char_created_val = get_bool("char_created", false);
-        let guided_stage_val = get_u32("guided_stage", GUIDED_STAGE_TALK_DOC as u32) as u16;
-        let default_doc_stage = if has_pipboy_val {
-            DOC_CLINIC_STAGE_COMPLETE as u32
-        } else if char_created_val {
-            DOC_CLINIC_STAGE_TO_FRONT_DOOR as u32
-        } else {
-            DOC_CLINIC_STAGE_BEDSIDE as u32
-        };
-        let doc_clinic_stage_val = get_u32("doc_clinic_stage", default_doc_stage).min(3) as u8;
         let mut discovered_locations = Vec::new();
         if let Some(JsonVal::Array(arr)) = map.get("discovered_locations") {
             for item in arr {
@@ -911,10 +967,37 @@ impl SaveData {
                     }
                 }
             }
-        } else if has_pipboy_val && guided_stage_val >= GUIDED_STAGE_MEET_SUNNY {
-            // Backward-compatible default for pre-PR#15 saves already outside Goodsprings clinic
-            discovered_locations.push("Goodsprings".to_string());
         }
+        let parse_i16_pairs = |k: &str| -> Vec<(u32, i16)> {
+            let mut out = Vec::new();
+            if let Some(JsonVal::Array(arr)) = map.get(k) {
+                for item in arr {
+                    if let JsonVal::Array(pair) = item {
+                        if pair.len() >= 2 {
+                            if let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                                out.push((a as u32, b as i16));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let parse_i32_pairs = |k: &str| -> Vec<(u32, i32)> {
+            let mut out = Vec::new();
+            if let Some(JsonVal::Array(arr)) = map.get(k) {
+                for item in arr {
+                    if let JsonVal::Array(pair) = item {
+                        if pair.len() >= 2 {
+                            if let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                                out.push((a as u32, b as i32));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
 
         Ok(Self {
             version: get_u32("version", SAVE_FORMAT_VERSION),
@@ -940,6 +1023,7 @@ impl SaveData {
             caps: get_u32("caps", 50),
             special,
             courier_name: get_str("courier_name", "Courier Six"),
+            player_is_female: get_bool("player_is_female", false),
             traits,
             tag_skills,
             skill_points_spent,
@@ -959,17 +1043,20 @@ impl SaveData {
             actor_loot: parse_nested_pairs("actor_loot"),
             talked_to_npcs: parse_u32s("talked_to_npcs"),
             geckos_killed: get_u32("geckos_killed", 0),
-            guided_stage: guided_stage_val,
-            doc_clinic_stage: doc_clinic_stage_val,
             has_pipboy: has_pipboy_val,
+            is_hardcore: get_bool("is_hardcore", false),
             discovered_locations,
             tracked_quest_id: get_opt_u32("tracked_quest_id"),
-            starter_kit_announced: get_bool("starter_kit_announced", false),
-            special_tuned_at_clinic: get_bool("special_tuned_at_clinic", false),
             quests,
+            completed_stages: parse_i16_pairs("completed_stages"),
+            displayed_objectives: parse_i32_pairs("displayed_objectives"),
+            completed_objectives: parse_i32_pairs("completed_objectives"),
             globals,
             unlocked_refs: parse_u32s("unlocked_refs"),
             disabled_refs: parse_u32s("disabled_refs"),
+            destroyed_refs: parse_u32s("destroyed_refs"),
+            said_infos: parse_u32s("said_infos"),
+            known_topics: parse_u32s("known_topics"),
             script_locals,
             hacked_terminals: parse_u32s("hacked_terminals"),
             broken_bottles: parse_u32s("broken_bottles"),
@@ -1760,8 +1847,9 @@ mod tests {
         rpg.xp = 75;
         rpg.equipped_weapon = Some(0x000e_3778);
         rpg.weapon_holstered = true;
-        rpg.guided_stage = 30;
-        rpg.starter_kit_announced = true;
+        rpg.player_is_female = true;
+        rpg.said_infos.insert(0x0010_558f);
+        rpg.displayed_objectives.insert((0x0010_4c1c, 40));
         rpg.equipped_armor = Some(0x0002_0423);
         rpg.inventory.push(InventoryItem {
             form_id: 0x000e_3778,
@@ -1829,8 +1917,9 @@ mod tests {
         assert_eq!(loaded.xp, 75);
         assert_eq!(loaded.equipped_weapon, Some(0x000e_3778));
         assert!(loaded.weapon_holstered);
-        assert_eq!(loaded.guided_stage, 30);
-        assert!(loaded.starter_kit_announced);
+        assert!(loaded.player_is_female);
+        assert_eq!(loaded.said_infos, vec![0x0010_558f]);
+        assert_eq!(loaded.displayed_objectives, vec![(0x0010_4c1c, 40)]);
         assert_eq!(loaded.equipped_armor, Some(0x0002_0423));
         assert_eq!(loaded.ammo_in_clip, vec![(0x000e_3778, 11)]);
         assert_eq!(loaded.picked_up_refs, vec![0x0010_5bf3]);

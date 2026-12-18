@@ -9,6 +9,7 @@ mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
 mod pr15_authentic_test;
+mod route_a_phase1_test;
 mod script_director_test;
 
 use std::collections::HashSet;
@@ -66,8 +67,10 @@ use openbryo_world::actors::{
     reskin_actor_death_collapse, reskin_actor_with_kf_mode, reskin_actor_with_kf_speaking,
     ActorAnimKind, AnimLibrary,
 };
+use openbryo_world::cheats;
 use openbryo_world::director::{
-    collect_reputation_standings, ReputationBannerEvent, SceneSpeechStartEvent, ScriptDirector,
+    collect_reputation_standings, DirectorTickOutput, ReputationBannerEvent, SceneSpeechStartEvent,
+    ScriptDirector,
 };
 use openbryo_world::gameplay::{
     required_lockpick_skill, step_dynamite_projectiles, throw_dynamite, ActiveDynamite,
@@ -77,7 +80,7 @@ use openbryo_world::gameplay::{
 };
 use openbryo_world::identity::{
     door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
-    is_joe_cobb, is_ringo, is_stimpak_item, is_sunny_smiles, is_trudy, is_victor, utf8_preview,
+    is_joe_cobb, is_stimpak_item, is_sunny_smiles, is_trudy, is_victor, utf8_preview,
 };
 use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
@@ -88,21 +91,15 @@ use openbryo_world::polish::{
     is_world_radio_on, step_speaking_motion, toggle_world_radio, ClinicWakeupState, LocalMapData,
     LocalMapNpcKind, SleepWaitState, TheftOutcome,
 };
-use openbryo_world::radiant::{
-    pick_ambient_hello_bark, AmbientBarkEvent, DocClinicPhase, RadiantAiState,
-};
+use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
     compute_stealth_state, fire_hitscan_shot, fire_hitscan_shot_ex, step_actors_ai,
-    step_actors_ai_ex, sync_scripted_actors, ActorAiState, ActorRenderPose, ActorRuntime,
-    DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome, Skill, StealthState,
-    StimpakOutcome, Trait, UseItemOutcome, WaypointTargetKind, COURIER_NAME_PRESETS_EN,
-    COURIER_NAME_PRESETS_ZH, DOC_CLINIC_STAGE_BEDSIDE, DOC_CLINIC_STAGE_COMPLETE,
-    DOC_CLINIC_STAGE_TO_FRONT_DOOR, DOC_CLINIC_STAGE_TO_TESTER, FAST_TRAVEL_LOCATIONS,
-    GUIDED_STAGE_CH1_COMPLETE, GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_GUNFIGHT,
-    GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_MEET_SUNNY,
-    GUIDED_STAGE_RECRUIT_TOWN, GUIDED_STAGE_TALK_DOC,
+    step_actors_ai_ex, ActorAiState, ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory,
+    Perk, RpgState, ShotOutcome, Skill, StealthState, StimpakOutcome, Trait, UseItemOutcome,
+    WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
 };
+use openbryo_world::script::{CharGenHookRequest, PLAYER_REF_ID};
 use openbryo_world::save::{
     now_unix_secs, resolve_save_dir, resolve_save_path, SaveData, SaveManager, SaveSlotId,
     UserSettings,
@@ -173,6 +170,7 @@ struct CliArgs {
     test_script_director: bool,
     test_authentic_polish: bool,
     test_pr15_authentic: bool,
+    test_route_a_phase1: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -223,6 +221,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_script_director = false;
     let mut test_authentic_polish = false;
     let mut test_pr15_authentic = false;
+    let mut test_route_a_phase1 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -345,6 +344,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-script-director" => test_script_director = true,
             "--test-authentic-polish" => test_authentic_polish = true,
             "--test-pr15-authentic" => test_pr15_authentic = true,
+            "--test-route-a-phase1" => test_route_a_phase1 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -401,6 +401,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_script_director,
         test_authentic_polish,
         test_pr15_authentic,
+        test_route_a_phase1,
         bench_pack,
         cam_override,
     })
@@ -479,6 +480,7 @@ fn print_usage() {
           --test-living-world     Run automated Living World NAVM, Radiant AI, MESG & Progression tests\n\
           --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
+          --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -755,6 +757,11 @@ struct LootOverlayState {
 #[derive(Clone, Debug)]
 struct CharGenOverlayState {
     step: u8,
+    /// When triggered by an authentic Bethesda `SCDA` hook (`GetPlayerName`, `ShowRaceMenu`,
+    /// `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`), completes only that step
+    /// and returns control to `ScriptDirector`. `None` runs the full 3-step wizard (`--cheats`).
+    hook_mode: Option<CharGenHookRequest>,
+    special_budget: i32,
     special: [u8; 7],
     special_selected: usize,
     tag_skills: [bool; 13],
@@ -806,6 +813,8 @@ impl CharGenOverlayState {
         };
         Self {
             step: 0,
+            hook_mode: None,
+            special_budget: 40,
             special,
             special_selected: 0,
             tag_skills: rpg.tag_skills,
@@ -817,6 +826,58 @@ impl CharGenOverlayState {
             step3_selected: 0,
             status: String::new(),
         }
+    }
+
+    /// Construct a single-step overlay directly from a Bethesda `SCDA` CharGen hook.
+    fn from_hook(hook: CharGenHookRequest, rpg: &RpgState, lang: UiLang) -> Self {
+        let mut st = Self::from_rpg_with_lang(rpg, lang);
+        match hook {
+            CharGenHookRequest::Name | CharGenHookRequest::Race => {
+                st.step = 2;
+                st.step3_selected = 0;
+                st.status = lang
+                    .pick(
+                        "Choose your Courier name ([Enter/A] or [X] to confirm).",
+                        "选择信使姓名（按 [Enter/A] 或 [X] 确认继续）。",
+                    )
+                    .to_string();
+            }
+            CharGenHookRequest::Special { points } => {
+                st.step = 0;
+                let budget = if points >= 7 { points.min(70) as i32 } else { 40 };
+                st.special_budget = budget;
+                let cur_sum: i32 = st.special.iter().map(|&v| v as i32).sum();
+                if cur_sum > budget {
+                    st.special = [5, 5, 5, 5, 5, 5, 5];
+                }
+            }
+            CharGenHookRequest::TagSkills { .. } => {
+                st.step = 1;
+                // Pre-populated with the exact 3 Tag Skills computed by real `VCG01TestSCRIPT`!
+                st.tag_skills = rpg.tag_skills;
+                let tagged = st.tag_skills.iter().filter(|&&b| b).count();
+                if tagged == 3 {
+                    st.status = lang
+                        .pick(
+                            "Doc Mitchell's psych test recommended 3 Tag Skills — press [Enter/X] to confirm.",
+                            "米切尔医生根据心理测试推荐了 3 项专长技能 — 按 [Enter/X] 确认。",
+                        )
+                        .to_string();
+                }
+            }
+            CharGenHookRequest::Traits => {
+                st.step = 2;
+                st.step3_selected = 1;
+                st.status = lang
+                    .pick(
+                        "Select up to 2 classic Mojave Traits, then press [Enter/X] to confirm.",
+                        "可选最多 2 项经典莫哈韦特质，按 [Enter/X] 确认完成。",
+                    )
+                    .to_string();
+            }
+        }
+        st.hook_mode = Some(hook);
+        st
     }
 
     fn cycle_name_preset(&mut self, delta: i32, lang: UiLang) {
@@ -852,7 +913,7 @@ impl CharGenOverlayState {
 
     fn points_remaining(&self) -> i32 {
         let spent: i32 = self.special.iter().map(|&v| v as i32).sum();
-        40 - spent
+        self.special_budget - spent
     }
 
     fn preview_skills(&self, rpg: &RpgState) -> [u8; 13] {
@@ -1925,6 +1986,7 @@ fn build_sleep_wait_ui(sw: &SleepWaitState, location: &str, lang: UiLang) -> Sle
 
 #[allow(clippy::too_many_arguments)]
 fn build_local_map_ui(
+    esm: &EsmIndex,
     scene: &Scene,
     player: &PlayerController,
     rpg: &RpgState,
@@ -1933,7 +1995,7 @@ fn build_local_map_ui(
     hour: f32,
     lang: UiLang,
 ) -> PipBoyLocalMapUi {
-    let wp = rpg.resolve_quest_waypoint(player.foot_pos, player.yaw_deg, scene, runtimes);
+    let wp = rpg.resolve_quest_waypoint(esm, player.foot_pos, player.yaw_deg, scene, runtimes);
     let quest_xy = wp.world_pos.map(|p| [p.x, p.y]);
     let quest_actor_idx = if wp.target_kind == WaypointTargetKind::Actor {
         wp.world_pos.and_then(|qp| {
@@ -2157,7 +2219,7 @@ fn build_pipboy_ui(
         });
     }
 
-    let tracked_id = rpg.effective_tracked_quest_id();
+    let tracked_id = rpg.effective_tracked_quest_id(esm);
     let quests = rpg
         .quests
         .iter()
@@ -2249,7 +2311,7 @@ fn build_pipboy_ui(
         radio_track,
         local_map: if pb.tab == PipBoyTab::Map {
             Some(build_local_map_ui(
-                scene, player, rpg, runtimes, pb, hour, lang,
+                esm, scene, player, rpg, runtimes, pb, hour, lang,
             ))
         } else {
             None
@@ -2355,57 +2417,22 @@ fn localized_objective_banner(
 ) -> String {
     let base = if !lang.is_zh() {
         default_banner
-    } else {
-        let text = if let Some(tid) = rpg.tracked_quest_id {
-            if let Some(q) = rpg.quests.iter().find(|q| q.quest_id == tid) {
-                match q.edid.to_ascii_uppercase().as_str() {
-                    "VCG01" => {
-                        if rpg.has_pipboy {
-                            "当前目标: 走出诊所进入清泉镇"
-                        } else {
-                            match rpg.doc_clinic_stage {
-                                DOC_CLINIC_STAGE_BEDSIDE => "当前目标: 与米切尔医生交谈",
-                                DOC_CLINIC_STAGE_TO_TESTER => {
-                                    "当前目标: 跟随米切尔医生前往活力测试机"
-                                }
-                                DOC_CLINIC_STAGE_TO_FRONT_DOOR => {
-                                    "当前目标: 跟随米切尔医生前往诊所大门口"
-                                }
-                                _ => "当前目标: 走出诊所进入清泉镇",
-                            }
-                        }
-                    }
-                    "VCG02" => "当前目标: 前往探矿者酒馆找桑妮·斯迈尔斯",
-                    "VMS16" => "当前目标: 鬼镇枪战 · 联合镇民保卫古德斯普林斯",
-                    "VMQ01" => "当前目标: 追寻袭击者线索 (南下普里姆)",
-                    _ => "当前目标: 探索莫哈韦废土",
-                }
-            } else {
-                "当前目标: 探索莫哈韦废土"
-            }
+    } else if has_non_ascii(&default_banner) {
+        if let Some(rest) = default_banner.strip_prefix("Objective: ") {
+            format!("当前目标: {rest}")
         } else {
-            match rpg.guided_stage {
-                GUIDED_STAGE_TALK_DOC => match rpg.doc_clinic_stage {
-                    DOC_CLINIC_STAGE_BEDSIDE => "当前目标: 与米切尔医生交谈",
-                    DOC_CLINIC_STAGE_TO_TESTER => "当前目标: 跟随米切尔医生前往活力测试机",
-                    DOC_CLINIC_STAGE_TO_FRONT_DOOR => "当前目标: 跟随米切尔医生前往诊所大门口",
-                    _ => "当前目标: 走出诊所进入清泉镇",
-                },
-                GUIDED_STAGE_LEAVE_CLINIC => "当前目标: 走出诊所进入清泉镇",
-                GUIDED_STAGE_MEET_SUNNY => "当前目标: 前往探矿者酒馆找桑妮·斯迈尔斯",
-                GUIDED_STAGE_CLEAR_GECKOS => "当前目标: 击碎靶瓶 / 清理清泉水源地壁虎",
-                GUIDED_STAGE_MEET_RINGO => "当前目标: 前往清泉加油站见林戈 (鬼镇枪战)",
-                GUIDED_STAGE_RECRUIT_TOWN => "当前目标: 联合清泉镇民备战 / 回报林戈",
-                GUIDED_STAGE_GUNFIGHT => "当前目标: 击退乔·科布与火药帮突袭！",
-                GUIDED_STAGE_CH1_COMPLETE => "当前目标: 清泉镇大捷！南下前往普里姆",
-                _ => "当前目标: 探索莫哈韦废土",
-            }
-        };
-        if let Some(d) = dist_m {
-            format!("{text} ({:.0}m)", d)
-        } else {
-            text.to_string()
+            default_banner
         }
+    } else if default_banner.starts_with("Explore") || default_banner.trim().is_empty() {
+        if let Some(d) = dist_m {
+            format!("当前目标: 探索莫哈韦废土 ({:.0}m)", d)
+        } else {
+            "当前目标: 探索莫哈韦废土".to_string()
+        }
+    } else if let Some(rest) = default_banner.strip_prefix("Objective: ") {
+        format!("当前目标: {rest}")
+    } else {
+        default_banner
     };
     if !show_compact_hint {
         return base;
@@ -2423,28 +2450,13 @@ fn format_choice_prompt_for_lang(
     lang: UiLang,
 ) -> String {
     if lang.is_zh() {
-        if choice.is_goodbye {
-            if choice.prompt.starts_with("Let's take a look around") {
-                return "我先四处看看。[告别]".to_string();
-            }
+        if choice.is_goodbye && !has_non_ascii(&choice.prompt) {
             if choice.prompt == "[Goodbye]" {
                 return "[告别]".to_string();
             }
         }
         if choice.is_barter_shortcut && !has_non_ascii(&choice.prompt) {
             return "[交易] 让我看看你这儿有什么卖的。".to_string();
-        }
-        use openbryo_world::rpg::GuidedDialogueAction as GDA;
-        match choice.guided_action {
-            GDA::TuneSpecial => return "[检查体征 / S.P.E.C.I.A.L.] 使用活力测试机".to_string(),
-            GDA::AcceptStarterKit => return "[准备出发] 拿上哔哔小子 3000 与随身装备，前往镇上。".to_string(),
-            GDA::StartSunnyFollow => return "[重返正轨] 教我打瓶子和狩猎巨蜥吧。".to_string(),
-            GDA::AcceptGhostTownGunfight => return "[鬼镇枪战] 我帮你一起守卫小镇，对抗乔·科布。".to_string(),
-            GDA::StartGhostTownGunfight => return "[鬼镇枪战] 我们准备好了！去主街迎战乔·科布。".to_string(),
-            GDA::AcceptRunGoodspringsRun => return "[攻占小镇] 算我一个——一起拿下这座镇子。".to_string(),
-            GDA::StartEvilRaid => return "[攻占小镇] 林戈已经解决，动手吧！".to_string(),
-            GDA::ShakedownChetThreat => return "[威胁] 交出皮甲和弹药给乔·科布，否则烧了你的店。".to_string(),
-            _ => {}
         }
     }
     if let Some(sc) = choice.skill_check {
@@ -2543,7 +2555,7 @@ fn build_hud_state(
         None => (lang.pick("Unarmed", "徒手").to_string(), None, None),
     };
 
-    let waypoint = rpg.resolve_quest_waypoint(player.foot_pos, player.yaw_deg, scene, runtimes);
+    let waypoint = rpg.resolve_quest_waypoint(esm, player.foot_pos, player.yaw_deg, scene, runtimes);
     let hostile_rel_degs =
         collect_hostile_compass_bearings(player.foot_pos, player.yaw_deg, runtimes, 2600.0);
     let compass = CompassState {
@@ -2827,7 +2839,7 @@ fn build_hud_state(
         AppOverlay::Terminal(term) => UiOverlay::Terminal(build_terminal_ui(term, lang)),
         AppOverlay::Craft(craft) => UiOverlay::Craft(build_craft_ui(esm, rpg, craft, lang)),
         AppOverlay::Pause(pm) => {
-            let (qtitle, qobj) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
+            let (qtitle, qobj) = rpg.active_quest_objective_text(esm);
             UiOverlay::Pause(PauseUiState {
                 location: scene.display_name.clone(),
                 selected: pm.selected,
@@ -2835,7 +2847,7 @@ fn build_hud_state(
                 walk_mode: player.walk_mode,
                 pending_level_up: rpg.has_pending_level_up(),
                 cheats_enabled: pm.cheats_enabled,
-                quest_title: qtitle.to_string(),
+                quest_title: qtitle,
                 quest_objective: qobj,
                 status_line: pm.status.clone(),
             })
@@ -2875,6 +2887,10 @@ fn build_hud_state(
         damage_flash,
         scene_fade_alpha: 0.0,
         scene_fade_warm: false,
+        imad_fade_rgba: [0.0; 4],
+        imad_tint_rgba: [0.0; 4],
+        imad_vignette_alpha: 0.0,
+        imad_splatter_alpha: 0.0,
         toast: toast.map(ToString::to_string),
         overlay: ui_overlay,
     }
@@ -3212,7 +3228,7 @@ fn run_test_rpg(
 ) -> Result<(), String> {
     println!("=== openbryo M3 automated --test-rpg verification ===");
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = cheats::new_game_with_test_kit(esm);
 
     // 1. Load Doc Mitchell's House
     let t_doc = Instant::now();
@@ -3236,6 +3252,12 @@ fn run_test_rpg(
 
     // Verify authentic FalloutNV.esm dialogue for Doc Mitchell
     let t_dlg = Instant::now();
+    // Post-clinic state (`VCG01` completed at Stage 200) so Doc Mitchell exposes his standard
+    // Goodsprings dialogue topics rather than his `VCG01 < 115` clinic-exam Goodbye gate!
+    if let Some(vcg01) = esm.find_quest_by_edid("VCG01") {
+        rpg.set_quest_stage(esm, vcg01.form_id, 200);
+        rpg.complete_quest(vcg01.form_id);
+    }
     let mut dlg = DialogueSession::start(
         esm,
         &rpg,
@@ -3266,7 +3288,6 @@ fn run_test_rpg(
         return Err("Selecting Doc Mitchell topic 0 failed to yield response text".into());
     }
     let topic_reply = dlg.current_text().to_string();
-    let _ = rpg.on_talked_to_actor(doc_actor.base_id, &doc_actor.edid, &doc_actor.name);
     println!(
         "[PASS] Doc Mitchell dialogue ({:.1} ms lazy DIAL load): {} topics | greeting={:?} | topic[0]={:?} -> {:?}",
         dlg_ms,
@@ -4492,6 +4513,19 @@ fn main() {
         return;
     }
 
+    if args.test_route_a_phase1 {
+        if let Err(e) = route_a_phase1_test::run_test_route_a_phase1(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -4757,7 +4791,6 @@ fn main() {
         .map_err(|e| format!("error loading cell '{cell_spec}': {e}"))?;
 
         if !scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
-            rpg_st.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
             rpg_st.weapon_holstered = false;
         }
         println!(
@@ -4977,12 +5010,12 @@ fn main() {
         let mut shot_corner_notifs: Vec<String> = Vec::new();
         let mut shot_fade_alpha = 0.0f32;
         let mut shot_fade_warm = false;
+        let mut shot_imad = openbryo_world::director::ImadComposite::default();
         let mut shot_hide_telemetry = false;
         let overlay = match args.screenshot_ui.as_deref() {
-            Some("pr15-doc-leading") => {
-                // Authentic Stage 1: Bedside greeting closed -> Doc Mitchell briskly leading Courier to Vigor Tester!
+            Some("pr17-vcg00-imad-wakeup") => {
+                // Real zero-glue `StartQuest VCG00` -> `VCG01` Stage 0 IMAD wake-up + locked-movement look-around check!
                 rpg = RpgState::new_game(&esm);
-                rpg.doc_clinic_stage = DOC_CLINIC_STAGE_TO_TESTER;
                 renderer.set_viewmodel_weapon(
                     &vfs,
                     tex_pack,
@@ -4992,13 +5025,233 @@ fn main() {
                     args.compact_tex,
                 );
                 let mut doc_rad = RadiantAiState::new(scene, &esm);
-                doc_rad.set_doc_wait_for_player(false);
-                doc_rad.sync_doc_clinic_with_rpg(&rpg, scene);
-                for _ in 0..24 {
+                let mut doc_dir = ScriptDirector::new();
+                let state = route_a_phase1_test::stage_vcg00_imad_wakeup(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    &mut doc_rad,
+                    &mut doc_dir,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                shot_imad = doc_dir.sample_imad(&esm);
+                if let Some(didx) = scene
+                    .actors
+                    .iter()
+                    .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
+                {
+                    let dpos = runtimes[didx].pos;
+                    if args.cam_override.is_none() {
+                        if let Some(clean_p) = find_clean_actor_spawn(scene, runtimes, didx, 128.0, false) {
+                            *player = clean_p;
+                        }
+                        let eye = player.eye_pos();
+                        let tgt = Vec3::new(dpos.x, dpos.y, dpos.z + 64.0);
+                        let dir = tgt.sub(eye).normalize_or_z();
+                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                        player.pitch_deg = dir.z.clamp(-0.6, 0.6).asin().to_degrees();
+                        // Face Doc Mitchell cleanly toward the player at the bedside!
+                        let to_p = eye.sub(dpos);
+                        runtimes[didx].yaw_rad =
+                            openbryo_world::radiant::actor_facing_yaw_rad(to_p.x, to_p.y, false);
+                        camera = camera_from_player(player, scene, 68.0);
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        0.35,
+                        true,
+                    );
+                }
+                if let Some((spk, txt)) = doc_dir.active_subtitle() {
+                    shot_ambient_subtitle = Some((spk.to_string(), txt.to_string()));
+                }
+                if let Some(notif) = state.status_notif {
+                    shot_corner_notifs.push(notif);
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
+            Some("pr17-vcg01-couch-inkblot") => {
+                // Real zero-glue `VCG01` -> `VCG01Test` living-room couch Rorschach inkblot Chinese dialogue!
+                rpg = RpgState::new_game(&esm);
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut doc_rad = RadiantAiState::new(scene, &esm);
+                let mut doc_dir = ScriptDirector::new();
+                let sess = route_a_phase1_test::stage_vcg01_couch_inkblot(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    &mut doc_rad,
+                    &mut doc_dir,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                if let Some(didx) = scene
+                    .actors
+                    .iter()
+                    .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
+                {
+                    if args.cam_override.is_none() {
+                        // Sit the player camera on Doc Mitchell's living room couch facing his exam chair!
+                        if let Some(couch) = scene
+                            .furniture
+                            .iter()
+                            .find(|f| f.form_id == 0x0010_3E55 || f.edid.to_ascii_lowercase().contains("couch"))
+                        {
+                            player.foot_pos = Vec3::new(couch.pos.x, couch.pos.y, couch.pos.z - 22.0);
+                        } else if let Some(clean_p) = find_clean_actor_spawn(scene, runtimes, didx, 118.0, false) {
+                            *player = clean_p;
+                        }
+                        let dpos = runtimes[didx].pos;
+                        let eye = player.eye_pos();
+                        let head = Vec3::new(dpos.x, dpos.y, dpos.z + 62.0);
+                        let dir = head.sub(eye).normalize_or_z();
+                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+                        player.pitch_deg = dir.z.clamp(-0.5, 0.5).asin().to_degrees();
+                        let to_p = eye.sub(dpos);
+                        runtimes[didx].yaw_rad =
+                            openbryo_world::radiant::actor_facing_yaw_rad(to_p.x, to_p.y, false);
+                        camera = camera_from_player(player, scene, 60.0);
+                    }
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        0.55,
+                        true,
+                    );
+                }
+                shot_voice_playing = true;
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::Dialogue(sess)
+            }
+            Some("pr17-vcg01-traits-hook") => {
+                // Real zero-glue `VCG01TestSCRIPT` Tag Skill calculation -> `ShowTraitMenu` script hook!
+                rpg = RpgState::new_game(&esm);
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut doc_rad = RadiantAiState::new(scene, &esm);
+                let mut doc_dir = ScriptDirector::new();
+                let hook = route_a_phase1_test::stage_vcg01_traits_hook(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    &mut doc_rad,
+                    &mut doc_dir,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
+                // Show Tag Skills or Traits cleanly with `VCG01TestSCRIPT` computed tag skills
+                if matches!(cg.hook_mode, Some(CharGenHookRequest::Traits)) {
+                    cg.traits[Trait::GoodNatured.id() as usize] = true;
+                    cg.traits[Trait::WildWasteland.id() as usize] = true;
+                    cg.step3_selected = 1;
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::CharGen(cg)
+            }
+            Some("pr17-vcg01-generic-qobj") => {
+                // Real zero-glue `VCG01` completed -> `VCG02` `QOBJ 3` generic ESM objective & compass in Goodsprings!
+                rpg = RpgState::new_game(&esm);
+                let _ = route_a_phase1_test::stage_goodsprings_generic_qobj(&esm, &mut rpg);
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                if args.cam_override.is_none() {
+                    // Stand on Goodsprings porch road looking toward Prospector Saloon so compass + QOBJ HUD are crisp!
+                    let porch = Vec3::new(-69320.0, 3260.0, 8530.0);
+                    let mut p = PlayerController::spawn_grounded(
+                        porch,
+                        138.0,
+                        -3.0,
+                        true,
+                        true,
+                        &scene.collider,
+                    );
+                    if let Some(saloon_door) = scene.doors.iter().find(|d| door_targets_saloon(d)) {
+                        let d = saloon_door.aabb.center().sub(p.eye_pos()).normalize_or_z();
+                        p.yaw_deg = d.x.atan2(d.y).to_degrees().rem_euclid(360.0);
+                        p.pitch_deg = d.z.clamp(-0.35, 0.25).asin().to_degrees();
+                    }
+                    *player = p;
+                    camera = camera_from_player(player, scene, 66.0);
+                }
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    0.45,
+                    true,
+                );
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
+            Some("pr15-doc-leading") | Some("doc-escort") => {
+                // Real `VCG01` Stage 55 `PKID` (`VCG01DocMitchellTravelToPlayerAtTester`) walking Doc along NAVM!
+                rpg = RpgState::new_game(&esm);
+                if let Some(q) = esm.find_quest_by_edid("VCG01") {
+                    rpg.set_quest_stage(&esm, q.form_id, 55);
+                }
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut doc_rad = RadiantAiState::new(scene, &esm);
+                for _ in 0..32 {
                     let ppos = player.foot_pos;
                     doc_rad.step(0.05, hour, ppos, true, None, scene, &esm, &rpg, runtimes);
                 }
-                if let Some(didx) = doc_rad.doc_actor_idx() {
+                if let Some(didx) = scene
+                    .actors
+                    .iter()
+                    .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
+                {
                     runtimes[didx].state = ActorAiState::Walk;
                     let dpos = runtimes[didx].pos;
                     if args.cam_override.is_none() {
@@ -5024,30 +5277,16 @@ fn main() {
                         true,
                     );
                     look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
-                    let spk = scene.actors[didx].name.clone();
-                    shot_ambient_subtitle = Some((
-                        spk,
-                        lang.pick(
-                            "Come on, let's get you over to the Vit-o-matic Vigor Tester.",
-                            "米切尔医生正带你前往活力测试机，请跟紧他。",
-                        )
-                        .to_string(),
-                    ));
                 }
                 shot_hide_telemetry = true;
-                shot_corner_notifs.push(
-                    lang.pick(
-                        "Objective: Follow Doc Mitchell to the Vigor Tester",
-                        "任务更新: 跟随米切尔医生前往活力测试机",
-                    )
-                    .to_string(),
-                );
                 AppOverlay::None
             }
             Some("pr15-doc-front-door") => {
-                // Authentic Stage 2/3: After CharGen, Doc Mitchell walked along NAVM to the clinic front door!
+                // Real `VCG01` Stage 110 `PKID` (`VCG01DocMitchellTravelToExit`) walking Doc to clinic exit!
                 rpg = RpgState::new_game(&esm);
-                rpg.doc_clinic_stage = DOC_CLINIC_STAGE_TO_FRONT_DOOR;
+                if let Some(q) = esm.find_quest_by_edid("VCG01") {
+                    rpg.set_quest_stage(&esm, q.form_id, 110);
+                }
                 renderer.set_viewmodel_weapon(
                     &vfs,
                     tex_pack,
@@ -5057,19 +5296,17 @@ fn main() {
                     args.compact_tex,
                 );
                 let mut doc_rad = RadiantAiState::new(scene, &esm);
-                doc_rad.set_doc_wait_for_player(false);
-                doc_rad.sync_doc_clinic_with_rpg(&rpg, scene);
                 for _ in 0..140 {
                     let ppos = player.foot_pos;
                     doc_rad.step(0.05, hour, ppos, true, None, scene, &esm, &rpg, runtimes);
-                    if doc_rad.is_doc_arrived_at(DocClinicPhase::ToFrontDoor) {
-                        break;
-                    }
                 }
-                if let Some(didx) = doc_rad.doc_actor_idx() {
+                if let Some(didx) = scene
+                    .actors
+                    .iter()
+                    .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
+                {
                     let dpos = runtimes[didx].pos;
                     if args.cam_override.is_none() {
-                        // Stand slightly toward the open living-room foyer looking toward Doc at the front door
                         let foyer_pos = Vec3::new(dpos.x - 135.0, dpos.y - 55.0, dpos.z + 2.0);
                         *player = PlayerController::spawn_grounded(
                             foyer_pos,
@@ -5105,24 +5342,8 @@ fn main() {
                         true,
                     );
                     look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
-                    let spk = scene.actors[didx].name.clone();
-                    shot_ambient_subtitle = Some((
-                        spk,
-                        lang.pick(
-                            "Looking good! Here at the front door — let me hand back your Pip-Boy and gear.",
-                            "状态不错！我已在诊所大门口等你，靠近即可领取哔哔小子与随身装备。",
-                        )
-                        .to_string(),
-                    ));
                 }
                 shot_hide_telemetry = true;
-                shot_corner_notifs.push(
-                    lang.pick(
-                        "Front Door Handoff Ready",
-                        "诊所大门口装备交接就绪",
-                    )
-                    .to_string(),
-                );
                 AppOverlay::None
             }
             Some("pr15-cheats") => {
@@ -5141,72 +5362,13 @@ fn main() {
                         .to_string(),
                 })
             }
-            Some("doc-escort") => {
-                // Authentic zero-cheat wake-up: empty hands, Doc Mitchell escorting along clinic NAVM!
-                rpg = RpgState::new_game(&esm);
-                renderer.set_viewmodel_weapon(
-                    &vfs,
-                    tex_pack,
-                    mesh_pack,
-                    None,
-                    args.max_tex,
-                    args.compact_tex,
-                );
-                let mut doc_rad = RadiantAiState::new(scene, &esm);
-                doc_rad.set_doc_wait_for_player(false);
-                doc_rad.set_doc_clinic_phase(DocClinicPhase::ToVigorTester);
-                for _ in 0..38 {
-                    let ppos = player.foot_pos;
-                    doc_rad.step(0.05, hour, ppos, true, None, scene, &esm, &rpg, runtimes);
-                }
-                if let Some(didx) = doc_rad.doc_actor_idx() {
-                    runtimes[didx].state = ActorAiState::Walk;
-                    let dpos = runtimes[didx].pos;
-                    // Position camera cleanly behind/slightly angled so Doc is clearly visible mid-stride!
-                    if args.cam_override.is_none() {
-                        if let Some(clean_p) = find_clean_actor_spawn(scene, runtimes, didx, 155.0, false) {
-                            *player = clean_p;
-                        }
-                        let eye = player.eye_pos();
-                        let target_pt = Vec3::new(dpos.x, dpos.y, dpos.z + 78.0);
-                        let dir = target_pt.sub(eye).normalize_or_z();
-                        player.yaw_deg = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
-                        player.pitch_deg = dir.z.clamp(-0.6, 0.6).asin().to_degrees();
-                        camera = camera_from_player(player, scene, 66.0);
-                    }
-                    apply_kf_animations(
-                        scene,
-                        runtimes,
-                        &mut anim_lib,
-                        &vfs,
-                        &renderer,
-                        &mut actor_skin_bufs,
-                        player.eye_pos(),
-                        0.45,
-                        true,
-                    );
-                    look_hit = compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs);
-                }
-                shot_hide_telemetry = true;
-                shot_corner_notifs.push(
-                    lang.pick(
-                        "Quest Started: Ain't That a Kick in the Head",
-                        "任务开始: 当头一棒 (跟随米切尔医生)",
-                    )
-                    .to_string(),
-                );
-                AppOverlay::None
-            }
             Some("mesg-pipboy") => {
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 shot_hide_telemetry = true;
                 AppOverlay::MessageBox(build_pipboy_grant_messagebox(&esm, lang))
             }
             Some("living-npcs") => {
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 let mut gs_rad = RadiantAiState::new(scene, &esm);
                 let far_p = Vec3::new(-90000.0, 90000.0, 8800.0);
                 for _ in 0..85 {
@@ -5298,15 +5460,15 @@ fn main() {
                 AppOverlay::None
             }
             Some("pipboy-quests") => {
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell("Goodsprings", "Goodsprings");
+                rpg = cheats::new_game_with_test_kit(&esm);
+                let _ = route_a_phase1_test::stage_goodsprings_generic_qobj(&esm, &mut rpg);
                 shot_radio_station = RadioStation::MojaveRadio;
                 shot_radio_track = Some("Big Iron".to_string());
                 AppOverlay::PipBoy(PipBoyState {
                     tab: PipBoyTab::Data,
                     item_cat_idx: 0,
                     item_selected: 0,
-                    data_selected: 1.min(rpg.quests.len().saturating_sub(1)),
+                    data_selected: 0,
                     ..Default::default()
                 })
             }
@@ -5332,10 +5494,6 @@ fn main() {
                 if let Some(aidx) = target_idx {
                     let a = &scene.actors[aidx];
                     let is_doc = is_doc_mitchell(&a.edid, a.base_id, &a.name);
-                    let is_ringo_spk = is_ringo(&a.edid, a.base_id, &a.name);
-                    if is_ringo_spk && rpg.guided_stage < GUIDED_STAGE_MEET_RINGO {
-                        rpg.guided_stage = GUIDED_STAGE_MEET_RINGO;
-                    }
                     if is_closeup {
                         if args.cam_override.is_none() {
                             if let Some(close_p) =
@@ -5372,53 +5530,6 @@ fn main() {
                     if is_closeup {
                         while sess.has_more_pages() {
                             sess.advance_page();
-                        }
-                        if is_doc
-                            && !sess.choices.iter().any(|c| c.skill_check.is_some())
-                            && !(lang.is_zh() && has_non_ascii(sess.current_text()))
-                        {
-                            let med_val = rpg.skill(Skill::Medicine);
-                            let sp_val = rpg.skill(Skill::Speech);
-                            sess.choices.insert(
-                                0,
-                                openbryo_world::rpg::DialogueChoice {
-                                    dial_id: 0,
-                                    info_idx: None,
-                                    info_form_id: Some(0x0015_ed5b),
-                                    prompt: "[Medicine 25] My head feels clear — good stitchwork, Doc."
-                                        .to_string(),
-                                    is_goodbye: false,
-                                    is_barter_shortcut: false,
-                                    guided_action: openbryo_world::rpg::GuidedDialogueAction::None,
-                                    skill_check: Some(openbryo_world::rpg::DialogueSkillCheck {
-                                        av_index: 37,
-                                        required: 25,
-                                        current: med_val,
-                                        passed: med_val >= 25,
-                                    }),
-                                },
-                            );
-                            sess.choices.insert(
-                                1,
-                                openbryo_world::rpg::DialogueChoice {
-                                    dial_id: 0,
-                                    info_idx: None,
-                                    info_form_id: Some(0x0010_7496),
-                                    prompt: format!(
-                                        "[Speech {sp_val}/30] Tell me who left me out in that grave."
-                                    ),
-                                    is_goodbye: false,
-                                    is_barter_shortcut: false,
-                                    guided_action: openbryo_world::rpg::GuidedDialogueAction::None,
-                                    skill_check: Some(openbryo_world::rpg::DialogueSkillCheck {
-                                        av_index: 43,
-                                        required: 30,
-                                        current: sp_val,
-                                        passed: sp_val >= 30,
-                                    }),
-                                },
-                            );
-                            sess.selected = 0;
                         }
                     }
                     AppOverlay::Dialogue(sess)
@@ -5484,9 +5595,10 @@ fn main() {
                 AppOverlay::Craft(craft)
             }
             Some("gunfight-sneak") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.skill_points_spent[Skill::Sneak.index()] = 60;
-                let _ = rpg.begin_ghost_town_gunfight(&esm);
-                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                rpg.gunfight_started = true;
+                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                 if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
                     rpg.add_item(&esm, vr.form_id, 1);
                     rpg.equipped_weapon = Some(vr.form_id);
@@ -5606,8 +5718,9 @@ fn main() {
                 AppOverlay::None
             }
             Some("dynamite-boom") => {
-                let _ = rpg.begin_ghost_town_gunfight(&esm);
-                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.gunfight_started = true;
+                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                 if let Some(dw) = esm.find_weapon_by_edid("WeapNVDynamite") {
                     rpg.add_item(&esm, dw.form_id, 4);
                     rpg.equipped_weapon = Some(dw.form_id);
@@ -5752,9 +5865,10 @@ fn main() {
                 AppOverlay::None
             }
             Some("gunfight-polished") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.skill_points_spent[Skill::Guns.index()] = 45;
-                let _ = rpg.begin_ghost_town_gunfight(&esm);
-                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                rpg.gunfight_started = true;
+                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                 if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
                     rpg.add_item(&esm, vr.form_id, 1);
                     rpg.equipped_weapon = Some(vr.form_id);
@@ -5922,7 +6036,7 @@ fn main() {
             }),
             Some("death") => AppOverlay::Death(DeathOverlayState::open(&save_dir, &scene.display_name)),
             Some("pipboy-items") => {
-                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 shot_hide_telemetry = true;
                 AppOverlay::PipBoy(PipBoyState {
                     tab: PipBoyTab::Items,
@@ -5938,8 +6052,8 @@ fn main() {
                 ..Default::default()
             }),
             Some("pipboy-map") => {
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                rpg = cheats::new_game_with_test_kit(&esm);
+                let _ = route_a_phase1_test::stage_goodsprings_generic_qobj(&esm, &mut rpg);
                 shot_hide_telemetry = true;
                 AppOverlay::PipBoy(PipBoyState {
                     tab: PipBoyTab::Map,
@@ -6055,9 +6169,7 @@ fn main() {
             Some("saloon-cobb-trudy") | Some("saloon-scene") => {
                 // Iconic Prospector Saloon Joe Cobb vs. Trudy multi-NPC `SayTo` confrontation
                 // triggered live by stepping through the real `XPRM` `GSJoeCobbTriggerRef`!
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.weapon_holstered = true;
                 renderer.set_viewmodel_weapon(
                     &vfs,
@@ -6192,10 +6304,8 @@ fn main() {
             }
             Some("reputation-banner") => {
                 // Good Route victory in sunlit Goodsprings with authentic Fallout Reputation Banner!
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
-                let _ = rpg.begin_ghost_town_gunfight(&esm);
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.gunfight_started = true;
                 let _ = rpg.on_actor_killed("Joe Cobb");
                 for _ in 0..8 {
                     let _ = rpg.on_actor_killed("Powder Ganger");
@@ -6214,7 +6324,7 @@ fn main() {
                     false,
                     30.0,
                 );
-                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                 if args.cam_override.is_none() {
                     // Clean Goodsprings main street vantage framing Prospector Saloon neon + Mojave hills
                     let eye = Vec3::new(-68725.0, 2945.0, 8545.0);
@@ -6237,8 +6347,7 @@ fn main() {
             }
             Some("evil-route-joe-cobb") => {
                 // Evil Route (*Run Goodsprings Run*) dialogue with Joe Cobb!
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.saloon_argument_seen = true;
                 rpg.weapon_holstered = true;
                 renderer.set_viewmodel_weapon(
@@ -6284,7 +6393,7 @@ fn main() {
                         0.4,
                         true,
                     );
-                    let mut sess = DialogueSession::start(
+                    let sess = DialogueSession::start(
                         &esm,
                         &rpg,
                         actor.base_id,
@@ -6294,11 +6403,6 @@ fn main() {
                         scene.cell_form_id,
                     )
                     .with_speaker_ref(actor.form_id);
-                    if let Some(idx) = sess.choices.iter().position(|c| {
-                        c.guided_action == openbryo_world::rpg::GuidedDialogueAction::AcceptRunGoodspringsRun
-                    }) {
-                        sess.selected = idx;
-                    }
                     shot_voice_playing = true;
                     shot_hide_telemetry = true;
                     AppOverlay::Dialogue(sess)
@@ -6386,9 +6490,7 @@ fn main() {
             }
             Some("red-steal") => {
                 // Authentic Fallout Crimson Red `XOWN` Stealing prompt inside Chet's General Store!
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
-                rpg.sync_guided_stage_for_cell(&scene.name, &scene.display_name);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.weapon_holstered = true;
                 renderer.set_viewmodel_weapon(
                     &vfs,
@@ -6471,8 +6573,7 @@ fn main() {
             }
             Some("sleep-wait") => {
                 // Authentic Bed Sleep / Wait modal framing an unowned bed (e.g. Victor's Shack)!
-                rpg = RpgState::new_game(&esm);
-                rpg.grant_doc_mitchell_starter_kit(&esm);
+                rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.weapon_holstered = true;
                 renderer.set_viewmodel_weapon(
                     &vfs,
@@ -6569,6 +6670,15 @@ fn main() {
             if shot_fade_alpha > 0.0 {
                 hs.scene_fade_alpha = shot_fade_alpha;
                 hs.scene_fade_warm = shot_fade_warm;
+            }
+            if shot_imad.active_count > 0 || shot_imad.splatter_alpha > 0.0 {
+                hs.imad_fade_rgba = shot_imad.fade_rgba;
+                hs.imad_tint_rgba = shot_imad.tint_rgba;
+                hs.imad_vignette_alpha = shot_imad
+                    .vignette_strength
+                    .max(shot_imad.blur_strength * 0.65)
+                    .clamp(0.0, 1.0);
+                hs.imad_splatter_alpha = shot_imad.splatter_alpha;
             }
         }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
@@ -6678,7 +6788,18 @@ fn main() {
             &mut actor_skin_bufs,
             true,
         ) {
-            Ok(aw) => {
+            Ok(mut aw) => {
+                if aw.scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
+                    let _ = aw.director.start_new_game(
+                        &aw.scene,
+                        &esm,
+                        &mut rpg,
+                        &mut aw.radiant,
+                        &mut aw.runtimes,
+                        aw.player.foot_pos,
+                        hour,
+                    );
+                }
                 active_world = Some(aw);
                 apply_radio_station(
                     radio_station,
@@ -6900,7 +7021,7 @@ fn main() {
     let mut reload_hold_secs = 0.0f32;
     let mut reload_hold_fired = false;
 
-    // Authentic Doc Mitchell clinic bed wake-up POV (~2.4s: supine +48° -> blink -> rise to bedside -> dialogue).
+    // Authentic Doc Mitchell clinic bed wake-up POV (~2.4s: supine +48° -> blink -> rise to bedside).
     let mut clinic_wakeup: Option<ClinicWakeupState> = if !start_in_title_screen
         && !args.no_intro
         && args.cam_override.is_none()
@@ -6909,7 +7030,7 @@ fn main() {
             .as_ref()
             .map(|aw| aw.scene.name.eq_ignore_ascii_case("GSDocMitchellHouse"))
             .unwrap_or(false)
-        && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC
+        && !rpg.has_pipboy
     {
         if let Some(aw) = active_world.as_mut() {
             let w = ClinicWakeupState::for_clinic_scene(&aw.scene, &aw.player);
@@ -6926,7 +7047,6 @@ fn main() {
     } else {
         0.0f32
     };
-    let mut intro_dialogue_pending = clinic_wakeup.is_some();
     let mut scene_fade_timer = if clinic_wakeup.is_some() { 0.0f32 } else { 0.0f32 };
     let mut scene_fade_duration = 0.35f32;
     let mut scene_fade_warm = false;
@@ -7147,7 +7267,9 @@ fn main() {
                 SdlEvent::MouseMotion { xrel, yrel, state } if !modal_open => {
                     if clinic_wakeup.is_none() {
                         if let Some(aw) = active_world.as_mut() {
-                            if mouse_captured || (state & 1) != 0 {
+                            if !aw.director.player_controls.looking_disabled
+                                && (mouse_captured || (state & 1) != 0)
+                            {
                                 if xrel.abs() > 1 || yrel.abs() > 1 {
                                     if dialogue_cam.map(|dc| dc.restoring).unwrap_or(false) {
                                         dialogue_cam = None;
@@ -7537,6 +7659,28 @@ fn main() {
                     false,
                 ) {
                     Ok(mut aw) => {
+                        let start_out = aw.director.start_new_game(
+                            &aw.scene,
+                            &esm,
+                            &mut rpg,
+                            &mut aw.radiant,
+                            &mut aw.runtimes,
+                            aw.player.foot_pos,
+                            hour,
+                        );
+                        // Drain any PlayBink from VCG00 Stage 0 when we already just played the front-end intro!
+                        let _ = aw.director.pop_bink_request();
+                        for sp in start_out.speech_starts {
+                            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+                            ambient_subtitle = Some((
+                                sp.speaker_name,
+                                sp.text,
+                                now + sp.duration_secs as f64,
+                            ));
+                        }
+                        for sfx in start_out.sounds {
+                            audio.play_vfs_wav(&vfs, &sfx, 0.78);
+                        }
                         clinic_wakeup = if !args.no_intro {
                             let w = ClinicWakeupState::for_clinic_scene(&aw.scene, &aw.player);
                             let _ = w.apply_to_player(&mut aw.player);
@@ -7558,7 +7702,6 @@ fn main() {
                         } else {
                             0.0
                         };
-                        intro_dialogue_pending = clinic_wakeup.is_some();
                         scene_fade_timer = if args.no_intro { 0.35 } else { 0.0 };
                         scene_fade_duration = 0.35;
                         scene_fade_warm = false;
@@ -7677,7 +7820,6 @@ fn main() {
                                 crouch_toggled = false;
                                 clinic_wakeup = None;
                                 intro_banner_timer = 0.0;
-                                intro_dialogue_pending = false;
                                 scene_fade_timer = 0.35;
                                 scene_fade_duration = 0.35;
                                 scene_fade_warm = false;
@@ -7795,43 +7937,8 @@ fn main() {
             }
         }
         let wakeup_active = clinic_wakeup.is_some();
-        // Automatic new-game intro fade -> open Doc Mitchell's authentic opening dialogue!
         if intro_banner_timer > 0.0 {
             intro_banner_timer = (intro_banner_timer - dt).max(0.0);
-        }
-        if intro_dialogue_pending && !wakeup_active && intro_banner_timer <= 0.0 {
-            intro_dialogue_pending = false;
-            if matches!(overlay, AppOverlay::None) {
-                if let Some((doc_idx, doc_actor)) = scene
-                    .actors
-                    .iter()
-                    .enumerate()
-                    .find(|(_, a)| is_doc_mitchell(&a.edid, a.base_id, &a.name))
-                {
-                    let sess = DialogueSession::start(
-                        &esm,
-                        &rpg,
-                        doc_actor.base_id,
-                        &doc_actor.name,
-                        doc_actor.race_id,
-                        doc_actor.is_creature,
-                        scene.cell_form_id,
-                    )
-                    .with_speaker_ref(doc_actor.form_id);
-                    play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
-                    dialogue_cam = Some(DialogueCamState {
-                        saved_yaw: player.yaw_deg,
-                        saved_pitch: player.pitch_deg,
-                        saved_fov: aim_fov,
-                        actor_idx: doc_idx,
-                        restoring: false,
-                    });
-                    saved_capture_before_modal = mouse_captured;
-                    mouse_captured = false;
-                    window.set_relative_mouse(false);
-                    overlay = AppOverlay::Dialogue(sess);
-                }
-            }
         }
 
         // Analog L2/R2 trigger edges for firing, V.A.T.S. execute, or Pip-Boy Local Map zoom
@@ -7855,10 +7962,38 @@ fn main() {
 
         // Pressing B (`toggle_pipboy`) while seated stands back up cleanly first!
         if matches!(overlay, AppOverlay::None) && player.is_seated && toggle_pipboy {
-            player.stand_up();
-            crouch_toggled = false;
+            if !director.player_controls.movement_disabled {
+                player.stand_up();
+                rpg.player_furniture_ref_id = None;
+                crouch_toggled = false;
+                toast_msg = Some((lang.pick("Stood up", "已起身").to_string(), now + 1.5));
+            }
             toggle_pipboy = false;
-            toast_msg = Some((lang.pick("Stood up", "已起身").to_string(), now + 1.5));
+        }
+
+        // Enforce authentic 7-flag `DisablePlayerControls` / `EnablePlayerControls` locks!
+        let ctrl_flags = director.player_controls;
+        if ctrl_flags.fighting_disabled {
+            vats_pressed = false;
+            fire_pressed = false;
+            cycle_weapon_delta = 0;
+        }
+        if ctrl_flags.pipboy_disabled {
+            toggle_pipboy = false;
+            open_wait_menu = false;
+        }
+        if ctrl_flags.pipboy_disabled || ctrl_flags.journal_disabled {
+            open_quests_tab = false;
+            open_map_tab = false;
+        }
+        if ctrl_flags.activate_disabled {
+            interact_pressed = false;
+        }
+        if ctrl_flags.sneaking_disabled {
+            toggle_crouch = false;
+        }
+        if ctrl_flags.movement_disabled {
+            jump_pressed = false;
         }
 
         // Open V.A.T.S. (`V` / Handheld `R1` in Walk mode)
@@ -8033,7 +8168,7 @@ fn main() {
 
         // Handle Quick Save (F5)
         if quick_save_pressed {
-            let (qtitle, _) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
+            let (qtitle, _) = rpg.active_quest_objective_text(&esm);
             let sd = SaveData::from_runtime(
                 current_cell,
                 world_edid,
@@ -8070,9 +8205,10 @@ fn main() {
         let mut pending_quick_load = quick_load_pressed;
         let mut pending_fast_travel: Option<(String, String, String)> = None;
         let mut close_overlay = false;
-        let mut finished_dialogue_speaker: Option<(u32, String, String)> = None;
         let mut next_overlay_override: Option<AppOverlay> = None;
         let mut pending_unlock_door: Option<usize> = None;
+        let mut deferred_dir_out = DirectorTickOutput::default();
+        let prev_equipped_weapon = rpg.equipped_weapon;
         match &mut overlay {
             AppOverlay::MessageBox(mb) => {
                 let n = mb.buttons.len().max(1);
@@ -8116,11 +8252,18 @@ fn main() {
                 }
                 if nav_back {
                     audio.stop_voice();
-                    finished_dialogue_speaker = Some((
-                        sess.speaker_base_id,
-                        sess.speaker_edid.clone(),
-                        sess.speaker_name.clone(),
-                    ));
+                    let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
+                    let end_out = director.ingest_external_report(
+                        end_rep,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    deferred_dir_out.merge(end_out);
                     close_overlay = true;
                 } else if nav_up && !sess.choices.is_empty() {
                     sess.selected = if sess.selected == 0 {
@@ -8132,23 +8275,20 @@ fn main() {
                     sess.selected = (sess.selected + 1) % sess.choices.len();
                 } else if nav_accept {
                     let prev_level = rpg.level;
-                    let prev_stage = rpg.guided_stage;
                     let outcome = sess.choose_selected_with_scripts(&esm, &mut rpg, hour);
-                    if rpg.guided_stage > prev_stage {
-                        trigger_autosave = true;
-                        scene_fade_timer = 0.35;
-                        scene_fade_duration = 0.35;
-                        scene_fade_warm = false;
-                        live_impacts.clear();
-                    }
-                    sync_scripted_actors(&scene.actors, runtimes, &rpg);
-                    for sfx in &outcome.script_report.sounds {
-                        audio.play_vfs_wav(&vfs, sfx, 0.78);
-                    }
-                    for d in &outcome.script_report.reputation_changes {
-                        let ev = openbryo_world::director::build_reputation_banner(&esm, d);
-                        reputation_banner = Some((ev, now + 4.5));
-                    }
+                    let xp_awarded = outcome.script_report.xp_awarded;
+                    let last_msg = outcome.script_report.messages.last().cloned();
+                    let dlg_dir_out = director.ingest_external_report(
+                        outcome.script_report,
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    deferred_dir_out.merge(dlg_dir_out);
                     for rb in rpg.pending_reputation_banners.drain(..) {
                         reputation_banner = Some((rb, now + 4.5));
                     }
@@ -8157,46 +8297,28 @@ fn main() {
                             audio.play_vfs_wav(&vfs, sfx, 0.85);
                         }
                     }
-                    if let Some(msg) = outcome.script_report.messages.last() {
+                    if let Some(msg) = last_msg {
                         corner_notifs.push((msg.clone(), now + 3.8));
-                        toast_msg = Some((msg.clone(), now + 3.2));
-                    } else if outcome.script_report.xp_awarded > 0 {
-                        let xpm = format!("+{} XP", outcome.script_report.xp_awarded);
+                        toast_msg = Some((msg, now + 3.2));
+                    } else if xp_awarded > 0 {
+                        let xpm = format!("+{xp_awarded} XP");
                         corner_notifs.push((xpm.clone(), now + 3.0));
                         toast_msg = Some((xpm, now + 2.4));
                     }
-                    if outcome.granted_pipboy_kit {
+                    if let Some(disc) = outcome.open_barter_discount {
                         audio.stop_voice();
-                        if let Some(dc) = &mut dialogue_cam {
-                            dc.restoring = true;
-                        }
-                        renderer.set_viewmodel_weapon(
-                            &vfs,
-                            tex_pack,
-                            mesh_pack,
-                            active_viewmodel_model(&esm, &rpg),
-                            args.max_tex,
-                            args.compact_tex,
+                        let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
+                        let end_out = director.ingest_external_report(
+                            end_rep,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
                         );
-                        if let Some(sfx) = quest_done_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                            audio.play_vfs_wav(&vfs, sfx, 0.80);
-                        }
-                        radiant.set_doc_clinic_phase(DocClinicPhase::Sandbox);
-                        next_overlay_override =
-                            Some(AppOverlay::MessageBox(build_pipboy_grant_messagebox(&esm, lang)));
-                    } else if outcome.open_chargen {
-                        audio.stop_voice();
-                        if let Some(dc) = &mut dialogue_cam {
-                            dc.restoring = true;
-                        }
-                        if let Some(sfx) = ui_ok_wav.as_deref() {
-                            audio.play_vfs_wav(&vfs, sfx, 0.72);
-                        }
-                        next_overlay_override = Some(AppOverlay::CharGen(
-                            CharGenOverlayState::from_rpg_with_lang(&rpg, lang),
-                        ));
-                    } else if let Some(disc) = outcome.open_barter_discount {
-                        audio.stop_voice();
+                        deferred_dir_out.merge(end_out);
                         if let Some(dc) = &mut dialogue_cam {
                             dc.restoring = true;
                         }
@@ -8213,11 +8335,18 @@ fn main() {
                         });
                     } else if outcome.closed {
                         audio.stop_voice();
-                        finished_dialogue_speaker = Some((
-                            sess.speaker_base_id,
-                            sess.speaker_edid.clone(),
-                            sess.speaker_name.clone(),
-                        ));
+                        let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
+                        let end_out = director.ingest_external_report(
+                            end_rep,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
+                        deferred_dir_out.merge(end_out);
                         close_overlay = true;
                     } else {
                         // Play the voice line for the newly advanced page or topic response!
@@ -8227,6 +8356,7 @@ fn main() {
                 }
             }
             AppOverlay::CharGen(cg) => {
+                let hook_mode = cg.hook_mode;
                 if cg.step == 0 {
                     if nav_back {
                         close_overlay = true;
@@ -8266,10 +8396,24 @@ fn main() {
                         }
                         if nav_accept {
                             if cg.points_remaining() == 0 {
-                                cg.step = 1;
-                                cg.status.clear();
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                }
+                                if matches!(hook_mode, Some(CharGenHookRequest::Special { .. })) {
+                                    rpg.special = cg.special;
+                                    rpg.recompute_derived_vitals();
+                                    toast_msg = Some((
+                                        lang.pick(
+                                            "S.P.E.C.I.A.L. confirmed on Vigor Tester!",
+                                            "活力测试机 S.P.E.C.I.A.L. 属性已确认！",
+                                        )
+                                        .to_string(),
+                                        now + 2.6,
+                                    ));
+                                    close_overlay = true;
+                                } else {
+                                    cg.step = 1;
+                                    cg.status.clear();
                                 }
                             } else {
                                 cg.status = match lang {
@@ -8286,10 +8430,16 @@ fn main() {
                         }
                     }
                 } else if cg.step == 1 {
-                    // Step 2: 3 Tag Skills
+                    // Step 2: 3 Tag Skills (pre-populated from `VCG01TestSCRIPT` in hook mode!)
                     if nav_back {
-                        cg.step = 0;
-                        cg.status.clear();
+                        if hook_mode.is_some() {
+                            rpg.tag_skills = cg.tag_skills;
+                            rpg.recompute_derived_vitals();
+                            close_overlay = true;
+                        } else {
+                            cg.step = 0;
+                            cg.status.clear();
+                        }
                     } else {
                         if nav_up {
                             cg.skill_selected = if cg.skill_selected == 0 {
@@ -8326,8 +8476,8 @@ fn main() {
                             } else {
                                 cg.status = lang
                                     .pick(
-                                        "3 Tag Skills chosen! Press [Enter/X] for Name & Traits.",
-                                        "已选满 3 项专长! 按 [Enter/X] 进入姓名与特质设置。",
+                                        "3 Tag Skills chosen! Press [Enter/X] to confirm.",
+                                        "已选满 3 项专长! 按 [Enter/X] 确认继续。",
                                     )
                                     .to_string();
                             }
@@ -8335,10 +8485,24 @@ fn main() {
                         if advance_step3 {
                             let count = cg.tag_skills.iter().filter(|&&b| b).count();
                             if count == 3 {
-                                cg.step = 2;
-                                cg.status.clear();
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                }
+                                if matches!(hook_mode, Some(CharGenHookRequest::TagSkills { .. })) {
+                                    rpg.tag_skills = cg.tag_skills;
+                                    rpg.recompute_derived_vitals();
+                                    toast_msg = Some((
+                                        lang.pick(
+                                            "Tag Skills confirmed!",
+                                            "专长技能已确认！",
+                                        )
+                                        .to_string(),
+                                        now + 2.4,
+                                    ));
+                                    close_overlay = true;
+                                } else {
+                                    cg.step = 2;
+                                    cg.status.clear();
                                 }
                             } else {
                                 cg.status = match lang {
@@ -8354,6 +8518,10 @@ fn main() {
                     }
                 } else {
                     // Step 3: Courier Name (presets + custom typing) & up to 2 classic FNV Traits
+                    let name_only_hook = matches!(
+                        hook_mode,
+                        Some(CharGenHookRequest::Name | CharGenHookRequest::Race)
+                    );
                     if backspace_pressed && (cg.step3_selected == 0 || cg.custom_name_editing) {
                         cg.custom_name_editing = true;
                         cg.name_preset_idx = 3;
@@ -8374,26 +8542,45 @@ fn main() {
                     } else if nav_back {
                         if cg.custom_name_editing {
                             cg.custom_name_editing = false;
+                        } else if hook_mode.is_some() {
+                            if matches!(hook_mode, Some(CharGenHookRequest::Race)) {
+                                let mm_out = director.dispatch_menu_mode(
+                                    1036,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
+                                deferred_dir_out.merge(mm_out);
+                            }
+                            close_overlay = true;
                         } else {
                             cg.step = 1;
                             cg.status.clear();
                         }
                     } else {
-                        if nav_up {
-                            cg.custom_name_editing = false;
-                            cg.step3_selected = if cg.step3_selected == 0 {
-                                6
-                            } else {
-                                cg.step3_selected - 1
-                            };
-                            cg.status.clear();
+                        if !name_only_hook {
+                            if nav_up {
+                                cg.custom_name_editing = false;
+                                cg.step3_selected = if cg.step3_selected == 0 {
+                                    6
+                                } else {
+                                    cg.step3_selected - 1
+                                };
+                                cg.status.clear();
+                            }
+                            if nav_down {
+                                cg.custom_name_editing = false;
+                                cg.step3_selected = (cg.step3_selected + 1) % 7;
+                                cg.status.clear();
+                            }
                         }
-                        if nav_down {
-                            cg.custom_name_editing = false;
-                            cg.step3_selected = (cg.step3_selected + 1) % 7;
-                            cg.status.clear();
-                        }
-                        let confirm_now = nav_take_all || (return_pressed && !cg.custom_name_editing);
+                        let confirm_now = nav_take_all
+                            || (return_pressed && !cg.custom_name_editing)
+                            || (name_only_hook && nav_accept && !cg.custom_name_editing);
                         if !confirm_now {
                             if cg.step3_selected == 0 {
                                 if nav_left {
@@ -8442,26 +8629,63 @@ fn main() {
                         }
 
                         if confirm_now {
-                            let chosen = cg.chosen_traits();
-                            rpg.apply_chargen_full(
-                                cg.special,
-                                cg.tag_skills,
-                                cg.courier_name.clone(),
-                                chosen,
-                            );
-                            radiant.sync_doc_clinic_with_rpg(&rpg, scene);
-                            if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                                audio.play_vfs_wav(&vfs, sfx, 0.8);
+                            match hook_mode {
+                                Some(CharGenHookRequest::Name) => {
+                                    let trimmed = cg.courier_name.trim();
+                                    if !trimmed.is_empty() {
+                                        rpg.courier_name = trimmed.to_string();
+                                    }
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                    }
+                                    close_overlay = true;
+                                }
+                                Some(CharGenHookRequest::Race) => {
+                                    let trimmed = cg.courier_name.trim();
+                                    if !trimmed.is_empty() {
+                                        rpg.courier_name = trimmed.to_string();
+                                    }
+                                    let mm_out = director.dispatch_menu_mode(
+                                        1036,
+                                        scene,
+                                        &esm,
+                                        &mut rpg,
+                                        radiant,
+                                        runtimes,
+                                        player.foot_pos,
+                                        hour,
+                                    );
+                                    deferred_dir_out.merge(mm_out);
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                    }
+                                    close_overlay = true;
+                                }
+                                Some(CharGenHookRequest::Traits) | None => {
+                                    let chosen = cg.chosen_traits();
+                                    rpg.apply_chargen_full(
+                                        cg.special,
+                                        cg.tag_skills,
+                                        cg.courier_name.clone(),
+                                        chosen,
+                                    );
+                                    if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.8);
+                                    }
+                                    let msg = if let Some(ww) = rpg.wild_wasteland_toast("chargen", lang.is_zh()) {
+                                        ww.to_string()
+                                    } else if lang.is_zh() {
+                                        format!("信使档案「{}」建角完成！属性与特质已生效", rpg.courier_name)
+                                    } else {
+                                        format!("Courier '{}' Confirmed! S.P.E.C.I.A.L., Tags & Traits active", rpg.courier_name)
+                                    };
+                                    toast_msg = Some((msg, now + 3.4));
+                                    close_overlay = true;
+                                }
+                                _ => {
+                                    close_overlay = true;
+                                }
                             }
-                            let msg = if let Some(ww) = rpg.wild_wasteland_toast("chargen", lang.is_zh()) {
-                                ww.to_string()
-                            } else if lang.is_zh() {
-                                format!("信使档案「{}」建角完成！属性与特质已生效", rpg.courier_name)
-                            } else {
-                                format!("Courier '{}' Confirmed! S.P.E.C.I.A.L., Tags & Traits active", rpg.courier_name)
-                            };
-                            toast_msg = Some((msg, now + 3.4));
-                            close_overlay = true;
                         }
                     }
                 }
@@ -8746,8 +8970,7 @@ fn main() {
                                             now + 2.4,
                                         ));
                                     } else if act_idx == 1 {
-                                        let (qtitle, _) = rpg
-                                            .active_guided_objective_text(scene.is_interior, &scene.name);
+                                        let (qtitle, _) = rpg.active_quest_objective_text(&esm);
                                         let sd = SaveData::from_runtime(
                                             current_cell,
                                             world_edid,
@@ -9517,10 +9740,7 @@ fn main() {
                                 ));
                             }
                             PauseAction::QuickSave => {
-                                let (qtitle, _) = rpg.active_guided_objective_text(
-                                    scene.is_interior,
-                                    &scene.name,
-                                );
+                                let (qtitle, _) = rpg.active_quest_objective_text(&esm);
                                 let sd = SaveData::from_runtime(
                                     current_cell,
                                     world_edid,
@@ -9674,9 +9894,19 @@ fn main() {
                                 };
                             }
                             1 => {
-                                let granted = rpg.grant_doc_mitchell_starter_kit(&esm);
-                                rpg.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-                                radiant.set_doc_clinic_phase(DocClinicPhase::Sandbox);
+                                let was_has_pb = rpg.has_pipboy;
+                                cheats::grant_cheat_weapon_kit(&mut rpg, &esm);
+                                rpg.has_pipboy = true;
+                                rpg.char_created = true;
+                                rpg.destroyed_refs.clear();
+                                if let Some(q) = esm.find_quest_by_edid("VCG01") {
+                                    rpg.set_quest_stage(&esm, q.form_id, 130);
+                                    rpg.complete_quest(q.form_id);
+                                }
+                                if let Some(q2) = esm.find_quest_by_edid("VCG02") {
+                                    rpg.set_quest_stage(&esm, q2.form_id, 5);
+                                }
+                                director.player_controls = Default::default();
                                 renderer.set_viewmodel_weapon(
                                     &vfs,
                                     tex_pack,
@@ -9685,7 +9915,7 @@ fn main() {
                                     args.max_tex,
                                     args.compact_tex,
                                 );
-                                ch.status = if granted {
+                                ch.status = if !was_has_pb {
                                     lang.pick(
                                         "Clinic skipped: Pip-Boy 3000 + Starter Kit granted!",
                                         "已跳过诊所：获得哔哔小子 3000 与全套新手装备！",
@@ -9705,7 +9935,7 @@ fn main() {
                                 ));
                             }
                             3 => {
-                                rpg.grant_cheat_weapon_kit(&esm);
+                                cheats::grant_cheat_weapon_kit(&mut rpg, &esm);
                                 renderer.set_viewmodel_weapon(
                                     &vfs,
                                     tex_pack,
@@ -9791,41 +10021,45 @@ fn main() {
                             }
                             9 => {
                                 if !rpg.has_pipboy {
-                                    rpg.grant_doc_mitchell_starter_kit(&esm);
+                                    cheats::grant_cheat_weapon_kit(&mut rpg, &esm);
+                                    rpg.has_pipboy = true;
                                 }
                                 let q_msg = match ch.quest_idx % CHEATS_QUEST_PRESET_COUNT {
                                     0 => {
-                                        let (_, toast) = rpg.accept_sunny_tutorial(&esm);
-                                        if lang.is_zh() {
-                                            "已开启桑妮射击教学 (VCG02)，桑妮已跟随并发放捕兽步枪！"
-                                                .to_string()
-                                        } else {
-                                            toast.unwrap_or_else(|| {
-                                                "Sunny Smiles tutorial active (VCG02) + Varmint Rifle!"
-                                                    .to_string()
-                                            })
+                                        if let Some(q) = esm.find_quest_by_edid("VCG02") {
+                                            rpg.set_quest_stage(&esm, q.form_id, 10);
                                         }
+                                        rpg.sunny_following = true;
+                                        lang.pick(
+                                            "Sunny Smiles tutorial active (VCG02)!",
+                                            "已开启桑妮射击教学 (VCG02)！",
+                                        )
+                                        .to_string()
                                     }
                                     1 => {
-                                        let m = rpg.begin_ghost_town_gunfight(&esm);
-                                        if lang.is_zh() {
-                                            "已开启鬼镇枪战 (VMS16)，清泉镇守卫战即刻打响！"
-                                                .to_string()
-                                        } else {
-                                            m
+                                        if let Some(q) = esm.find_quest_by_edid("VMS16") {
+                                            rpg.set_quest_stage(&esm, q.form_id, 30);
                                         }
+                                        rpg.gunfight_started = true;
+                                        lang.pick(
+                                            "Ghost Town Gunfight (VMS16) started!",
+                                            "已开启鬼镇枪战 (VMS16)，清泉镇守卫战即刻打响！",
+                                        )
+                                        .to_string()
                                     }
                                     _ => {
-                                        let m = rpg.begin_evil_raid(&esm);
-                                        if lang.is_zh() {
-                                            "已开启邪恶路线：占领清泉镇 (VMS16b)，与乔·科布联合进攻！"
-                                                .to_string()
-                                        } else {
-                                            m
+                                        if let Some(q) = esm.find_quest_by_edid("VMS16b") {
+                                            rpg.set_quest_stage(&esm, q.form_id, 20);
                                         }
+                                        rpg.evil_raid_started = true;
+                                        lang.pick(
+                                            "Run Goodsprings Run (VMS16b) started!",
+                                            "已开启邪恶路线：占领清泉镇 (VMS16b)！",
+                                        )
+                                        .to_string()
                                     }
                                 };
-                                sync_scripted_actors(&scene.actors, runtimes, &rpg);
+                                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                                 renderer.set_viewmodel_weapon(
                                     &vfs,
                                     tex_pack,
@@ -9892,10 +10126,7 @@ fn main() {
                                             )
                                             .into();
                                     } else {
-                                        let (qtitle, _) = rpg.active_guided_objective_text(
-                                            scene.is_interior,
-                                            &scene.name,
-                                        );
+                                        let (qtitle, _) = rpg.active_quest_objective_text(&esm);
                                         let sd = SaveData::from_runtime(
                                             current_cell,
                                             world_edid,
@@ -10063,6 +10294,40 @@ fn main() {
             AppOverlay::None => {}
         }
 
+        // Apply any side effects emitted by dialogue/chargen scripts (`deferred_dir_out`).
+        for sp in deferred_dir_out.speech_starts {
+            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
+            ambient_subtitle = Some((sp.speaker_name, sp.text, now + sp.duration_secs as f64));
+        }
+        for sfx in deferred_dir_out.sounds {
+            audio.play_vfs_wav(&vfs, &sfx, 0.78);
+        }
+        for rb in deferred_dir_out.reputation_banners {
+            reputation_banner = Some((rb, now + 4.8));
+        }
+        for msg in deferred_dir_out.toasts {
+            corner_notifs.push((msg.clone(), now + 3.6));
+            if toast_msg.is_none() {
+                toast_msg = Some((msg, now + 2.8));
+            }
+        }
+        if let Some(track) = deferred_dir_out.music_changes.last() {
+            let p = args.data_dir.join(track.replace('\\', "/"));
+            if p.is_file() {
+                audio.start_music_file(&p, 0.42);
+            }
+        }
+        if rpg.equipped_weapon != prev_equipped_weapon {
+            renderer.set_viewmodel_weapon(
+                &vfs,
+                tex_pack,
+                mesh_pack,
+                active_viewmodel_model(&esm, &rpg),
+                args.max_tex,
+                args.compact_tex,
+            );
+        }
+
         if let Some(next_ov) = next_overlay_override {
             overlay = next_ov;
         } else if close_overlay {
@@ -10073,22 +10338,6 @@ fn main() {
                 }
             }
             overlay = AppOverlay::None;
-            if let Some((base_id, spk_edid, spk_name)) = finished_dialogue_speaker {
-                let prev_lvl = rpg.level;
-                let prev_stage = rpg.guided_stage;
-                if let Some(qt) = rpg.on_talked_to_actor(base_id, &spk_edid, &spk_name) {
-                    toast_msg = Some((qt, now + 3.4));
-                }
-                radiant.sync_doc_clinic_with_rpg(&rpg, scene);
-                if rpg.guided_stage > prev_stage {
-                    trigger_autosave = true;
-                }
-                if rpg.level > prev_lvl {
-                    if let Some(sfx) = levelup_wav.as_deref() {
-                        audio.play_vfs_wav(&vfs, sfx, 0.85);
-                    }
-                }
-            }
             if saved_capture_before_modal {
                 mouse_captured = true;
                 window.set_relative_mouse(true);
@@ -10222,7 +10471,6 @@ fn main() {
                     }
                     crouch_toggled = false;
                     intro_banner_timer = 0.0;
-                    intro_dialogue_pending = false;
                     scene_fade_timer = 0.35;
                     scene_fade_duration = 0.35;
                     scene_fade_warm = false;
@@ -10594,6 +10842,7 @@ fn main() {
             // Show active Quest Objective & Controls Hint (D-Pad Down)
             if objective_hint_pressed {
                 let wp = rpg.resolve_quest_waypoint(
+                    &esm,
                     player.foot_pos,
                     player.yaw_deg,
                     &scene,
@@ -10608,8 +10857,8 @@ fn main() {
             }
 
             // Reload / Holster / Draw (`X` / `R`: tap = reload or draw/holster; hold ~0.45s = holster/draw)
-            let reload_down =
-                window.controller_button(CONTROLLER_BUTTON_X) || window.key_down(SCANCODE_R);
+            let reload_down = !ctrl_flags.fighting_disabled
+                && (window.controller_button(CONTROLLER_BUTTON_X) || window.key_down(SCANCODE_R));
             if reload_down {
                 reload_hold_secs += dt;
                 if !reload_hold_fired && reload_hold_secs >= 0.45 {
@@ -10980,14 +11229,18 @@ fn main() {
 
             // Crosshair interaction (`[E]` / Gamepad `A`)
             let pre_cam = camera_from_player(&player, &scene, aim_fov);
-            let pre_hit = if wakeup_active || player.is_seated {
+            let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
                 LookHit::None
             } else {
                 compute_look_hit(&pre_cam, &scene, &runtimes, &rpg.picked_up_refs)
             };
 
-            if player.is_seated && (interact_pressed || jump_pressed || toggle_crouch) {
+            if player.is_seated
+                && !ctrl_flags.movement_disabled
+                && (interact_pressed || jump_pressed || toggle_crouch)
+            {
                 player.stand_up();
+                rpg.player_furniture_ref_id = None;
                 crouch_toggled = false;
                 interact_pressed = false;
                 jump_pressed = false;
@@ -11045,37 +11298,18 @@ fn main() {
                                 }
                             }
                         }
+                        if !blocked_by_lock && rpg.destroyed_refs.contains(&door.form_id) {
+                            blocked_by_lock = true;
+                            toast_msg = Some((
+                                lang.pick(
+                                    "Cannot open yet — finish talking to Doc Mitchell first.",
+                                    "暂时无法离开 — 请先完成诊所检查与交谈。",
+                                )
+                                .to_string(),
+                                now + 2.4,
+                            ));
+                        }
                         if !blocked_by_lock {
-                            // Authentic FNV clinic safeguard: if Courier tries to leave Doc Mitchell's
-                            // house before receiving the Pip-Boy & starter kit, Doc hands them over right
-                            // at the front door with the authentic MESG popup!
-                            if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
-                                && !rpg.has_pipboy
-                            {
-                                if rpg.grant_doc_mitchell_starter_kit(&esm) {
-                                    renderer.set_viewmodel_weapon(
-                                        &vfs,
-                                        tex_pack,
-                                        mesh_pack,
-                                        active_viewmodel_model(&esm, &rpg),
-                                        args.max_tex,
-                                        args.compact_tex,
-                                    );
-                                    if let Some(sfx) =
-                                        quest_done_wav.as_deref().or(ui_ok_wav.as_deref())
-                                    {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.80);
-                                    }
-                                    radiant.set_doc_clinic_phase(DocClinicPhase::Sandbox);
-                                    saved_capture_before_modal = mouse_captured;
-                                    mouse_captured = false;
-                                    window.set_relative_mouse(false);
-                                    overlay = AppOverlay::MessageBox(
-                                        build_pipboy_grant_messagebox(&esm, lang),
-                                    );
-                                    continue;
-                                }
-                            }
                             if let Some(sfx) = door
                                 .open_sound_path
                                 .as_deref()
@@ -11341,27 +11575,7 @@ fn main() {
                     }
                     LookHit::Activator(idx) => {
                         let act = &scene.activators[idx];
-                        if act.is_vigor_tester() {
-                            if let Some(sfx) = ui_ok_wav.as_deref() {
-                                audio.play_vfs_wav(&vfs, sfx, 0.72);
-                            }
-                            saved_capture_before_modal = mouse_captured;
-                            mouse_captured = false;
-                            window.set_relative_mouse(false);
-                            hint_dismissed_by_action = true;
-                            overlay = AppOverlay::CharGen(
-                                CharGenOverlayState::from_rpg_with_lang(&rpg, lang),
-                            );
-                        } else if act.is_campfire() {
-                            if let Some(sfx) = ui_ok_wav.as_deref() {
-                                audio.play_vfs_wav(&vfs, sfx, 0.72);
-                            }
-                            saved_capture_before_modal = mouse_captured;
-                            mouse_captured = false;
-                            window.set_relative_mouse(false);
-                            hint_dismissed_by_action = true;
-                            overlay = AppOverlay::Craft(CampfireCraftSession::new());
-                        } else if act.is_radio() {
+                        if act.is_radio() {
                             let now_on = toggle_world_radio(act, &mut rpg);
                             let sfx = if now_on {
                                 radio_on_wav.as_deref().or(radio_click_wav.as_deref())
@@ -11417,13 +11631,18 @@ fn main() {
                                 now + 2.2,
                             ));
                         } else {
+                            // Always run real `FalloutNV.esm` `Begin OnActivate` bytecode FIRST
+                            // (e.g. `VCG01VigorTesterSCRIPT` -> `ShowLoveTesterMenuParams 40`,
+                            // Campfire `ShowRecipeMenu`, etc.)!
                             let act_fid = act.form_id;
                             let act_bid = act.base_id;
                             let act_name = act.name.clone();
+                            let act_is_campfire = act.is_campfire();
+                            let act_is_vigor = act.is_vigor_tester();
                             let dir_act = director.on_activate(
                                 act_fid,
                                 act_bid,
-                                openbryo_world::script::PLAYER_REF_ID,
+                                PLAYER_REF_ID,
                                 scene,
                                 &esm,
                                 &mut rpg,
@@ -11443,9 +11662,47 @@ fn main() {
                                     now + sp.duration_secs as f64,
                                 ));
                             }
-                            if let Some(m) = dir_act.toasts.last() {
+                            for sfx in &dir_act.sounds {
+                                audio.play_vfs_wav(&vfs, sfx, 0.75);
+                            }
+                            if let Some(hook) = director.pop_chargen_hook() {
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                }
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                hint_dismissed_by_action = true;
+                                overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(
+                                    hook, &rpg, lang,
+                                ));
+                            } else if director.pop_recipe_menu().is_some()
+                                || (act_is_campfire && dir_act.blocks_executed == 0)
+                            {
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                }
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                hint_dismissed_by_action = true;
+                                overlay = AppOverlay::Craft(CampfireCraftSession::new());
+                            } else if act_is_vigor && dir_act.blocks_executed == 0 {
+                                if let Some(sfx) = ui_ok_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                }
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                hint_dismissed_by_action = true;
+                                overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(
+                                    CharGenHookRequest::Special { points: 40 },
+                                    &rpg,
+                                    lang,
+                                ));
+                            } else if let Some(m) = dir_act.toasts.last() {
                                 toast_msg = Some((m.clone(), now + 2.6));
-                            } else {
+                            } else if dir_act.blocks_executed == 0 {
                                 toast_msg = Some((format!("Activated {act_name}"), now + 2.0));
                             }
                         }
@@ -11483,16 +11740,32 @@ fn main() {
                         let furn = &scene.furniture[idx];
                         match furn.kind {
                             FurnitureKind::Chair | FurnitureKind::Bench => {
+                                let furn_fid = furn.form_id;
+                                let furn_bid = furn.base_id;
+                                let furn_name = furn.name.clone();
                                 crouch_toggled = false;
                                 player.sit_on(furn.pos, furn.rot_z, furn.aabb);
+                                rpg.player_furniture_ref_id = Some(furn_fid);
+                                let _ = director.on_activate(
+                                    furn_fid,
+                                    furn_bid,
+                                    PLAYER_REF_ID,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.45);
                                 }
                                 toast_msg = Some((
                                     if lang.is_zh() {
-                                        format!("已坐下：{}（按 A/移动 起身）", furn.name)
+                                        format!("已坐下：{}（按 A/移动 起身）", furn_name)
                                     } else {
-                                        format!("Sitting on {} ([A / Move] to stand)", furn.name)
+                                        format!("Sitting on {} ([A / Move] to stand)", furn_name)
                                     },
                                     now + 2.4,
                                 ));
@@ -11549,16 +11822,27 @@ fn main() {
                             });
                         } else if !rt.hostile {
                             let actor = &scene.actors[index];
-                            let sess = DialogueSession::start(
+                            let (sess, greet_rep) = DialogueSession::start_interactive(
                                 &esm,
-                                &rpg,
+                                &mut rpg,
+                                actor.form_id,
                                 actor.base_id,
                                 &actor.name,
                                 actor.race_id,
                                 actor.is_creature,
                                 scene.cell_form_id,
-                            )
-                            .with_speaker_ref(actor.form_id);
+                                hour,
+                            );
+                            let _ = director.ingest_external_report(
+                                greet_rep,
+                                scene,
+                                &esm,
+                                &mut rpg,
+                                radiant,
+                                runtimes,
+                                player.foot_pos,
+                                hour,
+                            );
                             play_dialogue_voice_line(
                                 &sess,
                                 &esm,
@@ -11584,8 +11868,8 @@ fn main() {
                 }
             }
 
-            // Controller look (scaled by live Look Sensitivity setting!)
-            if !wakeup_active {
+            // Controller look (scaled by live Look Sensitivity setting; respects `looking_disabled`!)
+            if !wakeup_active && !ctrl_flags.looking_disabled {
                 let rx = window.controller_axis(CONTROLLER_AXIS_RIGHTX);
                 let ry = window.controller_axis(CONTROLLER_AXIS_RIGHTY);
                 player.yaw_deg += rx * 130.0 * settings.look_sensitivity * dt;
@@ -11593,45 +11877,48 @@ fn main() {
                     .clamp(-89.0, 89.0);
             }
 
-            // Movement input (keyboard + controller)
+            // Movement input (keyboard + controller; respects `movement_disabled`!)
             let mut fwd_in = 0.0f32;
             let mut strafe_in = 0.0f32;
             let mut fly_v = 0.0f32;
 
-            if window.key_down(SCANCODE_W) {
-                fwd_in += 1.0;
-            }
-            if window.key_down(SCANCODE_S) {
-                fwd_in -= 1.0;
-            }
-            if window.key_down(SCANCODE_D) {
-                strafe_in += 1.0;
-            }
-            if window.key_down(SCANCODE_A) {
-                strafe_in -= 1.0;
-            }
-            if !player.walk_mode {
-                if window.key_down(SCANCODE_SPACE)
-                    || window.controller_button(CONTROLLER_BUTTON_Y)
-                    || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
-                {
-                    fly_v += 1.0;
+            if !ctrl_flags.movement_disabled {
+                if window.key_down(SCANCODE_W) {
+                    fwd_in += 1.0;
                 }
-                if window.key_down(SCANCODE_LCTRL)
-                    || window.key_down(SCANCODE_RCTRL)
-                    || window.key_down(SCANCODE_Q)
-                    || window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
-                {
-                    fly_v -= 1.0;
+                if window.key_down(SCANCODE_S) {
+                    fwd_in -= 1.0;
                 }
-            }
+                if window.key_down(SCANCODE_D) {
+                    strafe_in += 1.0;
+                }
+                if window.key_down(SCANCODE_A) {
+                    strafe_in -= 1.0;
+                }
+                if !player.walk_mode {
+                    if window.key_down(SCANCODE_SPACE)
+                        || window.controller_button(CONTROLLER_BUTTON_Y)
+                        || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
+                    {
+                        fly_v += 1.0;
+                    }
+                    if window.key_down(SCANCODE_LCTRL)
+                        || window.key_down(SCANCODE_RCTRL)
+                        || window.key_down(SCANCODE_Q)
+                        || window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
+                    {
+                        fly_v -= 1.0;
+                    }
+                }
 
-            fwd_in -= window.controller_axis(CONTROLLER_AXIS_LEFTY);
-            strafe_in += window.controller_axis(CONTROLLER_AXIS_LEFTX);
+                fwd_in -= window.controller_axis(CONTROLLER_AXIS_LEFTY);
+                strafe_in += window.controller_axis(CONTROLLER_AXIS_LEFTX);
+            }
 
             let moving_mag = (fwd_in * fwd_in + strafe_in * strafe_in).sqrt().min(1.0);
-            if player.is_seated && moving_mag > 0.25 {
+            if player.is_seated && !ctrl_flags.movement_disabled && moving_mag > 0.25 {
                 player.stand_up();
+                rpg.player_furniture_ref_id = None;
                 crouch_toggled = false;
             }
             if moving_mag > 0.35 && player.distance_walked > 80.0 {
@@ -11773,25 +12060,6 @@ fn main() {
                 }
             }
 
-            // Auto-start Ghost Town Gunfight if player recruited allies & walks onto Goodsprings main street
-            if rpg.guided_stage == GUIDED_STAGE_RECRUIT_TOWN
-                && rpg.recruited_ally_count() >= 1
-                && !rpg.gunfight_started
-                && !rpg.gunfight_victory
-                && !scene.is_interior
-                && scene.name.to_ascii_lowercase().contains("goodsprings")
-            {
-                let street_mid = Vec3::new(-68660.0, 2600.0, player.foot_pos.z);
-                if player.foot_pos.sub(street_mid).length() < 620.0 {
-                    let msg = rpg.begin_ghost_town_gunfight(&esm);
-                    toast_msg = Some((msg, now + 3.6));
-                    trigger_autosave = true;
-                }
-            }
-
-            // Synchronize scripted Companion Follower & Ghost Town Gunfight Raid Actors
-            sync_scripted_actors(&scene.actors, runtimes, &rpg);
-
             // Step Hostile, Allied Ranged Gunfire & fallback Companion Follow AI
             let ai_events = step_actors_ai_ex(
                 dt,
@@ -11803,8 +12071,8 @@ fn main() {
                 radiant.navmesh.is_empty(),
             );
 
-            // Step Radiant AI (`PACK` schedules, `NAVM` A* pathing, Doc Mitchell clinic escort,
-            // Victor patrol circuit, Goodsprings Sandbox/Furniture, head-tracking, HELLO barks)
+            // Step generic Radiant AI (`PACK` schedules, `NAVM` A* pathing, `AddScriptPackage`/`evp`,
+            // `FURN` sitting, `PACK_TYPE_DIALOGUE` ForceGreet, `Look`/`StopLook`, `HELLO` barks)
             let radiant_events = radiant.step(
                 dt,
                 hour,
@@ -11816,58 +12084,28 @@ fn main() {
                 &rpg,
                 runtimes,
             );
-            for bark in radiant_events.barks {
+            for bark in &radiant_events.barks {
                 if director.active_subtitle().is_none() {
-                    play_ambient_bark_voice(&bark, packed.as_ref(), &vfs, &mut audio);
+                    play_ambient_bark_voice(bark, packed.as_ref(), &vfs, &mut audio);
                     bark_speaker = Some((bark.actor_idx, now + 3.6));
-                    ambient_subtitle = Some((bark.speaker_name, bark.text, now + 3.8));
+                    ambient_subtitle = Some((bark.speaker_name.clone(), bark.text.clone(), now + 3.8));
                 }
             }
-            for cue in radiant_events.escort_cues {
-                let text = lang.pick(cue.text_en, cue.text_zh).to_string();
-                bark_speaker = Some((cue.actor_idx, now + 4.0));
-                ambient_subtitle = Some((cue.speaker_name, text, now + 4.8));
-            }
-
-            // Authentic Stage 3 Clinic Front-Door Handoff: once Doc Mitchell reaches the front door
-            // after CharGen and the Courier walks up (< 170u), Doc hands over Pip-Boy + starter gear!
-            if matches!(overlay, AppOverlay::None)
-                && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
-                && !rpg.has_pipboy
-                && rpg.doc_clinic_stage == DOC_CLINIC_STAGE_TO_FRONT_DOOR
-                && radiant.is_doc_arrived_at(DocClinicPhase::ToFrontDoor)
-            {
-                if let Some(didx) = radiant.doc_actor_idx() {
-                    let dist = runtimes
-                        .get(didx)
-                        .map(|rt| rt.pos.sub(player.foot_pos).length())
-                        .unwrap_or(9999.0);
-                    if dist < 170.0 && rpg.grant_doc_mitchell_starter_kit(&esm) {
-                        renderer.set_viewmodel_weapon(
-                            &vfs,
-                            tex_pack,
-                            mesh_pack,
-                            active_viewmodel_model(&esm, &rpg),
-                            args.max_tex,
-                            args.compact_tex,
-                        );
-                        if let Some(sfx) = quest_done_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                            audio.play_vfs_wav(&vfs, sfx, 0.80);
-                        }
-                        radiant.set_doc_clinic_phase(DocClinicPhase::Sandbox);
-                        saved_capture_before_modal = mouse_captured;
-                        mouse_captured = false;
-                        window.set_relative_mouse(false);
-                        overlay = AppOverlay::MessageBox(
-                            build_pipboy_grant_messagebox(&esm, lang),
-                        );
-                    }
-                }
-            }
+            let rad_dir_out = director.apply_radiant_events(
+                &radiant_events,
+                scene,
+                &esm,
+                &mut rpg,
+                radiant,
+                runtimes,
+                player.foot_pos,
+                hour,
+            );
 
             // Step live Bethesda `SCDA` Script Director (`XPRM` TriggerVolumes, 4 Hz `GameMode`,
-            // multi-NPC `Say`/`SayTo`/`StartConversation` scenes, `REPU` banners & `MESG` queue)
-            let dir_out = director.step(
+            // multi-NPC `Say`/`SayTo`/`StartConversation` scenes, `IMAD`, `REPU` banners & `MESG` queue)
+            let pre_step_weap = rpg.equipped_weapon;
+            let mut dir_out = director.step(
                 dt,
                 hour,
                 player.foot_pos,
@@ -11877,6 +12115,34 @@ fn main() {
                 radiant,
                 runtimes,
             );
+            dir_out.merge(rad_dir_out);
+            if rpg.equipped_weapon != pre_step_weap {
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    active_viewmodel_model(&esm, &rpg),
+                    args.max_tex,
+                    args.compact_tex,
+                );
+            }
+            if let Some(mpos) = dir_out.player_moved_to {
+                let keep_walk = player.walk_mode;
+                *player = PlayerController::spawn_grounded(
+                    mpos,
+                    player.yaw_deg,
+                    0.0,
+                    true,
+                    keep_walk,
+                    &scene.collider,
+                );
+            }
+            if let Some(track) = dir_out.music_changes.last() {
+                let p = args.data_dir.join(track.replace('\\', "/"));
+                if p.is_file() {
+                    audio.start_music_file(&p, 0.42);
+                }
+            }
             for sp in dir_out.speech_starts {
                 play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
                 ambient_subtitle = Some((
@@ -11901,11 +12167,76 @@ fn main() {
                 }
             }
             if matches!(overlay, AppOverlay::None) {
-                if let Some(mesg_id) = director.pop_pending_mesg() {
+                if let Some(_bink) = director.pop_bink_request() {
+                    // Drain any runtime `PlayBink` request cleanly; front-end already plays `intro.obvid`.
+                } else if let Some(hook) = director.pop_chargen_hook() {
+                    if matches!(hook, CharGenHookRequest::Race) {
+                        let _ = director.dispatch_menu_mode(
+                            1036,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
+                    }
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(hook, &rpg, lang));
+                } else if director.pop_recipe_menu().is_some() {
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Craft(CampfireCraftSession::new());
+                } else if let Some(mesg_id) = director.pop_pending_mesg() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
                     overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang));
+                } else if let Some(fg_ref) = director.pop_force_greet() {
+                    if let Some((aidx, actor)) = scene
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .find(|(_, a)| a.form_id == fg_ref)
+                    {
+                        let (sess, greet_rep) = DialogueSession::start_interactive(
+                            &esm,
+                            &mut rpg,
+                            actor.form_id,
+                            actor.base_id,
+                            &actor.name,
+                            actor.race_id,
+                            actor.is_creature,
+                            scene.cell_form_id,
+                            hour,
+                        );
+                        let _ = director.ingest_external_report(
+                            greet_rep,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
+                        play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
+                        dialogue_cam = Some(DialogueCamState {
+                            saved_yaw: player.yaw_deg,
+                            saved_pitch: player.pitch_deg,
+                            saved_fov: aim_fov,
+                            actor_idx: aidx,
+                            restoring: false,
+                        });
+                        saved_capture_before_modal = mouse_captured;
+                        mouse_captured = false;
+                        window.set_relative_mouse(false);
+                        overlay = AppOverlay::Dialogue(sess);
+                    }
                 }
             }
             if !ai_events.tracers.is_empty() {
@@ -12061,7 +12392,7 @@ fn main() {
 
         // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
-            let (qtitle, _) = rpg.active_guided_objective_text(scene.is_interior, &scene.name);
+            let (qtitle, _) = rpg.active_quest_objective_text(&esm);
             let sd = SaveData::from_runtime(
                 current_cell,
                 world_edid,
@@ -12154,8 +12485,16 @@ fn main() {
         audio.pump(&window);
 
         if !return_to_main_menu {
-            let camera = camera_from_player(player, scene, aim_fov);
-            let look_hit = if wakeup_active || player.is_seated {
+            let imad = director.sample_imad(&esm);
+            let mut camera = camera_from_player(player, scene, aim_fov);
+            if imad.wobble_strength > 0.005 {
+                // Lightweight zero-FBO camera wobble sway (e.g., `Addiction01ISFX` / wake-up grogginess).
+                camera.yaw_deg += (elapsed * 2.1).sin() * imad.wobble_strength * 3.5;
+                camera.pitch_deg =
+                    (camera.pitch_deg + (elapsed * 1.5).cos() * imad.wobble_strength * 2.2)
+                        .clamp(-89.0, 89.0);
+            }
+            let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
                 LookHit::None
             } else {
                 compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs)
@@ -12230,6 +12569,7 @@ fn main() {
             if let Some(hs) = hud_state.as_mut() {
                 if !show_compact_hint {
                     let wp = rpg.resolve_quest_waypoint(
+                        &esm,
                         player.foot_pos,
                         player.yaw_deg,
                         scene,
@@ -12242,6 +12582,15 @@ fn main() {
                         wp.distance_meters,
                         false,
                     ));
+                }
+                if imad.active_count > 0 || imad.splatter_alpha > 0.0 {
+                    hs.imad_fade_rgba = imad.fade_rgba;
+                    hs.imad_tint_rgba = imad.tint_rgba;
+                    hs.imad_vignette_alpha = imad
+                        .vignette_strength
+                        .max(imad.blur_strength * 0.65)
+                        .clamp(0.0, 1.0);
+                    hs.imad_splatter_alpha = imad.splatter_alpha;
                 }
                 corner_notifs.retain(|(_, until)| now < *until);
                 hs.corner_notifications = corner_notifs

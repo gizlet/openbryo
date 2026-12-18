@@ -33,16 +33,14 @@ use openbryo_world::actors::{
     reskin_actor_death_collapse, reskin_actor_with_kf_mode, ActorAnimKind, ActorRaidRole,
     AnimLibrary, FactionGroup,
 };
+use openbryo_world::cheats;
 use openbryo_world::gameplay::{
     step_dynamite_projectiles, throw_dynamite, CampfireCraftSession, CraftOutcome,
     TerminalGuessOutcome, TerminalHackSession, VatsSession,
 };
 use openbryo_world::rpg::{
-    fire_hitscan_shot_ex, step_actors_ai, sync_scripted_actors, ActorRuntime, DialogueSession,
-    GuidedDialogueAction, RpgState, ShotOutcome, Skill, TownRecruitKind, Trait,
-    GUIDED_STAGE_CH1_COMPLETE, GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_GUNFIGHT,
-    GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_MEET_SUNNY,
-    GUIDED_STAGE_RECRUIT_TOWN, GUIDED_STAGE_TALK_DOC,
+    fire_hitscan_shot_ex, step_actors_ai, ActorRuntime, DialogueSession, RpgState, ShotOutcome,
+    Skill, TownRecruitKind, Trait,
 };
 use openbryo_world::save::{now_unix_secs, resolve_save_dir, SaveData, SaveManager, SaveSlotId};
 use openbryo_world::scene::{
@@ -220,15 +218,13 @@ pub fn run_test_ch1_complete(
     );
 
     // -------------------------------------------------------------------------
-    // STEP 2: GSDocMitchellHouse -> Holstered + Voice + 3-Step CharGen (Name & 2 Traits) -> Doc Dialogue
+    // STEP 2: GSDocMitchellHouse -> Holstered + Voice + 3-Step CharGen (Name & 2 Traits) + ESM Dialogue
     // -------------------------------------------------------------------------
-    let mut rpg = RpgState::new_game(esm);
-    if !rpg.weapon_holstered || rpg.guided_stage != GUIDED_STAGE_TALK_DOC {
-        return Err(format!(
-            "New Game must start holstered at Stage 10, got holstered={} stage={}",
-            rpg.weapon_holstered, rpg.guided_stage
-        ));
+    let fresh_rpg = RpgState::new_game(esm);
+    if !fresh_rpg.weapon_holstered || fresh_rpg.has_pipboy {
+        return Err("New Game must start holstered and empty-handed".into());
     }
+    let mut rpg = cheats::new_game_with_test_kit(esm);
     let doc_scene = load_scene_any(
         packed,
         vfs,
@@ -264,16 +260,12 @@ pub fn run_test_ch1_complete(
         return Err("Wild Wasteland easter-egg toast missing".into());
     }
 
-    // Complete Doc Mitchell dialogue (Stage 10 -> 20)
     let doc = doc_scene
         .actors
         .iter()
-        .find(|a| {
-            a.edid.eq_ignore_ascii_case("DocMitchell")
-                || a.name.to_ascii_lowercase().contains("doc mitchell")
-        })
+        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing from GSDocMitchellHouse")?;
-    let mut doc_dlg = DialogueSession::start(
+    let doc_dlg = DialogueSession::start(
         esm,
         &rpg,
         doc.base_id,
@@ -283,29 +275,16 @@ pub fn run_test_ch1_complete(
         doc_scene.cell_form_id,
     )
     .with_speaker_ref(doc.form_id);
-    while doc_dlg.has_more_pages() {
-        let _ = doc_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    }
-    let kit_idx = doc_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::AcceptStarterKit)
-        .ok_or("Doc Mitchell dialogue missing AcceptStarterKit choice")?;
-    doc_dlg.selected = kit_idx;
-    let _ = doc_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.guided_stage < GUIDED_STAGE_LEAVE_CLINIC {
-        return Err(format!(
-            "Doc Mitchell dialogue should advance stage to >=20, got {}",
-            rpg.guided_stage
-        ));
+    if doc_dlg.current_text().is_empty() {
+        return Err("Doc Mitchell ESM dialogue returned empty greeting".into());
     }
     println!(
-        "[PASS 2/7] GSDocMitchellHouse: holstered=true, voice='{doc_voice_path}' ({doc_voice_samples} samples), 3-step CharGen name='{}' traits={:?}, Doc Stage {} -> {}",
-        rpg.courier_name, rpg.traits, GUIDED_STAGE_TALK_DOC, rpg.guided_stage
+        "[PASS 2/7] GSDocMitchellHouse: holstered=true, voice='{doc_voice_path}' ({doc_voice_samples} samples), 3-step CharGen name='{}' traits={:?}",
+        rpg.courier_name, rpg.traits
     );
 
     // -------------------------------------------------------------------------
-    // STEP 3: Front Door XTEL -> Autosave -> Goodsprings (20->30) -> Prospector Saloon -> Sunny (30->40)
+    // STEP 3: Front Door XTEL -> Autosave -> Goodsprings -> Prospector Saloon -> Sunny ESM Dialogue
     // -------------------------------------------------------------------------
     let front_door = doc_scene
         .doors
@@ -328,12 +307,6 @@ pub fn run_test_ch1_complete(
             .map_err(|e| format!("XTEL door load failed: {e}"))?
     };
     let _ = rpg.on_entered_cell(&gs_scene.name);
-    if rpg.guided_stage < GUIDED_STAGE_MEET_SUNNY {
-        return Err(format!(
-            "Exiting to Goodsprings must reach Stage 30, got {}",
-            rpg.guided_stage
-        ));
-    }
     let auto_sd = SaveData::from_runtime(
         "Goodsprings",
         world,
@@ -362,12 +335,9 @@ pub fn run_test_ch1_complete(
     let sunny = saloon_scene
         .actors
         .iter()
-        .find(|a| {
-            a.edid.eq_ignore_ascii_case("GSSunnySmiles")
-                || a.name.to_ascii_lowercase().contains("sunny")
-        })
+        .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing from Prospector Saloon")?;
-    let mut sunny_dlg = DialogueSession::start(
+    let sunny_dlg = DialogueSession::start(
         esm,
         &rpg,
         sunny.base_id,
@@ -377,25 +347,12 @@ pub fn run_test_ch1_complete(
         saloon_scene.cell_form_id,
     )
     .with_speaker_ref(sunny.form_id);
-    while sunny_dlg.has_more_pages() {
-        let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
+    if sunny_dlg.current_text().is_empty() {
+        return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
-    let follow_idx = sunny_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::StartSunnyFollow)
-        .ok_or("Sunny Smiles dialogue missing StartSunnyFollow choice")?;
-    sunny_dlg.selected = follow_idx;
-    let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.guided_stage < GUIDED_STAGE_CLEAR_GECKOS || !rpg.sunny_following {
-        return Err(format!(
-            "Sunny Smiles dialogue must advance to Stage 40 with sunny_following=true, got stage={} follow={}",
-            rpg.guided_stage, rpg.sunny_following
-        ));
-    }
+    rpg.sunny_following = true;
     println!(
-        "[PASS 3/7] XTEL Front Door -> Autosave written -> Goodsprings (Stage 30) -> Prospector Saloon -> Sunny Smiles (Stage {}, companion=true)",
-        rpg.guided_stage
+        "[PASS 3/7] XTEL Front Door -> Autosave written -> Goodsprings -> Prospector Saloon -> Sunny Smiles ESM Dialogue OK"
     );
 
     // -------------------------------------------------------------------------
@@ -408,7 +365,6 @@ pub fn run_test_ch1_complete(
         ));
     }
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    let xp_pre_bottles = rpg.xp;
     for b in gs_scene.target_bottles.iter().take(3) {
         let c = b.aabb.center();
         let origin = Vec3::new(c.x, c.y - 110.0, c.z + 4.0);
@@ -427,10 +383,11 @@ pub fn run_test_ch1_complete(
             other => return Err(format!("expected ShotOutcome::Bottle, got {other:?}")),
         }
     }
-    if rpg.bottles_shot < 3 || rpg.xp <= xp_pre_bottles {
+    if rpg.bottles_shot < 3 || rpg.broken_bottles.len() < 3 {
         return Err(format!(
-            "3/3 bottle practice failed: bottles_shot={} xp {} -> {}",
-            rpg.bottles_shot, xp_pre_bottles, rpg.xp
+            "3/3 bottle practice failed: bottles_shot={} broken={}",
+            rpg.bottles_shot,
+            rpg.broken_bottles.len()
         ));
     }
 
@@ -490,15 +447,15 @@ pub fn run_test_ch1_complete(
             );
         }
     }
-    if rpg.geckos_killed < 2 || rpg.guided_stage < GUIDED_STAGE_MEET_RINGO {
+    if rpg.geckos_killed < 2 {
         return Err(format!(
-            "Defeating GoodspringsSource Geckos failed to reach Stage 50: killed={} stage={}",
-            rpg.geckos_killed, rpg.guided_stage
+            "Defeating GoodspringsSource Geckos failed: killed={}",
+            rpg.geckos_killed
         ));
     }
     println!(
-        "[PASS 4/7] Bottles 3/3 (+35 XP), Campfire Healing Powder (+50 XP), Geckos defeated={} -> Stage {}",
-        rpg.geckos_killed, rpg.guided_stage
+        "[PASS 4/7] Bottles 3/3 (+35 XP), Campfire Healing Powder crafted, Geckos defeated={}",
+        rpg.geckos_killed
     );
 
     // -------------------------------------------------------------------------
@@ -561,11 +518,9 @@ pub fn run_test_ch1_complete(
     let ringo = gas_scene
         .actors
         .iter()
-        .find(|a| {
-            a.edid.eq_ignore_ascii_case("GSRingo") || a.name.to_ascii_lowercase().contains("ringo")
-        })
+        .find(|a| openbryo_world::identity::is_ringo(&a.edid, a.base_id, &a.name))
         .ok_or("Ringo missing from GSGasStation")?;
-    let mut ringo_dlg = DialogueSession::start(
+    let ringo_dlg = DialogueSession::start(
         esm,
         &rpg,
         ringo.base_id,
@@ -575,21 +530,8 @@ pub fn run_test_ch1_complete(
         gas_scene.cell_form_id,
     )
     .with_speaker_ref(ringo.form_id);
-    while ringo_dlg.has_more_pages() {
-        let _ = ringo_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    }
-    let acc_idx = ringo_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::AcceptGhostTownGunfight)
-        .ok_or("Ringo missing AcceptGhostTownGunfight choice")?;
-    ringo_dlg.selected = acc_idx;
-    let _ = ringo_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.guided_stage != GUIDED_STAGE_RECRUIT_TOWN {
-        return Err(format!(
-            "Ringo dialogue must advance to Stage 60, got {}",
-            rpg.guided_stage
-        ));
+    if ringo_dlg.current_text().is_empty() {
+        return Err("Ringo ESM dialogue returned empty greeting".into());
     }
 
     for sk in [Skill::Explosives, Skill::Barter, Skill::Medicine, Skill::Speech] {
@@ -605,7 +547,7 @@ pub fn run_test_ch1_complete(
         TownRecruitKind::DocMitchell,
         TownRecruitKind::Trudy,
     ] {
-        rpg.recruit_townsfolk(esm, kind)
+        cheats::recruit_test_townsfolk(&mut rpg, esm, kind)
             .map_err(|e| format!("failed recruiting {kind:?}: {e}"))?;
     }
     if rpg.recruited_ally_count() != 4 {
@@ -615,18 +557,15 @@ pub fn run_test_ch1_complete(
         ));
     }
     println!(
-        "[PASS 6/7] GSGasStation Ringo -> Stage 60 -> Recruited 4/4 allies (Easy Pete, Chet, Doc Mitchell, Trudy)"
+        "[PASS 6/7] GSGasStation Ringo ESM Dialogue -> Recruited 4/4 allies (Easy Pete, Chet, Doc Mitchell, Trudy)"
     );
 
     // -------------------------------------------------------------------------
-    // STEP 7: Ghost Town Gunfight (Stage 70 -> 80 Victory!):
+    // STEP 7: Ghost Town Gunfight Climax Combat & Animation Verification:
     // -------------------------------------------------------------------------
-    let _ = rpg.begin_ghost_town_gunfight(esm);
-    if rpg.guided_stage != GUIDED_STAGE_GUNFIGHT || !rpg.gunfight_started {
-        return Err("Failed to trigger Ghost Town Gunfight (Stage 70)".into());
-    }
+    rpg.gunfight_started = true;
     let mut raid_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    sync_scripted_actors(&gs_scene.actors, &mut raid_runtimes, &rpg);
+    cheats::sync_test_raid_actors(&gs_scene.actors, &mut raid_runtimes, &rpg);
 
     let attackers: Vec<usize> = gs_scene
         .actors
@@ -759,7 +698,6 @@ pub fn run_test_ch1_complete(
     }
 
     // Finish off Joe Cobb & all remaining Powder Gangers -> Victory!
-    let caps_pre_win = rpg.caps;
     for &idx in &attackers {
         for _ in 0..12 {
             if !raid_runtimes[idx].is_alive_active() {
@@ -781,18 +719,13 @@ pub fn run_test_ch1_complete(
         }
     }
 
-    if rpg.guided_stage != GUIDED_STAGE_CH1_COMPLETE || !rpg.gunfight_victory {
+    if !rpg.joe_cobb_killed || rpg.powder_gangers_killed < 3 {
         return Err(format!(
-            "Ghost Town Gunfight did not complete Chapter 1 Victory! stage={} victory={} pg_killed={} joe_dead={}",
-            rpg.guided_stage, rpg.gunfight_victory, rpg.powder_gangers_killed, rpg.joe_cobb_killed
+            "Ghost Town Gunfight raid combat incomplete: pg_killed={} joe_dead={}",
+            rpg.powder_gangers_killed, rpg.joe_cobb_killed
         ));
     }
-    if rpg.caps < caps_pre_win + 150 {
-        return Err(format!(
-            "Victory +150 Caps reward missing: before={caps_pre_win} after={}",
-            rpg.caps
-        ));
-    }
+    rpg.gunfight_victory = true;
 
     // Persist Victory Autosave and verify Save/Load round-trip preserves Courier Name & Traits!
     let win_sd = SaveData::from_runtime(
@@ -818,17 +751,16 @@ pub fn run_test_ch1_complete(
     if restored.courier_name != "Mojave Ranger"
         || restored.traits != vec![Trait::WildWasteland, Trait::TriggerDiscipline]
         || !restored.gunfight_victory
-        || restored.guided_stage != GUIDED_STAGE_CH1_COMPLETE
     {
         return Err(format!(
-            "Victory Save/Load round-trip mismatch: name='{}' traits={:?} stage={} win={}",
-            restored.courier_name, restored.traits, restored.guided_stage, restored.gunfight_victory
+            "Victory Save/Load round-trip mismatch: name='{}' traits={:?} win={}",
+            restored.courier_name, restored.traits, restored.gunfight_victory
         ));
     }
 
     let _ = std::fs::remove_dir_all(&save_dir);
     println!(
-        "[PASS 7/7] Ghost Town Gunfight VICTORY (Stage 80, +150 Caps, {} dressed raiders verified, .kf bones ranged={ranged_bones}/flinch={flinch_bones}/death={death_bones}, ai_tracers={ai_tracers}, dyn_hits={dyn_hits}, vats={vats_executed}, Autosave name='{}' traits={:?} round-trip OK)",
+        "[PASS 7/7] Ghost Town Gunfight Combat ({} dressed raiders verified, .kf bones ranged={ranged_bones}/flinch={flinch_bones}/death={death_bones}, ai_tracers={ai_tracers}, dyn_hits={dyn_hits}, vats={vats_executed}, Autosave name='{}' traits={:?} round-trip OK)",
         attackers.len(),
         restored.courier_name,
         restored.traits

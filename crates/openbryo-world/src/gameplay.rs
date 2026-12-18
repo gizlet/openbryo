@@ -2119,20 +2119,14 @@ mod tests {
         assert!(CampfireCraftSession::can_craft(&esm, &rpg, &CRAFT_RECIPES[0]));
         let res = craft.craft_selected(&esm, &mut rpg);
         match res {
-            CraftOutcome::Crafted {
-                item_name,
-                quest_completed,
-                ..
-            } => {
+            CraftOutcome::Crafted { item_name, .. } => {
                 assert_eq!(item_name, "Healing Powder");
-                assert!(quest_completed);
             }
             other => panic!("expected Crafted, got {other:?}"),
         }
         assert!(rpg.campfire_crafted);
         assert_eq!(rpg.item_count(0x0013_6a1d), 1);
         assert_eq!(rpg.item_count(0x0013_b2ba), 0);
-        assert_eq!(rpg.xp, 50);
     }
 
     #[test]

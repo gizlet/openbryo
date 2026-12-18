@@ -243,7 +243,13 @@ impl ScriptRecord {
     }
 }
 
-/// Compiled `SCDA` bytecode block + 1-based `SCRO` FormID reference table (used by `INFO` result scripts).
+/// Sentinel high-16-bit tag stored in `ScriptRecord::refs` / `CompiledScript::refs` for
+/// Gamebryo `SCRV` (local `ref` variable index) entries so 1-based `SCRO`/`SCRV` reference
+/// indices stay 100% aligned with compiled `SCDA` bytecode!
+/// Low 16 bits hold the 1-based local variable index (`var_idx`).
+pub const SCRV_REF_TAG: u32 = 0xFFFF_0000;
+
+/// Compiled `SCDA` bytecode block + 1-based `SCRO`/`SCRV` reference table (used by `INFO`/`QUST`/`PACK` result scripts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledScript {
     pub bytecode: Vec<u8>,
@@ -554,6 +560,8 @@ pub struct QuestObjective {
     pub text: String,
     /// `QSTA` target reference FormIDs for quest compass/waypoint tracking.
     pub target_refs: Vec<u32>,
+    /// Optional `CTDA` conditions attached to each `QSTA` target `(ref_id, conditions)`.
+    pub target_conditions: Vec<(u32, Vec<Condition>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,10 +579,180 @@ pub struct QuestRecord {
     pub form_id: u32,
     pub edid: String,
     pub full_name: String,
+    /// `DATA[0]` quest flags (bit `0x01` = Start Game Enabled, `0x04` = Allow Repeated Conversation Topics, `0x10` = Allow Repeated Stages).
+    pub flags: u8,
+    /// `DATA[1]` quest dialogue priority (`0..=255`; higher wins `GREETING` & topic precedence).
+    pub priority: u8,
     /// `SCRI` quest script FormID (runs `Begin GameMode` while quest is active).
     pub script_id: Option<u32>,
     pub stages: Vec<QuestStage>,
     pub objectives: Vec<QuestObjective>,
+}
+
+impl QuestRecord {
+    /// True when `DATA[0] & 0x01` (**Start Game Enabled**) is set in the ESM.
+    #[inline]
+    pub fn is_start_game_enabled(&self) -> bool {
+        (self.flags & 0x01) != 0
+    }
+}
+
+/// Keyframed RGBA color point inside a Bethesda `IMAD` (ImageSpace Modifier) subrecord (`NAM3` / `TNAM`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImadColorKey {
+    /// Normalized timeline position (`0.0..=1.0` of `ImadRecord::duration`).
+    pub time: f32,
+    pub rgba: [f32; 4],
+}
+
+/// Keyframed scalar float point inside a Bethesda `IMAD` subrecord (`BNAM` / `VNAM` / `RNAM`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImadFloatKey {
+    /// Normalized timeline position (`0.0..=1.0` of `ImadRecord::duration`).
+    pub time: f32,
+    pub value: f32,
+}
+
+/// Sampled frame-by-frame output of an active `IMAD` modifier (rendered with zero FBO overhead).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImadSample {
+    /// Full-screen fade overlay color (`r, g, b, alpha`), e.g. black fade or bright clinic wake-up flash.
+    pub fade_rgba: [f32; 4],
+    /// Full-screen color tint overlay (`r, g, b, alpha`), e.g. `Addiction01ISFX` groggy amber tint.
+    pub tint_rgba: [f32; 4],
+    /// Groggy blur/haze intensity (`0.0..=1.0`, normalized from `BNAM`).
+    pub blur_strength: f32,
+    /// Double-vision / camera sway intensity (`0.0..=1.0`, derived from `VNAM` + `BNAM`).
+    pub wobble_strength: f32,
+    /// Radial vignette strength (`0.0..=1.0`, derived from `RNAM` + `BNAM`).
+    pub vignette_strength: f32,
+}
+
+/// Bethesda `IMAD` ImageSpace Modifier record (`EDID`, `DNAM`, `BNAM`, `VNAM`, `RNAM`, `TNAM`, `NAM3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImadRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub animatable: bool,
+    pub duration: f32,
+    pub fade_keys: Vec<ImadColorKey>,
+    pub tint_keys: Vec<ImadColorKey>,
+    pub blur_keys: Vec<ImadFloatKey>,
+    pub wobble_keys: Vec<ImadFloatKey>,
+    pub radial_keys: Vec<ImadFloatKey>,
+    /// True for static full-blackout modifiers whose cinematic brightness multiplier is zeroed (`MQ08AllBlackedOutISFX`).
+    pub is_blackout: bool,
+}
+
+impl ImadRecord {
+    /// Evaluate keyframed visual parameters at `elapsed_secs`.
+    pub fn sample_at(&self, elapsed_secs: f32) -> ImadSample {
+        let u = if self.animatable && self.duration > 1e-4 {
+            (elapsed_secs / self.duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut fade_rgba = sample_imad_color(&self.fade_keys, u);
+        if self.is_blackout && fade_rgba[3] < 0.99 {
+            fade_rgba = [0.0, 0.0, 0.0, 1.0];
+        }
+        let tint_rgba = sample_imad_color(&self.tint_keys, u);
+        let blur_raw = sample_imad_float(&self.blur_keys, u).max(0.0);
+        let wobble_raw = sample_imad_float(&self.wobble_keys, u).max(0.0);
+        let radial_raw = sample_imad_float(&self.radial_keys, u).max(0.0);
+
+        let blur_strength = (blur_raw / 5.0).clamp(0.0, 1.0);
+        let wobble_strength = (wobble_raw * 6.0 + blur_strength * 0.25).clamp(0.0, 1.0);
+        let vignette_strength = (radial_raw * 1.4 + blur_strength * 0.45).clamp(0.0, 1.0);
+        ImadSample {
+            fade_rgba,
+            tint_rgba,
+            blur_strength,
+            wobble_strength,
+            vignette_strength,
+        }
+    }
+}
+
+fn sample_imad_color(keys: &[ImadColorKey], u: f32) -> [f32; 4] {
+    if keys.is_empty() {
+        return [0.0; 4];
+    }
+    if keys.len() == 1 || u <= keys[0].time {
+        return keys[0].rgba;
+    }
+    for w in keys.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if u <= b.time {
+            let span = (b.time - a.time).max(1e-5);
+            let t = ((u - a.time) / span).clamp(0.0, 1.0);
+            return [
+                a.rgba[0] + (b.rgba[0] - a.rgba[0]) * t,
+                a.rgba[1] + (b.rgba[1] - a.rgba[1]) * t,
+                a.rgba[2] + (b.rgba[2] - a.rgba[2]) * t,
+                a.rgba[3] + (b.rgba[3] - a.rgba[3]) * t,
+            ];
+        }
+    }
+    keys[keys.len() - 1].rgba
+}
+
+fn sample_imad_float(keys: &[ImadFloatKey], u: f32) -> f32 {
+    if keys.is_empty() {
+        return 0.0;
+    }
+    if keys.len() == 1 || u <= keys[0].time {
+        return keys[0].value;
+    }
+    for w in keys.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if u <= b.time {
+            let span = (b.time - a.time).max(1e-5);
+            let t = ((u - a.time) / span).clamp(0.0, 1.0);
+            return a.value + (b.value - a.value) * t;
+        }
+    }
+    keys[keys.len() - 1].value
+}
+
+/// Bethesda `IMGS` ImageSpace record (`EDID`, `DNAM` cinematic saturation/brightness/contrast/tint).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImgsRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub tint_amount: f32,
+    pub tint_color: [f32; 3],
+}
+
+/// Bethesda `IDLE` Idle Animation record (`EDID`, `MODL` `.kf` path, `DATA` flags/loop, `ANAM` parent/sibling links).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// Normalized VFS `.kf` path under `meshes\...` from `MODL`.
+    pub kf_path: Option<String>,
+    /// `DATA[0]` animation flags / group section.
+    pub anim_flags: u8,
+    /// `DATA[1]` minimum loop count.
+    pub loop_min: u8,
+    /// `DATA[2]` maximum loop count.
+    pub loop_max: u8,
+    /// `ANAM[0..4]` parent `IDLE` FormID.
+    pub parent_id: Option<u32>,
+    /// `ANAM[4..8]` previous sibling `IDLE` FormID.
+    pub prev_sibling_id: Option<u32>,
+}
+
+/// Bethesda `MUSC` Music Type record (`EDID`, `FNAM` music file path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MuscRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// Music path from `FNAM` (e.g. `music\special\maintitle.mp3`).
+    pub filename: String,
 }
 
 /// Fallout: New Vegas `REPU` faction reputation record (`EDID`, `FULL`, `ICON`, `DATA`).
@@ -711,7 +889,7 @@ pub struct PackageTarget {
     pub count_or_dist: i32,
 }
 
-/// Bethesda Radiant AI `PACK` record (`EDID`, `PKDT`, `PSDT`, `PLDT`, `PTDT`, `CTDA`).
+/// Bethesda Radiant AI `PACK` record (`EDID`, `PKDT`, `PSDT`, `PLDT`, `PTDT`, `CTDA`, `POBA`/`POEA`/`POCA`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageRecord {
     pub form_id: u32,
@@ -722,6 +900,9 @@ pub struct PackageRecord {
     pub location: Option<PackageLocation>,
     pub target: Option<PackageTarget>,
     pub conditions: Vec<Condition>,
+    pub on_begin_script: Option<CompiledScript>,
+    pub on_end_script: Option<CompiledScript>,
+    pub on_change_script: Option<CompiledScript>,
 }
 
 /// Bethesda `MESG` message box & corner notification record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`, `INAM`, `TNAM`).
@@ -811,29 +992,53 @@ pub struct NavMeshRecord {
     pub external_conns: Vec<NavMeshExtConn>,
 }
 
-/// Evaluation context for `CTDA` dialogue/quest conditions.
+/// Evaluation context for `CTDA` dialogue/quest/package conditions.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionContext {
+    pub speaker_ref_id: u32,
     pub speaker_base_id: u32,
     pub speaker_race_id: Option<u32>,
     pub speaker_is_creature: bool,
     pub speaker_is_female: bool,
+    pub player_is_female: bool,
     pub speaker_voice_type_id: Option<u32>,
     pub speaker_factions: Vec<u32>,
+    /// Target (`CTDA run_on == 1`) reference FormID (`0` defaults to Player `0x0000_0014`).
+    pub target_ref_id: u32,
+    /// Target (`CTDA run_on == 1`) base FormID (`0` defaults to Player `0x0000_0007`).
+    pub target_base_id: u32,
     pub current_cell_id: Option<u32>,
+    pub current_worldspace_id: Option<u32>,
+    pub is_interior: bool,
     pub quest_stages: HashMap<u32, i16>,
     pub completed_stages: std::collections::HashSet<(u32, i16)>,
     pub running_quests: std::collections::HashSet<u32>,
+    pub completed_quests: std::collections::HashSet<u32>,
+    pub displayed_objectives: std::collections::HashSet<(u32, i32)>,
+    pub completed_objectives: std::collections::HashSet<(u32, i32)>,
+    pub script_locals: HashMap<(u32, u16), f32>,
     pub dead_actors: std::collections::HashSet<u32>,
+    pub dead_base_counts: HashMap<u32, u32>,
+    pub disabled_refs: std::collections::HashSet<u32>,
+    pub talking_refs: std::collections::HashSet<u32>,
     pub globals: HashMap<u32, f32>,
     pub actor_values: HashMap<u32, f32>,
     pub item_counts: HashMap<u32, u32>,
+    pub player_tag_skills: [bool; 13],
+    pub player_perks: std::collections::HashSet<u32>,
+    pub player_notes: std::collections::HashSet<u32>,
+    pub reputations: HashMap<u32, (f32, f32)>,
+    pub is_hardcore: bool,
+    pub distance_to_player: Option<f32>,
 }
 
 /// Key FNV CTDA function IDs.
+pub const CTDA_GET_DISTANCE: u16 = 1;
 pub const CTDA_GET_ACTOR_VALUE: u16 = 14;
+pub const CTDA_GET_DISABLED: u16 = 35;
 pub const CTDA_GET_DEAD: u16 = 46;
 pub const CTDA_GET_ITEM_COUNT: u16 = 47;
+pub const CTDA_GET_SCRIPT_VARIABLE: u16 = 53;
 pub const CTDA_GET_QUEST_RUNNING: u16 = 56;
 pub const CTDA_GET_STAGE: u16 = 58;
 pub const CTDA_GET_STAGE_DONE: u16 = 59;
@@ -844,7 +1049,24 @@ pub const CTDA_GET_IS_SEX: u16 = 70;
 pub const CTDA_GET_IN_FACTION: u16 = 71;
 pub const CTDA_GET_IS_ID: u16 = 72;
 pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
+pub const CTDA_GET_QUEST_VARIABLE: u16 = 79;
+pub const CTDA_GET_DEAD_COUNT: u16 = 84;
+pub const CTDA_GET_IS_REFERENCE: u16 = 136;
+pub const CTDA_IS_TALKING: u16 = 141;
+pub const CTDA_GET_UNCONSCIOUS: u16 = 242;
+pub const CTDA_IS_IN_INTERIOR: u16 = 309;
+pub const CTDA_GET_IN_WORLDSPACE: u16 = 310;
+pub const CTDA_GET_HAS_NOTE: u16 = 382;
+pub const CTDA_GET_OBJECTIVE_COMPLETED: u16 = 420;
+pub const CTDA_GET_OBJECTIVE_DISPLAYED: u16 = 421;
 pub const CTDA_GET_IS_VOICE_TYPE: u16 = 427;
+pub const CTDA_HAS_PERK: u16 = 449;
+pub const CTDA_IS_PLAYER_TAG_SKILL: u16 = 462;
+pub const CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR: u16 = 503;
+pub const CTDA_GET_QUEST_COMPLETED: u16 = 546;
+pub const CTDA_GET_REPUTATION: u16 = 573;
+pub const CTDA_GET_REPUTATION_THRESHOLD: u16 = 575;
+pub const CTDA_IS_HARDCORE: u16 = 586;
 
 /// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,15 +1166,33 @@ pub fn fnv_voice_rel_path(
 /// or `None` for unknown/untracked engine functions so callers can decide strict vs lenient handling.
 pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> {
     let val = match cond.func_id {
+        CTDA_GET_DISTANCE => ctx.distance_to_player.unwrap_or(200.0),
         CTDA_GET_IS_ID => {
-            if ctx.speaker_base_id == cond.param1 {
-                1.0
+            let subj = if cond.run_on == 1 {
+                if ctx.target_base_id != 0 {
+                    ctx.target_base_id
+                } else {
+                    0x0000_0007
+                }
             } else {
-                0.0
-            }
+                ctx.speaker_base_id
+            };
+            if subj == cond.param1 { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IS_REFERENCE => {
+            let subj = if cond.run_on == 1 {
+                if ctx.target_ref_id != 0 {
+                    ctx.target_ref_id
+                } else {
+                    0x0000_0014
+                }
+            } else {
+                ctx.speaker_ref_id
+            };
+            if subj == cond.param1 { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_CREATURE => {
-            if ctx.speaker_is_creature {
+            if cond.run_on != 1 && ctx.speaker_is_creature {
                 1.0
             } else {
                 0.0
@@ -966,8 +1206,13 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
             }
         }
         CTDA_GET_IS_SEX => {
-            // param1: 0 = Male, 1 = Female
-            let matches = (cond.param1 == 1) == ctx.speaker_is_female;
+            // param1: 0 = Male, 1 = Female; run_on == 1 checks Target/Player (`GetPCIsSex` / target `GetIsSex`)
+            let is_fem = if cond.run_on == 1 {
+                ctx.player_is_female
+            } else {
+                ctx.speaker_is_female
+            };
+            let matches = (cond.param1 == 1) == is_fem;
             if matches { 1.0 } else { 0.0 }
         }
         CTDA_GET_IN_FACTION => {
@@ -991,15 +1236,62 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
                 0.0
             }
         }
-        CTDA_GET_DEAD => {
-            if ctx.dead_actors.contains(&cond.param1) {
+        CTDA_IS_IN_INTERIOR => {
+            if ctx.is_interior { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IN_WORLDSPACE => {
+            if ctx.current_worldspace_id == Some(cond.param1) {
                 1.0
             } else {
                 0.0
             }
         }
+        CTDA_GET_DISABLED => {
+            let target = if cond.param1 != 0 {
+                cond.param1
+            } else {
+                ctx.speaker_ref_id
+            };
+            if ctx.disabled_refs.contains(&target) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_DEAD => {
+            let target = if cond.param1 != 0 {
+                cond.param1
+            } else {
+                ctx.speaker_ref_id
+            };
+            if ctx.dead_actors.contains(&target)
+                || ctx.dead_actors.contains(&ctx.speaker_base_id)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_DEAD_COUNT => *ctx.dead_base_counts.get(&cond.param1).unwrap_or(&0) as f32,
+        CTDA_GET_SCRIPT_VARIABLE => {
+            *ctx.script_locals
+                .get(&(cond.param1, cond.param2 as u16))
+                .unwrap_or(&0.0)
+        }
+        CTDA_GET_QUEST_VARIABLE => {
+            *ctx.script_locals
+                .get(&(cond.param1, cond.param2 as u16))
+                .unwrap_or(&0.0)
+        }
         CTDA_GET_QUEST_RUNNING => {
             if ctx.running_quests.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_QUEST_COMPLETED => {
+            if ctx.completed_quests.contains(&cond.param1) {
                 1.0
             } else {
                 0.0
@@ -1013,9 +1305,95 @@ pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> 
                 0.0
             }
         }
+        CTDA_GET_OBJECTIVE_DISPLAYED => {
+            if ctx
+                .displayed_objectives
+                .contains(&(cond.param1, cond.param2 as i32))
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_OBJECTIVE_COMPLETED => {
+            if ctx
+                .completed_objectives
+                .contains(&(cond.param1, cond.param2 as i32))
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
         CTDA_GET_GLOBAL_VALUE => *ctx.globals.get(&cond.param1).unwrap_or(&0.0),
         CTDA_GET_ACTOR_VALUE => *ctx.actor_values.get(&cond.param1).unwrap_or(&50.0),
         CTDA_GET_ITEM_COUNT => *ctx.item_counts.get(&cond.param1).unwrap_or(&0) as f32,
+        CTDA_IS_TALKING => {
+            if ctx.talking_refs.contains(&ctx.speaker_ref_id) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_UNCONSCIOUS => 0.0,
+        CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR => 0.0,
+        CTDA_GET_HAS_NOTE => {
+            if ctx.player_notes.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_HAS_PERK => {
+            if ctx.player_perks.contains(&cond.param1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_IS_PLAYER_TAG_SKILL => {
+            let idx = match cond.param1 {
+                32 => Some(0),
+                34 => Some(1),
+                35 => Some(2),
+                41 => Some(3),
+                36 => Some(4),
+                37 => Some(5),
+                38 => Some(6),
+                39 => Some(7),
+                40 => Some(8),
+                42 => Some(9),
+                43 => Some(10),
+                44 => Some(11),
+                45 => Some(12),
+                _ => None,
+            };
+            if idx.map(|i| ctx.player_tag_skills[i]).unwrap_or(false) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_REPUTATION => {
+            let (fame, infamy) = ctx.reputations.get(&cond.param1).copied().unwrap_or((0.0, 0.0));
+            if cond.param2 != 0 { fame } else { infamy }
+        }
+        CTDA_GET_REPUTATION_THRESHOLD => {
+            let (fame, infamy) = ctx.reputations.get(&cond.param1).copied().unwrap_or((0.0, 0.0));
+            let score = if cond.param2 != 0 { fame } else { infamy };
+            if score >= 15.0 {
+                3.0
+            } else if score >= 8.0 {
+                2.0
+            } else if score >= 2.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_IS_HARDCORE => {
+            if ctx.is_hardcore { 1.0 } else { 0.0 }
+        }
         _ => return None,
     };
     Some(cond.compare(val))
@@ -1109,20 +1487,49 @@ impl DialogueTopic {
     }
 }
 
+/// `INFO::DATA[2]` dialogue flags.
+pub const INFO_FLAG_GOODBYE: u8 = 0x01;
+pub const INFO_FLAG_RANDOM: u8 = 0x02;
+pub const INFO_FLAG_SAY_ONCE: u8 = 0x04;
+pub const INFO_FLAG_RANDOM_END: u8 = 0x20;
+
 #[derive(Clone, Debug)]
 pub struct DialogueInfo {
     pub form_id: u32,
     pub dial_id: u32,
     pub quest_id: u32,
+    /// `DATA[2]` flags (`0x01 = Goodbye`, `0x02 = Random`, `0x04 = SayOnce`, `0x20 = RandomEnd`).
+    pub flags: u8,
+    /// `PNAM` previous INFO FormID in topic linked-list order.
+    pub prev_info_id: Option<u32>,
     pub prompt_override: Option<String>,
     pub responses: Vec<String>,
     /// 1-based response indices from `TRDT[12]` aligned 1:1 with `responses` (maps to `..._<n>.ogg`).
     pub response_numbers: Vec<u8>,
     pub conditions: Vec<Condition>,
+    /// `TCLT` linked player choice topics.
     pub linked_topics: Vec<u32>,
+    /// `TCFU` follow-up `INFO` FormIDs chained directly after this `INFO` finishes.
+    pub follow_up_infos: Vec<u32>,
+    /// `NAME` topics added/unlocked for the player.
+    pub add_topics: Vec<u32>,
     pub speaker_id: Option<u32>,
-    /// Compiled Begin/End `SCDA` result scripts executed when the player selects this dialogue choice.
+    /// Compiled `Begin` `SCDA` result scripts (before `NEXT`), executed when this INFO begins speaking.
     pub result_scripts: Vec<CompiledScript>,
+    /// Compiled `End` `SCDA` result scripts (after `NEXT`), executed when this INFO finishes speaking.
+    pub end_scripts: Vec<CompiledScript>,
+}
+
+impl DialogueInfo {
+    #[inline]
+    pub fn is_goodbye(&self) -> bool {
+        (self.flags & INFO_FLAG_GOODBYE) != 0
+    }
+
+    #[inline]
+    pub fn is_say_once(&self) -> bool {
+        (self.flags & INFO_FLAG_SAY_ONCE) != 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1351,12 +1758,18 @@ pub struct EsmIndex {
     pub packages: HashMap<u32, PackageRecord>,
     pub messages: HashMap<u32, MessageRecord>,
     pub reputations: HashMap<u32, ReputationRecord>,
+    pub imads: HashMap<u32, ImadRecord>,
+    pub imgs: HashMap<u32, ImgsRecord>,
+    pub idles: HashMap<u32, IdleRecord>,
+    pub musics: HashMap<u32, MuscRecord>,
     pub texture_sets: HashMap<u32, TextureSet>,
     pub land_textures: HashMap<u32, LandTexture>,
     pub interior_cells: Vec<CellMeta>,
     pub worlds: Vec<WorldMeta>,
-    /// O(1) persistent `REFR` -> owning cell/worldspace index built once at open time.
+    /// O(1) persistent `REFR`/`ACHR`/`ACRE` -> owning cell/worldspace index built once at open time.
     pub door_owners: HashMap<u32, DoorOwner>,
+    /// O(1) world positions for quest-objective (`QSTA`) & script-referenced persistent refs.
+    pub persistent_positions: HashMap<u32, [f32; 3]>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -1469,11 +1882,16 @@ impl EsmIndex {
         let mut packages = HashMap::new();
         let mut messages = HashMap::new();
         let mut reputations = HashMap::new();
+        let mut imads = HashMap::new();
+        let mut imgs = HashMap::new();
+        let mut idles = HashMap::new();
+        let mut musics = HashMap::new();
         let mut texture_sets = HashMap::new();
         let mut land_textures = HashMap::new();
         let mut interior_cells = Vec::new();
         let mut worlds = Vec::new();
         let mut door_owners = HashMap::new();
+        let mut persistent_positions = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -1565,6 +1983,18 @@ impl EsmIndex {
                 } else if &label == b"REPU" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_reputations_buf(&data, &mut reputations)?;
+                } else if &label == b"IMAD" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_imads_buf(&data, &mut imads)?;
+                } else if &label == b"IMGS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_imgs_buf(&data, &mut imgs)?;
+                } else if &label == b"IDLE" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_idles_buf(&data, &mut idles)?;
+                } else if &label == b"MUSC" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_muscs_buf(&data, &mut musics)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -1587,6 +2017,7 @@ impl EsmIndex {
                         &mut interior_cells,
                         None,
                         &mut door_owners,
+                        &mut persistent_positions,
                     )?;
                 } else if &label == b"WRLD" {
                     index_wrld_group(
@@ -1595,6 +2026,7 @@ impl EsmIndex {
                         group_end,
                         &mut worlds,
                         &mut door_owners,
+                        &mut persistent_positions,
                     )?;
                 }
                 pos = group_end;
@@ -1605,6 +2037,30 @@ impl EsmIndex {
                     .ok_or_else(|| FormatError::InvalidData("ESM record offset overflow".into()))?;
             }
         }
+
+        // Keep persistent positions ONLY for refs referenced by QUST objectives/stages or SCPT refs
+        // so `index.obidx` stays compact while every QSTA / MoveTo target resolves in O(1).
+        let mut needed_refs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for q in quests.values() {
+            for obj in &q.objectives {
+                for &r in &obj.target_refs {
+                    needed_refs.insert(r);
+                }
+            }
+            for st in &q.stages {
+                for rs in &st.result_scripts {
+                    for &r in &rs.refs {
+                        needed_refs.insert(r);
+                    }
+                }
+            }
+        }
+        for sc in scripts.values() {
+            for &r in &sc.refs {
+                needed_refs.insert(r);
+            }
+        }
+        persistent_positions.retain(|id, _| needed_refs.contains(id));
 
         let master_name = path
             .file_name()
@@ -1641,11 +2097,16 @@ impl EsmIndex {
             packages,
             messages,
             reputations,
+            imads,
+            imgs,
+            idles,
+            musics,
             texture_sets,
             land_textures,
             interior_cells,
             worlds,
             door_owners,
+            persistent_positions,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -1732,15 +2193,74 @@ impl EsmIndex {
             packages: HashMap::new(),
             messages: HashMap::new(),
             reputations: HashMap::new(),
+            imads: HashMap::new(),
+            imgs: HashMap::new(),
+            idles: HashMap::new(),
+            musics: HashMap::new(),
             texture_sets,
             land_textures,
             interior_cells,
             worlds,
             door_owners,
+            persistent_positions: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
         }
+    }
+
+    pub fn with_imads(mut self, imads: HashMap<u32, ImadRecord>) -> Self {
+        self.imads = imads;
+        self
+    }
+
+    pub fn with_imgs(mut self, imgs: HashMap<u32, ImgsRecord>) -> Self {
+        self.imgs = imgs;
+        self
+    }
+
+    pub fn with_idles(mut self, idles: HashMap<u32, IdleRecord>) -> Self {
+        self.idles = idles;
+        self
+    }
+
+    pub fn with_musics(mut self, musics: HashMap<u32, MuscRecord>) -> Self {
+        self.musics = musics;
+        self
+    }
+
+    pub fn with_persistent_positions(mut self, persistent_positions: HashMap<u32, [f32; 3]>) -> Self {
+        self.persistent_positions = persistent_positions;
+        self
+    }
+
+    pub fn find_imad_by_edid(&self, edid: &str) -> Option<&ImadRecord> {
+        self.imads
+            .values()
+            .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_idle_by_edid(&self, edid: &str) -> Option<&IdleRecord> {
+        self.idles
+            .values()
+            .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_musc_by_edid(&self, edid: &str) -> Option<&MuscRecord> {
+        self.musics
+            .values()
+            .find(|r| r.edid.eq_ignore_ascii_case(edid))
+    }
+
+    /// Return all `QUST` records marked **Start Game Enabled** (`DATA[0] & 0x01`), sorted deterministically by FormID.
+    pub fn start_game_enabled_quests(&self) -> Vec<&QuestRecord> {
+        let mut out: Vec<&QuestRecord> = self
+            .quests
+            .values()
+            .filter(|q| q.is_start_game_enabled())
+            .collect();
+        out.sort_by_key(|q| q.form_id);
+        out
     }
 
     pub fn with_voice_types(mut self, voice_types: HashMap<u32, String>) -> Self {
@@ -3717,6 +4237,8 @@ fn apply_quests_plugin(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut full_name = String::new();
+        let mut qflags: Option<u8> = None;
+        let mut qprio: Option<u8> = None;
         let mut script_id = None;
         let mut stages: Vec<QuestStage> = Vec::new();
         let mut objectives: Vec<QuestObjective> = Vec::new();
@@ -3724,6 +4246,7 @@ fn apply_quests_plugin(
         let mut cur_scda: Option<Vec<u8>> = None;
         let mut cur_scro: Vec<u32> = Vec::new();
         let mut cur_obj_idx: Option<usize> = None;
+        let mut cur_qsta_target: Option<u32> = None;
 
         let flush_stage_script = |stages: &mut [QuestStage],
                                   cur_stage_idx: Option<usize>,
@@ -3747,6 +4270,12 @@ fn apply_quests_plugin(
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if !sub_data.is_empty() => {
+                    qflags = Some(sub_data[0]);
+                    if sub_data.len() >= 2 {
+                        qprio = Some(sub_data[1]);
+                    }
+                }
                 b"SCRI" if sub_data.len() >= 4 => {
                     script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
                 }
@@ -3772,7 +4301,7 @@ fn apply_quests_plugin(
                         }
                     }
                 }
-                b"SCHR" | b"NEXT" => {
+                b"QSDT" | b"SCHR" | b"NEXT" => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                 }
                 b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
@@ -3781,14 +4310,19 @@ fn apply_quests_plugin(
                 b"SCRO" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
                     cur_scro.push(remapper.remap(u32_le(&sub_data[0..4])));
                 }
+                b"SCRV" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
+                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
+                }
                 b"QOBJ" if sub_data.len() >= 4 => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                     cur_stage_idx = None;
+                    cur_qsta_target = None;
                     let idx = i32_le(&sub_data[0..4]);
                     objectives.push(QuestObjective {
                         index: idx,
                         text: String::new(),
                         target_refs: Vec::new(),
+                        target_conditions: Vec::new(),
                     });
                     cur_obj_idx = Some(objectives.len() - 1);
                 }
@@ -3803,9 +4337,37 @@ fn apply_quests_plugin(
                 b"QSTA" if sub_data.len() >= 4 => {
                     if let Some(oi) = cur_obj_idx {
                         if let Some(tref) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                            cur_qsta_target = Some(tref);
                             if !objectives[oi].target_refs.contains(&tref) {
                                 objectives[oi].target_refs.push(tref);
                             }
+                        } else {
+                            cur_qsta_target = None;
+                        }
+                    }
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
+                        let cond = remapper.remap_condition(Condition {
+                            operator: sub_data[0],
+                            comp_val: f32_le(&sub_data[4..8]),
+                            func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
+                            param1: u32_le(&sub_data[12..16]),
+                            param2: u32_le(&sub_data[16..20]),
+                            run_on: if sub_data.len() >= 24 {
+                                u32_le(&sub_data[20..24])
+                            } else {
+                                0
+                            },
+                        });
+                        if let Some((_, list)) = objectives[oi]
+                            .target_conditions
+                            .iter_mut()
+                            .find(|(r, _)| *r == tref)
+                        {
+                            list.push(cond);
+                        } else {
+                            objectives[oi].target_conditions.push((tref, vec![cond]));
                         }
                     }
                 }
@@ -3821,6 +4383,12 @@ fn apply_quests_plugin(
             }
             if !full_name.is_empty() {
                 existing.full_name = full_name;
+            }
+            if let Some(f) = qflags {
+                existing.flags = f;
+            }
+            if let Some(p) = qprio {
+                existing.priority = p;
             }
             if let Some(s) = script_id {
                 existing.script_id = Some(s);
@@ -3846,6 +4414,9 @@ fn apply_quests_plugin(
                     if !obj.target_refs.is_empty() {
                         ex.target_refs = obj.target_refs;
                     }
+                    if !obj.target_conditions.is_empty() {
+                        ex.target_conditions = obj.target_conditions;
+                    }
                 } else {
                     existing.objectives.push(obj);
                 }
@@ -3860,6 +4431,8 @@ fn apply_quests_plugin(
                     form_id,
                     edid,
                     full_name,
+                    flags: qflags.unwrap_or(0),
+                    priority: qprio.unwrap_or(0),
                     script_id,
                     stages,
                     objectives,
@@ -4021,20 +4594,54 @@ fn apply_topic_info_children_plugin(
 
         let body = maybe_decompress(flags, raw)?;
         let mut quest_id: Option<u32> = None;
+        let mut info_flags: Option<u8> = None;
+        let mut prev_info_id: Option<u32> = None;
         let mut prompt_override: Option<String> = None;
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
+        let mut follow_up_infos = Vec::new();
+        let mut add_topics = Vec::new();
         let mut speaker_ids = Vec::new();
         let mut speaker_override = None;
         let mut result_scripts: Vec<CompiledScript> = Vec::new();
+        let mut end_scripts: Vec<CompiledScript> = Vec::new();
+        let mut after_next = false;
         let mut cur_scda: Option<Vec<u8>> = None;
         let mut cur_scro: Vec<u32> = Vec::new();
 
+        let flush_info_script = |after_next: bool,
+                                 result_scripts: &mut Vec<CompiledScript>,
+                                 end_scripts: &mut Vec<CompiledScript>,
+                                 cur_scda: &mut Option<Vec<u8>>,
+                                 cur_scro: &mut Vec<u32>| {
+            if let Some(bytecode) = cur_scda.take() {
+                if !bytecode.is_empty() {
+                    let compiled = CompiledScript {
+                        bytecode,
+                        refs: std::mem::take(cur_scro),
+                    };
+                    if after_next {
+                        end_scripts.push(compiled);
+                    } else {
+                        result_scripts.push(compiled);
+                    }
+                    return;
+                }
+            }
+            cur_scro.clear();
+        };
+
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"DATA" if sub_data.len() >= 3 => {
+                    info_flags = Some(sub_data[2]);
+                }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    prev_info_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
                 b"QSTI" if sub_data.len() >= 4 => {
                     quest_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
                 }
@@ -4065,28 +4672,46 @@ fn apply_topic_info_children_plugin(
                         linked_topics.push(id);
                     }
                 }
+                b"TCFU" if sub_data.len() >= 4 => {
+                    if let Some(id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        follow_up_infos.push(id);
+                    }
+                }
                 b"NAME" if sub_data.len() >= 4 => {
+                    if let Some(id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        add_topics.push(id);
+                    }
+                }
+                b"ANAM" if sub_data.len() >= 4 => {
                     speaker_override = remapper.remap_nz(u32_le(&sub_data[0..4]));
                 }
-                b"SCHR" | b"NEXT" => {
-                    if let Some(bytecode) = cur_scda.take() {
-                        if !bytecode.is_empty() {
-                            result_scripts.push(CompiledScript {
-                                bytecode,
-                                refs: std::mem::take(&mut cur_scro),
-                            });
-                        } else {
-                            cur_scro.clear();
-                        }
-                    } else {
-                        cur_scro.clear();
-                    }
+                b"SCHR" => {
+                    flush_info_script(
+                        after_next,
+                        &mut result_scripts,
+                        &mut end_scripts,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                    );
+                }
+                b"NEXT" => {
+                    flush_info_script(
+                        after_next,
+                        &mut result_scripts,
+                        &mut end_scripts,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                    );
+                    after_next = true;
                 }
                 b"SCDA" if !sub_data.is_empty() => {
                     cur_scda = Some(sub_data.to_vec());
                 }
                 b"SCRO" if sub_data.len() >= 4 => {
                     cur_scro.push(remapper.remap(u32_le(&sub_data[0..4])));
+                }
+                b"SCRV" if sub_data.len() >= 4 => {
+                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
                     let operator = sub_data[0];
@@ -4108,6 +4733,7 @@ fn apply_topic_info_children_plugin(
                         run_on,
                     });
                     if cond.func_id == CTDA_GET_IS_ID
+                        && cond.run_on == 0
                         && cond.cmp_op() == 0
                         && (cond.comp_val - 1.0).abs() < 0.01
                         && cond.param1 != 0
@@ -4120,14 +4746,13 @@ fn apply_topic_info_children_plugin(
                 _ => {}
             }
         }
-        if let Some(bytecode) = cur_scda.take() {
-            if !bytecode.is_empty() {
-                result_scripts.push(CompiledScript {
-                    bytecode,
-                    refs: cur_scro,
-                });
-            }
-        }
+        flush_info_script(
+            after_next,
+            &mut result_scripts,
+            &mut end_scripts,
+            &mut cur_scda,
+            &mut cur_scro,
+        );
         if let Some(ov) = speaker_override {
             if !speaker_ids.contains(&ov) {
                 speaker_ids.push(ov);
@@ -4138,6 +4763,12 @@ fn apply_topic_info_children_plugin(
             let ex = &mut db.infos[existing_idx];
             if let Some(q) = quest_id {
                 ex.quest_id = q;
+            }
+            if let Some(fl) = info_flags {
+                ex.flags = fl;
+            }
+            if let Some(pn) = prev_info_id {
+                ex.prev_info_id = Some(pn);
             }
             if let Some(p) = prompt_override {
                 ex.prompt_override = Some(p);
@@ -4152,8 +4783,17 @@ fn apply_topic_info_children_plugin(
             if !linked_topics.is_empty() {
                 ex.linked_topics = linked_topics;
             }
+            if !follow_up_infos.is_empty() {
+                ex.follow_up_infos = follow_up_infos;
+            }
+            if !add_topics.is_empty() {
+                ex.add_topics = add_topics;
+            }
             if !result_scripts.is_empty() {
                 ex.result_scripts = result_scripts;
+            }
+            if !end_scripts.is_empty() {
+                ex.end_scripts = end_scripts;
             }
             if !speaker_ids.is_empty() {
                 ex.speaker_id = speaker_ids.first().copied();
@@ -4173,13 +4813,18 @@ fn apply_topic_info_children_plugin(
                 form_id,
                 dial_id,
                 quest_id: quest_id.unwrap_or(0),
+                flags: info_flags.unwrap_or(0),
+                prev_info_id,
                 prompt_override,
                 responses,
                 response_numbers,
                 conditions,
                 linked_topics,
+                follow_up_infos,
+                add_topics,
                 speaker_id: primary_speaker,
                 result_scripts,
+                end_scripts,
             });
             info_index_by_id.insert(form_id, idx);
             db.topic_infos.entry(dial_id).or_default().push(idx);
@@ -4646,6 +5291,9 @@ fn apply_packages_plugin(
                     location: final_loc,
                     target,
                     conditions,
+                    on_begin_script: None,
+                    on_end_script: None,
+                    on_change_script: None,
                 },
             );
         }
@@ -4706,6 +5354,9 @@ fn apply_scripts_plugin(
                 }
                 b"SCRO" if sub_data.len() >= 4 => {
                     refs.push(remapper.remap(u32_le(&sub_data[0..4])));
+                }
+                b"SCRV" if sub_data.len() >= 4 => {
+                    refs.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
                 }
                 _ => {}
             }
@@ -5055,6 +5706,7 @@ fn index_cell_group(
     out_cells: &mut Vec<CellMeta>,
     mut persistent_out: Option<&mut Option<ByteSpan>>,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     let mut last_cell_was_persistent = false;
@@ -5080,6 +5732,7 @@ fn index_cell_group(
                         out_cells,
                         None,
                         door_owners,
+                        persistent_positions,
                     )?;
                 }
                 6 => {
@@ -5097,11 +5750,12 @@ fn index_cell_group(
                                 span,
                                 DoorOwner::World { world_idx: wi },
                                 door_owners,
+                                persistent_positions,
                             )?;
                         }
                     } else if let Some(last) = out_cells.last_mut() {
                         last.child_grup = Some(span);
-                        // For interior cells, also index persistent REFRs (gtype == 8) for O(1) XTEL lookup.
+                        // For interior cells, also index persistent REFR/ACHR/ACRE (gtype == 8) for O(1) XTEL & QSTA lookup.
                         if world_idx.is_none() {
                             let cell_idx = out_cells.len() - 1;
                             index_persistent_refrs_in_child_grup(
@@ -5109,6 +5763,7 @@ fn index_cell_group(
                                 span,
                                 DoorOwner::Interior { cell_idx },
                                 door_owners,
+                                persistent_positions,
                             )?;
                         }
                     }
@@ -5142,13 +5797,14 @@ fn index_cell_group(
     Ok(())
 }
 
-/// Index ONLY `gtype == 8` (Persistent Children) `REFR` FormIDs inside a cell child `GRUP` (`gtype == 6`),
-/// skipping `gtype == 9` (Temporary Children) without reading their bytes.
+/// Index ONLY `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs & positions inside a cell
+/// child `GRUP` (`gtype == 6`), skipping `gtype == 9` (Temporary Children) without reading their bytes.
 fn index_persistent_refrs_in_child_grup(
     reader: &mut BufferedCursor,
     span: ByteSpan,
     owner: DoorOwner,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut pos = span.offset;
     let end = span.offset + span.len;
@@ -5164,12 +5820,12 @@ fn index_persistent_refrs_in_child_grup(
             let gtype = u32_le(&hdr[12..16]);
             if gtype == 8 {
                 let buf = reader.read_span(pos + 24, size - 24)?;
-                index_refr_headers_buf(&buf, owner, door_owners);
+                index_refr_headers_buf(&buf, owner, door_owners, persistent_positions);
             }
             pos += size;
         } else {
             let form_id = u32_le(&hdr[12..16]);
-            if &sig == b"REFR" {
+            if &sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE" {
                 door_owners.insert(form_id, owner);
             }
             let rec_end = pos + 24 + size;
@@ -5182,7 +5838,12 @@ fn index_persistent_refrs_in_child_grup(
     Ok(())
 }
 
-fn index_refr_headers_buf(buf: &[u8], owner: DoorOwner, door_owners: &mut HashMap<u32, DoorOwner>) {
+fn index_refr_headers_buf(
+    buf: &[u8],
+    owner: DoorOwner,
+    door_owners: &mut HashMap<u32, DoorOwner>,
+    persistent_positions: &mut HashMap<u32, [f32; 3]>,
+) {
     let mut pos = 0usize;
     while pos + 24 <= buf.len() {
         let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
@@ -5191,16 +5852,40 @@ fn index_refr_headers_buf(buf: &[u8], owner: DoorOwner, door_owners: &mut HashMa
             if size < 24 || pos + size > buf.len() {
                 break;
             }
-            index_refr_headers_buf(&buf[pos + 24..pos + size], owner, door_owners);
+            index_refr_headers_buf(
+                &buf[pos + 24..pos + size],
+                owner,
+                door_owners,
+                persistent_positions,
+            );
             pos += size;
             continue;
         }
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
         let form_id = u32_le(&buf[pos + 12..pos + 16]);
-        if &sig == b"REFR" {
-            door_owners.insert(form_id, owner);
-        }
         if pos + 24 + size > buf.len() {
             break;
+        }
+        if (&sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE")
+            && (flags & REC_FLAG_DELETED) == 0
+        {
+            door_owners.insert(form_id, owner);
+            let raw = &buf[pos + 24..pos + 24 + size];
+            if let Ok(body) = maybe_decompress(flags, raw) {
+                for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                    if &sub_sig == b"DATA" && sub_data.len() >= 12 {
+                        let p = [
+                            f32_le(&sub_data[0..4]),
+                            f32_le(&sub_data[4..8]),
+                            f32_le(&sub_data[8..12]),
+                        ];
+                        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                            persistent_positions.insert(form_id, p);
+                        }
+                        break;
+                    }
+                }
+            }
         }
         pos += 24 + size;
     }
@@ -5212,6 +5897,7 @@ fn index_wrld_group(
     end: u64,
     out_worlds: &mut Vec<WorldMeta>,
     door_owners: &mut HashMap<u32, DoorOwner>,
+    persistent_positions: &mut HashMap<u32, [f32; 3]>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     while pos + 24 <= end {
@@ -5238,6 +5924,7 @@ fn index_wrld_group(
                         &mut world.cells,
                         Some(&mut world.persistent_grup),
                         door_owners,
+                        persistent_positions,
                     )?;
                     for (idx, cell) in world.cells.iter().enumerate() {
                         if let Some(g) = cell.grid {
@@ -6447,6 +7134,8 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut full_name = String::new();
+        let mut qflags: Option<u8> = None;
+        let mut qprio: Option<u8> = None;
         let mut script_id = None;
         let mut stages: Vec<QuestStage> = Vec::new();
         let mut objectives: Vec<QuestObjective> = Vec::new();
@@ -6454,6 +7143,7 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
         let mut cur_scda: Option<Vec<u8>> = None;
         let mut cur_scro: Vec<u32> = Vec::new();
         let mut cur_obj_idx: Option<usize> = None;
+        let mut cur_qsta_target: Option<u32> = None;
 
         let flush_stage_script = |stages: &mut [QuestStage],
                                   cur_stage_idx: Option<usize>,
@@ -6477,6 +7167,12 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if !sub_data.is_empty() => {
+                    qflags = Some(sub_data[0]);
+                    if sub_data.len() >= 2 {
+                        qprio = Some(sub_data[1]);
+                    }
+                }
                 b"SCRI" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
@@ -6505,7 +7201,7 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                         }
                     }
                 }
-                b"SCHR" | b"NEXT" => {
+                b"QSDT" | b"SCHR" | b"NEXT" => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                 }
                 b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
@@ -6514,14 +7210,19 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                 b"SCRO" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
                     cur_scro.push(u32_le(&sub_data[0..4]));
                 }
+                b"SCRV" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
+                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
+                }
                 b"QOBJ" if sub_data.len() >= 4 => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                     cur_stage_idx = None;
+                    cur_qsta_target = None;
                     let idx = i32_le(&sub_data[0..4]);
                     objectives.push(QuestObjective {
                         index: idx,
                         text: String::new(),
                         target_refs: Vec::new(),
+                        target_conditions: Vec::new(),
                     });
                     cur_obj_idx = Some(objectives.len() - 1);
                 }
@@ -6536,8 +7237,38 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                 b"QSTA" if sub_data.len() >= 4 => {
                     if let Some(oi) = cur_obj_idx {
                         let target_ref = u32_le(&sub_data[0..4]);
-                        if target_ref != 0 && !objectives[oi].target_refs.contains(&target_ref) {
-                            objectives[oi].target_refs.push(target_ref);
+                        if target_ref != 0 {
+                            cur_qsta_target = Some(target_ref);
+                            if !objectives[oi].target_refs.contains(&target_ref) {
+                                objectives[oi].target_refs.push(target_ref);
+                            }
+                        } else {
+                            cur_qsta_target = None;
+                        }
+                    }
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
+                        let cond = Condition {
+                            operator: sub_data[0],
+                            comp_val: f32_le(&sub_data[4..8]),
+                            func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
+                            param1: u32_le(&sub_data[12..16]),
+                            param2: u32_le(&sub_data[16..20]),
+                            run_on: if sub_data.len() >= 24 {
+                                u32_le(&sub_data[20..24])
+                            } else {
+                                0
+                            },
+                        };
+                        if let Some((_, list)) = objectives[oi]
+                            .target_conditions
+                            .iter_mut()
+                            .find(|(r, _)| *r == tref)
+                        {
+                            list.push(cond);
+                        } else {
+                            objectives[oi].target_conditions.push((tref, vec![cond]));
                         }
                     }
                 }
@@ -6554,6 +7285,8 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                 form_id,
                 edid,
                 full_name,
+                flags: qflags.unwrap_or(0),
+                priority: qprio.unwrap_or(0),
                 script_id,
                 stages,
                 objectives,
@@ -6636,20 +7369,57 @@ fn parse_topic_info_children(
         }
         let body = maybe_decompress(flags, raw)?;
         let mut quest_id = 0u32;
+        let mut info_flags = 0u8;
+        let mut prev_info_id = None;
         let mut prompt_override = None;
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
+        let mut follow_up_infos = Vec::new();
+        let mut add_topics = Vec::new();
         let mut speaker_ids = Vec::new();
         let mut speaker_override = None;
         let mut result_scripts: Vec<CompiledScript> = Vec::new();
+        let mut end_scripts: Vec<CompiledScript> = Vec::new();
+        let mut after_next = false;
         let mut cur_scda: Option<Vec<u8>> = None;
         let mut cur_scro: Vec<u32> = Vec::new();
 
+        let flush_info_script = |after_next: bool,
+                                 result_scripts: &mut Vec<CompiledScript>,
+                                 end_scripts: &mut Vec<CompiledScript>,
+                                 cur_scda: &mut Option<Vec<u8>>,
+                                 cur_scro: &mut Vec<u32>| {
+            if let Some(bytecode) = cur_scda.take() {
+                if !bytecode.is_empty() {
+                    let compiled = CompiledScript {
+                        bytecode,
+                        refs: std::mem::take(cur_scro),
+                    };
+                    if after_next {
+                        end_scripts.push(compiled);
+                    } else {
+                        result_scripts.push(compiled);
+                    }
+                    return;
+                }
+            }
+            cur_scro.clear();
+        };
+
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"DATA" if sub_data.len() >= 3 => {
+                    info_flags = sub_data[2];
+                }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        prev_info_id = Some(id);
+                    }
+                }
                 b"QSTI" if sub_data.len() >= 4 => {
                     quest_id = u32_le(&sub_data[0..4]);
                 }
@@ -6681,31 +7451,51 @@ fn parse_topic_info_children(
                         linked_topics.push(id);
                     }
                 }
+                b"TCFU" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        follow_up_infos.push(id);
+                    }
+                }
                 b"NAME" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        add_topics.push(id);
+                    }
+                }
+                b"ANAM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
                         speaker_override = Some(id);
                     }
                 }
-                b"SCHR" | b"NEXT" => {
-                    if let Some(bytecode) = cur_scda.take() {
-                        if !bytecode.is_empty() {
-                            result_scripts.push(CompiledScript {
-                                bytecode,
-                                refs: std::mem::take(&mut cur_scro),
-                            });
-                        } else {
-                            cur_scro.clear();
-                        }
-                    } else {
-                        cur_scro.clear();
-                    }
+                b"SCHR" => {
+                    flush_info_script(
+                        after_next,
+                        &mut result_scripts,
+                        &mut end_scripts,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                    );
+                }
+                b"NEXT" => {
+                    flush_info_script(
+                        after_next,
+                        &mut result_scripts,
+                        &mut end_scripts,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                    );
+                    after_next = true;
                 }
                 b"SCDA" if !sub_data.is_empty() => {
                     cur_scda = Some(sub_data.to_vec());
                 }
                 b"SCRO" if sub_data.len() >= 4 => {
                     cur_scro.push(u32_le(&sub_data[0..4]));
+                }
+                b"SCRV" if sub_data.len() >= 4 => {
+                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
                     let operator = sub_data[0];
@@ -6727,6 +7517,7 @@ fn parse_topic_info_children(
                         run_on,
                     };
                     if func_id == CTDA_GET_IS_ID
+                        && run_on == 0
                         && cond.cmp_op() == 0
                         && (comp_val - 1.0).abs() < 0.01
                         && param1 != 0
@@ -6739,14 +7530,13 @@ fn parse_topic_info_children(
                 _ => {}
             }
         }
-        if let Some(bytecode) = cur_scda.take() {
-            if !bytecode.is_empty() {
-                result_scripts.push(CompiledScript {
-                    bytecode,
-                    refs: cur_scro,
-                });
-            }
-        }
+        flush_info_script(
+            after_next,
+            &mut result_scripts,
+            &mut end_scripts,
+            &mut cur_scda,
+            &mut cur_scro,
+        );
 
         if responses.is_empty() {
             return Ok(());
@@ -6762,13 +7552,18 @@ fn parse_topic_info_children(
             form_id,
             dial_id,
             quest_id,
+            flags: info_flags,
+            prev_info_id,
             prompt_override,
             responses,
             response_numbers,
             conditions,
             linked_topics,
+            follow_up_infos,
+            add_topics,
             speaker_id: primary_speaker,
             result_scripts,
+            end_scripts,
         });
         db.topic_infos.entry(dial_id).or_default().push(idx);
         for spk in speaker_ids {
@@ -6960,6 +7755,9 @@ fn parse_scripts_buf(buf: &[u8], out: &mut HashMap<u32, ScriptRecord>) -> Result
                 b"SCRO" if sub_data.len() >= 4 => {
                     refs.push(u32_le(&sub_data[0..4]));
                 }
+                b"SCRV" if sub_data.len() >= 4 => {
+                    refs.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
+                }
                 // Deliberately ignore SCTX (copyrighted script source text).
                 _ => {}
             }
@@ -7032,6 +7830,36 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
         let mut location_alt: Option<PackageLocation> = None;
         let mut target: Option<PackageTarget> = None;
         let mut conditions = Vec::new();
+        let mut on_begin_script: Option<CompiledScript> = None;
+        let mut on_end_script: Option<CompiledScript> = None;
+        let mut on_change_script: Option<CompiledScript> = None;
+        let mut cur_po_kind: u8 = 0;
+        let mut cur_scda: Option<Vec<u8>> = None;
+        let mut cur_scro: Vec<u32> = Vec::new();
+
+        let flush_po_script = |kind: u8,
+                               cur_scda: &mut Option<Vec<u8>>,
+                               cur_scro: &mut Vec<u32>,
+                               on_begin: &mut Option<CompiledScript>,
+                               on_end: &mut Option<CompiledScript>,
+                               on_change: &mut Option<CompiledScript>| {
+            if let Some(bytecode) = cur_scda.take() {
+                if !bytecode.is_empty() {
+                    let cs = CompiledScript {
+                        bytecode,
+                        refs: std::mem::take(cur_scro),
+                    };
+                    match kind {
+                        1 => *on_begin = Some(cs),
+                        2 => *on_end = Some(cs),
+                        3 => *on_change = Some(cs),
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            cur_scro.clear();
+        };
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -7100,9 +7928,59 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
                         run_on,
                     });
                 }
+                b"POBA" => {
+                    flush_po_script(
+                        cur_po_kind,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                        &mut on_begin_script,
+                        &mut on_end_script,
+                        &mut on_change_script,
+                    );
+                    cur_po_kind = 1;
+                }
+                b"POEA" => {
+                    flush_po_script(
+                        cur_po_kind,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                        &mut on_begin_script,
+                        &mut on_end_script,
+                        &mut on_change_script,
+                    );
+                    cur_po_kind = 2;
+                }
+                b"POCA" => {
+                    flush_po_script(
+                        cur_po_kind,
+                        &mut cur_scda,
+                        &mut cur_scro,
+                        &mut on_begin_script,
+                        &mut on_end_script,
+                        &mut on_change_script,
+                    );
+                    cur_po_kind = 3;
+                }
+                b"SCDA" if !sub_data.is_empty() && cur_po_kind != 0 => {
+                    cur_scda = Some(sub_data.to_vec());
+                }
+                b"SCRO" if sub_data.len() >= 4 && cur_po_kind != 0 => {
+                    cur_scro.push(u32_le(&sub_data[0..4]));
+                }
+                b"SCRV" if sub_data.len() >= 4 && cur_po_kind != 0 => {
+                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
+                }
                 _ => {}
             }
         }
+        flush_po_script(
+            cur_po_kind,
+            &mut cur_scda,
+            &mut cur_scro,
+            &mut on_begin_script,
+            &mut on_end_script,
+            &mut on_change_script,
+        );
         // If PLDT has loc_type 3/2 with no ref but PLD2 specifies a concrete ref (like SunnyMeetPlayer),
         // prefer concrete location when location is None.
         let final_loc = location.or(location_alt);
@@ -7117,6 +7995,9 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
                 location: final_loc,
                 target,
                 conditions,
+                on_begin_script,
+                on_end_script,
+                on_change_script,
             },
         );
         Ok(())
@@ -7215,6 +8096,279 @@ fn parse_reputations_buf(buf: &[u8], out: &mut HashMap<u32, ReputationRecord>) -
                 icon,
                 positive_threshold: scale_val,
                 negative_threshold: scale_val,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_imad_color_keys(data: &[u8]) -> Vec<ImadColorKey> {
+    let mut out = Vec::with_capacity(data.len() / 20);
+    for chunk in data.chunks_exact(20) {
+        let time = f32_le(&chunk[0..4]);
+        let r = f32_le(&chunk[4..8]);
+        let g = f32_le(&chunk[8..12]);
+        let b = f32_le(&chunk[12..16]);
+        let a = f32_le(&chunk[16..20]);
+        if time.is_finite() && r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite() {
+            out.push(ImadColorKey {
+                time: time.clamp(0.0, 1.0),
+                rgba: [
+                    r.clamp(0.0, 1.0),
+                    g.clamp(0.0, 1.0),
+                    b.clamp(0.0, 1.0),
+                    a.clamp(0.0, 1.0),
+                ],
+            });
+        }
+    }
+    out
+}
+
+fn parse_imad_float_keys(data: &[u8]) -> Vec<ImadFloatKey> {
+    let mut out = Vec::with_capacity(data.len() / 8);
+    for chunk in data.chunks_exact(8) {
+        let time = f32_le(&chunk[0..4]);
+        let value = f32_le(&chunk[4..8]);
+        if time.is_finite() && value.is_finite() {
+            out.push(ImadFloatKey {
+                time: time.clamp(0.0, 1.0),
+                value,
+            });
+        }
+    }
+    out
+}
+
+fn parse_imads_buf(buf: &[u8], out: &mut HashMap<u32, ImadRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"IMAD" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut animatable = false;
+        let mut duration = 1.0f32;
+        let mut fade_keys = Vec::new();
+        let mut tint_keys = Vec::new();
+        let mut blur_keys = Vec::new();
+        let mut wobble_keys = Vec::new();
+        let mut radial_keys = Vec::new();
+        let mut brightness_mult_zero = false;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DNAM" if sub_data.len() >= 8 => {
+                    animatable = (u32_le(&sub_data[0..4]) & 0x01) != 0;
+                    let d = f32_le(&sub_data[4..8]);
+                    if d.is_finite() && d > 0.0 {
+                        duration = d;
+                    }
+                }
+                b"NAM3" => {
+                    let keys = parse_imad_color_keys(sub_data);
+                    if keys.iter().any(|k| k.rgba[3] > 0.001) {
+                        fade_keys = keys;
+                    }
+                }
+                b"TNAM" => {
+                    let keys = parse_imad_color_keys(sub_data);
+                    if keys.iter().any(|k| k.rgba[3] > 0.001) {
+                        tint_keys = keys;
+                    }
+                }
+                b"BNAM" => {
+                    let keys = parse_imad_float_keys(sub_data);
+                    if keys.iter().any(|k| k.value.abs() > 0.001) {
+                        blur_keys = keys;
+                    }
+                }
+                b"VNAM" => {
+                    let keys = parse_imad_float_keys(sub_data);
+                    if keys.iter().any(|k| k.value.abs() > 0.001) {
+                        wobble_keys = keys;
+                    }
+                }
+                b"RNAM" => {
+                    let keys = parse_imad_float_keys(sub_data);
+                    if keys.iter().any(|k| k.value.abs() > 0.001) {
+                        radial_keys = keys;
+                    }
+                }
+                [0x12, b'I', b'A', b'D'] | [0x14, b'I', b'A', b'D'] if sub_data.len() >= 8 => {
+                    let v0 = f32_le(&sub_data[4..8]);
+                    if v0.is_finite() && v0 <= 0.01 {
+                        brightness_mult_zero = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_blackout = (!animatable && brightness_mult_zero)
+            || (!animatable
+                && fade_keys
+                    .first()
+                    .map(|k| {
+                        k.rgba[3] >= 0.98
+                            && k.rgba[0] <= 0.02
+                            && k.rgba[1] <= 0.02
+                            && k.rgba[2] <= 0.02
+                    })
+                    .unwrap_or(false));
+        out.insert(
+            form_id,
+            ImadRecord {
+                form_id,
+                edid,
+                animatable,
+                duration,
+                fade_keys,
+                tint_keys,
+                blur_keys,
+                wobble_keys,
+                radial_keys,
+                is_blackout,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_imgs_buf(buf: &[u8], out: &mut HashMap<u32, ImgsRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"IMGS" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut saturation = 1.0f32;
+        let mut brightness = 1.0f32;
+        let mut contrast = 1.0f32;
+        let mut tint_amount = 0.0f32;
+        let mut tint_color = [1.0f32; 3];
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DNAM" if sub_data.len() >= 152 => {
+                    let s = f32_le(&sub_data[124..128]);
+                    let b = f32_le(&sub_data[128..132]);
+                    let c = f32_le(&sub_data[132..136]);
+                    let ta = f32_le(&sub_data[136..140]);
+                    let tr = f32_le(&sub_data[140..144]);
+                    let tg = f32_le(&sub_data[144..148]);
+                    let tb = f32_le(&sub_data[148..152]);
+                    if s.is_finite() { saturation = s; }
+                    if b.is_finite() { brightness = b; }
+                    if c.is_finite() { contrast = c; }
+                    if ta.is_finite() { tint_amount = ta.clamp(0.0, 1.0); }
+                    if tr.is_finite() && tg.is_finite() && tb.is_finite() {
+                        tint_color = [tr.clamp(0.0, 1.0), tg.clamp(0.0, 1.0), tb.clamp(0.0, 1.0)];
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ImgsRecord {
+                form_id,
+                edid,
+                saturation,
+                brightness,
+                contrast,
+                tint_amount,
+                tint_color,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_idles_buf(buf: &[u8], out: &mut HashMap<u32, IdleRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"IDLE" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut kf_path = None;
+        let mut anim_flags = 0u8;
+        let mut loop_min = 0u8;
+        let mut loop_max = 0u8;
+        let mut parent_id = None;
+        let mut prev_sibling_id = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" if kf_path.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        kf_path = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if !sub_data.is_empty() => {
+                    anim_flags = sub_data[0];
+                    if sub_data.len() >= 2 {
+                        loop_min = sub_data[1];
+                    }
+                    if sub_data.len() >= 3 {
+                        loop_max = sub_data[2];
+                    }
+                }
+                b"ANAM" if sub_data.len() >= 8 => {
+                    let p = u32_le(&sub_data[0..4]);
+                    let s = u32_le(&sub_data[4..8]);
+                    if p != 0 {
+                        parent_id = Some(p);
+                    }
+                    if s != 0 {
+                        prev_sibling_id = Some(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            IdleRecord {
+                form_id,
+                edid,
+                kf_path,
+                anim_flags,
+                loop_min,
+                loop_max,
+                parent_id,
+                prev_sibling_id,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_muscs_buf(buf: &[u8], out: &mut HashMap<u32, MuscRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"MUSC" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut filename = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FNAM" if filename.is_empty() => {
+                    filename = normalize_vfs_path(&read_cstr(sub_data));
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            MuscRecord {
+                form_id,
+                edid,
+                filename,
             },
         );
         Ok(())
@@ -8830,9 +9984,10 @@ mod tests {
 
         let dlg = esm.dialogue();
         assert_eq!(dlg.infos.len(), 1);
-        assert_eq!(dlg.infos[0].result_scripts.len(), 2);
+        assert_eq!(dlg.infos[0].result_scripts.len(), 1);
         assert_eq!(dlg.infos[0].result_scripts[0].refs, vec![0x14]);
-        assert_eq!(dlg.infos[0].result_scripts[1].refs, vec![0x3003]);
+        assert_eq!(dlg.infos[0].end_scripts.len(), 1);
+        assert_eq!(dlg.infos[0].end_scripts[0].refs, vec![0x3003]);
 
         let cmeta = esm.find_interior_cell("LockRoom").unwrap();
         let contents = esm.load_cell_contents(cmeta.child_grup.unwrap()).unwrap();
@@ -8841,6 +9996,112 @@ mod tests {
         assert_eq!(lock.key_form_id, Some(0x9999));
         assert_eq!(lock.difficulty_label(), "Easy");
         assert_eq!(contents.refrs[0].owner_id, Some(0x3003));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn esm_parses_imad_imgs_idle_musc_and_qust_flags_tcfu() {
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // IMAD with DNAM (anim=1, dur=7.0), NAM3 (fade white -> clear), BNAM (blur 5->0), VNAM (wobble 0.1->0)
+        let mut imad_dnam = Vec::new();
+        imad_dnam.extend_from_slice(&1u32.to_le_bytes());
+        imad_dnam.extend_from_slice(&7.0f32.to_le_bytes());
+        let mut nam3 = Vec::new();
+        for &(t, r, g, b, a) in &[
+            (0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            (1.0, 1.0, 1.0, 1.0, 0.0),
+        ] {
+            nam3.extend_from_slice(&t.to_le_bytes());
+            nam3.extend_from_slice(&r.to_le_bytes());
+            nam3.extend_from_slice(&g.to_le_bytes());
+            nam3.extend_from_slice(&b.to_le_bytes());
+            nam3.extend_from_slice(&a.to_le_bytes());
+        }
+        let mut bnam = Vec::new();
+        for &(t, v) in &[(0.0f32, 5.0f32), (1.0, 0.0)] {
+            bnam.extend_from_slice(&t.to_le_bytes());
+            bnam.extend_from_slice(&v.to_le_bytes());
+        }
+        let imad_body = [
+            sub(b"EDID", b"VCG01FadeInFromBlackISFX\0"),
+            sub(b"DNAM", &imad_dnam),
+            sub(b"NAM3", &nam3),
+            sub(b"BNAM", &bnam),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"IMAD", 0, &rec(b"IMAD", 0, 0x120E95, &imad_body)));
+
+        // IMGS with 152-byte DNAM
+        let mut imgs_dnam = vec![0u8; 152];
+        imgs_dnam[124..128].copy_from_slice(&1.15f32.to_le_bytes());
+        imgs_dnam[128..132].copy_from_slice(&0.95f32.to_le_bytes());
+        imgs_dnam[132..136].copy_from_slice(&1.05f32.to_le_bytes());
+        let imgs_body = [sub(b"EDID", b"DefaultIS\0"), sub(b"DNAM", &imgs_dnam)].concat();
+        esm_bytes.extend_from_slice(&grup(b"IMGS", 0, &rec(b"IMGS", 0, 0x0A0001, &imgs_body)));
+
+        // IDLE with MODL, DATA, ANAM
+        let mut idle_anam = Vec::new();
+        idle_anam.extend_from_slice(&0x0010_0001u32.to_le_bytes());
+        idle_anam.extend_from_slice(&0x0010_0002u32.to_le_bytes());
+        let idle_body = [
+            sub(b"EDID", b"VCG01DocGiveMirror\0"),
+            sub(b"MODL", b"Characters\\_Male\\IdleAnims\\DocMirror.kf\0"),
+            sub(b"DATA", &[0x05, 1, 2]),
+            sub(b"ANAM", &idle_anam),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"IDLE", 0, &rec(b"IDLE", 0, 0x105501, &idle_body)));
+
+        // MUSC with FNAM
+        let musc_body = [
+            sub(b"EDID", b"MUSGoodsprings\0"),
+            sub(b"FNAM", b"Music\\Goodsprings\\Explore.mp3\0"),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"MUSC", 0, &rec(b"MUSC", 0, 0x0A0002, &musc_body)));
+
+        // QUST with Start Game Enabled (0x11) and Priority 76 (0x4C)
+        let qust_body = [
+            sub(b"EDID", b"VCG01\0"),
+            sub(b"FULL", b"Ain't That a Kick in the Head\0"),
+            sub(b"DATA", &[0x11, 0x4C]),
+        ]
+        .concat();
+        esm_bytes.extend_from_slice(&grup(b"QUST", 0, &rec(b"QUST", 0, 0x104C1C, &qust_body)));
+
+        let tmp = std::env::temp_dir().join(format!("openbryo_pr17_esm_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &esm_bytes).unwrap();
+        let esm = EsmIndex::open(&tmp).unwrap();
+
+        let imad = esm.find_imad_by_edid("VCG01FadeInFromBlackISFX").unwrap();
+        assert!(imad.animatable);
+        assert!((imad.duration - 7.0).abs() < 1e-4);
+        let s0 = imad.sample_at(0.0);
+        assert!(s0.fade_rgba[3] > 0.99 && s0.blur_strength > 0.99);
+        let s_mid = imad.sample_at(3.5);
+        assert!((s_mid.fade_rgba[3] - 0.5).abs() < 0.05);
+
+        let imgs = esm.imgs.get(&0x0A0001).unwrap();
+        assert!((imgs.saturation - 1.15).abs() < 1e-4);
+
+        let idle = esm.find_idle_by_edid("VCG01DocGiveMirror").unwrap();
+        assert_eq!(
+            idle.kf_path.as_deref(),
+            Some("meshes\\characters\\_male\\idleanims\\docmirror.kf")
+        );
+        assert_eq!(idle.parent_id, Some(0x0010_0001));
+        assert_eq!(idle.prev_sibling_id, Some(0x0010_0002));
+
+        let musc = esm.find_musc_by_edid("MUSGoodsprings").unwrap();
+        assert_eq!(musc.filename, "music\\goodsprings\\explore.mp3");
+
+        let q = esm.find_quest_by_edid("VCG01").unwrap();
+        assert!(q.is_start_game_enabled());
+        assert_eq!(q.priority, 76);
+        assert_eq!(esm.start_game_enabled_quests().len(), 1);
 
         let _ = std::fs::remove_file(&tmp);
     }

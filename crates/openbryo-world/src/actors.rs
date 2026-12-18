@@ -228,9 +228,8 @@ pub fn resolve_actor_kf_candidates(
                 }
             }
             ActorAnimKind::Sit => vec![
-                "meshes\\characters\\_male\\idleanims\\chair_idle.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\chairidle.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\1stp_chairdynamicidle.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\sitchairrelaxa.kf".to_string(),
+                "meshes\\characters\\_male\\idleanims\\sitchairleanbacka.kf".to_string(),
                 "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
             ],
             ActorAnimKind::Attack => vec![

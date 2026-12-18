@@ -19,7 +19,7 @@ use openbryo_world::gameplay::{
     LockpickTargetKind, VatsSession,
 };
 use openbryo_world::physics::{MoveInput, PlayerController, PLAYER_STAND_EYE};
-use openbryo_world::rpg::{ActorAiState, ActorRuntime, RpgState};
+use openbryo_world::rpg::{ActorAiState, ActorRuntime};
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
 use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_GAME_MODE};
@@ -58,7 +58,7 @@ pub fn run_test_m4(
     println!("=== openbryo M4 automated --test-m4 verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = openbryo_world::cheats::new_game_with_test_kit(esm);
 
     // ------------------------------------------------------------------------
     // 1. SCPT Bytecode Script VM + GLOB + real INFO SCDA Result Scripts
@@ -111,20 +111,22 @@ pub fn run_test_m4(
         ));
     }
 
-    // 1b. Execute Chet's real `ShowBarterMenu` INFO (`0x00104c4a`)
+    // 1b. Execute Chet's real `ShowBarterMenu` INFO (`0x00104c4a`: End script after `NEXT`!)
     let chet_info = dlg_db
         .infos
         .iter()
-        .find(|i| i.form_id == 0x0010_4c4a && !i.result_scripts.is_empty())
+        .find(|i| {
+            i.form_id == 0x0010_4c4a && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
+        })
         .or_else(|| {
             dlg_db.infos.iter().find(|i| {
                 i.speaker_id == esm.find_npc_by_edid("GSChet").map(|n| n.form_id)
-                    && !i.result_scripts.is_empty()
+                    && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
             })
         })
         .ok_or("Chet ShowBarterMenu INFO not found")?;
     let mut chet_barter_triggered = None;
-    for rs in &chet_info.result_scripts {
+    for rs in chet_info.result_scripts.iter().chain(&chet_info.end_scripts) {
         let ctx = ScriptContext {
             owner_id: chet_info.form_id,
             self_base_id: chet_info.speaker_id.unwrap_or(0),
@@ -147,7 +149,9 @@ pub fn run_test_m4(
     let doc_heal_info = dlg_db
         .infos
         .iter()
-        .find(|i| i.form_id == 0x0016_74bb && !i.result_scripts.is_empty())
+        .find(|i| {
+            i.form_id == 0x0016_74bb && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
+        })
         .ok_or("Doc Mitchell healing INFO 0x001674bb not found")?;
     rpg.hp = 45.0;
     rpg.caps = 200;
@@ -156,7 +160,7 @@ pub fn run_test_m4(
         .find_npc_by_edid("DocMitchell")
         .map(|n| n.form_id)
         .unwrap_or(0x0010_4c0c);
-    for rs in &doc_heal_info.result_scripts {
+    for rs in doc_heal_info.result_scripts.iter().chain(&doc_heal_info.end_scripts) {
         let ctx = ScriptContext {
             owner_id: doc_heal_info.form_id,
             self_ref_id: doc_base,
@@ -177,11 +181,13 @@ pub fn run_test_m4(
     let trudy_info = dlg_db
         .infos
         .iter()
-        .find(|i| i.form_id == 0x0015_d4f3 && !i.result_scripts.is_empty())
+        .find(|i| {
+            i.form_id == 0x0015_d4f3 && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
+        })
         .ok_or("Trudy RewardXP INFO 0x0015d4f3 not found")?;
     let xp_before = rpg.xp;
     let caps_before_trudy = rpg.caps;
-    for rs in &trudy_info.result_scripts {
+    for rs in trudy_info.result_scripts.iter().chain(&trudy_info.end_scripts) {
         let ctx = ScriptContext {
             owner_id: trudy_info.form_id,
             self_base_id: esm.find_npc_by_edid("GSTrudy").map(|n| n.form_id).unwrap_or(0),
