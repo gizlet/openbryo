@@ -774,8 +774,16 @@ impl ScriptDirector {
     }
 
     /// Feed the clicked button index from a `MESG` modal back to `GetButtonPressed`.
+    /// Immediately primes `tick_accum` so the very next `GameMode` tick executes and lets the
+    /// calling script read `button_idx` before any back-to-back modal can overwrite it.
     pub fn notify_mesg_button(&mut self, button_idx: i32) {
         self.last_button_pressed = Some(button_idx);
+        self.tick_accum = self.tick_accum.max(0.25);
+    }
+
+    /// True while a `MessageBox` button press has not yet been consumed by a script tick.
+    pub fn has_unconsumed_button_press(&self) -> bool {
+        self.last_button_pressed.is_some()
     }
 
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
@@ -803,9 +811,20 @@ impl ScriptDirector {
         self.pending_force_greets.pop_front()
     }
 
-    /// True if any modal script prompt (message box or CharGen hook) is queued and awaiting input.
+    /// True if any modal script prompt (message box `DNAM & 0x01` or CharGen hook) is queued.
     pub fn has_pending_modal_prompt(&self) -> bool {
         !self.pending_mesg_queue.is_empty() || !self.pending_chargen_hooks.is_empty()
+    }
+
+    /// True if a blocking `MESG` (`DNAM & 0x01`) or CharGen hook is queued (excludes corner toasts).
+    pub fn has_blocking_modal_prompt(&self, esm: &EsmIndex) -> bool {
+        !self.pending_chargen_hooks.is_empty()
+            || self.pending_mesg_queue.iter().any(|mid| {
+                esm.messages
+                    .get(mid)
+                    .map(|m| m.is_message_box())
+                    .unwrap_or(true)
+            })
     }
 
     /// Boot a fresh New Game strictly via real `FalloutNV.esm` quests:
@@ -2209,11 +2228,12 @@ impl ScriptDirector {
                     }
                 }
             }
-            let left: Vec<u32> = prev
+            let mut left: Vec<u32> = prev
                 .iter()
                 .copied()
                 .filter(|id| !now_inside.contains(id))
                 .collect();
+            left.sort_unstable();
 
             self.trigger_inside.insert(tv.form_id, now_inside);
 
@@ -2517,15 +2537,19 @@ impl ScriptDirector {
     fn refresh_active_quests(&mut self, esm: &EsmIndex, rpg: &RpgState) {
         self.active_quest_ids.clear();
         for q in &rpg.quests {
-            if !q.completed && !self.active_quest_ids.contains(&q.quest_id) {
+            if !rpg.stopped_quests.contains(&q.quest_id)
+                && !rpg.failed_quests.contains(&q.quest_id)
+                && !self.active_quest_ids.contains(&q.quest_id)
+            {
                 self.active_quest_ids.push(q.quest_id);
             }
         }
-        // Include any Start Game Enabled quests with scripts if not yet completed in `rpg.quests`.
+        // Include any Start Game Enabled quests with scripts unless explicitly stopped/failed.
         for qrec in esm.start_game_enabled_quests() {
             if qrec.script_id.is_some()
                 && !self.active_quest_ids.contains(&qrec.form_id)
-                && !rpg.quests.iter().any(|q| q.quest_id == qrec.form_id && q.completed)
+                && !rpg.stopped_quests.contains(&qrec.form_id)
+                && !rpg.failed_quests.contains(&qrec.form_id)
             {
                 self.active_quest_ids.push(qrec.form_id);
             }
@@ -2630,7 +2654,7 @@ impl ScriptDirector {
                 .find(|m| m.form_id == self_ref_id)
                 .and_then(|m| m.linked_ref_id),
             parent_ref_id: None,
-            last_hit_location: 0,
+            last_hit_location: -1,
             seconds_passed,
             last_button_pressed: self.last_button_pressed,
             self_pos,
@@ -2735,7 +2759,9 @@ impl ScriptDirector {
             out.recipe_menus.push(flst);
         }
         for fg_ref in rep.force_greet_refs {
-            self.pending_force_greets.push_back(fg_ref);
+            if !self.pending_force_greets.contains(&fg_ref) {
+                self.pending_force_greets.push_back(fg_ref);
+            }
             out.force_greet_refs.push(fg_ref);
         }
         for sw in rep.swap_textures {
@@ -2775,24 +2801,26 @@ impl ScriptDirector {
             out.play_idles.push((actor_ref, idle_edid, kf_path));
         }
         let toggled_enable = !rep.disabled_refs.is_empty() || !rep.enabled_refs.is_empty();
-        for actor_ref in rep.disabled_refs {
-            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                if runtimes[idx].state != ActorAiState::Dead {
-                    runtimes[idx].state = ActorAiState::Inactive;
-                    runtimes[idx].hostile = false;
+        if toggled_enable {
+            // Reconcile every touched ref from `rpg.is_ref_enabled` (and full scene when XESP chains exist)
+            // so `Enable` followed by `Disable` in the same report is order-independent.
+            if !esm.enable_parents.is_empty() {
+                crate::rpg::sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
+            } else {
+                for actor_ref in rep.disabled_refs.into_iter().chain(rep.enabled_refs) {
+                    if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                        if rpg.is_ref_enabled(esm, actor_ref) {
+                            if runtimes[idx].state == ActorAiState::Inactive {
+                                runtimes[idx].state = ActorAiState::Idle;
+                                runtimes[idx].update_aabb_public(&scene.actors[idx]);
+                            }
+                        } else if runtimes[idx].state != ActorAiState::Dead {
+                            runtimes[idx].state = ActorAiState::Inactive;
+                            runtimes[idx].hostile = false;
+                        }
+                    }
                 }
             }
-        }
-        for actor_ref in rep.enabled_refs {
-            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                if runtimes[idx].state == ActorAiState::Inactive {
-                    runtimes[idx].state = ActorAiState::Idle;
-                    runtimes[idx].update_aabb_public(&scene.actors[idx]);
-                }
-            }
-        }
-        if toggled_enable && !esm.enable_parents.is_empty() {
-            crate::rpg::sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
         }
         let cur_node = PortalNode::from_scene(scene, esm);
         for (actor_ref, dest_ref) in rep.moved_refs {
@@ -2960,6 +2988,7 @@ impl ScriptDirector {
                 runtimes[idx].hostile = false;
                 runtimes[idx].death_anim_time = 2.0;
                 rpg.dead_actors.insert(actor_ref);
+                rpg.dead_ref_bases.insert(actor_ref, scene.actors[idx].base_id);
                 let _ = rpg.ensure_actor_loot_initialized(&scene.actors[idx]);
                 runtimes[idx].update_aabb_public(&scene.actors[idx]);
             }
@@ -3971,6 +4000,7 @@ mod tests {
                 stages: vec![QuestStage {
                     index: 0,
                     log_entry: String::new(),
+                    flags: 0,
                     result_scripts: vec![openbryo_formats::esm::CompiledScript {
                         bytecode: stage0_scda,
                         refs: vec![0x0020_0001],

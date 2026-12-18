@@ -467,6 +467,7 @@ pub fn run_test_engine_b3(
             param1: opp_child,
             param2: 0,
             run_on: 0,
+            reference: 0,
         };
         let expected_opp_disabled = init_p; // opp_child is now `init_p`, so disabled iff `!init_p`
         let got = eval_condition_with_esm(&cond, &cctx, esm);
