@@ -31,7 +31,7 @@ use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBCELL_MAGIC: &[u8; 8] = b"OBCEL01\0";
 /// On-disk zlib-compressed `.obcell` v9 envelope: `b"OBC9"` + `u32` uncompressed byte length + zlib stream.
@@ -361,7 +361,7 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
         return Err(FormatError::InvalidData("bad .obcell magic".into()));
     }
     let version = r.read_u32()?;
-    if version != PACK_SCHEMA_VERSION {
+    if !is_supported_pack_schema_version(version) {
         return Err(FormatError::Unsupported(format!(
             "unsupported .obcell schema version {version}"
         )));

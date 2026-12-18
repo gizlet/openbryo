@@ -21,6 +21,7 @@ use crate::rpg::{
 };
 use crate::scene::{ActivatorInstance, ContainerInstance, FurnitureInstance, Scene, WorldItemInstance};
 use crate::script::{CAPS_FORM_ID, PLAYER_REF_ID};
+use crate::stage2::{advance_hardcore_needs, HardcoreTickEvents};
 
 pub const PLAYER_BASE_ID: u32 = 0x0000_0007;
 pub const WITNESS_ALERT_RADIUS: f32 = 550.0;
@@ -786,11 +787,13 @@ pub struct SleepWaitOutcome {
     pub new_hour: f32,
     pub hp_restored: f32,
     pub radiant_packages_changed: usize,
+    pub hardcore_events: HardcoreTickEvents,
     pub toast_en: String,
     pub toast_zh: String,
 }
 
 /// Apply Sleep (bed) or Wait: advance `game_hour`, restore full HP/AP if sleeping,
+/// advance Hardcore Mode `H2O`/`FOD`/`SLP` survival needs (bed sleep drops `SLP` & heals limbs),
 /// and immediately refresh Radiant AI `PACK` day/night schedules.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_sleep_or_wait(
@@ -813,8 +816,12 @@ pub fn apply_sleep_or_wait(
         hp_restored = (rpg.max_hp - rpg.hp).max(0.0);
         rpg.hp = rpg.max_hp;
         rpg.ap = rpg.max_ap;
-        rpg.limb_conditions = [100.0; 6];
+        if !rpg.is_hardcore {
+            rpg.limb_conditions = [100.0; 6];
+        }
     }
+
+    let hardcore_events = advance_hardcore_needs(esm, rpg, clamped_h as f32, is_sleep, is_sleep);
 
     let radiant_packages_changed =
         radiant.refresh_after_time_skip(new_hour, player_foot_pos, scene, esm, rpg, runtimes);
@@ -835,6 +842,7 @@ pub fn apply_sleep_or_wait(
         new_hour,
         hp_restored,
         radiant_packages_changed,
+        hardcore_events,
         toast_en,
         toast_zh,
     }
@@ -1925,6 +1933,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 0,
                 crit_mult: 1.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
             },
         );
         let esm = EsmIndex::from_parts(

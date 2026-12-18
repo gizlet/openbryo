@@ -14,6 +14,7 @@ pub mod rpg;
 pub mod save;
 pub mod scene;
 pub mod script;
+pub mod stage2;
 pub mod streaming;
 pub mod terrain;
 pub mod worldmap;

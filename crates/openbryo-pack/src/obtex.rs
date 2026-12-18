@@ -26,7 +26,7 @@ use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::etc2::{EncodedEtc2Texture, Etc2Format};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBTEX_MAGIC: &[u8; 8] = b"OBTEX01\0";
 const HEADER_SIZE: usize = 24;
@@ -125,7 +125,7 @@ impl TexturePack {
             return Err(FormatError::InvalidData("bad .obtex magic".into()));
         }
         let version = hr.read_u32()?;
-        if version != PACK_SCHEMA_VERSION {
+        if !is_supported_pack_schema_version(version) {
             return Err(FormatError::Unsupported(format!(
                 "unsupported .obtex schema version {version}"
             )));

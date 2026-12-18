@@ -15,6 +15,9 @@ use openbryo_formats::math::Vec3;
 use crate::actors::{ActorInstance, FactionGroup};
 use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, RpgState, Skill};
 use crate::scene::Scene;
+use crate::stage2::{
+    compute_damage_with_ammo, compute_effective_weapon_stats, hardcore_stage_modifiers,
+};
 
 // ============================================================================
 // 1. GMST Formula Engine (`GmstRules`)
@@ -66,6 +69,10 @@ pub struct GmstRules {
     pub sneak_boot_weight_mult: f32,
     pub sneak_sound_los_mult: f32,
     pub sneak_exterior_dist_mult: f32,
+    // Engine Stage 2: Native Hardcore survival need progression rates (`GMST`)
+    pub hc_dehydration_rate: f32,
+    pub hc_starvation_rate: f32,
+    pub hc_sleep_deprivation_rate: f32,
 }
 
 impl Default for GmstRules {
@@ -119,6 +126,9 @@ impl GmstRules {
             sneak_boot_weight_mult: 0.50,
             sneak_sound_los_mult: 0.10,
             sneak_exterior_dist_mult: 2.0,
+            hc_dehydration_rate: 32.0,
+            hc_starvation_rate: 25.0,
+            hc_sleep_deprivation_rate: 50.0,
         }
     }
 
@@ -166,6 +176,9 @@ impl GmstRules {
             sneak_boot_weight_mult: 0.50,
             sneak_sound_los_mult: 0.10,
             sneak_exterior_dist_mult: 2.0,
+            hc_dehydration_rate: 32.0,
+            hc_starvation_rate: 25.0,
+            hc_sleep_deprivation_rate: 50.0,
         }
     }
 
@@ -271,6 +284,15 @@ impl GmstRules {
             sneak_exterior_dist_mult: esm
                 .gmst_float("fSneakExteriorDistanceMult", def.sneak_exterior_dist_mult)
                 .clamp(1.0, 3.5),
+            hc_dehydration_rate: esm
+                .gmst_float("fHCDehydrationRate", def.hc_dehydration_rate)
+                .clamp(5.0, 120.0),
+            hc_starvation_rate: esm
+                .gmst_float("fHCStarvationRate", def.hc_starvation_rate)
+                .clamp(5.0, 120.0),
+            hc_sleep_deprivation_rate: esm
+                .gmst_float("fHCSleepDeprivationRate", def.hc_sleep_deprivation_rate)
+                .clamp(5.0, 120.0),
         }
     }
 
@@ -780,6 +802,12 @@ pub fn compute_combined_modifiers(
         mods.special_delta[i] += rad_pen[i];
     }
 
+    // Engine Stage 2: Native Hardcore survival stage SPECIAL debuffs (`H2O` / `FOD` / `SLP`)
+    if rpg.is_hardcore {
+        let hc_mods = hardcore_stage_modifiers(esm, rpg);
+        mods.add_assign(&hc_mods);
+    }
+
     (mods, pm)
 }
 
@@ -863,8 +891,12 @@ pub fn localized_esm_perk_name(perk: &PerkRecord, is_zh: bool) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AlchApplyOutcome {
     pub hp_restored: f32,
+    pub hot_heal_total: f32,
     pub ap_restored: f32,
     pub rads_delta: f32,
+    pub h2o_delta: f32,
+    pub fod_delta: f32,
+    pub slp_delta: f32,
     pub added_buffs: Vec<String>,
     pub limbs_healed: bool,
     pub addiction_cured: bool,
@@ -884,15 +916,20 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
     };
     let edid_low = alch.edid.to_ascii_lowercase();
     let is_stimpak = edid_low.contains("stimpak");
-    let is_doctors_bag = edid_low.contains("doctorbag") || edid_low.contains("doctorsbag");
+    let is_doctors_bag = edid_low.contains("doctorbag")
+        || edid_low.contains("doctorsbag")
+        || edid_low.contains("hydra");
 
     // Authentic Fallout: New Vegas Medicine scaling (`fMagicMedicineSkillMult = 2.0`):
     // `30.0 * (1.0 + (Medicine / 100.0) * 2.0) == 30.0 + Medicine * 0.6`!
-    let medicine_scale = 1.0 + ((rpg.skill(Skill::Medicine) as f32) / 100.0) * rpg.gmst.medicine_skill_mult;
+    let medicine_scale =
+        1.0 + ((rpg.skill(Skill::Medicine) as f32) / 100.0) * rpg.gmst.medicine_skill_mult;
+    let survival_need_scale = 2.0 + (rpg.skill(Skill::Survival) as f32) * 0.02;
 
     if let Some(effects) = esm.alch_effects.get(&form_id).cloned() {
         let mut applied_heal_instant = false;
         let mut applied_rad_cure = false;
+        let mut restored_limbs_via_mgef = false;
         for ef in &effects {
             let mgef = esm.magic_effects.get(&ef.mgef_id);
             let mgef_edid = mgef.map(|m| m.edid.as_str()).unwrap_or("");
@@ -913,6 +950,15 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
             } else {
                 mgef.map(|m| m.actor_value).unwrap_or(-1)
             };
+
+            // 0. Limb Restoration archetype (`NVRestoreLimbs` = 35, `RestoreAllLimbs`, `RestoreLimb*`)
+            if archetype == 35
+                || mgef_low.contains("restorelimb")
+                || mgef_low.contains("restorealllimbs")
+            {
+                restored_limbs_via_mgef = true;
+                continue;
+            }
 
             // 1. Scripted MGEF archetype (`Begin ScriptEffectStart`/`Update`/`Finish`)
             if archetype == 1 {
@@ -942,8 +988,37 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
                 continue;
             }
 
-            // Skip Hardcore-only dehydration/hunger/sleep AVs (73, 74, 75) when not in Hardcore
+            // 2b. Engine Stage 2: Native Hardcore survival AVs (`73=H2O`, `74=FOD`, `75=SLP`)
             if (73..=75).contains(&av) {
+                if !rpg.is_hardcore {
+                    continue;
+                }
+                let raw = ef.magnitude.abs() * (ef.duration.max(1) as f32);
+                let is_damage = detrimental || mgef_low.contains("damage");
+                let signed_delta = if is_damage {
+                    raw
+                } else {
+                    -(raw * survival_need_scale)
+                };
+                match av {
+                    73 => {
+                        let prev = rpg.dehydration_h2o;
+                        rpg.dehydration_h2o = (rpg.dehydration_h2o + signed_delta).clamp(0.0, 1000.0);
+                        out.h2o_delta += rpg.dehydration_h2o - prev;
+                    }
+                    74 => {
+                        let prev = rpg.starvation_fod;
+                        rpg.starvation_fod = (rpg.starvation_fod + signed_delta).clamp(0.0, 1000.0);
+                        out.fod_delta += rpg.starvation_fod - prev;
+                    }
+                    75 => {
+                        let prev = rpg.sleep_deprivation_slp;
+                        rpg.sleep_deprivation_slp =
+                            (rpg.sleep_deprivation_slp + signed_delta).clamp(0.0, 1000.0);
+                        out.slp_delta += rpg.sleep_deprivation_slp - prev;
+                    }
+                    _ => {}
+                }
                 continue;
             }
 
@@ -969,8 +1044,7 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
                     );
                     out.added_buffs.push(format!("{mgef_name} +{:.0}", ef.magnitude));
                 } else if !applied_heal_instant {
-                    // Instant or smooth HoT heal (Stimpak / food / Healing Powder)
-                    // Prefer the primary non-hardcore effect (avoid double-counting Hardcore duplicate entries)
+                    // Instant in Normal mode; gradual Heal-over-Time in Hardcore mode for Stimpaks!
                     let raw = if ef.duration > 1 && ef.duration <= 30 {
                         ef.magnitude * (ef.duration as f32)
                     } else {
@@ -981,9 +1055,30 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
                     } else {
                         raw
                     };
-                    let before = rpg.hp;
-                    rpg.hp = (rpg.hp + scaled).min(rpg.max_hp);
-                    out.hp_restored += (rpg.hp - before).max(0.0);
+                    if is_stimpak && rpg.is_hardcore {
+                        let dur = 6.0f32;
+                        let rate = scaled / dur;
+                        upsert_active_effect(
+                            &mut rpg.active_effects,
+                            ActiveEffect {
+                                source_form_id: form_id,
+                                source_name: source_name.clone(),
+                                mgef_id: ef.mgef_id,
+                                effect_name: mgef_name.clone(),
+                                actor_value: 16,
+                                magnitude: rate,
+                                remaining_secs: dur,
+                                duration_secs: dur,
+                                is_restore_over_time: true,
+                                is_detrimental: false,
+                            },
+                        );
+                        out.hot_heal_total += scaled;
+                    } else {
+                        let before = rpg.hp;
+                        rpg.hp = (rpg.hp + scaled).min(rpg.max_hp);
+                        out.hp_restored += (rpg.hp - before).max(0.0);
+                    }
                     applied_heal_instant = true;
                 }
                 continue;
@@ -1069,6 +1164,10 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
                     .push(format!("{mgef_name} {sign}{:.0}", ef.magnitude));
             }
         }
+        if restored_limbs_via_mgef && rpg.limb_conditions.iter().any(|&c| c < 100.0) {
+            rpg.limb_conditions = [100.0; 6];
+            out.limbs_healed = true;
+        }
     } else {
         // Fallback for minimal synthetic test `AlchRecord`s without `alch_effects`
         let heal = if is_stimpak {
@@ -1078,9 +1177,29 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
         } else {
             15.0
         };
-        let before = rpg.hp;
-        rpg.hp = (rpg.hp + heal).min(rpg.max_hp);
-        out.hp_restored = (rpg.hp - before).max(0.0);
+        if is_stimpak && rpg.is_hardcore {
+            let dur = 6.0f32;
+            upsert_active_effect(
+                &mut rpg.active_effects,
+                ActiveEffect {
+                    source_form_id: form_id,
+                    source_name: source_name.clone(),
+                    mgef_id: 0x0009_fe63,
+                    effect_name: "Stimpak HoT".into(),
+                    actor_value: 16,
+                    magnitude: heal / dur,
+                    remaining_secs: dur,
+                    duration_secs: dur,
+                    is_restore_over_time: true,
+                    is_detrimental: false,
+                },
+            );
+            out.hot_heal_total = heal;
+        } else {
+            let before = rpg.hp;
+            rpg.hp = (rpg.hp + heal).min(rpg.max_hp);
+            out.hp_restored = (rpg.hp - before).max(0.0);
+        }
         if alch.rad_delta.abs() > 0.01 {
             let before_r = rpg.rads;
             rpg.rads = (rpg.rads + alch.rad_delta).clamp(0.0, 1000.0);
@@ -1088,13 +1207,13 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
         }
     }
 
-    // Stimpaks heal crippled limbs (+35%); Doctor's Bag fully restores all 6 limbs!
+    // Doctor's Bag / Hydra always restores all 6 limbs; Stimpaks cure limbs ONLY outside Hardcore mode!
     if is_doctors_bag {
         if rpg.limb_conditions.iter().any(|&c| c < 100.0) {
             rpg.limb_conditions = [100.0; 6];
             out.limbs_healed = true;
         }
-    } else if is_stimpak {
+    } else if is_stimpak && !rpg.is_hardcore {
         if rpg.limb_conditions.iter().any(|&c| c < 100.0) {
             heal_limbs(&mut rpg.limb_conditions, 35.0);
             out.limbs_healed = true;
@@ -1316,17 +1435,26 @@ pub enum RepairOutcome {
     NotRepairable,
 }
 
-/// Gently degrade weapon condition on fire (`0.25..=0.60%` per shot, scaled by `weapon.health` & `GMST`).
+/// Gently degrade weapon condition on fire, honoring installed Max-Condition `IMOD`s and active
+/// `AMEF` `ConditionMod` wear multipliers (e.g. `3.0×` for Surplus ammo, `0.8×` for .223)!
 pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, weapon_id: u32) -> f32 {
     if rpg.god_mode {
         return 100.0;
     }
-    let weap_hp = esm
-        .weapons
-        .get(&weapon_id)
-        .map(|w| w.health.max(40) as f32)
-        .unwrap_or(150.0);
-    let wear = (65.0 / weap_hp).clamp(0.25, 0.60);
+    let weap_hp = compute_effective_weapon_stats(esm, rpg, weapon_id)
+        .map(|s| s.max_condition_hp.max(40.0))
+        .unwrap_or_else(|| {
+            esm.weapons
+                .get(&weapon_id)
+                .map(|w| w.health.max(40) as f32)
+                .unwrap_or(150.0)
+        });
+    let ammo_wear_mult = rpg
+        .active_weapon_ammo_modifiers(esm, weapon_id)
+        .condition_wear_mult
+        .clamp(0.1, 6.0);
+    let base_wear = (65.0 / weap_hp).clamp(0.15, 0.60);
+    let wear = (base_wear * ammo_wear_mult).clamp(0.05, 3.0);
     if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == weapon_id) {
         it.condition = (it.condition - wear).clamp(5.0, 100.0);
         let c = it.condition;
@@ -1725,7 +1853,14 @@ fn resolve_projectile_impact(
             } else {
                 1.0
             };
-            let base = compute_damage(proj.base_damage, actor.dt, false);
+            let ammo_mods = if proj.from_player {
+                proj.weapon_id
+                    .map(|wid| rpg.active_weapon_ammo_modifiers(esm, wid))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let base = compute_damage_with_ammo(proj.base_damage, actor.dt, false, &ammo_mods);
             let dmg = base * part_mult * sneak_mult;
             let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
             rt.hp = (rt.hp - dmg).max(0.0);
@@ -2138,7 +2273,7 @@ mod tests {
         esm.alchs.insert(0x202, AlchRecord { form_id: 0x202, edid: "RadAway".into(), full_name: "RadAway".into(), model: None, weight: 0.1, value: 20, heal_hp: 0.0, rad_delta: -150.0, enit_flags: 0, addiction_id: None, addiction_chance: 0.0, withdrawal_effect_id: None });
         esm.alch_effects.insert(0x202, vec![SpellEffectEntry { mgef_id: 0x102, magnitude: 150.0, area: 0, duration: 1, actor_value: 54 }]);
         esm.enchantments.insert(0x301, EnchRecord { form_id: 0x301, edid: "EnchSpeech".into(), full_name: "Speech+5".into(), ench_type: 3, effects: vec![SpellEffectEntry { mgef_id: 0, magnitude: 5.0, area: 0, duration: 0, actor_value: 43 }] });
-        esm.armors.insert(0x401, ArmorRecord { form_id: 0x401, edid: "VaultSuit".into(), full_name: "Vault Suit".into(), biped_flags: 4, male_model: None, female_model: None, world_model: None, male_alt_textures: Vec::new(), female_alt_textures: Vec::new(), value: 50, health: 100, weight: 2.0, ar: 4, dt: 4.0, enchantment_id: Some(0x301), repair_list_id: None });
+        esm.armors.insert(0x401, ArmorRecord { form_id: 0x401, edid: "VaultSuit".into(), full_name: "Vault Suit".into(), biped_flags: 4, male_model: None, female_model: None, world_model: None, male_alt_textures: Vec::new(), female_alt_textures: Vec::new(), value: 50, health: 100, weight: 2.0, ar: 4, dt: 4.0, enchantment_id: Some(0x301), repair_list_id: None, script_id: None });
 
         let mut rpg = RpgState::new_game(&esm);
         let str0 = rpg.effective_special()[0];
@@ -2247,8 +2382,8 @@ mod tests {
         esm.projectiles.insert(0x4001, ProjRecord { form_id: 0x4001, edid: "TestPlasma".into(), full_name: "Plasma".into(), flags: 0x0002, proj_type: 1, gravity: 0.4, speed: 900.0, range: 3000.0, light_id: None, explosion_id: Some(0x4002), impact_force: 10.0 });
         esm.body_part_datas.insert(0x5001, BptdRecord { form_id: 0x5001, edid: "DefaultBodyPartData".into(), model: None, parts: vec![BodyPartEntry { name: "Head".into(), node_name: "Head".into(), vats_target: "Head".into(), ik_data_start: String::new(), damage_mult: 2.0, flags: 1, part_type: 1, health_percent: 20, actor_value: 25, to_hit_chance: 60 }] });
         esm.form_lists.insert(0x6100, FormListRecord { form_id: 0x6100, edid: "RepairPistols".into(), entries: vec![0x7001, 0x7002] });
-        esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0 });
-        esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0 });
+        esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3] });
+        esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3] });
         esm.weathers.insert(0x8001, WthrRecord { form_id: 0x8001, edid: "NVWastelandGS".into(), sky_upper: WthrColorSlots { sunrise: [80, 90, 140, 255], day: [60, 120, 220, 255], sunset: [140, 80, 70, 255], night: [10, 16, 36, 255] }, fog: WthrColorSlots { sunrise: [180, 140, 100, 255], day: [210, 190, 160, 255], sunset: [200, 120, 80, 255], night: [20, 24, 40, 255] }, clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 400.0, fog_day_far: 9500.0, fog_night_near: 300.0, fog_night_far: 6000.0, wind_speed: 24, cloud_speed: 10, trans_delta: 8, sun_glare: 100, sun_damage: 0, precip_flags: 0 });
         esm.weathers.insert(0x8002, WthrRecord { form_id: 0x8002, edid: "HVDustStorm".into(), sky_upper: WthrColorSlots::default(), fog: WthrColorSlots::default(), clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 250.0, fog_day_far: 2400.0, fog_night_near: 200.0, fog_night_far: 2000.0, wind_speed: 220, cloud_speed: 180, trans_delta: 12, sun_glare: 40, sun_damage: 0, precip_flags: 2 });
 

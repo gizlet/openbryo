@@ -9,6 +9,7 @@ use openbryo_formats::math::Vec3;
 use crate::actors::ActorInstance;
 use crate::layer3::{apply_limb_damage, bptd_part_stats, degrade_weapon_condition, Limb};
 use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk, RpgState, Skill};
+use crate::stage2::{compute_damage_with_ammo, AmmoCombatModifiers};
 use crate::scene::{Scene, TerminalInstance};
 
 // ============================================================================
@@ -376,7 +377,11 @@ impl VatsSession {
             let hc = ((base_hc + trait_acc_bonus) * perk_vats_mult)
                 .round()
                 .clamp(5.0, 95.0) as u8;
-            let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
+            let ammo_mods = esm
+                .zip(rpg.equipped_weapon)
+                .map(|(e, wid)| rpg.active_weapon_ammo_modifiers(e, wid))
+                .unwrap_or_else(AmmoCombatModifiers::default);
+            let base = compute_damage_with_ammo(self.weapon_base_dmg, actor.dt, false, &ammo_mods);
             let raw_mult = esm
                 .map(|e| bptd_part_stats(e, actor.base_id, actor.is_creature, part.to_limb()).0)
                 .unwrap_or_else(|| part.damage_mult());
@@ -546,7 +551,11 @@ impl VatsSession {
         if hit {
             let limb = shot.part.to_limb();
             let (bptd_mult, bptd_hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
-            let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
+            let ammo_mods = rpg
+                .equipped_weapon
+                .map(|wid| rpg.active_weapon_ammo_modifiers(esm, wid))
+                .unwrap_or_else(AmmoCombatModifiers::default);
+            let base = compute_damage_with_ammo(self.weapon_base_dmg, actor.dt, false, &ammo_mods);
             let part_mult = if shot.part == VatsBodyPart::Head {
                 rpg.adjust_crit_multiplier(bptd_mult)
             } else {

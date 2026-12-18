@@ -2136,7 +2136,7 @@ mod tests {
         cfg.preset = PackPreset::MojaveRoute;
         cfg.per_tile = true;
         let rep = run_pack(&cfg).unwrap();
-        assert_eq!(rep.manifest.version, 13);
+        assert_eq!(rep.manifest.version, crate::PACK_SCHEMA_VERSION);
 
         let ds = PackedDataset::try_open(&out_dir).unwrap().unwrap();
         assert!(ds.has_individual_tiles("WastelandNV"));

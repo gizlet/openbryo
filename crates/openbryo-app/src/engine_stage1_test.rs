@@ -963,8 +963,8 @@ pub fn run_test_engine_stage1(
         13.0,
         &pp_rpg,
     );
-    if sd.version != SAVE_FORMAT_VERSION || sd.version != 8 {
-        return Err(format!("Expected SaveData version 8, got {}", sd.version));
+    if sd.version != SAVE_FORMAT_VERSION || sd.version < 8 {
+        return Err(format!("Expected SaveData version >= 8, got {}", sd.version));
     }
     let json = sd.to_json();
     let parsed = SaveData::from_json(&json).map_err(|e| format!("SaveData v8 parse failed: {e}"))?;

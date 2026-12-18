@@ -11,7 +11,7 @@ use openbryo_world::MeshBatch;
 
 use crate::binio::{BinReader, BinWriter};
 use crate::obcell::{read_mesh_batches, write_mesh_batches};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBMSH_MAGIC: &[u8; 8] = b"OBMSH01\0";
 
@@ -41,7 +41,7 @@ impl MeshPack {
             return Err(FormatError::InvalidData("bad .obmsh magic".into()));
         }
         let version = r.read_u32()?;
-        if version != PACK_SCHEMA_VERSION {
+        if !is_supported_pack_schema_version(version) {
             return Err(FormatError::Unsupported(format!(
                 "unsupported .obmsh schema version {version}"
             )));

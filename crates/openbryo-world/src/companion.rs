@@ -670,6 +670,13 @@ impl CompanionManager {
         false
     }
 
+    /// Remove a companion from the active party (e.g., permanent Hardcore death or dismissal).
+    pub fn dismiss(&mut self, ref_id: u32) -> bool {
+        let before = self.active.len();
+        self.active.retain(|c| c.ref_id != ref_id);
+        self.active.len() < before
+    }
+
     /// Advance unconscious recovery timers; returns RefIDs of companions that just recovered!
     pub fn step_unconscious(&mut self, dt: f32, in_combat: bool) -> Vec<u32> {
         let mut recovered = Vec::new();
@@ -772,6 +779,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 52,
                 crit_mult: 2.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
             },
         );
         weapons.insert(
@@ -800,6 +809,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 15,
                 crit_mult: 1.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
             },
         );
         let mut armors = HashMap::new();
@@ -822,6 +833,7 @@ mod tests {
                 dt: 15.0,
                 enchantment_id: None,
                 repair_list_id: None,
+                script_id: None,
             },
         );
         let mut alchs = HashMap::new();

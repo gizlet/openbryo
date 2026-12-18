@@ -1,6 +1,7 @@
 mod authentic_polish_test;
 mod ch1_complete_test;
 mod engine_stage1_test;
+mod engine_stage2_test;
 mod frontend;
 mod frontend_test;
 mod living_world_test;
@@ -42,7 +43,8 @@ use openbryo_gfx::hud::{
     PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
     PipBoyMapMode, PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState,
     PipBoyWorldMapUi, ReputationBannerUi, SaveLoadMode, SettingsRow, SleepWaitUiState,
-    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WorldMapMarkerUi,
+    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WeaponModSlotUi,
+    WeaponModUiState, WorldMapMarkerUi,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
@@ -130,6 +132,13 @@ use openbryo_world::save::{
 use openbryo_world::scene::{
     load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
 };
+use openbryo_world::stage2::{
+    advance_hardcore_needs, ammo_modifiers_summary, compute_ammo_combat_modifiers,
+    compute_effective_weapon_stats, compute_weapon_stats_with_mods, format_hardcore_hud_badge,
+    has_installable_weapon_mod, install_weapon_mod, resolve_armor_disguise,
+    step_faction_disguise_detection, sync_scene_disguise_reactions, weapon_fire_noise_level,
+    weapon_is_moddable, weapon_mod_slots,
+};
 use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
 use openbryo_world::worldmap::{
     check_map_marker_proximity_discovery, reveal_all_map_markers, reveal_map_marker,
@@ -171,6 +180,7 @@ struct CliArgs {
     title_screen: bool,
     quick_start: bool,
     cheats: bool,
+    hardcore: bool,
     esm_override: Option<PathBuf>,
     plugins: Vec<PathBuf>,
     lang: UiLang,
@@ -202,6 +212,7 @@ struct CliArgs {
     test_route_a_phase3: bool,
     test_route_a_phase4: bool,
     test_engine_stage1: bool,
+    test_engine_stage2: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -226,6 +237,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut title_screen = false;
     let mut quick_start = false;
     let mut cheats = false;
+    let mut hardcore = false;
     let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
     let mut lang = UiLang::detect_auto();
@@ -257,6 +269,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_route_a_phase3 = false;
     let mut test_route_a_phase4 = false;
     let mut test_engine_stage1 = false;
+    let mut test_engine_stage2 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -326,6 +339,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--title-screen" => title_screen = true,
             "--quick-start" => quick_start = true,
             "--cheats" => cheats = true,
+            "--hardcore" => hardcore = true,
             "--esm" => {
                 let v = args.next().ok_or("--esm requires a master .esm file path")?;
                 esm_override = Some(PathBuf::from(v));
@@ -384,6 +398,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-route-a-phase3" => test_route_a_phase3 = true,
             "--test-route-a-phase4" => test_route_a_phase4 = true,
             "--test-engine-stage1" => test_engine_stage1 = true,
+            "--test-engine-stage2" => test_engine_stage2 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -414,6 +429,7 @@ fn parse_args() -> Result<CliArgs, String> {
         title_screen,
         quick_start,
         cheats,
+        hardcore,
         esm_override,
         plugins,
         lang,
@@ -445,6 +461,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_route_a_phase3,
         test_route_a_phase4,
         test_engine_stage1,
+        test_engine_stage2,
         bench_pack,
         cam_override,
     })
@@ -823,6 +840,7 @@ enum LootSource {
     Actor(usize),
 }
 
+#[derive(Clone)]
 struct PipBoyState {
     tab: PipBoyTab,
     item_cat_idx: usize,
@@ -1321,6 +1339,13 @@ struct PickpocketOverlayState {
     status: String,
 }
 
+struct WeaponModOverlayState {
+    weapon_id: u32,
+    selected: usize,
+    status: String,
+    return_pipboy: PipBoyState,
+}
+
 enum AppOverlay {
     None,
     MainMenu(MainMenuState),
@@ -1331,6 +1356,7 @@ enum AppOverlay {
     CharGen(CharGenOverlayState),
     LevelUp(LevelUpOverlayState),
     PipBoy(PipBoyState),
+    WeaponMod(WeaponModOverlayState),
     Loot(LootOverlayState),
     Pickpocket(PickpocketOverlayState),
     SleepWait(SleepWaitState),
@@ -1428,6 +1454,7 @@ struct ActiveWorld {
 fn build_frontend_hud_state(
     overlay: &AppOverlay,
     settings: &UserSettings,
+    hardcore_mode: bool,
     lang: UiLang,
     toast: Option<&str>,
 ) -> HudState {
@@ -1436,7 +1463,7 @@ fn build_frontend_hud_state(
         AppOverlay::IntroCinematic(intro) => UiOverlay::IntroCinematic(intro.to_ui(lang)),
         AppOverlay::IntroVideo(vid) => UiOverlay::IntroCinematic(vid.to_ui()),
         AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
-        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings)),
+        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings, hardcore_mode)),
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
         _ => UiOverlay::None,
     };
@@ -2292,6 +2319,123 @@ fn build_local_map_ui(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_weapon_mod_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    wm: &WeaponModOverlayState,
+    lang: UiLang,
+) -> WeaponModUiState {
+    let is_zh = lang.is_zh();
+    let weapon_name = esm.item_display_name(wm.weapon_id);
+    let condition_pct = rpg.item_condition(wm.weapon_id);
+    let raw_slots = weapon_mod_slots(esm, rpg, wm.weapon_id);
+    let installed_count = raw_slots.iter().filter(|s| s.installed).count();
+    let total_slots = raw_slots.len();
+    let selected = if raw_slots.is_empty() {
+        0
+    } else {
+        wm.selected.min(raw_slots.len() - 1)
+    };
+
+    let cur_stats = compute_effective_weapon_stats(esm, rpg, wm.weapon_id);
+    let (
+        cur_damage,
+        cur_clip,
+        cur_spread,
+        cur_fire_rate,
+        cur_weight,
+        cur_max_cond,
+        cur_silenced,
+        cur_scoped,
+    ) = if let Some(st) = cur_stats {
+        (
+            st.base_damage,
+            st.clip_size,
+            st.min_spread,
+            1.0 / st.fire_cooldown_secs.max(0.05),
+            st.weight,
+            st.max_condition_hp,
+            st.is_silenced,
+            st.zoom_fov_deg.is_some(),
+        )
+    } else {
+        (0.0, 0, 0.0, 1.0, 0.0, 100.0, false, false)
+    };
+
+    let mut preview_damage = None;
+    let mut preview_clip = None;
+    let mut preview_spread = None;
+    let mut preview_fire_rate = None;
+    let mut preview_weight = None;
+    let mut preview_max_cond = None;
+    let mut preview_silenced = None;
+    let mut preview_scoped = None;
+
+    if let (Some(weap), Some(sel_slot)) = (esm.weapons.get(&wm.weapon_id), raw_slots.get(selected)) {
+        if !sel_slot.installed {
+            let mut next_mods = rpg
+                .installed_weapon_mods
+                .get(&wm.weapon_id)
+                .cloned()
+                .unwrap_or_default();
+            if !next_mods.contains(&sel_slot.imod_id) {
+                next_mods.push(sel_slot.imod_id);
+            }
+            let prev = compute_weapon_stats_with_mods(weap, &next_mods);
+            preview_damage = Some(prev.base_damage);
+            preview_clip = Some(prev.clip_size);
+            preview_spread = Some(prev.min_spread);
+            preview_fire_rate = Some(1.0 / prev.fire_cooldown_secs.max(0.05));
+            preview_weight = Some(prev.weight);
+            preview_max_cond = Some(prev.max_condition_hp);
+            preview_silenced = Some(prev.is_silenced);
+            preview_scoped = Some(prev.zoom_fov_deg.is_some());
+        }
+    }
+
+    let slots = raw_slots
+        .into_iter()
+        .map(|s| WeaponModSlotUi {
+            slot_num: (s.slot_index + 1) as u8,
+            imod_name: s.name,
+            desc: s.desc,
+            effect_summary: if is_zh {
+                s.effect_summary_zh
+            } else {
+                s.effect_summary_en
+            },
+            installed: s.installed,
+            owned_count: s.owned_count,
+        })
+        .collect();
+
+    WeaponModUiState {
+        weapon_name,
+        condition_pct,
+        installed_count,
+        total_slots,
+        slots,
+        selected,
+        cur_damage,
+        cur_clip,
+        cur_spread,
+        cur_fire_rate,
+        cur_weight,
+        cur_max_cond,
+        cur_silenced,
+        cur_scoped,
+        preview_damage,
+        preview_clip,
+        preview_spread,
+        preview_fire_rate,
+        preview_weight,
+        preview_max_cond,
+        preview_silenced,
+        preview_scoped,
+        status_line: wm.status.clone(),
+    }
+}
+
 fn build_pipboy_ui(
     esm: &EsmIndex,
     scene: &Scene,
@@ -2308,34 +2452,50 @@ fn build_pipboy_ui(
     let mut items = Vec::with_capacity(item_ids.len());
     for fid in item_ids {
         let count = rpg.item_count(fid);
-        let name = esm.item_display_name(fid);
-        let equipped = rpg.equipped_weapon == Some(fid) || rpg.equipped_armor == Some(fid);
-        let wt = esm.item_weight(fid);
+        let mut name = esm.item_display_name(fid);
+        let mut equipped = rpg.equipped_weapon == Some(fid) || rpg.equipped_armor == Some(fid);
+        let wt = esm.item_weight_for_mode(fid, rpg.is_hardcore);
         let val = esm.item_value(fid);
         let mut detail_lines = Vec::new();
         let mut stats_short = String::new();
         let mut action_hint = String::new();
 
         if let Some(w) = esm.weapons.get(&fid) {
-            stats_short = format!("{} {}", lang.pick("DMG", "伤害"), w.base_damage);
+            let eff = compute_effective_weapon_stats(esm, rpg, fid);
+            let eff_dmg = eff
+                .map(|e| e.base_damage.round() as u32)
+                .unwrap_or(w.base_damage as u32);
+            let eff_clip = eff.map(|e| e.clip_size).unwrap_or(w.clip_size as u32);
+            let eff_wt = eff.map(|e| e.weight).unwrap_or(wt);
+            let mod_slots = weapon_mod_slots(esm, rpg, fid);
+            let mod_installed = mod_slots.iter().filter(|s| s.installed).count();
+            if mod_installed > 0 {
+                name = format!("{name} [{mod_installed}/{}]", mod_slots.len());
+            }
+            stats_short = format!("{} {}", lang.pick("DMG", "伤害"), eff_dmg);
             detail_lines.push(format!(
-                "{} {}",
+                "{} {}{}",
                 lang.pick("TYPE:  ", "类型:"),
                 if w.is_melee() {
                     lang.pick("Melee", "近战武器")
                 } else {
                     lang.pick("Firearm", "枪械")
+                },
+                if eff.map(|e| e.is_silenced).unwrap_or(false) {
+                    lang.pick(" [SILENCED]", " [已消音]")
+                } else {
+                    ""
                 }
             ));
             detail_lines.push(format!(
                 "{} {}",
                 lang.pick("DAMAGE:", "伤害:"),
-                w.base_damage
+                eff_dmg
             ));
             if !w.is_melee() {
                 let clip = *rpg.ammo_in_clip.get(&fid).unwrap_or(&0);
-                let ammo_name = esm
-                    .resolve_weapon_ammo(w)
+                let ammo_name = rpg
+                    .active_weapon_ammo_id(esm, fid)
                     .and_then(|aid| esm.ammos.get(&aid))
                     .map(|a| {
                         if !a.short_name.is_empty() {
@@ -2349,11 +2509,19 @@ fn build_pipboy_ui(
                     "{} {} / {} ({})",
                     lang.pick("CLIP:  ", "弹匣:"),
                     clip,
-                    w.clip_size,
+                    eff_clip,
                     ammo_name
                 ));
             }
-            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
+            if !mod_slots.is_empty() {
+                let ready = mod_slots.iter().filter(|s| !s.installed && s.owned_count > 0).count();
+                detail_lines.push(if lang.is_zh() {
+                    format!("改装槽: {mod_installed}/{} (可装 {ready})", mod_slots.len())
+                } else {
+                    format!("MODS:   {mod_installed}/{} ({ready} ready)", mod_slots.len())
+                });
+            }
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), eff_wt));
             detail_lines.push(format!(
                 "{} {} {}",
                 lang.pick("VALUE: ", "价值:"),
@@ -2368,6 +2536,13 @@ fn build_pipboy_ui(
             if rpg.item_condition(fid) < 99.5 && find_repair_donor(esm, rpg, fid).is_some() {
                 action_hint.push_str(lang.pick("  [R/X] Repair", "  [R/X] 修理"));
             }
+            if weapon_is_moddable(esm, fid) {
+                if has_installable_weapon_mod(esm, rpg, fid) {
+                    action_hint.push_str(lang.pick("  [Y/M] Mod*", "  [Y/M] 改装*"));
+                } else {
+                    action_hint.push_str(lang.pick("  [Y/M] Mods", "  [Y/M] 改装"));
+                }
+            }
         } else if let Some(a) = esm.armors.get(&fid) {
             stats_short = format!("DT {:.0}", a.dt);
             detail_lines.push(format!(
@@ -2376,6 +2551,18 @@ fn build_pipboy_ui(
                 lang.pick("Apparel", "服装护甲")
             ));
             detail_lines.push(format!("{} {:.1}", lang.pick("DT:    ", "护甲值(DT):"), a.dt));
+            if let Some(disg) = resolve_armor_disguise(esm, fid) {
+                let fname = if lang.is_zh() {
+                    &disg.faction_name_zh
+                } else {
+                    &disg.faction_name_en
+                };
+                detail_lines.push(if lang.is_zh() {
+                    format!("阵营伪装: {fname}")
+                } else {
+                    format!("DISGUISE: {fname}")
+                });
+            }
             detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
             detail_lines.push(format!(
                 "{} {} {}",
@@ -2399,12 +2586,20 @@ fn build_pipboy_ui(
                 lang.pick("TYPE:  ", "类型:"),
                 lang.pick("Aid", "药品补给")
             ));
-            detail_lines.push(format!(
-                "{} +{:.0} {}",
-                lang.pick("EFFECT:", "效果:"),
-                heal,
-                lang.pick("HP", "生命")
-            ));
+            if rpg.is_hardcore && is_stimpak_item(esm, fid, &a.full_name) {
+                detail_lines.push(if lang.is_zh() {
+                    format!("效果: +{:.0} 生命 (硬核 6秒缓回, 不愈肢体)", heal)
+                } else {
+                    format!("EFFECT: +{:.0} HP (6s HoT, no limbs)", heal)
+                });
+            } else {
+                detail_lines.push(format!(
+                    "{} +{:.0} {}",
+                    lang.pick("EFFECT:", "效果:"),
+                    heal,
+                    lang.pick("HP", "生命")
+                ));
+            }
             detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
             detail_lines.push(format!(
                 "{} {} {}",
@@ -2414,13 +2609,61 @@ fn build_pipboy_ui(
             ));
             action_hint = lang.pick("[Enter/A] Consume", "[Enter/A] 使用").into();
         } else if let Some(a) = esm.ammos.get(&fid) {
-            stats_short = a.short_name.clone();
+            stats_short = if !a.abbr.is_empty() {
+                a.abbr.clone()
+            } else {
+                a.short_name.clone()
+            };
+            let is_active_ammo = rpg
+                .equipped_weapon
+                .and_then(|wid| rpg.active_weapon_ammo_id(esm, wid))
+                == Some(fid);
+            let is_compat_ammo = rpg
+                .equipped_weapon
+                .and_then(|wid| esm.weapons.get(&wid))
+                .map(|w| esm.resolve_weapon_ammo_variants(w).contains(&fid))
+                .unwrap_or(false);
+            if is_active_ammo {
+                equipped = true;
+            }
             detail_lines.push(format!(
                 "{} {}",
                 lang.pick("TYPE:  ", "类型:"),
                 lang.pick("Ammunition", "弹药")
             ));
             detail_lines.push(format!("{} {}", lang.pick("QTY:   ", "数量:"), count));
+            let amods = compute_ammo_combat_modifiers(esm, fid);
+            let amod_txt = ammo_modifiers_summary(&amods, lang.is_zh());
+            if !amod_txt.is_empty() {
+                detail_lines.push(format!("{} {amod_txt}", lang.pick("AMEF:  ", "弹种特效:")));
+            }
+            if rpg.is_hardcore && a.weight > 0.0 {
+                detail_lines.push(if lang.is_zh() {
+                    format!("硬核重量: {:.3}/发 (共 {:.2})", a.weight, a.weight * count as f32)
+                } else {
+                    format!("HC WT:  {:.3}/ea ({:.2} total)", a.weight, a.weight * count as f32)
+                });
+            }
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
+            if is_compat_ammo && !is_active_ammo {
+                action_hint = lang.pick("[Enter/A] Load Ammo", "[Enter/A] 装填此弹种").into();
+            }
+        } else if let Some(im) = esm.item_mods.get(&fid) {
+            stats_short = lang.pick("MOD", "配件").to_string();
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                lang.pick("Weapon Mod (IMOD)", "武器改装配件 (IMOD)")
+            ));
+            if !im.desc.trim().is_empty() {
+                detail_lines.push(im.desc.trim().to_string());
+            }
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
             detail_lines.push(format!(
                 "{} {} {}",
                 lang.pick("VALUE: ", "价值:"),
@@ -2624,6 +2867,18 @@ fn build_pipboy_ui(
         limb_conditions: rpg.limb_conditions,
         active_effects,
         esm_perk_names,
+        is_hardcore: rpg.is_hardcore,
+        dehydration_h2o: rpg.dehydration_h2o,
+        starvation_fod: rpg.starvation_fod,
+        sleep_deprivation_slp: rpg.sleep_deprivation_slp,
+        disguise_label: rpg.active_disguise_faction_id.map(|_| {
+            let fname = if is_zh {
+                rpg.active_disguise_name_zh.clone()
+            } else {
+                rpg.active_disguise_name_en.clone()
+            };
+            (fname, rpg.disguise_blown)
+        }),
     }
 }
 
@@ -3465,6 +3720,7 @@ fn build_hud_state(
             radio_station,
             radio_track,
         )),
+        AppOverlay::WeaponMod(wm) => UiOverlay::WeaponMod(build_weapon_mod_ui(esm, rpg, wm, lang)),
         AppOverlay::Loot(loot) => UiOverlay::Loot(build_loot_ui(esm, scene, runtimes, rpg, loot, lang)),
         AppOverlay::Pickpocket(pp) => UiOverlay::Pickpocket(build_pickpocket_ui(
             esm,
@@ -3504,7 +3760,7 @@ fn build_hud_state(
         }
         AppOverlay::Cheats(ch) => UiOverlay::Cheats(ch.to_ui(rpg, hour, lang)),
         AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
-        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings)),
+        AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings, rpg.is_hardcore)),
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
         AppOverlay::CompanionWheel(cw) => {
             UiOverlay::CompanionWheel(build_companion_wheel_ui(esm, rpg, cw, lang))
@@ -3522,6 +3778,49 @@ fn build_hud_state(
     } else {
         Some(rad_stage.label_en().to_string())
     };
+    let ammo_label = if ammo_clip.is_some() {
+        rpg.active_weapon_ammo_badge(esm)
+    } else {
+        None
+    };
+    let weapon_silenced = rpg
+        .equipped_weapon
+        .and_then(|wid| compute_effective_weapon_stats(esm, rpg, wid))
+        .map(|s| s.is_silenced)
+        .unwrap_or(false);
+    let hardcore_badge = format_hardcore_hud_badge(rpg, lang.is_zh()).map(|label| {
+        let peak = rpg
+            .dehydration_h2o
+            .max(rpg.starvation_fod)
+            .max(rpg.sleep_deprivation_slp);
+        let sev = if peak >= 600.0 {
+            2
+        } else if peak >= 200.0 {
+            1
+        } else {
+            0
+        };
+        (label, sev)
+    });
+    let disguise_badge = rpg.active_disguise_faction_id.map(|_| {
+        let fname = if lang.is_zh() {
+            &rpg.active_disguise_name_zh
+        } else {
+            &rpg.active_disguise_name_en
+        };
+        let txt = if lang.is_zh() {
+            if rpg.disguise_blown {
+                format!("伪装识破: {fname}")
+            } else {
+                format!("伪装: {fname}")
+            }
+        } else if rpg.disguise_blown {
+            format!("BLOWN: {fname}")
+        } else {
+            format!("DISGUISE: {fname}")
+        };
+        (txt, rpg.disguise_blown)
+    });
 
     HudState {
         lang,
@@ -3538,6 +3837,10 @@ fn build_hud_state(
         stealth,
         ammo_clip,
         ammo_reserve,
+        ammo_label,
+        weapon_silenced,
+        hardcore_badge,
+        disguise_badge,
         compass,
         objective_banner,
         control_hint: control_hint.map(ToString::to_string),
@@ -5246,6 +5549,19 @@ fn main() {
         return;
     }
 
+    if args.test_engine_stage2 {
+        if let Err(e) = engine_stage2_test::run_test_engine_stage2(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Generic Engine Stage 2 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -5275,6 +5591,10 @@ fn main() {
     settings.render_scale = render_scale;
 
     let mut rpg = RpgState::new_game(&esm);
+    if args.hardcore {
+        rpg.is_hardcore = true;
+        rpg.refresh_modifiers(&esm);
+    }
     let apply_weapon_override = |rpg_st: &mut RpgState| {
         if let Some(weap_edid) = args.weapon_override.as_deref() {
             if let Some(w) = esm.find_weapon_by_edid(weap_edid) {
@@ -5384,7 +5704,7 @@ fn main() {
                     (
                         main_bd.to_string(),
                         0.16f32,
-                        build_frontend_hud_state(&ov, &settings, lang, None),
+                        build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
                     )
                 }
                 "intro" | "intro-slide" | "intro-1" | "intro-2" | "intro-3" | "intro-4"
@@ -5402,7 +5722,7 @@ fn main() {
                     (
                         art,
                         0.12f32,
-                        build_frontend_hud_state(&ov, &settings, lang, None),
+                        build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
                     )
                 }
                 "loading" => {
@@ -5438,7 +5758,7 @@ fn main() {
                     (
                         main_bd.to_string(),
                         0.26f32,
-                        build_frontend_hud_state(&ov, &settings, lang, None),
+                        build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
                     )
                 }
                 "settings" => {
@@ -5448,7 +5768,7 @@ fn main() {
                     (
                         main_bd.to_string(),
                         0.26f32,
-                        build_frontend_hud_state(&ov, &settings, lang, None),
+                        build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
                     )
                 }
                 _ => unreachable!(),
@@ -5755,6 +6075,131 @@ fn main() {
         let mut shot_weather_env: Option<MojaveEnvironment> = None;
         let mut shot_weather_badge: Option<String> = None;
         let overlay = match args.screenshot_ui.as_deref() {
+            Some("weapon-mod") => {
+                // PR #23 Stage 2: Real ESM `IMOD` + `WEAP::WMI1..3` + `DNAM` Weapon Modification Overlay!
+                rpg = RpgState::new_game(&esm);
+                rpg.has_pipboy = true;
+                let rifle_id = esm
+                    .find_weapon_by_edid("WeapNVVarmintRifle")
+                    .or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol"))
+                    .map(|w| w.form_id)
+                    .unwrap_or(0);
+                if rifle_id != 0 {
+                    rpg.add_item(&esm, rifle_id, 1);
+                    rpg.equipped_weapon = Some(rifle_id);
+                    rpg.weapon_holstered = false;
+                    let slot_imods: Vec<u32> = esm
+                        .weapons
+                        .get(&rifle_id)
+                        .map(|w| w.mod_ids.iter().flatten().copied().collect())
+                        .unwrap_or_default();
+                    if let Some(&first_mod) = slot_imods.first() {
+                        rpg.add_item(&esm, first_mod, 1);
+                        let _ = install_weapon_mod(&esm, &mut rpg, rifle_id, first_mod);
+                    }
+                    if let Some(&third_mod) = slot_imods.get(2).or_else(|| slot_imods.get(1)) {
+                        rpg.add_item(&esm, third_mod, 1);
+                    }
+                }
+                let sel_idx = if esm
+                    .weapons
+                    .get(&rifle_id)
+                    .map(|w| w.mod_ids[2].is_some())
+                    .unwrap_or(false)
+                {
+                    2
+                } else {
+                    1
+                };
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::WeaponMod(WeaponModOverlayState {
+                    weapon_id: rifle_id,
+                    selected: sel_idx,
+                    status: lang
+                        .pick(
+                            "Real FalloutNV.esm WMI1..3 & DNAM mod effects — [Enter/A] Install",
+                            "实时解析 FalloutNV.esm 改装槽与 DNAM 效果 — 按 [Enter/A] 安装消音器",
+                        )
+                        .to_string(),
+                    return_pipboy: PipBoyState::default(),
+                })
+            }
+            Some("hardcore-ammo-hud") => {
+                // PR #23 Stage 2: Goodsprings HUD showing Hardcore H2O/FOD/SLP + Silenced Special Ammo (`5.56mm AP`) + Faction Disguise!
+                rpg = RpgState::new_game(&esm);
+                rpg.has_pipboy = true;
+                rpg.is_hardcore = true;
+                rpg.dehydration_h2o = 260.0;
+                rpg.starvation_fod = 215.0;
+                rpg.sleep_deprivation_slp = 120.0;
+                rpg.caps = 340;
+                rpg.level = 4;
+                if let Some(rifle) = esm
+                    .find_weapon_by_edid("WeapNVVarmintRifle")
+                    .or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol"))
+                {
+                    let rid = rifle.form_id;
+                    rpg.add_item(&esm, rid, 1);
+                    rpg.equipped_weapon = Some(rid);
+                    rpg.weapon_holstered = false;
+                    // Install Extended Mags + Silencer if present on weapon
+                    for slot in [0usize, 2usize] {
+                        if let Some(mid) = rifle.mod_ids[slot] {
+                            rpg.add_item(&esm, mid, 1);
+                            let _ = install_weapon_mod(&esm, &mut rpg, rid, mid);
+                        }
+                    }
+                    // Grant Standard + AP + HP 5.56mm ammo and select AP!
+                    if let Some(std_a) = esm.find_ammo_by_edid("Ammo556mm") {
+                        rpg.add_item(&esm, std_a.form_id, 30);
+                    }
+                    if let Some(hp_a) = esm.find_ammo_by_edid("Ammo556mmHollowPoint") {
+                        rpg.add_item(&esm, hp_a.form_id, 20);
+                    }
+                    if let Some(ap_a) = esm.find_ammo_by_edid("Ammo556mmArmorPiercing") {
+                        rpg.add_item(&esm, ap_a.form_id, 48);
+                        let _ = rpg.select_weapon_ammo(&esm, ap_a.form_id);
+                    }
+                    let _ = rpg.reload_equipped(&esm);
+                    renderer.set_viewmodel_weapon(
+                        &vfs,
+                        tex_pack,
+                        mesh_pack,
+                        active_viewmodel_model(&esm, &rpg),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                if let Some(pg_armor) = esm
+                    .find_armor_by_edid("ArmorNVPGGuardArmor")
+                    .or_else(|| esm.find_armor_by_edid("ArmorNVPGSimple"))
+                {
+                    rpg.add_item(&esm, pg_armor.form_id, 1);
+                    let _ = rpg.equip_or_use(&esm, pg_armor.form_id);
+                    if let Some(ev) = rpg.take_disguise_event() {
+                        shot_corner_notifs.push(ev.toast(lang.is_zh()));
+                    }
+                }
+                rpg.refresh_modifiers(&esm);
+                shot_corner_notifs.push(
+                    lang.pick(
+                        "Loaded 5.56mm AP (-15 DT, 0.95x DMG)",
+                        "已切换弹种: 5.56mm AP (-15 DT)",
+                    )
+                    .to_string(),
+                );
+                shot_corner_notifs.push(
+                    lang.pick(
+                        "H2O: Minor Dehydration (-1 END)",
+                        "H2O：轻度脱水 (-1 耐力)",
+                    )
+                    .to_string(),
+                );
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
             Some("pr19-esm-perks") => {
                 // Route A Phase 3: Real `FalloutNV.esm` playable `PERK` Level-Up Step 2 picker!
                 rpg = RpgState::new_game(&esm);
@@ -8495,6 +8940,8 @@ fn main() {
         let mut fire_pressed = false;
         let mut quick_stimpak_pressed = false;
         let mut cycle_weapon_delta = 0i32;
+        let mut cycle_ammo_pressed = false;
+        let mut dpad_down_pressed = false;
         let mut objective_hint_pressed = false;
         let mut quick_save_pressed = false;
         let mut quick_load_pressed = false;
@@ -8606,9 +9053,15 @@ fn main() {
                             SCANCODE_2 if !repeat => tab_direct = Some(PipBoyTab::Items),
                             SCANCODE_3 if !repeat => tab_direct = Some(PipBoyTab::Data),
                             SCANCODE_4 if !repeat => tab_direct = Some(PipBoyTab::Map),
-                            SCANCODE_M if !repeat && matches!(overlay, AppOverlay::PipBoy(_)) => {
-                                toggle_pipboy = true
-                            }
+                            SCANCODE_M if !repeat => match &overlay {
+                                AppOverlay::PipBoy(pb) if pb.tab == PipBoyTab::Items => {
+                                    nav_center_map = true;
+                                }
+                                AppOverlay::PipBoy(_) => {
+                                    toggle_pipboy = true;
+                                }
+                                _ => {}
+                            },
                             SCANCODE_F5 if !repeat && active_world.is_some() => {
                                 quick_save_pressed = true
                             }
@@ -8658,8 +9111,8 @@ fn main() {
                             }
                             SCANCODE_C | SCANCODE_LCTRL | SCANCODE_RCTRL => toggle_crouch = true,
                             SCANCODE_F => toggle_walk = true,
-                            SCANCODE_1 => cycle_weapon_delta = -1,
-                            SCANCODE_2 => cycle_weapon_delta = 1,
+                            SCANCODE_1 => cycle_weapon_delta = 1,
+                            SCANCODE_2 => cycle_ammo_pressed = true,
                             SCANCODE_3 => quick_stimpak_pressed = true,
                             SCANCODE_F5 => quick_save_pressed = true,
                             SCANCODE_F9 => quick_load_pressed = true,
@@ -8766,7 +9219,7 @@ fn main() {
                             CONTROLLER_BUTTON_DPAD_UP => quick_stimpak_pressed = true,
                             CONTROLLER_BUTTON_DPAD_LEFT => cycle_weapon_delta = -1,
                             CONTROLLER_BUTTON_DPAD_RIGHT => cycle_weapon_delta = 1,
-                            CONTROLLER_BUTTON_DPAD_DOWN => objective_hint_pressed = true,
+                            CONTROLLER_BUTTON_DPAD_DOWN => dpad_down_pressed = true,
                             CONTROLLER_BUTTON_START => toggle_pause = true,
                             CONTROLLER_BUTTON_BACK => {
                                 // Select alone opens Pip-Boy directly to Quests (DATA) tab!
@@ -9026,6 +9479,22 @@ fn main() {
                                 render_scale = settings.render_scale;
                                 changed = true;
                             }
+                            SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
+                                rpg.is_hardcore = !rpg.is_hardcore;
+                                rpg.refresh_modifiers(&esm);
+                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                }
+                                st.status = if rpg.is_hardcore {
+                                    lang.pick(
+                                        "Hardcore Mode ON (H2O/FOD/SLP, HoT Stimpaks, Ammo Weight)",
+                                        "硬核模式已开启（脱水/饥饿/困倦、治疗针缓回、弹药负重）",
+                                    )
+                                    .into()
+                                } else {
+                                    lang.pick("Hardcore Mode OFF", "硬核模式已关闭").into()
+                                };
+                            }
                             SettingsRow::ControlsGuide if nav_accept || delta != 0 => {
                                 st.show_controls = !st.show_controls;
                             }
@@ -9062,7 +9531,10 @@ fn main() {
                     &vfs,
                     tex_pack,
                 );
+                let keep_hardcore = rpg.is_hardcore || args.hardcore;
                 rpg = RpgState::new_game(&esm);
+                rpg.is_hardcore = keep_hardcore;
+                rpg.refresh_modifiers(&esm);
                 apply_weapon_override(&mut rpg);
                 play_time_secs = 0.0;
                 hour = args.hour;
@@ -9286,7 +9758,13 @@ fn main() {
                 let active_toast = toast_msg
                     .as_ref()
                     .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
-                let hud_state = build_frontend_hud_state(&overlay, &settings, lang, active_toast);
+                let hud_state = build_frontend_hud_state(
+                    &overlay,
+                    &settings,
+                    rpg.is_hardcore,
+                    lang,
+                    active_toast,
+                );
                 let mut rendered_video = false;
                 if let AppOverlay::IntroVideo(vid) = &mut overlay {
                     if let Some((rgba, vw, vh)) = vid.current_frame_rgba() {
@@ -9328,6 +9806,7 @@ fn main() {
                 | AppOverlay::Terminal(_)
                 | AppOverlay::Craft(_)
                 | AppOverlay::PipBoy(_)
+                | AppOverlay::WeaponMod(_)
                 | AppOverlay::Loot(_)
                 | AppOverlay::Pickpocket(_)
                 | AppOverlay::Barter { .. }
@@ -10389,8 +10868,17 @@ fn main() {
                                                 player.foot_pos,
                                                 hour,
                                             );
-                                            toast_msg =
-                                                Some((format!("Equipped {name}"), now + 2.0));
+                                            sync_scene_disguise_reactions(
+                                                &esm, &mut rpg, scene, runtimes,
+                                            );
+                                            if let Some(ev) = rpg.take_disguise_event() {
+                                                let dmsg = ev.toast(lang.is_zh());
+                                                corner_notifs.push((dmsg.clone(), now + 4.2));
+                                                toast_msg = Some((dmsg, now + 3.2));
+                                            } else {
+                                                toast_msg =
+                                                    Some((format!("Equipped {name}"), now + 2.0));
+                                            }
                                         }
                                         UseItemOutcome::UnequippedArmor(name) => {
                                             let _ = director.on_item_unequip(
@@ -10404,13 +10892,26 @@ fn main() {
                                                 player.foot_pos,
                                                 hour,
                                             );
-                                            toast_msg =
-                                                Some((format!("Unequipped {name}"), now + 2.0));
+                                            sync_scene_disguise_reactions(
+                                                &esm, &mut rpg, scene, runtimes,
+                                            );
+                                            if let Some(ev) = rpg.take_disguise_event() {
+                                                let dmsg = ev.toast(lang.is_zh());
+                                                corner_notifs.push((dmsg.clone(), now + 4.2));
+                                                toast_msg = Some((dmsg, now + 3.2));
+                                            } else {
+                                                toast_msg =
+                                                    Some((format!("Unequipped {name}"), now + 2.0));
+                                            }
                                         }
                                         UseItemOutcome::Healed {
                                             name,
                                             amount,
+                                            hot_heal_total,
                                             rads_delta,
+                                            h2o_delta,
+                                            fod_delta,
+                                            slp_delta,
                                             buffs,
                                             limbs_healed,
                                         } => {
@@ -10428,10 +10929,26 @@ fn main() {
                                             if amount > 0.5 {
                                                 parts.push(format!("+{:.0} HP", amount));
                                             }
+                                            if hot_heal_total > 0.5 {
+                                                parts.push(if lang.is_zh() {
+                                                    format!("+{:.0} HP/6s缓回", hot_heal_total)
+                                                } else {
+                                                    format!("+{:.0} HP/6s HoT", hot_heal_total)
+                                                });
+                                            }
                                             if rads_delta < -0.5 {
                                                 parts.push(format!("{:.0} RAD", rads_delta));
                                             } else if rads_delta > 0.5 {
                                                 parts.push(format!("+{:.0} RAD", rads_delta));
+                                            }
+                                            if h2o_delta.abs() > 0.5 {
+                                                parts.push(format!("{:+.0} H2O", h2o_delta));
+                                            }
+                                            if fod_delta.abs() > 0.5 {
+                                                parts.push(format!("{:+.0} FOD", fod_delta));
+                                            }
+                                            if slp_delta.abs() > 0.5 {
+                                                parts.push(format!("{:+.0} SLP", slp_delta));
                                             }
                                             if !buffs.is_empty() {
                                                 parts.push(buffs.join(", "));
@@ -10447,7 +10964,34 @@ fn main() {
                                             } else {
                                                 format!("{name} ({})", parts.join(" · "))
                                             };
-                                            toast_msg = Some((detail, now + 2.6));
+                                            toast_msg = Some((detail, now + 2.8));
+                                        }
+                                        UseItemOutcome::SwappedAmmo(swap) => {
+                                            if let Some(sfx) = reload_wav.as_deref() {
+                                                audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                            }
+                                            let amod = ammo_modifiers_summary(
+                                                &swap.modifiers,
+                                                lang.is_zh(),
+                                            );
+                                            let lbl = if !swap.short_name.is_empty() {
+                                                &swap.short_name
+                                            } else {
+                                                &swap.full_name
+                                            };
+                                            let msg = if amod.is_empty() {
+                                                if lang.is_zh() {
+                                                    format!("已装填弹种: {lbl} ({}/{})", swap.loaded_in_clip, swap.reserve)
+                                                } else {
+                                                    format!("Loaded {lbl} ({}/{})", swap.loaded_in_clip, swap.reserve)
+                                                }
+                                            } else if lang.is_zh() {
+                                                format!("已装填弹种: {lbl} ({amod})")
+                                            } else {
+                                                format!("Loaded {lbl} ({amod})")
+                                            };
+                                            corner_notifs.push((msg.clone(), now + 3.2));
+                                            toast_msg = Some((msg, now + 2.6));
                                         }
                                         UseItemOutcome::NoOp(_) => {}
                                     }
@@ -10514,6 +11058,36 @@ fn main() {
                                         pb.item_selected = 0;
                                     } else if pb.item_selected >= new_len {
                                         pb.item_selected = new_len - 1;
+                                    }
+                                } else if nav_center_map {
+                                    // PR #23 Stage 2: `[Y]` / `[M]` opens Weapon Mod Overlay (`WMI1..3`)!
+                                    let fid = ids[pb.item_selected];
+                                    if weapon_is_moddable(&esm, fid) {
+                                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.65);
+                                        }
+                                        let slots = weapon_mod_slots(&esm, &rpg, fid);
+                                        let first_ready = slots
+                                            .iter()
+                                            .position(|s| !s.installed && s.owned_count > 0)
+                                            .unwrap_or(0);
+                                        next_overlay_override = Some(AppOverlay::WeaponMod(
+                                            WeaponModOverlayState {
+                                                weapon_id: fid,
+                                                selected: first_ready,
+                                                status: String::new(),
+                                                return_pipboy: pb.clone(),
+                                            },
+                                        ));
+                                    } else if esm.weapons.contains_key(&fid) {
+                                        toast_msg = Some((
+                                            lang.pick(
+                                                "This weapon has no compatible mod slots.",
+                                                "该武器没有可改装配件槽。",
+                                            )
+                                            .to_string(),
+                                            now + 2.0,
+                                        ));
                                     }
                                 }
                             }
@@ -10760,6 +11334,64 @@ fn main() {
                     }
                 }
             }
+            AppOverlay::WeaponMod(wm) => {
+                if nav_back || toggle_pipboy {
+                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                    }
+                    next_overlay_override = Some(AppOverlay::PipBoy(wm.return_pipboy.clone()));
+                } else {
+                    let slots = weapon_mod_slots(&esm, &rpg, wm.weapon_id);
+                    if !slots.is_empty() {
+                        if wm.selected >= slots.len() {
+                            wm.selected = slots.len() - 1;
+                        }
+                        if nav_up {
+                            wm.selected = if wm.selected == 0 {
+                                slots.len() - 1
+                            } else {
+                                wm.selected - 1
+                            };
+                            if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.40);
+                            }
+                        }
+                        if nav_down {
+                            wm.selected = (wm.selected + 1) % slots.len();
+                            if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.40);
+                            }
+                        }
+                        if nav_accept {
+                            let slot = &slots[wm.selected];
+                            match install_weapon_mod(&esm, &mut rpg, wm.weapon_id, slot.imod_id) {
+                                Ok(out) => {
+                                    if let Some(sfx) = ui_ok_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.78);
+                                    }
+                                    let msg = if lang.is_zh() {
+                                        format!("已安装改装配件: {} ({})", out.imod_name, out.weapon_name)
+                                    } else {
+                                        format!("Installed {} on {}", out.imod_name, out.weapon_name)
+                                    };
+                                    wm.status = msg.clone();
+                                    corner_notifs.push((msg.clone(), now + 3.6));
+                                    toast_msg = Some((msg, now + 2.8));
+                                }
+                                Err(err) => {
+                                    wm.status = if slot.installed {
+                                        lang.pick("Mod already installed.", "该配件已安装。").into()
+                                    } else if slot.owned_count == 0 {
+                                        lang.pick("Mod not in inventory.", "背包中缺少该配件。").into()
+                                    } else {
+                                        err
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             AppOverlay::SleepWait(sw) => {
                 if nav_back {
                     close_overlay = true;
@@ -10853,6 +11485,14 @@ fn main() {
                             out.toast_en
                         };
                         corner_notifs.push((msg.clone(), now + 3.6));
+                        let hc_notes = if lang.is_zh() {
+                            &out.hardcore_events.notifications_zh
+                        } else {
+                            &out.hardcore_events.notifications_en
+                        };
+                        for hn in hc_notes {
+                            corner_notifs.push((hn.clone(), now + 4.2));
+                        }
                         toast_msg = Some((msg, now + 3.2));
                         scene_fade_timer = 0.75;
                         scene_fade_duration = 0.75;
@@ -12185,6 +12825,22 @@ fn main() {
                             render_scale = settings.render_scale;
                             changed = true;
                         }
+                        SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
+                            rpg.is_hardcore = !rpg.is_hardcore;
+                            rpg.refresh_modifiers(&esm);
+                            if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                audio.play_vfs_wav(&vfs, sfx, 0.45);
+                            }
+                            st.status = if rpg.is_hardcore {
+                                lang.pick(
+                                    "Hardcore Mode ON (H2O/FOD/SLP, HoT Stimpaks, Ammo Weight)",
+                                    "硬核模式已开启（脱水/饥饿/困倦、治疗针缓回、弹药负重）",
+                                )
+                                .into()
+                            } else {
+                                lang.pick("Hardcore Mode OFF", "硬核模式已关闭").into()
+                            };
+                        }
                         SettingsRow::ControlsGuide if nav_accept || delta != 0 => {
                             st.show_controls = !st.show_controls;
                         }
@@ -12922,6 +13578,21 @@ fn main() {
             ) {
                 Ok((mut next_scene, mut next_streamer)) => {
                     hour = (hour + ft_dest.travel_hours).rem_euclid(24.0);
+                    let hc_ft = advance_hardcore_needs(
+                        &esm,
+                        &mut rpg,
+                        ft_dest.travel_hours,
+                        false,
+                        false,
+                    );
+                    let hc_notes = if lang.is_zh() {
+                        &hc_ft.notifications_zh
+                    } else {
+                        &hc_ft.notifications_en
+                    };
+                    for hn in hc_notes {
+                        corner_notifs.push((hn.clone(), now + 4.2));
+                    }
                     let _ = transfer_followers_through_portal(
                         scene,
                         runtimes,
@@ -13064,6 +13735,15 @@ fn main() {
                     );
                     *scene = next_scene;
                     *world_streamer = next_streamer;
+                    let hc_ft = advance_hardcore_needs(&esm, &mut rpg, 1.0, false, false);
+                    let hc_notes = if lang.is_zh() {
+                        &hc_ft.notifications_zh
+                    } else {
+                        &hc_ft.notifications_en
+                    };
+                    for hn in hc_notes {
+                        corner_notifs.push((hn.clone(), now + 4.2));
+                    }
                     *radiant =
                         RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                     actor_skin_bufs.clear();
@@ -13185,7 +13865,13 @@ fn main() {
                     }
                 }
             } else {
-                aim_fov = 68.0 - 18.0 * vm_anim.aim_blend;
+                let target_zoom_fov = rpg
+                    .equipped_weapon
+                    .and_then(|wid| compute_effective_weapon_stats(&esm, &rpg, wid))
+                    .and_then(|s| s.zoom_fov_deg)
+                    .map(|z| z.clamp(16.0, 50.0))
+                    .unwrap_or(50.0);
+                aim_fov = 68.0 - (68.0 - target_zoom_fov) * vm_anim.aim_blend;
             }
 
             // Decay weapon & damage animations
@@ -13211,17 +13897,83 @@ fn main() {
                         if let Some(sfx) = heal_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.72);
                         }
-                        toast_msg = Some((
-                            format!("Used Stimpak (+{:.0} HP, {} left)", amount, remaining),
-                            now + 2.2,
-                        ));
+                        let msg = if rpg.is_hardcore {
+                            if lang.is_zh() {
+                                format!("注射治疗针 (+{:.0} HP 6秒缓回, 剩余 {remaining})", amount)
+                            } else {
+                                format!("Used Stimpak (+{:.0} HP over 6s, {remaining} left)", amount)
+                            }
+                        } else if lang.is_zh() {
+                            format!("使用治疗针 (+{:.0} HP, 剩余 {remaining})", amount)
+                        } else {
+                            format!("Used Stimpak (+{:.0} HP, {remaining} left)", amount)
+                        };
+                        toast_msg = Some((msg, now + 2.2));
                     }
                     StimpakOutcome::AlreadyFull => {
-                        toast_msg = Some(("Health already full".into(), now + 1.6));
+                        toast_msg = Some((
+                            lang.pick("Health already full", "生命值已满").into(),
+                            now + 1.6,
+                        ));
                     }
                     StimpakOutcome::NoneLeft => {
-                        toast_msg = Some(("No Stimpaks left".into(), now + 1.8));
+                        toast_msg = Some((
+                            lang.pick("No Stimpaks left", "没有剩余治疗针").into(),
+                            now + 1.8,
+                        ));
                     }
+                }
+            }
+
+            // D-Pad Down: Live Special Ammo Swap when >=2 compatible owned ammo variants exist;
+            // otherwise falls back to active Quest Objective & Controls Hint!
+            if dpad_down_pressed {
+                let can_swap_ammo = rpg
+                    .equipped_weapon
+                    .map(|wid| rpg.compatible_owned_ammo_variants(&esm, wid).len() >= 2)
+                    .unwrap_or(false);
+                if can_swap_ammo && !rpg.weapon_holstered {
+                    cycle_ammo_pressed = true;
+                } else {
+                    objective_hint_pressed = true;
+                }
+            }
+
+            // Live Special Ammo Swap (D-Pad Down / Keyboard 2)
+            if cycle_ammo_pressed {
+                if let Some(swap) = rpg.cycle_weapon_ammo(&esm) {
+                    reload_timer = 0.45;
+                    if let Some(sfx) = reload_wav.as_deref() {
+                        audio.play_vfs_wav(&vfs, sfx, 0.68);
+                    }
+                    let amod = ammo_modifiers_summary(&swap.modifiers, lang.is_zh());
+                    let lbl = if !swap.short_name.is_empty() {
+                        &swap.short_name
+                    } else {
+                        &swap.full_name
+                    };
+                    let msg = if amod.is_empty() {
+                        if lang.is_zh() {
+                            format!("切换弹种: {lbl} ({}/{})", swap.loaded_in_clip, swap.reserve)
+                        } else {
+                            format!("Ammo: {lbl} ({}/{})", swap.loaded_in_clip, swap.reserve)
+                        }
+                    } else if lang.is_zh() {
+                        format!("切换弹种: {lbl} ({amod})")
+                    } else {
+                        format!("Ammo: {lbl} ({amod})")
+                    };
+                    corner_notifs.push((msg.clone(), now + 3.0));
+                    toast_msg = Some((msg, now + 2.4));
+                } else {
+                    toast_msg = Some((
+                        lang.pick(
+                            "No alternate ammo types in inventory",
+                            "背包中没有可切换的其他弹种",
+                        )
+                        .into(),
+                        now + 1.6,
+                    ));
                 }
             }
 
@@ -13342,19 +14094,23 @@ fn main() {
                         args.compact_tex,
                     );
                 }
-                let (base_dmg, cooldown, max_range, is_melee, is_explosive) = rpg
+                let (base_dmg, cooldown, max_range, is_melee, is_explosive, proj_speed_mult) = rpg
                     .equipped_weapon
-                    .and_then(|wid| esm.weapons.get(&wid))
-                    .map(|w| {
-                        (
-                            w.base_damage.max(8) as f32,
-                            w.fire_cooldown_secs(),
+                    .and_then(|wid| {
+                        let w = esm.weapons.get(&wid)?;
+                        let eff = compute_effective_weapon_stats(&esm, &rpg, wid);
+                        Some((
+                            eff.map(|e| e.base_damage.max(8.0))
+                                .unwrap_or(w.base_damage.max(8) as f32),
+                            eff.map(|e| e.fire_cooldown_secs)
+                                .unwrap_or_else(|| w.fire_cooldown_secs()),
                             if w.is_melee() { 140.0 } else { 3600.0 },
                             w.is_melee(),
                             w.is_explosive(),
-                        )
+                            eff.map(|e| e.projectile_speed_mult).unwrap_or(1.0),
+                        ))
                     })
-                    .unwrap_or((10.0, 0.45, 130.0, true, false));
+                    .unwrap_or((10.0, 0.45, 130.0, true, false, 1.0));
 
                 if rpg.consume_equipped_shot(&esm) {
                     fire_cooldown = cooldown * rpg.fire_cooldown_multiplier(is_melee);
@@ -13410,7 +14166,8 @@ fn main() {
                             &scene.collider,
                         );
                         let sneak_crit = stealth_now == StealthState::Hidden;
-                        let shot_noise = if is_melee { 22.0 } else { 82.0 };
+                        let shot_noise =
+                            weapon_fire_noise_level(&esm, &rpg, rpg.equipped_weapon, is_melee);
                         rpg.push_noise_event(player.foot_pos, PLAYER_REF_ID, shot_noise, 3.0);
                         let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
                         let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
@@ -13427,7 +14184,7 @@ fn main() {
                             } else {
                                 cam.forward()
                             };
-                            active_projectiles.push(spawn_projectile_from_esm(
+                            let mut spawned_proj = spawn_projectile_from_esm(
                                 &esm,
                                 proj_rec,
                                 Some(wid),
@@ -13437,7 +14194,9 @@ fn main() {
                                 sneak_crit,
                                 true,
                                 None,
-                            ));
+                            );
+                            spawned_proj.vel = spawned_proj.vel.scale(proj_speed_mult);
+                            active_projectiles.push(spawned_proj);
                         } else {
                         let aim_dir = if rpg.has_crippled_arm() && !is_melee {
                             let sw = (now as f32 * 5.3).sin() * 0.022;
@@ -14540,8 +15299,41 @@ fn main() {
                 StealthMovementKind::Run
             };
 
-            // Route A Phase 3: Step timed ActiveEffects & Dynamic WeatherEngine (`WTHR`/`CLMT`)
+            // Route A Phase 3 + Stage 2: Step timed ActiveEffects, Hardcore Survival Needs,
+            // Faction Disguise detection & Dynamic WeatherEngine (`WTHR`/`CLMT`)
             rpg.step_active_effects(dt, &esm);
+            if rpg.is_hardcore {
+                let game_hours_dt = dt * (rpg.time_scale.max(0.1) * 30.0 / 3600.0);
+                let hc_ev = advance_hardcore_needs(&esm, &mut rpg, game_hours_dt, false, false);
+                let hc_notes = if lang.is_zh() {
+                    &hc_ev.notifications_zh
+                } else {
+                    &hc_ev.notifications_en
+                };
+                for hn in hc_notes {
+                    corner_notifs.push((hn.clone(), now + 4.2));
+                }
+            }
+            if let Some(ev) = rpg.take_disguise_event() {
+                let dmsg = ev.toast(lang.is_zh());
+                corner_notifs.push((dmsg.clone(), now + 4.2));
+                toast_msg = Some((dmsg, now + 3.0));
+            }
+            if rpg.active_disguise_faction_id.is_some() {
+                sync_scene_disguise_reactions(&esm, &mut rpg, scene, runtimes);
+                if let Some(blown) = step_faction_disguise_detection(
+                    &esm,
+                    &mut rpg,
+                    player.foot_pos,
+                    player.eye_pos(),
+                    scene,
+                    runtimes,
+                ) {
+                    let bmsg = blown.toast(lang.is_zh());
+                    corner_notifs.push((bmsg.clone(), now + 4.8));
+                    toast_msg = Some((bmsg, now + 3.6));
+                }
+            }
             weather_engine.sync_from_rpg(rpg.forced_weather_id);
             weather_engine.step(dt);
 
@@ -15073,6 +15865,34 @@ fn main() {
                 }
             }
             for (ai_idx, fid, name) in ai_events.npc_kills {
+                if rpg.companions.is_companion(fid) {
+                    let knocked_out = rpg.companions.apply_damage(fid, 9999.0, rpg.is_hardcore);
+                    if knocked_out {
+                        if let Some(rt) = runtimes.get_mut(ai_idx) {
+                            rt.hp = 1.0;
+                            rt.state = ActorAiState::Idle;
+                            rt.hostile = false;
+                            rt.following_player = false;
+                        }
+                        let msg = if lang.is_zh() {
+                            format!("{name} 陷入昏迷！")
+                        } else {
+                            format!("{name} is unconscious!")
+                        };
+                        corner_notifs.push((msg.clone(), now + 3.6));
+                        toast_msg = Some((msg, now + 3.0));
+                        continue;
+                    } else {
+                        rpg.companions.dismiss(fid);
+                        let msg = if lang.is_zh() {
+                            format!("{name} 已阵亡！（硬核模式）")
+                        } else {
+                            format!("{name} has died! (Hardcore)")
+                        };
+                        corner_notifs.push((msg.clone(), now + 4.5));
+                        toast_msg = Some((msg, now + 3.6));
+                    }
+                }
                 rpg.dead_actors.insert(fid);
                 if let Some(act) = scene.actors.get(ai_idx) {
                     let dir_d = director.on_death(
