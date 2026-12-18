@@ -1,6 +1,7 @@
-//! Zero-dependency JSON manifest (`<output>/.openbryo/pack.json`) for packed handheld datasets.
+//! JSON manifest (`<output>/.openbryo/pack.json`) for packed handheld datasets, backed by
+//! [`game_kit_pack::json`] (`serde_json`).
 
-use std::collections::HashMap;
+use game_kit_pack::json::{self, Value};
 use std::fs;
 use std::path::Path;
 
@@ -143,31 +144,35 @@ impl PackManifest {
     }
 
     pub fn from_json(text: &str) -> Result<Self> {
-        let mut p = JsonParser::new(text);
-        let root = p
-            .parse_value()
+        let root = json::parse_str(text)
             .map_err(|e| FormatError::InvalidData(format!("pack.json parse error: {e}")))?;
-        let JsonVal::Object(map) = root else {
+        let Value::Object(map) = root else {
             return Err(FormatError::InvalidData(
                 "pack.json root must be an object".into(),
             ));
         };
 
-        let get_str = |k: &str, def: &str| match map.get(k) {
-            Some(JsonVal::Str(s)) => s.clone(),
-            _ => def.to_string(),
+        let get_str = |k: &str, def: &str| {
+            map.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| def.to_string())
         };
-        let get_u64 = |k: &str, def: u64| match map.get(k) {
-            Some(JsonVal::Num(n)) if *n >= 0.0 => *n as u64,
-            _ => def,
+        let get_u64 = |k: &str, def: u64| {
+            map.get(k)
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u64)))
+                .unwrap_or(def)
         };
-        let get_i32 = |k: &str, def: i32| match map.get(k) {
-            Some(JsonVal::Num(n)) => *n as i32,
-            _ => def,
+        let get_i32 = |k: &str, def: i32| {
+            map.get(k)
+                .and_then(|v| v.as_i64().map(|n| n as i32).or_else(|| v.as_f64().map(|n| n as i32)))
+                .unwrap_or(def)
         };
-        let get_f32 = |k: &str, def: f32| match map.get(k) {
-            Some(JsonVal::Num(n)) => *n as f32,
-            _ => def,
+        let get_f32 = |k: &str, def: f32| {
+            map.get(k)
+                .and_then(Value::as_f64)
+                .map(|n| n as f32)
+                .unwrap_or(def)
         };
 
         let version = get_u64("version", 0) as u32;
@@ -178,25 +183,31 @@ impl PackManifest {
         }
 
         let mut cells = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("cells") {
+        if let Some(Value::Array(arr)) = map.get("cells") {
             for item in arr {
-                if let JsonVal::Object(cm) = item {
-                    let c_str = |k: &str| match cm.get(k) {
-                        Some(JsonVal::Str(s)) => s.clone(),
-                        _ => String::new(),
+                if let Value::Object(cm) = item {
+                    let c_str = |k: &str| {
+                        cm.get(k)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_default()
                     };
-                    let c_u64 = |k: &str| match cm.get(k) {
-                        Some(JsonVal::Num(n)) if *n >= 0.0 => *n as u64,
-                        _ => 0,
+                    let c_u64 = |k: &str| {
+                        cm.get(k)
+                            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u64)))
+                            .unwrap_or(0)
                     };
-                    let c_i32 = |k: &str, def: i32| match cm.get(k) {
-                        Some(JsonVal::Num(n)) => *n as i32,
-                        _ => def,
+                    let c_i32 = |k: &str, def: i32| {
+                        cm.get(k)
+                            .and_then(|v| v.as_i64().map(|n| n as i32).or_else(|| v.as_f64().map(|n| n as i32)))
+                            .unwrap_or(def)
                     };
-                    let c_bool = |k: &str| matches!(cm.get(k), Some(JsonVal::Bool(true)));
+                    let c_bool = |k: &str| matches!(cm.get(k), Some(Value::Bool(true)));
                     let grid = match cm.get("grid") {
-                        Some(JsonVal::Array(g)) if g.len() >= 2 => {
-                            if let (Some(gx), Some(gy)) = (g[0].as_f64(), g[1].as_f64()) {
+                        Some(Value::Array(g)) if g.len() >= 2 => {
+                            if let (Some(gx), Some(gy)) = (g[0].as_i64(), g[1].as_i64()) {
+                                Some((gx as i32, gy as i32))
+                            } else if let (Some(gx), Some(gy)) = (g[0].as_f64(), g[1].as_f64()) {
                                 Some((gx as i32, gy as i32))
                             } else {
                                 None
@@ -223,9 +234,9 @@ impl PackManifest {
         }
 
         let mut worlds: Vec<String> = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("worlds") {
+        if let Some(Value::Array(arr)) = map.get("worlds") {
             for item in arr {
-                if let JsonVal::Str(s) = item {
+                if let Value::String(s) = item {
                     let t = s.trim();
                     if !t.is_empty() && !worlds.iter().any(|w| w.eq_ignore_ascii_case(t)) {
                         worlds.push(t.to_string());
@@ -293,211 +304,7 @@ impl PackManifest {
     }
 }
 
+#[inline]
 fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Array(Vec<JsonVal>),
-    Object(HashMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> std::result::Result<JsonVal, String> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
-            Some(b't') => self.expect(b"true").map(|_| JsonVal::Bool(true)),
-            Some(b'f') => self.expect(b"false").map(|_| JsonVal::Bool(false)),
-            Some(b'n') => self.expect(b"null").map(|_| JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            other => Err(format!("unexpected token {:?} at {}", other, self.pos)),
-        }
-    }
-
-    fn expect(&mut self, lit: &[u8]) -> std::result::Result<(), String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("expected literal at {}", self.pos))
-        }
-    }
-
-    fn parse_string(&mut self) -> std::result::Result<String, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(format!("expected '\"' at {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("truncated escape".into());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' if self.pos + 4 <= self.bytes.len() => {
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .unwrap_or("003f");
-                            self.pos += 4;
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    out.push(ch);
-                                }
-                            }
-                        }
-                        other => out.push(other as char),
-                    }
-                }
-                _ => {
-                    // Scan the entire contiguous unescaped span in O(len) instead of
-                    // re-validating `&self.bytes[start..]` on every single byte (O(N^2)).
-                    // `"` (0x22) and `\` (0x5c) never appear inside multi-byte UTF-8 sequences.
-                    let start = self.pos - 1;
-                    while self.pos < self.bytes.len()
-                        && self.bytes[self.pos] != b'"'
-                        && self.bytes[self.pos] != b'\\'
-                    {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| "invalid UTF-8".to_string())?;
-                    out.push_str(s);
-                }
-            }
-        }
-        Err("unterminated string".into())
-    }
-
-    fn parse_number(&mut self) -> std::result::Result<JsonVal, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number".to_string())?;
-        let n = s.parse::<f64>().map_err(|_| format!("bad number '{s}'"))?;
-        Ok(JsonVal::Num(n))
-    }
-
-    fn parse_array(&mut self) -> std::result::Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1;
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array(items));
-                }
-                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> std::result::Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1;
-        let mut map = HashMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(map));
-        }
-        loop {
-            let key = self.parse_string()?;
-            if self.peek() != Some(b':') {
-                return Err(format!("expected ':' at {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
-            }
-        }
-    }
+    json::serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }

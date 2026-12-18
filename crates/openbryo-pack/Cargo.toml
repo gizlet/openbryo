@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 flate2.workspace = true
-game-kit-pack.workspace = true
+game-kit-pack = { workspace = true, features = ["gzla", "json"] }
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
 

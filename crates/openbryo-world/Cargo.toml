@@ -6,4 +6,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+game-kit-pack = { workspace = true, features = ["json"] }
 openbryo-formats.workspace = true

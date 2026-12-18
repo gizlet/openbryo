@@ -1,10 +1,12 @@
-//! Pure-Rust zero-dependency JSON Save/Load persistence for `RpgState` + world pose.
+//! Pure-Rust JSON Save/Load persistence for `RpgState` + world pose, backed by
+//! [`game_kit_pack::json`] (`serde_json`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use game_kit_pack::json::{self, Value};
 use openbryo_formats::esm::EsmIndex;
 
 use crate::companion::{CompanionManager, CompanionState};
@@ -1447,57 +1449,59 @@ impl SaveData {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut p = JsonParser::new(text);
-        let root = p.parse_value()?;
-        let JsonVal::Object(map) = root else {
+        let root = json::parse_str(text).map_err(|e| e.to_string())?;
+        let Value::Object(map) = root else {
             return Err("save root must be a JSON object".into());
         };
 
         let get_str = |k: &str, default: &str| -> String {
-            match map.get(k) {
-                Some(JsonVal::Str(s)) => s.clone(),
-                _ => default.to_string(),
-            }
+            map.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| default.to_string())
         };
         let get_f64 = |k: &str, default: f64| -> f64 {
-            match map.get(k) {
-                Some(JsonVal::Num(n)) if n.is_finite() => *n,
-                _ => default,
-            }
+            map.get(k)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .unwrap_or(default)
         };
         let get_f32 = |k: &str, default: f32| -> f32 {
-            match map.get(k) {
-                Some(JsonVal::Num(n)) => *n as f32,
-                _ => default,
-            }
+            map.get(k)
+                .and_then(Value::as_f64)
+                .map(|n| n as f32)
+                .unwrap_or(default)
         };
         let get_u32 = |k: &str, default: u32| -> u32 {
-            match map.get(k) {
-                Some(JsonVal::Num(n)) if *n >= 0.0 => *n as u32,
-                _ => default,
-            }
+            map.get(k)
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n as u32)
+                        .or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u32))
+                })
+                .unwrap_or(default)
         };
         let get_u64 = |k: &str, default: u64| -> u64 {
-            match map.get(k) {
-                Some(JsonVal::Num(n)) if *n >= 0.0 => *n as u64,
-                _ => default,
-            }
+            map.get(k)
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u64))
+                })
+                .unwrap_or(default)
         };
         let get_bool = |k: &str, default: bool| -> bool {
-            match map.get(k) {
-                Some(JsonVal::Bool(b)) => *b,
-                _ => default,
-            }
+            map.get(k).and_then(Value::as_bool).unwrap_or(default)
         };
         let get_opt_u32 = |k: &str| -> Option<u32> {
-            match map.get(k) {
-                Some(JsonVal::Num(n)) if *n >= 0.0 => Some(*n as u32),
-                _ => None,
-            }
+            map.get(k).and_then(|v| {
+                v.as_u64()
+                    .map(|n| n as u32)
+                    .or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u32))
+            })
         };
 
         let pos = match map.get("pos") {
-            Some(JsonVal::Array(a)) if a.len() >= 3 => [
+            Some(Value::Array(a)) if a.len() >= 3 => [
                 a[0].as_f64().unwrap_or(0.0) as f32,
                 a[1].as_f64().unwrap_or(0.0) as f32,
                 a[2].as_f64().unwrap_or(0.0) as f32,
@@ -1506,18 +1510,18 @@ impl SaveData {
         };
 
         let mut special = [5u8; 7];
-        if let Some(JsonVal::Array(a)) = map.get("special") {
+        if let Some(Value::Array(a)) = map.get("special") {
             for (i, slot) in special.iter_mut().enumerate() {
-                if let Some(v) = a.get(i).and_then(JsonVal::as_f64) {
+                if let Some(v) = a.get(i).and_then(Value::as_f64) {
                     *slot = v.clamp(1.0, 10.0) as u8;
                 }
             }
         }
 
         let mut tag_skills = [false; 13];
-        if let Some(JsonVal::Array(a)) = map.get("tag_skills") {
+        if let Some(Value::Array(a)) = map.get("tag_skills") {
             for (i, slot) in tag_skills.iter_mut().enumerate() {
-                if let Some(b) = a.get(i).and_then(JsonVal::as_bool) {
+                if let Some(b) = a.get(i).and_then(Value::as_bool) {
                     *slot = b;
                 }
             }
@@ -1529,16 +1533,16 @@ impl SaveData {
         }
 
         let mut skill_points_spent = [0u8; 13];
-        if let Some(JsonVal::Array(a)) = map.get("skill_points_spent") {
+        if let Some(Value::Array(a)) = map.get("skill_points_spent") {
             for (i, slot) in skill_points_spent.iter_mut().enumerate() {
-                if let Some(v) = a.get(i).and_then(JsonVal::as_f64) {
+                if let Some(v) = a.get(i).and_then(Value::as_f64) {
                     *slot = v.clamp(0.0, 100.0) as u8;
                 }
             }
         }
 
         let mut traits = Vec::new();
-        if let Some(JsonVal::Array(a)) = map.get("traits") {
+        if let Some(Value::Array(a)) = map.get("traits") {
             for item in a {
                 if let Some(v) = item.as_f64() {
                     traits.push(v.clamp(0.0, 255.0) as u8);
@@ -1547,7 +1551,7 @@ impl SaveData {
         }
 
         let mut perks = Vec::new();
-        if let Some(JsonVal::Array(a)) = map.get("perks") {
+        if let Some(Value::Array(a)) = map.get("perks") {
             for item in a {
                 if let Some(v) = item.as_f64() {
                     perks.push(v.clamp(0.0, 255.0) as u8);
@@ -1557,9 +1561,9 @@ impl SaveData {
 
         let parse_pairs = |k: &str| -> Vec<(u32, u32)> {
             let mut out = Vec::new();
-            if let Some(JsonVal::Array(arr)) = map.get(k) {
+            if let Some(Value::Array(arr)) = map.get(k) {
                 for item in arr {
-                    if let JsonVal::Array(pair) = item {
+                    if let Value::Array(pair) = item {
                         if pair.len() >= 2 {
                             if let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64()) {
                                 out.push((a as u32, b as u32));
@@ -1573,7 +1577,7 @@ impl SaveData {
 
         let parse_u32s = |k: &str| -> Vec<u32> {
             let mut out = Vec::new();
-            if let Some(JsonVal::Array(arr)) = map.get(k) {
+            if let Some(Value::Array(arr)) = map.get(k) {
                 for item in arr {
                     if let Some(v) = item.as_f64() {
                         out.push(v as u32);
@@ -1585,16 +1589,16 @@ impl SaveData {
 
         let parse_nested_pairs = |k: &str| -> Vec<(u32, Vec<(u32, u32)>)> {
             let mut out = Vec::new();
-            if let Some(JsonVal::Array(arr)) = map.get(k) {
+            if let Some(Value::Array(arr)) = map.get(k) {
                 for entry in arr {
-                    if let JsonVal::Array(pair) = entry {
+                    if let Value::Array(pair) = entry {
                         if pair.len() >= 2 {
-                            if let (Some(id), JsonVal::Array(items)) =
+                            if let (Some(id), Value::Array(items)) =
                                 (pair[0].as_f64(), &pair[1])
                             {
                                 let mut sub = Vec::new();
                                 for it in items {
-                                    if let JsonVal::Array(p2) = it {
+                                    if let Value::Array(p2) = it {
                                         if p2.len() >= 2 {
                                             if let (Some(a), Some(b)) =
                                                 (p2[0].as_f64(), p2[1].as_f64())
@@ -1614,9 +1618,9 @@ impl SaveData {
         };
 
         let mut quests = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("quests") {
+        if let Some(Value::Array(arr)) = map.get("quests") {
             for entry in arr {
-                if let JsonVal::Array(q) = entry {
+                if let Value::Array(q) = entry {
                     if q.len() >= 6 {
                         let qid = q[0].as_f64().unwrap_or(0.0) as u32;
                         let edid = q[1].as_str().unwrap_or("").to_string();
@@ -1631,9 +1635,9 @@ impl SaveData {
         }
 
         let mut globals = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("globals") {
+        if let Some(Value::Array(arr)) = map.get("globals") {
             for entry in arr {
-                if let JsonVal::Array(p) = entry {
+                if let Value::Array(p) = entry {
                     if p.len() >= 2 {
                         if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
                             globals.push((k as u32, v as f32));
@@ -1643,9 +1647,9 @@ impl SaveData {
             }
         }
         let mut script_locals = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("script_locals") {
+        if let Some(Value::Array(arr)) = map.get("script_locals") {
             for entry in arr {
-                if let JsonVal::Array(t) = entry {
+                if let Value::Array(t) = entry {
                     if t.len() >= 3 {
                         if let (Some(o), Some(idx), Some(v)) =
                             (t[0].as_f64(), t[1].as_f64(), t[2].as_f64())
@@ -1658,9 +1662,9 @@ impl SaveData {
         }
 
         let mut reputations = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("reputations") {
+        if let Some(Value::Array(arr)) = map.get("reputations") {
             for entry in arr {
-                if let JsonVal::Array(t) = entry {
+                if let Value::Array(t) = entry {
                     if t.len() >= 3 {
                         if let (Some(rid), Some(fame), Some(infamy)) =
                             (t[0].as_f64(), t[1].as_f64(), t[2].as_f64())
@@ -1689,7 +1693,7 @@ impl SaveData {
         let has_pipboy_val = get_bool("has_pipboy", true);
         let char_created_val = get_bool("char_created", false);
         let mut discovered_locations = Vec::new();
-        if let Some(JsonVal::Array(arr)) = map.get("discovered_locations") {
+        if let Some(Value::Array(arr)) = map.get("discovered_locations") {
             for item in arr {
                 if let Some(s) = item.as_str() {
                     if !s.is_empty() {
@@ -1700,9 +1704,9 @@ impl SaveData {
         }
         let parse_i16_pairs = |k: &str| -> Vec<(u32, i16)> {
             let mut out = Vec::new();
-            if let Some(JsonVal::Array(arr)) = map.get(k) {
+            if let Some(Value::Array(arr)) = map.get(k) {
                 for item in arr {
-                    if let JsonVal::Array(pair) = item {
+                    if let Value::Array(pair) = item {
                         if pair.len() >= 2 {
                             if let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64()) {
                                 out.push((a as u32, b as i16));
@@ -1715,9 +1719,9 @@ impl SaveData {
         };
         let parse_i32_pairs = |k: &str| -> Vec<(u32, i32)> {
             let mut out = Vec::new();
-            if let Some(JsonVal::Array(arr)) = map.get(k) {
+            if let Some(Value::Array(arr)) = map.get(k) {
                 for item in arr {
-                    if let JsonVal::Array(pair) = item {
+                    if let Value::Array(pair) = item {
                         if pair.len() >= 2 {
                             if let (Some(a), Some(b)) = (pair[0].as_f64(), pair[1].as_f64()) {
                                 out.push((a as u32, b as i32));
@@ -1818,12 +1822,12 @@ impl SaveData {
             pc_can_use_power_armor: get_bool("pc_can_use_power_armor", false),
             world_actors: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("world_actors") {
+                if let Some(Value::Array(arr)) = map.get("world_actors") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 13 {
                                 let p3 = match &row[7] {
-                                    JsonVal::Array(a) if a.len() >= 3 => [
+                                    Value::Array(a) if a.len() >= 3 => [
                                         a[0].as_f64().unwrap_or(0.0) as f32,
                                         a[1].as_f64().unwrap_or(0.0) as f32,
                                         a[2].as_f64().unwrap_or(0.0) as f32,
@@ -1856,7 +1860,7 @@ impl SaveData {
             rads: get_f32("rads", 0.0).clamp(0.0, 1000.0),
             forced_weather_id: get_opt_u32("forced_weather_id"),
             limb_conditions: match map.get("limb_conditions") {
-                Some(JsonVal::Array(a)) if a.len() >= 6 => [
+                Some(Value::Array(a)) if a.len() >= 6 => [
                     a[0].as_f64().unwrap_or(100.0) as f32,
                     a[1].as_f64().unwrap_or(100.0) as f32,
                     a[2].as_f64().unwrap_or(100.0) as f32,
@@ -1868,9 +1872,9 @@ impl SaveData {
             },
             esm_perks: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("esm_perks") {
+                if let Some(Value::Array(arr)) = map.get("esm_perks") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(pid), Some(r)) = (p[0].as_f64(), p[1].as_f64()) {
                                     out.push((pid as u32, r.clamp(0.0, 255.0) as u8));
@@ -1883,9 +1887,9 @@ impl SaveData {
             },
             item_conditions: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("item_conditions") {
+                if let Some(Value::Array(arr)) = map.get("item_conditions") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(fid), Some(c)) = (p[0].as_f64(), p[1].as_f64()) {
                                     out.push((fid as u32, (c as f32).clamp(0.0, 100.0)));
@@ -1898,9 +1902,9 @@ impl SaveData {
             },
             active_effects: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("active_effects") {
+                if let Some(Value::Array(arr)) = map.get("active_effects") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 10 {
                                 out.push(ActiveEffect {
                                     source_form_id: row[0].as_f64().unwrap_or(0.0) as u32,
@@ -1924,12 +1928,12 @@ impl SaveData {
             discovered_map_markers: parse_u32s("discovered_map_markers"),
             companions: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("companions") {
+                if let Some(Value::Array(arr)) = map.get("companions") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 20 {
                                 let home_pos = match &row[8] {
-                                    JsonVal::Array(a) if a.len() >= 3 => [
+                                    Value::Array(a) if a.len() >= 3 => [
                                         a[0].as_f64().unwrap_or(0.0) as f32,
                                         a[1].as_f64().unwrap_or(0.0) as f32,
                                         a[2].as_f64().unwrap_or(0.0) as f32,
@@ -1937,7 +1941,7 @@ impl SaveData {
                                     _ => [0.0; 3],
                                 };
                                 let limb_conditions = match &row[17] {
-                                    JsonVal::Array(a) if a.len() >= 6 => [
+                                    Value::Array(a) if a.len() >= 6 => [
                                         a[0].as_f64().unwrap_or(100.0) as f32,
                                         a[1].as_f64().unwrap_or(100.0) as f32,
                                         a[2].as_f64().unwrap_or(100.0) as f32,
@@ -1948,9 +1952,9 @@ impl SaveData {
                                     _ => [100.0; 6],
                                 };
                                 let mut inv = Vec::new();
-                                if let JsonVal::Array(inv_arr) = &row[19] {
+                                if let Value::Array(inv_arr) = &row[19] {
                                     for item in inv_arr {
-                                        if let JsonVal::Array(it) = item {
+                                        if let Value::Array(it) = item {
                                             if it.len() >= 2 {
                                                 inv.push(InventoryItem {
                                                     form_id: it[0].as_f64().unwrap_or(0.0) as u32,
@@ -2004,9 +2008,9 @@ impl SaveData {
             },
             ref_ownership_overrides: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("ref_ownership_overrides") {
+                if let Some(Value::Array(arr)) = map.get("ref_ownership_overrides") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let Some(k) = p[0].as_f64() {
                                     let v = p[1].as_f64().map(|n| n as u32);
@@ -2020,9 +2024,9 @@ impl SaveData {
             },
             cell_ownership_overrides: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("cell_ownership_overrides") {
+                if let Some(Value::Array(arr)) = map.get("cell_ownership_overrides") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let Some(k) = p[0].as_f64() {
                                     let v = p[1].as_f64().map(|n| n as u32);
@@ -2036,9 +2040,9 @@ impl SaveData {
             },
             cell_public_overrides: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("cell_public_overrides") {
+                if let Some(Value::Array(arr)) = map.get("cell_public_overrides") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(k), Some(b)) = (p[0].as_f64(), p[1].as_bool()) {
                                     out.push((k as u32, b));
@@ -2051,9 +2055,9 @@ impl SaveData {
             },
             ref_scales: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("ref_scales") {
+                if let Some(Value::Array(arr)) = map.get("ref_scales") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
                                     out.push((k as u32, (v as f32).clamp(0.1, 10.0)));
@@ -2066,9 +2070,9 @@ impl SaveData {
             },
             ref_angles: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("ref_angles") {
+                if let Some(Value::Array(arr)) = map.get("ref_angles") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 4 {
                                 if let (Some(k), Some(ax), Some(ay), Some(az)) = (
                                     p[0].as_f64(),
@@ -2086,9 +2090,9 @@ impl SaveData {
             },
             ash_piles: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("ash_piles") {
+                if let Some(Value::Array(arr)) = map.get("ash_piles") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
                                     out.push((k as u32, (v as u8).clamp(1, 2)));
@@ -2103,9 +2107,9 @@ impl SaveData {
             actor_combat_styles: parse_pairs("actor_combat_styles"),
             actor_alphas: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("actor_alphas") {
+                if let Some(Value::Array(arr)) = map.get("actor_alphas") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(k), Some(v)) = (p[0].as_f64(), p[1].as_f64()) {
                                     out.push((k as u32, (v as f32).clamp(0.0, 1.0)));
@@ -2118,9 +2122,9 @@ impl SaveData {
             },
             actor_full_names: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("actor_full_names") {
+                if let Some(Value::Array(arr)) = map.get("actor_full_names") {
                     for entry in arr {
-                        if let JsonVal::Array(p) = entry {
+                        if let Value::Array(p) = entry {
                             if p.len() >= 2 {
                                 if let (Some(k), Some(s)) = (p[0].as_f64(), p[1].as_str()) {
                                     out.push((k as u32, s.to_string()));
@@ -2136,11 +2140,11 @@ impl SaveData {
             stolen_items_count: get_u32("stolen_items_count", 0),
             installed_weapon_mods: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("installed_weapon_mods") {
+                if let Some(Value::Array(arr)) = map.get("installed_weapon_mods") {
                     for entry in arr {
-                        if let JsonVal::Array(pair) = entry {
+                        if let Value::Array(pair) = entry {
                             if pair.len() >= 2 {
-                                if let (Some(wid), JsonVal::Array(mlist)) =
+                                if let (Some(wid), Value::Array(mlist)) =
                                     (pair[0].as_f64(), &pair[1])
                                 {
                                     let mods: Vec<u32> = mlist
@@ -2169,9 +2173,9 @@ impl SaveData {
             caravan_deck_ids: parse_u32s("caravan_deck_ids"),
             casino_standings: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("casino_standings") {
+                if let Some(Value::Array(arr)) = map.get("casino_standings") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 5 {
                                 if let (Some(cid), Some(chips), Some(net), Some(tier)) = (
                                     row[0].as_f64(),
@@ -2179,7 +2183,7 @@ impl SaveData {
                                     row[2].as_f64(),
                                     row[3].as_f64(),
                                 ) {
-                                    let banned = matches!(row[4], JsonVal::Bool(true));
+                                    let banned = matches!(row[4], Value::Bool(true));
                                     out.push((
                                         cid as u32,
                                         chips as u32,
@@ -2198,9 +2202,9 @@ impl SaveData {
                 .max(0.0),
             cell_last_visited_hours: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("cell_last_visited_hours") {
+                if let Some(Value::Array(arr)) = map.get("cell_last_visited_hours") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 2 {
                                 if let (Some(cid), Some(h)) = (row[0].as_f64(), row[1].as_f64()) {
                                     out.push((cid as u32, h.max(0.0)));
@@ -2213,9 +2217,9 @@ impl SaveData {
             },
             cell_cleared_hours: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("cell_cleared_hours") {
+                if let Some(Value::Array(arr)) = map.get("cell_cleared_hours") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 2 {
                                 if let (Some(cid), Some(h)) = (row[0].as_f64(), row[1].as_f64()) {
                                     out.push((cid as u32, h.max(0.0)));
@@ -2228,9 +2232,9 @@ impl SaveData {
             },
             looted_containers: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("looted_containers") {
+                if let Some(Value::Array(arr)) = map.get("looted_containers") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 4 {
                                 if let (Some(rid), Some(cid), Some(bid), Some(h)) = (
                                     row[0].as_f64(),
@@ -2248,9 +2252,9 @@ impl SaveData {
             },
             dead_respawnable_actors: {
                 let mut out = Vec::new();
-                if let Some(JsonVal::Array(arr)) = map.get("dead_respawnable_actors") {
+                if let Some(Value::Array(arr)) = map.get("dead_respawnable_actors") {
                     for entry in arr {
-                        if let JsonVal::Array(row) = entry {
+                        if let Value::Array(row) = entry {
                             if row.len() >= 5 {
                                 if let (Some(rid), Some(cid), Some(bid), Some(h)) = (
                                     row[0].as_f64(),
@@ -2258,7 +2262,7 @@ impl SaveData {
                                     row[2].as_f64(),
                                     row[4].as_f64(),
                                 ) {
-                                    let is_c = matches!(row[3], JsonVal::Bool(true));
+                                    let is_c = matches!(row[3], Value::Bool(true));
                                     out.push((rid as u32, cid as u32, bid as u32, is_c, h.max(0.0)));
                                 }
                             }
@@ -2710,26 +2714,25 @@ impl UserSettings {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut p = JsonParser::new(text);
-        let root = p.parse_value()?;
-        let JsonVal::Object(map) = root else {
+        let root = json::parse_str(text).map_err(|e| e.to_string())?;
+        let Value::Object(map) = root else {
             return Err("settings root must be a JSON object".into());
         };
         let mut s = Self::default();
-        if let Some(JsonVal::Str(v)) = map.get("lang") {
-            s.lang = v.clone();
+        if let Some(v) = map.get("lang").and_then(Value::as_str) {
+            s.lang = v.to_string();
         }
-        if let Some(JsonVal::Num(n)) = map.get("master_volume") {
+        if let Some(n) = map.get("master_volume").and_then(Value::as_f64) {
             s.master_volume = n.clamp(0.0, 100.0).round() as u8;
         }
-        if let Some(JsonVal::Num(n)) = map.get("music_volume") {
+        if let Some(n) = map.get("music_volume").and_then(Value::as_f64) {
             s.music_volume = n.clamp(0.0, 100.0).round() as u8;
         }
-        if let Some(JsonVal::Num(n)) = map.get("look_sensitivity") {
-            s.look_sensitivity = *n as f32;
+        if let Some(n) = map.get("look_sensitivity").and_then(Value::as_f64) {
+            s.look_sensitivity = n as f32;
         }
-        if let Some(JsonVal::Num(n)) = map.get("render_scale") {
-            s.render_scale = *n as f32;
+        if let Some(n) = map.get("render_scale").and_then(Value::as_f64) {
+            s.render_scale = n as f32;
         }
         s.clamp_in_place();
         Ok(s)
@@ -2815,215 +2818,6 @@ fn write_nested_pair_list(out: &mut String, key: &str, vals: &[(u32, Vec<(u32, u
         out.push_str("]]");
     }
     out.push(']');
-}
-
-#[derive(Debug)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Array(Vec<JsonVal>),
-    Object(HashMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, String> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
-            Some(b't') => self.expect_literal(b"true").map(|_| JsonVal::Bool(true)),
-            Some(b'f') => self.expect_literal(b"false").map(|_| JsonVal::Bool(false)),
-            Some(b'n') => self.expect_literal(b"null").map(|_| JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            other => Err(format!(
-                "unexpected JSON token {:?} at byte {}",
-                other.map(|c| c as char),
-                self.pos
-            )),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("expected literal at byte {}", self.pos))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(format!("expected '\"' at byte {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("truncated JSON string escape".into());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' if self.pos + 4 <= self.bytes.len() => {
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .unwrap_or("003f");
-                            self.pos += 4;
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    out.push(ch);
-                                }
-                            }
-                        }
-                        other => out.push(other as char),
-                    }
-                }
-                _ => {
-                    // Scan the entire contiguous unescaped span in O(len) instead of
-                    // re-validating `&self.bytes[start..]` on every single byte (O(N^2)).
-                    let start = self.pos - 1;
-                    while self.pos < self.bytes.len()
-                        && self.bytes[self.pos] != b'"'
-                        && self.bytes[self.pos] != b'\\'
-                    {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    out.push_str(s);
-                }
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number UTF-8".to_string())?;
-        let n = s
-            .parse::<f64>()
-            .map_err(|_| format!("invalid JSON number '{s}'"))?;
-        Ok(JsonVal::Num(n))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array(items));
-                }
-                _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '{'
-        let mut map = HashMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(map));
-        }
-        loop {
-            let key = self.parse_string()?;
-            if self.peek() != Some(b':') {
-                return Err(format!("expected ':' at byte {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
