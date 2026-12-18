@@ -39,6 +39,266 @@ pub const DEFAULT_PACK_CELLS: &[&str] = &[
     "GoodspringsSource",
 ];
 
+/// Southern Mojave Main Quest Highway interior cells (`--preset mojave-route`):
+/// Goodsprings -> Primm -> Mojave Outpost -> Nipton -> Novac.
+pub const MOJAVE_ROUTE_INTERIOR_CELLS: &[&str] = &[
+    // Goodsprings (6 interiors)
+    "GSDocMitchellHouse",
+    "GSProspectorSaloonInterior",
+    "GSGeneralStore",
+    "GSGasStation",
+    "GSSchoolHouse",
+    "GSShackVictorInt",
+    // Primm (3 interiors: ED-E in Nash Residence, Deputy Beagle in Bison Steve, Johnson Nash in Vikki & Vance)
+    "PrimmNashResidence",
+    "BisonSteve01",
+    "VikkiAndVance",
+    // Mojave Outpost (2 interiors: Cass in Barracks, Major Knight & Ranger Jackson in HQ)
+    "MojaveOutpostBarracks01",
+    "MojaveOutpostHQ01",
+    // Nipton (1 interior: Town Hall)
+    "NiptonTownHallInterior",
+    // Novac (3 interiors: Dinky Gift Shop + stairs to Mouth, Motel Lobby, Craig Boone's Room)
+    "NovacGiftShop",
+    "NovacMotelLobby",
+    "NovacBoonesRoom",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackPreset {
+    /// Default fast Chapter-1 Goodsprings region pack (~118 MiB standalone).
+    Goodsprings,
+    /// Southern Mojave Main Quest Highway: Goodsprings -> Primm -> Mojave Outpost -> Nipton -> Novac
+    /// packed as individual 1×1 streaming exterior tiles (`tile_wastelandnv_<gx>_<gy>.obcell`) + 15 interiors.
+    MojaveRoute,
+    /// Full-worldspace generic exterior tile + interior enumerator (use `--dry-run` to inspect plan).
+    MojaveAll,
+}
+
+impl PackPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Goodsprings => "goodsprings",
+            Self::MojaveRoute => "mojave-route",
+            Self::MojaveAll => "mojave-all",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "goodsprings" | "ch1" => Some(Self::Goodsprings),
+            "mojave-route" | "mojave_route" | "route" => Some(Self::MojaveRoute),
+            "mojave-all" | "mojave_all" | "all" => Some(Self::MojaveAll),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic cell & 1×1 exterior tile plan computed from an `EsmIndex` and `PackPreset`.
+#[derive(Clone, Debug, Default)]
+pub struct PackPlan {
+    pub preset: String,
+    pub interior_cells: Vec<String>,
+    /// Legacy radius-N exterior specs (used by `--preset goodsprings` when `--per-tile` is false).
+    pub legacy_exterior_specs: Vec<String>,
+    /// Individual 1×1 exterior tiles (`tile_<world>_<gx>_<gy>.obcell`, `radius = 0`) for streaming.
+    pub exterior_tiles: Vec<(i32, i32)>,
+    /// Resolved Mojave town hub coordinates along the route `(grid, marker_label)`.
+    pub hub_grids: Vec<((i32, i32), String)>,
+}
+
+/// Bresenham integer grid line connecting two exterior cell coordinates `(x0, y0) -> (x1, y1)`.
+pub fn bresenham_grid_line(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
+    let (mut x0, mut y0) = a;
+    let (x1, y1) = b;
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx - dy;
+    let mut pts = Vec::new();
+    loop {
+        pts.push((x0, y0));
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 > -dy {
+            err -= dy;
+            x0 += sx;
+        }
+        if e2 < dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    pts
+}
+
+/// Compute the deterministic `PackPlan` (interiors + 1×1 exterior tiles) for a `PackPreset`
+/// directly from real ESM `MapMarkerRecord` positions and `WorldMeta::grid_index`.
+pub fn enumerate_preset_plan(
+    esm: &EsmIndex,
+    world_edid: &str,
+    preset: PackPreset,
+    per_tile: bool,
+) -> PackPlan {
+    match preset {
+        PackPreset::Goodsprings => {
+            let mut interiors = Vec::new();
+            let mut legacy_ext = Vec::new();
+            let mut ext_tiles = Vec::new();
+            for &spec in DEFAULT_PACK_CELLS {
+                if esm.find_interior_cell(spec).is_some() {
+                    interiors.push(spec.to_string());
+                } else if per_tile {
+                    if let Some((_, cell)) = esm.find_exterior_cell_by_edid(world_edid, spec) {
+                        if let Some((cx, cy)) = cell.grid {
+                            for dy in -1..=1 {
+                                for dx in -1..=1 {
+                                    ext_tiles.push((cx + dx, cy + dy));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    legacy_ext.push(spec.to_string());
+                }
+            }
+            ext_tiles.sort_unstable();
+            ext_tiles.dedup();
+            PackPlan {
+                preset: preset.as_str().to_string(),
+                interior_cells: interiors,
+                legacy_exterior_specs: legacy_ext,
+                exterior_tiles: ext_tiles,
+                hub_grids: Vec::new(),
+            }
+        }
+        PackPreset::MojaveRoute => {
+            let interiors: Vec<String> = MOJAVE_ROUTE_INTERIOR_CELLS
+                .iter()
+                .filter(|edid| esm.find_interior_cell(edid).is_some())
+                .map(|s| s.to_string())
+                .collect();
+
+            // Dynamically resolve Southern Mojave Main Quest Highway hubs directly from real ESM
+            // MapMarker coordinates (Goodsprings -> Goodsprings Source -> Primm -> Mojave Outpost -> Nipton -> Novac).
+            let hub_queries: &[(u32, &str, &str)] = &[
+                (0x000C_DF51, "Goodsprings", "Goodsprings"),
+                (0x000E_3938, "Goodsprings Source", "GoodspringsSource"),
+                (0x000C_DF46, "PrimmMapMarker", "PrimmCentral"),
+                (0x000C_DF4F, "MojaveOutpostMapMarker", "MojaveOutpost"),
+                (0x000C_DF13, "NiptonMapMarker", "Nipton"),
+                (0x0009_289B, "NovacMapMarker", "Novac"),
+            ];
+
+            let mut hub_grids: Vec<((i32, i32), String)> = Vec::new();
+            for &(marker_fid, marker_query, fallback_cell_edid) in hub_queries {
+                if let Some(mm) = esm
+                    .find_map_marker_by_id(marker_fid)
+                    .or_else(|| esm.find_map_marker_by_edid_or_name(marker_query))
+                {
+                    let label = if !mm.full_name.is_empty() {
+                        mm.full_name.clone()
+                    } else if !mm.edid.is_empty() {
+                        mm.edid.clone()
+                    } else {
+                        marker_query.to_string()
+                    };
+                    hub_grids.push((mm.grid(), label));
+                } else if let Some((_, cell)) =
+                    esm.find_exterior_cell_by_edid(world_edid, fallback_cell_edid)
+                {
+                    if let Some(g) = cell.grid {
+                        hub_grids.push((g, fallback_cell_edid.to_string()));
+                    }
+                }
+            }
+
+            let mut tile_set: HashSet<(i32, i32)> = HashSet::new();
+            // 1-tile-wide corridor connecting consecutive Southern Mojave highway hubs
+            for win in hub_grids.windows(2) {
+                for p in bresenham_grid_line(win[0].0, win[1].0) {
+                    tile_set.insert(p);
+                }
+            }
+            // Radius-1 (3×3) town hub footprint around every town hub so buildings/landmarks are complete
+            for &((cx, cy), _) in &hub_grids {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        tile_set.insert((cx + dx, cy + dy));
+                    }
+                }
+            }
+            // Ensure Novac Dinky the T-Rex south tile (novac_gx, novac_gy - 1) also has radius 1 coverage
+            if let Some(&((nx, ny), _)) = hub_grids.last() {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        tile_set.insert((nx + dx, ny - 1 + dy));
+                    }
+                }
+            }
+
+            // Filter strictly to exterior grid cells present in the target worldspace
+            let mut exterior_tiles: Vec<(i32, i32)> = if let Some(w) = esm.find_world(world_edid) {
+                tile_set
+                    .into_iter()
+                    .filter(|g| w.grid_index.contains_key(g))
+                    .collect()
+            } else {
+                tile_set.into_iter().collect()
+            };
+            exterior_tiles.sort_unstable();
+
+            PackPlan {
+                preset: preset.as_str().to_string(),
+                interior_cells: interiors,
+                legacy_exterior_specs: Vec::new(),
+                exterior_tiles,
+                hub_grids,
+            }
+        }
+        PackPreset::MojaveAll => {
+            let mut interiors: Vec<String> = esm
+                .interior_cells
+                .iter()
+                .filter(|c| !c.edid.is_empty())
+                .map(|c| c.edid.clone())
+                .collect();
+            interiors.sort_unstable();
+            interiors.dedup();
+
+            let mut exterior_tiles: Vec<(i32, i32)> = if let Some(w) = esm.find_world(world_edid) {
+                w.grid_index.keys().copied().collect()
+            } else {
+                Vec::new()
+            };
+            exterior_tiles.sort_unstable();
+
+            let hub_grids: Vec<((i32, i32), String)> = esm
+                .map_markers_in_world(world_edid)
+                .map(|m| {
+                    let lbl = if !m.full_name.is_empty() {
+                        m.full_name.clone()
+                    } else {
+                        m.edid.clone()
+                    };
+                    (m.grid(), lbl)
+                })
+                .collect();
+
+            PackPlan {
+                preset: preset.as_str().to_string(),
+                interior_cells: interiors,
+                legacy_exterior_specs: Vec::new(),
+                exterior_tiles,
+                hub_grids,
+            }
+        }
+    }
+}
+
 /// Original Fallout: New Vegas front-end, Main Title, Intro Slide, and Loading Screen textures
 /// packed into `textures.obtex` so standalone handheld builds display authentic FNV artwork.
 pub const FRONTEND_BACKDROP_TEXTURES: &[&str] = &[
@@ -100,6 +360,14 @@ pub struct PackConfig {
     pub esm_override: Option<PathBuf>,
     /// Optional ordered `.esp` plugin overlay files applied on top of `FalloutNV.esm` before baking.
     pub plugins: Vec<PathBuf>,
+    /// High-level world preset (`goodsprings`, `mojave-route`, `mojave-all`).
+    pub preset: PackPreset,
+    /// Explicit `--cells` override disables automatic preset cell expansion.
+    pub custom_cells: bool,
+    /// Bake exterior cells as individual 1×1 streaming tiles (`tile_<world>_<gx>_<gy>.obcell`).
+    pub per_tile: bool,
+    /// Enumerate preset plan and print counts without writing packed output files.
+    pub dry_run: bool,
 }
 
 impl PackConfig {
@@ -117,6 +385,10 @@ impl PackConfig {
             intro_video: None,
             esm_override: None,
             plugins: Vec::new(),
+            preset: PackPreset::Goodsprings,
+            custom_cells: false,
+            per_tile: false,
+            dry_run: false,
         }
     }
 }
@@ -232,12 +504,90 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         );
     }
     let _ = esm.dialogue(); // populate full DIAL/INFO database before writing
+
+    // Resolve concrete cell/tile plan from preset (unless user supplied explicit `--cells`).
+    let plan = if cfg.custom_cells {
+        PackPlan {
+            preset: "custom".to_string(),
+            interior_cells: Vec::new(),
+            legacy_exterior_specs: cfg.cells.clone(),
+            exterior_tiles: Vec::new(),
+            hub_grids: Vec::new(),
+        }
+    } else if cfg.preset == PackPreset::Goodsprings && !cfg.per_tile {
+        PackPlan {
+            preset: cfg.preset.as_str().to_string(),
+            interior_cells: Vec::new(),
+            legacy_exterior_specs: cfg.cells.clone(),
+            exterior_tiles: Vec::new(),
+            hub_grids: Vec::new(),
+        }
+    } else {
+        enumerate_preset_plan(&esm, &cfg.world, cfg.preset, cfg.per_tile)
+    };
+
+    if cfg.dry_run {
+        println!(
+            "Dry-run pack plan (preset='{}', world='{}'): {} interiors, {} 1x1 exterior tiles, {} legacy cells, {} map markers",
+            plan.preset,
+            cfg.world,
+            plan.interior_cells.len(),
+            plan.exterior_tiles.len(),
+            plan.legacy_exterior_specs.len(),
+            esm.map_markers_in_world(&cfg.world).count(),
+        );
+        for (g, lbl) in &plan.hub_grids {
+            println!("  Hub ({:>3},{:>3}): {}", g.0, g.1, lbl);
+        }
+        let manifest = PackManifest {
+            version: PACK_SCHEMA_VERSION,
+            source_plugin: plugin_name,
+            mode: cfg.mode.as_str().to_string(),
+            max_tex: cfg.max_tex,
+            tex_format: "etc2".to_string(),
+            lod_ratio: cfg.lod_ratio,
+            radius: cfg.radius,
+            index_bytes: 0,
+            textures_bytes: 0,
+            meshes_bytes: 0,
+            anims_bytes: 0,
+            voices_bytes: 0,
+            intro_video_bytes: 0,
+            texture_count: 0,
+            mesh_count: 0,
+            anim_count: 0,
+            voice_count: 0,
+            radio_count: 0,
+            loading_screen_count: esm.loading_screens.len(),
+            frontend_music_count: 0,
+            raw_input_bytes,
+            packed_output_bytes: 0,
+            cells: Vec::new(),
+        };
+        return Ok(PackReport {
+            manifest,
+            raw_dds_bytes: 0,
+            decoded_rgba_bytes: 0,
+            etc2_rgb8_count: 0,
+            etc2_rgba8_count: 0,
+            textures_missing: 0,
+            sfx_extracted: 0,
+            elapsed_secs: t_total.elapsed().as_secs_f64(),
+            esm_index_secs: t_idx.elapsed().as_secs_f64(),
+            cells_secs: 0.0,
+            textures_secs: 0.0,
+        });
+    }
+
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
 
-    // 2. Build, aggressively re-batch, QEM-LOD simplify, and write every requested cell `.obcell`.
+    // 2. Build, aggressively re-batch, QEM-LOD simplify, and write every requested cell `.obcell`
+    //    (both interior cells / legacy radius-N specs AND individual 1×1 exterior streaming tiles).
     let t_cells = Instant::now();
-    let mut packed_cells = Vec::with_capacity(cfg.cells.len());
+    let total_planned =
+        plan.interior_cells.len() + plan.legacy_exterior_specs.len() + plan.exterior_tiles.len();
+    let mut packed_cells = Vec::with_capacity(total_planned);
     let mut needed_textures: HashSet<String> = HashSet::new();
     let mut needed_sfx: HashSet<String> = HashSet::new();
     let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
@@ -245,7 +595,12 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut packed_speakers: HashSet<(u32, bool)> = HashSet::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
 
-    for spec in &cfg.cells {
+    // 2a. Bake interior cells & legacy cell specs
+    for spec in plan
+        .interior_cells
+        .iter()
+        .chain(plan.legacy_exterior_specs.iter())
+    {
         let target = CellTarget::parse(spec);
         let (cell_key, edid, is_interior, grid) = resolve_cell_identity(&esm, &cfg.world, &target)?;
         if !seen_cell_keys.insert(cell_key.clone()) {
@@ -295,6 +650,68 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             byte_len,
         });
     }
+
+    // 2b. Bake individual 1×1 exterior streaming tiles (`tile_<world>_<gx>_<gy>.obcell`, radius=0)
+    //     sharing a bounded NifCache across tiles so Mojave desert NIFs parse once!
+    if !plan.exterior_tiles.is_empty() {
+        let world_key = sanitize_key(&cfg.world);
+        let mut shared_nif_cache = NifCache::new();
+        for &(gx, gy) in &plan.exterior_tiles {
+            let cell_key = format!("tile_{}_{}_{}", world_key, gx, gy);
+            if !seen_cell_keys.insert(cell_key.clone()) {
+                continue;
+            }
+            let target = CellTarget::Grid(gx, gy);
+            let edid = esm
+                .find_exterior_cell_by_grid(&cfg.world, gx, gy)
+                .map(|(_, c)| {
+                    if !c.edid.is_empty() {
+                        c.edid.clone()
+                    } else {
+                        format!("{gx},{gy}")
+                    }
+                })
+                .unwrap_or_else(|| format!("{gx},{gy}"));
+
+            let mut scene =
+                load_scene_cached(&vfs, &esm, &cfg.world, &target, 0, &mut shared_nif_cache)?;
+            let opt = optimize_scene(
+                &mut scene,
+                OptimizeConfig {
+                    lod_ratio: cfg.lod_ratio,
+                },
+            );
+
+            collect_scene_assets(
+                &scene,
+                &esm,
+                &vfs,
+                &mut needed_textures,
+                &mut needed_sfx,
+                &mut needed_weapon_ids,
+                &mut needed_kf_paths,
+                &mut packed_speakers,
+            );
+
+            let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
+            let byte_len = write_scene_file(&scene, &cell_file)? as u64;
+
+            packed_cells.push(PackedCellEntry {
+                key: cell_key,
+                edid,
+                display_name: scene.display_name,
+                is_interior: false,
+                world_edid: cfg.world.clone(),
+                grid: Some((gx, gy)),
+                radius: 0,
+                draw_calls_before: opt.draw_calls_before,
+                draw_calls_after: opt.draw_calls_after,
+                triangles_before: opt.triangles_before,
+                triangles_after: opt.triangles_after,
+                byte_len,
+            });
+        }
+    }
     let cells_secs = t_cells.elapsed().as_secs_f64();
 
     // 3. Collect and bake starter + scene weapon viewmodel meshes into `meshes.obmsh`.
@@ -310,8 +727,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             needed_weapon_ids.insert(w.form_id);
         }
     }
-    // Ensure key Chapter 1 speakers (including Ringo, Joe Cobb, Trudy, Sunny, Easy Pete, Chet, Doc Mitchell)
-    // are always included in `voices.obvox`.
+    // Ensure key Goodsprings + Mojave Route speakers & companions are included in `voices.obvox`.
     for npc_edid in [
         "DocMitchell",
         "GSSunnySmiles",
@@ -323,6 +739,32 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     ] {
         if let Some(npc) = esm.find_npc_by_edid(npc_edid) {
             packed_speakers.insert((npc.form_id, false));
+        }
+    }
+    if cfg.preset != PackPreset::Goodsprings {
+        for npc_edid in [
+            "PrimmJohnsonNash",
+            "PrimmDeputyBeagle",
+            "vMORangerGhost",
+            "vMOMajorKnight",
+            "vMORRangerJackson",
+            "RoseofSharonCassidy",
+            "VLegionaryVulpesInculta",
+            "CraigBoone",
+            "CliffBriscoe",
+            "MannyVargas",
+            "JeannieMayCrawford",
+        ] {
+            if let Some(npc) = esm.find_npc_by_edid(npc_edid) {
+                packed_speakers.insert((npc.form_id, false));
+            }
+        }
+        if let Some(ede) = esm
+            .creatures
+            .values()
+            .find(|c| c.edid.eq_ignore_ascii_case("NVCompanionEdE"))
+        {
+            packed_speakers.insert((ede.form_id, true));
         }
     }
     let mut packed_meshes: Vec<PackedMesh> = Vec::new();
@@ -386,6 +828,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         "meshes\\creatures\\nvsecuritron\\mtforward.kf",
         "meshes\\creatures\\dog\\mtidle.kf",
         "meshes\\creatures\\dog\\locomotion\\mtforward.kf",
+        "meshes\\creatures\\eyebot\\mtidle.kf",
+        "meshes\\creatures\\eyebot\\locomotion\\mtforward.kf",
+        "meshes\\creatures\\eyebot\\mtforward.kf",
+        "meshes\\creatures\\eyebot\\h2hattackleft.kf",
         "meshes\\characters\\_male\\idleanims\\chair_idle.kf",
         "meshes\\characters\\_male\\idleanims\\1stp_chairdynamicidle.kf",
     ] {
@@ -409,9 +855,19 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let anim_count = packed_anims.len();
     let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
-    // 3c. Selectively pack matched Chapter 1 NPC voice-acting clips into `voices.obvox`.
-    let (voice_count, voices_bytes) =
-        pack_scene_voices(&vfs, &esm, &packed_speakers, &pack_dir.join("voices.obvox"))?;
+    // 3c. Selectively pack matched NPC/companion voice-acting clips into `voices.obvox`.
+    let voice_budget = if cfg.preset == PackPreset::Goodsprings {
+        26 * 1024 * 1024
+    } else {
+        34 * 1024 * 1024
+    };
+    let (voice_count, voices_bytes) = pack_scene_voices(
+        &vfs,
+        &esm,
+        &packed_speakers,
+        &pack_dir.join("voices.obvox"),
+        voice_budget,
+    )?;
 
     // 3d. Add front-end Main Title, Intro Cinematic, and Loading Screen artwork textures.
     for &ui_tex in FRONTEND_BACKDROP_TEXTURES {
@@ -1071,8 +1527,8 @@ fn pack_scene_voices(
     esm: &EsmIndex,
     packed_speakers: &HashSet<(u32, bool)>,
     out_path: &Path,
+    voice_budget_bytes: usize,
 ) -> Result<(usize, u64)> {
-    const VOICE_BUDGET_BYTES: usize = 26 * 1024 * 1024;
     let dialogue = esm.dialogue();
 
     // Resolve voice types for all packed speakers.
@@ -1233,7 +1689,7 @@ fn pack_scene_voices(
     let mut total_bytes = 0usize;
     for (_prio, key, vfs_path) in candidates {
         if let Ok(raw) = vfs.read(&vfs_path) {
-            if total_bytes + raw.len() > VOICE_BUDGET_BYTES && !entries.is_empty() {
+            if total_bytes + raw.len() > voice_budget_bytes && !entries.is_empty() {
                 continue;
             }
             total_bytes += raw.len();
@@ -1564,6 +2020,136 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(scene_ov.display_name, "米切尔诊所");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_v13_presets_and_per_tile_exterior_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "openbryo_pack_v13_tiles_{}",
+            std::process::id()
+        ));
+        let in_dir = root.join("raw");
+        let out_dir = root.join("packed");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&in_dir).unwrap();
+
+        // Synthetic ESM with WastelandNV + 3 map markers + 3×3 exterior cells + 1 interior
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        let int_cell = rec(
+            b"CELL",
+            0x000D_70E2,
+            &[
+                sub(b"EDID", b"PrimmNashResidence\0"),
+                sub(b"FULL", "纳什住宅\0".as_bytes()),
+                sub(b"DATA", &[0x01u8]),
+            ]
+            .concat(),
+        );
+        esm.extend_from_slice(&grup(b"CELL", 0, &int_cell));
+
+        let mk_marker = |fid: u32, edid: &str, full: &str, gx: i32, gy: i32| -> Vec<u8> {
+            let mut d = [0u8; 24];
+            d[0..4].copy_from_slice(&((gx as f32 + 0.5) * 4096.0).to_le_bytes());
+            d[4..8].copy_from_slice(&((gy as f32 + 0.5) * 4096.0).to_le_bytes());
+            d[8..12].copy_from_slice(&6000.0f32.to_le_bytes());
+            rec(
+                b"REFR",
+                fid,
+                &[
+                    sub(b"EDID", format!("{edid}\0").as_bytes()),
+                    sub(b"NAME", &0x0000_0010u32.to_le_bytes()),
+                    sub(b"XMRK", &[]),
+                    sub(b"FNAM", &[0x03u8]),
+                    sub(b"FULL", format!("{full}\0").as_bytes()),
+                    sub(b"TNAM", &1u16.to_le_bytes()),
+                    sub(b"DATA", &d),
+                ]
+                .concat(),
+            )
+        };
+        let p_refrs = [
+            mk_marker(0x000C_DF51, "Goodsprings", "好泉镇", -18, 0),
+            mk_marker(0x000C_DF46, "PrimmMapMarker", "普里姆", -17, -1),
+        ]
+        .concat();
+        let p_cell = rec(b"CELL", 0x000D_A727, &sub(b"DATA", &[0u8]));
+        let p_g6 = grup(
+            &0x000D_A727u32.to_le_bytes(),
+            6,
+            &grup(&0x000D_A727u32.to_le_bytes(), 8, &p_refrs),
+        );
+        let mut ext_cells_bytes = Vec::new();
+        let mut cid = 0x000E_0001u32;
+        for gy in -2i32..=1 {
+            for gx in -19i32..=-16 {
+                let mut xclc = [0u8; 12];
+                xclc[0..4].copy_from_slice(&gx.to_le_bytes());
+                xclc[4..8].copy_from_slice(&gy.to_le_bytes());
+                let ed = if gx == -18 && gy == 0 {
+                    "Goodsprings\0".as_bytes()
+                } else {
+                    b"\0"
+                };
+                let c_rec = rec(
+                    b"CELL",
+                    cid,
+                    &[sub(b"EDID", ed), sub(b"XCLC", &xclc)].concat(),
+                );
+                let c_g6 = grup(
+                    &cid.to_le_bytes(),
+                    6,
+                    &grup(&cid.to_le_bytes(), 9, &[]),
+                );
+                ext_cells_bytes.extend_from_slice(&c_rec);
+                ext_cells_bytes.extend_from_slice(&c_g6);
+                cid += 1;
+            }
+        }
+        let wrld = rec(
+            b"WRLD",
+            0x000D_A726,
+            &[sub(b"EDID", b"WastelandNV\0"), sub(b"FULL", b"Mojave\0")].concat(),
+        );
+        let wrld_ch = grup(
+            &0x000D_A726u32.to_le_bytes(),
+            1,
+            &[p_cell, p_g6, grup(&[0, 0, 0, 0], 4, &ext_cells_bytes)].concat(),
+        );
+        esm.extend_from_slice(&grup(b"WRLD", 0, &[wrld, wrld_ch].concat()));
+        fs::write(in_dir.join("FalloutNV.esm"), &esm).unwrap();
+
+        let esm_idx = EsmIndex::open_at_path(in_dir.join("FalloutNV.esm")).unwrap();
+        let plan_route = enumerate_preset_plan(&esm_idx, "WastelandNV", PackPreset::MojaveRoute, true);
+        assert_eq!(plan_route.interior_cells, vec!["PrimmNashResidence"]);
+        assert!(plan_route.exterior_tiles.contains(&(-18, 0)));
+        assert!(plan_route.exterior_tiles.contains(&(-17, -1)));
+
+        let plan_all = enumerate_preset_plan(&esm_idx, "WastelandNV", PackPreset::MojaveAll, true);
+        assert_eq!(plan_all.exterior_tiles.len(), 16);
+        assert_eq!(plan_all.interior_cells.len(), 1);
+
+        let mut cfg = PackConfig::with_defaults(in_dir.clone(), out_dir.clone());
+        cfg.mode = PackMode::Standalone;
+        cfg.preset = PackPreset::MojaveRoute;
+        cfg.per_tile = true;
+        let rep = run_pack(&cfg).unwrap();
+        assert_eq!(rep.manifest.version, 13);
+
+        let ds = PackedDataset::try_open(&out_dir).unwrap().unwrap();
+        assert!(ds.has_individual_tiles("WastelandNV"));
+        assert!(ds.find_exterior_tile("WastelandNV", -18, 0).is_some());
+        assert!(out_dir
+            .join(".openbryo/cells/tile_wastelandnv_-18_0.obcell")
+            .is_file());
+        let tile = ds.load_exterior_tile("WastelandNV", -18, 0).unwrap().unwrap();
+        assert!(!tile.is_interior);
+
+        let loaded_esm = ds.load_esm_index().unwrap();
+        assert_eq!(loaded_esm.map_markers.len(), 2);
+        assert_eq!(loaded_esm.map_markers[1].full_name, "普里姆");
 
         let _ = fs::remove_dir_all(&root);
     }

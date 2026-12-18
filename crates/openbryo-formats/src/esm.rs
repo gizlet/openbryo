@@ -2034,6 +2034,58 @@ pub enum DoorOwner {
     World { world_idx: usize },
 }
 
+/// Base FormID for Bethesda `MapMarker` `STAT` references (`XMRK`).
+pub const FORM_ID_MAP_MARKER_BASE: u32 = 0x0000_0010;
+/// `FNAM` bit 0: marker is initially visible on the Pip-Boy World Map.
+pub const MAP_MARKER_FLAG_VISIBLE: u8 = 0x01;
+/// `FNAM` bit 1: player can fast travel to this marker when visible.
+pub const MAP_MARKER_FLAG_CAN_TRAVEL_TO: u8 = 0x02;
+/// `FNAM` bit 2: hidden from `ShowAllMapMarkers` (`tmm 1`).
+pub const MAP_MARKER_FLAG_SHOW_ALL_HIDDEN: u8 = 0x04;
+
+/// Persistent Worldspace Map Marker `REFR` (`XMRK` + `FNAM` + `FULL` + `TNAM` + `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapMarkerRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub world_id: u32,
+    pub world_edid: String,
+    pub pos: [f32; 3],
+    pub rot_z: f32,
+    /// `FNAM` flags: bit 0 = visible, bit 1 = can travel to, bit 2 = show-all hidden.
+    pub flags: u8,
+    /// `TNAM` icon type (0=None, 1=City, 2=Settlement, 3=Encampment, 4=NaturalLandmark,
+    /// 5=Cave, 6=Factory, 7=Monument, 8=Military, 9=Office, 10=TownRuins, 11=UrbanRuins,
+    /// 12=SewerRuins, 13=Metro, 14=Vault).
+    pub marker_type: u16,
+}
+
+impl MapMarkerRecord {
+    #[inline]
+    pub fn is_initially_visible(&self) -> bool {
+        (self.flags & MAP_MARKER_FLAG_VISIBLE) != 0
+    }
+
+    #[inline]
+    pub fn can_initially_travel(&self) -> bool {
+        (self.flags & MAP_MARKER_FLAG_CAN_TRAVEL_TO) != 0
+    }
+
+    #[inline]
+    pub fn is_show_all_hidden(&self) -> bool {
+        (self.flags & MAP_MARKER_FLAG_SHOW_ALL_HIDDEN) != 0
+    }
+
+    #[inline]
+    pub fn grid(&self) -> (i32, i32) {
+        (
+            (self.pos[0] / 4096.0).floor() as i32,
+            (self.pos[1] / 4096.0).floor() as i32,
+        )
+    }
+}
+
 /// Persistent `XTEL` teleport door record indexed once during `EsmIndex::open` for generic
 /// cross-cell BFS portal pathfinding (`CellPortalGraph`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2200,6 +2252,8 @@ pub struct EsmIndex {
     pub persistent_actors: HashMap<u32, PersistentActorMeta>,
     /// O(1) world positions for quest-objective (`QSTA`), `PACK`, & script-referenced persistent refs.
     pub persistent_positions: HashMap<u32, [f32; 3]>,
+    /// Route A Phase 4: All persistent Worldspace Map Marker `REFR`s (`XMRK` + `FULL`/`FNAM`/`TNAM`).
+    pub map_markers: Vec<MapMarkerRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -2340,6 +2394,7 @@ impl EsmIndex {
         let mut door_portals = Vec::new();
         let mut persistent_actors = HashMap::new();
         let mut persistent_positions = HashMap::new();
+        let mut map_markers = Vec::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -2506,6 +2561,7 @@ impl EsmIndex {
                         group_end,
                         None,
                         None,
+                        None,
                         false,
                         &mut interior_cells,
                         None,
@@ -2513,6 +2569,7 @@ impl EsmIndex {
                         &mut door_portals,
                         &mut persistent_actors,
                         &mut persistent_positions,
+                        &mut map_markers,
                     )?;
                 } else if &label == b"WRLD" {
                     index_wrld_group(
@@ -2524,6 +2581,7 @@ impl EsmIndex {
                         &mut door_portals,
                         &mut persistent_actors,
                         &mut persistent_positions,
+                        &mut map_markers,
                     )?;
                 }
                 pos = group_end;
@@ -2575,6 +2633,9 @@ impl EsmIndex {
         }
         for &aid in persistent_actors.keys() {
             needed_refs.insert(aid);
+        }
+        for mm in &map_markers {
+            needed_refs.insert(mm.form_id);
         }
         persistent_positions.retain(|id, _| needed_refs.contains(id));
 
@@ -2648,6 +2709,7 @@ impl EsmIndex {
             door_portals,
             persistent_actors,
             persistent_positions,
+            map_markers,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -2763,6 +2825,7 @@ impl EsmIndex {
             door_portals: Vec::new(),
             persistent_actors: HashMap::new(),
             persistent_positions: HashMap::new(),
+            map_markers: Vec::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -3072,6 +3135,34 @@ impl EsmIndex {
     pub fn with_persistent_positions(mut self, persistent_positions: HashMap<u32, [f32; 3]>) -> Self {
         self.persistent_positions = persistent_positions;
         self
+    }
+
+    pub fn with_map_markers(mut self, map_markers: Vec<MapMarkerRecord>) -> Self {
+        self.map_markers = map_markers;
+        self
+    }
+
+    /// Return all parsed `MapMarkerRecord`s belonging to `world_edid` (case-insensitive).
+    pub fn map_markers_in_world<'a>(
+        &'a self,
+        world_edid: &'a str,
+    ) -> impl Iterator<Item = &'a MapMarkerRecord> {
+        self.map_markers
+            .iter()
+            .filter(move |m| m.world_edid.eq_ignore_ascii_case(world_edid))
+    }
+
+    /// Look up a `MapMarkerRecord` by its reference FormID.
+    pub fn find_map_marker_by_id(&self, form_id: u32) -> Option<&MapMarkerRecord> {
+        self.map_markers.iter().find(|m| m.form_id == form_id)
+    }
+
+    /// Look up a `MapMarkerRecord` by exact EDID or localized `FULL` name (case-insensitive).
+    pub fn find_map_marker_by_edid_or_name(&self, query: &str) -> Option<&MapMarkerRecord> {
+        self.map_markers.iter().find(|m| {
+            (!m.edid.is_empty() && m.edid.eq_ignore_ascii_case(query))
+                || (!m.full_name.is_empty() && m.full_name.eq_ignore_ascii_case(query))
+        })
     }
 
     pub fn find_imad_by_edid(&self, edid: &str) -> Option<&ImadRecord> {
@@ -6554,6 +6645,68 @@ fn apply_worlds_plugin(
                     }
                 }
             }
+        } else if &sig == b"REFR" && (flags & REC_FLAG_DELETED) == 0 {
+            let form_id = remapper.remap(raw_id);
+            let body = maybe_decompress(flags, raw)?;
+            let mut is_marker = false;
+            let mut base_id = 0u32;
+            let mut edid = String::new();
+            let mut full_name = String::new();
+            let mut fnam: Option<u8> = None;
+            let mut tnam: Option<u16> = None;
+            let mut pos_rot: Option<([f32; 3], f32)> = None;
+            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                match &sub_sig {
+                    b"EDID" => edid = read_cstr(sub_data),
+                    b"NAME" if sub_data.len() >= 4 => {
+                        base_id = remapper.remap(u32_le(&sub_data[0..4]));
+                    }
+                    b"XMRK" => is_marker = true,
+                    b"FULL" => full_name = read_cstr(sub_data),
+                    b"FNAM" if !sub_data.is_empty() => fnam = Some(sub_data[0]),
+                    b"TNAM" if sub_data.len() >= 2 => {
+                        tnam = Some(u16::from_le_bytes([sub_data[0], sub_data[1]]));
+                    }
+                    b"DATA" if sub_data.len() >= 12 => {
+                        let p = [
+                            f32_le(&sub_data[0..4]),
+                            f32_le(&sub_data[4..8]),
+                            f32_le(&sub_data[8..12]),
+                        ];
+                        let rz = if sub_data.len() >= 24 {
+                            f32_le(&sub_data[20..24])
+                        } else {
+                            0.0
+                        };
+                        if p.iter().all(|v| v.is_finite()) {
+                            pos_rot = Some((p, if rz.is_finite() { rz } else { 0.0 }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if is_marker || base_id == FORM_ID_MAP_MARKER_BASE {
+                if let Some(existing) = esm.map_markers.iter_mut().find(|m| m.form_id == form_id) {
+                    if !edid.is_empty() {
+                        existing.edid = edid;
+                    }
+                    if !full_name.is_empty() {
+                        existing.full_name = full_name;
+                    }
+                    if let Some(f) = fnam {
+                        existing.flags = f;
+                    }
+                    if let Some(t) = tnam {
+                        existing.marker_type = t;
+                    }
+                    if let Some((p, rz)) = pos_rot {
+                        existing.pos = p;
+                        existing.rot_z = rz;
+                        esm.persistent_positions.insert(form_id, p);
+                    }
+                    report.records_applied += 1;
+                }
+            }
         }
         Ok(())
     })
@@ -6642,12 +6795,14 @@ fn read_span(file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn index_cell_group(
     reader: &mut BufferedCursor,
     mut pos: u64,
     end: u64,
     world_form_id: Option<u32>,
     world_idx: Option<usize>,
+    world_edid: Option<&str>,
     is_world_root: bool,
     out_cells: &mut Vec<CellMeta>,
     mut persistent_out: Option<&mut Option<ByteSpan>>,
@@ -6655,6 +6810,7 @@ fn index_cell_group(
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
+    map_markers: &mut Vec<MapMarkerRecord>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     let mut last_cell_was_persistent = false;
@@ -6676,6 +6832,7 @@ fn index_cell_group(
                         group_end,
                         world_form_id,
                         world_idx,
+                        world_edid,
                         false,
                         out_cells,
                         None,
@@ -6683,6 +6840,7 @@ fn index_cell_group(
                         door_portals,
                         persistent_actors,
                         persistent_positions,
+                        map_markers,
                     )?;
                 }
                 6 => {
@@ -6699,10 +6857,13 @@ fn index_cell_group(
                                 reader,
                                 span,
                                 DoorOwner::World { world_idx: wi },
+                                world_form_id,
+                                world_edid,
                                 door_owners,
                                 door_portals,
                                 persistent_actors,
                                 persistent_positions,
+                                map_markers,
                             )?;
                         }
                     } else if let Some(last) = out_cells.last_mut() {
@@ -6714,10 +6875,13 @@ fn index_cell_group(
                                 reader,
                                 span,
                                 DoorOwner::Interior { cell_idx },
+                                None,
+                                None,
                                 door_owners,
                                 door_portals,
                                 persistent_actors,
                                 persistent_positions,
+                                map_markers,
                             )?;
                         }
                     }
@@ -6752,16 +6916,20 @@ fn index_cell_group(
 }
 
 /// Index ONLY `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs, `XTEL` portals,
-/// actor metadata, and positions inside a cell child `GRUP` (`gtype == 6`), skipping `gtype == 9`
+/// actor metadata, map markers, and positions inside a cell child `GRUP` (`gtype == 6`), skipping `gtype == 9`
 /// (Temporary Children) without reading their bytes.
+#[allow(clippy::too_many_arguments)]
 fn index_persistent_refrs_in_child_grup(
     reader: &mut BufferedCursor,
     span: ByteSpan,
     owner: DoorOwner,
+    world_form_id: Option<u32>,
+    world_edid: Option<&str>,
     door_owners: &mut HashMap<u32, DoorOwner>,
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
+    map_markers: &mut Vec<MapMarkerRecord>,
 ) -> Result<()> {
     let mut pos = span.offset;
     let end = span.offset + span.len;
@@ -6780,10 +6948,13 @@ fn index_persistent_refrs_in_child_grup(
                 index_refr_headers_buf(
                     &buf,
                     owner,
+                    world_form_id,
+                    world_edid,
                     door_owners,
                     door_portals,
                     persistent_actors,
                     persistent_positions,
+                    map_markers,
                 );
             }
             pos += size;
@@ -6802,13 +6973,17 @@ fn index_persistent_refrs_in_child_grup(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_refr_headers_buf(
     buf: &[u8],
     owner: DoorOwner,
+    world_form_id: Option<u32>,
+    world_edid: Option<&str>,
     door_owners: &mut HashMap<u32, DoorOwner>,
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
+    map_markers: &mut Vec<MapMarkerRecord>,
 ) {
     let mut pos = 0usize;
     while pos + 24 <= buf.len() {
@@ -6821,10 +6996,13 @@ fn index_refr_headers_buf(
             index_refr_headers_buf(
                 &buf[pos + 24..pos + size],
                 owner,
+                world_form_id,
+                world_edid,
                 door_owners,
                 door_portals,
                 persistent_actors,
                 persistent_positions,
+                map_markers,
             );
             pos += size;
             continue;
@@ -6847,11 +7025,23 @@ fn index_refr_headers_buf(
                 let mut xtel: Option<DoorTeleport> = None;
                 let mut base_id: u32 = 0;
                 let mut edid = String::new();
+                let mut is_map_marker = false;
+                let mut marker_name = String::new();
+                let mut marker_flags: u8 = 0;
+                let mut marker_type: u16 = 0;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
-                        b"EDID" if is_actor => edid = read_cstr(sub_data),
-                        b"NAME" if is_actor && sub_data.len() >= 4 => {
+                        b"EDID" => edid = read_cstr(sub_data),
+                        b"NAME" if sub_data.len() >= 4 => {
                             base_id = u32_le(&sub_data[0..4]);
+                        }
+                        b"XMRK" if !is_actor => is_map_marker = true,
+                        b"FULL" if !is_actor => marker_name = read_cstr(sub_data),
+                        b"FNAM" if !is_actor && !sub_data.is_empty() => {
+                            marker_flags = sub_data[0];
+                        }
+                        b"TNAM" if !is_actor && sub_data.len() >= 2 => {
+                            marker_type = u16::from_le_bytes([sub_data[0], sub_data[1]]);
                         }
                         b"DATA" if sub_data.len() >= 12 => {
                             let p = [
@@ -6914,6 +7104,23 @@ fn index_refr_headers_buf(
                         flags: xt.flags,
                     });
                 }
+                if !is_actor && (is_map_marker || base_id == FORM_ID_MAP_MARKER_BASE) {
+                    if let Some(sp) = ref_pos {
+                        let w_id = world_form_id.unwrap_or(0);
+                        let w_edid = world_edid.unwrap_or_default().to_string();
+                        map_markers.push(MapMarkerRecord {
+                            form_id,
+                            edid: edid.clone(),
+                            full_name: marker_name,
+                            world_id: w_id,
+                            world_edid: w_edid,
+                            pos: sp,
+                            rot_z: ref_rot_z,
+                            flags: marker_flags,
+                            marker_type,
+                        });
+                    }
+                }
                 if is_actor && base_id != 0 {
                     if let Some(sp) = ref_pos {
                         persistent_actors.insert(
@@ -6936,6 +7143,7 @@ fn index_refr_headers_buf(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_wrld_group(
     reader: &mut BufferedCursor,
     mut pos: u64,
@@ -6945,6 +7153,7 @@ fn index_wrld_group(
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
+    map_markers: &mut Vec<MapMarkerRecord>,
 ) -> Result<()> {
     let mut hdr = [0u8; 24];
     while pos + 24 <= end {
@@ -6961,12 +7170,14 @@ fn index_wrld_group(
                 let world_idx = out_worlds.len().saturating_sub(1);
                 if let Some(world) = out_worlds.last_mut() {
                     let wid = world.form_id;
+                    let wedid = world.edid.clone();
                     index_cell_group(
                         reader,
                         pos + 24,
                         group_end,
                         Some(wid),
                         Some(world_idx),
+                        Some(&wedid),
                         true,
                         &mut world.cells,
                         Some(&mut world.persistent_grup),
@@ -6974,6 +7185,7 @@ fn index_wrld_group(
                         door_portals,
                         persistent_actors,
                         persistent_positions,
+                        map_markers,
                     )?;
                     for (idx, cell) in world.cells.iter().enumerate() {
                         if let Some(g) = cell.grid {
@@ -13861,6 +14073,124 @@ mod tests {
             assert!(real.weathers.len() > 15, "WTHR={}", real.weathers.len());
             assert!(real.climates.len() > 10, "CLMT={}", real.climates.len());
             assert!(real.leveled_npcs.len() > 100, "LVLN={}", real.leveled_npcs.len());
+        }
+    }
+
+    #[test]
+    fn phase4_map_marker_parsing_synthetic_and_real_mojave() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_p4_markers_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = |sig: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let rec = |sig: &[u8; 4], id: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], gtype: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&gtype.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+
+        let mut data_primm = [0u8; 24];
+        data_primm[0..4].copy_from_slice(&(-56752.0f32).to_le_bytes());
+        data_primm[4..8].copy_from_slice(&(-52992.0f32).to_le_bytes());
+        data_primm[8..12].copy_from_slice(&(5824.0f32).to_le_bytes());
+        data_primm[20..24].copy_from_slice(&(1.25f32).to_le_bytes());
+
+        let refr_marker = rec(
+            b"REFR",
+            0x000C_DF46,
+            &[
+                sub(b"EDID", b"PrimmMapMarker\0"),
+                sub(b"NAME", &FORM_ID_MAP_MARKER_BASE.to_le_bytes()),
+                sub(b"XMRK", &[]),
+                sub(b"FNAM", &[MAP_MARKER_FLAG_VISIBLE | MAP_MARKER_FLAG_CAN_TRAVEL_TO]),
+                sub(b"FULL", "普里姆\0".as_bytes()),
+                sub(b"TNAM", &1u16.to_le_bytes()),
+                sub(b"DATA", &data_primm),
+            ]
+            .concat(),
+        );
+        let persist_cell = rec(b"CELL", 0x000D_A727, &sub(b"DATA", &[0u8]));
+        let persist_g8 = grup(&0x000D_A727u32.to_le_bytes(), 8, &refr_marker);
+        let persist_g6 = grup(&0x000D_A727u32.to_le_bytes(), 6, &persist_g8);
+        let wrld = rec(
+            b"WRLD",
+            0x000D_A726,
+            &[sub(b"EDID", b"WastelandNV\0"), sub(b"FULL", b"Mojave Wasteland\0")].concat(),
+        );
+        let wrld_children = grup(&0x000D_A726u32.to_le_bytes(), 1, &[persist_cell, persist_g6].concat());
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        esm.extend_from_slice(&grup(b"WRLD", 0, &[wrld, wrld_children].concat()));
+
+        let path = dir.join("p4_markers.esm");
+        std::fs::write(&path, &esm).unwrap();
+        let idx = EsmIndex::open_at_path(&path).unwrap();
+        assert_eq!(idx.map_markers.len(), 1);
+        let m = &idx.map_markers[0];
+        assert_eq!(m.form_id, 0x000C_DF46);
+        assert_eq!(m.edid, "PrimmMapMarker");
+        assert_eq!(m.full_name, "普里姆");
+        assert_eq!(m.world_edid, "WastelandNV");
+        assert_eq!(m.marker_type, 1);
+        assert!(m.is_initially_visible());
+        assert!(m.can_initially_travel());
+        assert_eq!(m.grid(), (-14, -13));
+        assert!(idx.persistent_positions.contains_key(&0x000C_DF46));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify real EN & ZH Mojave Wasteland MapMarkers if local ESMs exist
+        let real_en = std::path::Path::new(
+            "/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm",
+        );
+        if real_en.is_file() {
+            let esm_en = EsmIndex::open_at_path(real_en).unwrap();
+            let mojave: Vec<_> = esm_en.map_markers_in_world("WastelandNV").collect();
+            assert!(
+                mojave.len() >= 150,
+                "Expected >= 150 Mojave map markers, got {}",
+                mojave.len()
+            );
+            assert!(esm_en.find_map_marker_by_edid_or_name("Goodsprings").is_some());
+            assert!(esm_en.find_map_marker_by_edid_or_name("PrimmMapMarker").is_some());
+            assert!(esm_en.find_map_marker_by_edid_or_name("MojaveOutpostMapMarker").is_some());
+            assert!(esm_en.find_map_marker_by_edid_or_name("NiptonMapMarker").is_some());
+            assert!(esm_en.find_map_marker_by_edid_or_name("NovacMapMarker").is_some());
+        }
+        let real_zh = std::path::Path::new(
+            "/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/gles/zh-hans/FalloutNV.esm",
+        );
+        if real_zh.is_file() {
+            let esm_zh = EsmIndex::open_at_path(real_zh).unwrap();
+            let mojave_zh: Vec<_> = esm_zh.map_markers_in_world("WastelandNV").collect();
+            assert!(mojave_zh.len() >= 150);
+            let primm = esm_zh.find_map_marker_by_edid_or_name("PrimmMapMarker").unwrap();
+            assert!(!primm.full_name.is_ascii(), "Expected localized ZH name for Primm, got '{}'", primm.full_name);
+            let novac = esm_zh.find_map_marker_by_edid_or_name("NovacMapMarker").unwrap();
+            assert!(!novac.full_name.is_ascii(), "Expected localized ZH name for Novac, got '{}'", novac.full_name);
         }
     }
 }

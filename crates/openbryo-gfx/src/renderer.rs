@@ -32,8 +32,12 @@ use crate::shader::{
     BackdropProgram, BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS,
 };
 
-/// Cap persistent cross-cell GPU texture cache at 96 MiB to stay safe on 1 GiB handhelds.
-const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Cap persistent cross-cell GPU texture cache strictly (`<= 64 MiB` on Linux handhelds,
+/// `<= 96 MiB` on macOS) with real `glDeleteTextures` eviction on tile/cell transitions.
+#[cfg(target_os = "linux")]
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_os = "linux"))]
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -1323,6 +1327,7 @@ pub struct Renderer {
     video_tex_size: (u32, u32),
     textures: HashMap<String, CachedTexture>,
     cache_gen: u64,
+    evicted_textures_total: usize,
     batches: Vec<GpuBatch>,
     actors: Vec<GpuActorGroup>,
     world_items: Vec<GpuWorldItem>,
@@ -1417,6 +1422,7 @@ impl Renderer {
             video_tex_size: (0, 0),
             textures: HashMap::new(),
             cache_gen: 1,
+            evicted_textures_total: 0,
             batches: Vec::new(),
             actors: Vec::new(),
             world_items: Vec::new(),
@@ -2482,11 +2488,36 @@ impl Renderer {
         id
     }
 
-    fn evict_stale_textures_if_needed(&mut self, cur_gen: u64) {
+    /// Current live GPU VRAM texture cache footprint (bytes).
+    pub fn texture_cache_bytes(&self) -> usize {
+        self.textures.values().map(|t| t.bytes).sum()
+    }
+
+    /// Cumulative count of GPU textures evicted via `glDeleteTextures`.
+    pub fn evicted_texture_count(&self) -> usize {
+        self.evicted_textures_total
+    }
+
+    /// Evict unreferenced GPU textures from earlier scene generations via real `glDeleteTextures`.
+    /// When `aggressive` is `true` (e.g. Fast Travel or major cell transition), trims down to 50%
+    /// of `MAX_TEXTURE_CACHE_BYTES` (or evicts all stale textures when over 50%); otherwise enforces
+    /// the strict `MAX_TEXTURE_CACHE_BYTES` cap (`<= 64 MiB` Linux, `<= 96 MiB` macOS).
+    pub fn evict_unreferenced_textures(&mut self, aggressive: bool) -> usize {
+        let cur_gen = self.cache_gen;
         let mut total_bytes: usize = self.textures.values().map(|t| t.bytes).sum();
-        if total_bytes <= MAX_TEXTURE_CACHE_BYTES {
-            return;
+        let trigger_bytes = if aggressive {
+            MAX_TEXTURE_CACHE_BYTES / 2
+        } else {
+            MAX_TEXTURE_CACHE_BYTES
+        };
+        if total_bytes <= trigger_bytes {
+            return 0;
         }
+        let target_bytes = if aggressive {
+            MAX_TEXTURE_CACHE_BYTES / 2
+        } else {
+            (MAX_TEXTURE_CACHE_BYTES * 3) / 4
+        };
         let mut candidates: Vec<(u64, String)> = self
             .textures
             .iter()
@@ -2494,8 +2525,9 @@ impl Renderer {
             .map(|(k, t)| (t.last_used_gen, k.clone()))
             .collect();
         candidates.sort_unstable_by_key(|(g, _)| *g);
+        let mut evicted = 0usize;
         for (_, key) in candidates {
-            if total_bytes <= (MAX_TEXTURE_CACHE_BYTES * 3) / 4 {
+            if total_bytes <= target_bytes {
                 break;
             }
             if let Some(removed) = self.textures.remove(&key) {
@@ -2504,9 +2536,19 @@ impl Renderer {
                     unsafe {
                         (self.gl.DeleteTextures)(1, &removed.id);
                     }
+                    evicted += 1;
+                    self.evicted_textures_total += 1;
                 }
             }
         }
+        if evicted > 0 {
+            self.recompute_texture_stats();
+        }
+        evicted
+    }
+
+    fn evict_stale_textures_if_needed(&mut self, _cur_gen: u64) {
+        let _ = self.evict_unreferenced_textures(false);
     }
 
     fn recompute_texture_stats(&mut self) {

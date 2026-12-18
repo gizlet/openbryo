@@ -1,5 +1,6 @@
 pub mod actors;
 pub mod cheats;
+pub mod companion;
 pub mod director;
 pub mod gameplay;
 pub mod identity;
@@ -15,6 +16,7 @@ pub mod scene;
 pub mod script;
 pub mod streaming;
 pub mod terrain;
+pub mod worldmap;
 
 use openbryo_formats::math::Aabb;
 

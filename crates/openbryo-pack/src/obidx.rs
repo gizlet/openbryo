@@ -15,7 +15,8 @@ use openbryo_formats::esm::{
     GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord, ImadColorKey, ImadFloatKey,
     ImadRecord, ImgsRecord, ImodRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
     LeveledNpcEntry, LeveledNpcRecord, LightRecord, LoadingScreenRecord, MagicEffectRecord,
-    MessageRecord, MiscRecord, MuscRecord, NpcRecord, PackageLocation, PackageRecord,
+    MapMarkerRecord, MessageRecord, MiscRecord, MuscRecord, NpcRecord, PackageLocation,
+    PackageRecord,
     PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
     PersistentActorMeta, ProjRecord, QuestObjective, QuestRecord, QuestStage, RaceGenderParts,
     RaceRecord, RcctRecord, RcpeRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord,
@@ -1011,6 +1012,20 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u32(e.npc_id);
             w.write_u16(e.count);
         }
+    }
+
+    // 56. Route A Phase 4: Persistent Worldspace Map Markers (`REFR` `XMRK`/`FULL`/`FNAM`/`TNAM`)
+    w.write_u32(esm.map_markers.len() as u32);
+    for mm in &esm.map_markers {
+        w.write_u32(mm.form_id);
+        w.write_str(&mm.edid);
+        w.write_str(&mm.full_name);
+        w.write_u32(mm.world_id);
+        w.write_str(&mm.world_edid);
+        w.write_f32x3(mm.pos);
+        w.write_f32(mm.rot_z);
+        w.write_u8(mm.flags);
+        w.write_u16(mm.marker_type);
     }
 
     w.into_bytes()
@@ -2626,6 +2641,23 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         );
     }
 
+    // 56. Route A Phase 4: Persistent Worldspace Map Markers (`REFR` `XMRK`)
+    let mm_n = r.read_u32()? as usize;
+    let mut map_markers = Vec::with_capacity(mm_n);
+    for _ in 0..mm_n {
+        map_markers.push(MapMarkerRecord {
+            form_id: r.read_u32()?,
+            edid: r.read_str()?,
+            full_name: r.read_str()?,
+            world_id: r.read_u32()?,
+            world_edid: r.read_str()?,
+            pos: r.read_f32x3()?,
+            rot_z: r.read_f32()?,
+            flags: r.read_u8()?,
+            marker_type: r.read_u16()?,
+        });
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -2686,7 +2718,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_leveled_npcs(leveled_npcs)
     .with_door_portals(door_portals)
     .with_persistent_actors(persistent_actors)
-    .with_persistent_positions(persistent_positions))
+    .with_persistent_positions(persistent_positions)
+    .with_map_markers(map_markers))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -3812,7 +3845,31 @@ mod tests {
                     count: 1,
                 }],
             },
-        )]));
+        )]))
+        .with_map_markers(vec![
+            MapMarkerRecord {
+                form_id: 0x000C_DF46,
+                edid: "PrimmMapMarker".into(),
+                full_name: "普里姆".into(),
+                world_id: 0x000D_A726,
+                world_edid: "WastelandNV".into(),
+                pos: [-56752.0, -52992.0, 5824.0],
+                rot_z: 0.75,
+                flags: 0x03,
+                marker_type: 1,
+            },
+            MapMarkerRecord {
+                form_id: 0x0009_289B,
+                edid: "NovacMapMarker".into(),
+                full_name: "诺瓦克".into(),
+                world_id: 0x000D_A726,
+                world_edid: "WastelandNV".into(),
+                pos: [22205.0, -32624.0, 7057.0],
+                rot_z: 1.5,
+                flags: 0x01,
+                marker_type: 3,
+            },
+        ]);
 
         let bytes = encode_esm_index(&esm);
         let dec = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
@@ -3829,6 +3886,11 @@ mod tests {
         assert_eq!(dec.weathers[&0x7001].sky_upper.day[2], 210);
         assert_eq!(dec.climates[&0x7002].weather_chances, vec![(0x7001, 100)]);
         assert_eq!(dec.leveled_npcs[&0x7003].entries[0].npc_id, 0x8001);
+        assert_eq!(dec.map_markers.len(), 2);
+        assert_eq!(dec.map_markers[0].full_name, "普里姆");
+        assert_eq!(dec.map_markers[0].marker_type, 1);
+        assert_eq!(dec.map_markers[1].full_name, "诺瓦克");
+        assert_eq!(dec.map_markers[1].grid(), (5, -8));
         let _ = &mut esm;
     }
 }

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process;
 
-use openbryo_pack::packer::{run_pack, PackConfig, PackMode, DEFAULT_PACK_CELLS};
+use openbryo_pack::packer::{run_pack, PackConfig, PackMode, PackPreset, DEFAULT_PACK_CELLS};
 
 pub fn run_pack_subcommand(args: &[String]) {
     let cfg = match parse_pack_args(args) {
@@ -16,26 +16,28 @@ pub fn run_pack_subcommand(args: &[String]) {
 
     if let Some(esm_ov) = &cfg.esm_override {
         println!(
-            "Packing {} (ESM override: {}) -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
+            "Packing {} (ESM override: {}) -> {} (preset={}, mode={}, max_tex={}, lod_ratio={:.2}, radius={}{})...",
             cfg.input.display(),
             esm_ov.display(),
             cfg.output.display(),
+            cfg.preset.as_str(),
             cfg.mode.as_str(),
             cfg.max_tex,
             cfg.lod_ratio,
             cfg.radius,
-            cfg.cells.len(),
+            if cfg.dry_run { ", dry-run" } else { "" },
         );
     } else {
         println!(
-            "Packing {} -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
+            "Packing {} -> {} (preset={}, mode={}, max_tex={}, lod_ratio={:.2}, radius={}{})...",
             cfg.input.display(),
             cfg.output.display(),
+            cfg.preset.as_str(),
             cfg.mode.as_str(),
             cfg.max_tex,
             cfg.lod_ratio,
             cfg.radius,
-            cfg.cells.len(),
+            if cfg.dry_run { ", dry-run" } else { "" },
         );
     }
 
@@ -46,6 +48,9 @@ pub fn run_pack_subcommand(args: &[String]) {
             process::exit(1);
         }
     };
+    if cfg.dry_run {
+        return;
+    }
 
     let m = &report.manifest;
     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
@@ -174,6 +179,10 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut intro_video: Option<PathBuf> = None;
     let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
+    let mut preset = PackPreset::Goodsprings;
+    let mut custom_cells = false;
+    let mut per_tile = false;
+    let mut dry_run = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -203,7 +212,21 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 if cells.is_empty() {
                     return Err("--cells list cannot be empty".into());
                 }
+                custom_cells = true;
             }
+            "--preset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--preset requires goodsprings|mojave-route|mojave-all")?;
+                preset = PackPreset::parse(v).ok_or_else(|| {
+                    format!(
+                        "invalid --preset '{v}' (expected goodsprings, mojave-route, or mojave-all)"
+                    )
+                })?;
+            }
+            "--per-tile" => per_tile = true,
+            "--dry-run" => dry_run = true,
             "--radius" => {
                 i += 1;
                 let v = args.get(i).ok_or("--radius requires an integer")?;
@@ -253,7 +276,11 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     }
 
     let input = input.ok_or("missing required --input <RAW_DATA_DIR>")?;
-    let output = output.ok_or("missing required --output <PACKED_DATA_DIR>")?;
+    let output = if dry_run {
+        output.unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        output.ok_or("missing required --output <PACKED_DATA_DIR>")?
+    };
     Ok(PackConfig {
         input,
         output,
@@ -267,6 +294,10 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         intro_video,
         esm_override,
         plugins,
+        preset,
+        custom_cells,
+        per_tile,
+        dry_run,
     })
 }
 
@@ -320,7 +351,10 @@ fn print_pack_usage() {
            --input <DIR>          Raw Bethesda game Data/ directory (required)\n\
            --output <DIR>         Target packed handheld Data/ directory (required)\n\
            --world <EDID>         Worldspace EDID for exterior cells (default: WastelandNV)\n\
-           --cells <LIST>         Comma-separated cell list (default: Goodsprings starter region)\n\
+           --preset <PRESET>      Pack preset: goodsprings (default), mojave-route, mojave-all\n\
+           --per-tile             Bake exterior cells as individual 1x1 streaming tiles\n\
+           --dry-run              Print resolved preset plan (interiors, tiles, hubs) without writing\n\
+           --cells <LIST>         Comma-separated cell list (overrides preset)\n\
            --radius <N>           Exterior cell grid radius (default: 1)\n\
            --max-tex <DIM>        Max texture dimension before ETC2 encode (default: 512)\n\
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\

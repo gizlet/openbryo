@@ -94,6 +94,86 @@ pub enum PipBoyTab {
     Map,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PipBoyMapMode {
+    #[default]
+    Local,
+    World,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorldMapMarkerUi {
+    pub form_id: u32,
+    pub name: String,
+    pub category_label: String,
+    pub marker_type: u16,
+    pub world_xy: [f32; 2],
+    pub grid: (i32, i32),
+    pub discovered: bool,
+    pub can_travel: bool,
+    pub is_quest_target: bool,
+    pub distance_meters: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipBoyWorldMapUi {
+    pub bounds_min: [f32; 2],
+    pub bounds_max: [f32; 2],
+    pub player_xy: [f32; 2],
+    pub player_yaw_deg: f32,
+    pub markers: Vec<WorldMapMarkerUi>,
+    pub selected: usize,
+    pub total_world_markers: usize,
+    pub discovered_count: usize,
+    pub quest_target_xy: Option<[f32; 2]>,
+    pub fast_travel_block_msg: Option<String>,
+    /// Named Mojave highway waypoints `(world_xy, short_label)` used to draw Highway 15 / 95 silhouette.
+    pub highway_polyline: Vec<[f32; 2]>,
+    pub clock_text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompanionWheelUiState {
+    pub companion_name: String,
+    pub is_non_humanoid: bool,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub stance_wait: bool,
+    pub prefer_melee: bool,
+    pub aggressive: bool,
+    pub follow_close: bool,
+    pub is_unconscious: bool,
+    pub equipped_weapon_name: String,
+    pub stimpak_count: u32,
+    /// 8 localized action labels ordered clockwise from North (`0=N .. 7=NW`).
+    pub slot_labels: [String; 8],
+    pub selected_slot: usize,
+    pub status_line: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompanionTransferItemRow {
+    pub form_id: u32,
+    pub name: String,
+    pub count: u32,
+    pub condition: Option<f32>,
+    pub equipped: bool,
+    pub weight: f32,
+    pub value: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompanionTransferUiState {
+    pub companion_name: String,
+    pub player_items: Vec<CompanionTransferItemRow>,
+    pub companion_items: Vec<CompanionTransferItemRow>,
+    /// `0` = Courier pane (Give), `1` = Companion pane (Take).
+    pub active_pane: u8,
+    pub player_selected: usize,
+    pub companion_selected: usize,
+    pub status_line: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalMapNpcKindUi {
     Friendly,
@@ -224,6 +304,9 @@ pub struct PipBoyUiState {
     pub radio_station: u8,
     pub radio_track: Option<String>,
     pub local_map: Option<PipBoyLocalMapUi>,
+    /// Route A Phase 4: Dual Local Map ↔ Mojave World Map toggle & world map data.
+    pub map_mode: PipBoyMapMode,
+    pub world_map: Option<PipBoyWorldMapUi>,
     /// Route A Phase 3: Radiation (`0..=1000`), Radiation Sickness tier label, 6-limb health (`0..=100`),
     /// active `MGEF` timed buffs `(label, remaining_secs)`, and real ESM `PERK` names.
     pub rads: f32,
@@ -707,6 +790,8 @@ pub enum UiOverlay {
     Settings(SettingsUiState),
     Death(DeathUiState),
     Loading(LoadingUiState),
+    CompanionWheel(CompanionWheelUiState),
+    CompanionTransfer(CompanionTransferUiState),
 }
 
 #[derive(Clone, Debug)]
@@ -1111,6 +1196,8 @@ impl HudRenderer {
                             | UiOverlay::SaveLoad(_)
                             | UiOverlay::Settings(_)
                             | UiOverlay::Death(_)
+                            | UiOverlay::CompanionWheel(_)
+                            | UiOverlay::CompanionTransfer(_)
                     )
                 {
                     let pad_x = 8.0 * s;
@@ -1262,6 +1349,8 @@ impl HudRenderer {
                                 | UiOverlay::Settings(_)
                                 | UiOverlay::Cheats(_)
                                 | UiOverlay::Death(_)
+                                | UiOverlay::CompanionWheel(_)
+                                | UiOverlay::CompanionTransfer(_)
                         )
                     {
                         let pad_x = 8.0 * s;
@@ -1309,6 +1398,12 @@ impl HudRenderer {
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
                     UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
+                    UiOverlay::CompanionWheel(cw) => {
+                        draw_companion_wheel_overlay(&mut cv, w, h, s, lang, cw)
+                    }
+                    UiOverlay::CompanionTransfer(ct) => {
+                        draw_companion_transfer_overlay(&mut cv, w, h, s, lang, ct)
+                    }
                 }
 
                 // 5b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
@@ -3256,16 +3351,29 @@ fn draw_pipboy_overlay(
             }
         }
         PipBoyTab::Map => {
-            draw_pipboy_local_map_tab(
-                cv,
-                px + pad_x,
-                content_top + 2.0 * s,
-                pw - pad_x * 2.0,
-                (footer_y - content_top - 10.0 * s).max(80.0 * s),
-                s,
-                lang,
-                pb.local_map.as_ref(),
-            );
+            if pb.map_mode == PipBoyMapMode::World {
+                draw_pipboy_world_map_tab(
+                    cv,
+                    px + pad_x,
+                    content_top + 2.0 * s,
+                    pw - pad_x * 2.0,
+                    (footer_y - content_top - 10.0 * s).max(80.0 * s),
+                    s,
+                    lang,
+                    pb.world_map.as_ref(),
+                );
+            } else {
+                draw_pipboy_local_map_tab(
+                    cv,
+                    px + pad_x,
+                    content_top + 2.0 * s,
+                    pw - pad_x * 2.0,
+                    (footer_y - content_top - 10.0 * s).max(80.0 * s),
+                    s,
+                    lang,
+                    pb.local_map.as_ref(),
+                );
+            }
         }
     }
 
@@ -3278,10 +3386,19 @@ fn draw_pipboy_overlay(
             "[L1/R1] 1-4 Tabs  [UP/DN] Move  [A] Track/Run  [B] Close",
             "[L1/R1] 切换标签  [上下] 选择  [A] 追踪/执行  [B] 关闭",
         ),
-        PipBoyTab::Map => lang.pick(
-            "[L1/R1] Tabs  [D-Pad] Pan  [X/L2/R2] Zoom  [Y] Center  [B] Close",
-            "[L1/R1] 切换标签  [方向] 平移  [X/L2/R2] 缩放  [Y] 居中  [B] 关闭",
-        ),
+        PipBoyTab::Map => {
+            if pb.map_mode == PipBoyMapMode::World {
+                lang.pick(
+                    "[L1/R1] Tabs  [D-Pad] Select  [A] Fast Travel  [X] Local Map  [Y] Courier  [B] Close",
+                    "[L1/R1] 标签  [方向] 选点  [A] 快速旅行  [X] 局部地图  [Y] 定位  [B] 关闭",
+                )
+            } else {
+                lang.pick(
+                    "[L1/R1] Tabs  [D-Pad] Pan  [X] World Map  [Y] Center  [B] Close",
+                    "[L1/R1] 标签  [方向] 平移  [X] 世界地图  [Y] 居中  [B] 关闭",
+                )
+            }
+        }
         PipBoyTab::Stats => {
             if pb.pending_level_up {
                 lang.pick(
@@ -3538,8 +3655,8 @@ fn draw_pipboy_local_map_tab(
 
     // Right Info & Legend Column
     let mut iy = y + 2.0 * s;
-    let hdr = lang.pick("LOCAL MAP", "局部地图");
-    cv.text_shadow(info_x, iy, s, hdr, COL_GREEN_TEXT, COL_SHADOW);
+    let hdr = lang.pick("LOCAL MAP  [X] WORLD", "局部地图 · [X] 世界地图");
+    cv.text_shadow(info_x, iy, s, &cv.truncate(hdr, s, info_w), COL_GREEN_TEXT, COL_SHADOW);
     iy += line_h + 2.0 * s;
     for line in cv.wrap(&map.location_name, s, info_w).into_iter().take(2) {
         cv.text_shadow(info_x, iy, s, &line, COL_AMBER_BRIGHT, COL_SHADOW);
@@ -3602,6 +3719,748 @@ fn draw_pipboy_local_map_tab(
         );
         iy += line_h;
     }
+}
+
+/// Real Data-Driven Pip-Boy Tab 4 **Mojave World Map** (`WastelandNV` ESM MapMarkers).
+#[allow(clippy::too_many_arguments)]
+fn draw_pipboy_world_map_tab(
+    cv: &mut HudCanvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    wm_opt: Option<&PipBoyWorldMapUi>,
+) {
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+
+    let map_w = ((w - 10.0 * s) * 0.65).floor();
+    let info_x = x + map_w + 10.0 * s;
+    let info_w = (w - map_w - 10.0 * s).max(120.0 * s);
+
+    // Outer CRT amber phosphor viewport
+    cv.panel(x, y, map_w, h, 1.5 * s, [10, 12, 7, 246], COL_AMBER);
+    let mx0 = x + 4.0 * s;
+    let my0 = y + 4.0 * s;
+    let mw = (map_w - 8.0 * s).max(32.0);
+    let mh = (h - 8.0 * s).max(32.0);
+    let mx1 = mx0 + mw;
+    let my1 = my0 + mh;
+
+    // Subtle lat/lon topographic grid
+    let grid_col = [52, 43, 18, 86];
+    for gx in 1..6 {
+        let px = mx0 + (gx as f32) * (mw / 6.0);
+        cv.rect(px, my0, 1.0, mh, grid_col);
+    }
+    for gy in 1..5 {
+        let py = my0 + (gy as f32) * (mh / 5.0);
+        cv.rect(mx0, py, mw, 1.0, grid_col);
+    }
+
+    let Some(wm) = wm_opt else {
+        cv.text_shadow(
+            mx0 + 12.0 * s,
+            my0 + 12.0 * s,
+            s,
+            lang.pick("NO WORLD MAP DATA", "暂无莫哈韦世界地图数据"),
+            COL_AMBER_DIM,
+            COL_SHADOW,
+        );
+        return;
+    };
+
+    let span_x = (wm.bounds_max[0] - wm.bounds_min[0]).max(1000.0);
+    let span_y = (wm.bounds_max[1] - wm.bounds_min[1]).max(1000.0);
+    let pad = 10.0 * s;
+    let inner_w = (mw - pad * 2.0).max(24.0);
+    let inner_h = (mh - pad * 2.0).max(24.0);
+
+    let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
+        let nx = ((wx - wm.bounds_min[0]) / span_x).clamp(0.0, 1.0);
+        let ny = ((wy - wm.bounds_min[1]) / span_y).clamp(0.0, 1.0);
+        (mx0 + pad + nx * inner_w, my0 + pad + (1.0 - ny) * inner_h)
+    };
+
+    // Mojave desert topographic contour rings (Spring Mountains West, El Dorado Dry Lake SE, Black Mountain center)
+    let contour_col = [68, 56, 22, 85];
+    let contour_rings: &[&[(f32, f32)]] = &[
+        // Western Spring Mountains ridge (Charleston / Goodsprings ridge)
+        &[
+            (-98000.0, 82000.0),
+            (-72000.0, 62000.0),
+            (-64000.0, 14000.0),
+            (-76000.0, -34000.0),
+            (-96000.0, -78000.0),
+            (-104000.0, 20000.0),
+            (-98000.0, 82000.0),
+        ],
+        // Central Mojave basin contour (Vegas Valley -> Primm Valley -> Novac Valley)
+        &[
+            (-42000.0, 110000.0),
+            (32000.0, 96000.0),
+            (54000.0, 12000.0),
+            (36000.0, -68000.0),
+            (-26000.0, -98000.0),
+            (-64000.0, -64000.0),
+            (-48000.0, 32000.0),
+            (-42000.0, 110000.0),
+        ],
+    ];
+    for ring in contour_rings {
+        for win in ring.windows(2) {
+            let (x0, y0) = to_screen(win[0].0, win[0].1);
+            let (x1, y1) = to_screen(win[1].0, win[1].1);
+            if let Some((cx0, cy0, cx1, cy1)) = clip_segment_rect(x0, y0, x1, y1, mx0, my0, mx1, my1)
+            {
+                cv.thick_line(cx0, cy0, cx1, cy1, (1.0 * s).max(1.0), contour_col);
+            }
+        }
+    }
+
+    // Colorado River & Lake Mead eastern edge silhouette
+    let river_pts: &[(f32, f32)] = &[
+        (82000.0, 138000.0),
+        (92000.0, 102000.0),
+        (78000.0, 74000.0),
+        (86000.0, 48000.0),
+        (74700.0, 24800.0), // Hoover Dam
+        (69000.0, -14000.0),
+        (72000.0, -56000.0),
+        (61000.0, -94000.0),
+        (66000.0, -122000.0),
+    ];
+    let river_glow = [74, 132, 92, 96];
+    let river_core = [110, 194, 134, 185];
+    for win in river_pts.windows(2) {
+        let (x0, y0) = to_screen(win[0].0, win[0].1);
+        let (x1, y1) = to_screen(win[1].0, win[1].1);
+        if let Some((cx0, cy0, cx1, cy1)) = clip_segment_rect(x0, y0, x1, y1, mx0, my0, mx1, my1) {
+            cv.thick_line(cx0, cy0, cx1, cy1, (4.2 * s).max(2.5), river_glow);
+            cv.thick_line(cx0, cy0, cx1, cy1, (1.6 * s).max(1.2), river_core);
+        }
+    }
+
+    // Highway 15 / 95 Mojave Main Quest route polyline
+    let road_glow = [196, 140, 38, 95];
+    let road_line = [235, 178, 62, 185];
+    for win in wm.highway_polyline.windows(2) {
+        let (x0, y0) = to_screen(win[0][0], win[0][1]);
+        let (x1, y1) = to_screen(win[1][0], win[1][1]);
+        if let Some((cx0, cy0, cx1, cy1)) = clip_segment_rect(x0, y0, x1, y1, mx0, my0, mx1, my1) {
+            cv.thick_line(cx0, cy0, cx1, cy1, (3.0 * s).max(2.0), road_glow);
+            cv.thick_line(cx0, cy0, cx1, cy1, (1.3 * s).max(1.0), road_line);
+        }
+    }
+
+    let sel_idx = wm.selected.min(wm.markers.len().saturating_sub(1));
+
+    // Plot ALL visible/discovered real ESM MapMarkers with Fallout-authentic category glyphs!
+    for (idx, mk) in wm.markers.iter().enumerate() {
+        let (sx, sy) = to_screen(mk.world_xy[0], mk.world_xy[1]);
+        if sx < mx0 + 2.0 || sx > mx1 - 2.0 || sy < my0 + 2.0 || sy > my1 - 2.0 {
+            continue;
+        }
+        let is_sel = idx == sel_idx;
+        let col = if is_sel {
+            [255, 248, 178, 255]
+        } else if mk.discovered {
+            COL_AMBER_BRIGHT
+        } else {
+            [148, 114, 48, 178]
+        };
+
+        // Active tracked quest target gold beacon ring
+        if mk.is_quest_target {
+            cv.circle_ring(sx, sy, 8.5 * s, (1.6 * s).max(1.2), 16, [255, 230, 74, 235]);
+        }
+
+        let r = if is_sel { 4.8 * s } else if mk.discovered { 3.6 * s } else { 2.8 * s };
+        draw_map_marker_glyph(cv, sx, sy, r, mk.marker_type, mk.discovered || is_sel, col);
+
+        // Selected marker: crisp Fallout 4-corner bracket reticle
+        if is_sel {
+            let b = 8.0 * s;
+            let t = (1.6 * s).max(1.2);
+            let arm = 3.5 * s;
+            let rcol = [255, 245, 160, 255];
+            // TL
+            cv.rect(sx - b, sy - b, arm, t, rcol);
+            cv.rect(sx - b, sy - b, t, arm, rcol);
+            // TR
+            cv.rect(sx + b - arm, sy - b, arm, t, rcol);
+            cv.rect(sx + b - t, sy - b, t, arm, rcol);
+            // BL
+            cv.rect(sx - b, sy + b - t, arm, t, rcol);
+            cv.rect(sx - b, sy + b - arm, t, arm, rcol);
+            // BR
+            cv.rect(sx + b - arm, sy + b - t, arm, t, rcol);
+            cv.rect(sx + b - t, sy + b - arm, t, arm, rcol);
+        }
+    }
+
+    // Live Courier chevron
+    let (px, py) = to_screen(wm.player_xy[0], wm.player_xy[1]);
+    let yaw = wm.player_yaw_deg.to_radians();
+    let fx = yaw.sin();
+    let fy = -yaw.cos();
+    let rx = -fy;
+    let ry = fx;
+    let tip = (px + fx * 7.5 * s, py + fy * 7.5 * s);
+    let left_pt = (px - fx * 4.5 * s - rx * 4.2 * s, py - fy * 4.5 * s - ry * 4.2 * s);
+    let right_pt = (px - fx * 4.5 * s + rx * 4.2 * s, py - fy * 4.5 * s + ry * 4.2 * s);
+    cv.tri(tip.0, tip.1, left_pt.0, left_pt.1, right_pt.0, right_pt.1, COL_GREEN_TEXT);
+
+    // Floating callout label for the currently selected marker (clamped safely inside viewport!)
+    if let Some(sel_mk) = wm.markers.get(sel_idx) {
+        let (sx, sy) = to_screen(sel_mk.world_xy[0], sel_mk.world_xy[1]);
+        let lbl = cv.truncate(&sel_mk.name, s * 0.90, mw * 0.56);
+        let lw = cv.measure(&lbl, s * 0.90) + 8.0 * s;
+        let lh = cv.text_h(s * 0.90) + 4.0 * s;
+        let lx = (sx - lw * 0.5).clamp(mx0 + 3.0 * s, (mx1 - lw - 3.0 * s).max(mx0 + 3.0 * s));
+        let ly = if sy - lh - 11.0 * s >= my0 + 18.0 * s {
+            sy - lh - 11.0 * s
+        } else {
+            (sy + 11.0 * s).min(my1 - lh - 3.0 * s)
+        };
+        cv.panel(lx, ly, lw, lh, 1.0, [14, 16, 10, 236], COL_AMBER_BRIGHT);
+        cv.text_shadow(lx + 4.0 * s, ly + 2.0 * s, s * 0.90, &lbl, [255, 248, 178, 255], COL_SHADOW);
+    }
+
+    // Subtle top-left badge inside CRT map viewport
+    let badge = lang.pick("MOJAVE WASTELAND", "莫哈韦废土 · 世界地图");
+    let bw = cv.measure(badge, s * 0.85) + 8.0 * s;
+    let bh = cv.text_h(s * 0.85) + 4.0 * s;
+    cv.panel(mx0 + 4.0 * s, my0 + 4.0 * s, bw, bh, 1.0, [12, 14, 9, 224], COL_AMBER_DIM);
+    cv.text_shadow(mx0 + 8.0 * s, my0 + 6.0 * s, s * 0.85, badge, COL_AMBER_BRIGHT, COL_SHADOW);
+
+    // Compass rose "N" indicator top-right of map viewport
+    cv.text_shadow(
+        mx1 - 14.0 * s,
+        my0 + 5.0 * s,
+        s * 0.85,
+        lang.pick("N", "北"),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+
+    // ---- Right Info Panel ----
+    let mut iy = y + 2.0 * s;
+    let hdr = lang.pick("WORLD MAP · [X] LOCAL", "世界地图 · [X] 局部地图");
+    cv.text_shadow(info_x, iy, s, &cv.truncate(hdr, s, info_w), COL_GREEN_TEXT, COL_SHADOW);
+    iy += line_h + 2.0 * s;
+
+    let disc_summary = match lang {
+        UiLang::En => format!("DISCOVERED: {}/{}  {}", wm.discovered_count, wm.total_world_markers, wm.clock_text),
+        UiLang::Zh => format!("已发现: {}/{}  {}", wm.discovered_count, wm.total_world_markers, wm.clock_text),
+    };
+    cv.text_shadow(info_x, iy, s * 0.90, &cv.truncate(&disc_summary, s * 0.90, info_w), COL_AMBER, COL_SHADOW);
+    iy += line_h + 2.0 * s;
+    cv.rect(info_x, iy, info_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+    iy += 6.0 * s;
+
+    if let Some(mk) = wm.markers.get(sel_idx) {
+        for line in cv.wrap(&mk.name, s * 1.04, info_w).into_iter().take(2) {
+            cv.text_shadow(info_x, iy, s * 1.04, &line, [255, 246, 170, 255], COL_SHADOW);
+            iy += line_h + 1.0 * s;
+        }
+        let cat_line = match lang {
+            UiLang::En => format!("Type: {}", mk.category_label),
+            UiLang::Zh => format!("类别: {}", mk.category_label),
+        };
+        cv.text_shadow(info_x, iy, s * 0.92, &cv.truncate(&cat_line, s * 0.92, info_w), COL_AMBER, COL_SHADOW);
+        iy += line_h;
+
+        let dist_m = mk.distance_meters.round() as u32;
+        let dist_line = match lang {
+            UiLang::En => format!("Dist: {dist_m} m  ({},{})", mk.grid.0, mk.grid.1),
+            UiLang::Zh => format!("距离: {dist_m} 米  ({},{})", mk.grid.0, mk.grid.1),
+        };
+        cv.text_shadow(info_x, iy, s * 0.92, &cv.truncate(&dist_line, s * 0.92, info_w), COL_AMBER, COL_SHADOW);
+        iy += line_h;
+
+        let state_txt = if mk.discovered {
+            lang.pick("Status: DISCOVERED", "状态: 已发现")
+        } else {
+            lang.pick("Status: UNDISCOVERED", "状态: 未发现")
+        };
+        cv.text_shadow(
+            info_x,
+            iy,
+            s * 0.92,
+            &cv.truncate(state_txt, s * 0.92, info_w),
+            if mk.discovered { COL_GREEN_TEXT } else { COL_AMBER_DIM },
+            COL_SHADOW,
+        );
+        iy += line_h;
+
+        if mk.is_quest_target {
+            cv.text_shadow(
+                info_x,
+                iy,
+                s * 0.92,
+                &cv.truncate(lang.pick("* ACTIVE QUEST TARGET", "★ 当前追踪任务目标"), s * 0.92, info_w),
+                [255, 232, 82, 255],
+                COL_SHADOW,
+            );
+            iy += line_h;
+        }
+
+        iy += 4.0 * s;
+        cv.rect(info_x, iy, info_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+        iy += 6.0 * s;
+
+        if mk.can_travel {
+            let ft_h = (th + 10.0 * s).min((y + h - iy - 4.0 * s).max(th + 4.0 * s));
+            cv.panel(info_x, iy, info_w, ft_h, 1.2 * s, [24, 48, 22, 220], COL_GREEN_TEXT);
+            let ft_lbl = lang.pick("[A] FAST TRAVEL", "[A] 快速旅行");
+            cv.text_shadow(
+                info_x + 6.0 * s,
+                iy + (ft_h - th) * 0.5,
+                s,
+                &cv.truncate(ft_lbl, s, info_w - 12.0 * s),
+                COL_GREEN_TEXT,
+                COL_SHADOW,
+            );
+            iy += ft_h + 6.0 * s;
+        } else {
+            let reason = wm
+                .fast_travel_block_msg
+                .as_deref()
+                .unwrap_or_else(|| {
+                    if !mk.discovered {
+                        lang.pick("Undiscovered location", "尚未发现，无法快速旅行")
+                    } else {
+                        lang.pick("Fast travel blocked", "当前无法快速旅行")
+                    }
+                });
+            for line in cv.wrap(reason, s * 0.88, info_w).into_iter().take(2) {
+                cv.text_shadow(info_x, iy, s * 0.88, &line, COL_RED_BRIGHT, COL_SHADOW);
+                iy += line_h * 0.92;
+            }
+            iy += 4.0 * s;
+        }
+    }
+
+    // Compact legend at bottom of right panel if space allows
+    let legend_rows: [([u8; 4], &str); 4] = [
+        (COL_AMBER_BRIGHT, lang.pick("Discovered", "已发现地标")),
+        ([148, 114, 48, 220], lang.pick("Undiscovered", "未发现地标")),
+        (COL_GREEN_TEXT, lang.pick("Courier", "信使当前位置")),
+        ([255, 232, 82, 255], lang.pick("Quest Marker", "任务目标")),
+    ];
+    for (col, label) in legend_rows {
+        if iy + th > y + h - 2.0 * s {
+            break;
+        }
+        cv.rect(info_x + 1.0 * s, iy + 3.0 * s, 6.5 * s, 6.5 * s, col);
+        cv.text_shadow(
+            info_x + 11.0 * s,
+            iy,
+            s * 0.88,
+            &cv.truncate(label, s * 0.88, (info_w - 13.0 * s).max(40.0)),
+            COL_AMBER,
+            COL_SHADOW,
+        );
+        iy += line_h * 0.92;
+    }
+}
+
+/// Draw distinct Fallout-authentic map marker icons by ESM `TNAM` category.
+fn draw_map_marker_glyph(
+    cv: &mut HudCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    marker_type: u16,
+    filled: bool,
+    col: [u8; 4],
+) {
+    if !filled {
+        // Hollow crisp outline square/diamond for undiscovered visible markers
+        let t = (1.1f32).max(r * 0.30);
+        cv.rect(cx - r, cy - r, r * 2.0, t, col);
+        cv.rect(cx - r, cy + r - t, r * 2.0, t, col);
+        cv.rect(cx - r, cy - r, t, r * 2.0, col);
+        cv.rect(cx + r - t, cy - r, t, r * 2.0, col);
+        return;
+    }
+    match marker_type {
+        // City / Settlement: iconic town skyline / house silhouette
+        1 | 2 => {
+            cv.rect(cx - r, cy - r * 0.4, r * 2.0, r * 1.4, col);
+            cv.tri(cx, cy - r * 1.35, cx - r * 1.1, cy - r * 0.3, cx + r * 1.1, cy - r * 0.3, col);
+        }
+        // Encampment / NaturalLandmark / Cave: tent / desert peak triangle
+        3 | 4 | 5 => {
+            cv.tri(cx, cy - r * 1.25, cx - r * 1.15, cy + r, cx + r * 1.15, cy + r, col);
+        }
+        // Vault: gear ring + center dot
+        14 => {
+            cv.circle_ring(cx, cy, r * 1.1, (r * 0.45).max(1.2), 10, col);
+            cv.rect(cx - r * 0.35, cy - r * 0.35, r * 0.7, r * 0.7, col);
+        }
+        // Military / Monument: diamond star
+        7 | 8 => {
+            cv.diamond(cx, cy, r * 1.25, col);
+        }
+        // Factory / Office / Ruins / Other: crisp solid block with inner notch
+        _ => {
+            cv.rect(cx - r * 0.9, cy - r * 0.9, r * 1.8, r * 1.8, col);
+        }
+    }
+}
+
+/// Authentic Fallout: New Vegas **Octagonal 8-Slot Companion Wheel** (`UiOverlay::CompanionWheel`).
+#[allow(clippy::too_many_arguments)]
+fn draw_companion_wheel_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    cw: &CompanionWheelUiState,
+) {
+    // Subtle dark scrim keeps the live 3D companion (ED-E / Boone) visible in the background!
+    cv.rect(0.0, 0.0, w, h, [8, 9, 5, 138]);
+
+    let cx = w * 0.5;
+    let cy = h * 0.485;
+    let hub_w = (158.0 * s).min(w * 0.28);
+    let hub_h = (98.0 * s).min(h * 0.24);
+    let card_w = (134.0 * s).min(w * 0.23);
+    let card_h = (34.0 * s).min(h * 0.085);
+
+    // 8 symmetrical radial positions (N, NE, E, SE, S, SW, W, NW) with zero overlap at 640×480!
+    let rx_card = (186.0 * s).min(w * 0.31);
+    let ry_card = (106.0 * s).min(h * 0.24);
+    let dx_diag = (156.0 * s).min(w * 0.26);
+    let dy_diag = (74.0 * s).min(h * 0.165);
+    let slot_centers: [(f32, f32); 8] = [
+        (cx, cy - ry_card),             // 0: N  (Follow / Wait)
+        (cx + dx_diag, cy - dy_diag),   // 1: NE (Ranged / Melee)
+        (cx + rx_card, cy),             // 2: E  (Aggressive / Passive)
+        (cx + dx_diag, cy + dy_diag),   // 3: SE (Distance / Close)
+        (cx, cy + ry_card),             // 4: S  (Open Inventory)
+        (cx - dx_diag, cy + dy_diag),   // 5: SW (Use Stimpak)
+        (cx - rx_card, cy),             // 6: W  (Talk)
+        (cx - dx_diag, cy - dy_diag),   // 7: NW (Dismiss)
+    ];
+
+    // Title banner at top of screen
+    let title = match lang {
+        UiLang::En => format!("COMPANION WHEEL · {}", cw.companion_name),
+        UiLang::Zh => format!("同伴指挥轮盘 · {}", cw.companion_name),
+    };
+    let tw = cv.measure(&title, s * 1.12);
+    let tb_w = (tw + 28.0 * s).min(w - 24.0 * s);
+    let tb_h = cv.text_h(s * 1.12) + 10.0 * s;
+    let tb_x = (w - tb_w) * 0.5;
+    let tb_y = 14.0 * s;
+    cv.double_panel(tb_x, tb_y, tb_w, tb_h, s, [14, 15, 9, 238], COL_AMBER);
+    cv.text_shadow(
+        tb_x + (tb_w - tw).max(8.0 * s) * 0.5,
+        tb_y + 5.0 * s,
+        s * 1.12,
+        &cv.truncate(&title, s * 1.12, tb_w - 16.0 * s),
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+
+    // Outer octagonal phosphor connector ring + radial spokes from hub to every wedge
+    let sel_slot = cw.selected_slot % 8;
+    for i in 0..8 {
+        let (x0, y0) = slot_centers[i];
+        let (x1, y1) = slot_centers[(i + 1) % 8];
+        cv.thick_line(x0, y0, x1, y1, (1.2 * s).max(1.0), [126, 94, 34, 120]);
+        let spoke_col = if i == sel_slot {
+            COL_AMBER_BRIGHT
+        } else {
+            [115, 86, 32, 130]
+        };
+        let spoke_w = if i == sel_slot { (2.4 * s).max(1.8) } else { (1.2 * s).max(1.0) };
+        cv.thick_line(cx, cy, x0, y0, spoke_w, spoke_col);
+    }
+
+    // Center Hub Card: Companion identity, HP bar, stance summary, active weapon
+    let hx = cx - hub_w * 0.5;
+    let hy = cy - hub_h * 0.5;
+    cv.double_panel(hx, hy, hub_w, hub_h, s, [15, 17, 10, 246], COL_AMBER_BRIGHT);
+
+    let th = cv.text_h(s);
+    let lh = cv.line_h(s * 0.90);
+    let mut ty = hy + 7.0 * s;
+    let name_line = cv.truncate(&cw.companion_name, s * 1.05, hub_w - 14.0 * s);
+    let nw = cv.measure(&name_line, s * 1.05);
+    cv.text_shadow(cx - nw * 0.5, ty, s * 1.05, &name_line, [255, 248, 176, 255], COL_SHADOW);
+    ty += lh + 2.0 * s;
+
+    let status_txt = if cw.is_unconscious {
+        lang.pick("UNCONSCIOUS", "昏迷恢复中")
+    } else if cw.stance_wait {
+        lang.pick("WAITING", "原地待命中")
+    } else {
+        lang.pick("FOLLOWING", "正在跟随")
+    };
+    let st_col = if cw.is_unconscious {
+        COL_RED_BRIGHT
+    } else if cw.stance_wait {
+        COL_AMBER
+    } else {
+        COL_GREEN_TEXT
+    };
+    let sw = cv.measure(status_txt, s * 0.85);
+    cv.text_shadow(cx - sw * 0.5, ty, s * 0.85, status_txt, st_col, COL_SHADOW);
+    ty += lh;
+
+    // HP bar inside hub
+    let bar_x = hx + 10.0 * s;
+    let bar_w = hub_w - 20.0 * s;
+    let bar_h = (8.0 * s).max(5.0);
+    let hp_frac = if cw.max_hp > 0.0 {
+        (cw.hp / cw.max_hp).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    cv.bar(bar_x, ty + 1.0 * s, bar_w, bar_h, hp_frac, if hp_frac < 0.3 { COL_RED_BRIGHT } else { COL_GREEN_TEXT });
+    let hp_lbl = format!("HP {:.0}/{:.0}", cw.hp, cw.max_hp);
+    let hpw = cv.measure(&hp_lbl, s * 0.80);
+    cv.text_shadow(cx - hpw * 0.5, ty + bar_h + 3.0 * s, s * 0.80, &hp_lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+    ty += bar_h + lh + 2.0 * s;
+
+    // Stance tags (Weapon + Aggression + Spacing)
+    let stance_tags = if lang.is_zh() {
+        format!(
+            "{}·{}·{}",
+            if cw.prefer_melee { "近战" } else { "远程" },
+            if cw.aggressive { "积极" } else { "被动" },
+            if cw.follow_close { "贴身" } else { "远距" },
+        )
+    } else {
+        format!(
+            "{}·{}·{}",
+            if cw.prefer_melee { "MELEE" } else { "RNG" },
+            if cw.aggressive { "AGG" } else { "PAS" },
+            if cw.follow_close { "CLOSE" } else { "FAR" },
+        )
+    };
+    let tag_t = cv.truncate(&stance_tags, s * 0.80, hub_w - 12.0 * s);
+    let tag_w = cv.measure(&tag_t, s * 0.80);
+    cv.text_shadow(cx - tag_w * 0.5, ty, s * 0.80, &tag_t, COL_AMBER, COL_SHADOW);
+    ty += lh * 0.92;
+
+    if ty + th * 0.78 <= hy + hub_h - 4.0 * s && !cw.equipped_weapon_name.is_empty() {
+        let wlbl = cv.truncate(&cw.equipped_weapon_name, s * 0.78, hub_w - 14.0 * s);
+        let ww = cv.measure(&wlbl, s * 0.78);
+        cv.text_shadow(cx - ww * 0.5, ty, s * 0.78, &wlbl, COL_AMBER_DIM, COL_SHADOW);
+    }
+
+    // 8 Radial Slot Cards
+    for (i, &(scx, scy)) in slot_centers.iter().enumerate() {
+        let is_sel = i == sel_slot;
+        let bx = scx - card_w * 0.5;
+        let by = scy - card_h * 0.5;
+        let (bg, edge, txt_col) = if is_sel {
+            ([64, 48, 16, 248], [255, 245, 160, 255], [255, 250, 190, 255])
+        } else if i == 7 {
+            ([26, 15, 11, 232], [176, 104, 52, 220], COL_AMBER)
+        } else {
+            ([15, 17, 10, 234], COL_AMBER_DIM, COL_AMBER)
+        };
+        if is_sel {
+            cv.double_panel(bx, by, card_w, card_h, s, bg, edge);
+        } else {
+            cv.panel(bx, by, card_w, card_h, 1.2 * s, bg, edge);
+        }
+
+        let num_tag = format!("{}", i + 1);
+        let raw_label = if i == 5 {
+            format!("{} (x{})", cw.slot_labels[i], cw.stimpak_count)
+        } else {
+            cw.slot_labels[i].clone()
+        };
+        let label = format!("{num_tag}. {raw_label}");
+        let shown = cv.truncate(&label, s * 0.92, card_w - 12.0 * s);
+        let lw = cv.measure(&shown, s * 0.92);
+        let lth = cv.text_h(s * 0.92);
+        cv.text_shadow(
+            bx + (card_w - lw).max(6.0 * s) * 0.5,
+            by + (card_h - lth) * 0.5,
+            s * 0.92,
+            &shown,
+            txt_col,
+            COL_SHADOW,
+        );
+    }
+
+    // Status feedback & footer controls bar
+    let foot_h = (28.0 * s).max(th + 10.0 * s);
+    let foot_y = h - foot_h - 10.0 * s;
+    let foot_w = (w - 36.0 * s).min(600.0 * s);
+    let foot_x = (w - foot_w) * 0.5;
+    cv.panel(foot_x, foot_y, foot_w, foot_h, 1.2 * s, [13, 15, 9, 236], COL_AMBER_DIM);
+    let footer_txt = if !cw.status_line.is_empty() {
+        cw.status_line.as_str()
+    } else {
+        lang.pick(
+            "[D-Pad / 1-8] Select Command   [A/Enter] Execute   [B/Esc] Close",
+            "[方向 / 1-8] 选择指令   [A/Enter] 确认执行   [B/Esc] 关闭轮盘",
+        )
+    };
+    let shown_ft = cv.truncate(footer_txt, s * 0.92, foot_w - 16.0 * s);
+    let ftw = cv.measure(&shown_ft, s * 0.92);
+    cv.text_shadow(
+        foot_x + (foot_w - ftw).max(8.0 * s) * 0.5,
+        foot_y + (foot_h - cv.text_h(s * 0.92)) * 0.5,
+        s * 0.92,
+        &shown_ft,
+        if !cw.status_line.is_empty() { COL_GREEN_TEXT } else { COL_AMBER },
+        COL_SHADOW,
+    );
+}
+
+/// 2-Pane Companion Shared Inventory Modal (`OpenTeammateContainer` / `UiOverlay::CompanionTransfer`).
+#[allow(clippy::too_many_arguments)]
+fn draw_companion_transfer_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    ct: &CompanionTransferUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, [6, 7, 4, 178]);
+    let pw = (w - 40.0 * s).min(588.0 * s);
+    let ph = (h - 46.0 * s).min(416.0 * s);
+    let px = (w - pw) * 0.5;
+    let py = (h - ph) * 0.5;
+    cv.double_panel(px, py, pw, ph, s, [13, 15, 9, 246], COL_AMBER);
+
+    let pad = 12.0 * s;
+    let th = cv.text_h(s);
+    let row_h = cv.row_h(s);
+    let title = match lang {
+        UiLang::En => format!("COMPANION GEAR EXCHANGE · {}", ct.companion_name),
+        UiLang::Zh => format!("同伴装备交换 · {}", ct.companion_name),
+    };
+    cv.text_shadow(px + pad, py + 8.0 * s, s * 1.06, &cv.truncate(&title, s * 1.06, pw - pad * 2.0), COL_AMBER_BRIGHT, COL_SHADOW);
+    let top_y = py + th + 16.0 * s;
+    cv.rect(px + pad, top_y, pw - pad * 2.0, (1.2 * s).max(1.0), COL_AMBER_DIM);
+
+    let col_gap = 10.0 * s;
+    let col_w = ((pw - pad * 2.0 - col_gap) * 0.5).floor();
+    let list_y = top_y + 8.0 * s;
+    let foot_y = py + ph - th - 12.0 * s;
+    let list_h = (foot_y - list_y - 10.0 * s).max(80.0 * s);
+
+    let panes: [(&str, &[CompanionTransferItemRow], usize, bool); 2] = [
+        (
+            lang.pick("COURIER INVENTORY (Give ->)", "信使背包 (交付 ->)"),
+            &ct.player_items,
+            ct.player_selected,
+            ct.active_pane == 0,
+        ),
+        (
+            &format!(
+                "{} ({})",
+                ct.companion_name,
+                lang.pick("<- Take", "<- 取回")
+            ),
+            &ct.companion_items,
+            ct.companion_selected,
+            ct.active_pane == 1,
+        ),
+    ];
+
+    for (p_idx, (hdr, rows, sel, active)) in panes.iter().enumerate() {
+        let bx = px + pad + (p_idx as f32) * (col_w + col_gap);
+        cv.panel(
+            bx,
+            list_y,
+            col_w,
+            list_h,
+            if *active { 1.6 * s } else { 1.0 * s },
+            [11, 13, 8, 232],
+            if *active { COL_AMBER_BRIGHT } else { COL_AMBER_DIM },
+        );
+        cv.text_shadow(
+            bx + 6.0 * s,
+            list_y + 5.0 * s,
+            s * 0.92,
+            &cv.truncate(hdr, s * 0.92, col_w - 12.0 * s),
+            if *active { COL_GREEN_TEXT } else { COL_AMBER },
+            COL_SHADOW,
+        );
+        let ry0 = list_y + th + 10.0 * s;
+        cv.rect(bx + 4.0 * s, ry0 - 3.0 * s, col_w - 8.0 * s, 1.0, COL_AMBER_DIM);
+        let max_vis = (((list_y + list_h - ry0 - 4.0 * s) / row_h).floor() as usize).max(1);
+        let sel_c = (*sel).min(rows.len().saturating_sub(1));
+        let scroll = sel_c.saturating_sub(max_vis.saturating_sub(1));
+
+        if rows.is_empty() {
+            cv.text_shadow(
+                bx + 8.0 * s,
+                ry0 + 6.0 * s,
+                s * 0.90,
+                lang.pick("(Empty)", "(空)"),
+                COL_AMBER_DIM,
+                COL_SHADOW,
+            );
+        } else {
+            for (vi, item) in rows.iter().skip(scroll).take(max_vis).enumerate() {
+                let abs_i = scroll + vi;
+                let iy = ry0 + (vi as f32) * row_h;
+                let is_sel = *active && abs_i == sel_c;
+                if is_sel {
+                    cv.rect(bx + 3.0 * s, iy - 1.0, col_w - 6.0 * s, row_h - 1.0, [78, 58, 18, 215]);
+                }
+                let eq_tag = if item.equipped {
+                    lang.pick("[EQ] ", "[已装备] ")
+                } else {
+                    ""
+                };
+                let qty = if item.count > 1 {
+                    format!(" ({})", item.count)
+                } else {
+                    String::new()
+                };
+                let line = format!("{eq_tag}{}{qty}", item.name);
+                cv.text_shadow(
+                    bx + 7.0 * s,
+                    iy + 2.0 * s,
+                    s * 0.90,
+                    &cv.truncate(&line, s * 0.90, col_w - 14.0 * s),
+                    if is_sel {
+                        [255, 248, 178, 255]
+                    } else if item.equipped {
+                        COL_GREEN_TEXT
+                    } else {
+                        COL_AMBER
+                    },
+                    COL_SHADOW,
+                );
+            }
+        }
+    }
+
+    let foot_txt = if !ct.status_line.is_empty() {
+        ct.status_line.as_str()
+    } else {
+        lang.pick(
+            "[L/R] Switch Pane   [UP/DN] Select   [A] Transfer Item   [B] Back",
+            "[左右] 切换栏位   [上下] 选择物品   [A] 交付/取回   [B] 返回",
+        )
+    };
+    cv.text_shadow(
+        px + pad,
+        foot_y,
+        s * 0.92,
+        &cv.truncate(foot_txt, s * 0.92, pw - pad * 2.0),
+        if !ct.status_line.is_empty() { COL_GREEN_TEXT } else { COL_AMBER },
+        COL_SHADOW,
+    );
 }
 
 /// Liang-Barsky 2D line segment clipping against `[rx0, rx1] × [ry0, ry1]`.
@@ -6476,6 +7335,8 @@ mod tests {
             radio_station: 1,
             radio_track: None,
             local_map: Some(map),
+            map_mode: PipBoyMapMode::Local,
+            world_map: None,
             rads: 265.0,
             rad_stage_label: "轻微辐射病 (-1 耐力)".into(),
             limb_conditions: [100.0, 88.0, 100.0, 72.0, 0.0, 100.0],
@@ -6512,6 +7373,102 @@ mod tests {
             ..Default::default()
         };
         draw_ingame_hud(&mut cv, 640.0, 480.0, 1.0, &steal_hud, 20.0);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        // Route A Phase 4: Verify Mojave World Map + Companion Wheel + 2-Pane Transfer at 640×480 ZH
+        let mut cv = HudCanvas::new(&mut font);
+        let mut pb_world = pb;
+        pb_world.map_mode = PipBoyMapMode::World;
+        pb_world.world_map = Some(PipBoyWorldMapUi {
+            bounds_min: [-115_000.0, -125_000.0],
+            bounds_max: [110_000.0, 150_000.0],
+            player_xy: [-70_992.0, 2_560.0],
+            player_yaw_deg: 135.0,
+            markers: vec![
+                WorldMapMarkerUi {
+                    form_id: 0x000C_DF51,
+                    name: "好泉镇".into(),
+                    category_label: "营地".into(),
+                    marker_type: 3,
+                    world_xy: [-70_992.0, 2_560.0],
+                    grid: (-18, 0),
+                    discovered: true,
+                    can_travel: true,
+                    is_quest_target: false,
+                    distance_meters: 12.0,
+                },
+                WorldMapMarkerUi {
+                    form_id: 0x000C_DF46,
+                    name: "普里姆".into(),
+                    category_label: "城镇".into(),
+                    marker_type: 1,
+                    world_xy: [-56_752.0, -52_992.0],
+                    grid: (-14, -13),
+                    discovered: true,
+                    can_travel: true,
+                    is_quest_target: true,
+                    distance_meters: 810.0,
+                },
+            ],
+            selected: 1,
+            total_world_markers: 212,
+            discovered_count: 5,
+            quest_target_xy: Some([-56_752.0, -52_992.0]),
+            fast_travel_block_msg: None,
+            highway_polyline: vec![[-70_992.0, 2_560.0], [-56_752.0, -52_992.0], [22_205.0, -32_624.0]],
+            clock_text: "10:30".into(),
+        });
+        draw_pipboy_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &pb_world);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        let wheel = CompanionWheelUiState {
+            companion_name: "ED-E".into(),
+            is_non_humanoid: true,
+            hp: 220.0,
+            max_hp: 220.0,
+            stance_wait: false,
+            prefer_melee: false,
+            aggressive: true,
+            follow_close: false,
+            is_unconscious: false,
+            equipped_weapon_name: "电弧激光发射器".into(),
+            stimpak_count: 4,
+            slot_labels: [
+                "原地等待".into(),
+                "使用近战".into(),
+                "被动防守".into(),
+                "贴身跟随".into(),
+                "交换装备".into(),
+                "使用治疗针".into(),
+                "对话".into(),
+                "解散同伴".into(),
+            ],
+            selected_slot: 0,
+            status_line: String::new(),
+        };
+        draw_companion_wheel_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &wheel);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let mut cv = HudCanvas::new(&mut font);
+        let xfer = CompanionTransferUiState {
+            companion_name: "ED-E".into(),
+            player_items: vec![CompanionTransferItemRow {
+                form_id: 1,
+                name: "9毫米手枪".into(),
+                count: 1,
+                condition: Some(95.0),
+                equipped: false,
+                weight: 1.5,
+                value: 100,
+            }],
+            companion_items: Vec::new(),
+            active_pane: 0,
+            player_selected: 0,
+            companion_selected: 0,
+            status_line: String::new(),
+        };
+        draw_companion_transfer_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &xfer);
         assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
     }
 }

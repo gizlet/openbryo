@@ -12,6 +12,7 @@ mod pr15_authentic_test;
 mod route_a_phase1_test;
 mod route_a_phase2_test;
 mod route_a_phase3_test;
+mod route_a_phase4_test;
 mod script_director_test;
 
 use std::collections::HashSet;
@@ -31,14 +32,15 @@ use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation};
 use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
-    BarterRow, BarterUiState, CharGenUiState, CheatsUiState, CompassState, CraftIngredientRow,
+    BarterRow, BarterUiState, CharGenUiState, CheatsUiState, CompanionTransferItemRow,
+    CompanionTransferUiState, CompanionWheelUiState, CompassState, CraftIngredientRow,
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
     HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState,
     LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
     PauseUiState, PipBoyItemRow, PipBoyLocalMapDoorUi, PipBoyLocalMapNpcUi, PipBoyLocalMapUi,
-    PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState, ReputationBannerUi,
-    SaveLoadMode, SettingsRow, SleepWaitUiState, StealthHudState, TerminalUiState, UiOverlay,
-    VatsPartRow, VatsUiState,
+    PipBoyMapMode, PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState,
+    PipBoyWorldMapUi, ReputationBannerUi, SaveLoadMode, SettingsRow, SleepWaitUiState,
+    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WorldMapMarkerUi,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
@@ -71,6 +73,7 @@ use openbryo_world::actors::{
     ActorAnimKind, AnimLibrary,
 };
 use openbryo_world::cheats;
+use openbryo_world::companion::{CompanionWheelAction, CompanionWheelOutcome};
 use openbryo_world::director::{
     collect_reputation_standings, DirectorTickOutput, ReputationBannerEvent, SceneSpeechStartEvent,
     ScriptDirector,
@@ -121,7 +124,11 @@ use openbryo_world::save::{
 use openbryo_world::scene::{
     load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
 };
-use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
+use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
+use openbryo_world::worldmap::{
+    check_map_marker_proximity_discovery, reveal_all_map_markers, reveal_map_marker,
+    validate_fast_travel, FastTravelDestination, WorldMapData,
+};
 use openbryo_world::Vertex;
 
 use crate::frontend::{
@@ -187,6 +194,7 @@ struct CliArgs {
     test_route_a_phase1: bool,
     test_route_a_phase2: bool,
     test_route_a_phase3: bool,
+    test_route_a_phase4: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -240,6 +248,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_route_a_phase1 = false;
     let mut test_route_a_phase2 = false;
     let mut test_route_a_phase3 = false;
+    let mut test_route_a_phase4 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -365,6 +374,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-route-a-phase1" => test_route_a_phase1 = true,
             "--test-route-a-phase2" => test_route_a_phase2 = true,
             "--test-route-a-phase3" => test_route_a_phase3 = true,
+            "--test-route-a-phase4" => test_route_a_phase4 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -424,6 +434,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_route_a_phase1,
         test_route_a_phase2,
         test_route_a_phase3,
+        test_route_a_phase4,
         bench_pack,
         cam_override,
     })
@@ -503,6 +514,7 @@ fn print_usage() {
           --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
           --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
+          --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -756,6 +768,9 @@ struct PipBoyState {
     data_selected: usize,
     map_zoom: f32,
     map_pan: [f32; 2],
+    map_mode: PipBoyMapMode,
+    world_map_selected: usize,
+    world_map_block_msg: Option<String>,
 }
 
 impl Default for PipBoyState {
@@ -767,8 +782,27 @@ impl Default for PipBoyState {
             data_selected: 0,
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
+            map_mode: PipBoyMapMode::Local,
+            world_map_selected: 0,
+            world_map_block_msg: None,
         }
     }
+}
+
+struct CompanionWheelOverlayState {
+    companion_ref_id: u32,
+    actor_idx: Option<usize>,
+    selected_slot: usize,
+    status: String,
+}
+
+struct CompanionTransferOverlayState {
+    companion_ref_id: u32,
+    actor_idx: Option<usize>,
+    active_pane: u8,
+    player_selected: usize,
+    companion_selected: usize,
+    status: String,
 }
 
 struct LootOverlayState {
@@ -1246,6 +1280,8 @@ enum AppOverlay {
     SaveLoad(SaveLoadOverlayState),
     Settings(SettingsOverlayState),
     Death(DeathOverlayState),
+    CompanionWheel(CompanionWheelOverlayState),
+    CompanionTransfer(CompanionTransferOverlayState),
 }
 
 /// Build a `MessageBoxState` directly from a real `FalloutNV.esm` `MESG` FormID triggered by
@@ -1961,8 +1997,9 @@ fn slew_angle_rad(current: f32, target: f32, alpha: f32) -> f32 {
     current + diff * alpha.clamp(0.0, 1.0)
 }
 
-/// Load a scene and (when loading a raw exterior worldspace cell with `.esm` present) spin up a
-/// `WorldStreamer` so walking across exterior cell borders streams new Mojave cells seamlessly.
+/// Load a scene and spin up a dual-backend `WorldStreamer` for exterior cells (BOTH Raw `Data/`
+/// AND Standalone `PackedData` v13 individual 1×1 `.obcell` tiles!) so walking across exterior
+/// cell borders streams new Mojave tiles seamlessly while holding RAM `< 256 MiB`.
 #[allow(clippy::too_many_arguments)]
 fn load_scene_and_streamer(
     packed: Option<&PackedDataset>,
@@ -1973,18 +2010,39 @@ fn load_scene_and_streamer(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<(Scene, Option<WorldStreamer>)> {
-    if packed.is_none() && esm.path().is_file() {
-        let ext_grid = match target {
-            CellTarget::Grid(gx, gy) => Some((*gx, *gy)),
-            CellTarget::Name(name) => {
-                if esm.find_interior_cell(name).is_none() {
-                    esm.find_exterior_cell_by_edid(world_edid, name)
-                        .and_then(|(_, c)| c.grid)
-                } else {
-                    None
+    let ext_grid = match target {
+        CellTarget::Grid(gx, gy) => Some((*gx, *gy)),
+        CellTarget::Name(name) => {
+            if esm.find_interior_cell(name).is_none() {
+                esm.find_exterior_cell_by_edid(world_edid, name)
+                    .and_then(|(_, c)| c.grid)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(ds) = packed {
+        if let Some((gx, gy)) = ext_grid {
+            if ds.has_individual_tiles(world_edid) {
+                if let Ok((streamer, scene)) = WorldStreamer::open_with_tile_loader(
+                    esm,
+                    world_edid,
+                    gx,
+                    gy,
+                    radius,
+                    nif_cache,
+                    0,
+                    |tx, ty| {
+                        Ok(ds
+                            .load_exterior_tile(world_edid, tx, ty)?
+                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                    },
+                ) {
+                    return Ok((scene, Some(streamer)));
                 }
             }
-        };
+        }
+    } else if esm.path().is_file() {
         if let Some((gx, gy)) = ext_grid {
             let (streamer, scene) =
                 WorldStreamer::open(vfs, esm, world_edid, gx, gy, radius, nif_cache)?;
@@ -2003,8 +2061,27 @@ fn load_door_and_streamer(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<(Scene, Option<WorldStreamer>)> {
-    if packed.is_none() && esm.path().is_file() {
-        if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
+    if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
+        if let Some(ds) = packed {
+            if ds.has_individual_tiles(world_edid) {
+                if let Ok((streamer, scene)) = WorldStreamer::open_with_tile_loader(
+                    esm,
+                    world_edid,
+                    *gx,
+                    *gy,
+                    radius,
+                    nif_cache,
+                    0,
+                    |tx, ty| {
+                        Ok(ds
+                            .load_exterior_tile(world_edid, tx, ty)?
+                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                    },
+                ) {
+                    return Ok((scene, Some(streamer)));
+                }
+            }
+        } else if esm.path().is_file() {
             let (streamer, scene) =
                 WorldStreamer::open(vfs, esm, world_edid, *gx, *gy, radius, nif_cache)?;
             return Ok((scene, Some(streamer)));
@@ -2454,8 +2531,16 @@ fn build_pipboy_ui(
         reputations,
         radio_station: radio_station.as_u8(),
         radio_track,
-        local_map: if pb.tab == PipBoyTab::Map {
+        local_map: if pb.tab == PipBoyTab::Map && pb.map_mode == PipBoyMapMode::Local {
             Some(build_local_map_ui(
+                esm, scene, player, rpg, runtimes, pb, hour, lang,
+            ))
+        } else {
+            None
+        },
+        map_mode: pb.map_mode,
+        world_map: if pb.tab == PipBoyTab::Map && pb.map_mode == PipBoyMapMode::World {
+            Some(build_world_map_ui(
                 esm, scene, player, rpg, runtimes, pb, hour, lang,
             ))
         } else {
@@ -2466,6 +2551,225 @@ fn build_pipboy_ui(
         limb_conditions: rpg.limb_conditions,
         active_effects,
         esm_perk_names,
+    }
+}
+
+fn build_world_map_ui(
+    esm: &EsmIndex,
+    scene: &Scene,
+    player: &PlayerController,
+    rpg: &RpgState,
+    runtimes: &[ActorRuntime],
+    pb: &PipBoyState,
+    hour: f32,
+    lang: UiLang,
+) -> PipBoyWorldMapUi {
+    let enemies_nearby = runtimes
+        .iter()
+        .any(|rt| rt.is_alive_active() && rt.hostile && rt.pos.sub(player.foot_pos).length() < 1600.0);
+    let data = WorldMapData::build(
+        esm,
+        rpg,
+        "WastelandNV",
+        player.foot_pos,
+        player.yaw_deg,
+        scene.is_interior,
+        enemies_nearby,
+    );
+    let markers: Vec<WorldMapMarkerUi> = data
+        .markers
+        .iter()
+        .map(|m| WorldMapMarkerUi {
+            form_id: m.form_id,
+            name: m.name.clone(),
+            category_label: if lang.is_zh() {
+                m.category.label_zh().to_string()
+            } else {
+                m.category.label_en().to_string()
+            },
+            marker_type: m.marker_type,
+            world_xy: [m.pos[0], m.pos[1]],
+            grid: m.grid,
+            discovered: m.discovered,
+            can_travel: m.can_travel,
+            is_quest_target: m.is_quest_target,
+            distance_meters: m.distance_meters,
+        })
+        .collect();
+
+    // Build Highway 15 / 95 Mojave Main Quest route polyline directly from real ESM MapMarker coordinates
+    let route_ids: &[u32] = &[
+        0x000C_DF51, // Goodsprings
+        0x000E_3938, // Goodsprings Source
+        0x000C_DF46, // Primm
+        0x000C_DF4F, // Mojave Outpost
+        0x000C_DF13, // Nipton
+        0x0009_289B, // Novac
+        0x000C_DEFD, // HELIOS One
+        0x000C_DF06, // Boulder City
+        0x0013_A66A, // Freeside / New Vegas Strip
+    ];
+    let highway_polyline: Vec<[f32; 2]> = route_ids
+        .iter()
+        .filter_map(|&fid| esm.find_map_marker_by_id(fid).map(|m| [m.pos[0], m.pos[1]]))
+        .collect();
+
+    let block_msg = pb.world_map_block_msg.clone().or_else(|| {
+        if !rpg.fast_travel_enabled {
+            Some(lang.pick("Fast travel unavailable", "当前无法快速旅行").to_string())
+        } else if scene.is_interior {
+            Some(lang.pick("Cannot fast travel indoors", "室内无法快速旅行").to_string())
+        } else if enemies_nearby {
+            Some(lang.pick("Enemies nearby!", "附近有敌人，无法快速旅行！").to_string())
+        } else {
+            None
+        }
+    });
+
+    PipBoyWorldMapUi {
+        bounds_min: data.bounds_min,
+        bounds_max: data.bounds_max,
+        player_xy: data.player_pos,
+        player_yaw_deg: data.player_yaw_deg,
+        markers,
+        selected: pb.world_map_selected,
+        total_world_markers: data.total_world_markers,
+        discovered_count: data.discovered_count,
+        quest_target_xy: data.quest_target_pos,
+        fast_travel_block_msg: block_msg,
+        highway_polyline,
+        clock_text: MojaveEnvironment::format_clock(hour),
+    }
+}
+
+fn build_companion_wheel_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    cw: &CompanionWheelOverlayState,
+    lang: UiLang,
+) -> CompanionWheelUiState {
+    let stimpak_count: u32 = rpg
+        .inventory
+        .iter()
+        .filter(|it| {
+            esm.alchs
+                .get(&it.form_id)
+                .map(|a| {
+                    let el = a.edid.to_ascii_lowercase();
+                    el.contains("stimpak") || a.full_name.contains("治疗针")
+                })
+                .unwrap_or(false)
+        })
+        .map(|it| it.count)
+        .sum();
+
+    if let Some(c) = rpg.companions.get(cw.companion_ref_id) {
+        let eq_name = c
+            .equipped_weapon
+            .map(|id| esm.item_display_name(id))
+            .unwrap_or_else(|| {
+                if c.is_non_humanoid {
+                    lang.pick("Built-in Laser", "内置激光武器").to_string()
+                } else {
+                    lang.pick("Default Sidearm", "默认配枪").to_string()
+                }
+            });
+        let is_zh = lang.is_zh();
+        let slot_labels = std::array::from_fn(|i| {
+            CompanionWheelAction::from_index(i).label(c, is_zh).to_string()
+        });
+        CompanionWheelUiState {
+            companion_name: c.name.clone(),
+            is_non_humanoid: c.is_non_humanoid,
+            hp: c.hp,
+            max_hp: c.max_hp,
+            stance_wait: c.stance_wait,
+            prefer_melee: c.prefer_melee,
+            aggressive: c.aggressive,
+            follow_close: c.follow_close,
+            is_unconscious: c.is_unconscious(),
+            equipped_weapon_name: eq_name,
+            stimpak_count,
+            slot_labels,
+            selected_slot: cw.selected_slot,
+            status_line: cw.status.clone(),
+        }
+    } else {
+        CompanionWheelUiState {
+            companion_name: lang.pick("Companion", "同伴").to_string(),
+            is_non_humanoid: false,
+            hp: 100.0,
+            max_hp: 100.0,
+            stance_wait: false,
+            prefer_melee: false,
+            aggressive: true,
+            follow_close: false,
+            is_unconscious: false,
+            equipped_weapon_name: String::new(),
+            stimpak_count,
+            slot_labels: std::array::from_fn(|_| String::new()),
+            selected_slot: cw.selected_slot,
+            status_line: cw.status.clone(),
+        }
+    }
+}
+
+fn build_companion_transfer_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    ct: &CompanionTransferOverlayState,
+) -> CompanionTransferUiState {
+    let player_items: Vec<CompanionTransferItemRow> = rpg
+        .inventory
+        .iter()
+        .map(|it| CompanionTransferItemRow {
+            form_id: it.form_id,
+            name: esm.item_display_name(it.form_id),
+            count: it.count,
+            condition: if esm.weapons.contains_key(&it.form_id) || esm.armors.contains_key(&it.form_id) {
+                Some(it.condition)
+            } else {
+                None
+            },
+            equipped: rpg.equipped_weapon == Some(it.form_id)
+                || rpg.equipped_armor == Some(it.form_id),
+            weight: esm.item_weight(it.form_id),
+            value: esm.item_value(it.form_id),
+        })
+        .collect();
+    let (companion_name, companion_items) = if let Some(c) = rpg.companions.get(ct.companion_ref_id) {
+        let rows = c
+            .inventory
+            .iter()
+            .map(|it| CompanionTransferItemRow {
+                form_id: it.form_id,
+                name: esm.item_display_name(it.form_id),
+                count: it.count,
+                condition: if esm.weapons.contains_key(&it.form_id)
+                    || esm.armors.contains_key(&it.form_id)
+                {
+                    Some(it.condition)
+                } else {
+                    None
+                },
+                equipped: c.equipped_weapon == Some(it.form_id)
+                    || c.equipped_armor == Some(it.form_id),
+                weight: esm.item_weight(it.form_id),
+                value: esm.item_value(it.form_id),
+            })
+            .collect();
+        (c.name.clone(), rows)
+    } else {
+        ("Companion".to_string(), Vec::new())
+    };
+    CompanionTransferUiState {
+        companion_name,
+        player_items,
+        companion_items,
+        active_pane: ct.active_pane,
+        player_selected: ct.player_selected,
+        companion_selected: ct.companion_selected,
+        status_line: ct.status.clone(),
     }
 }
 
@@ -2905,8 +3209,18 @@ fn build_hud_state(
                 });
                 (CrosshairTarget::Hostile, None)
             } else {
+                let is_comp = rpg.companions.is_companion(actor.form_id)
+                    || rpg.player_teammates.contains(&actor.form_id);
                 let p = if dist <= ACTOR_INTERACT_REACH {
-                    Some(format!("[A/E] {} {}", lang.pick("Talk to", "对话"), actor.name))
+                    if is_comp {
+                        Some(format!(
+                            "[A/E] {} · {}",
+                            lang.pick("Companion Wheel", "同伴轮盘"),
+                            actor.name
+                        ))
+                    } else {
+                        Some(format!("[A/E] {} {}", lang.pick("Talk to", "对话"), actor.name))
+                    }
                 } else {
                     Some(actor.name.clone())
                 };
@@ -3006,6 +3320,12 @@ fn build_hud_state(
         AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
         AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings)),
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
+        AppOverlay::CompanionWheel(cw) => {
+            UiOverlay::CompanionWheel(build_companion_wheel_ui(esm, rpg, cw, lang))
+        }
+        AppOverlay::CompanionTransfer(ct) => {
+            UiOverlay::CompanionTransfer(build_companion_transfer_ui(esm, rpg, ct))
+        }
     };
 
     let rad_stage = rpg.radiation_stage();
@@ -4709,6 +5029,19 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Route A Phase 3 Layer-3 RPG/Combat/World E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_route_a_phase4 {
+        if let Err(e) = route_a_phase4_test::run_test_route_a_phase4(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Route A Phase 4 Mojave World & Companions E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -6720,6 +7053,87 @@ fn main() {
                     tab: PipBoyTab::Map,
                     ..Default::default()
                 })
+            }
+            Some("pipboy-worldmap") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                reveal_all_map_markers(&esm, &mut rpg, false);
+                // Mark the 5 Southern Mojave Highway hubs as discovered + select Primm or Novac
+                for fid in [
+                    0x000C_DF51, // Goodsprings
+                    0x000E_3938, // Goodsprings Source
+                    0x000C_DF46, // Primm
+                    0x000C_DF4F, // Mojave Outpost
+                    0x000C_DF13, // Nipton
+                    0x0009_289B, // Novac
+                ] {
+                    reveal_map_marker(&esm, &mut rpg, fid, true);
+                }
+                let wm = WorldMapData::build(
+                    &esm,
+                    &rpg,
+                    &args.world,
+                    player.foot_pos,
+                    player.yaw_deg,
+                    scene.is_interior,
+                    false,
+                );
+                let sel = wm
+                    .markers
+                    .iter()
+                    .position(|m| m.form_id == 0x0009_289B || m.form_id == 0x000C_DF46)
+                    .unwrap_or(0);
+                shot_hide_telemetry = true;
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Map,
+                    map_mode: PipBoyMapMode::World,
+                    world_map_selected: sel,
+                    ..Default::default()
+                })
+            }
+            Some("companion-wheel") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                let q_low = args.aim_actor.as_deref().map(str::to_ascii_lowercase);
+                let target_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| {
+                        q_low
+                            .as_ref()
+                            .map(|q| {
+                                a.name.to_ascii_lowercase().contains(q)
+                                    || a.edid.to_ascii_lowercase().contains(q)
+                            })
+                            .unwrap_or_else(|| {
+                                let el = a.edid.to_ascii_lowercase();
+                                el.contains("ede") || el.contains("boone")
+                            })
+                    })
+                    .unwrap_or(0);
+                shot_hide_telemetry = true;
+                if let Some(actor) = scene.actors.get(target_idx) {
+                    let _ = rpg.companions.recruit(
+                        &esm,
+                        actor.form_id,
+                        actor.base_id,
+                        actor.is_creature,
+                        &actor.edid,
+                        &actor.name,
+                        scene.cell_form_id.unwrap_or(0),
+                        &scene.name,
+                        &args.world,
+                        actor.transform.translation.to_array(),
+                        actor.max_hp.max(220.0),
+                    );
+                    rpg.player_teammates.insert(actor.form_id);
+                    AppOverlay::CompanionWheel(CompanionWheelOverlayState {
+                        companion_ref_id: actor.form_id,
+                        actor_idx: Some(target_idx),
+                        selected_slot: 0,
+                        status: String::new(),
+                    })
+                } else {
+                    AppOverlay::None
+                }
             }
             Some("vats") => {
                 if let Some(mut vats) = VatsSession::try_open(
@@ -8894,6 +9308,7 @@ fn main() {
         // Process active modal overlay controls
         let mut pending_quick_load = quick_load_pressed;
         let mut pending_fast_travel: Option<(String, String, String)> = None;
+        let mut pending_world_fast_travel: Option<FastTravelDestination> = None;
         let mut close_overlay = false;
         let mut next_overlay_override: Option<AppOverlay> = None;
         let mut pending_unlock_door: Option<usize> = None;
@@ -9894,36 +10309,114 @@ fn main() {
                             }
                         }
                         PipBoyTab::Map => {
-                            let pan_step = if scene.is_interior { 90.0 } else { 420.0 }
-                                / pb.map_zoom.max(0.75);
-                            if nav_left {
-                                pb.map_pan[0] -= pan_step;
-                            }
-                            if nav_right {
-                                pb.map_pan[0] += pan_step;
-                            }
-                            if nav_up {
-                                pb.map_pan[1] += pan_step;
-                            }
-                            if nav_down {
-                                pb.map_pan[1] -= pan_step;
-                            }
                             if nav_take_all {
-                                pb.map_zoom = if pb.map_zoom < 1.4 {
-                                    1.75
-                                } else if pb.map_zoom < 2.2 {
-                                    2.6
-                                } else {
-                                    1.0
+                                pb.map_mode = match pb.map_mode {
+                                    PipBoyMapMode::Local => {
+                                        let wm = WorldMapData::build(
+                                            &esm,
+                                            &rpg,
+                                            world_edid,
+                                            player.foot_pos,
+                                            player.yaw_deg,
+                                            scene.is_interior,
+                                            false,
+                                        );
+                                        pb.world_map_selected = wm.nearest_marker_to_player();
+                                        pb.world_map_block_msg = None;
+                                        PipBoyMapMode::World
+                                    }
+                                    PipBoyMapMode::World => PipBoyMapMode::Local,
                                 };
                                 if let Some(sfx) = pipboy_tab_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.45);
                                 }
-                            }
-                            if nav_accept || nav_center_map {
-                                pb.map_pan = [0.0, 0.0];
-                                if let Some(sfx) = pipboy_tab_wav.as_deref() {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.40);
+                            } else if pb.map_mode == PipBoyMapMode::World {
+                                let enemies_nearby = runtimes.iter().any(|rt| {
+                                    rt.is_alive_active()
+                                        && rt.hostile
+                                        && rt.pos.sub(player.foot_pos).length() < 1600.0
+                                });
+                                let wm = WorldMapData::build(
+                                    &esm,
+                                    &rpg,
+                                    world_edid,
+                                    player.foot_pos,
+                                    player.yaw_deg,
+                                    scene.is_interior,
+                                    enemies_nearby,
+                                );
+                                let prev_sel = pb.world_map_selected;
+                                if nav_left {
+                                    pb.world_map_selected =
+                                        wm.navigate_direction(pb.world_map_selected, -1.0, 0.0);
+                                }
+                                if nav_right {
+                                    pb.world_map_selected =
+                                        wm.navigate_direction(pb.world_map_selected, 1.0, 0.0);
+                                }
+                                if nav_up {
+                                    pb.world_map_selected =
+                                        wm.navigate_direction(pb.world_map_selected, 0.0, 1.0);
+                                }
+                                if nav_down {
+                                    pb.world_map_selected =
+                                        wm.navigate_direction(pb.world_map_selected, 0.0, -1.0);
+                                }
+                                if nav_center_map {
+                                    pb.world_map_selected = wm.nearest_marker_to_player();
+                                }
+                                if pb.world_map_selected != prev_sel {
+                                    pb.world_map_block_msg = None;
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.35);
+                                    }
+                                }
+                                if nav_accept {
+                                    if let Some(mk) = wm.markers.get(pb.world_map_selected) {
+                                        match validate_fast_travel(
+                                            &esm,
+                                            &rpg,
+                                            mk.form_id,
+                                            player.foot_pos,
+                                            scene.is_interior,
+                                            enemies_nearby,
+                                        ) {
+                                            Ok(dest) => {
+                                                pending_world_fast_travel = Some(dest);
+                                                close_overlay = true;
+                                            }
+                                            Err(reason) => {
+                                                let msg = if lang.is_zh() {
+                                                    reason.message_zh().to_string()
+                                                } else {
+                                                    reason.message_en().to_string()
+                                                };
+                                                pb.world_map_block_msg = Some(msg.clone());
+                                                toast_msg = Some((msg, now + 2.4));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let pan_step = if scene.is_interior { 90.0 } else { 420.0 }
+                                    / pb.map_zoom.max(0.75);
+                                if nav_left {
+                                    pb.map_pan[0] -= pan_step;
+                                }
+                                if nav_right {
+                                    pb.map_pan[0] += pan_step;
+                                }
+                                if nav_up {
+                                    pb.map_pan[1] += pan_step;
+                                }
+                                if nav_down {
+                                    pb.map_pan[1] -= pan_step;
+                                }
+                                if nav_accept || nav_center_map {
+                                    pb.map_pan = [0.0, 0.0];
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.40);
+                                    }
                                 }
                             }
                         }
@@ -11224,6 +11717,251 @@ fn main() {
                     }
                 }
             }
+            AppOverlay::CompanionWheel(cw) => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    let prev_slot = cw.selected_slot;
+                    if nav_right || nav_down {
+                        cw.selected_slot = (cw.selected_slot + 1) % 8;
+                    } else if nav_left || nav_up {
+                        cw.selected_slot = (cw.selected_slot + 7) % 8;
+                    }
+                    if cw.selected_slot != prev_slot {
+                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.35);
+                        }
+                    }
+                    if nav_accept {
+                        let action = CompanionWheelAction::from_index(cw.selected_slot);
+                        let outcome = rpg.companions.apply_wheel_action(
+                            cw.companion_ref_id,
+                            action,
+                            &esm,
+                            &mut rpg.inventory,
+                            &mut rpg.world_actors,
+                            &mut rpg.player_teammates,
+                        );
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.55);
+                        }
+                        match outcome {
+                            CompanionWheelOutcome::Toggled {
+                                message_en,
+                                message_zh,
+                            } => {
+                                cw.status = if lang.is_zh() { message_zh } else { message_en };
+                                if let Some(aidx) = cw.actor_idx {
+                                    if let (Some(rt), Some(c)) = (
+                                        runtimes.get_mut(aidx),
+                                        rpg.companions.get(cw.companion_ref_id),
+                                    ) {
+                                        rt.following_player = !c.stance_wait && !c.is_unconscious();
+                                        rt.state = if rt.following_player {
+                                            ActorAiState::Follow
+                                        } else {
+                                            ActorAiState::Idle
+                                        };
+                                    }
+                                }
+                            }
+                            CompanionWheelOutcome::Healed {
+                                hp_restored,
+                                new_hp,
+                                max_hp,
+                            } => {
+                                cw.status = if lang.is_zh() {
+                                    format!("已使用治疗针：+{hp_restored:.0} HP ({new_hp:.0}/{max_hp:.0})")
+                                } else {
+                                    format!("Stimpak applied: +{hp_restored:.0} HP ({new_hp:.0}/{max_hp:.0})")
+                                };
+                                if let Some(aidx) = cw.actor_idx {
+                                    if let Some(rt) = runtimes.get_mut(aidx) {
+                                        rt.hp = new_hp;
+                                        rt.state = ActorAiState::Follow;
+                                    }
+                                }
+                            }
+                            CompanionWheelOutcome::NoStimpak => {
+                                cw.status = lang
+                                    .pick("No Stimpaks in inventory.", "背包中没有治疗针。")
+                                    .into();
+                            }
+                            CompanionWheelOutcome::AlreadyFullHealth => {
+                                cw.status = lang
+                                    .pick("Companion is already at full health.", "同伴当前已满血。")
+                                    .into();
+                            }
+                            CompanionWheelOutcome::OpenTransfer(ref_id) => {
+                                next_overlay_override = Some(AppOverlay::CompanionTransfer(
+                                    CompanionTransferOverlayState {
+                                        companion_ref_id: ref_id,
+                                        actor_idx: cw.actor_idx,
+                                        active_pane: 0,
+                                        player_selected: 0,
+                                        companion_selected: 0,
+                                        status: String::new(),
+                                    },
+                                ));
+                            }
+                            CompanionWheelOutcome::OpenDialogue(ref_id) => {
+                                if let Some(aidx) = cw
+                                    .actor_idx
+                                    .or_else(|| scene.actors.iter().position(|a| a.form_id == ref_id))
+                                {
+                                    let actor = &scene.actors[aidx];
+                                    let (sess, greet_rep) = DialogueSession::start_interactive(
+                                        &esm,
+                                        &mut rpg,
+                                        actor.form_id,
+                                        actor.base_id,
+                                        &actor.name,
+                                        actor.race_id,
+                                        actor.is_creature,
+                                        scene.cell_form_id,
+                                        hour,
+                                    );
+                                    let _ = director.ingest_external_report(
+                                        greet_rep,
+                                        scene,
+                                        &esm,
+                                        &mut rpg,
+                                        radiant,
+                                        runtimes,
+                                        player.foot_pos,
+                                        hour,
+                                    );
+                                    play_dialogue_voice_line(
+                                        &sess,
+                                        &esm,
+                                        packed.as_ref(),
+                                        &vfs,
+                                        &mut audio,
+                                    );
+                                    next_overlay_override = Some(AppOverlay::Dialogue(sess));
+                                }
+                            }
+                            CompanionWheelOutcome::Dismissed {
+                                name,
+                                home_cell_name,
+                            } => {
+                                if let Some(aidx) = cw.actor_idx {
+                                    if let Some(rt) = runtimes.get_mut(aidx) {
+                                        rt.following_player = false;
+                                        rt.state = ActorAiState::Idle;
+                                    }
+                                }
+                                let msg = if lang.is_zh() {
+                                    format!("{name} 已解散，正在返回 {home_cell_name}。")
+                                } else {
+                                    format!("{name} has been dismissed back to {home_cell_name}.")
+                                };
+                                toast_msg = Some((msg, now + 3.0));
+                                close_overlay = true;
+                            }
+                            CompanionWheelOutcome::NotFound => close_overlay = true,
+                        }
+                    }
+                }
+            }
+            AppOverlay::CompanionTransfer(ct) => {
+                if nav_back {
+                    next_overlay_override = Some(AppOverlay::CompanionWheel(
+                        CompanionWheelOverlayState {
+                            companion_ref_id: ct.companion_ref_id,
+                            actor_idx: ct.actor_idx,
+                            selected_slot: CompanionWheelAction::OpenInventory as usize,
+                            status: String::new(),
+                        },
+                    ));
+                } else {
+                    if nav_left {
+                        ct.active_pane = 0;
+                    }
+                    if nav_right {
+                        ct.active_pane = 1;
+                    }
+                    let comp_len = rpg
+                        .companions
+                        .get(ct.companion_ref_id)
+                        .map(|c| c.inventory.len())
+                        .unwrap_or(0);
+                    if ct.active_pane == 0 {
+                        let n = rpg.inventory.len();
+                        if n > 0 {
+                            if nav_up {
+                                ct.player_selected = ct.player_selected.saturating_sub(1);
+                            }
+                            if nav_down {
+                                ct.player_selected = (ct.player_selected + 1).min(n - 1);
+                            }
+                            if nav_accept {
+                                if let Some(fid) =
+                                    rpg.inventory.get(ct.player_selected).map(|i| i.form_id)
+                                {
+                                    let iname = esm.item_display_name(fid);
+                                    if rpg.companions.transfer_to_companion(
+                                        ct.companion_ref_id,
+                                        fid,
+                                        1,
+                                        &esm,
+                                        &mut rpg.inventory,
+                                        &mut rpg.equipped_weapon,
+                                        &mut rpg.equipped_armor,
+                                    ) {
+                                        ct.status = if lang.is_zh() {
+                                            format!("已交付：{iname}")
+                                        } else {
+                                            format!("Gave: {iname}")
+                                        };
+                                        ct.player_selected = ct
+                                            .player_selected
+                                            .min(rpg.inventory.len().saturating_sub(1));
+                                    }
+                                }
+                            }
+                        }
+                    } else if comp_len > 0 {
+                        if nav_up {
+                            ct.companion_selected = ct.companion_selected.saturating_sub(1);
+                        }
+                        if nav_down {
+                            ct.companion_selected = (ct.companion_selected + 1).min(comp_len - 1);
+                        }
+                        if nav_accept {
+                            if let Some(fid) = rpg
+                                .companions
+                                .get(ct.companion_ref_id)
+                                .and_then(|c| c.inventory.get(ct.companion_selected))
+                                .map(|i| i.form_id)
+                            {
+                                let iname = esm.item_display_name(fid);
+                                if rpg.companions.transfer_from_companion(
+                                    ct.companion_ref_id,
+                                    fid,
+                                    1,
+                                    &esm,
+                                    &mut rpg.inventory,
+                                ) {
+                                    ct.status = if lang.is_zh() {
+                                        format!("已取回：{iname}")
+                                    } else {
+                                        format!("Took: {iname}")
+                                    };
+                                    let new_len = rpg
+                                        .companions
+                                        .get(ct.companion_ref_id)
+                                        .map(|c| c.inventory.len())
+                                        .unwrap_or(0);
+                                    ct.companion_selected = ct
+                                        .companion_selected
+                                        .min(new_len.saturating_sub(1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             AppOverlay::MainMenu(_) | AppOverlay::IntroCinematic(_) | AppOverlay::IntroVideo(_) => {}
             AppOverlay::None => {}
         }
@@ -11633,6 +12371,116 @@ fn main() {
                         live_impacts.clear();
                     }
                 }
+            }
+        }
+
+        // Execute World Map Fast Travel from Pip-Boy Tab 4 (advancing game clock & transferring companions!)
+        if let Some(ft_dest) = pending_world_fast_travel {
+            show_loading_art(
+                &window,
+                &mut renderer,
+                &mut loading_picker,
+                &esm,
+                lang,
+                &ft_dest.name,
+                &vfs,
+                tex_pack,
+            );
+            let next_target = CellTarget::Grid(ft_dest.grid.0, ft_dest.grid.1);
+            match load_scene_and_streamer(
+                packed.as_ref(),
+                &vfs,
+                &esm,
+                &ft_dest.world_edid,
+                &next_target,
+                args.radius,
+                &mut nif_cache,
+            ) {
+                Ok((mut next_scene, mut next_streamer)) => {
+                    hour = (hour + ft_dest.travel_hours).rem_euclid(24.0);
+                    let _ = transfer_followers_through_portal(
+                        scene,
+                        runtimes,
+                        radiant,
+                        &next_scene,
+                        ft_dest.pos,
+                        ft_dest.yaw_deg.to_radians(),
+                        &esm,
+                        &mut rpg,
+                        &mut actor_templates,
+                    );
+                    let _ = simulate_scheduled_portal_transitions(
+                        hour,
+                        &next_scene,
+                        &portal_graph,
+                        &esm,
+                        &mut rpg,
+                    );
+                    let _ = reconcile_scene_actors(
+                        &mut next_scene,
+                        &esm,
+                        &rpg,
+                        &mut actor_templates,
+                        if packed.is_none() { Some(&vfs) } else { None },
+                        |aid, bid| {
+                            packed
+                                .as_ref()
+                                .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                        },
+                    );
+                    *scene = next_scene;
+                    *radiant =
+                        RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
+                    actor_skin_bufs.clear();
+                    live_tracers.clear();
+                    live_impacts.clear();
+                    active_dynamites.clear();
+                    active_projectiles.clear();
+                    active_explosions.clear();
+                    scene_fade_timer = 0.35;
+                    scene_fade_duration = 0.35;
+                    scene_fade_warm = false;
+                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    let _ = renderer.evict_unreferenced_textures(true);
+                    if let Some(st) = next_streamer.as_mut() {
+                        st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
+                    }
+                    *world_streamer = next_streamer;
+                    *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                    let keep_walk = player.walk_mode;
+                    *player = PlayerController::spawn_grounded(
+                        ft_dest.pos,
+                        ft_dest.yaw_deg,
+                        0.0,
+                        false,
+                        keep_walk,
+                        &scene.collider,
+                    );
+                    *current_cell = ft_dest.cell_spec;
+                    *world_edid = ft_dest.world_edid;
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        anim_clock,
+                        true,
+                    );
+                    toast_msg = Some((
+                        if lang.is_zh() {
+                            format!("快速旅行抵达：{} (+{:.1} 小时)", ft_dest.name, ft_dest.travel_hours)
+                        } else {
+                            format!("Fast Traveled: {} (+{:.1}h)", ft_dest.name, ft_dest.travel_hours)
+                        },
+                        now + 3.0,
+                    ));
+                    trigger_autosave = true;
+                }
+                Err(e) => toast_msg = Some((format!("Fast Travel Failed: {e}"), now + 3.0)),
             }
         }
 
@@ -12963,46 +13811,76 @@ fn main() {
                             });
                         } else if !rt.hostile {
                             let actor = &scene.actors[index];
-                            let (sess, greet_rep) = DialogueSession::start_interactive(
-                                &esm,
-                                &mut rpg,
-                                actor.form_id,
-                                actor.base_id,
-                                &actor.name,
-                                actor.race_id,
-                                actor.is_creature,
-                                scene.cell_form_id,
-                                hour,
-                            );
-                            let _ = director.ingest_external_report(
-                                greet_rep,
-                                scene,
-                                &esm,
-                                &mut rpg,
-                                radiant,
-                                runtimes,
-                                player.foot_pos,
-                                hour,
-                            );
-                            play_dialogue_voice_line(
-                                &sess,
-                                &esm,
-                                packed.as_ref(),
-                                &vfs,
-                                &mut audio,
-                            );
-                            dialogue_cam = Some(DialogueCamState {
-                                saved_yaw: player.yaw_deg,
-                                saved_pitch: player.pitch_deg,
-                                saved_fov: aim_fov,
-                                actor_idx: index,
-                                restoring: false,
-                            });
-                            saved_capture_before_modal = mouse_captured;
-                            mouse_captured = false;
-                            window.set_relative_mouse(false);
-                            hint_dismissed_by_action = true;
-                            overlay = AppOverlay::Dialogue(sess);
+                            let is_comp = rpg.companions.is_companion(actor.form_id)
+                                || rpg.player_teammates.contains(&actor.form_id);
+                            if is_comp {
+                                if !rpg.companions.is_companion(actor.form_id) {
+                                    let _ = rpg.companions.recruit(
+                                        &esm,
+                                        actor.form_id,
+                                        actor.base_id,
+                                        actor.is_creature,
+                                        &actor.edid,
+                                        &actor.name,
+                                        scene.cell_form_id.unwrap_or(0),
+                                        &scene.name,
+                                        world_edid,
+                                        actor.transform.translation.to_array(),
+                                        actor.max_hp,
+                                    );
+                                }
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                hint_dismissed_by_action = true;
+                                overlay = AppOverlay::CompanionWheel(CompanionWheelOverlayState {
+                                    companion_ref_id: actor.form_id,
+                                    actor_idx: Some(index),
+                                    selected_slot: 0,
+                                    status: String::new(),
+                                });
+                            } else {
+                                let (sess, greet_rep) = DialogueSession::start_interactive(
+                                    &esm,
+                                    &mut rpg,
+                                    actor.form_id,
+                                    actor.base_id,
+                                    &actor.name,
+                                    actor.race_id,
+                                    actor.is_creature,
+                                    scene.cell_form_id,
+                                    hour,
+                                );
+                                let _ = director.ingest_external_report(
+                                    greet_rep,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
+                                play_dialogue_voice_line(
+                                    &sess,
+                                    &esm,
+                                    packed.as_ref(),
+                                    &vfs,
+                                    &mut audio,
+                                );
+                                dialogue_cam = Some(DialogueCamState {
+                                    saved_yaw: player.yaw_deg,
+                                    saved_pitch: player.pitch_deg,
+                                    saved_fov: aim_fov,
+                                    actor_idx: index,
+                                    restoring: false,
+                                });
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                hint_dismissed_by_action = true;
+                                overlay = AppOverlay::Dialogue(sess);
+                            }
                         }
                     }
                     _ => {}
@@ -13127,18 +14005,62 @@ fn main() {
                 audio.play_vfs_wav(&vfs, fst, 0.25);
             }
 
-            // Seamless exterior worldspace streaming across Mojave cell boundaries!
+            // Seamless exterior worldspace streaming across Mojave cell boundaries (Raw & Packed v13 1×1 tiles)!
             if !scene.is_interior {
                 if let Some(streamer) = world_streamer.as_mut() {
-                    if let Ok((upd, Some(next_scene))) =
+                    let gpu_bytes = renderer.texture_cache_bytes();
+                    let stream_res = if streamer.is_packed_mode {
+                        if let Some(ds) = packed.as_ref() {
+                            let w_edid = world_edid.clone();
+                            streamer.update_for_player_with_loader(
+                                player.foot_pos,
+                                &mut nif_cache,
+                                gpu_bytes,
+                                |tx, ty| {
+                                    Ok(ds
+                                        .load_exterior_tile(&w_edid, tx, ty)?
+                                        .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                                },
+                            )
+                        } else {
+                            Ok((openbryo_world::streaming::StreamUpdate::default(), None))
+                        }
+                    } else {
                         streamer.update_for_player(player.foot_pos, &vfs, &esm, &mut nif_cache)
-                    {
+                    };
+                    if let Ok((upd, Some(mut next_scene))) = stream_res {
                         if upd.shifted {
                             let prev_label = scene.display_name.clone();
+                            let _ = transfer_followers_through_portal(
+                                scene,
+                                runtimes,
+                                radiant,
+                                &next_scene,
+                                player.foot_pos,
+                                player.yaw_deg.to_radians(),
+                                &esm,
+                                &mut rpg,
+                                &mut actor_templates,
+                            );
+                            let _ = reconcile_scene_actors(
+                                &mut next_scene,
+                                &esm,
+                                &rpg,
+                                &mut actor_templates,
+                                if packed.is_none() { Some(&vfs) } else { None },
+                                |aid, bid| {
+                                    packed.as_ref().and_then(|p| {
+                                        p.find_actor_instance_in_packed_cells(&esm, aid, bid)
+                                    })
+                                },
+                            );
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
                             *scene = next_scene;
-                            *radiant = RadiantAiState::new(scene, &esm);
+                            *radiant = RadiantAiState::new_with_portal_graph(
+                                scene,
+                                Some(portal_graph.clone()),
+                            );
                             actor_skin_bufs.clear();
                             renderer.upload_scene(
                                 scene,
@@ -13147,6 +14069,8 @@ fn main() {
                                 args.max_tex,
                                 args.compact_tex,
                             );
+                            let _ = renderer.evict_unreferenced_textures(false);
+                            streamer.record_gpu_tex_bytes(renderer.texture_cache_bytes());
                             *current_cell = format!("{},{}", upd.new_center.0, upd.new_center.1);
                             apply_kf_animations(
                                 scene,
@@ -13194,7 +14118,27 @@ fn main() {
                         }
                     }
                 }
-                if let Some(loc_key) = rpg.check_exterior_discoveries(scene.is_interior, player.foot_pos) {
+                // Live ESM MapMarker proximity discovery (`<= 2200u`, +10 XP + amber banner + chime)!
+                if let Some(disc_ev) = check_map_marker_proximity_discovery(
+                    &esm,
+                    &mut rpg,
+                    world_edid,
+                    scene.is_interior,
+                    player.foot_pos,
+                ) {
+                    let disc_msg = if lang.is_zh() {
+                        format!("发现新地点：{} (+{} XP)", disc_ev.name, disc_ev.xp_gained)
+                    } else {
+                        format!("Discovered: {} (+{} XP)", disc_ev.name, disc_ev.xp_gained)
+                    };
+                    if let Some(sfx) = quest_done_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                        audio.play_vfs_wav(&vfs, sfx, 0.78);
+                    }
+                    corner_notifs.push((disc_msg.clone(), now + 4.5));
+                    toast_msg = Some((disc_msg, now + 3.5));
+                } else if let Some(loc_key) =
+                    rpg.check_exterior_discoveries(scene.is_interior, player.foot_pos)
+                {
                     let disc_msg = if lang.is_zh() {
                         format!(
                             "发现新地点: {} ({loc_key})",
@@ -13208,6 +14152,43 @@ fn main() {
                     }
                     corner_notifs.push((disc_msg.clone(), now + 4.2));
                     toast_msg = Some((disc_msg, now + 3.2));
+                }
+            }
+
+            // Step active companion essential unconsciousness & live HP sync
+            let in_combat_now = runtimes.iter().any(|rt| {
+                rt.is_alive_active() && rt.hostile && rt.pos.sub(player.foot_pos).length() < 1600.0
+            });
+            for (idx, a) in scene.actors.iter().enumerate() {
+                if let (Some(rt), Some(comp)) = (runtimes.get_mut(idx), rpg.companions.get_mut(a.form_id)) {
+                    if rt.hp <= 0.0 && !rpg.is_hardcore {
+                        comp.hp = 1.0;
+                        comp.unconscious_timer = openbryo_world::companion::COMPANION_UNCONSCIOUS_DURATION;
+                        rt.hp = 1.0;
+                        rt.state = ActorAiState::Idle;
+                        rt.following_player = false;
+                        let msg = if lang.is_zh() {
+                            format!("{} 已陷入昏迷！", comp.name)
+                        } else {
+                            format!("{} is unconscious!", comp.name)
+                        };
+                        toast_msg = Some((msg, now + 2.6));
+                    } else if comp.unconscious_timer <= 0.0 {
+                        comp.hp = rt.hp.clamp(1.0, comp.max_hp);
+                    }
+                }
+            }
+            for rec_id in rpg.companions.step_unconscious(dt, in_combat_now) {
+                if let Some(idx) = scene.actors.iter().position(|a| a.form_id == rec_id) {
+                    if let (Some(rt), Some(comp)) = (runtimes.get_mut(idx), rpg.companions.get(rec_id)) {
+                        rt.hp = comp.hp;
+                        rt.following_player = !comp.stance_wait;
+                        rt.state = if rt.following_player {
+                            ActorAiState::Follow
+                        } else {
+                            ActorAiState::Idle
+                        };
+                    }
                 }
             }
 
@@ -13320,15 +14301,21 @@ fn main() {
             }
             if let Some(mate_ref) = dir_out.open_teammate_container {
                 if matches!(overlay, AppOverlay::None) {
-                    if let Some(aidx) = scene.actors.iter().position(|a| a.form_id == mate_ref) {
-                        saved_capture_before_modal = mouse_captured;
-                        mouse_captured = false;
-                        window.set_relative_mouse(false);
-                        overlay = AppOverlay::Loot(LootOverlayState {
-                            source: LootSource::Actor(aidx),
-                            selected: 0,
-                        });
+                    let aidx = scene.actors.iter().position(|a| a.form_id == mate_ref);
+                    if !rpg.companions.is_companion(mate_ref) {
+                        let _ = rpg.companions.recruit_from_esm_ref(&esm, mate_ref);
                     }
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::CompanionTransfer(CompanionTransferOverlayState {
+                        companion_ref_id: mate_ref,
+                        actor_idx: aidx,
+                        active_pane: 0,
+                        player_selected: 0,
+                        companion_selected: 0,
+                        status: String::new(),
+                    });
                 }
             }
             if dir_out.open_caravan_menu.is_some() {

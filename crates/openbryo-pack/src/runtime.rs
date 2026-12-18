@@ -166,8 +166,60 @@ impl PackedDataset {
         }
     }
 
+    /// Returns `true` when this packed dataset contains individual 1×1 exterior tiles
+    /// (`tile_<world>_<gx>_<gy>.obcell`, `radius == 0`) suitable for dynamic `WorldStreamer` streaming.
+    pub fn has_individual_tiles(&self, world_edid: &str) -> bool {
+        self.manifest.cells.iter().any(|c| {
+            !c.is_interior
+                && c.radius == 0
+                && c.grid.is_some()
+                && c.world_edid.eq_ignore_ascii_case(world_edid)
+        })
+    }
+
+    /// Return all individual 1×1 exterior tile grid coordinates packed for `world_edid`.
+    pub fn exterior_tile_grids(&self, world_edid: &str) -> Vec<(i32, i32)> {
+        let mut out: Vec<(i32, i32)> = self
+            .manifest
+            .cells
+            .iter()
+            .filter_map(|c| {
+                if !c.is_interior
+                    && c.radius == 0
+                    && c.world_edid.eq_ignore_ascii_case(world_edid)
+                {
+                    c.grid
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Look up an exact individual 1×1 exterior tile (`tile_<world>_<gx>_<gy>.obcell`) for streaming.
+    pub fn find_exterior_tile(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
+        self.manifest.cells.iter().find(|c| {
+            !c.is_interior
+                && c.radius == 0
+                && c.world_edid.eq_ignore_ascii_case(world_edid)
+                && c.grid == Some((gx, gy))
+        })
+    }
+
+    /// Load a single 1×1 exterior tile `Scene` (`tile_<world>_<gx>_<gy>.obcell`), returning
+    /// `Ok(None)` if that tile is not packed.
+    pub fn load_exterior_tile(&self, world_edid: &str, gx: i32, gy: i32) -> Result<Option<Scene>> {
+        let Some(entry) = self.find_exterior_tile(world_edid, gx, gy) else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_scene_entry(entry)?))
+    }
+
     fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
-        // 1. Exact center-grid match
+        // 1. Exact center-grid match (preferring 1×1 tile if exact match exists)
         if let Some(exact) = self.manifest.cells.iter().find(|c| {
             !c.is_interior
                 && c.world_edid.eq_ignore_ascii_case(world_edid)
@@ -176,7 +228,7 @@ impl PackedDataset {
             return Some(exact);
         }
         // 2. Covered within an already-packed exterior region's loaded radius (e.g. door exits on
-        //    adjacent grid cell within a packed town's 3×3 neighborhood).
+        //    adjacent grid cell within a packed town's legacy 3×3 neighborhood).
         let mut best: Option<(i32, &PackedCellEntry)> = None;
         for c in &self.manifest.cells {
             if c.is_interior || !c.world_edid.eq_ignore_ascii_case(world_edid) {
@@ -273,6 +325,41 @@ impl PackedDataset {
                     if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id) {
                         a.form_id = actor_ref_id;
                         return Some(a);
+                    }
+                }
+            }
+            // Generic creature-skeleton fallback: if an active variant creature (e.g. repaired
+            // `NVCompanionEdE` whose home is HooverDam) shares the exact same skeleton path as
+            // another packed creature variant (e.g. `NVCompanionEdEDdisabled` in PrimmNashResidence),
+            // clone its rigged visual batches and update identity metadata cleanly!
+            if let Some(crea) = esm.creatures.get(&base_id) {
+                if let Some(target_skel) = crea.skeleton_model.as_deref() {
+                    let target_skel_low = target_skel.replace('/', "\\").to_ascii_lowercase();
+                    for entry in &self.manifest.cells {
+                        if let Ok(sc) = self.load_scene_entry(entry) {
+                            if let Some(mut a) = sc.actors.into_iter().find(|a| {
+                                a.is_creature
+                                    && a.skin_rig
+                                        .as_ref()
+                                        .map(|r| {
+                                            r.skeleton_path
+                                                .replace('/', "\\")
+                                                .to_ascii_lowercase()
+                                                == target_skel_low
+                                        })
+                                        .unwrap_or(false)
+                            }) {
+                                a.form_id = actor_ref_id;
+                                a.base_id = base_id;
+                                if !crea.full_name.is_empty() {
+                                    a.name = crea.full_name.clone();
+                                }
+                                a.edid = crea.edid.clone();
+                                a.max_hp = (crea.health as f32).max(80.0);
+                                a.attack_damage = (crea.attack_damage as f32).max(12.0);
+                                return Some(a);
+                            }
+                        }
                     }
                 }
             }

@@ -798,6 +798,12 @@ pub struct RpgState {
     pub fast_travel_enabled: bool,
     /// Route A Phase 2: map marker FormIDs revealed via `ShowMap` (`0x1055`) / `ShowAllMapMarkers` (`0x11f8`).
     pub shown_map_markers: HashSet<u32>,
+    /// Route A Phase 4: ESM `MapMarker` FormIDs visible on the Pip-Boy World Map.
+    pub visible_map_markers: HashSet<u32>,
+    /// Route A Phase 4: ESM `MapMarker` FormIDs discovered & fast-travelable on the Pip-Boy World Map.
+    pub discovered_map_markers: HashSet<u32>,
+    /// Route A Phase 4: Generic Bethesda Companion Manager (active party, stances, shared inventory, unconsciousness).
+    pub companions: crate::companion::CompanionManager,
     /// Route A Phase 2: factions explicitly hostile to player (`SetPCEnemyOfFaction` `0x10c6`).
     pub pc_enemy_factions: HashSet<u32>,
     /// Route A Phase 2: radio broadcast station states (`SetBroadcastState` `0x11d5`).
@@ -922,6 +928,9 @@ impl Default for RpgState {
             radio_states: HashMap::new(),
             fast_travel_enabled: true,
             shown_map_markers: HashSet::new(),
+            visible_map_markers: HashSet::new(),
+            discovered_map_markers: HashSet::new(),
+            companions: crate::companion::CompanionManager::new(),
             pc_enemy_factions: HashSet::new(),
             broadcast_states: HashMap::new(),
             destruction_stages: HashMap::new(),
@@ -3795,12 +3804,16 @@ impl ActorRuntime {
                 let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
                 let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
                 let any_battle = good_battle || evil_battle;
-                let is_teammate = rpg.player_teammates.contains(&a.form_id)
+                let comp_state = rpg.companions.get(a.form_id);
+                let is_teammate = comp_state.is_some()
+                    || rpg.player_teammates.contains(&a.form_id)
                     || rpg
                         .world_actors
                         .get(a.form_id)
                         .map(|p| p.is_following_player)
                         .unwrap_or(false);
+                let comp_waiting = comp_state.map(|c| c.stance_wait).unwrap_or(false);
+                let comp_unconscious = comp_state.map(|c| c.is_unconscious()).unwrap_or(false);
                 let active_role = match a.raid_role {
                     ActorRaidRole::Normal => true,
                     ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
@@ -3812,6 +3825,8 @@ impl ActorRuntime {
                     ActorAiState::Dead
                 } else if !active_role {
                     ActorAiState::Inactive
+                } else if comp_unconscious || comp_waiting {
+                    ActorAiState::Idle
                 } else if a.raid_role == ActorRaidRole::CompanionFollower || is_teammate {
                     ActorAiState::Follow
                 } else {
@@ -3826,14 +3841,24 @@ impl ActorRuntime {
                 } else {
                     a.hostile_by_default
                 };
+                let max_hp = comp_state.map(|c| c.max_hp).unwrap_or(a.max_hp);
+                let hp = if is_dead {
+                    0.0
+                } else if let Some(cs) = comp_state {
+                    cs.hp.clamp(1.0, max_hp)
+                } else {
+                    max_hp
+                };
                 Self {
                     form_id: a.form_id,
-                    hp: if is_dead { 0.0 } else { a.max_hp },
-                    max_hp: a.max_hp,
+                    hp,
+                    max_hp,
                     hostile,
-                    following_player: (a.raid_role == ActorRaidRole::CompanionFollower
+                    following_player: ((a.raid_role == ActorRaidRole::CompanionFollower
                         && active_role)
-                        || (is_teammate && !is_dead),
+                        || (is_teammate && !is_dead))
+                        && !comp_waiting
+                        && !comp_unconscious,
                     state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
