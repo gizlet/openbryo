@@ -38,7 +38,7 @@ use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
 use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation, OUTPUT_SAMPLE_RATE};
 use openbryo_gfx::font::FontConfig;
-use openbryo_gfx::gl::Gl;
+use openbryo_gfx::gfx::{BackendPreference, GfxDevice};
 use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CaravanStackUi, CaravanTrackUi, CaravanUiState, CasinoUiState,
     CharGenUiState, CheatsUiState, CompanionTransferItemRow,
@@ -60,7 +60,7 @@ use openbryo_gfx::renderer::{
     ViewmodelAnim, WorldVfxFrame,
 };
 use openbryo_gfx::sdl::{
-    scancode_to_ascii, SdlEvent, SdlWindow, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
+    scancode_to_ascii, SdlEvent, SdlWindow, WindowConfig, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
     CONTROLLER_AXIS_RIGHTY, CONTROLLER_AXIS_TRIGGERLEFT, CONTROLLER_AXIS_TRIGGERRIGHT,
     CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B, CONTROLLER_BUTTON_BACK,
     CONTROLLER_BUTTON_DPAD_DOWN, CONTROLLER_BUTTON_DPAD_LEFT, CONTROLLER_BUTTON_DPAD_RIGHT,
@@ -1981,7 +1981,7 @@ fn apply_kf_animations(
     runtimes: &mut [ActorRuntime],
     anim_lib: &mut AnimLibrary,
     vfs: &Vfs,
-    renderer: &Renderer,
+    renderer: &mut Renderer,
     skin_bufs: &mut Vec<Vec<Vec<Vertex>>>,
     cam_pos: Vec3,
     anim_time: f32,
@@ -2007,7 +2007,7 @@ fn apply_kf_animations_prioritized(
     runtimes: &mut [ActorRuntime],
     anim_lib: &mut AnimLibrary,
     vfs: &Vfs,
-    renderer: &Renderer,
+    renderer: &mut Renderer,
     skin_bufs: &mut Vec<Vec<Vec<Vertex>>>,
     cam_pos: Vec3,
     anim_time: f32,
@@ -5879,21 +5879,15 @@ fn main() {
         return;
     }
 
-    // Create SDL2/GL window & Renderer immediately BEFORE loading 3D geometry so the Main Title
+    // Create SDL2 window & RHI device immediately BEFORE loading 3D geometry so the Main Title
     // Screen boots in < 0.5s on handheld hardware!
     let is_screenshot = args.screenshot.is_some();
-    let mut window = match SdlWindow::create("openbryo", args.width, args.height, is_screenshot) {
-        Ok(w) => w,
+    let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
+    win_cfg.hidden = is_screenshot;
+    let (mut window, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
+        Ok(pair) => pair,
         Err(e) => {
-            eprintln!("error creating SDL2/GL window: {e}");
-            process::exit(1);
-        }
-    };
-
-    let gl = match Gl::load(&window) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("error loading OpenGL functions: {e}");
+            eprintln!("error creating SDL2/GFX window: {e}");
             process::exit(1);
         }
     };
@@ -5901,7 +5895,7 @@ fn main() {
         explicit_path: args.font_path.clone(),
         force_bitmap: args.bitmap_font,
     };
-    let mut renderer = match Renderer::new_with_font(gl, &font_cfg) {
+    let mut renderer = match Renderer::new_with_font(gpu, &font_cfg) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error initializing renderer: {e}");
@@ -5909,8 +5903,9 @@ fn main() {
         }
     };
     let (gl_renderer, gl_version) = renderer.gl_info();
+    let backend = renderer.gfx_caps().backend;
     println!(
-        "GL: {gl_renderer} | {gl_version} | Font: {} | Lang: {}",
+        "GFX: [{backend:?}] {gl_renderer} | {gl_version} | Font: {} | Lang: {}",
         renderer.hud_font_name(),
         lang.code()
     );
@@ -6318,7 +6313,7 @@ fn main() {
             runtimes,
             &mut anim_lib,
             &vfs,
-            &renderer,
+            &mut renderer,
             &mut actor_skin_bufs,
             player.eye_pos(),
             kf_t,
@@ -6738,7 +6733,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.35,
@@ -6810,7 +6805,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.55,
@@ -6893,7 +6888,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     0.45,
@@ -6966,7 +6961,7 @@ fn main() {
                             runtimes,
                             &mut anim_lib,
                             &vfs,
-                            &renderer,
+                            &mut renderer,
                             &mut actor_skin_bufs,
                             player.eye_pos(),
                             0.55,
@@ -7089,7 +7084,7 @@ fn main() {
                             runtimes,
                             &mut anim_lib,
                             &vfs,
-                            &renderer,
+                            &mut renderer,
                             &mut actor_skin_bufs,
                             player.eye_pos(),
                             0.35,
@@ -7172,7 +7167,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.42,
@@ -7237,7 +7232,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.15,
@@ -7350,7 +7345,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.6,
@@ -7471,7 +7466,7 @@ fn main() {
                             runtimes,
                             &mut anim_lib,
                             &vfs,
-                            &renderer,
+                            &mut renderer,
                             &mut actor_skin_bufs,
                             player.eye_pos(),
                             kf_t,
@@ -7600,7 +7595,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     kf_t,
@@ -7728,7 +7723,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     kf_t,
@@ -7847,7 +7842,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     ridge_pos,
                     kf_t,
@@ -7931,7 +7926,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     kf_t,
@@ -8359,7 +8354,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         camera.pos,
                         0.65,
@@ -8471,7 +8466,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         camera.pos,
                         0.4,
@@ -10181,7 +10176,7 @@ fn main() {
                                     &mut runtimes,
                                     &mut anim_lib,
                                     &vfs,
-                                    &renderer,
+                                    &mut renderer,
                                     &mut actor_skin_bufs,
                                     player.eye_pos(),
                                     anim_clock,
@@ -11988,7 +11983,7 @@ fn main() {
                                 runtimes,
                                 &mut anim_lib,
                                 &vfs,
-                                &renderer,
+                                &mut renderer,
                                 &mut actor_skin_bufs,
                                 player.eye_pos(),
                                 anim_clock,
@@ -14060,7 +14055,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         Vec3::new(sd.pos[0], sd.pos[1], sd.pos[2]),
                         anim_clock,
@@ -14168,7 +14163,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     anim_clock,
@@ -14292,7 +14287,7 @@ fn main() {
                             runtimes,
                             &mut anim_lib,
                             &vfs,
-                            &renderer,
+                            &mut renderer,
                             &mut actor_skin_bufs,
                             player.eye_pos(),
                             anim_clock,
@@ -14432,7 +14427,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         anim_clock,
@@ -14557,7 +14552,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         anim_clock,
@@ -15452,7 +15447,7 @@ fn main() {
                                             runtimes,
                                             &mut anim_lib,
                                             &vfs,
-                                            &renderer,
+                                            &mut renderer,
                                             &mut actor_skin_bufs,
                                             player.eye_pos(),
                                             anim_clock,
@@ -16246,7 +16241,7 @@ fn main() {
                                 runtimes,
                                 &mut anim_lib,
                                 &vfs,
-                                &renderer,
+                                &mut renderer,
                                 &mut actor_skin_bufs,
                                 player.eye_pos(),
                                 anim_clock,
@@ -17165,7 +17160,7 @@ fn main() {
                     runtimes,
                     &mut anim_lib,
                     &vfs,
-                    &renderer,
+                    &mut renderer,
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     anim_clock,
