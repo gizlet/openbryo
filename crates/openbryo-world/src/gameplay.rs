@@ -3,7 +3,9 @@
 //! - Barter / Merchant Trading (`AIDT` services + `CONT` vendor chests)
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
-use openbryo_formats::esm::{eval_conditions, EsmIndex, LockData, RcpeRecord, TerminalRecord};
+use openbryo_formats::esm::{
+    eval_conditions_with_esm, EsmIndex, LockData, RcpeRecord, TerminalRecord,
+};
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
@@ -1641,7 +1643,7 @@ impl CampfireCraftSession {
                         return false;
                     }
                 }
-                r.conditions.is_empty() || eval_conditions(&r.conditions, &ctx, true)
+                r.conditions.is_empty() || eval_conditions_with_esm(&r.conditions, &ctx, true, esm)
             })
             .map(DynamicCraftRecipe::from_esm_record)
             .collect();

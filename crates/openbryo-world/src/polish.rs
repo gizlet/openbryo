@@ -810,6 +810,7 @@ pub fn apply_sleep_or_wait(
     let clamped_h = hours.clamp(1, 24);
     let new_hour = (*current_hour + clamped_h as f32).rem_euclid(24.0);
     *current_hour = new_hour;
+    rpg.advance_game_hours(clamped_h as f64);
 
     let mut hp_restored = 0.0f32;
     if is_sleep {
@@ -1781,6 +1782,7 @@ mod tests {
                 edid: "GSChet".into(),
                 full_name: "Chet".into(),
                 is_female: false,
+                acbs_flags: 0,
                 level: 5,
                 base_health: 100,
                 aggression: 0,

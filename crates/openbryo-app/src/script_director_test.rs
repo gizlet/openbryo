@@ -160,6 +160,16 @@ pub fn run_test_script_director(
     let cobb_ref_id = saloon_scene.actors[cobb_idx].form_id;
     let trudy_ref_id = saloon_scene.actors[trudy_idx].form_id;
 
+    // In vanilla FalloutNV.esm, `GSJoeCobbRef`, `TrudyRef`, and `GSJoeCobbTriggerRef` (0x10521E)
+    // are `InitiallyDisabled` (0x0800) until `VCG02LastObjective` (`INFO 0x15F8B6`) enables them.
+    // On raw ESM / Pack v19+, confirm the trigger starts disabled before simulating that unlock.
+    if !esm.initially_disabled_refs.is_empty() && rpg_saloon.is_ref_enabled(esm, 0x0010_521E) {
+        return Err("GSJoeCobbTriggerRef (0x0010521E) should start InitiallyDisabled".into());
+    }
+    rpg_saloon.set_ref_enabled(esm, cobb_ref_id, true);
+    rpg_saloon.set_ref_enabled(esm, trudy_ref_id, true);
+    rpg_saloon.set_ref_enabled(esm, 0x0010_521E, true);
+
     let mut enter_out = director.on_enter_cell(
         &saloon_scene,
         esm,

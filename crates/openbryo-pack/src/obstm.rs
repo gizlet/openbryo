@@ -93,6 +93,9 @@ pub struct StaticMeshInstance {
     pub scale: f32,
     pub lod_tier: u8,
     pub collidable: bool,
+    /// True when this static placement starts disabled (e.g. `InitiallyDisabled` / `XESP`-governed).
+    /// Encoded in bit `0x08` of `.obcell` v19 instance flags (defaults to `false` on v17–v18).
+    pub initially_disabled: bool,
 }
 
 /// Compact pickable `WorldItemInstance` mesh reference stored inside `.obcell` v17 (32 bytes uncompressed).

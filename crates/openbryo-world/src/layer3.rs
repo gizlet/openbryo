@@ -7,7 +7,7 @@
 //! - Dynamic `WeatherEngine` (`WTHR::NAM0`/`FNAM`/`DATA` + `CLMT::WLST`, wired to `ForceWeather`/`ReleaseWeatherOverride`).
 
 use openbryo_formats::esm::{
-    eval_conditions, EsmIndex, PerkEntryKind, PerkRecord, ProjRecord, SpellEffectEntry,
+    eval_conditions_with_esm, EsmIndex, PerkEntryKind, PerkRecord, ProjRecord, SpellEffectEntry,
     WthrColorSlots, WthrRecord,
 };
 use openbryo_formats::math::Vec3;
@@ -73,6 +73,9 @@ pub struct GmstRules {
     pub hc_dehydration_rate: f32,
     pub hc_starvation_rate: f32,
     pub hc_sleep_deprivation_rate: f32,
+    // Engine Phase B3: Generic cell respawn `GMST` intervals (hours)
+    pub hours_to_respawn_cell: u32,
+    pub hours_to_respawn_cell_cleared: u32,
 }
 
 impl Default for GmstRules {
@@ -129,6 +132,8 @@ impl GmstRules {
             hc_dehydration_rate: 32.0,
             hc_starvation_rate: 25.0,
             hc_sleep_deprivation_rate: 50.0,
+            hours_to_respawn_cell: 72,
+            hours_to_respawn_cell_cleared: 720,
         }
     }
 
@@ -179,6 +184,8 @@ impl GmstRules {
             hc_dehydration_rate: 32.0,
             hc_starvation_rate: 25.0,
             hc_sleep_deprivation_rate: 50.0,
+            hours_to_respawn_cell: 72,
+            hours_to_respawn_cell_cleared: 720,
         }
     }
 
@@ -293,6 +300,15 @@ impl GmstRules {
             hc_sleep_deprivation_rate: esm
                 .gmst_float("fHCSleepDeprivationRate", def.hc_sleep_deprivation_rate)
                 .clamp(5.0, 120.0),
+            hours_to_respawn_cell: esm
+                .gmst_int("iHoursToRespawnCell", def.hours_to_respawn_cell as i32)
+                .max(1) as u32,
+            hours_to_respawn_cell_cleared: esm
+                .gmst_int(
+                    "iHoursToRespawnCellCleared",
+                    def.hours_to_respawn_cell_cleared as i32,
+                )
+                .max(1) as u32,
         }
     }
 
@@ -834,7 +850,9 @@ pub fn eligible_esm_perks(
         if cur_rank >= max_ranks {
             continue;
         }
-        if !perk.conditions.is_empty() && !eval_conditions(&perk.conditions, &ctx, true) {
+        if !perk.conditions.is_empty()
+            && !eval_conditions_with_esm(&perk.conditions, &ctx, true, esm)
+        {
             continue;
         }
         let name = if !perk.full_name.trim().is_empty() {

@@ -510,7 +510,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.buf.len() {
+        if self.pos.checked_add(n).is_none_or(|end| end > self.buf.len()) {
             return Err(FormatError::InvalidData(format!(
                 "NIF unexpected EOF (need {n} bytes at {}, len {})",
                 self.pos,
@@ -1136,6 +1136,7 @@ impl<'a> NifContext<'a> {
                 let mut has_shader_or_tex = false;
                 let mut skip_mesh = false;
                 let mut unlit = false;
+                let mut material_alpha = 1.0f32;
 
                 for &prop_ref in &geom.header.props {
                     if prop_ref < 0 || (prop_ref as usize) >= self.block_slices.len() {
@@ -1195,13 +1196,24 @@ impl<'a> NifContext<'a> {
                                 double_sided = true;
                             }
                         }
+                        "NiMaterialProperty" => {
+                            if let Ok(alpha) = self.parse_ni_material_alpha(pidx) {
+                                material_alpha = alpha;
+                            }
+                        }
                         _ => {}
                     }
                 }
 
                 // Meshes carrying only NiMaterialProperty (no BSShader* / NiTexturingProperty)
                 // are 3ds Max skeleton bone helpers or editor proxies and are never drawn.
-                if skip_mesh || !has_shader_or_tex {
+                // Blended/additive meshes with NiMaterialProperty.alpha == 0 (e.g. rest-state
+                // NiAlphaController impact VFX such as forcefield impact flashes) are invisible.
+                if skip_mesh
+                    || !has_shader_or_tex
+                    || (matches!(alpha_mode, NifAlphaMode::AlphaBlend | NifAlphaMode::Additive)
+                        && material_alpha <= 0.005)
+                {
                     return;
                 }
                 // Also skip hidden gore meat-cap shapes textured with `gore\meatcap*` when gore
@@ -1270,11 +1282,18 @@ impl<'a> NifContext<'a> {
                     (positions, normals, false, rigid_binding)
                 };
 
-                let colors = if use_vertex_colors && gdata.has_vcolors {
+                let mut colors = if use_vertex_colors && gdata.has_vcolors {
                     gdata.colors
                 } else {
                     vec![[255, 255, 255, 255]; positions.len()]
                 };
+                if matches!(alpha_mode, NifAlphaMode::AlphaBlend | NifAlphaMode::Additive)
+                    && material_alpha < 0.995
+                {
+                    for c in &mut colors {
+                        c[3] = ((c[3] as f32) * material_alpha).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
 
                 out.push(NifMesh {
                     node_name: geom.header.name,
@@ -1839,16 +1858,39 @@ impl<'a> NifContext<'a> {
         let blend = (flags & ALPHA_FLAG_BLEND) != 0;
         let test = (flags & ALPHA_FLAG_TEST) != 0;
         let dst_blend = (flags >> 5) & 0xF;
-        if test && (threshold > 0 || !blend) {
+        if blend && dst_blend == 0 && (!test || threshold <= 64) {
+            // Gamebryo dst_blend == 0 corresponds to GL_ONE (additive glow / screen glare /
+            // light beams / impact forcefields). VFX meshes frequently also enable alpha test
+            // with a tiny threshold (e.g. 2) solely to discard near-zero pixels; keep Additive
+            // blending rather than turning them into opaque cutouts.
+            Ok(NifAlphaMode::Additive)
+        } else if test && (threshold > 0 || !blend) {
             Ok(NifAlphaMode::AlphaTest(threshold.max(1)))
         } else if blend && dst_blend == 0 {
-            // Gamebryo dst_blend == 0 corresponds to GL_ONE (additive glow / screen glare / light beams).
             Ok(NifAlphaMode::Additive)
         } else if blend {
             Ok(NifAlphaMode::AlphaBlend)
         } else {
             Ok(NifAlphaMode::Opaque)
         }
+    }
+
+    fn parse_ni_material_alpha(&self, idx: usize) -> Result<f32> {
+        let mut r = Reader::new(self.block_slices[idx]);
+        let _name = self.read_object_net(&mut r)?;
+        // In FO3/FNV (user_version == 11 && user_version_2 > 21), ambient & diffuse RGB are omitted.
+        if !(self.user_version == 11 && self.user_version_2 > 21) {
+            r.skip(24)?;
+        }
+        r.skip(12)?; // specular color
+        r.skip(12)?; // emissive color
+        let _glossiness = r.read_f32()?;
+        let alpha = r.read_f32()?;
+        Ok(if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        })
     }
 
     fn parse_stencil_is_double_sided(&self, idx: usize) -> bool {
@@ -2227,5 +2269,123 @@ mod tests {
         assert_eq!(parsed.meshes[0].node_name, "Body");
         assert!(parsed.meshes[0].is_skinned);
         assert!((parsed.meshes[0].positions[0].z - 117.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn additive_with_low_alpha_test_and_zero_material_alpha() {
+        let build = |alpha_flags: u16, thresh: u8, mat_alpha: f32| -> Vec<u8> {
+            let mut b0 = av_object_bytes(-1, 0, [0.0; 3], &[]);
+            b0.extend_from_slice(&1u32.to_le_bytes());
+            b0.extend_from_slice(&1i32.to_le_bytes());
+
+            let mut b1 = av_object_bytes(-1, 0, [0.0; 3], &[3, 4, 5]);
+            b1.extend_from_slice(&2i32.to_le_bytes());
+            b1.extend_from_slice(&(-1i32).to_le_bytes());
+            b1.extend_from_slice(&0u32.to_le_bytes());
+            b1.extend_from_slice(&(-1i32).to_le_bytes());
+            b1.push(0);
+
+            let mut b2 = Vec::new();
+            b2.extend_from_slice(&0u32.to_le_bytes());
+            b2.extend_from_slice(&3u16.to_le_bytes());
+            b2.extend_from_slice(&[0, 0, 1]);
+            for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                for v in p {
+                    b2.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            b2.extend_from_slice(&0u16.to_le_bytes()); // no UVs
+            b2.push(0); // no normals
+            b2.extend_from_slice(&[0u8; 16]);
+            b2.push(0); // no vcolors
+            b2.extend_from_slice(&0u16.to_le_bytes());
+            b2.extend_from_slice(&(-1i32).to_le_bytes());
+            b2.extend_from_slice(&1u16.to_le_bytes());
+            b2.extend_from_slice(&1u16.to_le_bytes());
+            b2.extend_from_slice(&3u16.to_le_bytes());
+            b2.push(1);
+            for idx in [0u16, 1, 2] {
+                b2.extend_from_slice(&idx.to_le_bytes());
+            }
+
+            // Block 3: BSShaderNoLightingProperty
+            let mut b3 = Vec::new();
+            b3.extend_from_slice(&(-1i32).to_le_bytes());
+            b3.extend_from_slice(&0u32.to_le_bytes());
+            b3.extend_from_slice(&(-1i32).to_le_bytes());
+            b3.extend_from_slice(&1u16.to_le_bytes());
+            b3.extend_from_slice(&33u32.to_le_bytes());
+            b3.extend_from_slice(&0u32.to_le_bytes());
+            b3.extend_from_slice(&0u32.to_le_bytes());
+            b3.extend_from_slice(&1.0f32.to_le_bytes());
+            b3.extend_from_slice(&sized_str("textures\\effects\\fxelectrictile01.dds"));
+
+            // Block 4: NiAlphaProperty
+            let mut b4 = Vec::new();
+            b4.extend_from_slice(&(-1i32).to_le_bytes());
+            b4.extend_from_slice(&0u32.to_le_bytes());
+            b4.extend_from_slice(&(-1i32).to_le_bytes());
+            b4.extend_from_slice(&alpha_flags.to_le_bytes());
+            b4.push(thresh);
+
+            // Block 5: NiMaterialProperty (uver=11, uver2=34: no ambient/diffuse)
+            let mut b5 = Vec::new();
+            b5.extend_from_slice(&(-1i32).to_le_bytes());
+            b5.extend_from_slice(&0u32.to_le_bytes());
+            b5.extend_from_slice(&(-1i32).to_le_bytes());
+            b5.extend_from_slice(&[0u8; 24]); // specular + emissive
+            b5.extend_from_slice(&10.0f32.to_le_bytes()); // gloss
+            b5.extend_from_slice(&mat_alpha.to_le_bytes()); // alpha
+            b5.extend_from_slice(&1.0f32.to_le_bytes()); // emit_mult
+
+            let blocks = [b0, b1, b2, b3, b4, b5];
+            let types = [
+                "BSFadeNode",
+                "NiTriStrips",
+                "NiTriStripsData",
+                "BSShaderNoLightingProperty",
+                "NiAlphaProperty",
+                "NiMaterialProperty",
+            ];
+            let mut nif = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+            nif.extend_from_slice(&0x1402_0007u32.to_le_bytes());
+            nif.push(1);
+            nif.extend_from_slice(&11u32.to_le_bytes());
+            nif.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+            nif.extend_from_slice(&34u32.to_le_bytes());
+            nif.extend_from_slice(&[1, 0, 1, 0, 1, 0]);
+            nif.extend_from_slice(&(types.len() as u16).to_le_bytes());
+            for t in types {
+                nif.extend_from_slice(&sized_str(t));
+            }
+            for i in 0..blocks.len() as u16 {
+                nif.extend_from_slice(&i.to_le_bytes());
+            }
+            for b in &blocks {
+                nif.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            }
+            nif.extend_from_slice(&0u32.to_le_bytes()); // num_strings
+            nif.extend_from_slice(&0u32.to_le_bytes()); // max_string_len
+            nif.extend_from_slice(&0u32.to_le_bytes()); // num_groups
+            for b in blocks {
+                nif.extend_from_slice(&b);
+            }
+            nif
+        };
+
+        // flags = 4621 (0x120d): blend=1, src=6 (SRC_ALPHA), dst=0 (ONE), test=1, thresh=2
+        let visible = parse_nif(&build(4621, 2, 0.5)).unwrap();
+        assert_eq!(visible.meshes.len(), 1);
+        assert_eq!(visible.meshes[0].alpha_mode, NifAlphaMode::Additive);
+        assert!((visible.meshes[0].colors[0][3] as i32 - 128).abs() <= 1);
+
+        // Rest-state NiMaterialProperty.alpha == 0.0 must skip the additive/blended VFX mesh.
+        let hidden = parse_nif(&build(4621, 2, 0.0)).unwrap();
+        assert!(hidden.meshes.is_empty());
+
+        // Non-blended alpha-test foliage/cutout remains AlphaTest even if material alpha is 0.0.
+        let cutout = parse_nif(&build(ALPHA_FLAG_TEST, 128, 0.0)).unwrap();
+        assert_eq!(cutout.meshes.len(), 1);
+        assert_eq!(cutout.meshes[0].alpha_mode, NifAlphaMode::AlphaTest(128));
     }
 }

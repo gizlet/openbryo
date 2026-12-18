@@ -470,3 +470,131 @@ fn print_pack_usage() {
            --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"
     );
 }
+
+pub fn run_split_assets_subcommand(args: &[String]) {
+    let mut cfg = openbryo_pack::gzla::SplitAssetsConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: openbryo split-assets --input <PACKED_DATA_DIR> --output-dir <OUT_DIR> [OPTIONS]\n\
+                     \n\
+                     Split a packed openbryo Data/ directory into Gizlet OS Schema 4 companion .gzla archives\n\
+                     plus assets-manifest.json (max {} parts, max 2 GiB each, default {} MiB).\n\
+                     \n\
+                     OPTIONS:\n\
+                       --input <DIR>          Packed openbryo Data/ directory (required)\n\
+                       --output-dir <DIR>     Output directory for .gzla parts & assets-manifest.json (required)\n\
+                       --max-part-mb <N>      Maximum MiB per .gzla archive (default: {})\n\
+                       --prefix <NAME>        Filename prefix (<prefix>-<part>.gzla; default: <app-id>-assets)\n\
+                       --app-id <ID>          Gizlet reverse-DNS app id for asset.json (default: {})\n\
+                       --mount-root <PATH>    Mount root inside app dir (default: Data)",
+                    openbryo_pack::gzla::GZLA_MAX_ASSETS,
+                    openbryo_pack::gzla::GZLA_DEFAULT_MAX_PART_MB,
+                    openbryo_pack::gzla::GZLA_DEFAULT_MAX_PART_MB,
+                    openbryo_pack::gzla::GZLA_DEFAULT_APP_ID,
+                );
+                return;
+            }
+            "--input" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --input requires a directory path");
+                    process::exit(2);
+                };
+                cfg.input_dir = PathBuf::from(v);
+            }
+            "--output-dir" | "--output" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --output-dir requires a directory path");
+                    process::exit(2);
+                };
+                cfg.output_dir = PathBuf::from(v);
+            }
+            "--max-part-mb" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --max-part-mb requires an integer");
+                    process::exit(2);
+                };
+                match v.parse::<u64>() {
+                    Ok(n) if n >= 1 => cfg.max_part_mb = n,
+                    _ => {
+                        eprintln!("error: invalid --max-part-mb '{v}' (expected integer >= 1)");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--prefix" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --prefix requires a name");
+                    process::exit(2);
+                };
+                cfg.prefix = Some(v.clone());
+            }
+            "--app-id" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --app-id requires a reverse-DNS identifier");
+                    process::exit(2);
+                };
+                cfg.app_id = v.clone();
+            }
+            "--mount-root" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --mount-root requires a relative path");
+                    process::exit(2);
+                };
+                cfg.mount_root = v.clone();
+            }
+            other => {
+                eprintln!("error: unknown split-assets option '{other}'");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    if cfg.input_dir.as_os_str().is_empty() || cfg.output_dir.as_os_str().is_empty() {
+        eprintln!("error: --input and --output-dir are required\nRun `openbryo split-assets --help` for usage.");
+        process::exit(2);
+    }
+
+    let report = match openbryo_pack::gzla::split_packed_assets(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error splitting assets: {e}");
+            process::exit(1);
+        }
+    };
+
+    println!("=== openbryo split-assets summary ===");
+    println!(
+        "Input:  {} ({} files, {:.2} MiB)",
+        cfg.input_dir.display(),
+        report.total_input_files,
+        report.total_input_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "Output: {} ({} .gzla parts, {:.2} MiB total, budget={} MiB/part)",
+        cfg.output_dir.display(),
+        report.parts.len(),
+        report.total_output_bytes as f64 / (1024.0 * 1024.0),
+        cfg.max_part_mb
+    );
+    for p in &report.parts {
+        println!(
+            "  {:<38} mount={:<16} files={:<5} size={:>7.2} MiB  sha256={}",
+            p.file_name,
+            p.mount,
+            p.data_file_count,
+            p.size as f64 / (1024.0 * 1024.0),
+            p.sha256
+        );
+    }
+    println!("Manifest: {}", report.manifest_path.display());
+}

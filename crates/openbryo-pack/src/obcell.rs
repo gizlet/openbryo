@@ -142,7 +142,9 @@ pub fn encode_scene_raw_v17(
         w.write_f32x3(inst.pos);
         w.write_f32x3(inst.rot);
         w.write_f32(inst.scale);
-        let flags = u8::from(inst.collidable) | ((inst.lod_tier & 0x03) << 1);
+        let flags = u8::from(inst.collidable)
+            | ((inst.lod_tier & 0x03) << 1)
+            | (u8::from(inst.initially_disabled) << 3);
         w.write_u8(flags);
     }
 
@@ -436,11 +438,23 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
     decode_scene_with_statics(bytes, None)
 }
 
-/// Decode `.obcell` bytes (v13–v17), resolving v17 shared `StaticMeshInstance` and pickable item
+/// Decode `.obcell` bytes (v13–v19), resolving shared `StaticMeshInstance` and pickable item
 /// references against `statics` (`statics.obstm`) and rebuilding the spatial collision grid on load.
 pub fn decode_scene_with_statics(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Scene> {
     let raw = inflate_obc9_if_needed(bytes)?;
-    decode_scene_raw(&raw, statics)
+    decode_scene_raw(&raw, statics, None)
+}
+
+/// Decode `.obcell` bytes (v13–v19), filtering v17+ `StaticMeshInstance` entries through `is_enabled`
+/// (receiving each instance's `refr_form_id`) so disabled `XESP` / `Disable` static refs are omitted
+/// and newly enabled ones are reconstructed cleanly.
+pub fn decode_scene_with_statics_filtered<F: Fn(u32) -> bool>(
+    bytes: &[u8],
+    statics: Option<&StaticMeshPack>,
+    is_enabled: F,
+) -> Result<Scene> {
+    let raw = inflate_obc9_if_needed(bytes)?;
+    decode_scene_raw(&raw, statics, Some(&is_enabled))
 }
 
 /// Inspect the schema version and `StaticMeshInstance` table of an `.obcell` without decoding
@@ -513,12 +527,17 @@ fn read_static_instances(r: &mut BinReader<'_>) -> Result<Vec<StaticMeshInstance
             scale,
             collidable: (flags & 0x01) != 0,
             lod_tier: (flags >> 1) & 0x03,
+            initially_disabled: (flags & 0x08) != 0,
         });
     }
     Ok(out)
 }
 
-fn decode_scene_raw(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Scene> {
+fn decode_scene_raw(
+    bytes: &[u8],
+    statics: Option<&StaticMeshPack>,
+    is_enabled: Option<&dyn Fn(u32) -> bool>,
+) -> Result<Scene> {
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBCELL_MAGIC {
@@ -967,9 +986,16 @@ fn decode_scene_raw(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Sc
                     ".obcell v17 contains static mesh instances but statics.obstm is absent".into(),
                 )
             })?;
+            let inst_active = |inst: &StaticMeshInstance| -> bool {
+                if let Some(pred) = is_enabled {
+                    inst.refr_form_id == 0 || pred(inst.refr_form_id)
+                } else {
+                    !inst.initially_disabled
+                }
+            };
             let est_col_tris: usize = static_instances
                 .iter()
-                .filter(|inst| inst.collidable)
+                .filter(|inst| inst.collidable && inst_active(inst))
                 .filter_map(|inst| sp.meta(inst.mesh_id).map(|m| m.opaque_triangle_count as usize))
                 .sum();
             collider_tris.reserve(est_col_tris);
@@ -1018,6 +1044,9 @@ fn decode_scene_raw(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Sc
             }
 
             for inst in &static_instances {
+                if !inst_active(inst) {
+                    continue;
+                }
                 let mesh = sp.get(inst.mesh_id)?;
                 let xf = refr_transform(inst.pos, inst.rot, inst.scale);
                 let is_prop_tier = !is_interior && inst.lod_tier > 0;
@@ -1208,6 +1237,16 @@ pub fn read_scene_file_with_statics<P: AsRef<Path>>(
 ) -> Result<Scene> {
     let bytes = fs::read(path.as_ref())?;
     decode_scene_with_statics(&bytes, statics)
+}
+
+/// Read an `.obcell` file and filter v17+ `StaticMeshInstance` entries using `is_enabled`.
+pub fn read_scene_file_with_statics_filtered<P: AsRef<Path>, F: Fn(u32) -> bool>(
+    path: P,
+    statics: Option<&StaticMeshPack>,
+    is_enabled: F,
+) -> Result<Scene> {
+    let bytes = fs::read(path.as_ref())?;
+    decode_scene_with_statics_filtered(&bytes, statics, is_enabled)
 }
 
 fn write_opt_lock(w: &mut BinWriter, lock: Option<LockData>) {
@@ -2803,6 +2842,7 @@ mod tests {
                 scale: 1.0,
                 lod_tier: 0,
                 collidable: true,
+                initially_disabled: false,
             },
             StaticMeshInstance {
                 mesh_id: 0,
@@ -2812,6 +2852,7 @@ mod tests {
                 scale: 1.5,
                 lod_tier: 0,
                 collidable: true,
+                initially_disabled: false,
             },
             StaticMeshInstance {
                 mesh_id: 0,
@@ -2821,6 +2862,7 @@ mod tests {
                 scale: 0.8,
                 lod_tier: 0,
                 collidable: false, // non-collidable overhang must NOT intercept raycast!
+                initially_disabled: false,
             },
         ];
 
@@ -3037,6 +3079,22 @@ mod tests {
 
         // Missing statics.obstm on an instanced v17 cell must return a clean error.
         assert!(decode_scene(&v17_bytes).is_err());
+
+        // Pack v19 `initially_disabled` bit 0x08 & filtered decoding.
+        let mut gated = instances.clone();
+        gated[1].initially_disabled = true;
+        let v19_bytes = encode_scene_with_statics(&v17_scene, &gated, Some(&item_refs), &[]);
+        let insp19 = inspect_scene_instances(&v19_bytes).unwrap();
+        assert!(!insp19.instances[0].initially_disabled);
+        assert!(insp19.instances[1].initially_disabled);
+        let unfiltered = decode_scene_with_statics(&v19_bytes, Some(&pack)).unwrap();
+        let all_on = decode_scene_with_statics_filtered(&v19_bytes, Some(&pack), |_| true).unwrap();
+        let only_first = decode_scene_with_statics_filtered(&v19_bytes, Some(&pack), |id| {
+            id == 0x0010_0001
+        })
+        .unwrap();
+        assert!(all_on.stats.total_triangles > unfiltered.stats.total_triangles);
+        assert!(unfiltered.stats.total_triangles > only_first.stats.total_triangles);
 
         let _ = fs::remove_file(&obstm_path);
     }

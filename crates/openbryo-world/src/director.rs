@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use openbryo_formats::esm::{eval_conditions, CompiledScript, EsmIndex, ImadSample};
+use openbryo_formats::esm::{eval_conditions_with_esm, CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::math::Vec3;
 
 use crate::portal::{describe_cell_id, describe_owner_at_pos, ActorWorldPlacement, PortalNode};
@@ -1520,7 +1520,7 @@ impl ScriptDirector {
         // 1. Run `Begin OnLoad` once for scripted actors & activators in the loaded cell.
         let mut onload_targets: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
         for a in &scene.actors {
-            if rpg.disabled_refs.contains(&a.form_id) || rpg.dead_actors.contains(&a.form_id) {
+            if !rpg.is_ref_enabled(esm, a.form_id) || rpg.dead_actors.contains(&a.form_id) {
                 continue;
             }
             if let Some(sid) = esm.resolve_object_script(a.base_id) {
@@ -1528,7 +1528,7 @@ impl ScriptDirector {
             }
         }
         for act in &scene.activators {
-            if rpg.disabled_refs.contains(&act.form_id) {
+            if !rpg.is_ref_enabled(esm, act.form_id) {
                 continue;
             }
             if let Some(sid) = esm.resolve_object_script(act.base_id) {
@@ -1664,26 +1664,26 @@ impl ScriptDirector {
             //      `VCG01CasualHardcoreMessageSCRIPT`, `GSDocMitchellScript`, etc. natively!)
             let mut ref_scripts: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
             for tv in &scene.triggers {
-                if !rpg.disabled_refs.contains(&tv.form_id) && tv.script_id != 0 {
+                if rpg.is_ref_enabled(esm, tv.form_id) && tv.script_id != 0 {
                     ref_scripts.push((tv.form_id, tv.base_id, tv.script_id, tv.pos.to_array()));
                 }
             }
             for act in &scene.activators {
-                if !rpg.disabled_refs.contains(&act.form_id) {
+                if rpg.is_ref_enabled(esm, act.form_id) {
                     if let Some(sid) = esm.resolve_object_script(act.base_id) {
                         ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
                     }
                 }
             }
             for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
-                if !rpg.disabled_refs.contains(&a.form_id) && rt.is_alive_active() {
+                if rpg.is_ref_enabled(esm, a.form_id) && rt.is_alive_active() {
                     if let Some(sid) = esm.resolve_object_script(a.base_id) {
                         ref_scripts.push((a.form_id, a.base_id, sid, rt.pos.to_array()));
                     }
                 }
             }
             for (ref_id, base_id, script_id, pos) in ref_scripts {
-                if rpg.disabled_refs.contains(&ref_id) {
+                if !rpg.is_ref_enabled(esm, ref_id) {
                     continue;
                 }
                 let Some(sc) = esm.scripts.get(&script_id) else {
@@ -2121,7 +2121,7 @@ impl ScriptDirector {
         }
 
         for tv in &scene.triggers {
-            if rpg.disabled_refs.contains(&tv.form_id) {
+            if !rpg.is_ref_enabled(esm, tv.form_id) {
                 continue;
             }
             let prev = self.trigger_inside.entry(tv.form_id).or_default().clone();
@@ -2704,6 +2704,7 @@ impl ScriptDirector {
             }
             out.play_idles.push((actor_ref, idle_edid, kf_path));
         }
+        let toggled_enable = !rep.disabled_refs.is_empty() || !rep.enabled_refs.is_empty();
         for actor_ref in rep.disabled_refs {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 if runtimes[idx].state != ActorAiState::Dead {
@@ -2719,6 +2720,9 @@ impl ScriptDirector {
                     runtimes[idx].update_aabb_public(&scene.actors[idx]);
                 }
             }
+        }
+        if toggled_enable && !esm.enable_parents.is_empty() {
+            crate::rpg::sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
         }
         let cur_node = PortalNode::from_scene(scene, esm);
         for (actor_ref, dest_ref) in rep.moved_refs {
@@ -3220,7 +3224,7 @@ fn resolve_scene_line(
                     return false;
                 }
             }
-            eval_conditions(&i.conditions, &cond_ctx, true)
+            eval_conditions_with_esm(&i.conditions, &cond_ctx, true, esm)
         })
         .or_else(|| {
             topic_infos
@@ -3680,6 +3684,7 @@ mod tests {
                 edid: "TestVictim".into(),
                 full_name: "Ringo".into(),
                 is_female: false,
+                acbs_flags: 0,
                 level: 1,
                 base_health: 50,
                 aggression: 0,

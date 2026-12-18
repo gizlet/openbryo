@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
-    eval_conditions, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
+    eval_conditions_with_esm, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
     PACK_TYPE_ACCOMPANY, PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_ESCORT,
     PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW, PACK_TYPE_GUARD, PACK_TYPE_PATROL,
     PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT, PACK_TYPE_WANDER,
@@ -1006,7 +1006,7 @@ impl RadiantAiState {
             }
 
             // Evaluate authentic `PACK` `CTDA` conditions (with full AND/OR chain semantics!).
-            if !eval_conditions(&pack.conditions, &cond_ctx, true) {
+            if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, true, esm) {
                 continue;
             }
 
@@ -1776,7 +1776,7 @@ pub fn pick_ambient_hello_bark(
             }
 
         for cond in &info.conditions {
-                match openbryo_formats::esm::eval_condition(cond, &cond_ctx) {
+                match openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) {
                     Some(false) => {
                         rejected = true;
                         break;
@@ -2036,6 +2036,7 @@ mod tests {
                 head_parts: Vec::new(),
                 skeleton_model: None,
                 is_female: false,
+                acbs_flags: 0,
                 services: 0,
                 level: 5,
                 base_health: 100,

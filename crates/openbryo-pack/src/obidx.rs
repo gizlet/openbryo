@@ -3,7 +3,7 @@
 //! Eliminates the sequential 234 MiB `FalloutNV.esm` scan and lazy `DIAL` parse at startup,
 //! loading all indexed records and dialogue lines in a single contiguous read (< 25 ms).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -90,6 +90,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&r.edid);
         w.write_str(&r.full_name);
         w.write_bool(r.is_female);
+        w.write_u32(r.acbs_flags);
         w.write_i16(r.level);
         w.write_i32(r.base_health);
         w.write_u8(r.aggression);
@@ -136,6 +137,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.template_id);
         w.write_opt_u32(r.voice_type_id);
         w.write_f32(r.base_scale);
+        w.write_u32(r.acbs_flags);
         w.write_i16(r.level);
         w.write_u16(r.health);
         w.write_i16(r.attack_damage);
@@ -285,6 +287,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_str(r.model.as_deref());
         write_u32_i32_vec(&mut w, &r.items);
         w.write_opt_u32(r.open_sound_id);
+        w.write_u8(r.flags);
     }
 
     // 13. FormLists
@@ -1156,6 +1159,19 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(cur.cap_value);
     }
 
+    // 63. Engine Phase B3 (Pack v19): `XESP` enable-parent links & `InitiallyDisabled` ref IDs
+    let keys = sorted_keys(&esm.enable_parents);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let (parent_id, opposite) = esm.enable_parents[&k];
+        w.write_u32(k);
+        w.write_u32(parent_id);
+        w.write_bool(opposite);
+    }
+    let mut init_dis: Vec<u32> = esm.initially_disabled_refs.iter().copied().collect();
+    init_dis.sort_unstable();
+    write_u32_vec(&mut w, &init_dis);
+
     w.into_bytes()
 }
 
@@ -1267,6 +1283,13 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let edid = r.read_str()?;
         let full_name = r.read_str()?;
         let is_female = r.read_bool()?;
+        let acbs_flags = if version >= 19 {
+            r.read_u32()?
+        } else if is_female {
+            openbryo_formats::esm::ACBS_FLAG_FEMALE
+        } else {
+            0
+        };
         let level = r.read_i16()?;
         let base_health = r.read_i32()?;
         let aggression = r.read_u8()?;
@@ -1302,6 +1325,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 edid,
                 full_name,
                 is_female,
+                acbs_flags,
                 level,
                 base_health,
                 aggression,
@@ -1340,6 +1364,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let template_id = r.read_opt_u32()?;
         let voice_type_id = r.read_opt_u32()?;
         let base_scale = r.read_f32()?;
+        let acbs_flags = if version >= 19 { r.read_u32()? } else { 0 };
         let level = r.read_i16()?;
         let health = r.read_u16()?;
         let attack_damage = r.read_i16()?;
@@ -1367,6 +1392,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 template_id,
                 voice_type_id,
                 base_scale,
+                acbs_flags,
                 level,
                 health,
                 attack_damage,
@@ -1629,6 +1655,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let model = r.read_opt_str()?;
         let items = read_u32_i32_vec(&mut r)?;
         let open_sound_id = r.read_opt_u32()?;
+        let flags = if version >= 19 { r.read_u8()? } else { 0 };
         containers.insert(
             form_id,
             ContRecord {
@@ -1638,6 +1665,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 model,
                 items,
                 open_sound_id,
+                flags,
             },
         );
     }
@@ -3024,6 +3052,21 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut enable_parents = HashMap::new();
+    let mut initially_disabled_refs = HashSet::new();
+    if version >= 19 {
+        let ep_n = r.read_u32()? as usize;
+        enable_parents.reserve(ep_n);
+        for _ in 0..ep_n {
+            let child = r.read_u32()?;
+            let parent = r.read_u32()?;
+            let opposite = r.read_bool()?;
+            enable_parents.insert(child, (parent, opposite));
+        }
+        let id_vec = read_u32_vec(&mut r)?;
+        initially_disabled_refs.extend(id_vec);
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -3091,7 +3134,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_door_portals(door_portals)
     .with_persistent_actors(persistent_actors)
     .with_persistent_positions(persistent_positions)
-    .with_map_markers(map_markers))
+    .with_map_markers(map_markers)
+    .with_enable_parents(enable_parents)
+    .with_initially_disabled_refs(initially_disabled_refs))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -3672,6 +3717,7 @@ mod tests {
                 edid: "GSChet".into(),
                 full_name: "Chet".into(),
                 is_female: false,
+                acbs_flags: 0,
                 level: 5,
                 base_health: 120,
                 aggression: 0,
@@ -4624,6 +4670,7 @@ mod tests {
 
         // Real legacy Pack v17 & v13 index.obidx backward compatibility check (when present locally).
         for legacy in [
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr28-verify/PackedData-zh-multiworld-v18/.openbryo/index.obidx",
             "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr26-verify/PackedData-zh-mojave-v17/.openbryo/index.obidx",
             "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr20-verify/PackedData-zh-mojave/.openbryo/index.obidx",
         ] {
@@ -4632,9 +4679,128 @@ mod tests {
                 let ldec = read_esm_index_file(p, PathBuf::new()).expect("decode legacy obidx");
                 assert!(!ldec.worlds.is_empty());
                 assert_eq!(ldec.default_world().unwrap().edid, "WastelandNV");
-                assert!((ldec.worlds[0].parent_map_scale - 1.0).abs() < 1e-5);
-                assert_eq!(ldec.worlds[0].parent_world_id, None);
+                assert!(ldec.enable_parents.is_empty());
+                assert!(ldec.initially_disabled_refs.is_empty());
+                let raw = fs::read(p).unwrap();
+                let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+                if ver < 18 {
+                    assert!((ldec.worlds[0].parent_map_scale - 1.0).abs() < 1e-5);
+                    assert_eq!(ldec.worlds[0].parent_world_id, None);
+                }
             }
         }
+    }
+
+    #[test]
+    fn obidx_v19_roundtrip_xesp_and_respawn_flags() {
+        use openbryo_formats::esm::{ACBS_FLAG_RESPAWN, CONT_FLAG_RESPAWN};
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.npcs.insert(
+            1,
+            NpcRecord {
+                form_id: 1,
+                edid: "R".into(),
+                full_name: "R".into(),
+                is_female: true,
+                acbs_flags: 1 | ACBS_FLAG_RESPAWN,
+                level: 1,
+                base_health: 50,
+                aggression: 0,
+                services: 0,
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+            },
+        );
+        esm.creatures.insert(
+            2,
+            CreaRecord {
+                form_id: 2,
+                edid: "G".into(),
+                full_name: "G".into(),
+                skeleton_model: None,
+                model_parts: Vec::new(),
+                voice_type_id: None,
+                template_id: None,
+                base_scale: 1.0,
+                acbs_flags: ACBS_FLAG_RESPAWN,
+                level: 1,
+                health: 20,
+                attack_damage: 5,
+                aggression: 2,
+                inventory: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+                body_part_data_id: None,
+            },
+        );
+        esm.containers.insert(
+            3,
+            ContRecord {
+                form_id: 3,
+                edid: "C".into(),
+                full_name: "C".into(),
+                model: None,
+                items: Vec::new(),
+                open_sound_id: None,
+                flags: CONT_FLAG_RESPAWN,
+            },
+        );
+        esm.enable_parents.insert(10, (9, false));
+        esm.enable_parents.insert(11, (9, true));
+        esm.initially_disabled_refs.insert(9);
+
+        let bytes = encode_esm_index(&esm);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 19);
+        let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
+        assert!(dec.npcs[&1].respawns() && dec.npcs[&1].is_female);
+        assert!(dec.creatures[&2].respawns());
+        assert!(dec.containers[&3].respawns());
+        assert_eq!(dec.enable_parents.get(&10), Some(&(9, false)));
+        assert_eq!(dec.enable_parents.get(&11), Some(&(9, true)));
+        assert!(dec.initially_disabled_refs.contains(&9));
     }
 }

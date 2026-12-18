@@ -2,6 +2,7 @@ mod authentic_polish_test;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
+mod engine_b3_test;
 mod engine_stage1_test;
 mod engine_stage2_test;
 mod engine_stage3_test;
@@ -129,8 +130,9 @@ use openbryo_world::portal::{
 use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
 use openbryo_world::rpg::{
     actor_perception, collect_hostile_compass_bearings, compute_base_skill,
-    compute_dialogue_camera_target, compute_stealth_state_full, fire_hitscan_shot,
-    fire_hitscan_shot_with_esm, step_actors_ai, step_actors_ai_with_esm, ActorAiState,
+    compute_dialogue_camera_target, compute_stealth_state_full, evaluate_scene_cell_respawn,
+    fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai, step_actors_ai_with_esm,
+    sync_actor_enable_states, ActorAiState,
     ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
     Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
     WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
@@ -233,6 +235,9 @@ struct CliArgs {
     test_engine_stage4: bool,
     test_engine_b1: bool,
     test_engine_b2: bool,
+    test_engine_b3: bool,
+    audit_esm: bool,
+    audit_nifs: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -294,6 +299,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_stage4 = false;
     let mut test_engine_b1 = false;
     let mut test_engine_b2 = false;
+    let mut test_engine_b3 = false;
+    let mut audit_esm = false;
+    let mut audit_nifs = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -427,6 +435,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-stage4" => test_engine_stage4 = true,
             "--test-engine-b1" => test_engine_b1 = true,
             "--test-engine-b2" => test_engine_b2 = true,
+            "--test-engine-b3" => test_engine_b3 = true,
+            "--audit-esm" => audit_esm = true,
+            "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -494,6 +505,9 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_stage4,
         test_engine_b1,
         test_engine_b2,
+        test_engine_b3,
+        audit_esm,
+        audit_nifs,
         bench_pack,
         cam_override,
     })
@@ -580,6 +594,10 @@ fn print_usage() {
           --test-engine-stage4    Run automated Generic Engine Stage 4 World LOD, Caravan/Casino Minigames & SCDA Opcode tests\n\
           --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
           --test-engine-b2        Run automated Engine Phase B.2 Multi-WRLD Worldspaces, Cross-World Portals, LOD & Pure Spawner tests\n\
+          --test-engine-b3        Run automated Engine Phase B.3 XESP, Cell Respawn, Strip Fixes & .gzla Split-Pack tests\n\
+          --audit-esm             Audit all WRLDs, CELLs, QUSTs, SCDA opcodes, XTEL doors, XESP chains, respawn flags & MAP markers\n\
+          --audit-nifs            (With --audit-esm) parallel-parse every .nif in the VFS and verify 0 panics\n\
+          split-assets            Subcommand: split packed Data/ into Gizlet OS Schema 4 .gzla archives + assets-manifest.json\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -774,20 +792,37 @@ fn compute_look_hit(
     runtimes: &[ActorRuntime],
     picked_up_refs: &HashSet<u32>,
 ) -> LookHit {
+    compute_look_hit_filtered(camera, scene, runtimes, picked_up_refs, |_| true)
+}
+
+fn compute_look_hit_filtered(
+    camera: &Camera,
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    picked_up_refs: &HashSet<u32>,
+    is_enabled: impl Fn(u32) -> bool,
+) -> LookHit {
     let origin = camera.pos;
     let dir = camera.forward();
 
     let mut best: Option<(f32, LookHit)> = None;
 
-    // 1. Doors
-    let door_aabbs: Vec<Aabb> = scene.doors.iter().map(|d| d.aabb).collect();
-    if let Some((di, dt)) = raycast_aabbs(origin, dir, DOOR_INTERACT_REACH, &door_aabbs, 10.0) {
-        best = Some((dt, LookHit::Door(di)));
+    // 1. Doors (skipping XESP/Disable-hidden doors)
+    let mut enabled_door_indices: Vec<usize> = Vec::with_capacity(scene.doors.len());
+    let mut door_aabbs: Vec<Aabb> = Vec::with_capacity(scene.doors.len());
+    for (idx, d) in scene.doors.iter().enumerate() {
+        if is_enabled(d.form_id) {
+            enabled_door_indices.push(idx);
+            door_aabbs.push(d.aabb);
+        }
+    }
+    if let Some((slot, dt)) = raycast_aabbs(origin, dir, DOOR_INTERACT_REACH, &door_aabbs, 10.0) {
+        best = Some((dt, LookHit::Door(enabled_door_indices[slot])));
     }
 
-    // 2. Loose pickable world items (skipping already picked-up items)
+    // 2. Loose pickable world items (skipping already picked-up or disabled items)
     for (idx, item) in scene.world_items.iter().enumerate() {
-        if picked_up_refs.contains(&item.form_id) {
+        if picked_up_refs.contains(&item.form_id) || !is_enabled(item.form_id) {
             continue;
         }
         if let Some(t) = item.aabb.expanded(8.0).intersects_ray(origin, dir, ITEM_INTERACT_REACH) {
@@ -799,6 +834,9 @@ fn compute_look_hit(
 
     // 3. Containers
     for (idx, cont) in scene.containers.iter().enumerate() {
+        if !is_enabled(cont.form_id) {
+            continue;
+        }
         if let Some(t) = cont.aabb.expanded(6.0).intersects_ray(origin, dir, CONT_INTERACT_REACH) {
             if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
                 best = Some((t, LookHit::Container(idx)));
@@ -808,7 +846,9 @@ fn compute_look_hit(
 
     // 3b. Activators (Vit-o-matic Vigor Tester, Campfire, forageable Broc Flower / Xander Root)
     for (idx, act) in scene.activators.iter().enumerate() {
-        if act.forage_herb_alch_edid().is_some() && picked_up_refs.contains(&act.form_id) {
+        if !is_enabled(act.form_id)
+            || (act.forage_herb_alch_edid().is_some() && picked_up_refs.contains(&act.form_id))
+        {
             continue;
         }
         if let Some(t) = act
@@ -824,6 +864,9 @@ fn compute_look_hit(
 
     // 3c. Computer Terminals (`TERM`)
     for (idx, term) in scene.terminals.iter().enumerate() {
+        if !is_enabled(term.form_id) {
+            continue;
+        }
         if let Some(t) = term
             .aabb
             .expanded(10.0)
@@ -1946,9 +1989,19 @@ fn build_craft_ui(
     }
 }
 
-fn combined_hidden_refs(rpg: &RpgState) -> HashSet<u32> {
+fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSet<u32> {
     let mut set = rpg.picked_up_refs.clone();
     set.extend(rpg.broken_bottles.iter().copied());
+    for it in &scene.world_items {
+        if !rpg.is_ref_enabled(esm, it.form_id) {
+            set.insert(it.form_id);
+        }
+    }
+    for tb in &scene.target_bottles {
+        if !rpg.is_ref_enabled(esm, tb.form_id) {
+            set.insert(tb.form_id);
+        }
+    }
     set
 }
 
@@ -5325,10 +5378,14 @@ fn position_camera_for_actor(
 }
 
 fn main() {
-    // Subcommand dispatch: `openbryo pack ...`
+    // Subcommand dispatch: `openbryo pack ...` / `openbryo split-assets ...`
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("pack") {
         pack_cli::run_pack_subcommand(&raw_args[2..]);
+        return;
+    }
+    if raw_args.get(1).map(String::as_str) == Some("split-assets") {
+        pack_cli::run_split_assets_subcommand(&raw_args[2..]);
         return;
     }
 
@@ -5809,6 +5866,23 @@ fn main() {
         return;
     }
 
+    if args.audit_esm {
+        if let Err(e) = engine_b3_test::run_audit_esm(&vfs, &esm, &args.data_dir, args.audit_nifs) {
+            eprintln!("ESM/NIF static integrity audit FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_b3 {
+        if let Err(e) = engine_b3_test::run_test_engine_b3(packed.as_ref(), &vfs, &esm, &args.data_dir)
+        {
+            eprintln!("Engine Phase B.3 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -6234,6 +6308,12 @@ fn main() {
 
         let mut radiant = RadiantAiState::new_with_portal_graph(&scene, Some(portal_graph.clone()));
         sync_reconciled_runtimes(&scene, rpg_st, &mut runtimes, &mut radiant);
+        if !is_screenshot_mode {
+            let gmst_rules = rpg_st.gmst;
+            let total_h = rpg_st.total_game_hours;
+            let _ = evaluate_scene_cell_respawn(&scene, &esm, &gmst_rules, rpg_st, total_h);
+            sync_actor_enable_states(&scene, &esm, rpg_st, &mut runtimes);
+        }
         let mut director = ScriptDirector::new();
         if !is_screenshot_mode {
             let _ = director.on_enter_cell(
@@ -8973,7 +9053,7 @@ fn main() {
             }
         }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
-        let shot_hidden = combined_hidden_refs(&rpg);
+        let shot_hidden = combined_hidden_refs(&rpg, &esm, scene);
         let has_shot_vfx = !shot_vfx.tracers.is_empty()
             || !shot_vfx.dynamites.is_empty()
             || !shot_vfx.explosions.is_empty()
@@ -12058,9 +12138,14 @@ fn main() {
                                 LootSource::Actor(idx) => scene.actors[idx].name.clone(),
                             };
                             let taken = match loot.source {
-                                LootSource::Container(idx) => std::mem::take(
-                                    rpg.ensure_container_initialized(&scene.containers[idx]),
-                                ),
+                                LootSource::Container(idx) => {
+                                    let cont = &scene.containers[idx];
+                                    let (cid, cbase) = (cont.form_id, cont.base_id);
+                                    if let Some(cell_id) = scene.cell_form_id {
+                                        rpg.record_container_looted(cid, cell_id, cbase);
+                                    }
+                                    std::mem::take(rpg.ensure_container_initialized(cont))
+                                }
                                 LootSource::Actor(idx) => std::mem::take(
                                     rpg.ensure_actor_loot_initialized(&scene.actors[idx]),
                                 ),
@@ -12140,9 +12225,13 @@ fn main() {
                                 LootSource::Actor(_) => false,
                             };
                             let item = match loot.source {
-                                LootSource::Container(idx) => rpg
-                                    .ensure_container_initialized(&scene.containers[idx])
-                                    .remove(loot.selected),
+                                LootSource::Container(idx) => {
+                                    let cont = &scene.containers[idx];
+                                    if let Some(cell_id) = scene.cell_form_id {
+                                        rpg.record_container_looted(cont.form_id, cell_id, cont.base_id);
+                                    }
+                                    rpg.ensure_container_initialized(cont).remove(loot.selected)
+                                }
                                 LootSource::Actor(idx) => rpg
                                     .ensure_actor_loot_initialized(&scene.actors[idx])
                                     .remove(loot.selected),
@@ -14282,6 +14371,15 @@ fn main() {
                             &scene.collider,
                         );
                         *current_cell = scene.name.clone();
+                        let gmst_rules = rpg.gmst;
+                        let total_h = rpg.total_game_hours;
+                        let respawn_rep =
+                            evaluate_scene_cell_respawn(scene, &esm, &gmst_rules, &mut rpg, total_h);
+                        if !respawn_rep.actors_respawned.is_empty() {
+                            *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                            sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                        }
+                        sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                         apply_kf_animations(
                             scene,
                             runtimes,
@@ -14344,6 +14442,7 @@ fn main() {
             ) {
                 Ok((mut next_scene, mut next_streamer)) => {
                     hour = (hour + ft_dest.travel_hours).rem_euclid(24.0);
+                    rpg.advance_game_hours(ft_dest.travel_hours as f64);
                     let hc_ft = advance_hardcore_needs(
                         &esm,
                         &mut rpg,
@@ -14408,8 +14507,12 @@ fn main() {
                         st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
                     }
                     *world_streamer = next_streamer;
+                    let gmst_rules = rpg.gmst;
+                    let total_h = rpg.total_game_hours;
+                    let _ = evaluate_scene_cell_respawn(scene, &esm, &gmst_rules, &mut rpg, total_h);
                     *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                     sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                    sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                     let keep_walk = player.walk_mode;
                     *player = PlayerController::spawn_grounded(
                         ft_dest.pos,
@@ -14502,6 +14605,8 @@ fn main() {
                     );
                     *scene = next_scene;
                     *world_streamer = next_streamer;
+                    hour = (hour + 1.0).rem_euclid(24.0);
+                    rpg.advance_game_hours(1.0);
                     let hc_ft = advance_hardcore_needs(&esm, &mut rpg, 1.0, false, false);
                     let hc_notes = if lang.is_zh() {
                         &hc_ft.notifications_zh
@@ -14532,8 +14637,12 @@ fn main() {
                         args.max_tex,
                         args.compact_tex,
                     );
+                    let gmst_rules = rpg.gmst;
+                    let total_h = rpg.total_game_hours;
+                    let _ = evaluate_scene_cell_respawn(scene, &esm, &gmst_rules, &mut rpg, total_h);
                     *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                     sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                    sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                     let keep_walk = player.walk_mode;
                     *player = PlayerController::spawn_grounded(
                         scene.default_camera.pos,
@@ -15252,7 +15361,9 @@ fn main() {
             let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
                 LookHit::None
             } else {
-                compute_look_hit(&pre_cam, &scene, &runtimes, &rpg.picked_up_refs)
+                compute_look_hit_filtered(&pre_cam, &scene, &runtimes, &rpg.picked_up_refs, |rid| {
+                    rpg.is_ref_enabled(&esm, rid)
+                })
             };
 
             if player.is_seated
@@ -15442,6 +15553,21 @@ fn main() {
                                             &scene.collider,
                                         );
                                         *current_cell = scene.name.clone();
+                                        let gmst_rules = rpg.gmst;
+                                        let total_h = rpg.total_game_hours;
+                                        let respawn_rep = evaluate_scene_cell_respawn(
+                                            scene,
+                                            &esm,
+                                            &gmst_rules,
+                                            &mut rpg,
+                                            total_h,
+                                        );
+                                        if !respawn_rep.actors_respawned.is_empty() {
+                                            *runtimes =
+                                                ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                                            sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                                        }
+                                        sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                                         apply_kf_animations(
                                             scene,
                                             runtimes,
@@ -16103,8 +16229,9 @@ fn main() {
             // Route A Phase 3 + Stage 2: Step timed ActiveEffects, Hardcore Survival Needs,
             // Faction Disguise detection & Dynamic WeatherEngine (`WTHR`/`CLMT`)
             rpg.step_active_effects(dt, &esm);
+            let game_hours_dt = dt * (rpg.time_scale.max(0.1) * 30.0 / 3600.0);
+            rpg.advance_game_hours(game_hours_dt as f64);
             if rpg.is_hardcore {
-                let game_hours_dt = dt * (rpg.time_scale.max(0.1) * 30.0 / 3600.0);
                 let hc_ev = advance_hardcore_needs(&esm, &mut rpg, game_hours_dt, false, false);
                 let hc_notes = if lang.is_zh() {
                     &hc_ev.notifications_zh
@@ -16182,7 +16309,9 @@ fn main() {
                                 gpu_bytes,
                                 |tx, ty| {
                                     Ok(ds
-                                        .load_exterior_tile(&w_edid, tx, ty)?
+                                        .load_exterior_tile_filtered(&w_edid, tx, ty, |rid| {
+                                            rpg.is_ref_enabled(&esm, rid)
+                                        })?
                                         .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                                 },
                             )
@@ -16220,6 +16349,7 @@ fn main() {
                             );
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
+                            sync_actor_enable_states(&next_scene, &esm, &rpg, runtimes);
                             *scene = next_scene;
                             *radiant = RadiantAiState::new_with_portal_graph(
                                 scene,
@@ -16267,6 +16397,7 @@ fn main() {
                         ) {
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
+                            sync_actor_enable_states(&next_scene, &esm, &rpg, runtimes);
                             *scene = next_scene;
                             *world_streamer = Some(streamer);
                             *radiant = RadiantAiState::new(scene, &esm);
@@ -16469,8 +16600,12 @@ fn main() {
                         st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
                     }
                     *world_streamer = next_streamer;
+                    let gmst_rules = rpg.gmst;
+                    let total_h = rpg.total_game_hours;
+                    let _ = evaluate_scene_cell_respawn(scene, &esm, &gmst_rules, &mut rpg, total_h);
                     *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                     sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                    sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                     let keep_walk = player.walk_mode;
                     *player = PlayerController::spawn_grounded(
                         tp_pos,
@@ -16479,6 +16614,17 @@ fn main() {
                         true,
                         keep_walk,
                         &scene.collider,
+                    );
+                    apply_kf_animations(
+                        scene,
+                        runtimes,
+                        &mut anim_lib,
+                        &vfs,
+                        &mut renderer,
+                        &mut actor_skin_bufs,
+                        player.eye_pos(),
+                        0.0,
+                        true,
                     );
                     *current_cell = scene.name.clone();
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
@@ -16829,6 +16975,15 @@ fn main() {
                 }
                 rpg.dead_actors.insert(fid);
                 if let Some(act) = scene.actors.get(ai_idx) {
+                    if let Some(cell_id) = scene.cell_form_id {
+                        rpg.record_actor_death_for_respawn(
+                            &esm,
+                            act.form_id,
+                            act.base_id,
+                            act.is_creature,
+                            cell_id,
+                        );
+                    }
                     let dir_d = director.on_death(
                         act.form_id,
                         act.base_id,
@@ -17257,7 +17412,9 @@ fn main() {
             let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
                 LookHit::None
             } else {
-                compute_look_hit(&camera, scene, runtimes, &rpg.picked_up_refs)
+                compute_look_hit_filtered(&camera, scene, runtimes, &rpg.picked_up_refs, |rid| {
+                    rpg.is_ref_enabled(&esm, rid)
+                })
             };
             let active_toast = toast_msg
                 .as_ref()
@@ -17417,7 +17574,7 @@ fn main() {
 
             let poses: Vec<ActorRenderPose> =
                 runtimes.iter().map(ActorRuntime::to_render_pose).collect();
-            let hidden_refs = combined_hidden_refs(&rpg);
+            let hidden_refs = combined_hidden_refs(&rpg, &esm, scene);
             let mut all_tracers: Vec<TracerVfx> = live_tracers
                 .iter()
                 .map(|&(start, end, color, rem, max_life)| TracerVfx {
