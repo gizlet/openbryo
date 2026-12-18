@@ -11,6 +11,7 @@ use std::path::Path;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
+use openbryo_formats::lod::{LodTileKey, LodTileKind};
 use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 #[cfg(target_os = "macos")]
@@ -18,8 +19,10 @@ use openbryo_pack::etc2::decode_etc2_rgba;
 #[cfg(not(target_os = "macos"))]
 use openbryo_pack::etc2::EncodedEtc2Texture;
 use openbryo_pack::etc2::Etc2Format;
+use openbryo_pack::oblod::LodPack;
 use openbryo_pack::obmsh::MeshPack;
 use openbryo_pack::obtex::TexturePack;
+use openbryo_world::lod::{WorldLodManager, LOD_MAX_ACTIVE_TILES, LOD_MAX_MEMORY_BYTES};
 use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
@@ -1427,6 +1430,24 @@ struct GpuWater {
     vertex_count: GLsizei,
 }
 
+struct GpuLodTile {
+    vao: GLuint,
+    vbo: GLuint,
+    ebo: GLuint,
+    index_count: GLsizei,
+    tex_key: Option<String>,
+    model: Mat4,
+    aabb: Aabb,
+    geom_bytes: usize,
+    triangle_count: usize,
+    is_terrain: bool,
+}
+
+struct GpuLodTexture {
+    id: GLuint,
+    bytes: usize,
+}
+
 struct SceneLightingState {
     is_interior: bool,
     sun_dir: Vec3,
@@ -1469,6 +1490,12 @@ pub struct Renderer {
     scale_target: Option<ScaleTarget>,
     point_lights: Vec<PointLight>,
     water: Option<GpuWater>,
+    lod_tiles: HashMap<LodTileKey, GpuLodTile>,
+    lod_order: Vec<LodTileKey>,
+    lod_textures: HashMap<String, GpuLodTexture>,
+    lod_vram_bytes: usize,
+    lod_evicted_tiles_total: usize,
+    lod_evicted_textures_total: usize,
     lighting: SceneLightingState,
     pub mem_stats: GpuMemoryStats,
 }
@@ -1564,6 +1591,12 @@ impl Renderer {
             scale_target: None,
             point_lights: Vec::new(),
             water: None,
+            lod_tiles: HashMap::new(),
+            lod_order: Vec::new(),
+            lod_textures: HashMap::new(),
+            lod_vram_bytes: 0,
+            lod_evicted_tiles_total: 0,
+            lod_evicted_textures_total: 0,
             lighting: SceneLightingState {
                 is_interior: false,
                 sun_dir: Vec3::new(0.4, -0.5, 0.75).normalize_or_z(),
@@ -1617,6 +1650,305 @@ impl Renderer {
         }
         self.point_lights.clear();
         self.mem_stats.geometry_vram_bytes = 0;
+    }
+
+    /// Free all uploaded World LOD GPU buffers and diffuse textures (called on interior entry & `Drop`).
+    pub fn clear_world_lod(&mut self) {
+        unsafe {
+            for (_, tile) in self.lod_tiles.drain() {
+                (self.gl.DeleteBuffers)(1, &tile.ebo);
+                (self.gl.DeleteBuffers)(1, &tile.vbo);
+                (self.gl.DeleteVertexArrays)(1, &tile.vao);
+                self.lod_evicted_tiles_total += 1;
+            }
+            for (_, tex) in self.lod_textures.drain() {
+                if tex.id != 0 && tex.id != self.missing_tex && tex.id != self.white_tex {
+                    (self.gl.DeleteTextures)(1, &tex.id);
+                    self.lod_evicted_textures_total += 1;
+                }
+            }
+        }
+        self.lod_order.clear();
+        self.lod_vram_bytes = 0;
+    }
+
+    #[inline]
+    pub fn has_world_lod(&self) -> bool {
+        !self.lod_tiles.is_empty()
+    }
+
+    #[inline]
+    pub fn lod_vram_bytes(&self) -> usize {
+        self.lod_vram_bytes
+    }
+
+    /// Return `(active_tiles, active_triangles, vram_bytes, evicted_tiles_total)`.
+    pub fn lod_stats(&self) -> (usize, usize, usize, usize) {
+        let tris: usize = self.lod_tiles.values().map(|t| t.triangle_count).sum();
+        (
+            self.lod_tiles.len(),
+            tris,
+            self.lod_vram_bytes,
+            self.lod_evicted_tiles_total,
+        )
+    }
+
+    /// Synchronize GPU World LOD meshes & diffuse textures with `mgr.active_keys()`, evicting
+    /// stale buffers/textures with real `glDeleteBuffers`/`glDeleteTextures` within `24 MiB`.
+    pub fn sync_world_lod(
+        &mut self,
+        mgr: &WorldLodManager,
+        vfs: Option<&Vfs>,
+        lod_pack: Option<&LodPack>,
+    ) {
+        let desired_set: HashSet<LodTileKey> = mgr.active_keys().iter().copied().collect();
+        // 1. Delete GPU buffers for tiles no longer active.
+        let stale: Vec<LodTileKey> = self
+            .lod_tiles
+            .keys()
+            .copied()
+            .filter(|k| !desired_set.contains(k))
+            .collect();
+        for key in stale {
+            if let Some(tile) = self.lod_tiles.remove(&key) {
+                unsafe {
+                    (self.gl.DeleteBuffers)(1, &tile.ebo);
+                    (self.gl.DeleteBuffers)(1, &tile.vbo);
+                    (self.gl.DeleteVertexArrays)(1, &tile.vao);
+                }
+                self.lod_evicted_tiles_total += 1;
+            }
+        }
+
+        // 2. Upload newly active tiles and update model Z offsets on existing tiles.
+        for &key in mgr.active_keys().iter().take(LOD_MAX_ACTIVE_TILES) {
+            let Some(data) = mgr.get_tile(&key) else {
+                continue;
+            };
+            let model = Mat4::from_transform(&Transform {
+                translation: Vec3::new(data.origin_xy[0], data.origin_xy[1], data.z_offset),
+                rotation: Mat3::IDENTITY,
+                scale: 1.0,
+            });
+            if let Some(existing) = self.lod_tiles.get_mut(&key) {
+                existing.model = model;
+                existing.aabb = data.aabb;
+                continue;
+            }
+            if data.vertices.is_empty() || data.indices.len() < 3 {
+                continue;
+            }
+            let (vao, vbo, ebo) = upload_mesh(&self.gl, &data.vertices, &data.indices);
+            let geom_bytes = data.vertices.len() * size_of::<Vertex>()
+                + data.indices.len() * size_of::<u32>();
+            let is_terrain = key.kind == LodTileKind::Terrain;
+            let tex_key = data.diffuse_key.clone();
+            if let Some(ref tk) = tex_key {
+                if !self.lod_textures.contains_key(tk) {
+                    self.upload_lod_texture(tk, is_terrain, vfs, lod_pack);
+                }
+            }
+            self.lod_tiles.insert(
+                key,
+                GpuLodTile {
+                    vao,
+                    vbo,
+                    ebo,
+                    index_count: data.indices.len() as GLsizei,
+                    tex_key,
+                    model,
+                    aabb: data.aabb,
+                    geom_bytes,
+                    triangle_count: data.triangle_count,
+                    is_terrain,
+                },
+            );
+        }
+
+        // 3. Sweep unreferenced LOD diffuse textures with real `glDeleteTextures`.
+        let used_tex: HashSet<String> = self
+            .lod_tiles
+            .values()
+            .filter_map(|t| t.tex_key.clone())
+            .collect();
+        let stale_tex: Vec<String> = self
+            .lod_textures
+            .keys()
+            .filter(|k| !used_tex.contains(*k))
+            .cloned()
+            .collect();
+        for tk in stale_tex {
+            if let Some(tex) = self.lod_textures.remove(&tk) {
+                if tex.id != 0 && tex.id != self.missing_tex && tex.id != self.white_tex {
+                    unsafe {
+                        (self.gl.DeleteTextures)(1, &tex.id);
+                    }
+                    self.lod_evicted_textures_total += 1;
+                }
+            }
+        }
+
+        // 4. Enforce strict `LOD_MAX_MEMORY_BYTES` (`24 MiB`) by dropping tail tiles if needed.
+        self.lod_order = mgr
+            .active_keys()
+            .iter()
+            .copied()
+            .filter(|k| self.lod_tiles.contains_key(k))
+            .collect();
+        self.recompute_lod_vram();
+        while self.lod_vram_bytes > LOD_MAX_MEMORY_BYTES {
+            let Some(drop_key) = self.lod_order.pop() else {
+                break;
+            };
+            if let Some(tile) = self.lod_tiles.remove(&drop_key) {
+                unsafe {
+                    (self.gl.DeleteBuffers)(1, &tile.ebo);
+                    (self.gl.DeleteBuffers)(1, &tile.vbo);
+                    (self.gl.DeleteVertexArrays)(1, &tile.vao);
+                }
+                self.lod_evicted_tiles_total += 1;
+            }
+            self.recompute_lod_vram();
+        }
+    }
+
+    fn recompute_lod_vram(&mut self) {
+        let gb: usize = self.lod_tiles.values().map(|t| t.geom_bytes).sum();
+        let tb: usize = self.lod_textures.values().map(|t| t.bytes).sum();
+        self.lod_vram_bytes = gb.saturating_add(tb);
+    }
+
+    fn upload_lod_texture(
+        &mut self,
+        tex_key: &str,
+        clamp_edge: bool,
+        vfs: Option<&Vfs>,
+        lod_pack: Option<&LodPack>,
+    ) {
+        let wrap = if clamp_edge {
+            GL_CLAMP_TO_EDGE
+        } else {
+            GL_REPEAT
+        };
+        // 1. Prefer pre-baked ETC2 mip-chain from `world_lod.oblod`.
+        if let Some(lp) = lod_pack {
+            if let Ok(Some(enc)) = lp.read_texture(tex_key) {
+                let mut id = 0u32;
+                let bytes = unsafe {
+                    (self.gl.GenTextures)(1, &mut id);
+                    (self.gl.BindTexture)(GL_TEXTURE_2D, id);
+                    #[cfg(not(target_os = "macos"))]
+                    let vbytes = {
+                        let fmt = match enc.format {
+                            Etc2Format::Rgb8 => GL_COMPRESSED_RGB8_ETC2,
+                            Etc2Format::Rgba8Eac => GL_COMPRESSED_RGBA8_ETC2_EAC,
+                        };
+                        for lvl in 0..enc.mip_count {
+                            if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
+                                (self.gl.CompressedTexImage2D)(
+                                    GL_TEXTURE_2D,
+                                    lvl as GLint,
+                                    fmt,
+                                    mw as GLsizei,
+                                    mh as GLsizei,
+                                    0,
+                                    slice.len() as GLsizei,
+                                    slice.as_ptr() as *const c_void,
+                                );
+                            }
+                        }
+                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                        (self.gl.TexParameteri)(
+                            GL_TEXTURE_2D,
+                            GL_TEXTURE_MAX_LEVEL,
+                            enc.mip_count.saturating_sub(1) as GLint,
+                        );
+                        enc.data.len()
+                    };
+                    #[cfg(target_os = "macos")]
+                    let vbytes = {
+                        let mut tot = 0usize;
+                        for lvl in 0..enc.mip_count {
+                            if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
+                                let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
+                                tot += rgba.len();
+                                (self.gl.TexImage2D)(
+                                    GL_TEXTURE_2D,
+                                    lvl as GLint,
+                                    GL_RGBA8 as GLint,
+                                    mw as GLsizei,
+                                    mh as GLsizei,
+                                    0,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    rgba.as_ptr() as *const c_void,
+                                );
+                            }
+                        }
+                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                        (self.gl.TexParameteri)(
+                            GL_TEXTURE_2D,
+                            GL_TEXTURE_MAX_LEVEL,
+                            enc.mip_count.saturating_sub(1) as GLint,
+                        );
+                        tot
+                    };
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+                    vbytes
+                };
+                self.lod_textures
+                    .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
+                return;
+            }
+        }
+        // 2. Fallback to raw VFS DDS (capped at 128px for terrain LOD lean VRAM, 256px for buildings).
+        if let Some(vfs) = vfs {
+            let max_dim = if clamp_edge { 128 } else { 256 };
+            if let Ok(raw) = vfs.read(tex_key) {
+                if let Ok(img) = decode_dds(&raw, max_dim) {
+                    let mut id = 0u32;
+                    let bytes = (img.width as usize) * (img.height as usize) * 4;
+                    unsafe {
+                        (self.gl.GenTextures)(1, &mut id);
+                        (self.gl.BindTexture)(GL_TEXTURE_2D, id);
+                        (self.gl.TexImage2D)(
+                            GL_TEXTURE_2D,
+                            0,
+                            GL_RGBA8 as GLint,
+                            img.width as GLsizei,
+                            img.height as GLsizei,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            img.rgba.as_ptr() as *const c_void,
+                        );
+                        (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
+                        (self.gl.TexParameteri)(
+                            GL_TEXTURE_2D,
+                            GL_TEXTURE_MIN_FILTER,
+                            GL_LINEAR_MIPMAP_LINEAR,
+                        );
+                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+                    }
+                    self.lod_textures
+                        .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
+                    return;
+                }
+            }
+        }
+        // Fallback sentinel prevents repeated failing reads.
+        self.lod_textures.insert(
+            tex_key.to_string(),
+            GpuLodTexture {
+                id: self.missing_tex,
+                bytes: 0,
+            },
+        );
     }
 
     pub fn upload_scene(
@@ -2912,7 +3244,11 @@ impl Renderer {
                     self.lighting.fog_far,
                 )
             } else {
-                let (fn_, ff_) = if params.weather_env.is_some() {
+                let (fn_, ff_) = if self.has_world_lod() {
+                    // Match the 2-pass World LOD horizon fog range so the 3×3 foreground blends
+                    // seamlessly into distant Mojave mountains with zero abrupt fog-wall cutoff.
+                    (14_000.0, 260_000.0)
+                } else if params.weather_env.is_some() {
                     (env.fog_near, env.fog_far)
                 } else {
                     (self.lighting.fog_near, self.lighting.fog_far)
@@ -3047,10 +3383,14 @@ impl Renderer {
             }
             (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-            // Sky pass + Mojave Distant Skyline (Lucky 38 Tower & mountain silhouettes) for exteriors.
+            // Sky pass + Real 2-pass World LOD (or procedural Mojave horizon skyline fallback).
             if !self.lighting.is_interior {
                 self.draw_sky(camera, aspect, &env);
-                self.draw_mojave_skyline(camera, aspect, params.hour, &env, &mut stats);
+                if self.has_world_lod() {
+                    self.draw_world_lod(camera, aspect, &env, fog_color, &mut stats);
+                } else {
+                    self.draw_mojave_skyline(camera, aspect, params.hour, &env, &mut stats);
+                }
             }
 
             // Bind opaque shader (ZERO `discard` -> keeps Mali-G31 hardware Early-Z active!)
@@ -3611,6 +3951,108 @@ impl Renderer {
         stats.triangles += (index_count as usize) / 3;
     }
 
+    /// 2-pass distant World LOD rendering using the untouched opaque world shader (`shader.rs`).
+    /// Uses `[near=2000, far=450000]` for full 24-bit depth precision across the Mojave, then clears
+    /// `GL_DEPTH_BUFFER_BIT` so the active `3×3` near world draws cleanly on top with zero z-fighting.
+    unsafe fn draw_world_lod(
+        &self,
+        camera: &Camera,
+        aspect: f32,
+        env: &MojaveEnvironment,
+        fog_color: [f32; 3],
+        stats: &mut FrameStats,
+    ) {
+        if self.lod_tiles.is_empty() {
+            return;
+        }
+        let lod_view = camera.view_matrix();
+        let lod_proj = Mat4::perspective(
+            camera.fov_y_deg.to_radians(),
+            aspect,
+            2_000.0,
+            450_000.0,
+        );
+        let lod_vp = lod_proj.mul(&lod_view);
+        let lod_frustum = Frustum::from_view_proj(&lod_vp);
+        let zero_rel = [0.0f32; MAX_POINT_LIGHTS * 4];
+        let zero_col = [0.0f32; MAX_POINT_LIGHTS * 4];
+
+        // Blend LOD horizon fog softly toward `env.sky_horizon` so far ridges dissolve into sky.
+        let lod_fog = [
+            fog_color[0] * 0.65 + env.sky_horizon[0] * 0.35,
+            fog_color[1] * 0.65 + env.sky_horizon[1] * 0.35,
+            fog_color[2] * 0.65 + env.sky_horizon[2] * 0.35,
+        ];
+
+        (self.gl.DepthMask)(GL_TRUE);
+        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
+        (self.gl.Enable)(GL_DEPTH_TEST);
+        (self.gl.DepthFunc)(GL_LESS);
+        (self.gl.Disable)(GL_BLEND);
+        (self.gl.Disable)(GL_CULL_FACE);
+
+        self.bind_world_uniforms(
+            &self.world_opaque,
+            &lod_vp,
+            camera.pos,
+            env.light_dir,
+            env.sun_color,
+            env.ambient_color,
+            env.sky_mid,
+            env.ground_color,
+            lod_fog,
+            14_000.0,
+            260_000.0,
+            0,
+            &zero_rel,
+            &zero_col,
+        );
+        (self.gl.Uniform1f)(self.world_opaque.u_unlit, 0.0);
+        (self.gl.ActiveTexture)(GL_TEXTURE0);
+
+        let mut drawn = 0usize;
+        for key in &self.lod_order {
+            if drawn >= LOD_MAX_ACTIVE_TILES {
+                break;
+            }
+            let Some(tile) = self.lod_tiles.get(key) else {
+                continue;
+            };
+            if tile.index_count <= 0 || !lod_frustum.intersects_aabb(&tile.aabb) {
+                continue;
+            }
+            let tex_id = tile
+                .tex_key
+                .as_ref()
+                .and_then(|k| self.lod_textures.get(k))
+                .map(|t| t.id)
+                .unwrap_or(self.missing_tex);
+            let _ = tile.is_terrain;
+            (self.gl.UniformMatrix4fv)(
+                self.world_opaque.u_model,
+                1,
+                GL_FALSE,
+                tile.model.c.as_ptr(),
+            );
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
+            (self.gl.BindVertexArray)(tile.vao);
+            (self.gl.DrawElements)(
+                GL_TRIANGLES,
+                tile.index_count,
+                GL_UNSIGNED_INT,
+                std::ptr::null(),
+            );
+            drawn += 1;
+            stats.draw_calls += 1;
+            stats.triangles += tile.triangle_count;
+        }
+        (self.gl.BindVertexArray)(0);
+
+        // Clear depth buffer before rendering the near [6..28000] active 3×3 world pass.
+        (self.gl.DepthMask)(GL_TRUE);
+        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_water(
         &self,
@@ -3831,6 +4273,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        self.clear_world_lod();
         self.clear_scene();
         self.destroy_scale_target();
         if let Some(vm) = self.viewmodel.take() {

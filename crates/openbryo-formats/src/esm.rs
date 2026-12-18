@@ -1203,6 +1203,112 @@ pub struct IdleRecord {
     pub prev_sibling_id: Option<u32>,
 }
 
+/// Bethesda `CSNO` Casino Data record (`EDID`, `FULL`, 56-byte `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsnoRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `DATA[0..4]`: fraction of shoe remaining before reshuffling (`0.20..0.40`).
+    pub decks_shuffle_percent: f32,
+    /// `DATA[4..8]`: Blackjack natural payout ratio (`1.2` = 6:5, `1.5` = 3:2).
+    pub blackjack_payout_ratio: f32,
+    /// `DATA[8..36]`: 7 slot-machine reel symbol stop weights/counts.
+    pub slot_reel_stops: [u32; 7],
+    /// `DATA[36..40]`: number of decks in the Blackjack shoe (`1..=4`).
+    pub number_of_decks: u32,
+    /// `DATA[40..44]`: cumulative net winnings threshold triggering a gambling ban (e.g. `2500..15000`).
+    pub max_winnings: u32,
+    /// `DATA[44..48]`: `MISC` casino chip FormID.
+    pub chip_form_id: Option<u32>,
+    /// `DATA[48..52]`: companion `QUST` winnings-tracking quest FormID.
+    pub winnings_quest_id: Option<u32>,
+    /// `DATA[52..56]`: casino flags (`bit 0` = dealer stays on soft 17).
+    pub flags: u32,
+}
+
+impl CsnoRecord {
+    #[inline]
+    pub fn display_name(&self) -> &str {
+        if self.full_name.is_empty() {
+            &self.edid
+        } else {
+            &self.full_name
+        }
+    }
+
+    #[inline]
+    pub fn dealer_stays_on_soft_17(&self) -> bool {
+        (self.flags & 0x01) != 0
+    }
+
+    /// Compute authentic Fallout: New Vegas 0..=4 comp/ban tier from cumulative net winnings:
+    /// `0` = none, `1` = 25%, `2` = 50%, `3` = 75%, `4` = `>= max_winnings` (banned from gambling).
+    #[inline]
+    pub fn winnings_level(&self, net_winnings: i64) -> u8 {
+        if self.max_winnings == 0 || net_winnings <= 0 {
+            return 0;
+        }
+        let max_w = i64::from(self.max_winnings);
+        if net_winnings >= max_w {
+            4
+        } else if net_winnings * 4 >= max_w * 3 {
+            3
+        } else if net_winnings * 2 >= max_w {
+            2
+        } else if net_winnings * 4 >= max_w {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Generic `(min_bet, max_bet)` table limits scaled from `max_winnings`.
+    #[inline]
+    pub fn table_bet_limits(&self) -> (u32, u32) {
+        if self.max_winnings >= 12_000 {
+            (10, 200)
+        } else if self.max_winnings >= 8_000 {
+            (10, 200)
+        } else {
+            (5, 100)
+        }
+    }
+}
+
+/// Bethesda `CCRD` Caravan Card record (`EDID`, `FULL`, two `INTV` suit/value, `DATA` cap value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CcrdRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// First `INTV`: `1=Hearts, 2=Spades, 3=Diamonds, 4=Clubs, 5=Joker`.
+    pub suit: u8,
+    /// Second `INTV`: `1=Ace, 2..=10, 12=Jack, 13=Queen, 14=King, 15=Joker`.
+    pub value: u8,
+    /// `DATA`: bottle-cap value.
+    pub cap_value: u32,
+}
+
+/// Bethesda `CDCK` Caravan Deck record (`EDID`, `FULL`, repeated `CARD` FormIDs, `DATA` count).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CdckRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub card_ids: Vec<u32>,
+    pub declared_count: u32,
+}
+
+/// Bethesda `CMNY` Currency record (`EDID`, `FULL`, `DATA` cap value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmnyRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub cap_value: u32,
+}
+
 /// Bethesda `MUSC` Music Type record (`EDID`, `FNAM` music file path).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuscRecord {
@@ -2332,6 +2438,11 @@ pub struct EsmIndex {
     /// Engine Stage 2: `AMEF` Ammo Effect records & full `FACT` records (`FULL` + `XNAM` reactions).
     pub ammo_effects: HashMap<u32, AmmoEffectRecord>,
     pub faction_records: HashMap<u32, FactionRecord>,
+    /// Engine Stage 4: `CSNO` Casino Data, `CCRD` Caravan Cards, `CDCK` Caravan Decks, `CMNY` Currencies.
+    pub casinos: HashMap<u32, CsnoRecord>,
+    pub caravan_cards: HashMap<u32, CcrdRecord>,
+    pub caravan_decks: HashMap<u32, CdckRecord>,
+    pub currencies: HashMap<u32, CmnyRecord>,
     pub weathers: HashMap<u32, WthrRecord>,
     pub climates: HashMap<u32, ClmtRecord>,
     pub leveled_npcs: HashMap<u32, LeveledNpcRecord>,
@@ -2480,6 +2591,10 @@ impl EsmIndex {
         let mut item_mods = HashMap::new();
         let mut ammo_effects = HashMap::new();
         let mut faction_records = HashMap::new();
+        let mut casinos = HashMap::new();
+        let mut caravan_cards = HashMap::new();
+        let mut caravan_decks = HashMap::new();
+        let mut currencies = HashMap::new();
         let mut weathers = HashMap::new();
         let mut climates = HashMap::new();
         let mut leveled_npcs = HashMap::new();
@@ -2529,6 +2644,18 @@ impl EsmIndex {
                 } else if &label == b"AMEF" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_amefs_buf(&data, &mut ammo_effects)?;
+                } else if &label == b"CSNO" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_csnos_buf(&data, &mut casinos)?;
+                } else if &label == b"CCRD" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_ccrds_buf(&data, &mut caravan_cards)?;
+                } else if &label == b"CDCK" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_cdcks_buf(&data, &mut caravan_decks)?;
+                } else if &label == b"CMNY" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_cmnys_buf(&data, &mut currencies)?;
                 } else if &label == b"ARMA" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_armors_buf(&data, &mut armors)?;
@@ -2800,6 +2927,10 @@ impl EsmIndex {
             item_mods,
             ammo_effects,
             faction_records,
+            casinos,
+            caravan_cards,
+            caravan_decks,
+            currencies,
             weathers,
             climates,
             leveled_npcs,
@@ -2918,6 +3049,10 @@ impl EsmIndex {
             item_mods: HashMap::new(),
             ammo_effects: HashMap::new(),
             faction_records: HashMap::new(),
+            casinos: HashMap::new(),
+            caravan_cards: HashMap::new(),
+            caravan_decks: HashMap::new(),
+            currencies: HashMap::new(),
             weathers: HashMap::new(),
             climates: HashMap::new(),
             leveled_npcs: HashMap::new(),
@@ -3036,6 +3171,44 @@ impl EsmIndex {
     pub fn with_faction_records(mut self, faction_records: HashMap<u32, FactionRecord>) -> Self {
         self.faction_records = faction_records;
         self
+    }
+
+    pub fn with_casinos(mut self, casinos: HashMap<u32, CsnoRecord>) -> Self {
+        self.casinos = casinos;
+        self
+    }
+
+    pub fn with_caravan_cards(mut self, caravan_cards: HashMap<u32, CcrdRecord>) -> Self {
+        self.caravan_cards = caravan_cards;
+        self
+    }
+
+    pub fn with_caravan_decks(mut self, caravan_decks: HashMap<u32, CdckRecord>) -> Self {
+        self.caravan_decks = caravan_decks;
+        self
+    }
+
+    pub fn with_currencies(mut self, currencies: HashMap<u32, CmnyRecord>) -> Self {
+        self.currencies = currencies;
+        self
+    }
+
+    pub fn find_casino_by_edid(&self, edid: &str) -> Option<&CsnoRecord> {
+        self.casinos
+            .values()
+            .find(|c| c.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_caravan_deck_by_edid(&self, edid: &str) -> Option<&CdckRecord> {
+        self.caravan_decks
+            .values()
+            .find(|d| d.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn casinos_sorted(&self) -> Vec<&CsnoRecord> {
+        let mut out: Vec<&CsnoRecord> = self.casinos.values().collect();
+        out.sort_unstable_by_key(|c| (c.max_winnings, c.form_id));
+        out
     }
 
     pub fn with_weathers(mut self, weathers: HashMap<u32, WthrRecord>) -> Self {
@@ -4030,6 +4203,18 @@ impl EsmIndex {
                     )?;
                 } else if &label == b"AMEF" {
                     parse_amefs_buf(data, &mut self.ammo_effects)?;
+                    report.records_applied += 1;
+                } else if &label == b"CSNO" {
+                    parse_csnos_buf(data, &mut self.casinos)?;
+                    report.records_applied += 1;
+                } else if &label == b"CCRD" {
+                    parse_ccrds_buf(data, &mut self.caravan_cards)?;
+                    report.records_applied += 1;
+                } else if &label == b"CDCK" {
+                    parse_cdcks_buf(data, &mut self.caravan_decks)?;
+                    report.records_applied += 1;
+                } else if &label == b"CMNY" {
+                    parse_cmnys_buf(data, &mut self.currencies)?;
                     report.records_applied += 1;
                 } else if &label == b"REPU" {
                     apply_reputations_plugin(data, &remapper, &mut self.reputations, &mut report)?;
@@ -9463,6 +9648,190 @@ fn parse_rcpes_buf(buf: &[u8], out: &mut HashMap<u32, RcpeRecord>) -> Result<()>
                 conditions,
                 inputs,
                 outputs,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_csnos_buf(buf: &[u8], out: &mut HashMap<u32, CsnoRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CSNO" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut decks_shuffle_percent = 0.25f32;
+        let mut blackjack_payout_ratio = 1.5f32;
+        let mut slot_reel_stops = [2u32; 7];
+        let mut number_of_decks = 2u32;
+        let mut max_winnings = 5_000u32;
+        let mut chip_form_id = None;
+        let mut winnings_quest_id = None;
+        let mut casino_flags = 0u32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 56 => {
+                    let shuf = f32_le(&sub_data[0..4]);
+                    if shuf.is_finite() && (0.0..=1.0).contains(&shuf) {
+                        decks_shuffle_percent = shuf;
+                    }
+                    let pay = f32_le(&sub_data[4..8]);
+                    if pay.is_finite() && pay > 0.0 && pay <= 5.0 {
+                        blackjack_payout_ratio = pay;
+                    }
+                    for (i, slot) in slot_reel_stops.iter_mut().enumerate() {
+                        *slot = u32_le(&sub_data[8 + i * 4..12 + i * 4]);
+                    }
+                    number_of_decks = u32_le(&sub_data[36..40]).clamp(1, 8);
+                    max_winnings = u32_le(&sub_data[40..44]);
+                    let chip = u32_le(&sub_data[44..48]);
+                    chip_form_id = (chip != 0).then_some(chip);
+                    let quest = u32_le(&sub_data[48..52]);
+                    winnings_quest_id = (quest != 0).then_some(quest);
+                    casino_flags = u32_le(&sub_data[52..56]);
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CsnoRecord {
+                form_id,
+                edid,
+                full_name,
+                decks_shuffle_percent,
+                blackjack_payout_ratio,
+                slot_reel_stops,
+                number_of_decks,
+                max_winnings,
+                chip_form_id,
+                winnings_quest_id,
+                flags: casino_flags,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_ccrds_buf(buf: &[u8], out: &mut HashMap<u32, CcrdRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CCRD" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut suit = 0u8;
+        let mut value = 0u8;
+        let mut intv_seen = 0u8;
+        let mut cap_value = 0u32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"INTV" if sub_data.len() >= 4 => {
+                    let v = u32_le(&sub_data[0..4]).min(255) as u8;
+                    if intv_seen == 0 {
+                        suit = v;
+                    } else if intv_seen == 1 {
+                        value = v;
+                    }
+                    intv_seen = intv_seen.saturating_add(1);
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    cap_value = u32_le(&sub_data[0..4]);
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CcrdRecord {
+                form_id,
+                edid,
+                full_name,
+                suit,
+                value,
+                cap_value,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_cdcks_buf(buf: &[u8], out: &mut HashMap<u32, CdckRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CDCK" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut card_ids = Vec::new();
+        let mut declared_count = 0u32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"CARD" if sub_data.len() >= 4 => {
+                    let cid = u32_le(&sub_data[0..4]);
+                    if cid != 0 {
+                        card_ids.push(cid);
+                    }
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    declared_count = u32_le(&sub_data[0..4]);
+                }
+                _ => {}
+            }
+        }
+        if declared_count == 0 {
+            declared_count = card_ids.len() as u32;
+        }
+        out.insert(
+            form_id,
+            CdckRecord {
+                form_id,
+                edid,
+                full_name,
+                card_ids,
+                declared_count,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_cmnys_buf(buf: &[u8], out: &mut HashMap<u32, CmnyRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"CMNY" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut cap_value = 0u32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 4 => {
+                    cap_value = u32_le(&sub_data[0..4]);
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CmnyRecord {
+                form_id,
+                edid,
+                full_name,
+                cap_value,
             },
         );
         Ok(())
@@ -14947,5 +15316,82 @@ mod tests {
         assert!(pr.is_proximity_mine());
         assert!((pr.explosion_proximity - 100.0).abs() < 1e-3);
         assert!((pr.explosion_timer - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_csno_ccrd_cdck_cmny_synthetic_and_real_esm() {
+        let mut csno_data = vec![0u8; 56];
+        csno_data[0..4].copy_from_slice(&0.35f32.to_le_bytes());
+        csno_data[4..8].copy_from_slice(&1.5f32.to_le_bytes());
+        for i in 0..7 {
+            csno_data[8 + i * 4..12 + i * 4].copy_from_slice(&2u32.to_le_bytes());
+        }
+        csno_data[36..40].copy_from_slice(&4u32.to_le_bytes());
+        csno_data[40..44].copy_from_slice(&10_000u32.to_le_bytes());
+        csno_data[44..48].copy_from_slice(&0x0014_4C3Bu32.to_le_bytes());
+        csno_data[48..52].copy_from_slice(&0x0014_5F88u32.to_le_bytes());
+        csno_data[52..56].copy_from_slice(&1u32.to_le_bytes());
+        let mut csno_body = Vec::new();
+        csno_body.extend_from_slice(&sub(b"EDID", b"TestCasino\0"));
+        csno_body.extend_from_slice(&sub(b"FULL", "测试娱乐场\0".as_bytes()));
+        csno_body.extend_from_slice(&sub(b"DATA", &csno_data));
+        let mut csno_map = HashMap::new();
+        parse_csnos_buf(&rec(b"CSNO", 0, 0x0014_4C3F, &csno_body), &mut csno_map).unwrap();
+        let c = &csno_map[&0x0014_4C3F];
+        assert_eq!(c.full_name, "测试娱乐场");
+        assert!((c.decks_shuffle_percent - 0.35).abs() < 1e-4);
+        assert!((c.blackjack_payout_ratio - 1.5).abs() < 1e-4);
+        assert_eq!(c.number_of_decks, 4);
+        assert_eq!(c.max_winnings, 10_000);
+        assert_eq!(c.chip_form_id, Some(0x0014_4C3B));
+        assert!(c.dealer_stays_on_soft_17());
+        assert_eq!(c.winnings_level(0), 0);
+        assert_eq!(c.winnings_level(2_500), 1);
+        assert_eq!(c.winnings_level(5_000), 2);
+        assert_eq!(c.winnings_level(7_500), 3);
+        assert_eq!(c.winnings_level(10_000), 4);
+
+        let mut ccrd_body = Vec::new();
+        ccrd_body.extend_from_slice(&sub(b"EDID", b"CardSpadesKing\0"));
+        ccrd_body.extend_from_slice(&sub(b"FULL", b"King of Spades\0"));
+        ccrd_body.extend_from_slice(&sub(b"INTV", &2u32.to_le_bytes()));
+        ccrd_body.extend_from_slice(&sub(b"INTV", &14u32.to_le_bytes()));
+        ccrd_body.extend_from_slice(&sub(b"DATA", &2u32.to_le_bytes()));
+        let mut ccrd_map = HashMap::new();
+        parse_ccrds_buf(&rec(b"CCRD", 0, 0x0016_6F60, &ccrd_body), &mut ccrd_map).unwrap();
+        let card = &ccrd_map[&0x0016_6F60];
+        assert_eq!((card.suit, card.value, card.cap_value), (2, 14, 2));
+
+        let mut cdck_body = Vec::new();
+        cdck_body.extend_from_slice(&sub(b"EDID", b"DeckTest\0"));
+        cdck_body.extend_from_slice(&sub(b"FULL", b"Test Deck\0"));
+        cdck_body.extend_from_slice(&sub(b"CARD", &0x0016_6F60u32.to_le_bytes()));
+        cdck_body.extend_from_slice(&sub(b"DATA", &1u32.to_le_bytes()));
+        let mut cdck_map = HashMap::new();
+        parse_cdcks_buf(&rec(b"CDCK", 0, 0x0015_D7A2, &cdck_body), &mut cdck_map).unwrap();
+        assert_eq!(cdck_map[&0x0015_D7A2].card_ids, vec![0x0016_6F60]);
+
+        let mut cmny_body = Vec::new();
+        cmny_body.extend_from_slice(&sub(b"EDID", b"MoneyNCR100\0"));
+        cmny_body.extend_from_slice(&sub(b"FULL", b"$100 NCR\0"));
+        cmny_body.extend_from_slice(&sub(b"DATA", &40u32.to_le_bytes()));
+        let mut cmny_map = HashMap::new();
+        parse_cmnys_buf(&rec(b"CMNY", 0, 0x0017_6AC9, &cmny_body), &mut cmny_map).unwrap();
+        assert_eq!(cmny_map[&0x0017_6AC9].cap_value, 40);
+
+        let zh_esm = std::path::Path::new(
+            "/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/gles/zh-hans/FalloutNV.esm",
+        );
+        if zh_esm.is_file() {
+            let idx = EsmIndex::open(zh_esm).expect("open ZH FalloutNV.esm");
+            assert_eq!(idx.casinos.len(), 5);
+            assert_eq!(idx.caravan_cards.len(), 270);
+            assert_eq!(idx.caravan_decks.len(), 13);
+            assert_eq!(idx.currencies.len(), 6);
+            let tops = idx.find_casino_by_edid("TheTopsCasinoData").expect("Tops");
+            assert_eq!(tops.max_winnings, 10_000);
+            let ringo = idx.find_caravan_deck_by_edid("CaravanDeckRingo").expect("Ringo deck");
+            assert_eq!(ringo.card_ids.len(), 30);
+        }
     }
 }

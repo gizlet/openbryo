@@ -925,6 +925,16 @@ pub struct RpgState {
     pub dehydration_h2o: f32,
     pub starvation_fod: f32,
     pub sleep_deprivation_slp: f32,
+    /// Engine Stage 4: Caravan career stats & custom deck `CCRD` FormIDs.
+    pub caravan_wins: u32,
+    pub caravan_losses: u32,
+    pub caravan_deck_ids: Vec<u32>,
+    /// Engine Stage 4: Per-casino (`CSNO` FormID) chip balance, net winnings, comp tier & ban status.
+    pub casino_standings: HashMap<u32, crate::minigames::CasinoStanding>,
+    /// Engine Stage 4: Active `IMGS` ImageSpace FormID set via `SetImageSpace` (`0x1141`).
+    pub active_image_space: Option<u32>,
+    /// Engine Stage 4: Pending V.A.T.S. target ref requested via `SetVATSTarget` (`0x11EB`).
+    pub pending_vats_target: Option<u32>,
 }
 
 impl Default for RpgState {
@@ -1072,6 +1082,12 @@ impl Default for RpgState {
             dehydration_h2o: 0.0,
             starvation_fod: 0.0,
             sleep_deprivation_slp: 0.0,
+            caravan_wins: 0,
+            caravan_losses: 0,
+            caravan_deck_ids: Vec::new(),
+            casino_standings: HashMap::new(),
+            active_image_space: None,
+            pending_vats_target: None,
         }
     }
 }
@@ -1110,6 +1126,22 @@ impl RpgState {
     /// wakes up **empty-handed** (`0` weapons, `has_pipboy = false`, `0` caps, `quests = []`),
     /// seeding only `GLOB` defaults from `esm`. Quests start strictly via
     /// `ScriptDirector::start_new_game` (`Start Game Enabled` quests + `StartQuest VCG00`)!
+    /// Return the authentic Fallout: New Vegas 0..=4 comp/ban tier for `casino_id` (`4` = banned).
+    pub fn casino_winnings_level(&self, esm: &EsmIndex, casino_id: u32) -> u8 {
+        let Some(st) = self.casino_standings.get(&casino_id) else {
+            return 0;
+        };
+        if st.banned {
+            return 4;
+        }
+        let tier = if let Some(rec) = esm.casinos.get(&casino_id) {
+            rec.winnings_level(st.net_winnings)
+        } else {
+            crate::minigames::fallback_winnings_level(st.net_winnings, 5_000)
+        };
+        tier.max(st.highest_comp_tier).min(4)
+    }
+
     pub fn new_game(esm: &EsmIndex) -> Self {
         let mut s = Self::default();
         s.caps = 0;

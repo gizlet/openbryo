@@ -841,6 +841,95 @@ pub struct WeaponModUiState {
     pub status_line: String,
 }
 
+/// One card slot rendered inside the Caravan or Casino overlay.
+#[derive(Clone, Debug, Default)]
+pub struct PlayingCardUi {
+    /// Short rank label (`"A"`, `"2"`..`"10"`, `"J"`, `"Q"`, `"K"`, `"JKR"`).
+    pub rank: String,
+    /// Suit code (`"H"`, `"S"`, `"D"`, `"C"`, `"*"`).
+    pub suit_code: String,
+    pub is_red: bool,
+    pub is_face: bool,
+    pub face_down: bool,
+}
+
+/// One numeric stack (plus attached face-card modifier badges) inside a Caravan track.
+#[derive(Clone, Debug, Default)]
+pub struct CaravanStackUi {
+    pub base: PlayingCardUi,
+    pub effective_value: u32,
+    pub modifiers: Vec<String>,
+}
+
+/// One player or opponent Caravan track (`A` / `B` / `C`).
+#[derive(Clone, Debug, Default)]
+pub struct CaravanTrackUi {
+    pub label: String,
+    pub total: u32,
+    pub direction: String,
+    /// `0` = neutral/building, `1` = winning (`21..=26`), `2` = overburdened (`> 26`), `3` = tied/valid but behind.
+    pub state_flag: u8,
+    pub stacks: Vec<CaravanStackUi>,
+}
+
+/// Engine Stage 4: Caravan Card Game Overlay (`UiOverlay::Caravan`).
+#[derive(Clone, Debug, Default)]
+pub struct CaravanUiState {
+    pub opponent_name: String,
+    pub opponent_deck_name: String,
+    pub wager: u32,
+    pub pot: u32,
+    pub player_caps: u32,
+    pub player_sold: u8,
+    pub opponent_sold: u8,
+    pub player_deck_left: usize,
+    pub opponent_deck_left: usize,
+    pub opponent_hand_count: usize,
+    pub phase_label: String,
+    pub is_finished: bool,
+    pub player_won: bool,
+    pub opponent_tracks: [CaravanTrackUi; 3],
+    pub player_tracks: [CaravanTrackUi; 3],
+    pub player_hand: Vec<PlayingCardUi>,
+    pub selected_hand: usize,
+    pub target_is_opponent: bool,
+    pub target_track: usize,
+    pub status_line: String,
+}
+
+/// Engine Stage 4: Generic Casino Minigame Suite Overlay (`UiOverlay::Casino`).
+#[derive(Clone, Debug, Default)]
+pub struct CasinoUiState {
+    pub casino_name: String,
+    /// `0 = Blackjack, 1 = Slots, 2 = Roulette, 3 = Cashier`.
+    pub active_tab: u8,
+    pub chips: u32,
+    pub caps: u32,
+    pub net_winnings: i64,
+    pub max_winnings: u32,
+    pub comp_tier: u8,
+    pub banned: bool,
+    pub bet: u32,
+    pub min_bet: u32,
+    pub max_bet: u32,
+    pub luck: u8,
+    pub blackjack_payout_label: String,
+    pub shoe_remaining: usize,
+    pub dealer_cards: Vec<PlayingCardUi>,
+    pub dealer_total_label: String,
+    pub player_cards: Vec<PlayingCardUi>,
+    pub player_total_label: String,
+    pub bj_in_round: bool,
+    pub bj_can_double: bool,
+    pub slot_reels: [String; 3],
+    pub slot_reel_ids: [u8; 3],
+    pub roulette_last_pocket: Option<u8>,
+    pub roulette_bets: Vec<(String, bool)>,
+    pub cashier_selected: usize,
+    pub status_line: String,
+    pub comp_banner: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
@@ -869,6 +958,8 @@ pub enum UiOverlay {
     Loading(LoadingUiState),
     CompanionWheel(CompanionWheelUiState),
     CompanionTransfer(CompanionTransferUiState),
+    Caravan(CaravanUiState),
+    Casino(CasinoUiState),
 }
 
 #[derive(Clone, Debug)]
@@ -1288,6 +1379,8 @@ impl HudRenderer {
                             | UiOverlay::Death(_)
                             | UiOverlay::CompanionWheel(_)
                             | UiOverlay::CompanionTransfer(_)
+                            | UiOverlay::Caravan(_)
+                            | UiOverlay::Casino(_)
                     )
                 {
                     let pad_x = 8.0 * s;
@@ -1441,6 +1534,8 @@ impl HudRenderer {
                                 | UiOverlay::Death(_)
                                 | UiOverlay::CompanionWheel(_)
                                 | UiOverlay::CompanionTransfer(_)
+                                | UiOverlay::Caravan(_)
+                                | UiOverlay::Casino(_)
                         )
                     {
                         let pad_x = 8.0 * s;
@@ -1496,6 +1591,8 @@ impl HudRenderer {
                     UiOverlay::CompanionTransfer(ct) => {
                         draw_companion_transfer_overlay(&mut cv, w, h, s, lang, ct)
                     }
+                    UiOverlay::Caravan(cvn) => draw_caravan_overlay(&mut cv, w, h, s, lang, cvn),
+                    UiOverlay::Casino(csn) => draw_casino_overlay(&mut cv, w, h, s, lang, csn),
                 }
 
                 // 5b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
@@ -7742,6 +7839,738 @@ pub fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
     bmp.wrap_text_px(text, 1.0, (limit as f32) * 8.0)
 }
 
+/// Draw a crisp geometric suit emblem centered at `(cx, cy)` with radius `r` (font-independent).
+fn draw_suit_pip(cv: &mut HudCanvas<'_>, cx: f32, cy: f32, r: f32, suit_code: &str, col: [u8; 4]) {
+    let t = (r * 0.42).max(1.2);
+    match suit_code {
+        "D" => {
+            // Rotated diamond via stacked stepped bars
+            let steps = 4i32;
+            for i in -steps..=steps {
+                let frac = 1.0 - (i.abs() as f32) / (steps as f32 + 0.5);
+                let bw = (r * 2.0 * frac).max(1.0);
+                let bh = (r * 2.0 / (steps as f32 * 2.0 + 1.0)).max(1.0);
+                cv.rect(cx - bw * 0.5, cy + (i as f32) * bh - bh * 0.5, bw, bh, col);
+            }
+        }
+        "H" => {
+            // Two upper lobes overlapping smoothly into the tapered lower triangle (zero 1px gap)
+            let lr = r * 0.48;
+            cv.rect(cx - lr * 1.15, cy - r * 0.64, lr * 1.12, lr * 1.22, col);
+            cv.rect(cx + lr * 0.03, cy - r * 0.64, lr * 1.12, lr * 1.22, col);
+            for i in 0..=5 {
+                let frac = 1.0 - (i as f32) / 5.5;
+                let bw = (r * 2.15 * frac).max(1.2);
+                let bh = (r * 0.28).max(1.0);
+                cv.rect(cx - bw * 0.5, cy - r * 0.22 + (i as f32) * (bh * 0.85), bw, bh, col);
+            }
+        }
+        "S" => {
+            // Inverted heart top + stem
+            for i in 0..=4 {
+                let frac = (i as f32 + 0.4) / 4.6;
+                let bw = (r * 1.95 * frac).max(1.2);
+                let bh = (r * 0.24).max(1.0);
+                cv.rect(cx - bw * 0.5, cy - r * 0.88 + (i as f32) * bh, bw, bh, col);
+            }
+            cv.rect(cx - r * 0.92, cy + r * 0.06, r * 0.86, r * 0.42, col);
+            cv.rect(cx + r * 0.06, cy + r * 0.06, r * 0.86, r * 0.42, col);
+            cv.rect(cx - t * 0.35, cy + r * 0.30, t * 0.7, r * 0.62, col);
+            cv.rect(cx - r * 0.55, cy + r * 0.72, r * 1.1, (t * 0.55).max(1.0), col);
+        }
+        "C" => {
+            // Three clover lobes + stem
+            let lr = r * 0.52;
+            cv.rect(cx - lr * 0.5, cy - r * 0.82, lr, lr, col);
+            cv.rect(cx - r * 0.92, cy - r * 0.16, lr, lr, col);
+            cv.rect(cx + r * 0.92 - lr, cy - r * 0.16, lr, lr, col);
+            cv.rect(cx - t * 0.35, cy + r * 0.20, t * 0.7, r * 0.72, col);
+            cv.rect(cx - r * 0.52, cy + r * 0.72, r * 1.04, (t * 0.55).max(1.0), col);
+        }
+        _ => {
+            // Joker star cross
+            cv.rect(cx - r * 0.75, cy - t * 0.35, r * 1.5, t * 0.7, col);
+            cv.rect(cx - t * 0.35, cy - r * 0.75, t * 0.7, r * 1.5, col);
+            cv.rect(cx - r * 0.45, cy - r * 0.45, r * 0.9, r * 0.9, col);
+        }
+    }
+}
+
+/// Draw one vintage Mojave playing card at `(x, y)` of size `(cw, ch)`.
+#[allow(clippy::too_many_arguments)]
+fn draw_playing_card(
+    cv: &mut HudCanvas<'_>,
+    x: f32,
+    y: f32,
+    cw: f32,
+    ch: f32,
+    s: f32,
+    card: &PlayingCardUi,
+    selected: bool,
+) {
+    let lift = if selected { 7.0 * s } else { 0.0 };
+    let cy = y - lift;
+    // Drop shadow
+    cv.rect(x + 2.0 * s, cy + 3.0 * s, cw, ch, [4, 3, 2, 165]);
+    if card.face_down {
+        let edge = if selected { COL_AMBER_BRIGHT } else { COL_AMBER_DIM };
+        cv.panel(x, cy, cw, ch, (1.5 * s).max(1.0), [88, 28, 22, 248], edge);
+        cv.panel(
+            x + 4.0 * s,
+            cy + 4.0 * s,
+            (cw - 8.0 * s).max(2.0),
+            (ch - 8.0 * s).max(2.0),
+            1.0,
+            [64, 20, 16, 248],
+            COL_AMBER_DIM,
+        );
+        draw_suit_pip(cv, x + cw * 0.5, cy + ch * 0.5, (cw * 0.20).min(ch * 0.20), "D", COL_AMBER);
+        return;
+    }
+
+    let bg = if card.suit_code == "*" {
+        [244, 234, 248, 252]
+    } else if selected {
+        [255, 246, 218, 255]
+    } else {
+        [238, 227, 198, 250]
+    };
+    let edge = if selected { COL_AMBER_BRIGHT } else { [138, 108, 62, 245] };
+    let border = if selected { (2.2 * s).max(2.0) } else { (1.2 * s).max(1.0) };
+    cv.panel(x, cy, cw, ch, border, bg, edge);
+
+    let ink = if card.suit_code == "*" {
+        [124, 52, 168, 255]
+    } else if card.is_red {
+        [194, 34, 28, 255]
+    } else {
+        [28, 22, 18, 255]
+    };
+    // Subtle inner rule for face cards
+    if card.is_face {
+        cv.panel(
+            x + 3.0 * s,
+            cy + 3.0 * s,
+            (cw - 6.0 * s).max(2.0),
+            (ch - 6.0 * s).max(2.0),
+            1.0,
+            [0, 0, 0, 0],
+            [ink[0], ink[1], ink[2], 95],
+        );
+    }
+
+    // Top-left rank text
+    let rx = x + 4.0 * s;
+    let ry = cy + 3.0 * s;
+    cv.text(rx, ry, s, &card.rank, ink);
+
+    // Center suit pip (or right-aligned small pip on compact stacked cards)
+    if ch >= 46.0 * s {
+        let pip_r = (cw * 0.22).min(ch * 0.19).clamp(4.0 * s, 11.0 * s);
+        draw_suit_pip(cv, x + cw * 0.5, cy + ch * 0.58, pip_r, &card.suit_code, ink);
+    } else {
+        let pip_r = (ch * 0.24).clamp(3.0 * s, 6.5 * s);
+        draw_suit_pip(cv, x + cw - pip_r - 5.0 * s, cy + ch * 0.5, pip_r, &card.suit_code, ink);
+    }
+}
+
+/// Engine Stage 4: Caravan Card Game Overlay (`UiOverlay::Caravan`).
+fn draw_caravan_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    st: &CaravanUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, [6, 5, 4, 188]);
+    let th = cv.text_h(s);
+    let pw = (w - 20.0 * s).min(612.0 * s);
+    let ph = (h - 20.0 * s).min(454.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, [16, 13, 9, 244], COL_AMBER);
+
+    let pad = 12.0 * s;
+    let inner_w = pw - pad * 2.0;
+
+    // Header bar
+    let title = match lang {
+        UiLang::En => format!("CARAVAN · VS {}", st.opponent_name),
+        UiLang::Zh => format!("大篷车纸牌 · 对手 {}", st.opponent_name),
+    };
+    let pot_info = match lang {
+        UiLang::En => format!(
+            "POT {} | CAPS {} | SOLD {}-{}",
+            st.pot, st.player_caps, st.player_sold, st.opponent_sold
+        ),
+        UiLang::Zh => format!(
+            "彩池 {} | 瓶盖 {} | 成交 {}:{}",
+            st.pot, st.player_caps, st.player_sold, st.opponent_sold
+        ),
+    };
+    let pot_w = cv.measure(&pot_info, s);
+    let t_trunc = cv.truncate(&title, s, (inner_w - pot_w - 10.0 * s).max(100.0 * s));
+    cv.text_shadow(px + pad, py + 7.0 * s, s, &t_trunc, COL_AMBER_BRIGHT, COL_SHADOW);
+    cv.text_shadow(px + pw - pad - pot_w, py + 7.0 * s, s, &pot_info, COL_AMBER, COL_SHADOW);
+
+    let sub_y = py + th + 10.0 * s;
+    let opp_meta = match lang {
+        UiLang::En => format!(
+            "{} · Phase: {} · Deck {} / Opp {}",
+            st.opponent_deck_name, st.phase_label, st.player_deck_left, st.opponent_deck_left
+        ),
+        UiLang::Zh => format!(
+            "牌组 {} · 阶段: {} · 剩余牌库 我方{} / 对手{}",
+            st.opponent_deck_name, st.phase_label, st.player_deck_left, st.opponent_deck_left
+        ),
+    };
+    cv.text(px + pad, sub_y, s, &cv.truncate(&opp_meta, s, inner_w), COL_AMBER_DIM);
+
+    // Subtle green-brown Mojave felt board
+    let board_y = sub_y + th + 5.0 * s;
+    let hand_h = 84.0 * s;
+    let footer_h = th * 2.0 + 18.0 * s;
+    let board_h = (py + ph - footer_h - hand_h - board_y - 6.0 * s).max(160.0 * s);
+    cv.panel(px + pad, board_y, inner_w, board_h, 1.0, [20, 30, 20, 232], COL_AMBER_DIM);
+
+    let col_gap = 8.0 * s;
+    let col_w = ((inner_w - col_gap * 4.0) / 3.0).floor();
+    let mid_gap = 12.0 * s;
+    let half_h = ((board_h - mid_gap - 12.0 * s) * 0.5).floor();
+    let opp_y = board_y + 6.0 * s;
+    let ply_y = opp_y + half_h + mid_gap;
+
+    // Divider line between opponent and player sides
+    let mid_line_y = opp_y + half_h + mid_gap * 0.5;
+    cv.rect(px + pad + 6.0 * s, mid_line_y, inner_w - 12.0 * s, 1.0, [255, 184, 64, 90]);
+
+    let draw_track_box = |cv: &mut HudCanvas<'_>,
+                          tx: f32,
+                          ty: f32,
+                          tw: f32,
+                          bh: f32,
+                          tr: &CaravanTrackUi,
+                          is_opp: bool,
+                          targeted: bool| {
+        let (badge_col, badge_bg, tag) = match tr.state_flag {
+            1 => (COL_GREEN_TEXT, [22, 68, 30, 235], lang.pick("SOLD", "成交")),
+            2 => (COL_RED_BRIGHT, [78, 22, 18, 235], lang.pick("BUST", "爆仓")),
+            3 => (COL_AMBER_BRIGHT, [72, 52, 16, 235], lang.pick("TIE", "僵持")),
+            _ => (COL_AMBER, [28, 22, 14, 215], ""),
+        };
+        let edge = if targeted {
+            COL_AMBER_BRIGHT
+        } else if tr.state_flag == 1 {
+            COL_GREEN
+        } else if tr.state_flag == 2 {
+            COL_RED
+        } else {
+            [110, 88, 48, 175]
+        };
+        let bw = if targeted { (2.2 * s).max(2.0) } else { 1.0 };
+        let fill = if targeted { [40, 48, 28, 238] } else { [14, 22, 14, 212] };
+        cv.panel(tx, ty, tw, bh, bw, fill, edge);
+
+        let side_lbl = if is_opp {
+            lang.pick("OPP", "敌")
+        } else {
+            lang.pick("YOU", "我")
+        };
+        let hdr = format!("{} {} [{}]", side_lbl, tr.label, tr.direction);
+        cv.text(tx + 6.0 * s, ty + 3.0 * s, s, &hdr, if targeted { COL_AMBER_BRIGHT } else { COL_AMBER_DIM });
+
+        let score_txt = if tag.is_empty() {
+            format!("{}", tr.total)
+        } else {
+            format!("{} {}", tr.total, tag)
+        };
+        let sw = cv.measure(&score_txt, s) + 8.0 * s;
+        cv.panel(tx + tw - sw - 4.0 * s, ty + 2.0 * s, sw, th + 2.0 * s, 1.0, badge_bg, badge_col);
+        cv.text(tx + tw - sw, ty + 3.0 * s, s, &score_txt, badge_col);
+
+        // Stacked mini cards inside track
+        let cards_y = ty + th + 7.0 * s;
+        let avail_h = (bh - th - 12.0 * s).max(24.0 * s);
+        if tr.stacks.is_empty() {
+            let empty_lbl = lang.pick("(empty)", "（空商路）");
+            let ew = cv.measure(empty_lbl, s);
+            cv.text(tx + (tw - ew) * 0.5, cards_y + avail_h * 0.35, s, empty_lbl, [120, 110, 80, 160]);
+        } else {
+            let n = tr.stacks.len();
+            let card_h = (22.0 * s).min((avail_h / (n as f32 * 0.72 + 0.3)).max(15.0 * s));
+            let step_y = if n > 1 {
+                ((avail_h - card_h) / (n - 1) as f32).min(card_h + 2.0 * s)
+            } else {
+                0.0
+            };
+            let card_w = (tw - 14.0 * s).min(68.0 * s);
+            for (si, stk) in tr.stacks.iter().enumerate() {
+                let sy = cards_y + (si as f32) * step_y;
+                draw_playing_card(cv, tx + 6.0 * s, sy, card_w, card_h, s, &stk.base, false);
+                // Effective value + face-card modifier badges to the right of the mini card
+                let mut info = String::new();
+                if stk.effective_value != stk.base.rank.parse::<u32>().unwrap_or(1) && !stk.modifiers.is_empty() {
+                    info.push_str(&format!("={} ", stk.effective_value));
+                }
+                if !stk.modifiers.is_empty() {
+                    info.push_str(&stk.modifiers.join(" "));
+                }
+                if !info.is_empty() {
+                    let ix = tx + 10.0 * s + card_w;
+                    let iw = (tx + tw - ix - 4.0 * s).max(20.0 * s);
+                    cv.text_shadow(ix, sy + 2.0 * s, s, &cv.truncate(&info, s, iw), COL_AMBER_BRIGHT, COL_SHADOW);
+                }
+            }
+        }
+    };
+
+    for i in 0..3 {
+        let tx = px + pad + col_gap + (i as f32) * (col_w + col_gap);
+        draw_track_box(
+            cv,
+            tx,
+            opp_y,
+            col_w,
+            half_h,
+            &st.opponent_tracks[i],
+            true,
+            st.target_is_opponent && st.target_track == i && !st.is_finished,
+        );
+        draw_track_box(
+            cv,
+            tx,
+            ply_y,
+            col_w,
+            half_h,
+            &st.player_tracks[i],
+            false,
+            !st.target_is_opponent && st.target_track == i && !st.is_finished,
+        );
+    }
+
+    // Player hand strip (up to 8 crisp cards)
+    let hand_y = board_y + board_h + 10.0 * s;
+    let hand_lbl = match lang {
+        UiLang::En => format!("YOUR HAND ({})", st.player_hand.len()),
+        UiLang::Zh => format!("你的手牌 ({})", st.player_hand.len()),
+    };
+    cv.text(px + pad, hand_y - 2.0 * s, s, &hand_lbl, COL_AMBER_DIM);
+    let n_hand = st.player_hand.len();
+    if n_hand > 0 {
+        let cw = 54.0 * s;
+        let ch = 64.0 * s;
+        let gap = 6.0 * s;
+        let total_w = (n_hand as f32) * cw + ((n_hand - 1) as f32) * gap;
+        let start_x = px + pad + ((inner_w - total_w.min(inner_w)) * 0.5).max(0.0);
+        let step = if total_w > inner_w && n_hand > 1 {
+            (inner_w - cw) / (n_hand - 1) as f32
+        } else {
+            cw + gap
+        };
+        for (hi, card) in st.player_hand.iter().enumerate() {
+            if hi != st.selected_hand {
+                draw_playing_card(cv, start_x + (hi as f32) * step, hand_y + 13.0 * s, cw, ch, s, card, false);
+            }
+        }
+        if let Some(sel) = st.player_hand.get(st.selected_hand) {
+            draw_playing_card(
+                cv,
+                start_x + (st.selected_hand as f32) * step,
+                hand_y + 13.0 * s,
+                cw,
+                ch,
+                s,
+                sel,
+                !st.is_finished,
+            );
+        }
+    }
+
+    // Status line + controller hint footer
+    let status_y = py + ph - footer_h + 2.0 * s;
+    let st_col = if st.is_finished {
+        if st.player_won { COL_GREEN_TEXT } else { COL_RED_BRIGHT }
+    } else {
+        COL_AMBER_BRIGHT
+    };
+    cv.panel(px + pad, status_y - 2.0 * s, inner_w, th + 5.0 * s, 1.0, [26, 18, 10, 225], COL_AMBER_DIM);
+    cv.text_shadow(px + pad + 6.0 * s, status_y, s, &cv.truncate(&st.status_line, s, inner_w - 12.0 * s), st_col, COL_SHADOW);
+
+    let foot = if st.is_finished {
+        lang.pick("[A/B/ESC] Collect & Close", "[A/B/ESC] 结算并离开")
+    } else {
+        lang.pick(
+            "[Q/E/L1/R1] Card  [D-Pad] Track/Side  [A] Play  [X] Disband/Side  [Y] Discard  [B] Forfeit",
+            "[L1/R1] 选牌  [方向] 选商路/敌我  [A] 出牌  [X] 解散/切边  [Y] 弃牌  [B] 认输",
+        )
+    };
+    cv.text_shadow(
+        px + pad,
+        status_y + th + 6.0 * s,
+        s,
+        &cv.truncate(foot, s, inner_w),
+        COL_AMBER_DIM,
+        COL_SHADOW,
+    );
+}
+
+/// Engine Stage 4: Generic Casino Suite Overlay (`UiOverlay::Casino`).
+fn draw_casino_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    st: &CasinoUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, [6, 5, 4, 188]);
+    let th = cv.text_h(s);
+    let pw = (w - 20.0 * s).min(604.0 * s);
+    let ph = (h - 20.0 * s).min(436.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, [18, 12, 8, 246], COL_AMBER);
+
+    let pad = 12.0 * s;
+    let inner_w = pw - pad * 2.0;
+
+    // Header
+    let tier_tag = if st.banned {
+        lang.pick("[BANNED]", "[已禁入]")
+    } else if st.comp_tier > 0 {
+        match lang {
+            UiLang::En => match st.comp_tier {
+                1 => "[VIP I]",
+                2 => "[VIP II]",
+                _ => "[VIP III]",
+            },
+            UiLang::Zh => match st.comp_tier {
+                1 => "[贵宾 I]",
+                2 => "[贵宾 II]",
+                _ => "[贵宾 III]",
+            },
+        }
+    } else {
+        ""
+    };
+    let title = format!("{}  {}", st.casino_name, tier_tag);
+    let bank = match lang {
+        UiLang::En => format!("CHIPS {} | CAPS {} | LCK {}", st.chips, st.caps, st.luck),
+        UiLang::Zh => format!("筹码 {} | 瓶盖 {} | 幸运 {}", st.chips, st.caps, st.luck),
+    };
+    let bank_w = cv.measure(&bank, s);
+    cv.text_shadow(
+        px + pad,
+        py + 8.0 * s,
+        s,
+        &cv.truncate(&title, s, (inner_w - bank_w - 10.0 * s).max(120.0 * s)),
+        if st.banned { COL_RED_BRIGHT } else { COL_AMBER_BRIGHT },
+        COL_SHADOW,
+    );
+    cv.text_shadow(px + pw - pad - bank_w, py + 8.0 * s, s, &bank, COL_AMBER, COL_SHADOW);
+
+    // Tab bar: Blackjack | Slots | Roulette | Cashier
+    let tab_y = py + th + 14.0 * s;
+    let tab_h = th + 8.0 * s;
+    let tab_gap = 6.0 * s;
+    let tab_w = ((inner_w - tab_gap * 3.0) * 0.25).floor();
+    let tabs = [
+        lang.pick("BLACKJACK", "二十一点"),
+        lang.pick("SLOTS", "老虎机"),
+        lang.pick("ROULETTE", "轮盘赌"),
+        lang.pick("CASHIER", "收银台"),
+    ];
+    for (ti, lbl) in tabs.iter().enumerate() {
+        let tx = px + pad + (ti as f32) * (tab_w + tab_gap);
+        let active = st.active_tab as usize == ti;
+        cv.panel(
+            tx,
+            tab_y,
+            tab_w,
+            tab_h,
+            (1.4 * s).max(1.0),
+            if active { COL_AMBER } else { [28, 20, 12, 224] },
+            if active { COL_AMBER_BRIGHT } else { COL_AMBER_DIM },
+        );
+        let tw = cv.measure(lbl, s);
+        let col = if active { COL_DARK_TEXT } else { COL_AMBER };
+        cv.text((tx + (tab_w - tw) * 0.5).floor(), tab_y + 4.0 * s, s, lbl, col);
+    }
+
+    // Main game table area
+    let body_y = tab_y + tab_h + 8.0 * s;
+    let footer_h = th * 2.0 + 22.0 * s;
+    let body_h = (py + ph - footer_h - body_y - 4.0 * s).max(180.0 * s);
+    let felt = match st.active_tab {
+        0 | 2 => [16, 42, 24, 236],
+        1 => [32, 18, 16, 236],
+        _ => [24, 18, 12, 236],
+    };
+    cv.panel(px + pad, body_y, inner_w, body_h, 1.2 * s, felt, COL_AMBER_DIM);
+
+    // Subtle net-winnings progress bar along top of table
+    let win_txt = match lang {
+        UiLang::En => format!("NET WINNINGS: {} / {} (Ban Limit)", st.net_winnings, st.max_winnings),
+        UiLang::Zh => format!("累计净赢: {} / {}（禁入上限）", st.net_winnings, st.max_winnings),
+    };
+    cv.text(px + pad + 10.0 * s, body_y + 6.0 * s, s, &win_txt, COL_AMBER_DIM);
+    let bar_w = 180.0 * s;
+    let bar_x = px + pw - pad - bar_w - 10.0 * s;
+    let bar_y = body_y + 9.0 * s;
+    let frac = if st.max_winnings > 0 {
+        (st.net_winnings.max(0) as f32 / st.max_winnings as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    cv.panel(bar_x, bar_y, bar_w, 8.0 * s, 1.0, COL_BAR_TRACK, COL_AMBER_DIM);
+    cv.rect(
+        bar_x + 1.0,
+        bar_y + 1.0,
+        ((bar_w - 2.0) * frac).max(0.0),
+        (8.0 * s - 2.0).max(1.0),
+        if st.banned { COL_RED } else { COL_AMBER },
+    );
+
+    let cx = px + pad + inner_w * 0.5;
+    let content_y = body_y + th + 14.0 * s;
+    match st.active_tab {
+        0 => {
+            // Blackjack table
+            let dl = match lang {
+                UiLang::En => format!("DEALER: {}", st.dealer_total_label),
+                UiLang::Zh => format!("庄家: {}", st.dealer_total_label),
+            };
+            cv.text_shadow(px + pad + 14.0 * s, content_y, s, &dl, COL_AMBER_BRIGHT, COL_SHADOW);
+            let meta = match lang {
+                UiLang::En => format!("PAYS {} · SHOE {}", st.blackjack_payout_label, st.shoe_remaining),
+                UiLang::Zh => format!("赔率 {} · 余牌 {}", st.blackjack_payout_label, st.shoe_remaining),
+            };
+            let mw = cv.measure(&meta, s);
+            cv.text(px + pw - pad - mw - 14.0 * s, content_y, s, &meta, COL_AMBER_DIM);
+
+            let cw = 58.0 * s;
+            let ch = 74.0 * s;
+            let gap = 10.0 * s;
+            let d_y = content_y + th + 6.0 * s;
+            let draw_row = |cv: &mut HudCanvas<'_>, cards: &[PlayingCardUi], ry: f32| {
+                let n = cards.len();
+                if n == 0 {
+                    for k in 0..2 {
+                        let kx = cx - cw - gap * 0.5 + (k as f32) * (cw + gap);
+                        cv.panel(kx, ry, cw, ch, 1.0, [10, 26, 16, 160], [180, 130, 50, 90]);
+                    }
+                    return;
+                }
+                let tot = (n as f32) * cw + ((n - 1) as f32) * gap;
+                let sx = cx - tot * 0.5;
+                for (i, c) in cards.iter().enumerate() {
+                    draw_playing_card(cv, sx + (i as f32) * (cw + gap), ry, cw, ch, s, c, false);
+                }
+            };
+            draw_row(cv, &st.dealer_cards, d_y);
+
+            let p_lbl_y = d_y + ch + 14.0 * s;
+            let pl = match lang {
+                UiLang::En => format!("PLAYER: {}", st.player_total_label),
+                UiLang::Zh => format!("玩家: {}", st.player_total_label),
+            };
+            cv.text_shadow(px + pad + 14.0 * s, p_lbl_y, s, &pl, COL_AMBER_BRIGHT, COL_SHADOW);
+            draw_row(cv, &st.player_cards, p_lbl_y + th + 6.0 * s);
+
+            // Bet badge & action buttons at bottom of table
+            let btn_y = body_y + body_h - th - 16.0 * s;
+            let bet_str = match lang {
+                UiLang::En => format!("BET: {} ({}-{})", st.bet, st.min_bet, st.max_bet),
+                UiLang::Zh => format!("下注: {}（{}-{}）", st.bet, st.min_bet, st.max_bet),
+            };
+            cv.panel(px + pad + 12.0 * s, btn_y - 3.0 * s, 168.0 * s, th + 8.0 * s, 1.0, [24, 18, 10, 232], COL_AMBER);
+            cv.text_shadow(px + pad + 20.0 * s, btn_y + 1.0 * s, s, &bet_str, COL_AMBER_BRIGHT, COL_SHADOW);
+
+            let actions: Vec<(&str, bool)> = if st.bj_in_round {
+                vec![
+                    (lang.pick("[A] HIT", "[A] 要牌"), true),
+                    (lang.pick("[X] STAND", "[X] 停牌"), true),
+                    (lang.pick("[Y] DOUBLE", "[Y] 加倍"), st.bj_can_double),
+                ]
+            } else {
+                vec![
+                    (lang.pick("[A] DEAL", "[A] 发牌"), !st.banned),
+                    (lang.pick("[+/-] BET", "[左右] 调注"), true),
+                ]
+            };
+            let mut ax = px + pw - pad - 12.0 * s;
+            for (lbl, enabled) in actions.into_iter().rev() {
+                let bw = cv.measure(lbl, s) + 18.0 * s;
+                ax -= bw;
+                let fill = if enabled { [56, 38, 14, 238] } else { [24, 20, 16, 180] };
+                let edge = if enabled { COL_AMBER_BRIGHT } else { COL_AMBER_DIM };
+                cv.panel(ax, btn_y - 3.0 * s, bw, th + 8.0 * s, 1.2 * s, fill, edge);
+                cv.text_shadow(ax + 9.0 * s, btn_y + 1.0 * s, s, lbl, if enabled { COL_AMBER_BRIGHT } else { COL_AMBER_DIM }, COL_SHADOW);
+                ax -= 8.0 * s;
+            }
+        }
+        1 => {
+            // Slots machine
+            let rw = 112.0 * s;
+            let rh = 116.0 * s;
+            let gap = 14.0 * s;
+            let sx = px + pad + 22.0 * s;
+            let ry = content_y + 24.0 * s;
+            for i in 0..3 {
+                let rx = sx + (i as f32) * (rw + gap);
+                cv.panel(rx, ry, rw, rh, 2.0 * s, [242, 232, 204, 250], COL_AMBER_BRIGHT);
+                let col = match st.slot_reel_ids[i] {
+                    0 => [200, 32, 32, 255],
+                    1 => [216, 118, 22, 255],
+                    2 => [124, 48, 168, 255],
+                    3 => [186, 140, 18, 255],
+                    4 => [62, 62, 62, 255],
+                    5 => [30, 96, 188, 255],
+                    _ => [198, 24, 24, 255],
+                };
+                draw_suit_pip(
+                    cv,
+                    rx + rw * 0.5,
+                    ry + rh * 0.38,
+                    18.0 * s,
+                    if st.slot_reel_ids[i] == 6 { "*" } else if st.slot_reel_ids[i] == 0 { "H" } else { "D" },
+                    col,
+                );
+                let lbl = &st.slot_reels[i];
+                let lw = cv.measure(lbl, s);
+                cv.text((rx + (rw - lw) * 0.5).floor(), ry + rh * 0.72, s, lbl, col);
+            }
+            // Payout sidebar
+            let px_side = sx + 3.0 * (rw + gap) + 8.0 * s;
+            let pay_lines = [
+                lang.pick("PAYOUTS", "赔率表"),
+                lang.pick("3x 777   : 50x", "三七星  : 50x"),
+                lang.pick("3x V-BOY : 25x", "三小子  : 25x"),
+                lang.pick("3x BAR   : 15x", "三金条  : 15x"),
+                lang.pick("3x BELL  : 10x", "三铃铛  : 10x"),
+                lang.pick("3x GRAPE :  6x", "三葡萄  :  6x"),
+                lang.pick("3x ORNG  :  4x", "三柑橘  :  4x"),
+                lang.pick("3x CHRY  :  3x", "三樱桃  :  3x"),
+                lang.pick("2x CHRY  :  2x", "二樱桃  :  2x"),
+            ];
+            for (li, line) in pay_lines.iter().enumerate() {
+                cv.text(
+                    px_side,
+                    content_y + 12.0 * s + (li as f32) * (th + 4.0 * s),
+                    s,
+                    line,
+                    if li == 0 { COL_AMBER_BRIGHT } else { COL_AMBER },
+                );
+            }
+            let bet_bar = match lang {
+                UiLang::En => format!("BET: {}   |   [A] PULL LEVER / SPIN", st.bet),
+                UiLang::Zh => format!("下注: {}   |   [A] 拉杆旋转", st.bet),
+            };
+            let bw = cv.measure(&bet_bar, s);
+            cv.text_shadow(cx - bw * 0.5, body_y + body_h - th - 16.0 * s, s, &bet_bar, COL_AMBER_BRIGHT, COL_SHADOW);
+        }
+        2 => {
+            // Roulette wheel & bet grid
+            let p_str = match st.roulette_last_pocket {
+                Some(37) => "00".to_string(),
+                Some(n) => n.to_string(),
+                None => "--".to_string(),
+            };
+            let wcx = px + pad + 92.0 * s;
+            let wcy = content_y + 100.0 * s;
+            let pcol = match st.roulette_last_pocket {
+                Some(0) | Some(37) | None => [32, 148, 64, 245],
+                Some(n) if matches!(n, 1|3|5|7|9|12|14|16|18|19|21|23|25|27|30|32|34|36) => [194, 34, 28, 245],
+                _ => [24, 24, 28, 245],
+            };
+            cv.circle_ring(wcx, wcy, 62.0 * s, 4.0 * s, 28, COL_AMBER);
+            cv.circle_ring(wcx, wcy, 44.0 * s, 2.0 * s, 24, COL_AMBER_DIM);
+            cv.panel(wcx - 26.0 * s, wcy - 18.0 * s, 52.0 * s, 36.0 * s, 2.0 * s, pcol, COL_AMBER_BRIGHT);
+            let ptw = cv.measure(&p_str, s);
+            cv.text_shadow(wcx - ptw * 0.5, wcy - th * 0.5, s, &p_str, [255, 250, 238, 255], COL_SHADOW);
+            let wlbl = lang.pick("LAST RESULT", "上轮开奖");
+            cv.text(wcx - cv.measure(wlbl, s) * 0.5, wcy + 70.0 * s, s, wlbl, COL_AMBER_DIM);
+
+            // Bet grid (3 columns × 4 rows)
+            let gx = px + pad + 188.0 * s;
+            let gw = ((inner_w - 208.0 * s) / 3.0).floor();
+            let gh = th + 16.0 * s;
+            for (bi, (lbl, sel)) in st.roulette_bets.iter().enumerate() {
+                let col_i = bi % 3;
+                let row_i = bi / 3;
+                let bx = gx + (col_i as f32) * (gw + 4.0 * s);
+                let by = content_y + 20.0 * s + (row_i as f32) * (gh + 6.0 * s);
+                cv.panel(
+                    bx,
+                    by,
+                    gw,
+                    gh,
+                    if *sel { 2.0 * s } else { 1.0 },
+                    if *sel { COL_AMBER } else { [20, 32, 22, 224] },
+                    if *sel { COL_AMBER_BRIGHT } else { COL_AMBER_DIM },
+                );
+                let lt = cv.truncate(lbl, s, gw - 8.0 * s);
+                let ltw = cv.measure(&lt, s);
+                cv.text((bx + (gw - ltw) * 0.5).floor(), by + 8.0 * s, s, &lt, if *sel { COL_DARK_TEXT } else { COL_AMBER });
+            }
+            let bet_bar = match lang {
+                UiLang::En => format!("BET: {}   |   [A] SPIN WHEEL", st.bet),
+                UiLang::Zh => format!("下注: {}   |   [A] 转动轮盘", st.bet),
+            };
+            cv.text_shadow(gx, body_y + body_h - th - 16.0 * s, s, &bet_bar, COL_AMBER_BRIGHT, COL_SHADOW);
+        }
+        _ => {
+            // Cashier
+            let opts = [
+                lang.pick("BUY  100 CHIPS  (100 Caps)", "买入  100 筹码（100 瓶盖）"),
+                lang.pick("BUY  500 CHIPS  (500 Caps)", "买入  500 筹码（500 瓶盖）"),
+                lang.pick("BUY  2000 CHIPS (2000 Caps)", "买入 2000 筹码（2000 瓶盖）"),
+                lang.pick("CASH OUT  100 CHIPS", "兑现  100 筹码"),
+                lang.pick("CASH OUT  ALL CHIPS", "兑现 全部筹码"),
+            ];
+            let bw = 340.0 * s;
+            let bh = th + 12.0 * s;
+            let bx = cx - bw * 0.5;
+            for (oi, lbl) in opts.iter().enumerate() {
+                let by = content_y + 24.0 * s + (oi as f32) * (bh + 8.0 * s);
+                let sel = st.cashier_selected == oi;
+                cv.panel(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    if sel { 2.0 * s } else { 1.0 },
+                    if sel { COL_AMBER } else { [28, 22, 14, 226] },
+                    if sel { COL_AMBER_BRIGHT } else { COL_AMBER_DIM },
+                );
+                let ltw = cv.measure(lbl, s);
+                cv.text((bx + (bw - ltw) * 0.5).floor(), by + 6.0 * s, s, lbl, if sel { COL_DARK_TEXT } else { COL_AMBER });
+            }
+        }
+    }
+
+    // Optional Comp/Ban banner overlay line
+    if let Some(ref banner) = st.comp_banner {
+        let bw = (inner_w - 40.0 * s).min(520.0 * s);
+        let bx = cx - bw * 0.5;
+        let by = body_y + body_h - th * 2.0 - 24.0 * s;
+        cv.panel(bx, by, bw, th + 8.0 * s, 1.5 * s, if st.banned { [84, 18, 16, 245] } else { [48, 38, 12, 245] }, COL_AMBER_BRIGHT);
+        let bt = cv.truncate(banner, s, bw - 12.0 * s);
+        cv.text_shadow(cx - cv.measure(&bt, s) * 0.5, by + 4.0 * s, s, &bt, COL_AMBER_BRIGHT, COL_SHADOW);
+    }
+
+    // Status + footer
+    let status_y = py + ph - footer_h + 4.0 * s;
+    cv.panel(px + pad, status_y - 2.0 * s, inner_w, th + 6.0 * s, 1.0, [26, 18, 10, 228], COL_AMBER_DIM);
+    cv.text_shadow(px + pad + 8.0 * s, status_y + 1.0 * s, s, &cv.truncate(&st.status_line, s, inner_w - 16.0 * s), COL_AMBER_BRIGHT, COL_SHADOW);
+    let foot = lang.pick(
+        "[L1/R1] Switch Game  [D-Pad] Bet/Select  [A] Confirm  [X] Stand  [Y] Double  [B] Exit",
+        "[L1/R1] 切换项目  [方向] 调注/选择  [A] 确认  [X] 停牌  [Y] 加倍  [B] 离开",
+    );
+    cv.text_shadow(px + pad, status_y + th + 8.0 * s, s, &cv.truncate(foot, s, inner_w), COL_AMBER_DIM, COL_SHADOW);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8352,5 +9181,57 @@ mod tests {
         };
         draw_ingame_hud(&mut cv_hud, 640.0, 480.0, 1.0, &hud, 20.0);
         assert!(!cv_hud.verts.is_empty() && cv_hud.verts.len() % 3 == 0);
+    }
+
+    #[test]
+    fn stage4_caravan_and_casino_overlays_emit_valid_geometry() {
+        let mut font = FontAtlas::bitmap_only();
+        let card = PlayingCardUi {
+            rank: "10".into(),
+            suit_code: "S".into(),
+            is_red: false,
+            is_face: false,
+            face_down: false,
+        };
+        let cvn = CaravanUiState {
+            opponent_name: "林戈".into(),
+            wager: 50,
+            pot: 100,
+            player_caps: 450,
+            player_sold: 1,
+            opponent_sold: 0,
+            phase_label: "对局中".into(),
+            player_hand: vec![card.clone()],
+            status_line: "测试状态".into(),
+            ..CaravanUiState::default()
+        };
+        let mut c1 = HudCanvas::new(&mut font);
+        draw_caravan_overlay(&mut c1, 640.0, 480.0, 1.0, UiLang::Zh, &cvn);
+        assert!(!c1.verts.is_empty() && c1.verts.len() % 3 == 0);
+
+        for tab in 0..4u8 {
+            let csn = CasinoUiState {
+                casino_name: "顶峰娱乐场".into(),
+                active_tab: tab,
+                chips: 500,
+                caps: 1200,
+                max_winnings: 10_000,
+                bet: 50,
+                luck: 7,
+                blackjack_payout_label: "3:2".into(),
+                dealer_cards: vec![card.clone()],
+                dealer_total_label: "10 + ?".into(),
+                player_cards: vec![card.clone()],
+                player_total_label: "20".into(),
+                slot_reels: ["777".into(), "小子".into(), "777".into()],
+                roulette_last_pocket: Some(17),
+                roulette_bets: vec![("红 (1:1)".into(), true), ("黑 (1:1)".into(), false)],
+                status_line: "准备就绪".into(),
+                ..CasinoUiState::default()
+            };
+            let mut c2 = HudCanvas::new(&mut font);
+            draw_casino_overlay(&mut c2, 640.0, 480.0, 1.0, UiLang::Zh, &csn);
+            assert!(!c2.verts.is_empty() && c2.verts.len() % 3 == 0, "tab {tab}");
+        }
     }
 }

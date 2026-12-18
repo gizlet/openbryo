@@ -10,6 +10,7 @@ use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::{discover_plugins_txt, EsmIndex};
 use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::lip::parse_fnv_lip;
+use openbryo_formats::lod::{load_lod_tile_from_vfs, LodTileKind, WorldLodCatalog};
 use openbryo_formats::math::Aabb;
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
@@ -22,6 +23,7 @@ use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::write_anim_pack;
 use crate::obcell::write_scene_file;
 use crate::obidx::write_esm_index_file;
+use crate::oblod::{write_lod_pack, LodPackWorldInput};
 use crate::obmsh::{write_mesh_pack, PackedMesh};
 use crate::obtex::write_texture_pack;
 use crate::obvid::try_transcode_intro_video;
@@ -374,6 +376,38 @@ impl MusicPackMode {
     }
 }
 
+/// Optional exterior World LOD baking mode for `openbryo pack --include-lod`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LodPackMode {
+    /// Skip baking `world_lod.oblod` (runtime falls back to procedural horizon skyline).
+    None,
+    /// Lean handheld default (`~4–12 MiB`): world-wide `level32`/`level16`/`level8` terrain plus
+    /// nearby `level4` terrain & landmark `blocks/` with quantized vertices & 64/128px ETC2 diffuse.
+    #[default]
+    Standard,
+    /// High-coverage archive: all `level4..=32` terrain (128px ETC2) plus wider `level4` blocks.
+    High,
+}
+
+impl LodPackMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "standard" | "compact" | "default" => Some(Self::Standard),
+            "high" | "all" | "full" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PackConfig {
     pub input: PathBuf,
@@ -387,6 +421,8 @@ pub struct PackConfig {
     pub include_bsa: bool,
     /// Optional `Data/Music/` bundling mode (`none` default, `compact`/`curated`, or `all`).
     pub include_music: MusicPackMode,
+    /// Optional exterior World LOD baking mode (`standard` default, `none`, or `high`).
+    pub include_lod: LodPackMode,
     /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
     pub intro_video: Option<PathBuf>,
     /// Optional master `.esm` path overriding `<input>/FalloutNV.esm` while still loading all BSAs,
@@ -417,6 +453,7 @@ impl PackConfig {
             mode: PackMode::Hybrid,
             include_bsa: false,
             include_music: MusicPackMode::None,
+            include_lod: LodPackMode::Standard,
             intro_video: None,
             esm_override: None,
             plugins: Vec::new(),
@@ -588,12 +625,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             anims_bytes: 0,
             voices_bytes: 0,
             lips_bytes: 0,
+            lod_bytes: 0,
             intro_video_bytes: 0,
             texture_count: 0,
             mesh_count: 0,
             anim_count: 0,
             voice_count: 0,
             lip_count: 0,
+            lod_tile_count: 0,
             radio_count: 0,
             loading_screen_count: esm.loading_screens.len(),
             frontend_music_count: 0,
@@ -908,6 +947,24 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         voice_budget,
     )?;
 
+    // 3c2. Optionally bake quantized exterior World LOD archive (`world_lod.oblod`).
+    let exterior_anchors: Vec<(i32, i32)> = packed_cells
+        .iter()
+        .filter(|c| !c.is_interior)
+        .filter_map(|c| c.grid)
+        .collect();
+    let (lod_tile_count, lod_bytes) = if cfg.include_lod != LodPackMode::None {
+        pack_world_lod(
+            &vfs,
+            &cfg.world,
+            &exterior_anchors,
+            cfg.include_lod,
+            &pack_dir.join("world_lod.oblod"),
+        )?
+    } else {
+        (0, 0)
+    };
+
     // 3d. Add front-end Main Title, Intro Cinematic, and Loading Screen artwork textures.
     for &ui_tex in FRONTEND_BACKDROP_TEXTURES {
         let norm = normalize_vfs_path(ui_tex);
@@ -1177,12 +1234,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         anims_bytes,
         voices_bytes,
         lips_bytes,
+        lod_bytes,
         intro_video_bytes,
         texture_count,
         mesh_count,
         anim_count,
         voice_count,
         lip_count,
+        lod_tile_count,
         radio_count,
         loading_screen_count: esm.loading_screens.len(),
         frontend_music_count,
@@ -1826,6 +1885,127 @@ fn pack_scene_voices(
         0
     };
     Ok((count, written, lip_count, lips_bytes))
+}
+
+fn pack_world_lod(
+    vfs: &Vfs,
+    world_edid: &str,
+    anchors: &[(i32, i32)],
+    mode: LodPackMode,
+    out_path: &Path,
+) -> Result<(usize, u64)> {
+    let catalog = WorldLodCatalog::discover_from_vfs(vfs, world_edid);
+    if catalog.is_empty() {
+        return Ok((0, 0));
+    }
+    let eff_anchors: Vec<(i32, i32)> = if anchors.is_empty() {
+        vec![(-17, 0)]
+    } else {
+        anchors.to_vec()
+    };
+    let min_dist_to_tile = |gx: i32, gy: i32, level: u32| -> i32 {
+        let x0 = gx;
+        let y0 = gy;
+        let x1 = gx + (level as i32) - 1;
+        let y1 = gy + (level as i32) - 1;
+        eff_anchors
+            .iter()
+            .map(|&(ax, ay)| {
+                let dx = if ax < x0 {
+                    x0 - ax
+                } else if ax > x1 {
+                    ax - x1
+                } else {
+                    0
+                };
+                let dy = if ay < y0 {
+                    y0 - ay
+                } else if ay > y1 {
+                    ay - y1
+                } else {
+                    0
+                };
+                dx.max(dy)
+            })
+            .min()
+            .unwrap_or(i32::MAX)
+    };
+
+    let (l4_radius, block_radius, max_blocks, tex_dim_far, tex_dim_near) = match mode {
+        LodPackMode::None => return Ok((0, 0)),
+        LodPackMode::Standard => (20i32, 10i32, 16usize, 128u32, 64u32),
+        LodPackMode::High => (i32::MAX, 32i32, 64usize, 128u32, 128u32),
+    };
+
+    let mut chosen_entries: Vec<&openbryo_formats::lod::LodTileEntry> = Vec::new();
+    let mut block_candidates: Vec<(i32, &openbryo_formats::lod::LodTileEntry)> = Vec::new();
+    for entry in catalog.tiles.values() {
+        let k = entry.key;
+        let dist = min_dist_to_tile(k.gx, k.gy, k.level);
+        match k.kind {
+            LodTileKind::Terrain => {
+                if k.level >= 8 || dist <= l4_radius {
+                    chosen_entries.push(entry);
+                }
+            }
+            LodTileKind::Blocks => {
+                if k.level == 4 && dist <= block_radius {
+                    block_candidates.push((dist, entry));
+                }
+            }
+        }
+    }
+    block_candidates.sort_unstable_by_key(|(d, e)| (*d, e.key));
+    for (_, entry) in block_candidates.into_iter().take(max_blocks) {
+        chosen_entries.push(entry);
+    }
+    chosen_entries.sort_unstable_by_key(|e| e.key);
+
+    let mut meshes = Vec::with_capacity(chosen_entries.len());
+    let mut tex_reqs: Vec<(String, u32)> = Vec::new();
+    for entry in &chosen_entries {
+        if let Ok(mesh) = load_lod_tile_from_vfs(vfs, entry) {
+            if let Some(dp) = &mesh.diffuse_path {
+                let dim = if entry.key.kind == LodTileKind::Blocks || entry.key.level >= 16 {
+                    tex_dim_far
+                } else {
+                    tex_dim_near
+                };
+                tex_reqs.push((normalize_vfs_path(dp), dim));
+            }
+            meshes.push((catalog.world_edid.clone(), mesh));
+        }
+    }
+    if meshes.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // Deduplicate textures keeping the highest requested dimension.
+    tex_reqs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    tex_reqs.dedup_by(|a, b| a.0 == b.0);
+
+    let mut encoded_textures: Vec<(String, EncodedEtc2Texture)> = Vec::with_capacity(tex_reqs.len());
+    for (tex_path, dim) in tex_reqs {
+        if let Ok(raw) = vfs.read(&tex_path) {
+            if let Ok(img) = decode_dds(&raw, dim) {
+                let enc = encode_etc2_mipchain(&img.rgba, img.width, img.height, false);
+                encoded_textures.push((tex_path, enc));
+            }
+        }
+    }
+
+    let tile_count = meshes.len();
+    let written = write_lod_pack(
+        out_path,
+        &[LodPackWorldInput {
+            world_edid: catalog.world_edid.clone(),
+            settings: catalog.settings,
+            buildings_diffuse: catalog.buildings_diffuse.clone(),
+        }],
+        &meshes,
+        &encoded_textures,
+    )? as u64;
+    Ok((tile_count, written))
 }
 
 fn hardlink_or_copy(src: &Path, dest: &Path) -> Result<()> {

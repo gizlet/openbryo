@@ -11,6 +11,7 @@ use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::AnimPack;
 use crate::obcell::read_scene_file;
 use crate::obidx::read_esm_index_file;
+use crate::oblod::LodPack;
 use crate::obmsh::MeshPack;
 use crate::obtex::TexturePack;
 use crate::obvox::{LipPack, VoicePack};
@@ -26,6 +27,7 @@ pub struct PackedDataset {
     anims: Option<AnimPack>,
     voices: Option<VoicePack>,
     lips: Option<LipPack>,
+    world_lod: Option<LodPack>,
 }
 
 impl PackedDataset {
@@ -75,6 +77,13 @@ impl PackedDataset {
             None
         };
 
+        let lod_path = pack_dir.join("world_lod.oblod");
+        let world_lod = if lod_path.is_file() {
+            Some(LodPack::open(&lod_path)?)
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             data_dir,
             pack_dir,
@@ -84,6 +93,7 @@ impl PackedDataset {
             anims,
             voices,
             lips,
+            world_lod,
         }))
     }
 
@@ -113,6 +123,10 @@ impl PackedDataset {
 
     pub fn lips(&self) -> Option<&LipPack> {
         self.lips.as_ref()
+    }
+
+    pub fn world_lod(&self) -> Option<&LodPack> {
+        self.world_lod.as_ref()
     }
 
     /// Return `<data_dir>/.openbryo/intro.obvid` if an optional packed intro video is present.
