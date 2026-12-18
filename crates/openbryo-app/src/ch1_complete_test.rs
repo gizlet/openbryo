@@ -462,7 +462,9 @@ pub fn run_test_ch1_complete(
         .actors
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.is_creature && a.name.to_ascii_lowercase().contains("gecko"))
+        .filter(|(_, a)| {
+            a.is_creature && openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
+        })
         .map(|(i, _)| i)
         .collect();
     if gecko_indices.is_empty() {

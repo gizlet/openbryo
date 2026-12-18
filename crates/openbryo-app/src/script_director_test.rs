@@ -176,10 +176,12 @@ pub fn run_test_script_director(
         ));
     }
     let first_speech = &enter_out.speech_starts[0];
-    if !first_speech.speaker_name.to_ascii_lowercase().contains("joe cobb") {
+    if first_speech.speaker_ref_id != REF_JOE_COBB_SALOON
+        && !openbryo_world::identity::is_joe_cobb("", 0, &first_speech.speaker_name)
+    {
         return Err(format!(
-            "Expected Joe Cobb to open Saloon argument, got {:?}",
-            first_speech.speaker_name
+            "Expected Joe Cobb to open Saloon argument, got {:?} (ref=0x{:08x})",
+            first_speech.speaker_name, first_speech.speaker_ref_id
         ));
     }
     // Verify real `.ogg` voice clip resolves in BOTH Raw BSA and Standalone `voices.obvox`!
@@ -235,7 +237,9 @@ pub fn run_test_script_director(
             &mut saloon_runtimes,
         );
         for sp in &step_out.speech_starts {
-            if sp.speaker_name.to_ascii_lowercase().contains("trudy") {
+            if sp.speaker_ref_id == REF_TRUDY_SALOON
+                || openbryo_world::identity::is_trudy("", 0, &sp.speaker_name)
+            {
                 trudy_speech_seen = true;
                 trudy_voiced = check_voice_exists(sp);
             }
@@ -334,7 +338,7 @@ pub fn run_test_script_director(
     let ringo_actor = gas_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("ringo"))
+        .find(|a| openbryo_world::identity::is_ringo(&a.edid, a.base_id, &a.name))
         .ok_or("Ringo missing from GSGasStation")?;
     let mut gas_runtimes = ActorRuntime::from_scene_actors(&gas_scene.actors, &evil_rpg);
     let mut gas_radiant = RadiantAiState::new(&gas_scene, esm);
@@ -361,7 +365,11 @@ pub fn run_test_script_director(
         gas_scene.default_camera.pos,
         15.0,
     );
-    let _ = evil_rpg.on_actor_killed(&ringo_actor.name);
+    let _ = evil_rpg.on_actor_killed_ex(
+        ringo_actor.base_id,
+        &ringo_actor.edid,
+        &ringo_actor.name,
+    );
     if !evil_rpg.ringo_killed {
         return Err("Killing Ringo must set evil_rpg.ringo_killed = true".into());
     }

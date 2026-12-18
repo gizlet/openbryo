@@ -187,24 +187,28 @@ impl ActivatorInstance {
     }
 
     pub fn is_vigor_tester(&self) -> bool {
-        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
-        low.contains("vigortester")
-            || low.contains("vigor tester")
-            || low.contains("vit-o-matic")
-            || low.contains("vitomatic")
+        self.base_id == crate::identity::BASE_VIGOR_TESTER
+            || crate::identity::contains_ascii_ci(&self.edid, "vigortester")
+            || crate::identity::contains_ascii_ci(&self.edid, "vitomatic")
+            || crate::identity::contains_ascii_ci(&self.name, "vigor tester")
+            || crate::identity::contains_ascii_ci(&self.name, "vit-o-matic")
+            || crate::identity::contains_ascii_ci(&self.name, "vitomatic")
     }
 
     pub fn is_campfire(&self) -> bool {
-        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
-        low.contains("campfire")
+        crate::identity::contains_ascii_ci(&self.edid, "campfire")
+            || crate::identity::contains_ascii_ci(&self.name, "campfire")
     }
 
     /// Returns the `FalloutNV.esm` `ALCH` EDID harvested from this forage plant, if any.
     pub fn forage_herb_alch_edid(&self) -> Option<&'static str> {
-        let low = format!("{} {}", self.edid, self.name).to_ascii_lowercase();
-        if low.contains("xander") {
+        if crate::identity::contains_ascii_ci(&self.edid, "xander")
+            || crate::identity::contains_ascii_ci(&self.name, "xander")
+        {
             Some("XanderRoot")
-        } else if low.contains("broc") {
+        } else if crate::identity::contains_ascii_ci(&self.edid, "broc")
+            || crate::identity::contains_ascii_ci(&self.name, "broc")
+        {
             Some("BrocFlower")
         } else {
             None
@@ -1234,11 +1238,7 @@ pub(crate) fn compute_exterior_walk_spawn(
 ) -> CameraSpawn {
     // If Prospector Saloon / Easy Pete is nearby (Goodsprings town square), spawn on the dirt
     // road in front of the Prospector Saloon looking toward the Saloon porch & Easy Pete!
-    if let Some(saloon_door) = doors.iter().find(|d| {
-        d.dest_cell_name
-            .to_ascii_lowercase()
-            .contains("prospector saloon")
-    }) {
+    if let Some(saloon_door) = doors.iter().find(|d| crate::identity::door_targets_saloon(d)) {
         let sx = saloon_door.pos.x - 520.0;
         let sy = saloon_door.pos.y - 420.0;
         let gz = collider
@@ -1784,9 +1784,15 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
                         });
                     }
                     if !b_batches.is_empty() && b_aabb.is_valid() {
+                        let bottle_name = esm
+                            .find_alch_by_edid("SunsetSarsaparilla")
+                            .map(|a| a.full_name.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Sunset Sarsaparilla Bottle")
+                            .to_string();
                         target_bottles.push(TargetBottleInstance {
                             form_id: fid,
-                            name: "Sunset Sarsaparilla Bottle".to_string(),
+                            name: bottle_name,
                             pos: Vec3::new(bx, by, bz),
                             aabb: b_aabb,
                             batches: b_batches,
@@ -1906,7 +1912,10 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
         if let Some(crea) = esm
             .creatures
             .values()
-            .find(|c| c.edid.eq_ignore_ascii_case(edid) || c.full_name.eq_ignore_ascii_case("Cheyenne"))
+            .find(|c| {
+                c.edid.eq_ignore_ascii_case(edid)
+                    || crate::identity::is_cheyenne(&c.edid, c.form_id, &c.full_name)
+            })
         {
             let gz = sample_ground(x, y, 8360.0, collider);
             extras.push((
@@ -2076,7 +2085,7 @@ pub(crate) fn populate_goodsprings_source_companions(
     if let Some(dog) = esm
         .creatures
         .values()
-        .find(|c| c.full_name.eq_ignore_ascii_case("Cheyenne") || c.edid.to_ascii_lowercase().contains("cheyenne"))
+        .find(|c| crate::identity::is_cheyenne(&c.edid, c.form_id, &c.full_name))
     {
         placed_list.push(PlacedActor {
             form_id: 0x00F1_A012,

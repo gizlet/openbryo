@@ -182,12 +182,12 @@ pub fn run_test_phase_b(
     let ringo = gas_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("ringo"))
+        .find(|a| openbryo_world::identity::is_ringo(&a.edid, a.base_id, &a.name))
         .ok_or("Ringo missing in GSGasStation")?;
     let trudy = saloon_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("trudy"))
+        .find(|a| openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name))
         .ok_or("Trudy missing in GSProspectorSaloonInterior")?;
     println!(
         "[PASS 1/9] All 8 Goodsprings cells loaded cleanly | Ringo in GSGasStation ({}) | Trudy in Saloon ({}) | Fast Travel={}",
@@ -277,7 +277,7 @@ pub fn run_test_phase_b(
     let sunny = saloon_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("sunny smiles"))
+        .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing in GSProspectorSaloonInterior")?;
     let mut sunny_dlg = DialogueSession::start(
         esm,
@@ -306,7 +306,7 @@ pub fn run_test_phase_b(
         .iter()
         .position(|a| {
             a.raid_role == ActorRaidRole::CompanionFollower
-                && a.name.to_ascii_lowercase().contains("sunny")
+                && openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
         })
         .ok_or("Companion Sunny Smiles missing in Goodsprings exterior")?;
     let start_pos = gs_runtimes[comp_idx].pos;
@@ -593,9 +593,14 @@ pub fn run_test_phase_b(
                 raider_tracers += 1;
             }
         }
-        for (_, fid, name) in ev.npc_kills {
+        for (kidx, fid, name) in ev.npc_kills {
             rpg.dead_actors.insert(fid);
-            let _ = rpg.on_actor_killed(&name);
+            let (kbase, kedid) = gs_scene
+                .actors
+                .get(kidx)
+                .map(|a| (a.base_id, a.edid.as_str()))
+                .unwrap_or((0, ""));
+            let _ = rpg.on_actor_killed_ex(kbase, kedid, &name);
         }
     }
     if ally_tracers == 0 || raider_tracers == 0 {
@@ -643,7 +648,7 @@ pub fn run_test_phase_b(
             gs_runtimes[i].state = ActorAiState::Dead;
             gs_runtimes[i].hostile = false;
             rpg.dead_actors.insert(a.form_id);
-            let _ = rpg.on_actor_killed(&a.name);
+            let _ = rpg.on_actor_killed_ex(a.base_id, &a.edid, &a.name);
         }
     }
     if !rpg.gunfight_victory

@@ -191,7 +191,7 @@ pub fn summary_to_ui_row(s: &SaveSlotSummary, lang: UiLang) -> SaveSlotUiRow {
 }
 
 pub fn localized_quest_title(raw: &str, lang: UiLang) -> String {
-    if !lang.is_zh() {
+    if !lang.is_zh() || openbryo_world::identity::has_non_ascii(raw) {
         return raw.to_string();
     }
     let low = raw.to_ascii_lowercase();
@@ -213,7 +213,7 @@ pub fn localized_quest_title(raw: &str, lang: UiLang) -> String {
 }
 
 pub fn localized_location_name(raw: &str, lang: UiLang) -> String {
-    if !lang.is_zh() {
+    if !lang.is_zh() || openbryo_world::identity::has_non_ascii(raw) {
         return raw.to_string();
     }
     let low = raw.to_ascii_lowercase();

@@ -1,6 +1,7 @@
 pub mod actors;
 pub mod director;
 pub mod gameplay;
+pub mod identity;
 pub mod navmesh;
 pub mod physics;
 pub mod polish;

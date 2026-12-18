@@ -95,6 +95,9 @@ pub struct PackConfig {
     pub include_bsa: bool,
     /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
     pub intro_video: Option<PathBuf>,
+    /// Optional master `.esm` path overriding `<input>/FalloutNV.esm` while still loading all BSAs,
+    /// Music, Sound, and Textures from `<input>` (e.g. a localized UTF-8 Simplified Chinese ESM).
+    pub esm_override: Option<PathBuf>,
     /// Optional ordered `.esp` plugin overlay files applied on top of `FalloutNV.esm` before baking.
     pub plugins: Vec<PathBuf>,
 }
@@ -112,6 +115,7 @@ impl PackConfig {
             mode: PackMode::Hybrid,
             include_bsa: false,
             intro_video: None,
+            esm_override: None,
             plugins: Vec::new(),
         }
     }
@@ -137,26 +141,45 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let t_total = Instant::now();
 
     let vfs = Vfs::open(&cfg.input)?;
-    let esm_path = vfs
-        .find_plugin("FalloutNV.esm")
-        .or_else(|| {
-            fs::read_dir(&cfg.input)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("esm"))
-                        .unwrap_or(false)
-                })
-        })
-        .ok_or_else(|| {
-            FormatError::NotFound(format!(
-                "no .esm master file found in {}",
-                cfg.input.display()
-            ))
-        })?;
+    let esm_path = if let Some(ov) = cfg.esm_override.as_ref() {
+        let resolved = if ov.is_file() {
+            ov.clone()
+        } else {
+            let rel = cfg.input.join(ov);
+            if rel.is_file() {
+                rel
+            } else {
+                ov.clone()
+            }
+        };
+        if !resolved.is_file() {
+            return Err(FormatError::NotFound(format!(
+                "--esm override file not found: {}",
+                resolved.display()
+            )));
+        }
+        resolved
+    } else {
+        vfs.find_plugin("FalloutNV.esm")
+            .or_else(|| {
+                fs::read_dir(&cfg.input)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("esm"))
+                            .unwrap_or(false)
+                    })
+            })
+            .ok_or_else(|| {
+                FormatError::NotFound(format!(
+                    "no .esm master file found in {}",
+                    cfg.input.display()
+                ))
+            })?
+    };
     let plugin_name = esm_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -173,7 +196,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     //    BEFORE serializing `index.obidx` and baking `.obcell` scenes so standalone handheld builds
     //    bake translations/mods with ZERO runtime `.esp` files needed!
     let t_idx = Instant::now();
-    let mut esm = EsmIndex::open(&esm_path)?;
+    let mut esm = EsmIndex::open_at_path(&esm_path)?;
     let mut ordered_plugins = discover_plugins_txt(&cfg.input);
     let mut seen_plugins: HashSet<String> = ordered_plugins
         .iter()
@@ -1479,6 +1502,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(packed_scene.display_name, "米切尔医生的家");
+
+        // Also verify `--esm <OVERRIDE.esm>` replaces `<input>/FalloutNV.esm` while still using `<input>`!
+        let zh_esm_path = root.join("zh_override.esm");
+        let mut zh_esm = Vec::new();
+        zh_esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        zh_esm.extend_from_slice(&grup(
+            b"NPC_",
+            0,
+            &rec(
+                b"NPC_",
+                0x0010_4C0C,
+                &[
+                    sub(b"EDID", b"DocMitchell\0"),
+                    sub(b"FULL", "米切尔医生\0".as_bytes()),
+                ]
+                .concat(),
+            ),
+        ));
+        zh_esm.extend_from_slice(&grup(
+            b"WEAP",
+            0,
+            &rec(
+                b"WEAP",
+                0x000E_3778,
+                &[
+                    sub(b"EDID", b"WeapNV9mmPistol\0"),
+                    sub(b"FULL", "9毫米手枪\0".as_bytes()),
+                ]
+                .concat(),
+            ),
+        ));
+        zh_esm.extend_from_slice(&grup(
+            b"CELL",
+            0,
+            &rec(
+                b"CELL",
+                0x0010_4C00,
+                &[
+                    sub(b"EDID", b"GSDocMitchellHouse\0"),
+                    sub(b"FULL", "米切尔诊所\0".as_bytes()),
+                    sub(b"DATA", &[1u8]),
+                ]
+                .concat(),
+            ),
+        ));
+        fs::write(&zh_esm_path, &zh_esm).unwrap();
+
+        let out_dir_ov = root.join("PackedOutOverride");
+        let mut cfg_ov = PackConfig::with_defaults(in_dir.clone(), out_dir_ov.clone());
+        cfg_ov.mode = PackMode::Standalone;
+        cfg_ov.cells = vec!["GSDocMitchellHouse".to_string()];
+        cfg_ov.esm_override = Some(zh_esm_path);
+        let _rep_ov = run_pack(&cfg_ov).unwrap();
+        let ds_ov = PackedDataset::try_open(&out_dir_ov).unwrap().unwrap();
+        let esm_ov = ds_ov.load_esm_index().unwrap();
+        assert_eq!(esm_ov.npcs[&0x0010_4C0C].full_name, "米切尔医生");
+        assert_eq!(esm_ov.weapons[&0x000E_3778].full_name, "9毫米手枪");
+        let scene_ov = ds_ov
+            .try_load_scene("WastelandNV", &CellTarget::Name("GSDocMitchellHouse".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scene_ov.display_name, "米切尔诊所");
 
         let _ = fs::remove_dir_all(&root);
     }

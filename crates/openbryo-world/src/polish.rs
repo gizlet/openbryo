@@ -70,10 +70,7 @@ impl ClinicWakeupState {
         let doc_pos = scene
             .actors
             .iter()
-            .find(|a| {
-                a.edid.eq_ignore_ascii_case("DocMitchell")
-                    || a.name.to_ascii_lowercase().contains("doc mitchell")
-            })
+            .find(|a| crate::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
             .map(|a| a.transform.translation)
             .unwrap_or(stand_foot);
 
@@ -362,10 +359,10 @@ impl LocalMapData {
             expand(fp[2], fp[3]);
         }
 
-        // Interactive XTEL doors with crisp short bilingual destination labels
+        // Interactive XTEL doors with crisp short bilingual destination labels (EDID-first!)
         let mut doors = Vec::new();
         for d in &scene.doors {
-            let (label_en, label_zh) = short_door_labels(&d.dest_cell_name, &d.name);
+            let (label_en, label_zh) = short_door_labels_for_door(d);
             doors.push(LocalMapDoor {
                 x: d.pos.x,
                 y: d.pos.y,
@@ -445,6 +442,36 @@ impl LocalMapData {
             bounds,
         }
     }
+}
+
+/// Language-agnostic door label resolver matching `DoorCellTarget` EDID first, while preserving
+/// localized ESM display names (e.g. Chinese `FULL` from `zh-hans/FalloutNV.esm`) on the Zh slot!
+pub fn short_door_labels_for_door(door: &crate::scene::DoorInstance) -> (String, String) {
+    let raw_dest = door.dest_cell_name.trim();
+    let has_localized = crate::identity::has_non_ascii(raw_dest);
+    let (en, zh_fallback) = if crate::identity::door_targets_saloon(door) {
+        ("Prospector Saloon".to_string(), "探矿者酒馆".to_string())
+    } else if crate::identity::door_targets_general_store(door) {
+        ("General Store".to_string(), "杂货店".to_string())
+    } else if crate::identity::door_targets_gas_station(door) {
+        ("Gas Station".to_string(), "加油站".to_string())
+    } else if crate::identity::door_targets_doc_house(door) {
+        ("Doc's Clinic".to_string(), "米切尔诊所".to_string())
+    } else if crate::identity::door_targets_schoolhouse(door) {
+        ("Schoolhouse".to_string(), "清泉小学".to_string())
+    } else if crate::identity::door_targets_victor_shack(door) {
+        ("Victor's Shack".to_string(), "维克多小屋".to_string())
+    } else if crate::identity::door_targets_exterior(door) {
+        ("Goodsprings".to_string(), "清泉镇".to_string())
+    } else {
+        return short_door_labels(&door.dest_cell_name, &door.name);
+    };
+    let zh = if has_localized {
+        raw_dest.to_string()
+    } else {
+        zh_fallback
+    };
+    (en, zh)
 }
 
 pub fn short_door_labels(dest_cell_name: &str, door_name: &str) -> (String, String) {

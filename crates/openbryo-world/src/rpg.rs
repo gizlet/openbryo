@@ -1927,11 +1927,10 @@ impl RpgState {
     /// Synchronize the guided quest stage when launching directly into a non-clinic cell (e.g.
     /// `--cell Goodsprings`, `--cell GSProspectorSaloonInterior`, or `--cell -16,-5`).
     pub fn sync_guided_stage_for_cell(&mut self, cell_name: &str, display_name: &str) {
-        let low = format!("{} {}", cell_name, display_name).to_ascii_lowercase();
-        if low.contains("mitchell") {
+        if crate::identity::is_doc_mitchell_house_cell(cell_name, display_name) {
             return;
         }
-        if low.contains("goodspringssource") || low.contains("-16,-5") || low.contains("(-16,-5)") {
+        if crate::identity::is_goodsprings_source_cell(cell_name, display_name) {
             self.has_pipboy = true;
             self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
             self.discover_location("Goodsprings");
@@ -1948,8 +1947,7 @@ impl RpgState {
                     q.objective = "Clear Geckos at Goodsprings Source.".to_string();
                 }
             }
-        } else if low.contains("goodsprings") || low.contains("saloon") || low.contains("generalstore")
-        {
+        } else if crate::identity::is_goodsprings_town_or_interior_cell(cell_name, display_name) {
             self.has_pipboy = true;
             self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
             self.discover_location("Goodsprings");
@@ -2091,17 +2089,10 @@ impl RpgState {
             }
         };
 
-        let find_living_actor = |needle: &str| -> Option<Vec3> {
-            let compact = needle.replace(' ', "");
+        let find_living_actor_by = |pred: fn(&str, u32, &str) -> bool| -> Option<Vec3> {
             scene.actors.iter().enumerate().find_map(|(i, a)| {
                 let rt = runtimes.get(i)?;
-                let name_low = a.name.to_ascii_lowercase();
-                let edid_low = a.edid.to_ascii_lowercase();
-                if rt.is_alive_active()
-                    && (name_low.contains(needle)
-                        || edid_low.contains(needle)
-                        || edid_low.contains(&compact))
-                {
+                if rt.is_alive_active() && pred(&a.edid, a.base_id, &a.name) {
                     Some(rt.pos)
                 } else {
                     None
@@ -2109,14 +2100,11 @@ impl RpgState {
             })
         };
 
-        let find_door_matching = |needle: &str| -> Option<Vec3> {
+        let find_door_by = |pred: fn(&crate::scene::DoorInstance) -> bool| -> Option<Vec3> {
             scene
                 .doors
                 .iter()
-                .find(|d| {
-                    d.dest_cell_name.to_ascii_lowercase().contains(needle)
-                        || d.name.to_ascii_lowercase().contains(needle)
-                })
+                .find(|d| pred(d))
                 .map(|d| d.aabb.center())
         };
 
@@ -2124,12 +2112,7 @@ impl RpgState {
             scene
                 .doors
                 .iter()
-                .find(|d| {
-                    let dest = d.dest_cell_name.to_ascii_lowercase();
-                    dest.contains("goodsprings")
-                        || dest.contains("wasteland")
-                        || dest.contains("mojave")
-                })
+                .find(|d| crate::identity::door_targets_exterior(d))
                 .or_else(|| scene.doors.first())
                 .map(|d| d.aabb.center())
         };
@@ -2179,7 +2162,7 @@ impl RpgState {
                             .iter()
                             .find(|a| a.is_vigor_tester())
                             .map(|a| a.pos);
-                        let doc_pos = find_living_actor("doc mitchell");
+                        let doc_pos = find_living_actor_by(crate::identity::is_doc_mitchell);
                         // Point at Doc Mitchell while escorting, or directly at the Vigor Tester if closer.
                         let pos = match (doc_pos, tester_pos) {
                             (Some(dp), Some(tp)) if dp.sub(tp).length() < 120.0 => Some(tp),
@@ -2195,7 +2178,7 @@ impl RpgState {
                         ("Follow Doc Mitchell to the Vigor Tester", pos, k)
                     }
                     DOC_CLINIC_STAGE_TO_FRONT_DOOR => {
-                        let doc_pos = find_living_actor("doc mitchell");
+                        let doc_pos = find_living_actor_by(crate::identity::is_doc_mitchell);
                         let door_pos = find_interior_exit_door();
                         let pos = doc_pos.or(door_pos);
                         let k = if doc_pos.is_some() {
@@ -2208,9 +2191,9 @@ impl RpgState {
                         ("Follow Doc Mitchell to the Front Door", pos, k)
                     }
                     _ => {
-                        if let Some(pos) = find_living_actor("doc mitchell") {
+                        if let Some(pos) = find_living_actor_by(crate::identity::is_doc_mitchell) {
                             ("Talk to Doc Mitchell", Some(pos), WaypointTargetKind::Actor)
-                        } else if let Some(pos) = find_door_matching("mitchell") {
+                        } else if let Some(pos) = find_door_by(crate::identity::door_targets_doc_house) {
                             ("Enter Doc Mitchell's House", Some(pos), WaypointTargetKind::Door)
                         } else {
                             ("Talk to Doc Mitchell", None, WaypointTargetKind::None)
@@ -2236,13 +2219,13 @@ impl RpgState {
                     make(
                         "Back in the Saddle",
                         "Meet Sunny Smiles",
-                        find_door_matching("prospector saloon"),
+                        find_door_by(crate::identity::door_targets_saloon),
                         WaypointTargetKind::Door,
                     )
                 }
             }
             GUIDED_STAGE_MEET_SUNNY => {
-                if let Some(pos) = find_living_actor("sunny smiles") {
+                if let Some(pos) = find_living_actor_by(crate::identity::is_sunny_smiles) {
                     make(
                         "Back in the Saddle",
                         "Talk to Sunny Smiles",
@@ -2261,7 +2244,7 @@ impl RpgState {
                             WaypointTargetKind::None
                         },
                     )
-                } else if let Some(pos) = find_door_matching("prospector saloon") {
+                } else if let Some(pos) = find_door_by(crate::identity::door_targets_saloon) {
                     make(
                         "Back in the Saddle",
                         "Meet Sunny Smiles",
@@ -2299,7 +2282,7 @@ impl RpgState {
                         .filter_map(|(i, a)| {
                             let rt = runtimes.get(i)?;
                             if rt.is_alive_active()
-                                && a.name.to_ascii_lowercase().contains("gecko")
+                                && crate::identity::is_gecko(&a.edid, a.base_id, &a.name)
                             {
                                 let d2 = rt.pos.sub(player_pos).length_sq();
                                 Some((d2, rt.pos))
@@ -2328,7 +2311,7 @@ impl RpgState {
                 }
             }
             GUIDED_STAGE_MEET_RINGO => {
-                if let Some(pos) = find_living_actor("ringo") {
+                if let Some(pos) = find_living_actor_by(crate::identity::is_ringo) {
                     make(
                         "Ghost Town Gunfight",
                         "Talk to Ringo",
@@ -2347,7 +2330,7 @@ impl RpgState {
                             WaypointTargetKind::None
                         },
                     )
-                } else if let Some(pos) = find_door_matching("gas station") {
+                } else if let Some(pos) = find_door_by(crate::identity::door_targets_gas_station) {
                     make(
                         "Ghost Town Gunfight",
                         "Meet Ringo @ Gas Station",
@@ -2365,7 +2348,7 @@ impl RpgState {
             }
             GUIDED_STAGE_RECRUIT_TOWN => {
                 if self.recruited_ally_count() >= 1 {
-                    if let Some(pos) = find_living_actor("ringo") {
+                    if let Some(pos) = find_living_actor_by(crate::identity::is_ringo) {
                         make(
                             "Ghost Town Gunfight",
                             "Tell Ringo You're Ready",
@@ -2376,7 +2359,7 @@ impl RpgState {
                         make(
                             "Ghost Town Gunfight",
                             "Start Gunfight / Talk Ringo",
-                            find_door_matching("gas station"),
+                            find_door_by(crate::identity::door_targets_gas_station),
                             WaypointTargetKind::Door,
                         )
                     } else {
@@ -2388,7 +2371,7 @@ impl RpgState {
                         )
                     }
                 } else if !self.recruited_easy_pete {
-                    if let Some(pos) = find_living_actor("easy pete") {
+                    if let Some(pos) = find_living_actor_by(crate::identity::is_easy_pete) {
                         make(
                             "Ghost Town Gunfight",
                             "Recruit Easy Pete",
@@ -2414,7 +2397,7 @@ impl RpgState {
                     make(
                         "Ghost Town Gunfight",
                         "Recruit Goodsprings Allies",
-                        find_door_matching("prospector saloon"),
+                        find_door_by(crate::identity::door_targets_saloon),
                         WaypointTargetKind::Door,
                     )
                 }
@@ -2541,19 +2524,20 @@ impl RpgState {
     /// - Closing/canceling dialogue with Sunny Smiles NEVER auto-sets `sunny_following = true` or
     ///   jumps `VCG02` to stage 30; player must explicitly accept her tutorial topic.
     pub fn on_talked_to_npc(&mut self, npc_base_id: u32, npc_name: &str) -> Option<String> {
+        self.on_talked_to_actor(npc_base_id, "", npc_name)
+    }
+
+    /// Language-agnostic version of [`Self::on_talked_to_npc`] matching on `npc_edid` & `npc_base_id` first.
+    pub fn on_talked_to_actor(
+        &mut self,
+        npc_base_id: u32,
+        npc_edid: &str,
+        npc_name: &str,
+    ) -> Option<String> {
         self.talked_to_npcs.insert(npc_base_id);
-        let lower = npc_name.to_ascii_lowercase();
-        let is_doc = lower.contains("doc mitchell")
-            || lower.contains("docmitchell")
-            || lower.contains("米切尔")
-            || npc_base_id == 0x0010_4c0c;
-        let is_sunny = lower.contains("sunny smiles")
-            || lower.contains("sunnysmiles")
-            || lower.contains("桑妮")
-            || npc_base_id == 0x0010_4e85;
-        let is_ringo = lower.contains("ringo")
-            || lower.contains("林戈")
-            || npc_base_id == 0x0010_4c7c;
+        let is_doc = crate::identity::is_doc_mitchell(npc_edid, npc_base_id, npc_name);
+        let is_sunny = crate::identity::is_sunny_smiles(npc_edid, npc_base_id, npc_name);
+        let is_ringo = crate::identity::is_ringo(npc_edid, npc_base_id, npc_name);
 
         if is_doc {
             if !self.has_pipboy && self.doc_clinic_stage == DOC_CLINIC_STAGE_BEDSIDE {
@@ -2586,7 +2570,7 @@ impl RpgState {
                 );
                 return Some("Quest Started: Ghost Town Gunfight".to_string());
             }
-        } else if lower.contains("trudy") || lower.contains("easy pete") || lower.contains("victor") {
+        } else if crate::identity::is_goodsprings_hint_npc(npc_edid, npc_base_id, npc_name) {
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
                 if q.stage < 20 && !q.completed {
                     q.stage = 20;
@@ -2600,19 +2584,14 @@ impl RpgState {
 
     /// Update quest progression and authentic exterior location discovery when entering a new cell.
     pub fn on_entered_cell(&mut self, cell_name: &str) -> Option<String> {
-        let lower = cell_name.to_ascii_lowercase();
-        let is_source = lower.contains("goodsprings source")
-            || lower.contains("goodspringssource")
-            || lower.contains("-16,-5")
-            || lower.contains("(-16,-5)");
-        let is_goodsprings_ext = (lower.contains("goodsprings") || lower.contains("清泉镇"))
-            && !lower.contains("mitchell")
-            && !lower.contains("saloon")
-            && !lower.contains("store")
-            && !lower.contains("school")
-            && !lower.contains("shack")
-            && !lower.contains("gas station")
-            && !lower.contains("gasstation");
+        self.on_entered_scene(cell_name, cell_name)
+    }
+
+    /// Language-agnostic cell transition handler matching cell `EDID` (`scene.name`) first.
+    pub fn on_entered_scene(&mut self, cell_edid: &str, display_name: &str) -> Option<String> {
+        let is_source = crate::identity::is_goodsprings_source_cell(cell_edid, display_name);
+        let is_goodsprings_ext =
+            crate::identity::is_goodsprings_exterior_cell(cell_edid, display_name);
 
         if is_source {
             let discovered_src = self.discover_location("Goodsprings Source");
@@ -2664,10 +2643,19 @@ impl RpgState {
         None
     }
 
-    /// Update quest progression when defeating an enemy.
+    /// Update quest progression when defeating an enemy (legacy name-only wrapper).
     pub fn on_actor_killed(&mut self, actor_name: &str) -> Option<String> {
-        let lower = actor_name.to_ascii_lowercase();
-        if lower.contains("gecko") {
+        self.on_actor_killed_ex(0, "", actor_name)
+    }
+
+    /// Language-agnostic kill handler matching `actor_edid` & `actor_base_id` first.
+    pub fn on_actor_killed_ex(
+        &mut self,
+        actor_base_id: u32,
+        actor_edid: &str,
+        actor_name: &str,
+    ) -> Option<String> {
+        if crate::identity::is_gecko(actor_edid, actor_base_id, actor_name) {
             self.geckos_killed += 1;
             let mut completed_now = false;
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
@@ -2697,7 +2685,7 @@ impl RpgState {
                 let _ = self.award_xp(100);
                 return Some("Quest Completed: Back in the Saddle (+100 XP)".to_string());
             }
-        } else if lower.contains("ringo") {
+        } else if crate::identity::is_ringo(actor_edid, actor_base_id, actor_name) {
             self.ringo_killed = true;
             // Killing Ringo fails Ghost Town Gunfight & shifts Goodsprings/Powder Gangers REPU!
             let b_gs = self.apply_reputation_simple(
@@ -2733,11 +2721,7 @@ impl RpgState {
             return Some("Ringo killed! Goodsprings Infamy Gained!".to_string());
         } else if self.evil_raid_started
             && !self.evil_raid_victory
-            && (lower.contains("sunny")
-                || lower.contains("trudy")
-                || lower.contains("easy pete")
-                || lower.contains("settler")
-                || lower.contains("goodsprings"))
+            && crate::identity::is_goodsprings_defender(actor_edid, actor_base_id, actor_name)
         {
             self.goodsprings_defenders_killed += 1;
             if self.evil_raid_defenders_remaining() == 0 {
@@ -2779,8 +2763,8 @@ impl RpgState {
                         .to_string(),
                 );
             }
-        } else if lower.contains("joe cobb") || lower.contains("powder ganger") {
-            if lower.contains("joe cobb") {
+        } else if crate::identity::is_powder_ganger(actor_edid, actor_base_id, actor_name) {
+            if crate::identity::is_joe_cobb(actor_edid, actor_base_id, actor_name) {
                 self.joe_cobb_killed = true;
             } else {
                 self.powder_gangers_killed += 1;
@@ -3342,6 +3326,8 @@ pub struct DialogueSelectOutcome {
 #[derive(Clone, Debug)]
 pub struct DialogueSession {
     pub speaker_name: String,
+    /// Language-agnostic base record `EDID` resolved from `EsmIndex` (`npcs` / `creatures`).
+    pub speaker_edid: String,
     pub speaker_ref_id: u32,
     pub speaker_base_id: u32,
     pub speaker_race_id: Option<u32>,
@@ -3384,19 +3370,21 @@ impl DialogueSession {
         let mut greeting_quest_id = 0u32;
         let mut greeting_dial_id = 0u32;
         let mut greeting_linked = Vec::new();
-        let npc_edid_low = esm
+        let speaker_edid = esm
             .npcs
             .get(&speaker_base_id)
-            .map(|n| n.edid.to_ascii_lowercase())
+            .map(|n| n.edid.clone())
+            .or_else(|| esm.creatures.get(&speaker_base_id).map(|c| c.edid.clone()))
             .unwrap_or_default();
-        let is_doc_intro = (speaker_name.to_ascii_lowercase().contains("doc mitchell")
-            || npc_edid_low.contains("docmitchell"))
+        let is_doc_intro = crate::identity::is_doc_mitchell(&speaker_edid, speaker_base_id, speaker_name)
             && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC;
         let vcg01_id = esm.find_quest_by_edid("VCG01").map(|q| q.form_id);
+        let vms16_id = esm.find_quest_by_edid("VMS16").map(|q| q.form_id);
 
         if let Some(indices) = db.speaker_infos.get(&speaker_base_id) {
             // Rank GREETING infos: prefer condition-passing, non-combat/non-gunfight greetings with
-            // rich authentic text! During the clinic intro, prefer Doc Mitchell's real VCG01 greeting.
+            // rich authentic text! Uses quest FormID & INFO FormID (100% language-agnostic) alongside
+            // English keyword fallback so Chinese/localized ESMs select the exact same greeting.
             let mut best: Option<(i32, &DialogueInfo)> = None;
             for &idx in indices {
                 let info = &db.infos[idx];
@@ -3417,7 +3405,16 @@ impl DialogueSession {
                 }
                 // Prefer greetings with fewer complex unknown conditions (general/default greetings)
                 score -= (info.conditions.len() as i32) * 4;
-                // Avoid combat/endgame/test greetings when calmer default greetings exist
+                // Avoid mid-test/gunfight greetings by Quest/INFO FormID (works in every language!)
+                if vms16_id == Some(info.quest_id) && !rpg.gunfight_started && !rpg.gunfight_victory {
+                    score -= 40;
+                }
+                if matches!(
+                    info.form_id,
+                    0x0010_7222 | 0x0010_7223 | 0x0010_558f
+                ) {
+                    score -= 40;
+                }
                 let lower = cleaned_first.to_ascii_lowercase();
                 if lower.contains("gunfight")
                     || lower.contains("powder gang")
@@ -3432,14 +3429,16 @@ impl DialogueSession {
                     if vcg01_id == Some(info.quest_id) {
                         score += 60;
                     }
-                    if lower.contains("welcome back") {
+                    // Penalize post-clinic "Welcome back" (`0x00107220`) in every language
+                    if info.form_id == 0x0010_7220 || lower.contains("welcome back") {
                         score -= 70;
                     }
                 }
                 if !info.linked_topics.is_empty() {
                     score += 12;
                 }
-                if cleaned_first.len() >= 24 && cleaned_first.len() <= 240 {
+                let char_len = cleaned_first.chars().count();
+                if (12..=240).contains(&char_len) {
                     score += 10;
                 }
                 if best.map(|(bs, _)| score > bs).unwrap_or(true) {
@@ -3488,6 +3487,7 @@ impl DialogueSession {
 
         let mut session = Self {
             speaker_name: speaker_name.to_string(),
+            speaker_edid,
             speaker_ref_id: speaker_base_id,
             speaker_base_id,
             speaker_race_id,
@@ -3658,7 +3658,11 @@ impl DialogueSession {
             }
             GuidedDialogueAction::AcceptStarterKit => {
                 let granted_now = rpg.grant_doc_mitchell_starter_kit(esm);
-                let toast = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
+                let toast = rpg.on_talked_to_actor(
+                    self.speaker_base_id,
+                    &self.speaker_edid,
+                    &self.speaker_name,
+                );
                 let mut report = ScriptExecReport::default();
                 if granted_now {
                     report.messages.push(
@@ -3680,7 +3684,11 @@ impl DialogueSession {
             }
             GuidedDialogueAction::StartSunnyFollow => {
                 let (granted_rifle, quest_toast) = rpg.accept_sunny_tutorial(esm);
-                let _ = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
+                let _ = rpg.on_talked_to_actor(
+                    self.speaker_base_id,
+                    &self.speaker_edid,
+                    &self.speaker_name,
+                );
                 self.current_pages = vec![
                     "Alright, take this Varmint Rifle and stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
                         .to_string(),
@@ -4259,16 +4267,41 @@ impl DialogueSession {
         //   Closing bedside greeting triggers Doc Mitchell to briskly escort you to the Vigor Tester.
         // - Stage 1 (At Vigor Tester): offers [Check Vitals / Vigor Tester] if talking to Doc at the tester.
         // - Stage 2 (At Front Door): offers [Ready] Pip-Boy 3000 & starter gear handoff!
-        let npc_edid_low = esm
-            .npcs
-            .get(&self.speaker_base_id)
-            .map(|n| n.edid.to_ascii_lowercase())
-            .unwrap_or_default();
-        let spk_low = format!("{} {}", npc_edid_low, self.speaker_name).to_ascii_lowercase();
-        let is_doc_speaker = spk_low.contains("doc mitchell") || spk_low.contains("docmitchell");
-        let is_sunny_speaker = spk_low.contains("sunny smiles") || spk_low.contains("sunnysmiles");
-        let is_joe_cobb = spk_low.contains("joe cobb") || spk_low.contains("joecobb");
-        let is_easy_pete = spk_low.contains("easy pete") || spk_low.contains("easypete");
+        let is_doc_speaker = crate::identity::is_doc_mitchell(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_sunny_speaker = crate::identity::is_sunny_smiles(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_joe_cobb = crate::identity::is_joe_cobb(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_easy_pete = crate::identity::is_easy_pete(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_chet_speaker = crate::identity::is_chet(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_ringo_speaker = crate::identity::is_ringo(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
+        let is_trudy_speaker = crate::identity::is_trudy(
+            &self.speaker_edid,
+            self.speaker_base_id,
+            &self.speaker_name,
+        );
         if is_doc_speaker && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC && !rpg.has_pipboy {
             if rpg.doc_clinic_stage == DOC_CLINIC_STAGE_TO_TESTER && !rpg.char_created {
                 choices.push(DialogueChoice {
@@ -4348,7 +4381,7 @@ impl DialogueSession {
             }
         }
         if rpg.evil_route_started && !rpg.evil_raid_started && !rpg.evil_raid_victory {
-            if spk_low.contains("chet") && !rpg.shakedown_chet_done {
+            if is_chet_speaker && !rpg.shakedown_chet_done {
                 let sp = rpg.skill(Skill::Speech);
                 let ba = rpg.skill(Skill::Barter);
                 let (av, cur) = if sp >= ba {
@@ -4435,7 +4468,7 @@ impl DialogueSession {
             }
         }
 
-        if spk_low.contains("ringo") && !rpg.gunfight_victory && !rpg.evil_raid_started {
+        if is_ringo_speaker && !rpg.gunfight_victory && !rpg.evil_raid_started {
             if rpg.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
                 choices.insert(
                     0,
@@ -4508,7 +4541,7 @@ impl DialogueSession {
                     rpg.skill(Skill::Explosives),
                     "We need your dynamite to stop the Powder Gangers.",
                 );
-            } else if spk_low.contains("chet") && !rpg.recruited_chet {
+            } else if is_chet_speaker && !rpg.recruited_chet {
                 push_recruit(
                     &mut choices,
                     TownRecruitKind::Chet,
@@ -4524,7 +4557,7 @@ impl DialogueSession {
                     rpg.skill(Skill::Medicine),
                     "Can you spare medical supplies for the defense of Goodsprings?",
                 );
-            } else if spk_low.contains("trudy") && !rpg.recruited_trudy {
+            } else if is_trudy_speaker && !rpg.recruited_trudy {
                 push_recruit(
                     &mut choices,
                     TownRecruitKind::Trudy,
@@ -4537,8 +4570,32 @@ impl DialogueSession {
 
         // If this NPC is a merchant (`AIDT` barter services) and no choice triggers `ShowBarterMenu`,
         // surface a clean `[Barter]` topic so the player can always trade with merchants.
+        // Detect real barter choices via compiled `ShowBarterMenu` opcode (`0x1173`) or topic EDID
+        // first so localized Chinese/other ESM barter topics are recognized accurately!
         if self.speaker_is_merchant {
+            let show_barter_bytes = crate::script::FN_SHOW_BARTER_MENU.to_le_bytes();
             let has_barter = choices.iter().any(|c| {
+                if let Some(info_i) = c.info_idx {
+                    if let Some(info) = db.infos.get(info_i) {
+                        if info.result_scripts.iter().any(|sc| {
+                            sc.bytecode
+                                .windows(2)
+                                .any(|w| w == show_barter_bytes)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(topic) = db.topics.get(&c.dial_id) {
+                    if crate::identity::contains_ascii_ci(&topic.edid, "barter")
+                        || crate::identity::contains_ascii_ci(&topic.edid, "buy")
+                        || crate::identity::contains_ascii_ci(&topic.edid, "sell")
+                        || crate::identity::contains_ascii_ci(&topic.edid, "supplies")
+                        || crate::identity::contains_ascii_ci(&topic.edid, "store")
+                    {
+                        return true;
+                    }
+                }
                 let p = c.prompt.to_ascii_lowercase();
                 p.contains("for sale") || p.contains("barter") || p.contains("supplies")
             });
@@ -5152,7 +5209,7 @@ pub fn step_actors_ai_ex(
                 };
                 match target {
                     AiTarget::Player(_) => {
-                        let raw_dmg = if actor.name.to_ascii_lowercase().contains("joe cobb") {
+                        let raw_dmg = if crate::identity::is_joe_cobb(&actor.edid, actor.base_id, &actor.name) {
                             11.0
                         } else {
                             8.0
@@ -5392,7 +5449,7 @@ pub fn fire_hitscan_shot_ex(
         rpg.dead_actors.insert(actor.form_id);
         xp_awarded = 25;
         level_up_toast = rpg.award_xp(xp_awarded);
-        quest_toast = rpg.on_actor_killed(&actor.name);
+        quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
     }
 
     ShotOutcome::Actor(ShotHit {

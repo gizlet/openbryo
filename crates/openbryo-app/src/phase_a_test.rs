@@ -91,7 +91,7 @@ pub fn run_test_phase_a(
     let doc_idx = doc_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .position(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
     let doc_actor = &doc_scene.actors[doc_idx];
     let doc_rt = &doc_runtimes[doc_idx];

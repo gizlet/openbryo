@@ -1049,16 +1049,45 @@ pub fn eval_conditions(
 }
 
 /// Strip `{voice acting stage directions}` embedded in `FalloutNV.esm` `NAM1` subtitle strings.
+///
+/// Handles ASCII `{...}` and full-width `｛...｝` stage tags (including multi-tag headers like
+/// `{INTERCOM, NOASSASSIN}` and mid-sentence pronunciation cues like `{KAI-zar}` inside localized
+/// Chinese lines). Unmatched opening braces without a subsequent closing brace are preserved so
+/// malformed source strings never lose their trailing dialogue text.
 pub fn strip_dialogue_stage_tags(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
-    let mut depth = 0u32;
-    for ch in raw.chars() {
-        match ch {
-            '{' => depth = depth.saturating_add(1),
-            '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
-            _ => {}
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' || ch == '｛' {
+            let open = ch;
+            let close = if ch == '{' { '}' } else { '｝' };
+            let mut depth = 1u32;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == open {
+                    depth = depth.saturating_add(1);
+                } else if chars[j] == close {
+                    depth = depth.saturating_sub(1);
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                // Balanced tag span [i..j): skip it cleanly; avoid joining two Latin words into one
+                // and avoid leaving double ASCII spaces behind.
+                let prev_space = out.ends_with(' ');
+                let next_is_space = chars.get(j).copied() == Some(' ');
+                if prev_space && next_is_space {
+                    i = j + 1;
+                } else {
+                    i = j;
+                }
+                continue;
+            }
         }
+        out.push(ch);
+        i += 1;
     }
     out.trim().to_string()
 }
@@ -1400,6 +1429,12 @@ fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
 }
 
 impl EsmIndex {
+    /// Open and index a master `.esm` file from an explicit filesystem path (used by both default
+    /// `<data_dir>/FalloutNV.esm` loading and `--esm <FILE.esm>` overrides).
+    pub fn open_at_path<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open(path)
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
@@ -5729,7 +5764,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 b"NIFZ" => {
                     for part in sub_data.split(|&b| b == 0) {
                         if !part.is_empty() {
-                            model_parts.push(String::from_utf8_lossy(part).into_owned());
+                            model_parts.push(decode_esm_text(part));
                         }
                     }
                 }
@@ -7358,9 +7393,7 @@ fn parse_mods_subrecord(data: &[u8], out: &mut Vec<AltTexture>) {
         if cur + name_len + 8 > data.len() {
             break;
         }
-        let node_name = String::from_utf8_lossy(&data[cur..cur + name_len])
-            .trim_end_matches('\0')
-            .to_string();
+        let node_name = decode_esm_text(&data[cur..cur + name_len]);
         cur += name_len;
         let txst_id = u32_le(&data[cur..cur + 4]);
         let index_3d = i32_le(&data[cur + 4..cur + 8]);
@@ -10057,6 +10090,120 @@ mod tests {
         let rep2 = esm.merge_plugin_bytes("SecondPatch.esp", &esp2).unwrap();
         assert_eq!(rep2.plugin_slot, 2);
         assert_eq!(esm.npcs[&0x0200_0900].full_name, "二号插件角色");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_dialogue_stage_tags_handles_cjk_multi_tags_and_unmatched_braces() {
+        assert_eq!(
+            strip_dialogue_stage_tags("{INTERCOM}你好，信使。"),
+            "你好，信使。"
+        );
+        assert_eq!(
+            strip_dialogue_stage_tags("{INTERCOM, NOASSASSIN}别急，先检查一下身体。"),
+            "别急，先检查一下身体。"
+        );
+        assert_eq!(
+            strip_dialogue_stage_tags("{delighted}欢迎来到{mo-HA-vee}莫哈韦废土！"),
+            "欢迎来到莫哈韦废土！"
+        );
+        assert_eq!(
+            strip_dialogue_stage_tags("｛旁白｝保持冷静。"),
+            "保持冷静。"
+        );
+        assert_eq!(
+            strip_dialogue_stage_tags("Hello {whisper} world"),
+            "Hello world"
+        );
+        // Unmatched opening brace must NOT swallow the rest of the dialogue line!
+        assert_eq!(
+            strip_dialogue_stage_tags("{broken tag without close 剩下的台词"),
+            "{broken tag without close 剩下的台词"
+        );
+    }
+
+    #[test]
+    fn open_at_path_decodes_utf8_base_esm_strings_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_utf8_base_esm_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = |sig: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(6 + data.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let rec = |sig: &[u8; 4], form_id: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&form_id.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], gtype: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&gtype.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, &[]));
+        esm_bytes.extend_from_slice(&grup(
+            b"NPC_",
+            0,
+            &rec(
+                b"NPC_",
+                0x0010_4C0C,
+                &[
+                    sub(b"EDID", b"DocMitchell\0"),
+                    sub(b"FULL", "米切尔医生\0".as_bytes()),
+                ]
+                .concat(),
+            ),
+        ));
+        esm_bytes.extend_from_slice(&grup(
+            b"TERM",
+            0,
+            &rec(
+                b"TERM",
+                0x0006_4B87,
+                &[
+                    sub(b"EDID", b"DefaultUnlockTermDESK1Easy\0"),
+                    sub(b"FULL", "终端机\0".as_bytes()),
+                    sub(b"DESC", "系统状态正常\0".as_bytes()),
+                    sub(b"ITXT", "解除保险箱锁\0".as_bytes()),
+                    sub(b"RNAM", "权限已批准，正在解锁。\0".as_bytes()),
+                ]
+                .concat(),
+            ),
+        ));
+        let custom_esm = dir.join("custom_zh.esm");
+        std::fs::write(&custom_esm, &esm_bytes).unwrap();
+
+        let idx = EsmIndex::open_at_path(&custom_esm).unwrap();
+        assert_eq!(idx.npcs[&0x0010_4C0C].edid, "DocMitchell");
+        assert_eq!(idx.npcs[&0x0010_4C0C].full_name, "米切尔医生");
+        let term = &idx.terminals[&0x0006_4B87];
+        assert_eq!(term.full_name, "终端机");
+        assert_eq!(term.desc, "系统状态正常");
+        assert_eq!(term.items[0].label, "解除保险箱锁");
+        assert_eq!(term.items[0].result_text, "权限已批准，正在解锁。");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -75,6 +75,10 @@ use openbryo_world::gameplay::{
     ExplosionEffect, LockpickOutcome, LockpickSession, LockpickTargetKind, TerminalGuessOutcome,
     TerminalHackSession, VatsBodyPart, VatsSession, CRAFT_RECIPES, DYNAMITE_FUSE_SECS,
 };
+use openbryo_world::identity::{
+    door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
+    is_joe_cobb, is_ringo, is_stimpak_item, is_sunny_smiles, is_trudy, is_victor, utf8_preview,
+};
 use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
     PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
@@ -143,6 +147,7 @@ struct CliArgs {
     title_screen: bool,
     quick_start: bool,
     cheats: bool,
+    esm_override: Option<PathBuf>,
     plugins: Vec<PathBuf>,
     lang: UiLang,
     lang_explicit: bool,
@@ -192,6 +197,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut title_screen = false;
     let mut quick_start = false;
     let mut cheats = false;
+    let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
     let mut lang = UiLang::detect_auto();
     let mut lang_explicit = false;
@@ -286,6 +292,10 @@ fn parse_args() -> Result<CliArgs, String> {
             "--title-screen" => title_screen = true,
             "--quick-start" => quick_start = true,
             "--cheats" => cheats = true,
+            "--esm" => {
+                let v = args.next().ok_or("--esm requires a master .esm file path")?;
+                esm_override = Some(PathBuf::from(v));
+            }
             "--plugin" => {
                 let v = args.next().ok_or("--plugin requires a .esp/.esm path")?;
                 plugins.push(PathBuf::from(v));
@@ -365,6 +375,7 @@ fn parse_args() -> Result<CliArgs, String> {
         title_screen,
         quick_start,
         cheats,
+        esm_override,
         plugins,
         lang,
         lang_explicit,
@@ -436,6 +447,7 @@ fn print_usage() {
            --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
            --quick-start           Skip Main Title Screen and launch straight into --cell\n\
            --cheats                Enable optional F1 / L1+R1+Select / Pause Cheats & Trainer overlay\n\
+           --esm <FILE.esm>        Override master ESM path while reading BSAs/Sound/Music from --data\n\
            --plugin <FILE.esp>     Load a Bethesda .esp override plugin (repeatable; UTF-8 + GB18030)\n\
            --fly                   Start in Free-Fly noclip mode instead of Walk mode\n\
            --no-hud                Hide 2D bitmap HUD overlay\n\
@@ -472,12 +484,18 @@ fn print_usage() {
 }
 
 fn apply_esm_plugin_names_to_scene(scene: &mut Scene, esm: &EsmIndex) {
-    if esm.loaded_plugins.len() <= 1 {
-        return;
-    }
     if let Some(cell) = esm.find_interior_cell(&scene.name) {
         if !cell.full_name.trim().is_empty() {
             scene.display_name = cell.full_name.clone();
+        }
+    }
+    for door in &mut scene.doors {
+        if let Some(DoorCellTarget::Interior { edid }) = door.dest_target.as_ref() {
+            if let Some(cell) = esm.find_interior_cell(edid) {
+                if !cell.full_name.trim().is_empty() {
+                    door.dest_cell_name = cell.full_name.clone();
+                }
+            }
         }
     }
     for actor in &mut scene.actors {
@@ -2010,9 +2028,21 @@ fn build_pipboy_ui(
         let mut action_hint = String::new();
 
         if let Some(w) = esm.weapons.get(&fid) {
-            stats_short = format!("DMG {}", w.base_damage);
-            detail_lines.push(format!("TYPE:   {}", if w.is_melee() { "Melee" } else { "Firearm" }));
-            detail_lines.push(format!("DAMAGE: {}", w.base_damage));
+            stats_short = format!("{} {}", lang.pick("DMG", "伤害"), w.base_damage);
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                if w.is_melee() {
+                    lang.pick("Melee", "近战武器")
+                } else {
+                    lang.pick("Firearm", "枪械")
+                }
+            ));
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("DAMAGE:", "伤害:"),
+                w.base_damage
+            ));
             if !w.is_melee() {
                 let clip = *rpg.ammo_in_clip.get(&fid).unwrap_or(&0);
                 let ammo_name = esm
@@ -2025,44 +2055,96 @@ fn build_pipboy_ui(
                             a.full_name.as_str()
                         }
                     })
-                    .unwrap_or("Standard");
-                detail_lines.push(format!("CLIP:   {} / {} ({})", clip, w.clip_size, ammo_name));
+                    .unwrap_or(lang.pick("Standard", "标准"));
+                detail_lines.push(format!(
+                    "{} {} / {} ({})",
+                    lang.pick("CLIP:  ", "弹匣:"),
+                    clip,
+                    w.clip_size,
+                    ammo_name
+                ));
             }
-            detail_lines.push(format!("WEIGHT: {:.1}", wt));
-            detail_lines.push(format!("VALUE:  {} Caps", val));
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
             action_hint = if equipped {
-                "[Enter/A] Unequip".into()
+                lang.pick("[Enter/A] Unequip", "[Enter/A] 卸下").into()
             } else {
-                "[Enter/A] Equip".into()
+                lang.pick("[Enter/A] Equip", "[Enter/A] 装备").into()
             };
         } else if let Some(a) = esm.armors.get(&fid) {
             stats_short = format!("DT {:.0}", a.dt);
-            detail_lines.push("TYPE:   Apparel".into());
-            detail_lines.push(format!("DT:     {:.1}", a.dt));
-            detail_lines.push(format!("WEIGHT: {:.1}", wt));
-            detail_lines.push(format!("VALUE:  {} Caps", val));
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                lang.pick("Apparel", "服装护甲")
+            ));
+            detail_lines.push(format!("{} {:.1}", lang.pick("DT:    ", "护甲值(DT):"), a.dt));
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
             action_hint = if equipped {
-                "[Enter/A] Unequip".into()
+                lang.pick("[Enter/A] Unequip", "[Enter/A] 卸下").into()
             } else {
-                "[Enter/A] Equip".into()
+                lang.pick("[Enter/A] Equip", "[Enter/A] 装备").into()
             };
         } else if let Some(a) = esm.alchs.get(&fid) {
             let heal = if a.heal_hp > 0.0 { a.heal_hp } else { 15.0 };
             stats_short = format!("+{:.0} HP", heal);
-            detail_lines.push("TYPE:   Aid".into());
-            detail_lines.push(format!("EFFECT: +{:.0} HP", heal));
-            detail_lines.push(format!("WEIGHT: {:.1}", wt));
-            detail_lines.push(format!("VALUE:  {} Caps", val));
-            action_hint = "[Enter/A] Consume".into();
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                lang.pick("Aid", "药品补给")
+            ));
+            detail_lines.push(format!(
+                "{} +{:.0} {}",
+                lang.pick("EFFECT:", "效果:"),
+                heal,
+                lang.pick("HP", "生命")
+            ));
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
+            action_hint = lang.pick("[Enter/A] Consume", "[Enter/A] 使用").into();
         } else if let Some(a) = esm.ammos.get(&fid) {
             stats_short = a.short_name.clone();
-            detail_lines.push("TYPE:   Ammunition".into());
-            detail_lines.push(format!("QTY:    {}", count));
-            detail_lines.push(format!("VALUE:  {} Caps", val));
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                lang.pick("Ammunition", "弹药")
+            ));
+            detail_lines.push(format!("{} {}", lang.pick("QTY:   ", "数量:"), count));
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
         } else {
-            detail_lines.push("TYPE:   Misc".into());
-            detail_lines.push(format!("WEIGHT: {:.1}", wt));
-            detail_lines.push(format!("VALUE:  {} Caps", val));
+            detail_lines.push(format!(
+                "{} {}",
+                lang.pick("TYPE:  ", "类型:"),
+                lang.pick("Misc", "杂项")
+            ));
+            detail_lines.push(format!("{} {:.1}", lang.pick("WEIGHT:", "重量:"), wt));
+            detail_lines.push(format!(
+                "{} {} {}",
+                lang.pick("VALUE: ", "价值:"),
+                val,
+                lang.pick("Caps", "瓶盖")
+            ));
         }
 
         items.push(PipBoyItemRow {
@@ -2231,16 +2313,22 @@ fn localized_quest_display(
     if !lang.is_zh() {
         return (en_title.to_string(), en_obj.to_string());
     }
-    let zh_title = match edid.to_ascii_uppercase().as_str() {
-        "VCG01" => "当头一棒 (Ain't That a Kick in the Head)".to_string(),
-        "VCG02" => "重返正轨 (Back in the Saddle)".to_string(),
-        "VCG03" => "路边篝火 (By a Campfire on the Trail)".to_string(),
-        "VMS16" => "鬼镇枪战 (Ghost Town Gunfight)".to_string(),
-        "VMQ01" => "他们往那边去了 (They Went That-a-Way)".to_string(),
-        _ => en_title.to_string(),
+    let zh_title = if has_non_ascii(en_title) {
+        en_title.to_string()
+    } else {
+        match edid.to_ascii_uppercase().as_str() {
+            "VCG01" => "当头一棒 (Ain't That a Kick in the Head)".to_string(),
+            "VCG02" => "重返正轨 (Back in the Saddle)".to_string(),
+            "VCG03" => "路边篝火 (By a Campfire on the Trail)".to_string(),
+            "VMS16" => "鬼镇枪战 (Ghost Town Gunfight)".to_string(),
+            "VMQ01" => "他们往那边去了 (They Went That-a-Way)".to_string(),
+            _ => en_title.to_string(),
+        }
     };
     let low = en_obj.to_ascii_lowercase();
-    let zh_obj = if low.contains("talk to doc mitchell") {
+    let zh_obj = if has_non_ascii(en_obj) {
+        en_obj.to_string()
+    } else if low.contains("talk to doc mitchell") {
         "与米切尔医生交谈，完成身体检查并取回随身装备。".to_string()
     } else if low.contains("leave doc mitchell") {
         "从诊所正门离开，踏入古德斯普林斯镇。".to_string()
@@ -2334,6 +2422,31 @@ fn format_choice_prompt_for_lang(
     choice: &openbryo_world::rpg::DialogueChoice,
     lang: UiLang,
 ) -> String {
+    if lang.is_zh() {
+        if choice.is_goodbye {
+            if choice.prompt.starts_with("Let's take a look around") {
+                return "我先四处看看。[告别]".to_string();
+            }
+            if choice.prompt == "[Goodbye]" {
+                return "[告别]".to_string();
+            }
+        }
+        if choice.is_barter_shortcut && !has_non_ascii(&choice.prompt) {
+            return "[交易] 让我看看你这儿有什么卖的。".to_string();
+        }
+        use openbryo_world::rpg::GuidedDialogueAction as GDA;
+        match choice.guided_action {
+            GDA::TuneSpecial => return "[检查体征 / S.P.E.C.I.A.L.] 使用活力测试机".to_string(),
+            GDA::AcceptStarterKit => return "[准备出发] 拿上哔哔小子 3000 与随身装备，前往镇上。".to_string(),
+            GDA::StartSunnyFollow => return "[重返正轨] 教我打瓶子和狩猎巨蜥吧。".to_string(),
+            GDA::AcceptGhostTownGunfight => return "[鬼镇枪战] 我帮你一起守卫小镇，对抗乔·科布。".to_string(),
+            GDA::StartGhostTownGunfight => return "[鬼镇枪战] 我们准备好了！去主街迎战乔·科布。".to_string(),
+            GDA::AcceptRunGoodspringsRun => return "[攻占小镇] 算我一个——一起拿下这座镇子。".to_string(),
+            GDA::StartEvilRaid => return "[攻占小镇] 林戈已经解决，动手吧！".to_string(),
+            GDA::ShakedownChetThreat => return "[威胁] 交出皮甲和弹药给乔·科布，否则烧了你的店。".to_string(),
+            _ => {}
+        }
+    }
     if let Some(sc) = choice.skill_check {
         let sk_lbl = lang.actor_value_label(sc.av_index);
         let tag = if sc.passed {
@@ -2452,7 +2565,30 @@ fn build_hud_state(
         LookHit::Door(i) => {
             let d = &scene.doors[i];
             let unlocked = rpg.unlocked_refs.contains(&d.form_id);
-            (CrosshairTarget::Door, Some(d.prompt_text_with_lock(unlocked)))
+            let txt = if lang.is_zh() {
+                if !unlocked {
+                    if let Some(lock) = d.lock {
+                        if lock.is_locked() {
+                            format!("[A/E] 撬锁 {} [{}]", d.name, lock.difficulty_label())
+                        } else if d.dest_cell_name.is_empty() {
+                            format!("[A/E] 打开 {}", d.name)
+                        } else {
+                            format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
+                        }
+                    } else if d.dest_cell_name.is_empty() {
+                        format!("[A/E] 打开 {}", d.name)
+                    } else {
+                        format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
+                    }
+                } else if d.dest_cell_name.is_empty() {
+                    format!("[A/E] 打开 {}", d.name)
+                } else {
+                    format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
+                }
+            } else {
+                d.prompt_text_with_lock(unlocked)
+            };
+            (CrosshairTarget::Door, Some(txt))
         }
         LookHit::WorldItem(i) => {
             let item = &scene.world_items[i];
@@ -2486,10 +2622,20 @@ fn build_hud_state(
                     Some(format!("[A/E] {} {}", lang.pick("Steal", "偷窃"), c.name)),
                 )
             } else {
-                (
-                    CrosshairTarget::Container,
-                    Some(c.prompt_text_with_lock(unlocked)),
-                )
+                let txt = if lang.is_zh() {
+                    if is_locked {
+                        if let Some(lock) = c.lock {
+                            format!("[A/E] 撬锁 {} [{}]", c.name, lock.difficulty_label())
+                        } else {
+                            format!("[A/E] 搜索 {}", c.name)
+                        }
+                    } else {
+                        format!("[A/E] 搜索 {}", c.name)
+                    }
+                } else {
+                    c.prompt_text_with_lock(unlocked)
+                };
+                (CrosshairTarget::Container, Some(txt))
             }
         }
         LookHit::Activator(i) => {
@@ -2952,7 +3098,7 @@ fn run_test_walk_door(
     let doc_actor = doc_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .find(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell actor missing in GSDocMitchellHouse")?;
     if doc_actor.triangle_count == 0 {
         return Err("Doc Mitchell loaded with 0 triangles".into());
@@ -3027,7 +3173,7 @@ fn run_test_walk_door(
     let saloon_door = gs_scene
         .doors
         .iter()
-        .find(|d| d.dest_cell_name.to_ascii_lowercase().contains("prospector saloon"))
+        .find(|d| door_targets_saloon(d))
         .ok_or("Prospector Saloon XTEL door not found in Goodsprings")?
         .clone();
     let saloon_scene = load_door_destination_any(
@@ -3042,7 +3188,7 @@ fn run_test_walk_door(
     if !saloon_scene
         .actors
         .iter()
-        .any(|a| a.name.to_ascii_lowercase().contains("sunny smiles"))
+        .any(|a| is_sunny_smiles(&a.edid, a.base_id, &a.name))
     {
         return Err("Sunny Smiles missing in Prospector Saloon".into());
     }
@@ -3085,7 +3231,7 @@ fn run_test_rpg(
     let doc_actor = doc_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .find(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
 
     // Verify authentic FalloutNV.esm dialogue for Doc Mitchell
@@ -3120,14 +3266,14 @@ fn run_test_rpg(
         return Err("Selecting Doc Mitchell topic 0 failed to yield response text".into());
     }
     let topic_reply = dlg.current_text().to_string();
-    let _ = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
+    let _ = rpg.on_talked_to_actor(doc_actor.base_id, &doc_actor.edid, &doc_actor.name);
     println!(
         "[PASS] Doc Mitchell dialogue ({:.1} ms lazy DIAL load): {} topics | greeting={:?} | topic[0]={:?} -> {:?}",
         dlg_ms,
         real_topics.len(),
-        &greeting[..greeting.len().min(60)],
+        utf8_preview(&greeting, 40),
         real_topics[0],
-        &topic_reply[..topic_reply.len().min(60)]
+        utf8_preview(&topic_reply, 40)
     );
 
     // 2. Verify loose world items & containers in Doc Mitchell's House
@@ -3140,7 +3286,7 @@ fn run_test_rpg(
     let stim_world = doc_scene
         .world_items
         .iter()
-        .find(|i| i.name.to_ascii_lowercase().contains("stimpak"))
+        .find(|i| is_stimpak_item(esm, i.base_id, &i.name))
         .unwrap_or(&doc_scene.world_items[0]);
     let count_before = rpg.item_count(stim_world.base_id);
     rpg.add_item(esm, stim_world.base_id, 1);
@@ -3359,7 +3505,7 @@ fn run_test_rpg(
     let gecko_idx = src_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("gecko") && a.hostile_by_default)
+        .position(|a| is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default)
         .ok_or("no hostile Gecko found around GoodspringsSource (-16,-5) radius=1")?;
     let gecko = &src_scene.actors[gecko_idx];
     let mut runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
@@ -4035,7 +4181,33 @@ fn main() {
         }
     };
 
-    let (mut esm, mut source_label) = if let Some(pack) = packed.as_ref() {
+    let (mut esm, mut source_label) = if let Some(esm_ov) = args.esm_override.as_ref() {
+        let resolved = if esm_ov.is_file() {
+            esm_ov.clone()
+        } else {
+            let rel = args.data_dir.join(esm_ov);
+            if rel.is_file() {
+                rel
+            } else {
+                esm_ov.clone()
+            }
+        };
+        let esm = match EsmIndex::open_at_path(&resolved) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("error indexing --esm override {}: {e}", resolved.display());
+                process::exit(1);
+            }
+        };
+        let label = format!(
+            "ESM override {}",
+            resolved
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("esm")
+        );
+        (esm, label)
+    } else if let Some(pack) = packed.as_ref() {
         let esm = match pack.load_esm_index() {
             Ok(e) => e,
             Err(e) => {
@@ -4075,7 +4247,7 @@ fn main() {
                 process::exit(1);
             });
 
-        let esm = match EsmIndex::open(&esm_path) {
+        let esm = match EsmIndex::open_at_path(&esm_path) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("error indexing ESM {}: {e}", esm_path.display());
@@ -4641,10 +4813,10 @@ fn main() {
                     },
                 )
             } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") && args.walk_mode {
-                let doc_idx = scene.actors.iter().position(|a| {
-                    a.name.to_ascii_lowercase().contains("doc mitchell")
-                        || a.edid.to_ascii_lowercase().contains("docmitchell")
-                });
+                let doc_idx = scene
+                    .actors
+                    .iter()
+                    .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name));
                 doc_idx
                     .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
                     .unwrap_or_else(|| {
@@ -4679,10 +4851,10 @@ fn main() {
                 p
             }
         } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
-            let doc_idx = scene.actors.iter().position(|a| {
-                a.name.to_ascii_lowercase().contains("doc mitchell")
-                    || a.edid.to_ascii_lowercase().contains("docmitchell")
-            });
+            let doc_idx = scene
+                .actors
+                .iter()
+                .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name));
             doc_idx
                 .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
                 .unwrap_or_else(|| {
@@ -5046,9 +5218,7 @@ fn main() {
                     .iter()
                     .enumerate()
                     .find(|(i, a)| {
-                        runtimes[*i].is_alive_active()
-                            && (a.name.to_ascii_lowercase().contains("victor")
-                                || a.edid.to_ascii_lowercase().contains("victor"))
+                        runtimes[*i].is_alive_active() && is_victor(&a.edid, a.base_id, &a.name)
                     })
                     .or_else(|| {
                         scene
@@ -5153,18 +5323,17 @@ fn main() {
                         })
                     })
                     .or_else(|| {
-                        scene.actors.iter().position(|a| {
-                            a.name.to_ascii_lowercase().contains("doc mitchell")
-                                || a.edid.to_ascii_lowercase().contains("docmitchell")
-                        })
+                        scene
+                            .actors
+                            .iter()
+                            .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name))
                     })
                     .or_else(|| if scene.actors.is_empty() { None } else { Some(0) });
                 if let Some(aidx) = target_idx {
                     let a = &scene.actors[aidx];
-                    let is_doc = a.name.to_ascii_lowercase().contains("doc mitchell")
-                        || a.edid.to_ascii_lowercase().contains("docmitchell");
-                    let is_ringo = a.name.to_ascii_lowercase().contains("ringo");
-                    if is_ringo && rpg.guided_stage < GUIDED_STAGE_MEET_RINGO {
+                    let is_doc = is_doc_mitchell(&a.edid, a.base_id, &a.name);
+                    let is_ringo_spk = is_ringo(&a.edid, a.base_id, &a.name);
+                    if is_ringo_spk && rpg.guided_stage < GUIDED_STAGE_MEET_RINGO {
                         rpg.guided_stage = GUIDED_STAGE_MEET_RINGO;
                     }
                     if is_closeup {
@@ -5204,7 +5373,10 @@ fn main() {
                         while sess.has_more_pages() {
                             sess.advance_page();
                         }
-                        if is_doc && !sess.choices.iter().any(|c| c.skill_check.is_some()) {
+                        if is_doc
+                            && !sess.choices.iter().any(|c| c.skill_check.is_some())
+                            && !(lang.is_zh() && has_non_ascii(sess.current_text()))
+                        {
                             let med_val = rpg.skill(Skill::Medicine);
                             let sp_val = rpg.skill(Skill::Speech);
                             sess.choices.insert(
@@ -5749,10 +5921,14 @@ fn main() {
                 status: String::new(),
             }),
             Some("death") => AppOverlay::Death(DeathOverlayState::open(&save_dir, &scene.display_name)),
-            Some("pipboy-items") => AppOverlay::PipBoy(PipBoyState {
-                tab: PipBoyTab::Items,
-                ..Default::default()
-            }),
+            Some("pipboy-items") => {
+                rpg.grant_doc_mitchell_starter_kit(&esm);
+                shot_hide_telemetry = true;
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Items,
+                    ..Default::default()
+                })
+            }
             Some("pipboy-stats") => AppOverlay::PipBoy(PipBoyState {
                 tab: PipBoyTab::Stats,
                 ..Default::default()
@@ -5876,7 +6052,7 @@ fn main() {
                     AppOverlay::None
                 }
             }
-            Some("saloon-cobb-trudy") => {
+            Some("saloon-cobb-trudy") | Some("saloon-scene") => {
                 // Iconic Prospector Saloon Joe Cobb vs. Trudy multi-NPC `SayTo` confrontation
                 // triggered live by stepping through the real `XPRM` `GSJoeCobbTriggerRef`!
                 rpg = RpgState::new_game(&esm);
@@ -5933,11 +6109,11 @@ fn main() {
                 let cobb_idx = scene
                     .actors
                     .iter()
-                    .position(|a| a.name.to_ascii_lowercase().contains("joe cobb"));
+                    .position(|a| is_joe_cobb(&a.edid, a.base_id, &a.name));
                 let trudy_idx = scene
                     .actors
                     .iter()
-                    .position(|a| a.name.to_ascii_lowercase().contains("trudy"));
+                    .position(|a| is_trudy(&a.edid, a.base_id, &a.name));
                 if let (Some(ci), Some(ti)) = (cobb_idx, trudy_idx) {
                     let cpos = runtimes[ci].pos;
                     let tpos = runtimes[ti].pos;
@@ -6076,7 +6252,7 @@ fn main() {
                 let cobb_idx = scene
                     .actors
                     .iter()
-                    .position(|a| a.name.to_ascii_lowercase().contains("joe cobb"))
+                    .position(|a| is_joe_cobb(&a.edid, a.base_id, &a.name))
                     .unwrap_or(0);
                 if cobb_idx < scene.actors.len() {
                     let actor = &scene.actors[cobb_idx];
@@ -6229,11 +6405,7 @@ fn main() {
                     .enumerate()
                     .find(|(_, it)| {
                         is_item_stealing(it, scene, runtimes)
-                            && (it.name.to_ascii_lowercase().contains("pistol")
-                                || it.name.to_ascii_lowercase().contains("rifle")
-                                || it.name.to_ascii_lowercase().contains("sunset")
-                                || it.name.to_ascii_lowercase().contains("nuka")
-                                || it.name.to_ascii_lowercase().contains("stimpak"))
+                            && is_iconic_stealable_item(&esm, it.base_id, &it.name)
                     })
                     .or_else(|| {
                         scene
@@ -7634,10 +7806,7 @@ fn main() {
                     .actors
                     .iter()
                     .enumerate()
-                    .find(|(_, a)| {
-                        a.name.to_ascii_lowercase().contains("doc mitchell")
-                            || a.edid.to_ascii_lowercase().contains("docmitchell")
-                    })
+                    .find(|(_, a)| is_doc_mitchell(&a.edid, a.base_id, &a.name))
                 {
                     let sess = DialogueSession::start(
                         &esm,
@@ -7901,7 +8070,7 @@ fn main() {
         let mut pending_quick_load = quick_load_pressed;
         let mut pending_fast_travel: Option<(String, String, String)> = None;
         let mut close_overlay = false;
-        let mut finished_dialogue_speaker: Option<(u32, String)> = None;
+        let mut finished_dialogue_speaker: Option<(u32, String, String)> = None;
         let mut next_overlay_override: Option<AppOverlay> = None;
         let mut pending_unlock_door: Option<usize> = None;
         match &mut overlay {
@@ -7947,8 +8116,11 @@ fn main() {
                 }
                 if nav_back {
                     audio.stop_voice();
-                    finished_dialogue_speaker =
-                        Some((sess.speaker_base_id, sess.speaker_name.clone()));
+                    finished_dialogue_speaker = Some((
+                        sess.speaker_base_id,
+                        sess.speaker_edid.clone(),
+                        sess.speaker_name.clone(),
+                    ));
                     close_overlay = true;
                 } else if nav_up && !sess.choices.is_empty() {
                     sess.selected = if sess.selected == 0 {
@@ -8041,8 +8213,11 @@ fn main() {
                         });
                     } else if outcome.closed {
                         audio.stop_voice();
-                        finished_dialogue_speaker =
-                            Some((sess.speaker_base_id, sess.speaker_name.clone()));
+                        finished_dialogue_speaker = Some((
+                            sess.speaker_base_id,
+                            sess.speaker_edid.clone(),
+                            sess.speaker_name.clone(),
+                        ));
                         close_overlay = true;
                     } else {
                         // Play the voice line for the newly advanced page or topic response!
@@ -9898,10 +10073,10 @@ fn main() {
                 }
             }
             overlay = AppOverlay::None;
-            if let Some((base_id, spk_name)) = finished_dialogue_speaker {
+            if let Some((base_id, spk_edid, spk_name)) = finished_dialogue_speaker {
                 let prev_lvl = rpg.level;
                 let prev_stage = rpg.guided_stage;
-                if let Some(qt) = rpg.on_talked_to_npc(base_id, &spk_name) {
+                if let Some(qt) = rpg.on_talked_to_actor(base_id, &spk_edid, &spk_name) {
                     toast_msg = Some((qt, now + 3.4));
                 }
                 radiant.sync_doc_clinic_with_rpg(&rpg, scene);
@@ -10300,7 +10475,7 @@ fn main() {
                             now + sp.duration_secs as f64,
                         ));
                     }
-                    if let Some(qt) = rpg.on_entered_cell(&scene.display_name) {
+                    if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
                         toast_msg = Some((qt, now + 3.0));
                     } else {
                         toast_msg = Some((
@@ -11001,7 +11176,7 @@ fn main() {
                                         }
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         let had_gs = rpg.discovered_locations.contains("Goodsprings");
-                                        if let Some(qt) = rpg.on_entered_cell(&scene.display_name) {
+                                        if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
                                             toast_msg = Some((qt, now + 3.0));
                                         } else {
                                             toast_msg = Some((
@@ -11765,7 +11940,12 @@ fn main() {
                         reputation_banner = Some((rb, now + 4.8));
                     }
                 }
-                if let Some(qt) = rpg.on_actor_killed(&name) {
+                let (killed_base_id, killed_edid) = scene
+                    .actors
+                    .get(ai_idx)
+                    .map(|a| (a.base_id, a.edid.as_str()))
+                    .unwrap_or((0, ""));
+                if let Some(qt) = rpg.on_actor_killed_ex(killed_base_id, killed_edid, &name) {
                     if let Some(sfx) = quest_done_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.88);
                     }

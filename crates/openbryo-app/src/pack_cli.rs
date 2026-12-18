@@ -14,16 +14,30 @@ pub fn run_pack_subcommand(args: &[String]) {
         }
     };
 
-    println!(
-        "Packing {} -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
-        cfg.input.display(),
-        cfg.output.display(),
-        cfg.mode.as_str(),
-        cfg.max_tex,
-        cfg.lod_ratio,
-        cfg.radius,
-        cfg.cells.len(),
-    );
+    if let Some(esm_ov) = &cfg.esm_override {
+        println!(
+            "Packing {} (ESM override: {}) -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
+            cfg.input.display(),
+            esm_ov.display(),
+            cfg.output.display(),
+            cfg.mode.as_str(),
+            cfg.max_tex,
+            cfg.lod_ratio,
+            cfg.radius,
+            cfg.cells.len(),
+        );
+    } else {
+        println!(
+            "Packing {} -> {} (mode={}, max_tex={}, lod_ratio={:.2}, radius={}, cells={})...",
+            cfg.input.display(),
+            cfg.output.display(),
+            cfg.mode.as_str(),
+            cfg.max_tex,
+            cfg.lod_ratio,
+            cfg.radius,
+            cfg.cells.len(),
+        );
+    }
 
     let report = match run_pack(&cfg) {
         Ok(r) => r,
@@ -158,6 +172,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut mode = PackMode::Hybrid;
     let mut include_bsa = false;
     let mut intro_video: Option<PathBuf> = None;
+    let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
 
     let mut i = 0usize;
@@ -222,6 +237,11 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 let v = args.get(i).ok_or("--intro-video requires a video file path")?;
                 intro_video = Some(PathBuf::from(v));
             }
+            "--esm" => {
+                i += 1;
+                let v = args.get(i).ok_or("--esm requires a master .esm file path")?;
+                esm_override = Some(PathBuf::from(v));
+            }
             "--plugin" => {
                 i += 1;
                 let v = args.get(i).ok_or("--plugin requires a .esp/.esm plugin path")?;
@@ -245,6 +265,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         mode,
         include_bsa,
         intro_video,
+        esm_override,
         plugins,
     })
 }
@@ -279,10 +300,12 @@ fn pct_change(before: usize, after: usize) -> f64 {
 }
 
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+        let keep = max_len.saturating_sub(3);
+        let head: String = s.chars().take(keep).collect();
+        format!("{head}...")
     }
 }
 
@@ -304,6 +327,7 @@ fn print_pack_usage() {
            --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
            --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\
            --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
+           --esm <FILE.esm>       Override master ESM path while reading BSAs/Sound/Music from --input\n\
            --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"
     );
 }
