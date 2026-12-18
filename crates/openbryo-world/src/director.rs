@@ -3286,6 +3286,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: Some(0x0099_0001),
+                combat_style_id: None,
             },
         );
         let esm = EsmIndex::from_parts(
@@ -3693,7 +3694,11 @@ mod tests {
                     form_id: mid,
                     edid: format!("Mgef_{st}"),
                     full_name: format!("Mgef {st}"),
+                    flags: 0,
+                    base_cost: 0.0,
+                    associated_item: sc_id,
                     archetype: 1,
+                    actor_value: -1,
                     script_id: Some(sc_id),
                 },
             );

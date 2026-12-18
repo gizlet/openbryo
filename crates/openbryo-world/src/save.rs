@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
+use crate::layer3::{ActiveEffect, ActorStatModifiers, GmstRules, PerkModifiers};
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 5;
+pub const SAVE_FORMAT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -102,6 +103,13 @@ pub struct SaveData {
     pub player_teammates: Vec<u32>,
     pub pc_can_use_power_armor: bool,
     pub world_actors: Vec<ActorWorldPlacement>,
+    /// Route A Phase 3 (`SaveData` v6): Radiation, ActiveEffects, real ESM PERKs, 6-limb conditions, item conditions & weather override.
+    pub rads: f32,
+    pub active_effects: Vec<ActiveEffect>,
+    pub esm_perks: Vec<(u32, u8)>,
+    pub limb_conditions: [f32; 6],
+    pub item_conditions: Vec<(u32, f32)>,
+    pub forced_weather_id: Option<u32>,
 }
 
 impl SaveData {
@@ -219,6 +227,22 @@ impl SaveData {
             rpg.world_actors.placements.values().cloned().collect();
         world_actors.sort_unstable_by_key(|p| p.actor_ref_id);
 
+        let mut esm_perks: Vec<(u32, u8)> = rpg
+            .esm_perks
+            .iter()
+            .filter(|&(_, &r)| r > 0)
+            .map(|(&id, &r)| (id, r))
+            .collect();
+        esm_perks.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut item_conditions: Vec<(u32, f32)> = rpg
+            .inventory
+            .iter()
+            .filter(|i| (i.condition - 100.0).abs() > 0.05)
+            .map(|i| (i.form_id, i.condition))
+            .collect();
+        item_conditions.sort_unstable_by_key(|(id, _)| *id);
+
         let quest_title = rpg
             .quests
             .first()
@@ -325,6 +349,12 @@ impl SaveData {
             player_teammates,
             pc_can_use_power_armor: rpg.pc_can_use_power_armor,
             world_actors,
+            rads: rpg.rads,
+            active_effects: rpg.active_effects.clone(),
+            esm_perks,
+            limb_conditions: rpg.limb_conditions,
+            item_conditions,
+            forced_weather_id: rpg.forced_weather_id,
         }
     }
 
@@ -354,7 +384,7 @@ impl SaveData {
             container_contents.insert(
                 *cid,
                 list.iter()
-                    .map(|&(form_id, count)| InventoryItem { form_id, count })
+                    .map(|&(form_id, count)| InventoryItem::new(form_id, count))
                     .collect(),
             );
         }
@@ -363,7 +393,7 @@ impl SaveData {
             actor_loot.insert(
                 *aid,
                 list.iter()
-                    .map(|&(form_id, count)| InventoryItem { form_id, count })
+                    .map(|&(form_id, count)| InventoryItem::new(form_id, count))
                     .collect(),
             );
         }
@@ -390,7 +420,15 @@ impl SaveData {
             }
         }
 
-        RpgState {
+        let cond_map: HashMap<u32, f32> = self.item_conditions.iter().copied().collect();
+        let esm_perks_map: HashMap<u32, u8> = self
+            .esm_perks
+            .iter()
+            .filter(|&&(_, r)| r > 0)
+            .copied()
+            .collect();
+
+        let mut state = RpgState {
             hp: self.hp.clamp(1.0, self.max_hp.max(1.0)),
             max_hp: self.max_hp.max(10.0),
             ap: self.ap.clamp(0.0, self.max_ap.max(1.0)),
@@ -423,7 +461,11 @@ impl SaveData {
             inventory: self
                 .inventory
                 .iter()
-                .map(|&(form_id, count)| InventoryItem { form_id, count })
+                .map(|&(form_id, count)| InventoryItem {
+                    form_id,
+                    count,
+                    condition: cond_map.get(&form_id).copied().unwrap_or(100.0).clamp(0.0, 100.0),
+                })
                 .collect(),
             equipped_weapon: self.equipped_weapon,
             weapon_holstered: self.weapon_holstered,
@@ -510,7 +552,26 @@ impl SaveData {
                 }
                 reg
             },
-        }
+            gmst: if esm.gmsts.is_empty() {
+                GmstRules::legacy_default()
+            } else {
+                GmstRules::from_esm(esm)
+            },
+            rads: self.rads.clamp(0.0, 1000.0),
+            active_effects: self.active_effects.clone(),
+            esm_perks: esm_perks_map,
+            limb_conditions: self.limb_conditions,
+            forced_weather_id: self.forced_weather_id,
+            cached_stat_mods: ActorStatModifiers::default(),
+            cached_perk_mods: PerkModifiers::default(),
+            head_cripple_blur_timer: 0.0,
+        };
+        let saved_hp = state.hp;
+        let saved_ap = state.ap;
+        state.refresh_modifiers(esm);
+        state.hp = saved_hp.clamp(1.0, state.max_hp.max(1.0));
+        state.ap = saved_ap.clamp(0.0, state.max_ap.max(1.0));
+        state
     }
 
     pub fn to_json(&self) -> String {
@@ -801,6 +862,64 @@ impl SaveData {
             );
         }
         if !self.world_actors.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n");
+        let fw_json = match self.forced_weather_id {
+            Some(wid) => wid.to_string(),
+            None => "null".to_string(),
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "  \"rads\": {:.3},\n  \"forced_weather_id\": {},\n  \"limb_conditions\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}, {:.2}],\n",
+                self.rads,
+                fw_json,
+                self.limb_conditions[0],
+                self.limb_conditions[1],
+                self.limb_conditions[2],
+                self.limb_conditions[3],
+                self.limb_conditions[4],
+                self.limb_conditions[5],
+            ),
+        );
+        out.push_str("  \"esm_perks\": [");
+        for (i, &(pid, rank)) in self.esm_perks.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{pid}, {rank}]"));
+        }
+        out.push_str("],\n  \"item_conditions\": [");
+        for (i, &(fid, cond)) in self.item_conditions.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{fid}, {cond:.2}]"));
+        }
+        out.push_str("],\n  \"active_effects\": [");
+        for (i, ae) in self.active_effects.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "\n    [{}, {}, {}, {}, {}, {:.3}, {:.3}, {:.3}, {}, {}]",
+                    ae.source_form_id,
+                    json_str(&ae.source_name),
+                    ae.mgef_id,
+                    json_str(&ae.effect_name),
+                    ae.actor_value,
+                    ae.magnitude,
+                    ae.remaining_secs,
+                    ae.duration_secs,
+                    ae.is_restore_over_time,
+                    ae.is_detrimental,
+                ),
+            );
+        }
+        if !self.active_effects.is_empty() {
             out.push_str("\n  ");
         }
         out.push_str("]\n}\n");
@@ -1200,6 +1319,73 @@ impl SaveData {
                                     is_following_player: row[10].as_bool().unwrap_or(false),
                                     is_dead: row[11].as_bool().unwrap_or(false),
                                     hp: row[12].as_f64().unwrap_or(100.0) as f32,
+                                });
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            rads: get_f32("rads", 0.0).clamp(0.0, 1000.0),
+            forced_weather_id: get_opt_u32("forced_weather_id"),
+            limb_conditions: match map.get("limb_conditions") {
+                Some(JsonVal::Array(a)) if a.len() >= 6 => [
+                    a[0].as_f64().unwrap_or(100.0) as f32,
+                    a[1].as_f64().unwrap_or(100.0) as f32,
+                    a[2].as_f64().unwrap_or(100.0) as f32,
+                    a[3].as_f64().unwrap_or(100.0) as f32,
+                    a[4].as_f64().unwrap_or(100.0) as f32,
+                    a[5].as_f64().unwrap_or(100.0) as f32,
+                ],
+                _ => [100.0; 6],
+            },
+            esm_perks: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("esm_perks") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(pid), Some(r)) = (p[0].as_f64(), p[1].as_f64()) {
+                                    out.push((pid as u32, r.clamp(0.0, 255.0) as u8));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            item_conditions: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("item_conditions") {
+                    for entry in arr {
+                        if let JsonVal::Array(p) = entry {
+                            if p.len() >= 2 {
+                                if let (Some(fid), Some(c)) = (p[0].as_f64(), p[1].as_f64()) {
+                                    out.push((fid as u32, (c as f32).clamp(0.0, 100.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            active_effects: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("active_effects") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 10 {
+                                out.push(ActiveEffect {
+                                    source_form_id: row[0].as_f64().unwrap_or(0.0) as u32,
+                                    source_name: row[1].as_str().unwrap_or("").to_string(),
+                                    mgef_id: row[2].as_f64().unwrap_or(0.0) as u32,
+                                    effect_name: row[3].as_str().unwrap_or("").to_string(),
+                                    actor_value: row[4].as_f64().unwrap_or(-1.0) as i32,
+                                    magnitude: row[5].as_f64().unwrap_or(0.0) as f32,
+                                    remaining_secs: row[6].as_f64().unwrap_or(0.0) as f32,
+                                    duration_secs: row[7].as_f64().unwrap_or(0.0) as f32,
+                                    is_restore_over_time: row[8].as_bool().unwrap_or(false),
+                                    is_detrimental: row[9].as_bool().unwrap_or(false),
                                 });
                             }
                         }
@@ -1981,21 +2167,14 @@ mod tests {
         rpg.inventory.push(InventoryItem {
             form_id: 0x000e_3778,
             count: 1,
+            condition: 72.5,
         });
-        rpg.inventory.push(InventoryItem {
-            form_id: 0x0001_5169,
-            count: 4,
-        });
+        rpg.inventory.push(InventoryItem::new(0x0001_5169, 4));
         rpg.ammo_in_clip.insert(0x000e_3778, 11);
         rpg.picked_up_refs.insert(0x0010_5bf3);
         rpg.dead_actors.insert(0x0015_9617);
-        rpg.container_contents.insert(
-            0x0010_3e37,
-            vec![InventoryItem {
-                form_id: 0x0001_5169,
-                count: 2,
-            }],
-        );
+        rpg.container_contents
+            .insert(0x0010_3e37, vec![InventoryItem::new(0x0001_5169, 2)]);
         rpg.quests.push(QuestProgress {
             quest_id: 0x0010_4c1c,
             edid: "VCG01".into(),

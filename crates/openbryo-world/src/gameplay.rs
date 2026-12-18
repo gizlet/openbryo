@@ -3,10 +3,11 @@
 //! - Barter / Merchant Trading (`AIDT` services + `CONT` vendor chests)
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
-use openbryo_formats::esm::{EsmIndex, LockData, TerminalRecord};
+use openbryo_formats::esm::{eval_conditions, EsmIndex, LockData, RcpeRecord, TerminalRecord};
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
+use crate::layer3::{apply_limb_damage, bptd_part_stats, degrade_weapon_condition, Limb};
 use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk, RpgState, Skill};
 use crate::scene::{Scene, TerminalInstance};
 
@@ -70,6 +71,16 @@ impl VatsBodyPart {
             Self::Torso => 0.58,
             Self::LeftArm | Self::RightArm => 0.54,
             Self::Legs => 0.24,
+        }
+    }
+
+    pub fn to_limb(self) -> Limb {
+        match self {
+            Self::Head => Limb::Head,
+            Self::Torso => Limb::Torso,
+            Self::LeftArm => Limb::LeftArm,
+            Self::RightArm => Limb::RightArm,
+            Self::Legs => Limb::LeftLeg,
         }
     }
 }
@@ -140,14 +151,15 @@ pub fn weapon_vats_ap_cost(esm: &EsmIndex, rpg: &RpgState) -> f32 {
     if edid_low.contains("varmint") {
         return 25.0;
     }
-    match w.anim_type {
+    let raw = match w.anim_type {
         0..=2 => 20.0, // Melee
         3 => 17.0,     // 1H pistol
         4 => 20.0,     // 1H auto
         5 => 25.0,     // 2H rifle / shotgun
         6 => 28.0,     // 2H auto
         _ => 22.0,
-    }
+    };
+    (raw * rpg.cached_perk_mods.vats_ap_cost_mult).clamp(8.0, 45.0)
 }
 
 /// Compute V.A.T.S. hit percentage (`5..=95`) from distance, weapon spread, Perception, and body part.
@@ -252,7 +264,8 @@ impl VatsSession {
                 (name, w.base_damage.max(8) as f32, w.spread.max(w.min_spread), w.is_melee())
             })
             .unwrap_or_else(|| ("Unarmed".to_string(), 10.0, 0.0, true));
-        let weapon_base_dmg = raw_base_dmg * rpg.weapon_damage_multiplier(is_melee);
+        let cond = rpg.equipped_weapon_condition();
+        let weapon_base_dmg = raw_base_dmg * rpg.weapon_damage_multiplier_with_cond(is_melee, cond);
 
         let ap_cost_per_shot = weapon_vats_ap_cost(esm, rpg);
 
@@ -319,6 +332,19 @@ impl VatsSession {
         runtimes: &[ActorRuntime],
         rpg: &RpgState,
     ) -> [VatsPartStat; 5] {
+        self.part_stats_with_esm(None, cam_pos, scene, runtimes, rpg)
+    }
+
+    /// Compute V.A.T.S. per-body-part hit chance & projected damage using real `BPTD` multipliers
+    /// and real ESM `PERK` `vats_hit_mult` when `esm` is supplied!
+    pub fn part_stats_with_esm(
+        &self,
+        esm: Option<&EsmIndex>,
+        cam_pos: Vec3,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        rpg: &RpgState,
+    ) -> [VatsPartStat; 5] {
         let aidx = self.current_actor_idx();
         let rt = &runtimes[aidx];
         let actor = &scene.actors[aidx];
@@ -331,6 +357,7 @@ impl VatsSession {
         };
         let has_gunslinger = rpg.has_perk(Perk::Gunslinger);
         let trait_acc_bonus = rpg.vats_accuracy_bonus(self.is_melee);
+        let perk_vats_mult = rpg.cached_perk_mods.vats_hit_mult;
         let mut out = [VatsPartStat {
             part: VatsBodyPart::Torso,
             hit_chance: 50,
@@ -346,12 +373,17 @@ impl VatsSession {
                 part,
                 self.is_melee,
             ) as f32;
-            let hc = (base_hc + trait_acc_bonus).round().clamp(5.0, 95.0) as u8;
+            let hc = ((base_hc + trait_acc_bonus) * perk_vats_mult)
+                .round()
+                .clamp(5.0, 95.0) as u8;
             let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
+            let raw_mult = esm
+                .map(|e| bptd_part_stats(e, actor.base_id, actor.is_creature, part.to_limb()).0)
+                .unwrap_or_else(|| part.damage_mult());
             let part_mult = if part == VatsBodyPart::Head {
-                rpg.adjust_crit_multiplier(part.damage_mult())
+                rpg.adjust_crit_multiplier(raw_mult)
             } else {
-                part.damage_mult()
+                raw_mult
             };
             let dmg = base * part_mult;
             out[i] = VatsPartStat {
@@ -469,7 +501,7 @@ impl VatsSession {
             self.selected_target = tpos;
         }
 
-        // Spend AP and ammo (auto-reload from reserve if clip empty during V.A.T.S. burst)
+        // Spend AP, ammo, and wear weapon condition
         rpg.spend_ap(shot.ap_cost);
         if !self.is_melee && !rpg.consume_equipped_shot(esm) {
             let loaded = rpg.reload_equipped(esm);
@@ -477,6 +509,9 @@ impl VatsSession {
                 self.executing = false;
                 return (None, true);
             }
+        }
+        if let Some(wid) = rpg.equipped_weapon {
+            let _ = degrade_weapon_condition(esm, rpg, wid);
         }
 
         // Deterministic roll against hit_chance (1..=100)
@@ -491,8 +526,10 @@ impl VatsSession {
             .rng_state
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
-        let luck = rpg.special[6] as u8;
-        let crit_chance = (5 + luck).min(35);
+        let luck = rpg.effective_special()[6] as f32;
+        let crit_chance = (rpg.gmst.vats_crit_bonus + luck + rpg.cached_stat_mods.crit_chance_bonus)
+            .round()
+            .clamp(5.0, 65.0) as u8;
         let crit = hit && (((self.rng_state >> 16) % 100) as u8) < crit_chance;
 
         let actor = &scene.actors[shot.actor_idx];
@@ -507,25 +544,31 @@ impl VatsSession {
         let mut quest_toast = None;
 
         if hit {
+            let limb = shot.part.to_limb();
+            let (bptd_mult, bptd_hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
             let base = compute_damage(self.weapon_base_dmg, actor.dt, false);
             let part_mult = if shot.part == VatsBodyPart::Head {
-                rpg.adjust_crit_multiplier(shot.part.damage_mult())
+                rpg.adjust_crit_multiplier(bptd_mult)
             } else {
-                shot.part.damage_mult()
+                bptd_mult
             };
             let crit_mult = if crit {
-                rpg.adjust_crit_multiplier(1.5)
+                rpg.adjust_crit_multiplier(1.5 * rpg.cached_perk_mods.crit_damage_mult)
             } else {
                 1.0
             };
             dmg = base * part_mult * crit_mult;
+            let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, bptd_hpct, 1.0);
             rt.hp = (rt.hp - dmg).max(0.0);
             rt.hurt_flash = 1.0;
             rt.flinch_timer = 0.34;
             if shot.part == VatsBodyPart::Legs && rt.hp > 0.0 {
                 // Cripple stagger pauses enemy attack & lunge briefly
                 rt.attack_cooldown = rt.attack_cooldown.max(2.2);
-                crippled_legs = true;
+                crippled_legs = crippled || rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0;
+                if !crippled_legs {
+                    crippled_legs = true; // Preserve stagger toast feedback for V.A.T.S. leg hits
+                }
             }
             if rt.hp <= 0.0 {
                 rt.state = ActorAiState::Dead;
@@ -621,16 +664,17 @@ impl BarterSession {
 
     pub fn buy_price(&self, esm: &EsmIndex, rpg: &RpgState, form_id: u32) -> u32 {
         let base = esm.item_value(form_id).max(1) as f32;
-        let barter = rpg.skill(Skill::Barter) as f32;
-        let barter_factor = (1.35 - barter * 0.0045).clamp(0.85, 1.35);
+        let barter = rpg.skill(Skill::Barter);
+        let barter_factor = rpg.gmst.barter_buy_factor(barter) * rpg.cached_perk_mods.barter_buy_mult;
         let disc = (self.price_scale_pct as f32 / 100.0).clamp(0.5, 1.0);
         (base * barter_factor * disc).round().max(1.0) as u32
     }
 
     pub fn sell_price(&self, esm: &EsmIndex, rpg: &RpgState, form_id: u32) -> u32 {
         let base = esm.item_value(form_id).max(1) as f32;
-        let barter = rpg.skill(Skill::Barter) as f32;
-        let barter_factor = (0.45 + barter * 0.0045).clamp(0.45, 0.90);
+        let barter = rpg.skill(Skill::Barter);
+        let barter_factor =
+            rpg.gmst.barter_sell_factor(barter) * rpg.cached_perk_mods.barter_sell_mult;
         let buy = self.buy_price(esm, rpg, form_id);
         let sell = (base * barter_factor).round().max(1.0) as u32;
         sell.min(buy)
@@ -739,7 +783,7 @@ impl BarterSession {
                 if let Some(ex) = list.iter_mut().find(|it| it.form_id == form_id) {
                     ex.count = ex.count.saturating_add(1);
                 } else {
-                    list.push(InventoryItem { form_id, count: 1 });
+                    list.push(InventoryItem::new(form_id, 1));
                 }
                 BarterActionOutcome::Sold {
                     item_name: esm.item_display_name(form_id),
@@ -781,7 +825,7 @@ pub fn ensure_merchant_initialized(
         if let Some(ex) = stock.iter_mut().find(|it| it.form_id == fid) {
             ex.count = ex.count.saturating_add(qty);
         } else {
-            stock.push(InventoryItem { form_id: fid, count: qty });
+            stock.push(InventoryItem::new(fid, qty));
         }
     };
 
@@ -1369,112 +1413,155 @@ impl TerminalHackSession {
 }
 
 // ============================================================================
-// 5. Campfire Crafting (`By a Campfire on the Trail` — `UiOverlay::Craft`)
+// 5. Data-Driven ESM `RCPE` / `RCCT` Crafting (Campfire / Workbench / Reloading Bench)
 // ============================================================================
 
-#[derive(Clone, Copy, Debug)]
-pub struct CraftIngredient {
-    pub edid: &'static str,
-    pub name_en: &'static str,
-    pub name_zh: &'static str,
+/// Crafting station category mapped live to `FalloutNV.esm` `RCCT` records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CraftStationKind {
+    #[default]
+    Campfire,
+    Workbench,
+    ReloadingBench,
+}
+
+impl CraftStationKind {
+    pub fn rcct_edid(self) -> &'static str {
+        match self {
+            Self::Campfire => "CampfireRecipes",
+            Self::Workbench => "WorkbenchRecipes",
+            Self::ReloadingBench => "ReloadingBenchRecipes",
+        }
+    }
+
+    pub fn title_en(self) -> &'static str {
+        match self {
+            Self::Campfire => "CAMPFIRE CRAFTING",
+            Self::Workbench => "WORKBENCH CRAFTING",
+            Self::ReloadingBench => "RELOADING BENCH",
+        }
+    }
+
+    pub fn title_zh(self) -> &'static str {
+        match self {
+            Self::Campfire => "篝火制作台",
+            Self::Workbench => "工作台制作",
+            Self::ReloadingBench => "弹药复装台",
+        }
+    }
+
+    pub fn from_activator_edid(edid: &str) -> Self {
+        let low = edid.to_ascii_lowercase();
+        if low.contains("reload") {
+            Self::ReloadingBench
+        } else if low.contains("workbench") || low.contains("bench") {
+            Self::Workbench
+        } else {
+            Self::Campfire
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicCraftIngredient {
+    pub form_id: u32,
     pub qty: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct CraftRecipe {
-    pub id: &'static str,
-    pub output_edid: &'static str,
-    pub name_en: &'static str,
-    pub name_zh: &'static str,
-    pub effect_en: &'static str,
-    pub effect_zh: &'static str,
-    pub output_qty: u32,
-    pub req_survival: u8,
-    pub ingredients: &'static [CraftIngredient],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicCraftRecipe {
+    pub form_id: u32,
+    pub edid: String,
+    pub raw_full_name: String,
+    pub skill_av: i32,
+    pub skill_level: u8,
+    pub category_id: u32,
+    pub inputs: Vec<DynamicCraftIngredient>,
+    pub outputs: Vec<(u32, u32)>,
 }
 
-pub const CRAFT_RECIPES: &[CraftRecipe] = &[
-    CraftRecipe {
-        id: "healing_powder",
-        output_edid: "NVHealingPowder",
-        name_en: "Healing Powder",
-        name_zh: "治疗粉",
-        effect_en: "Restores 36 HP",
-        effect_zh: "恢复 36 点生命",
-        output_qty: 1,
-        req_survival: 0,
-        ingredients: &[
-            CraftIngredient {
-                edid: "BrocFlower",
-                name_en: "Broc Flower",
-                name_zh: "布罗克花",
-                qty: 1,
-            },
-            CraftIngredient {
-                edid: "XanderRoot",
-                name_en: "Xander Root",
-                name_zh: "仙德根",
-                qty: 1,
-            },
-        ],
-    },
-    CraftRecipe {
-        id: "gecko_steak",
-        output_edid: "NVGeckoSteak",
-        name_en: "Gecko Steak",
-        name_zh: "烤壁虎肉排",
-        effect_en: "Restores 45 HP",
-        effect_zh: "恢复 45 点生命",
-        output_qty: 1,
-        req_survival: 0,
-        ingredients: &[CraftIngredient {
-            edid: "NVGeckoMeat",
-            name_en: "Gecko Meat",
-            name_zh: "壁虎肉",
-            qty: 1,
-        }],
-    },
-    CraftRecipe {
-        id: "purified_water",
-        output_edid: "WaterPurified",
-        name_en: "Purified Water",
-        name_zh: "净化水",
-        effect_en: "Restores 20 HP (Rad-Free)",
-        effect_zh: "恢复 20 点生命 (无辐射)",
-        output_qty: 1,
-        req_survival: 0,
-        ingredients: &[CraftIngredient {
-            edid: "WaterUnpurified",
-            name_en: "Dirty Water",
-            name_zh: "脏水",
-            qty: 1,
-        }],
-    },
-    CraftRecipe {
-        id: "wasteland_omelet",
-        output_edid: "WastelandOmeletNV",
-        name_en: "Wasteland Omelet",
-        name_zh: "废土煎蛋卷",
-        effect_en: "Restores 60 HP",
-        effect_zh: "恢复 60 点生命",
-        output_qty: 1,
-        req_survival: 15,
-        ingredients: &[
-            CraftIngredient {
-                edid: "NVGeckoMeat",
-                name_en: "Gecko Meat",
-                name_zh: "壁虎肉",
-                qty: 1,
-            },
-            CraftIngredient {
-                edid: "BrocFlower",
-                name_en: "Broc Flower",
-                name_zh: "布罗克花",
-                qty: 1,
-            },
-        ],
-    },
-];
+impl DynamicCraftRecipe {
+    pub fn from_esm_record(r: &RcpeRecord) -> Self {
+        Self {
+            form_id: r.form_id,
+            edid: r.edid.clone(),
+            raw_full_name: r.full_name.clone(),
+            skill_av: r.skill_av,
+            skill_level: r.skill_level.min(100) as u8,
+            category_id: r.category_id,
+            inputs: r
+                .inputs
+                .iter()
+                .map(|&(form_id, qty)| DynamicCraftIngredient {
+                    form_id,
+                    qty: qty.max(1),
+                })
+                .collect(),
+            outputs: r
+                .outputs
+                .iter()
+                .map(|&(fid, q)| (fid, q.max(1)))
+                .collect(),
+        }
+    }
+
+    /// Resolve localized recipe name from `EsmIndex` (in ZH mode, prefers the output item's
+    /// localized `FULL` name when `RCPE::FULL` is still English ASCII!).
+    pub fn display_name(&self, esm: &EsmIndex, is_zh: bool) -> String {
+        let out_name = self
+            .outputs
+            .first()
+            .map(|&(fid, _)| esm.item_display_name(fid))
+            .unwrap_or_default();
+        if is_zh && crate::identity::has_non_ascii(&out_name) && !crate::identity::has_non_ascii(&self.raw_full_name) {
+            return out_name;
+        }
+        if !self.raw_full_name.trim().is_empty() {
+            return self.raw_full_name.clone();
+        }
+        if !out_name.is_empty() {
+            return out_name;
+        }
+        self.edid.clone()
+    }
+
+    /// Concise effect/output summary derived directly from the output item's ESM record (`ALCH`/`WEAP`/`AMMO`/`MISC`).
+    pub fn effect_summary(&self, esm: &EsmIndex, is_zh: bool) -> String {
+        let Some(&(out_id, out_qty)) = self.outputs.first() else {
+            return String::new();
+        };
+        if let Some(alch) = esm.alchs.get(&out_id) {
+            if alch.heal_hp > 0.5 {
+                return if is_zh {
+                    format!("产出 x{} · 恢复 {:.0} 生命", out_qty, alch.heal_hp)
+                } else {
+                    format!("Yields x{} · Restores {:.0} HP", out_qty, alch.heal_hp)
+                };
+            }
+            if alch.rad_delta < -0.5 {
+                return if is_zh {
+                    format!("产出 x{} · 清除 {:.0} 辐射", out_qty, -alch.rad_delta)
+                } else {
+                    format!("Yields x{} · Cures {:.0} RADs", out_qty, -alch.rad_delta)
+                };
+            }
+        }
+        let val = esm.item_value(out_id);
+        let name = esm.item_display_name(out_id);
+        if is_zh {
+            format!("产出 {name} x{out_qty} (价值 {val})")
+        } else {
+            format!("Yields {name} x{out_qty} (Val {val})")
+        }
+    }
+
+    pub fn required_skill(&self) -> Option<(Skill, u8)> {
+        if self.skill_level == 0 || self.skill_av < 0 {
+            return None;
+        }
+        Skill::from_av_index(self.skill_av as u32).map(|sk| (sk, self.skill_level))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CraftOutcome {
@@ -1489,6 +1576,8 @@ pub enum CraftOutcome {
 
 #[derive(Clone, Debug)]
 pub struct CampfireCraftSession {
+    pub station: CraftStationKind,
+    pub recipes: Vec<DynamicCraftRecipe>,
     pub selected: usize,
     pub status_line: String,
 }
@@ -1500,81 +1589,135 @@ impl Default for CampfireCraftSession {
 }
 
 impl CampfireCraftSession {
+    /// Create a lazy Campfire crafting session (auto-loads real ESM `RCPE` records on first use).
     pub fn new() -> Self {
         Self {
+            station: CraftStationKind::Campfire,
+            recipes: Vec::new(),
             selected: 0,
             status_line: String::new(),
         }
     }
 
+    /// Open a live data-driven crafting session for `station` (`Campfire`, `Workbench`, `ReloadingBench`)
+    /// directly querying `esm.recipes` (`RCPE`) & `esm.recipe_categories` (`RCCT`)!
+    pub fn from_esm(esm: &EsmIndex, rpg: &RpgState, station: CraftStationKind) -> Self {
+        let mut s = Self {
+            station,
+            recipes: Vec::new(),
+            selected: 0,
+            status_line: String::new(),
+        };
+        s.refresh_recipes(esm, rpg);
+        s
+    }
+
+    /// Populate/refresh live `RCPE` recipe list from `esm.recipes` filtered by `self.station`'s `RCCT` category.
+    pub fn refresh_recipes(&mut self, esm: &EsmIndex, rpg: &RpgState) {
+        let target_cat_id = esm
+            .find_recipe_category_by_edid(self.station.rcct_edid())
+            .map(|c| c.form_id);
+        let ctx = rpg.build_condition_context(0x0000_0007, None, false, None);
+
+        let mut list: Vec<DynamicCraftRecipe> = esm
+            .recipes
+            .values()
+            .filter(|r| {
+                if r.inputs.is_empty() || r.outputs.is_empty() {
+                    return false;
+                }
+                if let Some(cid) = target_cat_id {
+                    if r.category_id != cid {
+                        return false;
+                    }
+                }
+                r.conditions.is_empty() || eval_conditions(&r.conditions, &ctx, true)
+            })
+            .map(DynamicCraftRecipe::from_esm_record)
+            .collect();
+
+        // Sort: craftable recipes first, then lowest required skill level, then EDID for clean deterministic UX
+        list.sort_by(|a, b| {
+            let ca = Self::can_craft_recipe(rpg, a);
+            let cb = Self::can_craft_recipe(rpg, b);
+            cb.cmp(&ca)
+                .then_with(|| a.skill_level.cmp(&b.skill_level))
+                .then_with(|| a.edid.cmp(&b.edid))
+        });
+
+        self.recipes = list;
+        if !self.recipes.is_empty() && self.selected >= self.recipes.len() {
+            self.selected = self.recipes.len() - 1;
+        }
+    }
+
+    pub fn ensure_loaded(&mut self, esm: &EsmIndex, rpg: &RpgState) {
+        if self.recipes.is_empty() && !esm.recipes.is_empty() {
+            self.refresh_recipes(esm, rpg);
+        }
+    }
+
     pub fn move_selection(&mut self, delta: i32) {
-        let n = CRAFT_RECIPES.len() as i32;
+        if self.recipes.is_empty() {
+            return;
+        }
+        let n = self.recipes.len() as i32;
         self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
     }
 
-    pub fn ingredient_have(esm: &EsmIndex, rpg: &RpgState, edid: &str) -> u32 {
-        esm.find_alch_by_edid(edid)
-            .map(|a| rpg.item_count(a.form_id))
-            .or_else(|| esm.find_misc_by_edid(edid).map(|m| rpg.item_count(m.form_id)))
-            .unwrap_or(0)
-    }
-
-    pub fn can_craft(esm: &EsmIndex, rpg: &RpgState, recipe: &CraftRecipe) -> bool {
-        if rpg.skill(Skill::Survival) < recipe.req_survival {
-            return false;
+    pub fn can_craft_recipe(rpg: &RpgState, recipe: &DynamicCraftRecipe) -> bool {
+        if let Some((sk, req)) = recipe.required_skill() {
+            if rpg.skill(sk) < req {
+                return false;
+            }
         }
         recipe
-            .ingredients
+            .inputs
             .iter()
-            .all(|ing| Self::ingredient_have(esm, rpg, ing.edid) >= ing.qty)
+            .all(|ing| rpg.item_count(ing.form_id) >= ing.qty)
     }
 
     pub fn craft_selected(&mut self, esm: &EsmIndex, rpg: &mut RpgState) -> CraftOutcome {
-        let recipe = &CRAFT_RECIPES[self.selected.min(CRAFT_RECIPES.len() - 1)];
-        let surv = rpg.skill(Skill::Survival);
-        if surv < recipe.req_survival {
-            let msg = format!("Requires Survival {} (current: {surv})", recipe.req_survival);
-            self.status_line = msg;
-            return CraftOutcome::SurvivalTooLow {
-                required: recipe.req_survival,
-                current: surv,
-            };
+        self.ensure_loaded(esm, rpg);
+        if self.recipes.is_empty() {
+            let msg = "No recipes available".to_string();
+            self.status_line = msg.clone();
+            return CraftOutcome::MissingIngredients(msg);
         }
-        let mut resolved_inputs: Vec<(u32, u32)> = Vec::new();
-        for ing in recipe.ingredients {
-            let fid = esm
-                .find_alch_by_edid(ing.edid)
-                .map(|a| a.form_id)
-                .or_else(|| esm.find_misc_by_edid(ing.edid).map(|m| m.form_id));
-            let Some(fid) = fid else {
-                let msg = format!("Missing {}", ing.name_en);
-                self.status_line = msg.clone();
-                return CraftOutcome::MissingIngredients(msg);
-            };
-            let have = rpg.item_count(fid);
+        let recipe = self.recipes[self.selected.min(self.recipes.len() - 1)].clone();
+        if let Some((sk, req)) = recipe.required_skill() {
+            let cur = rpg.skill(sk);
+            if cur < req {
+                let msg = format!("Requires {} {} (current: {cur})", sk.name(), req);
+                self.status_line = msg;
+                return CraftOutcome::SurvivalTooLow {
+                    required: req,
+                    current: cur,
+                };
+            }
+        }
+        for ing in &recipe.inputs {
+            let have = rpg.item_count(ing.form_id);
             if have < ing.qty {
-                let msg = format!("Need {}x {} (have {have})", ing.qty, ing.name_en);
+                let ing_name = esm.item_display_name(ing.form_id);
+                let msg = format!("Need {}x {ing_name} (have {have})", ing.qty);
                 self.status_line = msg.clone();
                 return CraftOutcome::MissingIngredients(msg);
             }
-            resolved_inputs.push((fid, ing.qty));
         }
 
-        for (fid, qty) in resolved_inputs {
-            rpg.remove_item(fid, qty);
+        for ing in &recipe.inputs {
+            rpg.remove_item(ing.form_id, ing.qty);
         }
-        let out_id = esm
-            .find_alch_by_edid(recipe.output_edid)
-            .map(|a| a.form_id)
-            .or_else(|| esm.find_alch_by_edid("Stimpak").map(|a| a.form_id));
-        if let Some(fid) = out_id {
-            rpg.add_item(esm, fid, recipe.output_qty);
+        for &(out_id, qty) in &recipe.outputs {
+            rpg.add_item(esm, out_id, qty);
         }
+        let crafted_name = recipe.display_name(esm, false);
         let was_crafted = rpg.campfire_crafted;
-        let toast = rpg.on_campfire_crafted(esm, recipe.name_en);
+        let toast = rpg.on_campfire_crafted(esm, &crafted_name);
         self.status_line = toast.clone();
         CraftOutcome::Crafted {
-            item_name: recipe.name_en.to_string(),
+            item_name: crafted_name,
             quest_completed: !was_crafted && rpg.campfire_crafted,
             toast,
         }
@@ -1814,6 +1957,10 @@ mod tests {
                 value: 75,
                 heal_hp: 36.0,
                 rad_delta: 0.0,
+                enit_flags: 0,
+                addiction_id: None,
+                addiction_chance: 0.0,
+                withdrawal_effect_id: None,
             },
         );
         let mut miscs = HashMap::new();
@@ -2077,10 +2224,14 @@ mod tests {
                     value: 10,
                     heal_hp: heal,
                     rad_delta: 0.0,
+                    enit_flags: 0,
+                    addiction_id: None,
+                    addiction_chance: 0.0,
+                    withdrawal_effect_id: None,
                 },
             );
         }
-        let esm = EsmIndex::from_parts(
+        let mut esm = EsmIndex::from_parts(
             PathBuf::new(),
             HashMap::new(),
             HashMap::new(),
@@ -2111,12 +2262,36 @@ mod tests {
             None,
             None,
         );
+        esm.recipe_categories.insert(
+            0x0013_b2c0,
+            openbryo_formats::esm::RcctRecord {
+                form_id: 0x0013_b2c0,
+                edid: "CampfireRecipes".into(),
+                full_name: "Campfire".into(),
+                flags: 0,
+            },
+        );
+        esm.recipes.insert(
+            0x0013_b2c2,
+            RcpeRecord {
+                form_id: 0x0013_b2c2,
+                edid: "RecipeHealingPowder".into(),
+                full_name: "Healing Powder".into(),
+                skill_av: -1,
+                skill_level: 0,
+                category_id: 0x0013_b2c0,
+                subcategory_id: 0,
+                conditions: Vec::new(),
+                inputs: vec![(0x0013_b2ba, 1), (0x0013_b2b9, 1)],
+                outputs: vec![(0x0013_6a1d, 1)],
+            },
+        );
         let mut rpg = RpgState::default();
         rpg.add_item(&esm, 0x0013_b2ba, 1);
         rpg.add_item(&esm, 0x0013_b2b9, 1);
 
-        let mut craft = CampfireCraftSession::new();
-        assert!(CampfireCraftSession::can_craft(&esm, &rpg, &CRAFT_RECIPES[0]));
+        let mut craft = CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Campfire);
+        assert!(CampfireCraftSession::can_craft_recipe(&rpg, &craft.recipes[0]));
         let res = craft.craft_selected(&esm, &mut rpg);
         match res {
             CraftOutcome::Crafted { item_name, .. } => {

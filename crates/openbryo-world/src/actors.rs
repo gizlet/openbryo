@@ -533,14 +533,27 @@ pub fn build_actor_instances(
     placed: &[PlacedActor],
     terrain: &TerrainHeightMap,
 ) -> Vec<ActorInstance> {
+    build_actor_instances_for_level(vfs, esm, placed, terrain, 1)
+}
+
+/// Build scene actor instances resolving `LVLN` leveled NPC lists & `LVLC` leveled creatures
+/// dynamically against `player_level`!
+pub fn build_actor_instances_for_level(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    placed: &[PlacedActor],
+    terrain: &TerrainHeightMap,
+    player_level: u32,
+) -> Vec<ActorInstance> {
     let mut skel_cache = SkeletonCache::new();
     let mut out = Vec::new();
+    let lv = player_level.max(1);
 
     for (idx, actor) in placed.iter().enumerate() {
         let built = if actor.is_creature {
             build_creature(vfs, esm, actor, terrain, idx, &mut skel_cache)
         } else {
-            build_npc(vfs, esm, actor, terrain, idx, &mut skel_cache)
+            build_npc(vfs, esm, actor, terrain, idx, lv, &mut skel_cache)
         };
         if let Some(inst) = built {
             if inst.triangle_count > 0 {
@@ -699,15 +712,17 @@ fn build_creature(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_npc(
     vfs: &Vfs,
     esm: &EsmIndex,
     placed: &PlacedActor,
     terrain: &TerrainHeightMap,
     idx: usize,
+    player_level: u32,
     skel_cache: &mut SkeletonCache,
 ) -> Option<ActorInstance> {
-    let npc = resolve_npc(esm, placed.base_id)?;
+    let npc = resolve_npc(esm, placed.base_id, player_level, placed.form_id)?;
     let skel_path = npc
         .skeleton_model
         .as_deref()
@@ -1100,19 +1115,24 @@ fn build_npc(
     })
 }
 
-fn resolve_npc(esm: &EsmIndex, id: u32) -> Option<NpcRecord> {
-    let base = esm.npcs.get(&id)?.clone();
+fn resolve_npc(esm: &EsmIndex, id: u32, player_level: u32, seed: u32) -> Option<NpcRecord> {
+    let resolved_id = esm.resolve_leveled_npc(id, player_level, seed, 4)?;
+    let base = esm.npcs.get(&resolved_id)?.clone();
     if base.race_id.is_some() && !base.inventory.is_empty() {
         return Some(base);
     }
-    // Fill missing appearance/inventory fields from TPLT template chain.
+    // Fill missing appearance/inventory fields from TPLT template chain (resolving LVLN templates too).
     let mut merged = base;
     let mut cur_tplt = merged.template_id;
-    for _ in 0..4 {
+    for step in 0..4 {
         let Some(tid) = cur_tplt else {
             break;
         };
-        let Some(tpl) = esm.npcs.get(&tid) else {
+        let Some(npc_tid) = esm.resolve_leveled_npc(tid, player_level, seed ^ (step as u32), 4)
+        else {
+            break;
+        };
+        let Some(tpl) = esm.npcs.get(&npc_tid) else {
             break;
         };
         if merged.full_name.is_empty() {

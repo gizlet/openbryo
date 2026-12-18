@@ -15,5 +15,5 @@ pub mod optimize;
 pub mod packer;
 pub mod runtime;
 
-pub const PACK_SCHEMA_VERSION: u32 = 11;
+pub const PACK_SCHEMA_VERSION: u32 = 12;
 pub const PACK_DIR_NAME: &str = ".openbryo";

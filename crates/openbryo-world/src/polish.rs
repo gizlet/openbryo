@@ -737,6 +737,7 @@ pub fn apply_sleep_or_wait(
         hp_restored = (rpg.max_hp - rpg.hp).max(0.0);
         rpg.hp = rpg.max_hp;
         rpg.ap = rpg.max_ap;
+        rpg.limb_conditions = [100.0; 6];
     }
 
     let radiant_packages_changed =
@@ -1190,6 +1191,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0016_8FAD, 0x0016_8FAC],
                 script_id: None,
+                combat_style_id: None,
             },
         );
         let mut packages = HashMap::new();

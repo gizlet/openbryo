@@ -3193,6 +3193,7 @@ fn exec_builtin_call(
         FN_ADD_PERK => {
             let perk_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if perk_id != 0 {
+                rpg.add_esm_perk(esm, perk_id);
                 rpg.script_locals
                     .insert((PLAYER_REF_ID, 0xB000 | (perk_id as u16 & 0x0FFF)), 1.0);
             }
@@ -3201,6 +3202,7 @@ fn exec_builtin_call(
         FN_REMOVE_PERK => {
             let perk_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if perk_id != 0 {
+                rpg.remove_esm_perk(esm, perk_id);
                 rpg.script_locals
                     .remove(&(PLAYER_REF_ID, 0xB000 | (perk_id as u16 & 0x0FFF)));
             }
@@ -3209,9 +3211,10 @@ fn exec_builtin_call(
         FN_HAS_PERK => {
             let perk_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if perk_id != 0
-                && rpg
-                    .script_locals
-                    .contains_key(&(PLAYER_REF_ID, 0xB000 | (perk_id as u16 & 0x0FFF)))
+                && (rpg.has_esm_perk(perk_id)
+                    || rpg
+                        .script_locals
+                        .contains_key(&(PLAYER_REF_ID, 0xB000 | (perk_id as u16 & 0x0FFF))))
             {
                 1.0
             } else {
@@ -3792,15 +3795,21 @@ fn exec_builtin_call(
         }
         FN_GET_IS_CURRENT_WEATHER => {
             let wid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let cur = *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2C)).unwrap_or(&0.0) as u32;
+            let cur = rpg.forced_weather_id.unwrap_or_else(|| {
+                *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2C)).unwrap_or(&0.0) as u32
+            });
             if wid != 0 && cur == wid { 1.0 } else { 0.0 }
         }
         FN_SET_WEATHER | FN_FORCE_WEATHER => {
             let wid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            rpg.script_locals.insert((PLAYER_REF_ID, 0xFF2C), wid as f32);
+            if wid != 0 {
+                rpg.forced_weather_id = Some(wid);
+                rpg.script_locals.insert((PLAYER_REF_ID, 0xFF2C), wid as f32);
+            }
             0.0
         }
         FN_RELEASE_WEATHER_OVERRIDE => {
+            rpg.forced_weather_id = None;
             rpg.script_locals.remove(&(PLAYER_REF_ID, 0xFF2C));
             0.0
         }
@@ -4799,7 +4808,9 @@ fn player_actor_value(rpg: &RpgState, av: i32) -> f32 {
     }
     match av {
         16 => rpg.hp,
-        17 => rpg.ap,
+        17 | 12 => rpg.ap,
+        25..=30 => rpg.limb_conditions[(av - 25) as usize],
+        54 => rpg.rads,
         _ => 0.0,
     }
 }
@@ -4808,7 +4819,9 @@ fn set_player_actor_value(rpg: &mut RpgState, av: i32, val: f32) {
     match av {
         5..=11 => rpg.special[(av - 5) as usize] = val.round().clamp(1.0, 10.0) as u8,
         16 => rpg.hp = val.clamp(1.0, rpg.max_hp),
-        17 => rpg.ap = val.clamp(0.0, rpg.max_ap),
+        17 | 12 => rpg.ap = val.clamp(0.0, rpg.max_ap),
+        25..=30 => rpg.limb_conditions[(av - 25) as usize] = val.clamp(0.0, 100.0),
+        54 => rpg.rads = val.clamp(0.0, 1000.0),
         _ => {}
     }
 }
