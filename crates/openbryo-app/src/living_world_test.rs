@@ -176,6 +176,14 @@ pub fn run_test_living_world(
         })
         .ok_or("Doc Mitchell missing from GSDocMitchellHouse")?;
 
+    // Bedside dialogue close transitions Doc to Stage 1 (Vigor Tester) with still 0 weapons & no Pip-Boy
+    let _ = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
+    if rpg.has_pipboy || rpg.owned_weapon_count(esm) != 0 {
+        return Err("Closing Doc bedside dialogue must NOT grant Pip-Boy or weapons early".into());
+    }
+    // Complete CharGen -> transitions Doc to Stage 2 (Front Door handoff)
+    rpg.apply_chargen(rpg.special, rpg.tag_skills);
+
     let mut doc_dlg = DialogueSession::start(
         esm,
         &rpg,
@@ -193,7 +201,7 @@ pub fn run_test_living_world(
         .choices
         .iter()
         .position(|c| c.guided_action == GuidedDialogueAction::AcceptStarterKit)
-        .ok_or("Doc Mitchell dialogue missing AcceptStarterKit choice")?;
+        .ok_or("Doc Mitchell Stage 2 dialogue missing AcceptStarterKit choice")?;
     doc_dlg.selected = kit_idx;
     let doc_out = doc_dlg.choose_selected_with_scripts(esm, &mut rpg, 10.0);
     if !doc_out.granted_pipboy_kit || !rpg.has_pipboy {

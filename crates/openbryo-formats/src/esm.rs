@@ -10,7 +10,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::{normalize_vfs_path, FormatError, Result};
 
-const REC_FLAG_DELETED: u32 = 0x0000_0020;
+pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
 const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
 const REC_FLAG_COMPRESSED: u32 = 0x0004_0000;
 
@@ -109,6 +109,7 @@ pub struct BaseObject {
     pub sig: [u8; 4],
     pub edid: String,
     pub full_name: String,
+    pub desc: String,
     pub model: Option<String>,
     pub alt_textures: Vec<AltTexture>,
     pub open_sound_id: Option<u32>,
@@ -1327,8 +1328,75 @@ pub struct EsmIndex {
     pub worlds: Vec<WorldMeta>,
     /// O(1) persistent `REFR` -> owning cell/worldspace index built once at open time.
     pub door_owners: HashMap<u32, DoorOwner>,
+    /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
+    pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
     dialogue_cache: OnceLock<DialogueDatabase>,
+}
+
+/// Summary returned by [`EsmIndex::apply_plugin`] when overlaying a Bethesda `.esp` / `.esm` plugin.
+#[derive(Clone, Debug, Default)]
+pub struct PluginApplyReport {
+    pub plugin_name: String,
+    pub plugin_slot: u8,
+    pub masters: Vec<String>,
+    pub records_applied: usize,
+    pub records_deleted: usize,
+    pub dialogue_topics_applied: usize,
+    pub dialogue_infos_applied: usize,
+    pub cells_updated: usize,
+}
+
+/// Auto-discover Bethesda `plugins.txt` load order inside `data_dir` if present.
+/// Skips `#` comments, empty lines, leading `*` MO2/load-order markers, and `FalloutNV.esm`;
+/// ignores missing optional files cleanly.
+pub fn discover_plugins_txt(data_dir: &Path) -> Vec<PathBuf> {
+    let txt_path = find_file_case_insensitive(data_dir, "plugins.txt");
+    let Some(txt_path) = txt_path else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read(&txt_path) else {
+        return Vec::new();
+    };
+    let text = decode_esm_text(&raw);
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let name = trimmed.trim_start_matches('*').trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("FalloutNV.esm") {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(found) = find_file_case_insensitive(data_dir, name) {
+            out.push(found);
+        }
+    }
+    out
+}
+
+fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case(filename))
+                    .unwrap_or(false)
+        })
 }
 
 impl EsmIndex {
@@ -1503,6 +1571,11 @@ impl EsmIndex {
             }
         }
 
+        let master_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("FalloutNV.esm")
+            .to_string();
         Ok(Self {
             path,
             base_objects,
@@ -1538,6 +1611,7 @@ impl EsmIndex {
             interior_cells,
             worlds,
             door_owners,
+            loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
         })
@@ -1588,6 +1662,11 @@ impl EsmIndex {
         if let Some(db) = dialogue {
             let _ = dialogue_cache.set(db);
         }
+        let master_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("FalloutNV.esm")
+            .to_string();
         Self {
             path,
             base_objects,
@@ -1623,6 +1702,7 @@ impl EsmIndex {
             interior_cells,
             worlds,
             door_owners,
+            loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
         }
@@ -2126,6 +2206,2725 @@ impl EsmIndex {
         }
         found
     }
+
+    /// Overlay a Bethesda `.esp` / `.esm` plugin onto this `EsmIndex` in load order.
+    ///
+    /// - Parses `TES4` `MAST` master dependencies to remap FormIDs (`0x00` -> master,
+    ///   new plugin records -> assigned load-order slot `1..=254`).
+    /// - Decodes UTF-8, GB18030/GBK (community Chinese `.esp` patches), and Windows-1252 text.
+    /// - Merges record overrides onto base objects, NPCs, creatures, items, terminals, quests,
+    ///   dialogue (`DIAL`/`INFO`), messages (`MESG`), loading screens (`LSCR`), factions,
+    ///   reputations, globals, packages, scripts, and cell display names, respecting `REC_FLAG_DELETED`.
+    pub fn apply_plugin<P: AsRef<Path>>(&mut self, plugin_path: P) -> Result<PluginApplyReport> {
+        let path = plugin_path.as_ref();
+        let bytes = std::fs::read(path)?;
+        let plugin_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin.esp")
+            .to_string();
+        self.merge_plugin_bytes(&plugin_name, &bytes)
+    }
+
+    /// Merge raw `.esp` / `.esm` plugin bytes onto this `EsmIndex` in load order.
+    pub fn merge_plugin_bytes(
+        &mut self,
+        plugin_name: &str,
+        bytes: &[u8],
+    ) -> Result<PluginApplyReport> {
+        let plugin_slot = self.loaded_plugins.len().min(254) as u8;
+        let mut masters: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+
+        // 1. Parse leading TES4 header to extract MAST master list.
+        if bytes.len() >= 24 && &bytes[0..4] == b"TES4" {
+            let data_size = u32_le(&bytes[4..8]) as usize;
+            let flags = u32_le(&bytes[8..12]);
+            if 24 + data_size > bytes.len() {
+                return Err(FormatError::InvalidData(format!(
+                    "truncated TES4 header in plugin '{plugin_name}'"
+                )));
+            }
+            let body = maybe_decompress(flags, &bytes[24..24 + data_size])?;
+            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                if &sub_sig == b"MAST" {
+                    let m = read_cstr(sub_data);
+                    if !m.is_empty() {
+                        masters.push(m);
+                    }
+                }
+            }
+            pos = 24 + data_size;
+        }
+
+        let mut master_map = Vec::with_capacity(masters.len());
+        for m in &masters {
+            let resolved = self
+                .loaded_plugins
+                .iter()
+                .position(|loaded| loaded.eq_ignore_ascii_case(m))
+                .map(|idx| idx.min(254) as u8)
+                .unwrap_or(0);
+            master_map.push(resolved);
+        }
+
+        let remapper = FormIdRemapper {
+            master_map,
+            plugin_slot,
+        };
+
+        let mut report = PluginApplyReport {
+            plugin_name: plugin_name.to_string(),
+            plugin_slot,
+            masters,
+            ..Default::default()
+        };
+
+        // 2. Walk every top-level GRUP in the plugin.
+        while pos + 24 <= bytes.len() {
+            let sig: [u8; 4] = bytes[pos..pos + 4].try_into().unwrap();
+            if &sig == b"GRUP" {
+                let group_size = u32_le(&bytes[pos + 4..pos + 8]) as usize;
+                if group_size < 24 || pos + group_size > bytes.len() {
+                    return Err(FormatError::InvalidData(format!(
+                        "invalid GRUP size {group_size} in plugin '{plugin_name}' at 0x{pos:x}"
+                    )));
+                }
+                let label: [u8; 4] = bytes[pos + 8..pos + 12].try_into().unwrap();
+                let data = &bytes[pos + 24..pos + group_size];
+
+                if BASE_OBJECT_TYPES.contains(&label) {
+                    apply_base_objects_plugin(data, &remapper, self, &mut report)?;
+                } else if &label == b"ARMA" {
+                    apply_armors_plugin(data, &remapper, &mut self.armors, &mut report)?;
+                } else if &label == b"NPC_" {
+                    apply_npcs_plugin(data, &remapper, &mut self.npcs, &mut report)?;
+                } else if &label == b"CREA" {
+                    apply_creatures_plugin(data, &remapper, &mut self.creatures, &mut report)?;
+                } else if &label == b"QUST" {
+                    apply_quests_plugin(data, &remapper, &mut self.quests, &mut report)?;
+                } else if &label == b"DIAL" {
+                    let _ = self.dialogue();
+                    if let Some(db) = self.dialogue_cache.get_mut() {
+                        apply_dialogue_plugin(data, &remapper, db, &mut report)?;
+                    }
+                } else if &label == b"MESG" {
+                    apply_messages_plugin(data, &remapper, &mut self.messages, &mut report)?;
+                } else if &label == b"LSCR" {
+                    apply_loading_screens_plugin(
+                        data,
+                        &remapper,
+                        &mut self.loading_screens,
+                        &mut report,
+                    )?;
+                } else if &label == b"FACT" {
+                    apply_factions_plugin(data, &remapper, &mut self.factions, &mut report)?;
+                } else if &label == b"REPU" {
+                    apply_reputations_plugin(data, &remapper, &mut self.reputations, &mut report)?;
+                } else if &label == b"GLOB" {
+                    apply_globals_plugin(data, &remapper, &mut self.globals, &mut report)?;
+                } else if &label == b"PACK" {
+                    apply_packages_plugin(data, &remapper, &mut self.packages, &mut report)?;
+                } else if &label == b"SCPT" {
+                    apply_scripts_plugin(data, &remapper, &mut self.scripts, &mut report)?;
+                } else if &label == b"VTYP" {
+                    apply_voice_types_plugin(data, &remapper, &mut self.voice_types, &mut report)?;
+                } else if &label == b"SOUN" {
+                    apply_sounds_plugin(data, &remapper, &mut self.sounds, &mut report)?;
+                } else if &label == b"CELL" {
+                    apply_cells_plugin(data, &remapper, self, &mut report)?;
+                } else if &label == b"WRLD" {
+                    apply_worlds_plugin(data, &remapper, self, &mut report)?;
+                }
+                pos += group_size;
+            } else {
+                let data_size = u32_le(&bytes[pos + 4..pos + 8]) as usize;
+                let Some(next) = pos.checked_add(24 + data_size) else {
+                    break;
+                };
+                if next > bytes.len() {
+                    break;
+                }
+                pos = next;
+            }
+        }
+
+        if !self
+            .loaded_plugins
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(plugin_name))
+        {
+            self.loaded_plugins.push(plugin_name.to_string());
+        }
+        Ok(report)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FormIdRemapper {
+    master_map: Vec<u8>,
+    plugin_slot: u8,
+}
+
+impl FormIdRemapper {
+    #[inline]
+    fn remap(&self, raw_id: u32) -> u32 {
+        if raw_id < 0x0000_0800 {
+            return raw_id;
+        }
+        let hi = (raw_id >> 24) as usize;
+        let low = raw_id & 0x00FF_FFFF;
+        let mapped_hi = if hi < self.master_map.len() {
+            self.master_map[hi]
+        } else {
+            self.plugin_slot
+        };
+        ((mapped_hi as u32) << 24) | low
+    }
+
+    #[inline]
+    fn remap_nz(&self, raw_id: u32) -> Option<u32> {
+        if raw_id == 0 {
+            None
+        } else {
+            Some(self.remap(raw_id))
+        }
+    }
+
+    fn remap_condition(&self, mut c: Condition) -> Condition {
+        match c.func_id {
+            CTDA_GET_IS_ID
+            | CTDA_GET_IS_RACE
+            | CTDA_GET_IN_FACTION
+            | CTDA_GET_IS_VOICE_TYPE
+            | CTDA_GET_IN_CELL
+            | CTDA_GET_DEAD
+            | CTDA_GET_QUEST_RUNNING
+            | CTDA_GET_STAGE
+            | CTDA_GET_STAGE_DONE
+            | CTDA_GET_GLOBAL_VALUE
+            | CTDA_GET_ITEM_COUNT => {
+                if c.param1 != 0 {
+                    c.param1 = self.remap(c.param1);
+                }
+            }
+            _ => {}
+        }
+        c
+    }
+}
+
+fn apply_base_objects_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            esm.base_objects.remove(&form_id);
+            esm.lights.remove(&form_id);
+            esm.armors.remove(&form_id);
+            esm.weapons.remove(&form_id);
+            esm.alchs.remove(&form_id);
+            esm.ammos.remove(&form_id);
+            esm.miscs.remove(&form_id);
+            esm.containers.remove(&form_id);
+            esm.terminals.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut desc = String::new();
+        let mut model = None;
+        let mut ground_model = None;
+        let mut alt_textures = Vec::new();
+        let mut open_sound_id = None;
+        let mut close_sound_id = None;
+        let mut script_id = None;
+        let mut furn_marker_flags = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
+                b"SCRI" if sub_data.len() >= 4 => {
+                    script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"MNAM" if &sig == b"FURN" && sub_data.len() >= 4 => {
+                    furn_marker_flags = Some(u32_le(&sub_data[0..4]));
+                }
+                b"MODL" if model.is_none() => {
+                    let m = read_cstr(sub_data);
+                    if !m.is_empty() {
+                        model = Some(ensure_meshes_prefix(&m));
+                    }
+                }
+                b"MOD2" if &sig == b"ARMO" && ground_model.is_none() => {
+                    let m = read_cstr(sub_data);
+                    if !m.is_empty() {
+                        ground_model = Some(ensure_meshes_prefix(&m));
+                    }
+                }
+                b"MODS" => {
+                    parse_mods_subrecord(sub_data, &mut alt_textures);
+                    for at in &mut alt_textures {
+                        at.txst_id = remapper.remap(at.txst_id);
+                    }
+                }
+                b"SNAM" if (&sig == b"DOOR" || &sig == b"CONT") && sub_data.len() >= 4 => {
+                    open_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"ANAM" if &sig == b"DOOR" && sub_data.len() >= 4 => {
+                    close_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                _ => {}
+            }
+        }
+        if let Some(gm) = ground_model {
+            model = Some(gm);
+        }
+
+        if let Some(existing) = esm.base_objects.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid.clone();
+            }
+            if !full_name.is_empty() {
+                existing.full_name = full_name.clone();
+            }
+            if !desc.is_empty() {
+                existing.desc = desc.clone();
+            }
+            if let Some(m) = model {
+                existing.model = Some(m);
+            }
+            if !alt_textures.is_empty() {
+                existing.alt_textures = alt_textures;
+            }
+            if let Some(s) = open_sound_id {
+                existing.open_sound_id = Some(s);
+            }
+            if let Some(s) = close_sound_id {
+                existing.close_sound_id = Some(s);
+            }
+            if let Some(s) = script_id {
+                existing.script_id = Some(s);
+            }
+            if let Some(f) = furn_marker_flags {
+                existing.furn_marker_flags = f;
+            }
+        } else {
+            esm.base_objects.insert(
+                form_id,
+                BaseObject {
+                    form_id,
+                    sig,
+                    edid,
+                    full_name,
+                    desc,
+                    model,
+                    alt_textures,
+                    open_sound_id,
+                    close_sound_id,
+                    script_id,
+                    furn_marker_flags: furn_marker_flags.unwrap_or(0),
+                },
+            );
+        }
+
+        match &sig {
+            b"LIGH" => merge_light_record(form_id, &body, &mut esm.lights),
+            b"ARMO" => merge_armor_record(form_id, &body, remapper, &mut esm.armors),
+            b"WEAP" => merge_weapon_record(form_id, &body, remapper, &mut esm.weapons),
+            b"ALCH" => merge_alch_record(form_id, &body, remapper, &mut esm.alchs),
+            b"AMMO" => merge_ammo_record(form_id, &body, &mut esm.ammos),
+            b"MISC" => merge_misc_record(form_id, &body, &mut esm.miscs),
+            b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
+            b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
+            _ => {}
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_armors_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ArmorRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ARMO" && &sig != b"ARMA" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        merge_armor_record(form_id, &body, remapper, out);
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn merge_light_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, LightRecord>) {
+    let mut edid = String::new();
+    let mut has_data = false;
+    let mut radius = 256.0f32;
+    let mut color = [1.0f32, 0.9, 0.75];
+    let mut lflags = 0u32;
+    let mut falloff = 1.0f32;
+    let mut fade = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 16 => {
+                has_data = true;
+                radius = u32_le(&sub_data[4..8]) as f32;
+                color = [
+                    sub_data[8] as f32 / 255.0,
+                    sub_data[9] as f32 / 255.0,
+                    sub_data[10] as f32 / 255.0,
+                ];
+                lflags = u32_le(&sub_data[12..16]);
+                if sub_data.len() >= 20 {
+                    let f = f32_le(&sub_data[16..20]);
+                    if f.is_finite() && f > 0.0 {
+                        falloff = f;
+                    }
+                }
+            }
+            b"FNAM" if sub_data.len() >= 4 => {
+                let f = f32_le(&sub_data[0..4]);
+                if f.is_finite() && f > 0.0 {
+                    fade = Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if has_data {
+            existing.radius = radius;
+            existing.color = color;
+            existing.flags = lflags;
+            existing.falloff = falloff;
+        }
+        if let Some(f) = fade {
+            existing.fade = f;
+        }
+    } else {
+        out.insert(
+            form_id,
+            LightRecord {
+                form_id,
+                edid,
+                radius,
+                color,
+                flags: lflags,
+                falloff,
+                fade: fade.unwrap_or(1.0),
+            },
+        );
+    }
+}
+
+fn merge_armor_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ArmorRecord>,
+) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut biped_flags = None;
+    let mut male_model = None;
+    let mut female_model = None;
+    let mut world_model = None;
+    let mut male_alt_textures = Vec::new();
+    let mut female_alt_textures = Vec::new();
+    let mut data_stats: Option<(i32, i32, f32)> = None;
+    let mut dnam_stats: Option<(i16, Option<f32>)> = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"BMDT" if sub_data.len() >= 4 => biped_flags = Some(u32_le(&sub_data[0..4])),
+            b"MODL" if male_model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    male_model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"MOD2" if world_model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    world_model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"MOD3" if female_model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    female_model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"MODS" => {
+                parse_mods_subrecord(sub_data, &mut male_alt_textures);
+                for at in &mut male_alt_textures {
+                    at.txst_id = remapper.remap(at.txst_id);
+                }
+            }
+            b"MO3S" => {
+                parse_mods_subrecord(sub_data, &mut female_alt_textures);
+                for at in &mut female_alt_textures {
+                    at.txst_id = remapper.remap(at.txst_id);
+                }
+            }
+            b"DATA" if sub_data.len() >= 12 => {
+                let value = i32_le(&sub_data[0..4]);
+                let health = i32_le(&sub_data[4..8]);
+                let w = f32_le(&sub_data[8..12]);
+                let weight = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+                data_stats = Some((value, health, weight));
+            }
+            b"DNAM" if sub_data.len() >= 2 => {
+                let ar = i16::from_le_bytes([sub_data[0], sub_data[1]]);
+                let dt = if sub_data.len() >= 8 {
+                    let d = f32_le(&sub_data[4..8]);
+                    if d.is_finite() && d >= 0.0 {
+                        Some(d)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                dnam_stats = Some((ar, dt));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(bf) = biped_flags {
+            existing.biped_flags = bf;
+        }
+        if let Some(m) = male_model {
+            existing.male_model = Some(m);
+        }
+        if let Some(m) = female_model {
+            existing.female_model = Some(m);
+        }
+        if let Some(m) = world_model {
+            existing.world_model = Some(m);
+        }
+        if !male_alt_textures.is_empty() {
+            existing.male_alt_textures = male_alt_textures;
+        }
+        if !female_alt_textures.is_empty() {
+            existing.female_alt_textures = female_alt_textures;
+        }
+        if let Some((v, h, w)) = data_stats {
+            existing.value = v;
+            existing.health = h;
+            existing.weight = w;
+        }
+        if let Some((ar, dt)) = dnam_stats {
+            existing.ar = ar;
+            if let Some(d) = dt {
+                existing.dt = d;
+            }
+        }
+    } else {
+        let (value, health, weight) = data_stats.unwrap_or((0, 100, 0.0));
+        let (ar, dt_opt) = dnam_stats.unwrap_or((0, None));
+        out.insert(
+            form_id,
+            ArmorRecord {
+                form_id,
+                edid,
+                full_name,
+                biped_flags: biped_flags.unwrap_or(0),
+                male_model,
+                female_model,
+                world_model,
+                male_alt_textures,
+                female_alt_textures,
+                value,
+                health,
+                weight,
+                ar,
+                dt: dt_opt.unwrap_or(0.0),
+            },
+        );
+    }
+}
+
+fn merge_weapon_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, WeaponRecord>,
+) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut model = None;
+    let mut ammo_id = None;
+    let mut data_stats: Option<(i32, i32, f32, u16, u8)> = None;
+    let mut dnam_stats: Option<(u32, f32, f32, f32, f32)> = None;
+    let mut snam_sound = None;
+    let mut xnam_sound = None;
+    let mut dry_fire_sound_id = None;
+    let mut equip_sound_id = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"NAM0" if sub_data.len() >= 4 => {
+                ammo_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"DATA" if sub_data.len() >= 15 => {
+                let value = i32_le(&sub_data[0..4]);
+                let health = i32_le(&sub_data[4..8]);
+                let w = f32_le(&sub_data[8..12]);
+                let weight = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+                let base_damage = u16::from_le_bytes([sub_data[12], sub_data[13]]);
+                let clip_size = sub_data[14];
+                data_stats = Some((value, health, weight, base_damage, clip_size));
+            }
+            b"DNAM" if sub_data.len() >= 24 => {
+                let anim_type = u32_le(&sub_data[0..4]);
+                let am = f32_le(&sub_data[4..8]);
+                let anim_mult = if am.is_finite() && am > 0.05 { am } else { 1.0 };
+                let rc = f32_le(&sub_data[8..12]);
+                let reach = if rc.is_finite() && rc >= 0.0 { rc } else { 1.0 };
+                let ms = f32_le(&sub_data[16..20]);
+                let min_spread = if ms.is_finite() { ms } else { 0.5 };
+                let sp = f32_le(&sub_data[20..24]);
+                let spread = if sp.is_finite() { sp } else { 1.0 };
+                dnam_stats = Some((anim_type, anim_mult, reach, min_spread, spread));
+            }
+            b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
+                xnam_sound = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"SNAM" if sub_data.len() >= 4 && snam_sound.is_none() => {
+                snam_sound = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"TNAM" if sub_data.len() >= 4 && dry_fire_sound_id.is_none() => {
+                dry_fire_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"NAM9" if sub_data.len() >= 4 && equip_sound_id.is_none() => {
+                equip_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            _ => {}
+        }
+    }
+    let fire_sound_id = xnam_sound.or(snam_sound);
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(m) = model {
+            existing.model = Some(m);
+        }
+        if let Some(a) = ammo_id {
+            existing.ammo_id = Some(a);
+        }
+        if let Some((v, h, w, dmg, clip)) = data_stats {
+            existing.value = v;
+            existing.health = h;
+            existing.weight = w;
+            existing.base_damage = dmg;
+            existing.clip_size = clip;
+        }
+        if let Some((at, am, rc, ms, sp)) = dnam_stats {
+            existing.anim_type = at;
+            existing.anim_mult = am;
+            existing.reach = rc;
+            existing.min_spread = ms;
+            existing.spread = sp;
+        }
+        if let Some(s) = fire_sound_id {
+            existing.fire_sound_id = Some(s);
+        }
+        if let Some(s) = dry_fire_sound_id {
+            existing.dry_fire_sound_id = Some(s);
+        }
+        if let Some(s) = equip_sound_id {
+            existing.equip_sound_id = Some(s);
+        }
+    } else {
+        let (value, health, weight, base_damage, clip_size) =
+            data_stats.unwrap_or((0, 100, 0.0, 10, 0));
+        let (anim_type, anim_mult, reach, min_spread, spread) =
+            dnam_stats.unwrap_or((3, 1.0, 1.0, 0.5, 1.0));
+        out.insert(
+            form_id,
+            WeaponRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                ammo_id,
+                value,
+                health,
+                weight,
+                base_damage,
+                clip_size,
+                anim_type,
+                anim_mult,
+                reach,
+                min_spread,
+                spread,
+                fire_sound_id,
+                dry_fire_sound_id,
+                equip_sound_id,
+            },
+        );
+    }
+}
+
+fn merge_alch_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AlchRecord>,
+) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut model = None;
+    let mut weight = None;
+    let mut value = None;
+    let mut cur_efid = 0u32;
+    let mut has_effect = false;
+    let mut max_heal_hp = 0.0f32;
+    let mut rad_delta = 0.0f32;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 4 => {
+                let w = f32_le(&sub_data[0..4]);
+                if w.is_finite() && w >= 0.0 {
+                    weight = Some(w);
+                }
+            }
+            b"ENIT" if sub_data.len() >= 4 => {
+                value = Some(i32_le(&sub_data[0..4]));
+            }
+            b"EFID" if sub_data.len() >= 4 => {
+                cur_efid = remapper.remap(u32_le(&sub_data[0..4]));
+            }
+            b"EFIT" if sub_data.len() >= 20 => {
+                has_effect = true;
+                let mag = u32_le(&sub_data[0..4]);
+                let dur = u32_le(&sub_data[8..12]);
+                let actor_val = i32_le(&sub_data[16..20]);
+                let total = (mag as f32) * (dur.max(1) as f32);
+                if actor_val == 16 || cur_efid == 0x0000_014e || cur_efid == 0x0009_fe63 {
+                    if total > max_heal_hp {
+                        max_heal_hp = total;
+                    }
+                } else if actor_val == 54 {
+                    if cur_efid == 0x0001_517a {
+                        rad_delta = -total.max(rad_delta.abs());
+                    } else if rad_delta >= 0.0 {
+                        rad_delta = rad_delta.max(total);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(m) = model {
+            existing.model = Some(m);
+        }
+        if let Some(w) = weight {
+            existing.weight = w;
+        }
+        if let Some(v) = value {
+            existing.value = v;
+        }
+        if has_effect {
+            existing.heal_hp = max_heal_hp;
+            existing.rad_delta = rad_delta;
+        }
+    } else {
+        out.insert(
+            form_id,
+            AlchRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                weight: weight.unwrap_or(0.0),
+                value: value.unwrap_or(0),
+                heal_hp: max_heal_hp,
+                rad_delta,
+            },
+        );
+    }
+}
+
+fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecord>) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut short_name = String::new();
+    let mut model = None;
+    let mut data_stats: Option<(f32, u8, i32, u8)> = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"ONAM" if short_name.is_empty() => short_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 13 => {
+                data_stats = Some((
+                    f32_le(&sub_data[0..4]),
+                    sub_data[4],
+                    i32_le(&sub_data[8..12]),
+                    sub_data[12],
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if !short_name.is_empty() {
+            existing.short_name = short_name;
+        }
+        if let Some(m) = model {
+            existing.model = Some(m);
+        }
+        if let Some((speed, flags, value, clip_rounds)) = data_stats {
+            existing.speed = speed;
+            existing.flags = flags;
+            existing.value = value;
+            existing.clip_rounds = clip_rounds;
+        }
+    } else {
+        let (speed, flags, value, clip_rounds) = data_stats.unwrap_or((1.0, 0, 1, 1));
+        out.insert(
+            form_id,
+            AmmoRecord {
+                form_id,
+                edid,
+                full_name,
+                short_name,
+                model,
+                speed,
+                flags,
+                value,
+                clip_rounds,
+            },
+        );
+    }
+}
+
+fn merge_misc_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, MiscRecord>) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut model = None;
+    let mut data_stats: Option<(i32, f32)> = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 8 => {
+                let value = i32_le(&sub_data[0..4]);
+                let w = f32_le(&sub_data[4..8]);
+                let weight = if w.is_finite() && w >= 0.0 { w } else { 0.0 };
+                data_stats = Some((value, weight));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(m) = model {
+            existing.model = Some(m);
+        }
+        if let Some((v, w)) = data_stats {
+            existing.value = v;
+            existing.weight = w;
+        }
+    } else {
+        let (value, weight) = data_stats.unwrap_or((0, 0.0));
+        out.insert(
+            form_id,
+            MiscRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                value,
+                weight,
+            },
+        );
+    }
+}
+
+fn merge_container_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ContRecord>,
+) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut model = None;
+    let mut items = Vec::new();
+    let mut open_sound_id = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"CNTO" if sub_data.len() >= 8 => {
+                let item_id = u32_le(&sub_data[0..4]);
+                let count = i32_le(&sub_data[4..8]).max(1);
+                if item_id != 0 {
+                    items.push((remapper.remap(item_id), count));
+                }
+            }
+            b"SNAM" if sub_data.len() >= 4 && open_sound_id.is_none() => {
+                open_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(m) = model {
+            existing.model = Some(m);
+        }
+        if !items.is_empty() {
+            existing.items = items;
+        }
+        if let Some(s) = open_sound_id {
+            existing.open_sound_id = Some(s);
+        }
+    } else {
+        out.insert(
+            form_id,
+            ContRecord {
+                form_id,
+                edid,
+                full_name,
+                model,
+                items,
+                open_sound_id,
+            },
+        );
+    }
+}
+
+fn merge_terminal_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, TerminalRecord>,
+) {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut desc = String::new();
+    let mut dnam: Option<(u8, u8)> = None;
+    let mut items: Vec<TerminalMenuItem> = Vec::new();
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"DESC" => desc = read_cstr(sub_data),
+            b"DNAM" if !sub_data.is_empty() => {
+                let diff = sub_data[0];
+                let flags = if sub_data.len() >= 2 { sub_data[1] } else { 0 };
+                dnam = Some((diff, flags));
+            }
+            b"ITXT" => {
+                items.push(TerminalMenuItem {
+                    label: read_cstr(sub_data),
+                    result_text: String::new(),
+                    note_id: None,
+                });
+            }
+            b"RNAM" => {
+                if let Some(last) = items.last_mut() {
+                    last.result_text = read_cstr(sub_data);
+                }
+            }
+            b"TNAM" if sub_data.len() >= 4 => {
+                if let Some(last) = items.last_mut() {
+                    last.note_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if !desc.is_empty() {
+            existing.desc = desc;
+        }
+        if let Some((diff, flags)) = dnam {
+            existing.difficulty = diff;
+            existing.flags = flags;
+        }
+        if !items.is_empty() {
+            existing.items = items;
+        }
+    } else {
+        let (difficulty, flags) = dnam.unwrap_or((0, 0));
+        out.insert(
+            form_id,
+            TerminalRecord {
+                form_id,
+                edid,
+                full_name,
+                desc,
+                difficulty,
+                flags,
+                items,
+            },
+        );
+    }
+}
+
+fn apply_npcs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, NpcRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"NPC_" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut acbs: Option<(bool, Option<i16>)> = None;
+        let mut base_health = None;
+        let mut aidt: Option<(u8, Option<u32>)> = None;
+        let mut race_id = None;
+        let mut voice_type_id = None;
+        let mut template_id = None;
+        let mut hair_id = None;
+        let mut hair_color = None;
+        let mut eyes_id = None;
+        let mut head_parts = Vec::new();
+        let mut skeleton_model = None;
+        let mut inventory = Vec::new();
+        let mut item_counts = Vec::new();
+        let mut factions = Vec::new();
+        let mut packages = Vec::new();
+        let mut script_id = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"SCRI" if sub_data.len() >= 4 => {
+                    script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"ACBS" if sub_data.len() >= 4 => {
+                    let is_fem = (u32_le(&sub_data[0..4]) & 0x0001) != 0;
+                    let lvl = if sub_data.len() >= 10 {
+                        Some(i16::from_le_bytes([sub_data[8], sub_data[9]]))
+                    } else {
+                        None
+                    };
+                    acbs = Some((is_fem, lvl));
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    let h = i32_le(&sub_data[0..4]);
+                    if h > 0 {
+                        base_health = Some(h);
+                    }
+                }
+                b"AIDT" if !sub_data.is_empty() => {
+                    let aggr = sub_data[0];
+                    let svc = if sub_data.len() >= 12 {
+                        Some(u32_le(&sub_data[8..12]))
+                    } else {
+                        None
+                    };
+                    aidt = Some((aggr, svc));
+                }
+                b"RNAM" if sub_data.len() >= 4 => {
+                    race_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"VTCK" if sub_data.len() >= 4 => {
+                    voice_type_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"TPLT" if sub_data.len() >= 4 => {
+                    template_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"HNAM" if sub_data.len() >= 4 => {
+                    hair_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"HCLR" if sub_data.len() >= 3 => {
+                    hair_color = Some([sub_data[0], sub_data[1], sub_data[2]]);
+                }
+                b"ENAM" if sub_data.len() >= 4 => {
+                    eyes_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    if let Some(id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        head_parts.push(id);
+                    }
+                }
+                b"MODL" if skeleton_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        skeleton_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"CNTO" if sub_data.len() >= 4 => {
+                    if let Some(item_id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        let count = if sub_data.len() >= 8 {
+                            i32_le(&sub_data[4..8]).max(1)
+                        } else {
+                            1
+                        };
+                        inventory.push(item_id);
+                        item_counts.push((item_id, count));
+                    }
+                }
+                b"SNAM" if sub_data.len() >= 5 => {
+                    if let Some(fid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        factions.push((fid, sub_data[4] as i8));
+                    }
+                }
+                b"PKID" if sub_data.len() >= 4 => {
+                    if let Some(pid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        packages.push(pid);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !full_name.is_empty() {
+                existing.full_name = full_name;
+            }
+            if let Some((is_fem, lvl)) = acbs {
+                existing.is_female = is_fem;
+                if let Some(l) = lvl {
+                    existing.level = l;
+                }
+            }
+            if let Some(h) = base_health {
+                existing.base_health = h;
+            }
+            if let Some((aggr, svc)) = aidt {
+                existing.aggression = aggr;
+                if let Some(s) = svc {
+                    existing.services = s;
+                }
+            }
+            if let Some(id) = race_id {
+                existing.race_id = Some(id);
+            }
+            if let Some(id) = voice_type_id {
+                existing.voice_type_id = Some(id);
+            }
+            if let Some(id) = template_id {
+                existing.template_id = Some(id);
+            }
+            if let Some(id) = hair_id {
+                existing.hair_id = Some(id);
+            }
+            if let Some(c) = hair_color {
+                existing.hair_color = Some(c);
+            }
+            if let Some(id) = eyes_id {
+                existing.eyes_id = Some(id);
+            }
+            if !head_parts.is_empty() {
+                existing.head_parts = head_parts;
+            }
+            if let Some(m) = skeleton_model {
+                existing.skeleton_model = Some(m);
+            }
+            if !inventory.is_empty() {
+                existing.inventory = inventory;
+                existing.item_counts = item_counts;
+            }
+            if !factions.is_empty() {
+                existing.factions = factions;
+            }
+            if !packages.is_empty() {
+                existing.packages = packages;
+            }
+            if let Some(s) = script_id {
+                existing.script_id = Some(s);
+            }
+        } else {
+            let (is_female, level) = acbs
+                .map(|(f, l)| (f, l.unwrap_or(1)))
+                .unwrap_or((false, 1));
+            let (aggression, services) = aidt.map(|(a, s)| (a, s.unwrap_or(0))).unwrap_or((0, 0));
+            out.insert(
+                form_id,
+                NpcRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    is_female,
+                    level,
+                    base_health: base_health.unwrap_or(50),
+                    aggression,
+                    services,
+                    race_id,
+                    voice_type_id,
+                    template_id,
+                    hair_id,
+                    hair_color,
+                    eyes_id,
+                    head_parts,
+                    skeleton_model,
+                    inventory,
+                    item_counts,
+                    factions,
+                    packages,
+                    script_id,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_creatures_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CreaRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CREA" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut skeleton_model = None;
+        let mut model_parts = Vec::new();
+        let mut voice_type_id = None;
+        let mut template_id = None;
+        let mut base_scale = None;
+        let mut level = None;
+        let mut data_stats: Option<(u16, i16)> = None;
+        let mut aggression = None;
+        let mut inventory = Vec::new();
+        let mut factions = Vec::new();
+        let mut packages = Vec::new();
+        let mut script_id = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"SCRI" if sub_data.len() >= 4 => {
+                    script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"MODL" if skeleton_model.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        skeleton_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"NIFZ" => {
+                    for part in sub_data.split(|&b| b == 0) {
+                        if !part.is_empty() {
+                            model_parts.push(decode_esm_text(part));
+                        }
+                    }
+                }
+                b"VTCK" if sub_data.len() >= 4 => {
+                    voice_type_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"TPLT" if sub_data.len() >= 4 => {
+                    template_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"BNAM" if sub_data.len() >= 4 => {
+                    let sc = f32_le(&sub_data[0..4]);
+                    if sc.is_finite() && sc > 0.05 && sc < 20.0 {
+                        base_scale = Some(sc);
+                    }
+                }
+                b"ACBS" if sub_data.len() >= 10 => {
+                    level = Some(i16::from_le_bytes([sub_data[8], sub_data[9]]));
+                }
+                b"DATA" if sub_data.len() >= 10 => {
+                    data_stats = Some((
+                        u16::from_le_bytes([sub_data[4], sub_data[5]]),
+                        i16::from_le_bytes([sub_data[8], sub_data[9]]),
+                    ));
+                }
+                b"AIDT" if !sub_data.is_empty() => aggression = Some(sub_data[0]),
+                b"CNTO" if sub_data.len() >= 8 => {
+                    if let Some(item_id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        let count = i32_le(&sub_data[4..8]).max(1);
+                        inventory.push((item_id, count));
+                    }
+                }
+                b"SNAM" if sub_data.len() >= 5 => {
+                    if let Some(fid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        factions.push((fid, sub_data[4] as i8));
+                    }
+                }
+                b"PKID" if sub_data.len() >= 4 => {
+                    if let Some(pid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        packages.push(pid);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !full_name.is_empty() {
+                existing.full_name = full_name;
+            }
+            if let Some(m) = skeleton_model {
+                existing.skeleton_model = Some(m);
+            }
+            if !model_parts.is_empty() {
+                existing.model_parts = model_parts;
+            }
+            if let Some(id) = voice_type_id {
+                existing.voice_type_id = Some(id);
+            }
+            if let Some(id) = template_id {
+                existing.template_id = Some(id);
+            }
+            if let Some(sc) = base_scale {
+                existing.base_scale = sc;
+            }
+            if let Some(lvl) = level {
+                existing.level = lvl;
+            }
+            if let Some((hp, dmg)) = data_stats {
+                existing.health = hp;
+                existing.attack_damage = dmg;
+            }
+            if let Some(a) = aggression {
+                existing.aggression = a;
+            }
+            if !inventory.is_empty() {
+                existing.inventory = inventory;
+            }
+            if !factions.is_empty() {
+                existing.factions = factions;
+            }
+            if !packages.is_empty() {
+                existing.packages = packages;
+            }
+            if let Some(s) = script_id {
+                existing.script_id = Some(s);
+            }
+        } else {
+            let (health, attack_damage) = data_stats.unwrap_or((0, 0));
+            out.insert(
+                form_id,
+                CreaRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    skeleton_model,
+                    model_parts,
+                    voice_type_id,
+                    template_id,
+                    base_scale: base_scale.unwrap_or(1.0),
+                    level: level.unwrap_or(1),
+                    health,
+                    attack_damage,
+                    aggression: aggression.unwrap_or(0),
+                    inventory,
+                    factions,
+                    packages,
+                    script_id,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_quests_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, QuestRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"QUST" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut script_id = None;
+        let mut stages: Vec<QuestStage> = Vec::new();
+        let mut objectives: Vec<QuestObjective> = Vec::new();
+        let mut cur_stage_idx: Option<usize> = None;
+        let mut cur_scda: Option<Vec<u8>> = None;
+        let mut cur_scro: Vec<u32> = Vec::new();
+        let mut cur_obj_idx: Option<usize> = None;
+
+        let flush_stage_script = |stages: &mut [QuestStage],
+                                  cur_stage_idx: Option<usize>,
+                                  cur_scda: &mut Option<Vec<u8>>,
+                                  cur_scro: &mut Vec<u32>| {
+            if let Some(bytecode) = cur_scda.take() {
+                if !bytecode.is_empty() {
+                    if let Some(si) = cur_stage_idx {
+                        stages[si].result_scripts.push(CompiledScript {
+                            bytecode,
+                            refs: std::mem::take(cur_scro),
+                        });
+                        return;
+                    }
+                }
+            }
+            cur_scro.clear();
+        };
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"SCRI" if sub_data.len() >= 4 => {
+                    script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"INDX" if sub_data.len() >= 2 => {
+                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+                    let idx = i16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    if let Some(existing) = stages.iter().position(|s| s.index == idx) {
+                        cur_stage_idx = Some(existing);
+                    } else {
+                        stages.push(QuestStage {
+                            index: idx,
+                            log_entry: String::new(),
+                            result_scripts: Vec::new(),
+                        });
+                        cur_stage_idx = Some(stages.len() - 1);
+                    }
+                }
+                b"CNAM" => {
+                    if let Some(si) = cur_stage_idx {
+                        let txt = read_cstr(sub_data);
+                        if !txt.is_empty() && stages[si].log_entry.is_empty() {
+                            stages[si].log_entry = txt;
+                        }
+                    }
+                }
+                b"SCHR" | b"NEXT" => {
+                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+                }
+                b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
+                    cur_scda = Some(sub_data.to_vec());
+                }
+                b"SCRO" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
+                    cur_scro.push(remapper.remap(u32_le(&sub_data[0..4])));
+                }
+                b"QOBJ" if sub_data.len() >= 4 => {
+                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+                    cur_stage_idx = None;
+                    let idx = i32_le(&sub_data[0..4]);
+                    objectives.push(QuestObjective {
+                        index: idx,
+                        text: String::new(),
+                        target_refs: Vec::new(),
+                    });
+                    cur_obj_idx = Some(objectives.len() - 1);
+                }
+                b"NNAM" => {
+                    if let Some(oi) = cur_obj_idx {
+                        let txt = read_cstr(sub_data);
+                        if !txt.is_empty() {
+                            objectives[oi].text = txt;
+                        }
+                    }
+                }
+                b"QSTA" if sub_data.len() >= 4 => {
+                    if let Some(oi) = cur_obj_idx {
+                        if let Some(tref) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                            if !objectives[oi].target_refs.contains(&tref) {
+                                objectives[oi].target_refs.push(tref);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+        objectives.retain(|o| !o.text.is_empty() || !o.target_refs.is_empty());
+
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !full_name.is_empty() {
+                existing.full_name = full_name;
+            }
+            if let Some(s) = script_id {
+                existing.script_id = Some(s);
+            }
+            for st in stages {
+                if let Some(ex) = existing.stages.iter_mut().find(|s| s.index == st.index) {
+                    if !st.log_entry.is_empty() {
+                        ex.log_entry = st.log_entry;
+                    }
+                    if !st.result_scripts.is_empty() {
+                        ex.result_scripts = st.result_scripts;
+                    }
+                } else {
+                    existing.stages.push(st);
+                }
+            }
+            existing.stages.sort_by_key(|s| s.index);
+            for obj in objectives {
+                if let Some(ex) = existing.objectives.iter_mut().find(|o| o.index == obj.index) {
+                    if !obj.text.is_empty() {
+                        ex.text = obj.text;
+                    }
+                    if !obj.target_refs.is_empty() {
+                        ex.target_refs = obj.target_refs;
+                    }
+                } else {
+                    existing.objectives.push(obj);
+                }
+            }
+            existing.objectives.sort_by_key(|o| o.index);
+        } else {
+            stages.sort_by_key(|s| s.index);
+            objectives.sort_by_key(|o| o.index);
+            out.insert(
+                form_id,
+                QuestRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    script_id,
+                    stages,
+                    objectives,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_dialogue_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    db: &mut DialogueDatabase,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    let mut info_index_by_id: HashMap<u32, usize> = HashMap::with_capacity(db.infos.len());
+    for (idx, info) in db.infos.iter().enumerate() {
+        info_index_by_id.insert(info.form_id, idx);
+    }
+
+    let mut pos = 0usize;
+    let mut current_dial_id: Option<u32> = None;
+
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            if gtype == 7 {
+                let raw_dial = u32_le(&buf[pos + 8..pos + 12]);
+                let dial_id = current_dial_id.unwrap_or_else(|| remapper.remap(raw_dial));
+                apply_topic_info_children_plugin(
+                    &buf[pos + 24..pos + size],
+                    dial_id,
+                    remapper,
+                    db,
+                    &mut info_index_by_id,
+                    report,
+                )?;
+            }
+            pos += size;
+            continue;
+        }
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"DIAL" {
+            let form_id = remapper.remap(raw_id);
+            if (flags & REC_FLAG_DELETED) != 0 {
+                db.topics.remove(&form_id);
+                if let Some(removed_idxs) = db.topic_infos.remove(&form_id) {
+                    let removed_set: std::collections::HashSet<usize> =
+                        removed_idxs.into_iter().collect();
+                    for list in db.speaker_infos.values_mut() {
+                        list.retain(|idx| !removed_set.contains(idx));
+                    }
+                    for &idx in &removed_set {
+                        if let Some(info) = db.infos.get_mut(idx) {
+                            info.responses.clear();
+                        }
+                    }
+                }
+                current_dial_id = None;
+                report.records_deleted += 1;
+            } else {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                let mut edid = String::new();
+                let mut full_name = String::new();
+                let mut data_fields: Option<(u8, Option<u8>)> = None;
+                for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                    match &sub_sig {
+                        b"EDID" => edid = read_cstr(sub_data),
+                        b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                        b"DATA" if !sub_data.is_empty() => {
+                            let dtype = sub_data[0];
+                            let dflags = if sub_data.len() >= 2 {
+                                Some(sub_data[1])
+                            } else {
+                                None
+                            };
+                            data_fields = Some((dtype, dflags));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(existing) = db.topics.get_mut(&form_id) {
+                    if !edid.is_empty() {
+                        existing.edid = edid;
+                    }
+                    if !full_name.is_empty() {
+                        existing.full_name = full_name;
+                    }
+                    if let Some((dt, df)) = data_fields {
+                        existing.dialogue_type = dt;
+                        if let Some(f) = df {
+                            existing.flags = f;
+                        }
+                    }
+                } else {
+                    let (dialogue_type, dflags) = data_fields
+                        .map(|(t, f)| (t, f.unwrap_or(0)))
+                        .unwrap_or((0, 0));
+                    db.topics.insert(
+                        form_id,
+                        DialogueTopic {
+                            form_id,
+                            edid,
+                            full_name,
+                            dialogue_type,
+                            flags: dflags,
+                        },
+                    );
+                }
+                current_dial_id = Some(form_id);
+                report.dialogue_topics_applied += 1;
+                report.records_applied += 1;
+            }
+        }
+        pos += 24 + size;
+    }
+
+    Ok(())
+}
+
+fn apply_topic_info_children_plugin(
+    buf: &[u8],
+    dial_id: u32,
+    remapper: &FormIdRemapper,
+    db: &mut DialogueDatabase,
+    info_index_by_id: &mut HashMap<u32, usize>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"INFO" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            if let Some(&idx) = info_index_by_id.get(&form_id) {
+                let old_dial = db.infos[idx].dial_id;
+                db.infos[idx].responses.clear();
+                if let Some(list) = db.topic_infos.get_mut(&old_dial) {
+                    list.retain(|&i| i != idx);
+                }
+                for list in db.speaker_infos.values_mut() {
+                    list.retain(|&i| i != idx);
+                }
+            }
+            report.records_deleted += 1;
+            return Ok(());
+        }
+
+        let body = maybe_decompress(flags, raw)?;
+        let mut quest_id: Option<u32> = None;
+        let mut prompt_override: Option<String> = None;
+        let mut responses = Vec::new();
+        let mut response_numbers = Vec::new();
+        let mut pending_resp_num: Option<u8> = None;
+        let mut conditions = Vec::new();
+        let mut linked_topics = Vec::new();
+        let mut speaker_ids = Vec::new();
+        let mut speaker_override = None;
+        let mut result_scripts: Vec<CompiledScript> = Vec::new();
+        let mut cur_scda: Option<Vec<u8>> = None;
+        let mut cur_scro: Vec<u32> = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"QSTI" if sub_data.len() >= 4 => {
+                    quest_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"RNAM" if prompt_override.is_none() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        prompt_override = Some(s);
+                    }
+                }
+                b"TRDT" if sub_data.len() >= 13 => {
+                    let rn = sub_data[12];
+                    if rn > 0 {
+                        pending_resp_num = Some(rn);
+                    }
+                }
+                b"NAM1" => {
+                    let s = read_cstr(sub_data);
+                    let rnum = pending_resp_num
+                        .take()
+                        .unwrap_or((responses.len() + 1).min(255) as u8);
+                    if !s.is_empty() {
+                        responses.push(s);
+                        response_numbers.push(rnum);
+                    }
+                }
+                b"TCLT" if sub_data.len() >= 4 => {
+                    if let Some(id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        linked_topics.push(id);
+                    }
+                }
+                b"NAME" if sub_data.len() >= 4 => {
+                    speaker_override = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"SCHR" | b"NEXT" => {
+                    if let Some(bytecode) = cur_scda.take() {
+                        if !bytecode.is_empty() {
+                            result_scripts.push(CompiledScript {
+                                bytecode,
+                                refs: std::mem::take(&mut cur_scro),
+                            });
+                        } else {
+                            cur_scro.clear();
+                        }
+                    } else {
+                        cur_scro.clear();
+                    }
+                }
+                b"SCDA" if !sub_data.is_empty() => {
+                    cur_scda = Some(sub_data.to_vec());
+                }
+                b"SCRO" if sub_data.len() >= 4 => {
+                    cur_scro.push(remapper.remap(u32_le(&sub_data[0..4])));
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    let operator = sub_data[0];
+                    let comp_val = f32_le(&sub_data[4..8]);
+                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
+                    let param1 = u32_le(&sub_data[12..16]);
+                    let param2 = u32_le(&sub_data[16..20]);
+                    let run_on = if sub_data.len() >= 24 {
+                        u32_le(&sub_data[20..24])
+                    } else {
+                        0
+                    };
+                    let cond = remapper.remap_condition(Condition {
+                        operator,
+                        comp_val,
+                        func_id,
+                        param1,
+                        param2,
+                        run_on,
+                    });
+                    if cond.func_id == CTDA_GET_IS_ID
+                        && cond.cmp_op() == 0
+                        && (cond.comp_val - 1.0).abs() < 0.01
+                        && cond.param1 != 0
+                        && !speaker_ids.contains(&cond.param1)
+                    {
+                        speaker_ids.push(cond.param1);
+                    }
+                    conditions.push(cond);
+                }
+                _ => {}
+            }
+        }
+        if let Some(bytecode) = cur_scda.take() {
+            if !bytecode.is_empty() {
+                result_scripts.push(CompiledScript {
+                    bytecode,
+                    refs: cur_scro,
+                });
+            }
+        }
+        if let Some(ov) = speaker_override {
+            if !speaker_ids.contains(&ov) {
+                speaker_ids.push(ov);
+            }
+        }
+
+        if let Some(&existing_idx) = info_index_by_id.get(&form_id) {
+            let ex = &mut db.infos[existing_idx];
+            if let Some(q) = quest_id {
+                ex.quest_id = q;
+            }
+            if let Some(p) = prompt_override {
+                ex.prompt_override = Some(p);
+            }
+            if !responses.is_empty() {
+                ex.responses = responses;
+                ex.response_numbers = response_numbers;
+            }
+            if !conditions.is_empty() {
+                ex.conditions = conditions;
+            }
+            if !linked_topics.is_empty() {
+                ex.linked_topics = linked_topics;
+            }
+            if !result_scripts.is_empty() {
+                ex.result_scripts = result_scripts;
+            }
+            if !speaker_ids.is_empty() {
+                ex.speaker_id = speaker_ids.first().copied();
+                for spk in speaker_ids {
+                    let list = db.speaker_infos.entry(spk).or_default();
+                    if !list.contains(&existing_idx) {
+                        list.push(existing_idx);
+                    }
+                }
+            }
+            report.dialogue_infos_applied += 1;
+            report.records_applied += 1;
+        } else if !responses.is_empty() {
+            let primary_speaker = speaker_ids.first().copied();
+            let idx = db.infos.len();
+            db.infos.push(DialogueInfo {
+                form_id,
+                dial_id,
+                quest_id: quest_id.unwrap_or(0),
+                prompt_override,
+                responses,
+                response_numbers,
+                conditions,
+                linked_topics,
+                speaker_id: primary_speaker,
+                result_scripts,
+            });
+            info_index_by_id.insert(form_id, idx);
+            db.topic_infos.entry(dial_id).or_default().push(idx);
+            for spk in speaker_ids {
+                db.speaker_infos.entry(spk).or_default().push(idx);
+            }
+            report.dialogue_infos_applied += 1;
+            report.records_applied += 1;
+        }
+        Ok(())
+    })
+}
+
+fn apply_messages_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, MessageRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"MESG" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut title = String::new();
+        let mut desc = String::new();
+        let mut dnam_flags = None;
+        let mut buttons = Vec::new();
+        let mut icon_id = None;
+        let mut display_time = None;
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if title.is_empty() => title = read_cstr(sub_data),
+                b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
+                b"DNAM" if sub_data.len() >= 4 => dnam_flags = Some(u32_le(&sub_data[0..4])),
+                b"DNAM" if !sub_data.is_empty() => dnam_flags = Some(sub_data[0] as u32),
+                b"INAM" if sub_data.len() >= 4 => {
+                    icon_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"TNAM" if sub_data.len() >= 4 => display_time = Some(u32_le(&sub_data[0..4])),
+                b"ITXT" => {
+                    let label = read_cstr(sub_data);
+                    if !label.is_empty() {
+                        buttons.push(label);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !title.is_empty() {
+                existing.title = title;
+            }
+            if !desc.is_empty() {
+                existing.desc = desc;
+            }
+            if let Some(f) = dnam_flags {
+                existing.flags = f;
+            }
+            if !buttons.is_empty() {
+                existing.buttons = buttons;
+            }
+            if let Some(ic) = icon_id {
+                existing.icon_id = Some(ic);
+            }
+            if let Some(dt) = display_time {
+                existing.display_time = dt;
+            }
+        } else {
+            out.insert(
+                form_id,
+                MessageRecord {
+                    form_id,
+                    edid,
+                    title,
+                    desc,
+                    flags: dnam_flags.unwrap_or(0),
+                    buttons,
+                    icon_id,
+                    display_time: display_time.unwrap_or(0),
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_loading_screens_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut Vec<LoadingScreenRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"LSCR" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            let before = out.len();
+            out.retain(|r| r.form_id != form_id);
+            if out.len() < before {
+                report.records_deleted += 1;
+            }
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut icon = String::new();
+        let mut desc = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"ICON" if icon.is_empty() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        icon = ensure_textures_prefix(&s);
+                    }
+                }
+                b"DESC" if desc.is_empty() => {
+                    desc = read_cstr(sub_data).trim().to_string();
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.iter_mut().find(|r| r.form_id == form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !icon.is_empty() {
+                existing.icon = icon;
+            }
+            if !desc.is_empty() {
+                existing.desc = desc;
+            }
+            report.records_applied += 1;
+        } else if !desc.is_empty() || !icon.is_empty() {
+            out.push(LoadingScreenRecord {
+                form_id,
+                edid,
+                icon,
+                desc,
+            });
+            report.records_applied += 1;
+        }
+        Ok(())
+    })
+}
+
+fn apply_factions_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, String>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"FACT" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            if &sub_sig == b"EDID" {
+                edid = read_cstr(sub_data);
+                break;
+            }
+        }
+        if !edid.is_empty() {
+            out.insert(form_id, edid);
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_reputations_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ReputationRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"REPU" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut icon = String::new();
+        let mut scale_val = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" => full_name = read_cstr(sub_data),
+                b"ICON" if icon.is_empty() => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        icon = ensure_textures_prefix(&s);
+                    }
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    let v = f32_le(&sub_data[0..4]);
+                    if v.is_finite() && v > 0.0 {
+                        scale_val = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !full_name.is_empty() {
+                existing.full_name = full_name;
+            }
+            if !icon.is_empty() {
+                existing.icon = icon;
+            }
+            if let Some(sc) = scale_val {
+                existing.positive_threshold = sc;
+                existing.negative_threshold = sc;
+            }
+        } else {
+            let sc = scale_val.unwrap_or(30.0);
+            out.insert(
+                form_id,
+                ReputationRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    icon,
+                    positive_threshold: sc,
+                    negative_threshold: sc,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_globals_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, GlobalRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"GLOB" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut value_type = None;
+        let mut value = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FNAM" if !sub_data.is_empty() => value_type = Some(sub_data[0]),
+                b"FLTV" if sub_data.len() >= 4 => {
+                    let v = f32_le(&sub_data[0..4]);
+                    if v.is_finite() {
+                        value = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if let Some(vt) = value_type {
+                existing.value_type = vt;
+            }
+            if let Some(v) = value {
+                existing.value = v;
+            }
+        } else {
+            out.insert(
+                form_id,
+                GlobalRecord {
+                    form_id,
+                    edid,
+                    value_type: value_type.unwrap_or(b'f'),
+                    value: value.unwrap_or(0.0),
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_packages_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, PackageRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"PACK" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut pkdt: Option<(u32, u8)> = None;
+        let mut schedule: Option<PackageSchedule> = None;
+        let mut location: Option<PackageLocation> = None;
+        let mut location_alt: Option<PackageLocation> = None;
+        let mut target: Option<PackageTarget> = None;
+        let mut conditions = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"PKDT" if sub_data.len() >= 5 => {
+                    pkdt = Some((u32_le(&sub_data[0..4]), sub_data[4]));
+                }
+                b"PSDT" if sub_data.len() >= 5 => {
+                    let dur_raw = if sub_data.len() >= 8 {
+                        i32_le(&sub_data[4..8])
+                    } else {
+                        sub_data[4] as i32
+                    };
+                    schedule = Some(PackageSchedule {
+                        month: sub_data[0] as i8,
+                        day_of_week: sub_data[1] as i8,
+                        date: sub_data[2],
+                        hour: sub_data[3] as i8,
+                        duration: dur_raw.clamp(0, 255) as u8,
+                    });
+                }
+                b"PLDT" if sub_data.len() >= 12 => {
+                    let loc_type = i32_le(&sub_data[0..4]);
+                    let raw_loc = u32_le(&sub_data[4..8]);
+                    let loc_id = if matches!(loc_type, 0 | 1 | 4) && raw_loc != 0 {
+                        remapper.remap(raw_loc)
+                    } else {
+                        raw_loc
+                    };
+                    location = Some(PackageLocation {
+                        loc_type,
+                        loc_id,
+                        radius: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PLD2" if sub_data.len() >= 12 => {
+                    let loc_type = i32_le(&sub_data[0..4]);
+                    let raw_loc = u32_le(&sub_data[4..8]);
+                    let loc_id = if matches!(loc_type, 0 | 1 | 4) && raw_loc != 0 {
+                        remapper.remap(raw_loc)
+                    } else {
+                        raw_loc
+                    };
+                    location_alt = Some(PackageLocation {
+                        loc_type,
+                        loc_id,
+                        radius: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
+                    let target_type = i32_le(&sub_data[0..4]);
+                    let raw_tid = u32_le(&sub_data[4..8]);
+                    let target_id = if matches!(target_type, 0 | 1) && raw_tid != 0 {
+                        remapper.remap(raw_tid)
+                    } else {
+                        raw_tid
+                    };
+                    target = Some(PackageTarget {
+                        target_type,
+                        target_id,
+                        count_or_dist: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"CTDA" if sub_data.len() >= 20 => {
+                    let cond = remapper.remap_condition(Condition {
+                        operator: sub_data[0],
+                        comp_val: f32_le(&sub_data[4..8]),
+                        func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
+                        param1: u32_le(&sub_data[12..16]),
+                        param2: u32_le(&sub_data[16..20]),
+                        run_on: if sub_data.len() >= 24 {
+                            u32_le(&sub_data[20..24])
+                        } else {
+                            0
+                        },
+                    });
+                    conditions.push(cond);
+                }
+                _ => {}
+            }
+        }
+        let final_loc = location.or(location_alt);
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if let Some((f, pt)) = pkdt {
+                existing.flags = f;
+                existing.package_type = pt;
+            }
+            if let Some(s) = schedule {
+                existing.schedule = s;
+            }
+            if let Some(l) = final_loc {
+                existing.location = Some(l);
+            }
+            if let Some(t) = target {
+                existing.target = Some(t);
+            }
+            if !conditions.is_empty() {
+                existing.conditions = conditions;
+            }
+        } else {
+            let (pk_flags, package_type) = pkdt.unwrap_or((0, PACK_TYPE_SANDBOX));
+            out.insert(
+                form_id,
+                PackageRecord {
+                    form_id,
+                    edid,
+                    flags: pk_flags,
+                    package_type,
+                    schedule: schedule.unwrap_or_default(),
+                    location: final_loc,
+                    target,
+                    conditions,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_scripts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ScriptRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"SCPT" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut ref_count = 0u32;
+        let mut compiled_size = 0u32;
+        let mut var_count = 0u32;
+        let mut script_type = 0u32;
+        let mut bytecode = Vec::new();
+        let mut vars = Vec::new();
+        let mut pending_var: Option<(u32, u8)> = None;
+        let mut refs = Vec::new();
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"SCHR" if sub_data.len() >= 20 => {
+                    ref_count = u32_le(&sub_data[4..8]);
+                    compiled_size = u32_le(&sub_data[8..12]);
+                    var_count = u32_le(&sub_data[12..16]);
+                    script_type = u32_le(&sub_data[16..20]);
+                }
+                b"SCDA" => bytecode = sub_data.to_vec(),
+                b"SLSD" if sub_data.len() >= 17 => {
+                    pending_var = Some((u32_le(&sub_data[0..4]), sub_data[16]));
+                }
+                b"SCVR" => {
+                    let name = read_cstr(sub_data);
+                    if let Some((index, var_type)) = pending_var.take() {
+                        vars.push(ScriptVar {
+                            index,
+                            var_type,
+                            name,
+                        });
+                    }
+                }
+                b"SCRO" if sub_data.len() >= 4 => {
+                    refs.push(remapper.remap(u32_le(&sub_data[0..4])));
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            ScriptRecord {
+                form_id,
+                edid,
+                script_type,
+                ref_count,
+                compiled_size,
+                var_count,
+                bytecode,
+                vars,
+                refs,
+            },
+        );
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_voice_types_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, String>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"VTYP" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            if &sub_sig == b"EDID" {
+                let edid = read_cstr(sub_data);
+                if !edid.is_empty() {
+                    out.insert(form_id, edid);
+                }
+                break;
+            }
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_sounds_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, SoundRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"SOUN" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut filename = String::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FNAM" => filename = ensure_sound_prefix(&read_cstr(sub_data)),
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if !filename.is_empty() {
+                existing.filename = filename;
+            }
+        } else if !filename.is_empty() {
+            out.insert(
+                form_id,
+                SoundRecord {
+                    form_id,
+                    edid,
+                    filename,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_cells_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CELL" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            let before = esm.interior_cells.len();
+            esm.interior_cells.retain(|c| c.form_id != form_id);
+            if esm.interior_cells.len() < before {
+                report.records_deleted += 1;
+            }
+            for w in &mut esm.worlds {
+                let wb = w.cells.len();
+                w.cells.retain(|c| c.form_id != form_id);
+                if w.cells.len() < wb {
+                    w.grid_index.clear();
+                    for (idx, c) in w.cells.iter().enumerate() {
+                        if let Some(g) = c.grid {
+                            w.grid_index.insert(g, idx);
+                        }
+                    }
+                    report.records_deleted += 1;
+                }
+            }
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let parsed = parse_cell_meta(form_id, None, &body);
+        let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
+
+        let mut updated = false;
+        for c in &mut esm.interior_cells {
+            if c.form_id == form_id {
+                if !parsed.edid.is_empty() {
+                    c.edid = parsed.edid.clone();
+                }
+                if !parsed.full_name.is_empty() {
+                    c.full_name = parsed.full_name.clone();
+                }
+                if owner_remapped.is_some() {
+                    c.owner_id = owner_remapped;
+                }
+                if parsed.lighting.is_some() {
+                    c.lighting = parsed.lighting;
+                }
+                updated = true;
+            }
+        }
+        for w in &mut esm.worlds {
+            for c in &mut w.cells {
+                if c.form_id == form_id {
+                    if !parsed.edid.is_empty() {
+                        c.edid = parsed.edid.clone();
+                    }
+                    if !parsed.full_name.is_empty() {
+                        c.full_name = parsed.full_name.clone();
+                    }
+                    if owner_remapped.is_some() {
+                        c.owner_id = owner_remapped;
+                    }
+                    if parsed.lighting.is_some() {
+                        c.lighting = parsed.lighting;
+                    }
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            report.cells_updated += 1;
+            report.records_applied += 1;
+        }
+        Ok(())
+    })
+}
+
+fn apply_worlds_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig == b"WRLD" && (flags & REC_FLAG_DELETED) == 0 {
+            let form_id = remapper.remap(raw_id);
+            let body = maybe_decompress(flags, raw)?;
+            let mut edid = String::new();
+            let mut full_name = String::new();
+            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                match &sub_sig {
+                    b"EDID" => edid = read_cstr(sub_data),
+                    b"FULL" => full_name = read_cstr(sub_data),
+                    _ => {}
+                }
+            }
+            for w in &mut esm.worlds {
+                if w.form_id == form_id {
+                    if !edid.is_empty() {
+                        w.edid = edid.clone();
+                    }
+                    if !full_name.is_empty() {
+                        w.full_name = full_name.clone();
+                    }
+                    report.records_applied += 1;
+                }
+            }
+        } else if &sig == b"CELL" {
+            let form_id = remapper.remap(raw_id);
+            if (flags & REC_FLAG_DELETED) != 0 {
+                for w in &mut esm.worlds {
+                    let wb = w.cells.len();
+                    w.cells.retain(|c| c.form_id != form_id);
+                    if w.cells.len() < wb {
+                        w.grid_index.clear();
+                        for (idx, c) in w.cells.iter().enumerate() {
+                            if let Some(g) = c.grid {
+                                w.grid_index.insert(g, idx);
+                            }
+                        }
+                        report.records_deleted += 1;
+                    }
+                }
+                return Ok(());
+            }
+            let body = maybe_decompress(flags, raw)?;
+            let parsed = parse_cell_meta(form_id, None, &body);
+            let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
+            for w in &mut esm.worlds {
+                for c in &mut w.cells {
+                    if c.form_id == form_id {
+                        if !parsed.edid.is_empty() {
+                            c.edid = parsed.edid.clone();
+                        }
+                        if !parsed.full_name.is_empty() {
+                            c.full_name = parsed.full_name.clone();
+                        }
+                        if owner_remapped.is_some() {
+                            c.owner_id = owner_remapped;
+                        }
+                        report.cells_updated += 1;
+                        report.records_applied += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Forward-friendly buffered reader that uses `seek_relative` on small forward skips so the
@@ -2561,6 +5360,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
             let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
             let mut edid = String::new();
             let mut full_name = String::new();
+            let mut desc = String::new();
             let mut model = None;
             let mut ground_model = None;
             let mut alt_textures = Vec::new();
@@ -2572,6 +5372,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
                     b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                    b"DESC" if desc.is_empty() => desc = read_cstr(sub_data),
                     b"SCRI" if sub_data.len() >= 4 => {
                         let id = u32_le(&sub_data[0..4]);
                         if id != 0 {
@@ -2621,6 +5422,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
                     sig,
                     edid,
                     full_name,
+                    desc,
                     model,
                     alt_textures,
                     open_sound_id,
@@ -5273,9 +8075,74 @@ impl<'a> Iterator for SubrecordIter<'a> {
     }
 }
 
-fn read_cstr(data: &[u8]) -> String {
+/// Smart pure-Rust Bethesda string decoder:
+/// 1. Accepts valid ASCII and UTF-8 directly (zero overhead for English and UTF-8 Chinese `.esp`s).
+/// 2. Detects GB18030 / GBK (Windows CP936) community Chinese `.esp` localization strings when
+///    multi-byte GB2312/GBK high-byte pairs are present, decoding cleanly via `encoding_rs::GB18030`.
+/// 3. Falls back to `WINDOWS_1252` for single-byte Western accented/curly-quote characters
+///    (e.g. `Don\x92t`, `caf\xE9`, `Se\xF1or`) so English ESM punctuation renders crisply.
+pub fn decode_esm_text(data: &[u8]) -> String {
     let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-    String::from_utf8_lossy(&data[..end]).into_owned()
+    let slice = &data[..end];
+    if slice.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return s.to_string();
+    }
+
+    let mut gb2312_pairs = 0usize;
+    let mut gbk_hi_pairs = 0usize;
+    let mut isolated_high = 0usize;
+    let mut i = 0usize;
+    while i < slice.len() {
+        let b0 = slice[i];
+        if b0 < 0x80 {
+            i += 1;
+            continue;
+        }
+        if (0x81..=0xFE).contains(&b0) && i + 1 < slice.len() {
+            let b1 = slice[i + 1];
+            if (0xA1..=0xFE).contains(&b0) && (0xA1..=0xFE).contains(&b1) {
+                gb2312_pairs += 1;
+                i += 2;
+                continue;
+            }
+            if (0x80..=0xFE).contains(&b1) {
+                gbk_hi_pairs += 1;
+                i += 2;
+                continue;
+            }
+            if (0x40..=0x7E).contains(&b1) {
+                i += 2;
+                continue;
+            }
+        }
+        isolated_high += 1;
+        i += 1;
+    }
+
+    if let Some(decoded) =
+        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(slice)
+    {
+        if gb2312_pairs > 0 || gbk_hi_pairs > 0 {
+            return decoded.into_owned();
+        }
+    } else if gb2312_pairs >= 2 && gb2312_pairs > isolated_high * 2 {
+        return encoding_rs::GB18030
+            .decode_without_bom_handling(slice)
+            .0
+            .into_owned();
+    }
+
+    encoding_rs::WINDOWS_1252
+        .decode_without_bom_handling(slice)
+        .0
+        .into_owned()
+}
+
+fn read_cstr(data: &[u8]) -> String {
+    decode_esm_text(data)
 }
 
 #[inline]
@@ -6813,5 +9680,384 @@ mod tests {
             .filter(|r| esm.base_objects.get(&r.base_id).map(|b| b.is_radio_object()).unwrap_or(false))
             .count();
         assert!(saloon_radios >= 1, "expected tabletop Radio in GSProspectorSaloonInterior");
+    }
+
+    #[test]
+    fn decode_esm_text_handles_utf8_gb18030_and_windows1252() {
+        // Pure ASCII
+        assert_eq!(decode_esm_text(b"Doc Mitchell\0trailing"), "Doc Mitchell");
+
+        // UTF-8 Chinese
+        let utf8_zh = "米切尔医生 · 哔哔小子 3000 · 勘探者酒馆\0".as_bytes();
+        assert_eq!(decode_esm_text(utf8_zh), "米切尔医生 · 哔哔小子 3000 · 勘探者酒馆");
+
+        // GB18030 / GBK (Windows CP936) Chinese strings encoded directly
+        for expected in [
+            "米切尔医生",
+            "哔哔小子 3000",
+            "勘探者酒馆",
+            "9毫米手枪 (Goodsprings)",
+            "醒来了？放轻松，你头部中了一枪。",
+        ] {
+            let (gb_bytes, _, had_unmapped) = encoding_rs::GB18030.encode(expected);
+            assert!(!had_unmapped, "failed encoding {expected} to GB18030");
+            let mut nul_term = gb_bytes.into_owned();
+            nul_term.push(0);
+            assert_eq!(
+                decode_esm_text(&nul_term),
+                expected,
+                "GB18030 decode mismatch for {expected}"
+            );
+        }
+
+        // Windows-1252 Western punctuation & accented letters must NOT be garbled as GBK!
+        assert_eq!(decode_esm_text(b"Don\x92t worry, Se\xf1or.\0"), "Don\u{2019}t worry, Se\u{00f1}or.");
+        assert_eq!(decode_esm_text(b"Mojave caf\xe9\0"), "Mojave caf\u{00e9}");
+        assert_eq!(decode_esm_text(b"\x93Goodsprings\x94\0"), "\u{201c}Goodsprings\u{201d}");
+    }
+
+    #[test]
+    fn apply_plugin_merges_gb18030_overrides_mast_remapping_and_deletions() {
+        let to_gbk = |s: &str| -> Vec<u8> {
+            let mut v = encoding_rs::GB18030.encode(s).0.into_owned();
+            v.push(0);
+            v
+        };
+
+        // 1. Build minimal master ESM (`MasterTest.esm`)
+        let mut esm_bytes = Vec::new();
+        esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
+
+        // NPC_: Doc Mitchell (0x0010_4C0C) + Deleted NPC (0x0010_9999)
+        let doc_npc = rec(
+            b"NPC_",
+            0,
+            0x0010_4C0C,
+            &[
+                sub(b"EDID", b"DocMitchell\0"),
+                sub(b"FULL", b"Doc Mitchell\0"),
+                sub(b"RNAM", &0x0000_0019u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+        let dead_npc = rec(
+            b"NPC_",
+            0,
+            0x0010_9999,
+            &[sub(b"EDID", b"TempNpc\0"), sub(b"FULL", b"Remove Me\0")].concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"NPC_", 0, &[doc_npc, dead_npc].concat()));
+
+        // WEAP: 9mm Pistol (0x000E_3778)
+        let mut wdata = Vec::new();
+        wdata.extend_from_slice(&100i32.to_le_bytes()); // value
+        wdata.extend_from_slice(&125i32.to_le_bytes()); // health
+        wdata.extend_from_slice(&1.5f32.to_le_bytes()); // weight
+        wdata.extend_from_slice(&16u16.to_le_bytes()); // dmg
+        wdata.push(13); // clip
+        let weap_rec = rec(
+            b"WEAP",
+            0,
+            0x000E_3778,
+            &[
+                sub(b"EDID", b"WeapNV9mmPistol\0"),
+                sub(b"FULL", b"9mm Pistol\0"),
+                sub(b"MODL", b"weapons\\1handpistol\\9mmpistol.nif\0"),
+                sub(b"DATA", &wdata),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"WEAP", 0, &weap_rec));
+
+        // QUST: VCG01 (0x0010_4C1C)
+        let qust_rec = rec(
+            b"QUST",
+            0,
+            0x0010_4C1C,
+            &[
+                sub(b"EDID", b"VCG01\0"),
+                sub(b"FULL", b"Ain't That a Kick in the Head\0"),
+                sub(b"INDX", &10i16.to_le_bytes()),
+                sub(b"CNAM", b"Talk to Doc Mitchell.\0"),
+                sub(b"QOBJ", &10i32.to_le_bytes()),
+                sub(b"NNAM", b"Follow Doc Mitchell.\0"),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"QUST", 0, &qust_rec));
+
+        // DIAL + INFO: GREETING (0x0000_0018 -> keep > 0x800 for override test: 0x0010_5000)
+        let mut ctda_doc = vec![0u8; 24];
+        ctda_doc[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        ctda_doc[8..10].copy_from_slice(&CTDA_GET_IS_ID.to_le_bytes());
+        ctda_doc[12..16].copy_from_slice(&0x0010_4C0Cu32.to_le_bytes());
+        let dial_rec = rec(
+            b"DIAL",
+            0,
+            0x0010_5000,
+            &[
+                sub(b"EDID", b"GREETING\0"),
+                sub(b"FULL", b"Hello\0"),
+                sub(b"DATA", &[0u8, 0x02u8]),
+            ]
+            .concat(),
+        );
+        let info_rec = rec(
+            b"INFO",
+            0,
+            0x0010_5001,
+            &[
+                sub(b"QSTI", &0x0010_4C1Cu32.to_le_bytes()),
+                sub(b"NAM1", b"Whoa. Easy there. You've been out cold.\0"),
+                sub(b"RNAM", b"Who are you?\0"),
+                sub(b"CTDA", &ctda_doc),
+            ]
+            .concat(),
+        );
+        let dial_children = grup(&0x0010_5000u32.to_le_bytes(), 7, &info_rec);
+        esm_bytes.extend_from_slice(&grup(b"DIAL", 0, &[dial_rec, dial_children].concat()));
+
+        // MESG (0x0010_6000)
+        let mesg_rec = rec(
+            b"MESG",
+            0,
+            0x0010_6000,
+            &[
+                sub(b"EDID", b"VCG01PipBoyMsg\0"),
+                sub(b"FULL", b"Pip-Boy 3000\0"),
+                sub(b"DESC", b"Press Tab to open your Pip-Boy.\0"),
+                sub(b"DNAM", &1u32.to_le_bytes()),
+                sub(b"ITXT", b"OK\0"),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"MESG", 0, &mesg_rec));
+
+        // LSCR (0x0010_7000)
+        let lscr_rec = rec(
+            b"LSCR",
+            0,
+            0x0010_7000,
+            &[
+                sub(b"EDID", b"LoadGoodsprings\0"),
+                sub(b"DESC", b"Goodsprings is a quiet Mojave settlement.\0"),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"LSCR", 0, &lscr_rec));
+
+        // REPU (0x0010_4C22)
+        let repu_rec = rec(
+            b"REPU",
+            0,
+            0x0010_4C22,
+            &[
+                sub(b"EDID", b"RepNVGoodsprings\0"),
+                sub(b"FULL", b"Goodsprings\0"),
+                sub(b"DATA", &15.0f32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"REPU", 0, &repu_rec));
+
+        // CELL (0x0010_4C00)
+        let cell_rec = rec(
+            b"CELL",
+            0,
+            0x0010_4C00,
+            &[
+                sub(b"EDID", b"GSDocMitchellHouse\0"),
+                sub(b"FULL", b"Doc Mitchell's House\0"),
+                sub(b"DATA", &[0x01u8]),
+            ]
+            .concat(),
+        );
+        esm_bytes.extend_from_slice(&grup(b"CELL", 0, &cell_rec));
+
+        let dir = std::env::temp_dir().join(format!("openbryo_esp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let esm_path = dir.join("FalloutNV.esm");
+        std::fs::write(&esm_path, &esm_bytes).unwrap();
+
+        let mut esm = EsmIndex::open(&esm_path).unwrap();
+        assert_eq!(esm.npcs[&0x0010_4C0C].full_name, "Doc Mitchell");
+        assert!(esm.npcs.contains_key(&0x0010_9999));
+
+        // 2. Build GB18030 Chinese translation + mod `.esp` with TES4 MAST = FalloutNV.esm
+        let mut esp_bytes = Vec::new();
+        esp_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &sub(b"MAST", b"FalloutNV.esm\0")));
+
+        // Override Doc Mitchell (FULL only -> preserves RNAM race_id!), Delete TempNpc, Add new NPC (0x0100_0801)
+        let npc_ov = rec(
+            b"NPC_",
+            0,
+            0x0010_4C0C,
+            &[sub(b"FULL", &to_gbk("米切尔医生"))].concat(),
+        );
+        let npc_del = rec(b"NPC_", REC_FLAG_DELETED, 0x0010_9999, &[]);
+        let npc_new = rec(
+            b"NPC_",
+            0,
+            0x0100_0801,
+            &[sub(b"EDID", b"ModCourierHelper\0"), sub(b"FULL", &to_gbk("莫哈韦向导"))].concat(),
+        );
+        esp_bytes.extend_from_slice(&grup(b"NPC_", 0, &[npc_ov, npc_del, npc_new].concat()));
+
+        // Override 9mm Pistol name ONLY (must preserve model & damage=16!)
+        let weap_ov = rec(
+            b"WEAP",
+            0,
+            0x000E_3778,
+            &sub(b"FULL", &to_gbk("9毫米手枪")),
+        );
+        esp_bytes.extend_from_slice(&grup(b"WEAP", 0, &weap_ov));
+
+        // Override Quest title, stage log, and objective
+        let qust_ov = rec(
+            b"QUST",
+            0,
+            0x0010_4C1C,
+            &[
+                sub(b"FULL", &to_gbk("当头一棒")),
+                sub(b"INDX", &10i16.to_le_bytes()),
+                sub(b"CNAM", &to_gbk("与米切尔医生交谈。")),
+                sub(b"QOBJ", &10i32.to_le_bytes()),
+                sub(b"NNAM", &to_gbk("跟随米切尔医生前往活力测试机。")),
+            ]
+            .concat(),
+        );
+        esp_bytes.extend_from_slice(&grup(b"QUST", 0, &qust_ov));
+
+        // Override DIAL FULL + INFO NAM1/RNAM ONLY (must preserve original speaker_id & CTDA!)
+        let dial_ov = rec(
+            b"DIAL",
+            0,
+            0x0010_5000,
+            &sub(b"FULL", &to_gbk("你好")),
+        );
+        let info_ov = rec(
+            b"INFO",
+            0,
+            0x0010_5001,
+            &[
+                sub(b"NAM1", &to_gbk("喔，放轻松，你昏迷了好一阵子。")),
+                sub(b"RNAM", &to_gbk("你是谁？")),
+            ]
+            .concat(),
+        );
+        let dial_ov_children = grup(&0x0010_5000u32.to_le_bytes(), 7, &info_ov);
+        esp_bytes.extend_from_slice(&grup(b"DIAL", 0, &[dial_ov, dial_ov_children].concat()));
+
+        // Override MESG, LSCR, REPU, CELL
+        let mesg_ov = rec(
+            b"MESG",
+            0,
+            0x0010_6000,
+            &[
+                sub(b"FULL", &to_gbk("哔哔小子 3000")),
+                sub(b"DESC", &to_gbk("按 Tab 键打开你的哔哔小子。")),
+                sub(b"ITXT", &to_gbk("确定")),
+            ]
+            .concat(),
+        );
+        esp_bytes.extend_from_slice(&grup(b"MESG", 0, &mesg_ov));
+
+        let lscr_ov = rec(
+            b"LSCR",
+            0,
+            0x0010_7000,
+            &sub(b"DESC", &to_gbk("清泉镇是莫哈韦荒原上宁静的小镇。")),
+        );
+        esp_bytes.extend_from_slice(&grup(b"LSCR", 0, &lscr_ov));
+
+        let repu_ov = rec(
+            b"REPU",
+            0,
+            0x0010_4C22,
+            &sub(b"FULL", &to_gbk("清泉镇")),
+        );
+        esp_bytes.extend_from_slice(&grup(b"REPU", 0, &repu_ov));
+
+        let cell_ov = rec(
+            b"CELL",
+            0,
+            0x0010_4C00,
+            &sub(b"FULL", &to_gbk("米切尔医生的家")),
+        );
+        esp_bytes.extend_from_slice(&grup(b"CELL", 0, &cell_ov));
+
+        let esp_path = dir.join("FNV_Chinese_Patch.esp");
+        std::fs::write(&esp_path, &esp_bytes).unwrap();
+
+        // Also test plugins.txt auto-discovery (skips comments, FalloutNV.esm, missing optional files)
+        std::fs::write(
+            dir.join("plugins.txt"),
+            "# Bethesda load order\nFalloutNV.esm\n*FNV_Chinese_Patch.esp\nMissingOptional.esp\n",
+        )
+        .unwrap();
+        let discovered = discover_plugins_txt(&dir);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].file_name().unwrap(), "FNV_Chinese_Patch.esp");
+
+        // Apply plugin and verify every override, preserved field, remapped FormID, and deletion!
+        let report = esm.apply_plugin(&esp_path).unwrap();
+        assert_eq!(report.plugin_slot, 1);
+        assert_eq!(report.masters, vec!["FalloutNV.esm"]);
+        assert_eq!(report.records_deleted, 1);
+        assert!(report.records_applied >= 10);
+        assert_eq!(report.cells_updated, 1);
+
+        let doc = &esm.npcs[&0x0010_4C0C];
+        assert_eq!(doc.full_name, "米切尔医生");
+        assert_eq!(doc.race_id, Some(0x0000_0019), "translation override must preserve race_id");
+        assert!(!esm.npcs.contains_key(&0x0010_9999), "REC_FLAG_DELETED must remove NPC");
+        assert_eq!(esm.npcs[&0x0100_0801].full_name, "莫哈韦向导");
+
+        let pistol = &esm.weapons[&0x000E_3778];
+        assert_eq!(pistol.full_name, "9毫米手枪");
+        assert_eq!(pistol.base_damage, 16, "translation override must preserve weapon damage");
+        assert_eq!(pistol.model.as_deref(), Some("meshes\\weapons\\1handpistol\\9mmpistol.nif"));
+
+        let q = &esm.quests[&0x0010_4C1C];
+        assert_eq!(q.full_name, "当头一棒");
+        assert_eq!(q.stages[0].log_entry, "与米切尔医生交谈。");
+        assert_eq!(q.objectives[0].text, "跟随米切尔医生前往活力测试机。");
+
+        let db = esm.dialogue();
+        assert_eq!(db.topics[&0x0010_5000].full_name, "你好");
+        assert_eq!(db.infos[0].responses[0], "喔，放轻松，你昏迷了好一阵子。");
+        assert_eq!(db.infos[0].prompt_override.as_deref(), Some("你是谁？"));
+        assert_eq!(db.infos[0].speaker_id, Some(0x0010_4C0C), "INFO override must preserve speaker_id");
+
+        let msg = &esm.messages[&0x0010_6000];
+        assert_eq!(msg.title, "哔哔小子 3000");
+        assert_eq!(msg.desc, "按 Tab 键打开你的哔哔小子。");
+        assert_eq!(msg.buttons, vec!["确定"]);
+
+        assert_eq!(esm.loading_screens[0].desc, "清泉镇是莫哈韦荒原上宁静的小镇。");
+        assert_eq!(esm.reputations[&0x0010_4C22].full_name, "清泉镇");
+        assert_eq!(esm.find_interior_cell("GSDocMitchellHouse").unwrap().full_name, "米切尔医生的家");
+
+        // Second plugin with 2 masters (`FalloutNV.esm`, `FNV_Chinese_Patch.esp`) gets slot 0x02
+        let mut esp2 = Vec::new();
+        esp2.extend_from_slice(&rec(
+            b"TES4",
+            0,
+            0,
+            &[sub(b"MAST", b"FalloutNV.esm\0"), sub(b"MAST", b"FNV_Chinese_Patch.esp\0")].concat(),
+        ));
+        let npc2 = rec(
+            b"NPC_",
+            0,
+            0x0200_0900,
+            &[sub(b"EDID", b"SecondSlotNpc\0"), sub(b"FULL", "二号插件角色\0".as_bytes())].concat(),
+        );
+        esp2.extend_from_slice(&grup(b"NPC_", 0, &npc2));
+        let rep2 = esm.merge_plugin_bytes("SecondPatch.esp", &esp2).unwrap();
+        assert_eq!(rep2.plugin_slot, 2);
+        assert_eq!(esm.npcs[&0x0200_0900].full_name, "二号插件角色");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

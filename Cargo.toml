@@ -15,6 +15,7 @@ license = "MIT"
 repository = "https://github.com/gizlet/openbryo"
 
 [workspace.dependencies]
+encoding_rs = "0.8"
 flate2 = "1.0"
 fontdue = "0.9.5"
 lewton = "0.10.2"

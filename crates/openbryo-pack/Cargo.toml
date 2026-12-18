@@ -9,3 +9,6 @@ repository.workspace = true
 flate2.workspace = true
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
+
+[dev-dependencies]
+encoding_rs.workspace = true

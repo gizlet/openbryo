@@ -7,7 +7,11 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+
+use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress};
 
 use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
@@ -30,9 +34,24 @@ use crate::binio::{BinReader, BinWriter};
 use crate::PACK_SCHEMA_VERSION;
 
 const OBCELL_MAGIC: &[u8; 8] = b"OBCEL01\0";
+/// On-disk zlib-compressed `.obcell` v9 envelope: `b"OBC9"` + `u32` uncompressed byte length + zlib stream.
+pub const OBCELL_ZLIB_MAGIC: &[u8; 4] = b"OBC9";
 
-/// Encode a full `Scene` into compact `.obcell` bytes.
+/// Encode a full `Scene` into compact zlib-compressed `.obcell` v9 bytes (`OBC9` envelope).
 pub fn encode_scene(scene: &Scene) -> Vec<u8> {
+    let raw = encode_scene_raw(scene);
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::default());
+    let _ = enc.write_all(&raw);
+    let compressed = enc.finish().unwrap_or_else(|_| raw.clone());
+    let mut out = Vec::with_capacity(8 + compressed.len());
+    out.extend_from_slice(OBCELL_ZLIB_MAGIC);
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+/// Encode a full `Scene` into uncompressed inner `.obcell` bytes (used internally & for size comparison).
+pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(4 * 1024 * 1024);
     w.write_bytes(OBCELL_MAGIC);
     w.write_u32(PACK_SCHEMA_VERSION);
@@ -316,8 +335,26 @@ pub fn write_scene_file<P: AsRef<Path>>(scene: &Scene, path: P) -> Result<usize>
     Ok(bytes.len())
 }
 
-/// Decode `.obcell` bytes back into a complete `Scene` ready for physics & GPU upload.
+/// Decode `.obcell` bytes (transparently inflating `OBC9` zlib-compressed v9 files with a
+/// single pre-sized allocation) back into a complete `Scene` ready for physics & GPU upload.
 pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
+    if bytes.len() >= 8 && &bytes[0..4] == OBCELL_ZLIB_MAGIC {
+        let uncomp_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if uncomp_len == 0 || uncomp_len > 256 * 1024 * 1024 {
+            return Err(FormatError::InvalidData(format!(
+                "invalid OBC9 uncompressed size {uncomp_len}"
+            )));
+        }
+        let mut raw = Vec::with_capacity(uncomp_len);
+        let mut dec = Decompress::new(true);
+        dec.decompress_vec(&bytes[8..], &mut raw, FlushDecompress::Finish)
+            .map_err(|e| FormatError::InvalidData(format!("OBC9 zlib inflate failed: {e}")))?;
+        return decode_scene_raw(&raw);
+    }
+    decode_scene_raw(bytes)
+}
+
+fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBCELL_MAGIC {
@@ -1367,6 +1404,10 @@ mod tests {
         };
 
         let bytes = encode_scene(&scene);
+        let raw_bytes = encode_scene_raw(&scene);
+        assert_eq!(&bytes[0..4], OBCELL_ZLIB_MAGIC, "v9 .obcell must carry OBC9 magic");
+        let stored_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        assert_eq!(stored_len, raw_bytes.len());
         let dec = decode_scene(&bytes).unwrap();
         assert_eq!(dec.name, "TestCell");
         assert_eq!(dec.batches.len(), 1);
@@ -1398,5 +1439,90 @@ mod tests {
         assert_eq!(dec.collider.triangle_count(), 1);
         let (gz, _) = dec.collider.ground_height_below(20.0, 20.0, 50.0, 100.0).unwrap();
         assert!((gz - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn obcell_v9_zlib_achieves_major_size_reduction_on_mesh_geometry() {
+        let mut verts = Vec::with_capacity(4096);
+        let mut indices = Vec::with_capacity(6144);
+        for i in 0..4096u32 {
+            let x = (i % 64) as f32 * 16.0;
+            let y = (i / 64) as f32 * 16.0;
+            verts.push(Vertex {
+                pos: [x, y, 10.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [x * 0.01, y * 0.01],
+                color: [255, 255, 255, 255],
+            });
+        }
+        for r in 0..63u32 {
+            for c in 0..63u32 {
+                let a = r * 64 + c;
+                indices.extend_from_slice(&[a, a + 1, a + 64, a + 1, a + 65, a + 64]);
+            }
+        }
+        let scene = Scene {
+            name: "BigTerrainCell".into(),
+            display_name: "Big Terrain".into(),
+            cell_form_id: Some(0x1000),
+            cell_owner_id: None,
+            is_interior: false,
+            sun_dir: Vec3::new(0.4, 0.5, 0.7),
+            sun_color: [1.0, 0.9, 0.8],
+            ambient_color: [0.3, 0.3, 0.3],
+            sky_color: [0.5, 0.6, 0.8],
+            ground_color: [0.4, 0.35, 0.3],
+            fog_color: [0.6, 0.55, 0.5],
+            fog_near: 500.0,
+            fog_far: 9000.0,
+            batches: vec![MeshBatch {
+                vertices: verts,
+                indices,
+                texture_path: Some("textures\\landscape\\dirt.dds".into()),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                unlit: false,
+                layer: 0,
+                aabb: Aabb {
+                    min: Vec3::new(0.0, 0.0, 10.0),
+                    max: Vec3::new(1024.0, 1024.0, 10.0),
+                },
+                max_draw_dist: 0.0,
+            }],
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::new(100.0, 100.0, 80.0),
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+
+        let raw = encode_scene_raw(&scene);
+        let zbytes = encode_scene(&scene);
+        assert_eq!(&zbytes[0..4], OBCELL_ZLIB_MAGIC);
+        assert!(
+            zbytes.len() * 2 < raw.len(),
+            "expected > 50% zlib reduction on .obcell geometry, got z={} vs raw={}",
+            zbytes.len(),
+            raw.len()
+        );
+        let dec = decode_scene(&zbytes).unwrap();
+        assert_eq!(dec.batches[0].vertices.len(), 4096);
+        assert_eq!(dec.batches[0].indices.len(), 63 * 63 * 6);
     }
 }

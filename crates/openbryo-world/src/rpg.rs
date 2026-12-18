@@ -27,6 +27,25 @@ pub const GUIDED_STAGE_RECRUIT_TOWN: u16 = 60;
 pub const GUIDED_STAGE_GUNFIGHT: u16 = 70;
 pub const GUIDED_STAGE_CH1_COMPLETE: u16 = 80;
 
+/// Authentic 3-stage Doc Mitchell clinic escort progression inside `GSDocMitchellHouse`:
+/// `0 = Bedside`, `1 = ToVigorTester`, `2 = ToFrontDoor`, `3 = Complete` (Pip-Boy handed over).
+pub const DOC_CLINIC_STAGE_BEDSIDE: u8 = 0;
+pub const DOC_CLINIC_STAGE_TO_TESTER: u8 = 1;
+pub const DOC_CLINIC_STAGE_TO_FRONT_DOOR: u8 = 2;
+pub const DOC_CLINIC_STAGE_COMPLETE: u8 = 3;
+
+/// Exterior landmark coordinates in `WastelandNV` used for authentic on-foot location discovery.
+pub const GOODSPRINGS_GAS_STATION_EXT_POS: Vec3 = Vec3 {
+    x: -75242.0,
+    y: 4076.0,
+    z: 8802.0,
+};
+pub const GOODSPRINGS_CEMETERY_EXT_POS: Vec3 = Vec3 {
+    x: -70500.0,
+    y: 12500.0,
+    z: 9600.0,
+};
+
 /// Center of exterior cell `GoodspringsSource (-16, -5)` in WastelandNV world units.
 pub const GOODSPRINGS_SOURCE_POS: Vec3 = Vec3 {
     x: -63488.0,
@@ -533,48 +552,99 @@ pub struct FastTravelTarget {
     pub label: &'static str,
     pub cell_spec: &'static str,
     pub world_edid: &'static str,
+    pub is_exterior: bool,
+    pub discovery_key: &'static str,
 }
 
+/// All 8 Goodsprings cells (used by `--cheats` Trainer teleport and coverage tests).
 pub const FAST_TRAVEL_LOCATIONS: &[FastTravelTarget] = &[
     FastTravelTarget {
         label: "Doc Mitchell's House",
         cell_spec: "GSDocMitchellHouse",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Doc Mitchell's House",
     },
     FastTravelTarget {
         label: "Goodsprings",
         cell_spec: "Goodsprings",
         world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings",
     },
     FastTravelTarget {
         label: "Prospector Saloon",
         cell_spec: "GSProspectorSaloonInterior",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Prospector Saloon",
     },
     FastTravelTarget {
         label: "Goodsprings General Store",
         cell_spec: "GSGeneralStore",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings General Store",
     },
     FastTravelTarget {
         label: "Goodsprings Gas Station",
         cell_spec: "GSGasStation",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings Gas Station",
     },
     FastTravelTarget {
         label: "Goodsprings Schoolhouse",
         cell_spec: "GSSchoolHouse",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings Schoolhouse",
     },
     FastTravelTarget {
         label: "Victor's Shack",
         cell_spec: "GSShackVictorInt",
         world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Victor's Shack",
     },
     FastTravelTarget {
         label: "Goodsprings Source",
         cell_spec: "-16,-5",
         world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings Source",
+    },
+];
+
+/// Authentic discovered-only exterior landmarks available for Pip-Boy DATA Fast Travel.
+pub const EXTERIOR_FAST_TRAVEL_TARGETS: &[FastTravelTarget] = &[
+    FastTravelTarget {
+        label: "Goodsprings",
+        cell_spec: "Goodsprings",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Source",
+        cell_spec: "-16,-5",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings Source",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Gas Station",
+        cell_spec: "Goodsprings",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings Gas Station",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Cemetery",
+        cell_spec: "Goodsprings",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings Cemetery",
     },
 ];
 
@@ -633,8 +703,14 @@ pub struct RpgState {
     pub quests: Vec<QuestProgress>,
     /// Guided Goodsprings opening quest stage (`10 -> 20 -> 30 -> 40 -> 50`).
     pub guided_stage: u16,
+    /// Authentic Doc Mitchell clinic escort stage (`0=Bedside, 1=ToVigorTester, 2=ToFrontDoor, 3=Complete`).
+    pub doc_clinic_stage: u8,
     /// Whether the Courier has received the Pip-Boy 3000 from Doc Mitchell (`false` on fresh New Game).
     pub has_pipboy: bool,
+    /// Discovered exterior Mojave locations eligible for authentic Pip-Boy DATA Fast Travel.
+    pub discovered_locations: HashSet<String>,
+    /// Optional `--cheats` God Mode (`tgm`): infinite HP, infinite AP, infinite ammo, 0 damage taken.
+    pub god_mode: bool,
     /// User-selected tracked active quest FormID from the Pip-Boy DATA tab (`None` = auto follow guided stage).
     pub tracked_quest_id: Option<u32>,
     /// Whether Doc Mitchell's starter kit grant toast has been shown.
@@ -730,7 +806,10 @@ impl Default for RpgState {
             actor_loot: HashMap::new(),
             quests: Vec::new(),
             guided_stage: GUIDED_STAGE_TALK_DOC,
+            doc_clinic_stage: DOC_CLINIC_STAGE_BEDSIDE,
             has_pipboy: true,
+            discovered_locations: HashSet::new(),
+            god_mode: false,
             tracked_quest_id: None,
             starter_kit_announced: false,
             special_tuned_at_clinic: false,
@@ -807,6 +886,9 @@ impl RpgState {
         s.equipped_armor = None;
         s.weapon_holstered = true;
         s.guided_stage = GUIDED_STAGE_TALK_DOC;
+        s.doc_clinic_stage = DOC_CLINIC_STAGE_BEDSIDE;
+        s.discovered_locations.clear();
+        s.god_mode = false;
         s.starter_kit_announced = false;
         s.special_tuned_at_clinic = false;
 
@@ -875,6 +957,7 @@ impl RpgState {
         let mut s = Self::new_game(esm);
         s.caps = 50;
         s.has_pipboy = true;
+        s.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
 
         let mut primary_weap: Option<u32> = None;
         if let Some(pistol) = esm
@@ -941,6 +1024,7 @@ impl RpgState {
         }
         self.has_pipboy = true;
         self.starter_kit_announced = true;
+        self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
         self.caps = self.caps.saturating_add(25);
 
         if let Some(suit) = esm
@@ -1340,6 +1424,19 @@ impl RpgState {
         self.traits = deduped;
         self.char_created = true;
         self.special_tuned_at_clinic = true;
+        if !self.has_pipboy && self.doc_clinic_stage < DOC_CLINIC_STAGE_TO_FRONT_DOOR {
+            self.doc_clinic_stage = DOC_CLINIC_STAGE_TO_FRONT_DOOR;
+            if let Some(q) = self
+                .quests
+                .iter_mut()
+                .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
+            {
+                if !q.completed && q.stage < 40 {
+                    q.stage = 40;
+                    q.objective = "Follow Doc Mitchell to the clinic front door.".to_string();
+                }
+            }
+        }
         self.recompute_derived_vitals();
         self.hp = self.max_hp;
         self.ap = self.max_ap;
@@ -1538,7 +1635,11 @@ impl RpgState {
     }
 
     /// Consume 1 round from equipped weapon (returns `true` if allowed to fire).
+    /// When `god_mode` (`--cheats` TGM) is active, ammo is infinite and always succeeds.
     pub fn consume_equipped_shot(&mut self, esm: &EsmIndex) -> bool {
+        if self.god_mode {
+            return true;
+        }
         let Some(wid) = self.equipped_weapon else {
             return true; // Unarmed punch
         };
@@ -1697,6 +1798,132 @@ impl RpgState {
         }
     }
 
+    /// Apply incoming damage to the player. When `--cheats` God Mode (`tgm`) is active,
+    /// takes zero damage and keeps HP topped off. Returns actual damage deducted.
+    pub fn apply_player_damage(&mut self, amount: f32) -> f32 {
+        if self.god_mode {
+            self.hp = self.max_hp;
+            return 0.0;
+        }
+        let dmg = amount.max(0.0);
+        let prev = self.hp;
+        self.hp = (self.hp - dmg).max(0.0);
+        (prev - self.hp).max(0.0)
+    }
+
+    /// Spend Action Points (sprint / V.A.T.S.). Infinite when `--cheats` God Mode (`tgm`) is active.
+    pub fn spend_ap(&mut self, amount: f32) {
+        if self.god_mode {
+            self.ap = self.max_ap;
+        } else {
+            self.ap = (self.ap - amount.max(0.0)).max(0.0);
+        }
+    }
+
+    /// Record an exterior Mojave location as discovered for authentic Pip-Boy DATA Fast Travel.
+    /// Returns `true` if newly discovered.
+    pub fn discover_location(&mut self, key: &str) -> bool {
+        self.discovered_locations.insert(key.to_string())
+    }
+
+    /// Return only discovered exterior Fast Travel destinations (authentic Fallout rules — never
+    /// allows teleporting straight into unvisited interiors).
+    pub fn discovered_fast_travel_targets(&self) -> Vec<FastTravelTarget> {
+        EXTERIOR_FAST_TRAVEL_TARGETS
+            .iter()
+            .copied()
+            .filter(|t| self.discovered_locations.contains(t.discovery_key))
+            .collect()
+    }
+
+    /// Check proximity to exterior Mojave landmarks while exploring outdoors, returning the newly
+    /// discovered landmark key when the Courier first walks near it.
+    pub fn check_exterior_discoveries(&mut self, is_interior: bool, player_pos: Vec3) -> Option<&'static str> {
+        if is_interior {
+            return None;
+        }
+        let checks: [(&'static str, Vec3, f32); 3] = [
+            ("Goodsprings Source", GOODSPRINGS_SOURCE_POS, 2400.0),
+            ("Goodsprings Gas Station", GOODSPRINGS_GAS_STATION_EXT_POS, 1450.0),
+            ("Goodsprings Cemetery", GOODSPRINGS_CEMETERY_EXT_POS, 1850.0),
+        ];
+        for (key, center, radius) in checks {
+            if !self.discovered_locations.contains(key) {
+                let d = (player_pos.x - center.x).hypot(player_pos.y - center.y);
+                if d <= radius {
+                    self.discovered_locations.insert(key.to_string());
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    /// Authentic Sunny Smiles (*Back in the Saddle*) agreement: sets `sunny_following = true`,
+    /// grants Varmint Rifle + 25× 5.56mm rounds, and advances `VCG02` to Stage 30 (`CLEAR_GECKOS`).
+    /// Never called simply by canceling dialogue!
+    pub fn accept_sunny_tutorial(&mut self, esm: &EsmIndex) -> (bool, Option<String>) {
+        self.sunny_following = true;
+        let granted_rifle = self.grant_sunny_varmint_rifle(esm);
+        let mut updated = false;
+        if self.guided_stage <= GUIDED_STAGE_MEET_SUNNY {
+            self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
+            updated = true;
+        }
+        if let Some(q) = self
+            .quests
+            .iter_mut()
+            .find(|q| q.edid.eq_ignore_ascii_case("VCG02"))
+        {
+            if q.stage < 30 && !q.completed {
+                q.stage = 30;
+                q.objective =
+                    "Shoot 3 bottles behind Saloon or clear Geckos at Goodsprings Source."
+                        .to_string();
+                updated = true;
+            }
+        }
+        let toast = if updated {
+            Some("Quest Updated: Back in the Saddle (Sunny Smiles follows you)".to_string())
+        } else {
+            None
+        };
+        (granted_rifle, toast)
+    }
+
+    /// `--cheats` Trainer helper: grants the full Chapter 1 weapons & supplies test kit
+    /// (9mm Pistol, Varmint Rifle, 10mm Pistol, 10x Dynamite, 200 rounds each, 10 Stimpaks, 10 Bobby Pins).
+    pub fn grant_cheat_weapon_kit(&mut self, esm: &EsmIndex) {
+        for edid in [
+            "WeapNV9mmPistol",
+            "WeapNVVarmintRifle",
+            "Weap10mmPistol",
+        ] {
+            if let Some(w) = esm.find_weapon_by_edid(edid) {
+                if self.item_count(w.form_id) == 0 {
+                    self.add_item(esm, w.form_id, 1);
+                }
+                let clip = (w.clip_size as u32).max(8);
+                self.ammo_in_clip.insert(w.form_id, clip);
+                if let Some(aid) = esm.resolve_weapon_ammo(w) {
+                    self.add_item(esm, aid, 200);
+                }
+                if self.equipped_weapon.is_none() {
+                    self.equipped_weapon = Some(w.form_id);
+                    self.weapon_holstered = false;
+                }
+            }
+        }
+        if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
+            self.add_item(esm, dyn_w.form_id, 10);
+        }
+        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
+            self.add_item(esm, stim.form_id, 10);
+        }
+        let bobby = self.bobby_pin_form_id(esm);
+        self.add_item(esm, bobby, 10);
+    }
+
     /// Synchronize the guided quest stage when launching directly into a non-clinic cell (e.g.
     /// `--cell Goodsprings`, `--cell GSProspectorSaloonInterior`, or `--cell -16,-5`).
     pub fn sync_guided_stage_for_cell(&mut self, cell_name: &str, display_name: &str) {
@@ -1706,6 +1933,9 @@ impl RpgState {
         }
         if low.contains("goodspringssource") || low.contains("-16,-5") || low.contains("(-16,-5)") {
             self.has_pipboy = true;
+            self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
+            self.discover_location("Goodsprings");
+            self.discover_location("Goodsprings Source");
             if self.guided_stage < GUIDED_STAGE_CLEAR_GECKOS {
                 self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
                 self.starter_kit_announced = true;
@@ -1721,6 +1951,8 @@ impl RpgState {
         } else if low.contains("goodsprings") || low.contains("saloon") || low.contains("generalstore")
         {
             self.has_pipboy = true;
+            self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
+            self.discover_location("Goodsprings");
             if self.guided_stage < GUIDED_STAGE_MEET_SUNNY {
                 self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
                 self.starter_kit_announced = true;
@@ -1751,10 +1983,15 @@ impl RpgState {
         }
         let low = scene_name.to_ascii_lowercase();
         let (title, obj) = match self.guided_stage {
-            GUIDED_STAGE_TALK_DOC => (
-                "Ain't That a Kick in the Head",
-                "Talk to Doc Mitchell".to_string(),
-            ),
+            GUIDED_STAGE_TALK_DOC => {
+                let label = match self.doc_clinic_stage {
+                    DOC_CLINIC_STAGE_BEDSIDE => "Talk to Doc Mitchell",
+                    DOC_CLINIC_STAGE_TO_TESTER => "Follow Doc Mitchell to the Vigor Tester",
+                    DOC_CLINIC_STAGE_TO_FRONT_DOOR => "Follow Doc Mitchell to the Front Door",
+                    _ => "Leave Doc Mitchell's House",
+                };
+                ("Ain't That a Kick in the Head", label.to_string())
+            }
             GUIDED_STAGE_LEAVE_CLINIC => (
                 "Ain't That a Kick in the Head",
                 "Leave Doc Mitchell's House".to_string(),
@@ -1855,11 +2092,15 @@ impl RpgState {
         };
 
         let find_living_actor = |needle: &str| -> Option<Vec3> {
+            let compact = needle.replace(' ', "");
             scene.actors.iter().enumerate().find_map(|(i, a)| {
                 let rt = runtimes.get(i)?;
+                let name_low = a.name.to_ascii_lowercase();
+                let edid_low = a.edid.to_ascii_lowercase();
                 if rt.is_alive_active()
-                    && (a.name.to_ascii_lowercase().contains(needle)
-                        || a.edid.to_ascii_lowercase().contains(needle))
+                    && (name_low.contains(needle)
+                        || edid_low.contains(needle)
+                        || edid_low.contains(&compact))
                 {
                     Some(rt.pos)
                 } else {
@@ -1931,28 +2172,52 @@ impl RpgState {
 
         match effective_stage {
             GUIDED_STAGE_TALK_DOC => {
-                if let Some(pos) = find_living_actor("doc mitchell") {
-                    make(
-                        "Ain't That a Kick in the Head",
-                        "Talk to Doc Mitchell",
-                        Some(pos),
-                        WaypointTargetKind::Actor,
-                    )
-                } else if let Some(pos) = find_door_matching("mitchell") {
-                    make(
-                        "Ain't That a Kick in the Head",
-                        "Enter Doc Mitchell's House",
-                        Some(pos),
-                        WaypointTargetKind::Door,
-                    )
-                } else {
-                    make(
-                        "Ain't That a Kick in the Head",
-                        "Talk to Doc Mitchell",
-                        None,
-                        WaypointTargetKind::None,
-                    )
-                }
+                let (label, target_pos, kind) = match self.doc_clinic_stage {
+                    DOC_CLINIC_STAGE_TO_TESTER => {
+                        let tester_pos = scene
+                            .activators
+                            .iter()
+                            .find(|a| a.is_vigor_tester())
+                            .map(|a| a.pos);
+                        let doc_pos = find_living_actor("doc mitchell");
+                        // Point at Doc Mitchell while escorting, or directly at the Vigor Tester if closer.
+                        let pos = match (doc_pos, tester_pos) {
+                            (Some(dp), Some(tp)) if dp.sub(tp).length() < 120.0 => Some(tp),
+                            (Some(dp), _) => Some(dp),
+                            (None, Some(tp)) => Some(tp),
+                            (None, None) => None,
+                        };
+                        let k = if pos.is_some() {
+                            WaypointTargetKind::Actor
+                        } else {
+                            WaypointTargetKind::None
+                        };
+                        ("Follow Doc Mitchell to the Vigor Tester", pos, k)
+                    }
+                    DOC_CLINIC_STAGE_TO_FRONT_DOOR => {
+                        let doc_pos = find_living_actor("doc mitchell");
+                        let door_pos = find_interior_exit_door();
+                        let pos = doc_pos.or(door_pos);
+                        let k = if doc_pos.is_some() {
+                            WaypointTargetKind::Actor
+                        } else if door_pos.is_some() {
+                            WaypointTargetKind::Door
+                        } else {
+                            WaypointTargetKind::None
+                        };
+                        ("Follow Doc Mitchell to the Front Door", pos, k)
+                    }
+                    _ => {
+                        if let Some(pos) = find_living_actor("doc mitchell") {
+                            ("Talk to Doc Mitchell", Some(pos), WaypointTargetKind::Actor)
+                        } else if let Some(pos) = find_door_matching("mitchell") {
+                            ("Enter Doc Mitchell's House", Some(pos), WaypointTargetKind::Door)
+                        } else {
+                            ("Talk to Doc Mitchell", None, WaypointTargetKind::None)
+                        }
+                    }
+                };
+                make("Ain't That a Kick in the Head", label, target_pos, kind)
             }
             GUIDED_STAGE_LEAVE_CLINIC => {
                 if scene.is_interior {
@@ -2269,47 +2534,46 @@ impl RpgState {
         })
     }
 
-    /// Update quest progression when speaking to an NPC. Returns optional quest update toast.
+    /// Update quest progression when closing dialogue with an NPC.
+    /// Authentic PR #15 behavior:
+    /// - Closing bedside dialogue with Doc Mitchell starts Stage 1 (`ToVigorTester`) escort — it
+    ///   NEVER skips to `LEAVE_CLINIC` or fakes a Pip-Boy handout while `has_pipboy == false`!
+    /// - Closing/canceling dialogue with Sunny Smiles NEVER auto-sets `sunny_following = true` or
+    ///   jumps `VCG02` to stage 30; player must explicitly accept her tutorial topic.
     pub fn on_talked_to_npc(&mut self, npc_base_id: u32, npc_name: &str) -> Option<String> {
         self.talked_to_npcs.insert(npc_base_id);
         let lower = npc_name.to_ascii_lowercase();
-        if lower.contains("doc mitchell") {
-            let mut updated = false;
-            if self.guided_stage <= GUIDED_STAGE_TALK_DOC {
-                self.guided_stage = GUIDED_STAGE_LEAVE_CLINIC;
-                updated = true;
-            }
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
-                if q.stage < 50 && !q.completed {
-                    q.stage = 50;
-                    q.objective = "Leave Doc Mitchell's House into Goodsprings.".to_string();
-                    updated = true;
+        let is_doc = lower.contains("doc mitchell")
+            || lower.contains("docmitchell")
+            || lower.contains("米切尔")
+            || npc_base_id == 0x0010_4c0c;
+        let is_sunny = lower.contains("sunny smiles")
+            || lower.contains("sunnysmiles")
+            || lower.contains("桑妮")
+            || npc_base_id == 0x0010_4e85;
+        let is_ringo = lower.contains("ringo")
+            || lower.contains("林戈")
+            || npc_base_id == 0x0010_4c7c;
+
+        if is_doc {
+            if !self.has_pipboy && self.doc_clinic_stage == DOC_CLINIC_STAGE_BEDSIDE {
+                self.doc_clinic_stage = DOC_CLINIC_STAGE_TO_TESTER;
+                if let Some(q) = self
+                    .quests
+                    .iter_mut()
+                    .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
+                {
+                    if !q.completed && q.stage < 20 {
+                        q.stage = 20;
+                        q.objective = "Follow Doc Mitchell to the Vit-o-matic Vigor Tester.".to_string();
+                    }
                 }
             }
-            if updated || !self.starter_kit_announced {
-                self.starter_kit_announced = true;
-                return Some("Added: Pip-Boy 3000, 9mm Pistol, 3 Stimpaks".to_string());
-            }
-        } else if lower.contains("sunny smiles") {
-            let mut updated = false;
-            self.sunny_following = true;
-            if self.guided_stage <= GUIDED_STAGE_MEET_SUNNY {
-                self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
-                updated = true;
-            }
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
-                if q.stage < 30 && !q.completed {
-                    q.stage = 30;
-                    q.objective =
-                        "Shoot 3 bottles behind Saloon or clear Geckos at Goodsprings Source."
-                            .to_string();
-                    updated = true;
-                }
-            }
-            if updated {
-                return Some("Quest Updated: Back in the Saddle (Sunny Smiles follows you)".to_string());
-            }
-        } else if lower.contains("ringo") {
+            return None;
+        } else if is_sunny {
+            // Closing or canceling Sunny's dialogue must NOT auto-start her tutorial or set sunny_following.
+            return None;
+        } else if is_ringo {
             if self.guided_stage == GUIDED_STAGE_MEET_RINGO && !self.gunfight_victory {
                 self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
                 self.upsert_quest_raw(
@@ -2334,18 +2598,36 @@ impl RpgState {
         None
     }
 
-    /// Update quest progression when entering a new cell.
+    /// Update quest progression and authentic exterior location discovery when entering a new cell.
     pub fn on_entered_cell(&mut self, cell_name: &str) -> Option<String> {
         let lower = cell_name.to_ascii_lowercase();
-        if lower.contains("goodsprings")
+        let is_source = lower.contains("goodsprings source")
+            || lower.contains("goodspringssource")
+            || lower.contains("-16,-5")
+            || lower.contains("(-16,-5)");
+        let is_goodsprings_ext = (lower.contains("goodsprings") || lower.contains("清泉镇"))
             && !lower.contains("mitchell")
             && !lower.contains("saloon")
             && !lower.contains("store")
-        {
+            && !lower.contains("school")
+            && !lower.contains("shack")
+            && !lower.contains("gas station")
+            && !lower.contains("gasstation");
+
+        if is_source {
+            let discovered_src = self.discover_location("Goodsprings Source");
+            self.discover_location("Goodsprings");
+            if discovered_src {
+                return Some("Location Discovered: Goodsprings Source".to_string());
+            }
+        }
+        if is_goodsprings_ext {
+            let discovered_gs = self.discover_location("Goodsprings");
             let mut completed_vcg01 = false;
             if self.guided_stage <= GUIDED_STAGE_LEAVE_CLINIC {
                 self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
                 self.starter_kit_announced = true;
+                self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
                 completed_vcg01 = true;
             }
             if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
@@ -2367,7 +2649,16 @@ impl RpgState {
                         q2.objective = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
                     }
                 }
+                if discovered_gs {
+                    return Some(
+                        "Discovered: Goodsprings · Quest Completed: Ain't That a Kick in the Head"
+                            .to_string(),
+                    );
+                }
                 return Some("Quest Completed: Ain't That a Kick in the Head".to_string());
+            }
+            if discovered_gs {
+                return Some("Location Discovered: Goodsprings".to_string());
             }
         }
         None
@@ -3093,7 +3384,13 @@ impl DialogueSession {
         let mut greeting_quest_id = 0u32;
         let mut greeting_dial_id = 0u32;
         let mut greeting_linked = Vec::new();
-        let is_doc_intro = speaker_name.to_ascii_lowercase().contains("doc mitchell")
+        let npc_edid_low = esm
+            .npcs
+            .get(&speaker_base_id)
+            .map(|n| n.edid.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_doc_intro = (speaker_name.to_ascii_lowercase().contains("doc mitchell")
+            || npc_edid_low.contains("docmitchell"))
             && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC;
         let vcg01_id = esm.find_quest_by_edid("VCG01").map(|q| q.form_id);
 
@@ -3382,8 +3679,7 @@ impl DialogueSession {
                 };
             }
             GuidedDialogueAction::StartSunnyFollow => {
-                rpg.sunny_following = true;
-                let granted_rifle = rpg.grant_sunny_varmint_rifle(esm);
+                let (granted_rifle, quest_toast) = rpg.accept_sunny_tutorial(esm);
                 let _ = rpg.on_talked_to_npc(self.speaker_base_id, &self.speaker_name);
                 self.current_pages = vec![
                     "Alright, take this Varmint Rifle and stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
@@ -3399,9 +3695,13 @@ impl DialogueSession {
                         .messages
                         .push("Received: Varmint Rifle + 25x 5.56mm Rounds".to_string());
                 }
-                report
-                    .messages
-                    .push("Sunny Smiles & Cheyenne are now following you!".to_string());
+                if let Some(qt) = quest_toast {
+                    report.messages.push(qt);
+                } else {
+                    report
+                        .messages
+                        .push("Sunny Smiles & Cheyenne are now following you!".to_string());
+                }
                 return DialogueSelectOutcome {
                     closed: false,
                     open_barter_discount: None,
@@ -3954,12 +4254,23 @@ impl DialogueSession {
             }
         }
 
-        // During Doc Mitchell's opening clinic sequence, surface clear guided choices right alongside
-        // his authentic FalloutNV.esm topics so players can open the Vit-o-matic Vigor Tester and
-        // claim the Pip-Boy 3000.
-        let spk_low = self.speaker_name.to_ascii_lowercase();
-        if spk_low.contains("doc mitchell") && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC {
-            if !rpg.char_created {
+        // Authentic 3-stage Doc Mitchell clinic dialogue (PR #15):
+        // - Stage 0 (Bedside): NO instant [Vigor Tester] popup and NO instant [Ready / Starter Kit]!
+        //   Closing bedside greeting triggers Doc Mitchell to briskly escort you to the Vigor Tester.
+        // - Stage 1 (At Vigor Tester): offers [Check Vitals / Vigor Tester] if talking to Doc at the tester.
+        // - Stage 2 (At Front Door): offers [Ready] Pip-Boy 3000 & starter gear handoff!
+        let npc_edid_low = esm
+            .npcs
+            .get(&self.speaker_base_id)
+            .map(|n| n.edid.to_ascii_lowercase())
+            .unwrap_or_default();
+        let spk_low = format!("{} {}", npc_edid_low, self.speaker_name).to_ascii_lowercase();
+        let is_doc_speaker = spk_low.contains("doc mitchell") || spk_low.contains("docmitchell");
+        let is_sunny_speaker = spk_low.contains("sunny smiles") || spk_low.contains("sunnysmiles");
+        let is_joe_cobb = spk_low.contains("joe cobb") || spk_low.contains("joecobb");
+        let is_easy_pete = spk_low.contains("easy pete") || spk_low.contains("easypete");
+        if is_doc_speaker && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC && !rpg.has_pipboy {
+            if rpg.doc_clinic_stage == DOC_CLINIC_STAGE_TO_TESTER && !rpg.char_created {
                 choices.push(DialogueChoice {
                     dial_id: 0,
                     info_idx: None,
@@ -3970,22 +4281,23 @@ impl DialogueSession {
                     is_barter_shortcut: false,
                     guided_action: GuidedDialogueAction::TuneSpecial,
                 });
+            } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_FRONT_DOOR {
+                choices.push(DialogueChoice {
+                    dial_id: 0,
+                    info_idx: None,
+                    info_form_id: None,
+                    prompt: "[Ready] Take Pip-Boy 3000 & starter gear, head to Goodsprings."
+                        .to_string(),
+                    skill_check: None,
+                    is_goodbye: false,
+                    is_barter_shortcut: false,
+                    guided_action: GuidedDialogueAction::AcceptStarterKit,
+                });
             }
-            choices.push(DialogueChoice {
-                dial_id: 0,
-                info_idx: None,
-                info_form_id: None,
-                prompt: "[Ready] Take Pip-Boy 3000 & starter gear, head to Goodsprings."
-                    .to_string(),
-                skill_check: None,
-                is_goodbye: false,
-                is_barter_shortcut: false,
-                guided_action: GuidedDialogueAction::AcceptStarterKit,
-            });
         }
 
         // Phase B guided choices: Sunny Smiles follow-along, Ringo's Ghost Town Gunfight & Town Recruitment
-        if spk_low.contains("sunny smiles") && !rpg.sunny_following && !rpg.gunfight_started {
+        if is_sunny_speaker && !rpg.sunny_following && !rpg.gunfight_started {
             choices.insert(
                 0,
                 DialogueChoice {
@@ -4002,7 +4314,7 @@ impl DialogueSession {
             );
         }
         // PR #13 Evil Route (*Run Goodsprings Run*): Joe Cobb, Chet shakedown, Doc Mitchell shakedown
-        if spk_low.contains("joe cobb") && !rpg.gunfight_started && !rpg.gunfight_victory && !rpg.evil_raid_victory {
+        if is_joe_cobb && !rpg.gunfight_started && !rpg.gunfight_victory && !rpg.evil_raid_victory {
             if !rpg.evil_route_started {
                 choices.insert(
                     0,
@@ -4085,7 +4397,7 @@ impl DialogueSession {
                         guided_action: GuidedDialogueAction::ShakedownChetSkill,
                     },
                 );
-            } else if spk_low.contains("doc mitchell") && !rpg.shakedown_doc_done {
+            } else if is_doc_speaker && !rpg.shakedown_doc_done {
                 let sp = rpg.skill(Skill::Speech);
                 let med = rpg.skill(Skill::Medicine);
                 let (av, cur) = if sp >= med {
@@ -4188,7 +4500,7 @@ impl DialogueSession {
                     },
                 );
             };
-            if spk_low.contains("easy pete") && !rpg.recruited_easy_pete {
+            if is_easy_pete && !rpg.recruited_easy_pete {
                 push_recruit(
                     &mut choices,
                     TownRecruitKind::EasyPete,
@@ -4204,7 +4516,7 @@ impl DialogueSession {
                     rpg.skill(Skill::Barter),
                     "Supply the town with armor and ammo for the gunfight.",
                 );
-            } else if spk_low.contains("doc mitchell") && !rpg.recruited_doc_mitchell {
+            } else if is_doc_speaker && !rpg.recruited_doc_mitchell {
                 push_recruit(
                     &mut choices,
                     TownRecruitKind::DocMitchell,
@@ -4247,12 +4559,20 @@ impl DialogueSession {
             }
         }
 
-        // Always provide a clean exit option
+        // Always provide a clean exit option (at Doc's bedside, cue stepping up to follow Doc!)
+        let goodbye_prompt = if is_doc_speaker
+            && !rpg.has_pipboy
+            && rpg.doc_clinic_stage == DOC_CLINIC_STAGE_BEDSIDE
+        {
+            "Let's take a look around. [Goodbye]".to_string()
+        } else {
+            "[Goodbye]".to_string()
+        };
         choices.push(DialogueChoice {
             dial_id: 0,
             info_idx: None,
             info_form_id: None,
-            prompt: "[Goodbye]".to_string(),
+            prompt: goodbye_prompt,
             skill_check: None,
             is_goodbye: true,
             is_barter_shortcut: false,
@@ -5153,26 +5473,78 @@ mod tests {
 
     #[test]
     fn guided_goodsprings_quest_chain_transitions_10_to_50() {
-        let mut rpg = RpgState::default();
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
-
-        // Stage 10 -> 20: Talk to Doc Mitchell
-        let t1 = rpg.on_talked_to_npc(0x0010_4c0c, "Doc Mitchell");
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_LEAVE_CLINIC);
-        assert!(
-            t1.as_deref()
-                .unwrap_or("")
-                .contains("Pip-Boy 3000"),
-            "expected starter gear toast, got {t1:?}"
+        let esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
         );
+        let mut rpg = RpgState::new_game(&esm);
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
+        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_BEDSIDE);
+        assert!(!rpg.has_pipboy);
 
-        // Stage 20 -> 30: Exit to Goodsprings
+        // Stage 0 -> 1: Closing bedside greeting transitions to ToVigorTester WITHOUT skipping to LEAVE_CLINIC or granting Pip-Boy!
+        let t1 = rpg.on_talked_to_npc(0x0010_4c0c, "Doc Mitchell");
+        assert!(t1.is_none(), "bedside close must NOT print fake Pip-Boy toast");
+        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_TO_TESTER);
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
+        assert!(!rpg.has_pipboy);
+
+        // Stage 1 -> 2: Completing CharGen at Vigor Tester transitions to ToFrontDoor
+        rpg.apply_chargen([6, 6, 6, 5, 6, 6, 5], [false; 13]);
+        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_TO_FRONT_DOOR);
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
+        assert!(!rpg.has_pipboy);
+
+        // Stage 2 -> 3: Front Door Handoff grants Pip-Boy & advances to LEAVE_CLINIC
+        assert!(rpg.grant_doc_mitchell_starter_kit(&esm));
+        assert!(rpg.has_pipboy);
+        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_COMPLETE);
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_LEAVE_CLINIC);
+
+        // Stage 20 -> 30: Exit to Goodsprings discovers "Goodsprings" & completes VCG01
+        assert!(rpg.discovered_fast_travel_targets().is_empty());
         let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
         assert_eq!(rpg.guided_stage, GUIDED_STAGE_MEET_SUNNY);
         assert!(t2.is_some());
+        assert!(rpg.discovered_locations.contains("Goodsprings"));
+        assert_eq!(rpg.discovered_fast_travel_targets().len(), 1);
 
-        // Stage 30 -> 40: Talk to Sunny Smiles
-        let t3 = rpg.on_talked_to_npc(0x0010_4e85, "Sunny Smiles");
+        // Sunny Smiles: closing dialogue must NOT auto-follow or jump VCG02!
+        let cancel_toast = rpg.on_talked_to_npc(0x0010_4e85, "Sunny Smiles");
+        assert!(cancel_toast.is_none());
+        assert!(!rpg.sunny_following);
+        assert_eq!(rpg.guided_stage, GUIDED_STAGE_MEET_SUNNY);
+
+        // Explicitly accepting Sunny's tutorial DOES follow and advance to Stage 40!
+        let (_rifle, t3) = rpg.accept_sunny_tutorial(&esm);
+        assert!(rpg.sunny_following);
         assert_eq!(rpg.guided_stage, GUIDED_STAGE_CLEAR_GECKOS);
         assert!(t3.is_some());
 
@@ -5187,6 +5559,74 @@ mod tests {
                 .contains("Back in the Saddle"),
             "expected quest completion toast, got {t4:?}"
         );
+    }
+
+    #[test]
+    fn god_mode_and_discovered_only_fast_travel_behave_authentically() {
+        let esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::new_game(&esm);
+        assert!(!rpg.god_mode);
+        assert!(rpg.discovered_fast_travel_targets().is_empty());
+
+        // Normal damage & AP spend
+        let d = rpg.apply_player_damage(25.0);
+        assert!((d - 25.0).abs() < 0.01);
+        assert!(rpg.hp < rpg.max_hp);
+        rpg.spend_ap(30.0);
+        assert!(rpg.ap < rpg.max_ap);
+
+        // Enable God Mode (TGM): 0 damage, full HP/AP, infinite ammo
+        rpg.god_mode = true;
+        let d_god = rpg.apply_player_damage(999.0);
+        assert_eq!(d_god, 0.0);
+        assert_eq!(rpg.hp, rpg.max_hp);
+        rpg.spend_ap(99.0);
+        assert_eq!(rpg.ap, rpg.max_ap);
+        assert!(rpg.consume_equipped_shot(&esm));
+
+        // Exterior proximity discovery unlocks ONLY exterior landmarks (never unvisited interiors)
+        assert_eq!(
+            rpg.check_exterior_discoveries(true, GOODSPRINGS_SOURCE_POS),
+            None
+        );
+        assert_eq!(
+            rpg.check_exterior_discoveries(false, GOODSPRINGS_SOURCE_POS),
+            Some("Goodsprings Source")
+        );
+        let targets = rpg.discovered_fast_travel_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].discovery_key, "Goodsprings Source");
+        assert!(targets.iter().all(|t| t.is_exterior));
     }
 
     #[test]

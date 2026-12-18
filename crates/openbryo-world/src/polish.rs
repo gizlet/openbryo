@@ -70,7 +70,10 @@ impl ClinicWakeupState {
         let doc_pos = scene
             .actors
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+            .find(|a| {
+                a.edid.eq_ignore_ascii_case("DocMitchell")
+                    || a.name.to_ascii_lowercase().contains("doc mitchell")
+            })
             .map(|a| a.transform.translation)
             .unwrap_or(stand_foot);
 

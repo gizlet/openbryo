@@ -82,7 +82,7 @@ pub fn run_test_m5(
     println!("=== openbryo M5 automated --test-m5 verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = RpgState::new_game(esm);
 
     // 1. Fresh new-game state: holstered + Stage 10
     if !rpg.weapon_holstered {
@@ -179,27 +179,72 @@ pub fn run_test_m5(
     while dlg.has_more_pages() {
         dlg.advance_page();
     }
-    let vitals_idx = dlg
+    // Authentic PR #15 check: Bedside dialogue must NOT expose instant Vigor Tester or Starter Kit shortcuts!
+    if dlg
+        .choices
+        .iter()
+        .any(|c| matches!(c.guided_action, GuidedDialogueAction::TuneSpecial | GuidedDialogueAction::AcceptStarterKit))
+    {
+        return Err("Bedside Doc Mitchell dialogue must NOT offer instant Vigor/StarterKit shortcuts".into());
+    }
+    // Close bedside greeting -> Doc Mitchell transitions to Stage 1 (leading to Vigor Tester), NOT Stage 20!
+    let _ = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
+    if rpg.has_pipboy || rpg.guided_stage != GUIDED_STAGE_TALK_DOC || rpg.doc_clinic_stage != 1 {
+        return Err(format!(
+            "Closing bedside dialogue must enter Stage 1 (ToVigorTester) without Pip-Boy or jumping to Stage 20: has_pipboy={}, doc_stage={}, guided_stage={}",
+            rpg.has_pipboy, rpg.doc_clinic_stage, rpg.guided_stage
+        ));
+    }
+    // Stage 1 (at Vigor Tester): talk to Doc or activate Vigor Tester -> [Vigor Tester] is now available!
+    let mut dlg_tester = DialogueSession::start(
+        esm,
+        &rpg,
+        doc_actor.base_id,
+        &doc_actor.name,
+        doc_actor.race_id,
+        doc_actor.is_creature,
+        doc_scene.cell_form_id,
+    )
+    .with_speaker_ref(doc_actor.form_id);
+    while dlg_tester.has_more_pages() {
+        dlg_tester.advance_page();
+    }
+    let vitals_idx = dlg_tester
         .choices
         .iter()
         .position(|c| c.guided_action == GuidedDialogueAction::TuneSpecial)
-        .ok_or("missing guided [Vitals] choice in Doc Mitchell intro dialogue")?;
+        .ok_or("missing guided [Vigor Tester] choice in Stage 1 Doc Mitchell dialogue")?;
     let per_before = rpg.special[1];
-    dlg.selected = vitals_idx;
-    let vit_out = dlg.choose_selected_with_scripts(esm, &mut rpg, 15.5);
+    dlg_tester.selected = vitals_idx;
+    let vit_out = dlg_tester.choose_selected_with_scripts(esm, &mut rpg, 15.5);
     if vit_out.closed || rpg.special[1] <= per_before {
-        return Err("Doc Mitchell [Vitals] check failed to boost Perception".into());
+        return Err("Doc Mitchell [Vigor Tester] check failed to boost Perception".into());
     }
-    let ready_idx = dlg
+    // Complete CharGen -> transitions Doc Mitchell to Stage 2 (Front Door handoff)!
+    rpg.apply_chargen(rpg.special, rpg.tag_skills);
+    let mut dlg_door = DialogueSession::start(
+        esm,
+        &rpg,
+        doc_actor.base_id,
+        &doc_actor.name,
+        doc_actor.race_id,
+        doc_actor.is_creature,
+        doc_scene.cell_form_id,
+    )
+    .with_speaker_ref(doc_actor.form_id);
+    while dlg_door.has_more_pages() {
+        dlg_door.advance_page();
+    }
+    let ready_idx = dlg_door
         .choices
         .iter()
         .position(|c| c.guided_action == GuidedDialogueAction::AcceptStarterKit)
-        .ok_or("missing guided [Ready] starter kit choice in Doc Mitchell intro dialogue")?;
-    dlg.selected = ready_idx;
-    let ready_out = dlg.choose_selected_with_scripts(esm, &mut rpg, 15.5);
+        .ok_or("missing guided [Ready] starter kit choice in Stage 2 Front Door dialogue")?;
+    dlg_door.selected = ready_idx;
+    let ready_out = dlg_door.choose_selected_with_scripts(esm, &mut rpg, 15.5);
     if !ready_out.closed || rpg.guided_stage != GUIDED_STAGE_LEAVE_CLINIC {
         return Err(format!(
-            "completing Doc Mitchell intro did not transition to Stage 20: closed={}, stage={}",
+            "completing Doc Mitchell Front Door handoff did not transition to Stage 20: closed={}, stage={}",
             ready_out.closed, rpg.guided_stage
         ));
     }
@@ -347,11 +392,38 @@ pub fn run_test_m5(
         .iter()
         .find(|a| a.name.to_ascii_lowercase().contains("sunny smiles"))
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
-    let sunny_toast = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
-    if rpg.guided_stage != GUIDED_STAGE_CLEAR_GECKOS || sunny_toast.is_none() {
+    // Authentic PR #15 check: canceling/closing Sunny dialogue must NOT auto-start tutorial!
+    let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
+    if rpg.sunny_following || rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
         return Err(format!(
-            "talking to Sunny Smiles failed to advance to Stage 40: stage={}, toast={sunny_toast:?}",
-            rpg.guided_stage
+            "canceling Sunny Smiles dialogue must not auto-start tutorial: follow={}, stage={}",
+            rpg.sunny_following, rpg.guided_stage
+        ));
+    }
+    let mut sunny_dlg = DialogueSession::start(
+        esm,
+        &rpg,
+        sunny.base_id,
+        &sunny.name,
+        sunny.race_id,
+        sunny.is_creature,
+        saloon_scene.cell_form_id,
+    )
+    .with_speaker_ref(sunny.form_id);
+    while sunny_dlg.has_more_pages() {
+        sunny_dlg.advance_page();
+    }
+    let sunny_idx = sunny_dlg
+        .choices
+        .iter()
+        .position(|c| c.guided_action == GuidedDialogueAction::StartSunnyFollow)
+        .ok_or("Sunny Smiles dialogue missing StartSunnyFollow choice")?;
+    sunny_dlg.selected = sunny_idx;
+    let sunny_out = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.5);
+    if rpg.guided_stage != GUIDED_STAGE_CLEAR_GECKOS || !rpg.sunny_following {
+        return Err(format!(
+            "accepting Sunny Smiles tutorial failed to advance to Stage 40: stage={}, follow={}, msgs={:?}",
+            rpg.guided_stage, rpg.sunny_following, sunny_out.script_report.messages
         ));
     }
     let wp40_saloon = rpg.resolve_quest_waypoint(

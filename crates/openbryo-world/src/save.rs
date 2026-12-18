@@ -7,7 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Trait, GUIDED_STAGE_TALK_DOC};
+use crate::rpg::{
+    InventoryItem, Perk, QuestProgress, RpgState, Trait, DOC_CLINIC_STAGE_BEDSIDE,
+    DOC_CLINIC_STAGE_COMPLETE, DOC_CLINIC_STAGE_TO_FRONT_DOOR, GUIDED_STAGE_MEET_SUNNY,
+    GUIDED_STAGE_TALK_DOC,
+};
 
 pub const SAVE_FORMAT_VERSION: u32 = 3;
 
@@ -56,7 +60,9 @@ pub struct SaveData {
     pub talked_to_npcs: Vec<u32>,
     pub geckos_killed: u32,
     pub guided_stage: u16,
+    pub doc_clinic_stage: u8,
     pub has_pipboy: bool,
+    pub discovered_locations: Vec<String>,
     pub tracked_quest_id: Option<u32>,
     pub starter_kit_announced: bool,
     pub special_tuned_at_clinic: bool,
@@ -171,6 +177,10 @@ impl SaveData {
         let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
         let traits: Vec<u8> = rpg.traits.iter().map(|t| t.id()).collect();
 
+        let mut discovered_locations: Vec<String> =
+            rpg.discovered_locations.iter().cloned().collect();
+        discovered_locations.sort_unstable();
+
         let quest_title = rpg
             .quests
             .first()
@@ -221,7 +231,9 @@ impl SaveData {
             talked_to_npcs,
             geckos_killed: rpg.geckos_killed,
             guided_stage: rpg.guided_stage,
+            doc_clinic_stage: rpg.doc_clinic_stage,
             has_pipboy: rpg.has_pipboy,
+            discovered_locations,
             tracked_quest_id: rpg.tracked_quest_id,
             starter_kit_announced: rpg.starter_kit_announced,
             special_tuned_at_clinic: rpg.special_tuned_at_clinic,
@@ -374,7 +386,10 @@ impl SaveData {
                 })
                 .collect(),
             guided_stage: self.guided_stage,
+            doc_clinic_stage: self.doc_clinic_stage,
             has_pipboy: self.has_pipboy,
+            discovered_locations: self.discovered_locations.iter().cloned().collect(),
+            god_mode: false,
             tracked_quest_id: self.tracked_quest_id,
             starter_kit_announced: self.starter_kit_announced,
             special_tuned_at_clinic: self.special_tuned_at_clinic,
@@ -512,14 +527,23 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"has_pipboy\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
+                ",\n  \"weapon_holstered\": {},\n  \"guided_stage\": {},\n  \"doc_clinic_stage\": {},\n  \"has_pipboy\": {},\n  \"starter_kit_announced\": {},\n  \"special_tuned_at_clinic\": {}",
                 self.weapon_holstered,
                 self.guided_stage,
+                self.doc_clinic_stage,
                 self.has_pipboy,
                 self.starter_kit_announced,
                 self.special_tuned_at_clinic,
             ),
         );
+        out.push_str(",\n  \"discovered_locations\": [");
+        for (i, loc) in self.discovered_locations.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&json_str(loc));
+        }
+        out.push(']');
         out.push_str(",\n  \"tracked_quest_id\": ");
         match self.tracked_quest_id {
             Some(id) => out.push_str(&id.to_string()),
@@ -867,6 +891,31 @@ impl SaveData {
             }
         };
 
+        let has_pipboy_val = get_bool("has_pipboy", true);
+        let char_created_val = get_bool("char_created", false);
+        let guided_stage_val = get_u32("guided_stage", GUIDED_STAGE_TALK_DOC as u32) as u16;
+        let default_doc_stage = if has_pipboy_val {
+            DOC_CLINIC_STAGE_COMPLETE as u32
+        } else if char_created_val {
+            DOC_CLINIC_STAGE_TO_FRONT_DOOR as u32
+        } else {
+            DOC_CLINIC_STAGE_BEDSIDE as u32
+        };
+        let doc_clinic_stage_val = get_u32("doc_clinic_stage", default_doc_stage).min(3) as u8;
+        let mut discovered_locations = Vec::new();
+        if let Some(JsonVal::Array(arr)) = map.get("discovered_locations") {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        discovered_locations.push(s.to_string());
+                    }
+                }
+            }
+        } else if has_pipboy_val && guided_stage_val >= GUIDED_STAGE_MEET_SUNNY {
+            // Backward-compatible default for pre-PR#15 saves already outside Goodsprings clinic
+            discovered_locations.push("Goodsprings".to_string());
+        }
+
         Ok(Self {
             version: get_u32("version", SAVE_FORMAT_VERSION),
             slot_label: get_str("slot_label", ""),
@@ -897,7 +946,7 @@ impl SaveData {
             perks,
             pending_skill_points: get_u32("pending_skill_points", 0),
             pending_perks: get_u32("pending_perks", 0),
-            char_created: get_bool("char_created", false),
+            char_created: char_created_val,
             passed_skill_checks: parse_u32s("passed_skill_checks"),
             inventory: parse_pairs("inventory"),
             equipped_weapon: get_opt_u32("equipped_weapon"),
@@ -910,8 +959,10 @@ impl SaveData {
             actor_loot: parse_nested_pairs("actor_loot"),
             talked_to_npcs: parse_u32s("talked_to_npcs"),
             geckos_killed: get_u32("geckos_killed", 0),
-            guided_stage: get_u32("guided_stage", GUIDED_STAGE_TALK_DOC as u32) as u16,
-            has_pipboy: get_bool("has_pipboy", true),
+            guided_stage: guided_stage_val,
+            doc_clinic_stage: doc_clinic_stage_val,
+            has_pipboy: has_pipboy_val,
+            discovered_locations,
             tracked_quest_id: get_opt_u32("tracked_quest_id"),
             starter_kit_announced: get_bool("starter_kit_announced", false),
             special_tuned_at_clinic: get_bool("special_tuned_at_clinic", false),
