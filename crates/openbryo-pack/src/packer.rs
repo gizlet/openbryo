@@ -1479,7 +1479,7 @@ mod tests {
         cfg.plugins = vec![esp_path];
 
         let report = run_pack(&cfg).unwrap();
-        assert_eq!(report.manifest.version, 9);
+        assert_eq!(report.manifest.version, crate::PACK_SCHEMA_VERSION);
         assert!(!out_dir.join("FalloutNV.esm").exists());
         assert!(!out_dir.join("FNV_ZH_Synthetic.esp").exists());
 

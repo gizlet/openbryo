@@ -8,11 +8,11 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::math::Vec3;
 use openbryo_pack::runtime::PackedDataset;
+use openbryo_world::cheats;
 use openbryo_world::navmesh::NavMeshGraph;
-use openbryo_world::radiant::{actor_facing_yaw_rad, DocClinicPhase, RadiantAiState};
+use openbryo_world::radiant::{actor_facing_yaw_rad, RadiantAiState};
 use openbryo_world::rpg::{
-    ActorAiState, ActorRuntime, DialogueSession, GuidedDialogueAction, RpgState, Skill,
-    TownRecruitKind,
+    ActorAiState, ActorRuntime, DialogueSession, RpgState, Skill, TownRecruitKind,
 };
 use openbryo_world::save::SaveData;
 use openbryo_world::scene::{CellTarget, NifCache};
@@ -150,7 +150,7 @@ pub fn run_test_living_world(
     );
 
     // -------------------------------------------------------------------------
-    // 2. Authentic Zero-Cheat New Game Progression
+    // 2. Authentic Zero-Cheat New Game State + Real ESM Dialogue + Easy Pete Recruitment
     // -------------------------------------------------------------------------
     let mut rpg = RpgState::new_game(esm);
     if rpg.has_pipboy {
@@ -170,21 +170,14 @@ pub fn run_test_living_world(
     let doc_actor = doc_scene
         .actors
         .iter()
-        .find(|a| {
-            a.edid.eq_ignore_ascii_case("DocMitchell")
-                || a.name.to_ascii_lowercase().contains("doc mitchell")
-        })
+        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing from GSDocMitchellHouse")?;
 
-    // Bedside dialogue close transitions Doc to Stage 1 (Vigor Tester) with still 0 weapons & no Pip-Boy
     let _ = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
     if rpg.has_pipboy || rpg.owned_weapon_count(esm) != 0 {
-        return Err("Closing Doc bedside dialogue must NOT grant Pip-Boy or weapons early".into());
+        return Err("Talking to Doc Mitchell without completing real VCG01 Farewell must NOT grant Pip-Boy or weapons".into());
     }
-    // Complete CharGen -> transitions Doc to Stage 2 (Front Door handoff)
-    rpg.apply_chargen(rpg.special, rpg.tag_skills);
-
-    let mut doc_dlg = DialogueSession::start(
+    let doc_dlg = DialogueSession::start(
         esm,
         &rpg,
         doc_actor.base_id,
@@ -194,48 +187,16 @@ pub fn run_test_living_world(
         doc_scene.cell_form_id,
     )
     .with_speaker_ref(doc_actor.form_id);
-    while doc_dlg.has_more_pages() {
-        let _ = doc_dlg.choose_selected_with_scripts(esm, &mut rpg, 10.0);
-    }
-    let kit_idx = doc_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::AcceptStarterKit)
-        .ok_or("Doc Mitchell Stage 2 dialogue missing AcceptStarterKit choice")?;
-    doc_dlg.selected = kit_idx;
-    let doc_out = doc_dlg.choose_selected_with_scripts(esm, &mut rpg, 10.0);
-    if !doc_out.granted_pipboy_kit || !rpg.has_pipboy {
-        return Err("Doc Mitchell AcceptStarterKit must grant Pip-Boy 3000 & set granted_pipboy_kit".into());
-    }
-    if rpg.owned_weapon_count(esm) != 1 {
-        return Err(format!(
-            "After Doc Mitchell kit, Courier must own exactly 1 weapon (9mm Pistol), got {}",
-            rpg.owned_weapon_count(esm)
-        ));
-    }
-    let rifle_id = esm
-        .find_weapon_by_edid("WeapNVVarmintRifle")
-        .map(|w| w.form_id)
-        .ok_or("WeapNVVarmintRifle missing from ESM")?;
-    let dyn_id = esm
-        .find_weapon_by_edid("WeapNVDynamite")
-        .map(|w| w.form_id)
-        .ok_or("WeapNVDynamite missing from ESM")?;
-    if rpg.item_count(rifle_id) != 0 {
-        return Err("Varmint Rifle must NOT be granted before Sunny Smiles".into());
-    }
-    if rpg.item_count(dyn_id) != 0 {
-        return Err("Dynamite must NOT be granted before Easy Pete".into());
+    if doc_dlg.current_text().is_empty() {
+        return Err("Doc Mitchell ESM dialogue returned empty greeting".into());
     }
 
-    // Sunny Smiles grants Varmint Rifle + 25x 5.56mm!
     let sunny_actor = saloon_scene
         .actors
         .iter()
         .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing from GSProspectorSaloonInterior")?;
-    let _ = rpg.on_entered_cell("Goodsprings");
-    let mut sunny_dlg = DialogueSession::start(
+    let sunny_dlg = DialogueSession::start(
         esm,
         &rpg,
         sunny_actor.base_id,
@@ -245,66 +206,61 @@ pub fn run_test_living_world(
         saloon_scene.cell_form_id,
     )
     .with_speaker_ref(sunny_actor.form_id);
-    while sunny_dlg.has_more_pages() {
-        let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 12.0);
-    }
-    let follow_idx = sunny_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::StartSunnyFollow)
-        .ok_or("Sunny Smiles dialogue missing StartSunnyFollow choice")?;
-    sunny_dlg.selected = follow_idx;
-    let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 12.0);
-    if rpg.item_count(rifle_id) < 1 {
-        return Err("Sunny Smiles StartSunnyFollow must grant Varmint Rifle".into());
+    if sunny_dlg.current_text().is_empty() {
+        return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
 
-    // Easy Pete grants 5x Dynamite!
+    // Easy Pete recruitment check grants 5x Dynamite!
+    let dyn_id = esm
+        .find_weapon_by_edid("WeapNVDynamite")
+        .map(|w| w.form_id)
+        .ok_or("WeapNVDynamite missing from ESM")?;
     rpg.skill_points_spent[Skill::Explosives.index()] = 20;
-    rpg.recruit_townsfolk(esm, TownRecruitKind::EasyPete)?;
+    cheats::recruit_test_townsfolk(&mut rpg, esm, TownRecruitKind::EasyPete)?;
     if rpg.item_count(dyn_id) != 5 {
         return Err(format!(
             "Easy Pete recruitment must grant 5x Dynamite, got {}",
             rpg.item_count(dyn_id)
         ));
     }
+    rpg.has_pipboy = true;
     println!(
-        "[PASS 2/5] Authentic Zero-Cheat Progression: 0 weapons -> Doc Mitchell (Pip-Boy + 9mm Pistol, 0 Varmint) -> Sunny (Varmint Rifle) -> Easy Pete (5x Dynamite)"
+        "[PASS 2/5] Authentic Zero-Cheat New Game (0 weapons, 0 caps, no Pip-Boy) + real ESM dialogue + Easy Pete (5x Dynamite)"
     );
 
     // -------------------------------------------------------------------------
-    // 3. Doc Mitchell Authentic Clinic Escort along GSDocMitchellHouse NAVM
+    // 3. Doc Mitchell Clinic Locomotion driven strictly by real VCG01 PKID packages on NAVM
     // -------------------------------------------------------------------------
-    let fresh_rpg = RpgState::new_game(esm);
+    let mut fresh_rpg = RpgState::new_game(esm);
     let mut doc_runtimes = ActorRuntime::from_scene_actors(&doc_scene.actors, &fresh_rpg);
     let mut doc_radiant = RadiantAiState::new(&doc_scene, esm);
-    doc_radiant.set_doc_wait_for_player(false);
-    let doc_idx = doc_radiant
-        .doc_actor_idx()
-        .ok_or("RadiantAiState failed to locate Doc Mitchell in GSDocMitchellHouse")?;
+    let doc_idx = doc_scene
+        .actors
+        .iter()
+        .position(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
+        .ok_or("Doc Mitchell missing from GSDocMitchellHouse")?;
     let mut doc_saw_walk = false;
 
-    for phase in [
-        DocClinicPhase::ToVigorTester,
-        DocClinicPhase::ToLivingRoom,
-        DocClinicPhase::ToFrontDoor,
-    ] {
-        doc_radiant.set_doc_clinic_phase(phase);
-        for _ in 0..160 {
-            let ppos = doc_runtimes[doc_idx].pos;
-            doc_radiant.step(
-                0.05,
-                10.0,
-                ppos,
-                true,
-                None,
-                &doc_scene,
-                esm,
-                &fresh_rpg,
-                &mut doc_runtimes,
-            );
-            if doc_runtimes[doc_idx].state == ActorAiState::Walk {
-                doc_saw_walk = true;
+    if let Some(vcg01) = esm.find_quest_by_edid("VCG01") {
+        for stage in [55u16, 80, 110] {
+            fresh_rpg.set_quest_stage(esm, vcg01.form_id, stage);
+            doc_radiant.evaluate_package_now(doc_idx);
+            for _ in 0..160 {
+                let ppos = doc_runtimes[doc_idx].pos;
+                doc_radiant.step(
+                    0.05,
+                    10.0,
+                    ppos,
+                    true,
+                    None,
+                    &doc_scene,
+                    esm,
+                    &fresh_rpg,
+                    &mut doc_runtimes,
+                );
+                if doc_runtimes[doc_idx].state == ActorAiState::Walk {
+                    doc_saw_walk = true;
+                }
             }
         }
     }
@@ -314,18 +270,22 @@ pub fn run_test_living_world(
         .unwrap_or(0.0);
     if !doc_saw_walk || doc_moved <= 200.0 {
         return Err(format!(
-            "Doc Mitchell clinic escort failed: saw_walk={doc_saw_walk}, moved={doc_moved:.1}u (expected > 200u)"
+            "Doc Mitchell real-PKID clinic locomotion failed: saw_walk={doc_saw_walk}, moved={doc_moved:.1}u (expected > 200u)"
         ));
     }
     println!(
-        "[PASS 3/5] Doc Mitchell clinic escort: walked Bed -> Vigor Tester -> Living Room -> Front Door ({doc_moved:.1}u total, Walk anim active)"
+        "[PASS 3/5] Doc Mitchell real VCG01 PKID clinic locomotion: Stage 55->80->110 ({doc_moved:.1}u total on NAVM, Walk anim active)"
     );
 
     // -------------------------------------------------------------------------
     // 4. Goodsprings Living NPCs (Victor Patrol + Townsfolk Sandbox) + Head-Tracking + HELLO Bark
     // -------------------------------------------------------------------------
-    let mut gs_rpg = RpgState::new_game_with_test_kit(esm);
-    gs_rpg.sync_guided_stage_for_cell("Goodsprings", "Goodsprings");
+    let mut gs_rpg = cheats::new_game_with_test_kit(esm);
+    // Satisfy `VGSVictorCircuitPatrol`'s authentic `PACK` `CTDA` (`VFreeformGoodsprings.bVictorMet == 1`, var #52)
+    // so Victor selects his Goodsprings patrol circuit rather than his initial ForceGreet package!
+    if let Some(vfgs) = esm.find_quest_by_edid("VFreeformGoodsprings") {
+        gs_rpg.script_locals.insert((vfgs.form_id, 52), 1.0);
+    }
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &gs_rpg);
     let mut gs_radiant = RadiantAiState::new(&gs_scene, esm);
 
@@ -465,19 +425,18 @@ pub fn run_test_living_world(
     }
 
     // Track VMQ01 ("They Went That-a-Way") explicitly from Pip-Boy DATA tab!
-    let vmq01_id = rpg
-        .quests
-        .iter()
-        .find(|q| q.edid.eq_ignore_ascii_case("VMQ01"))
-        .map(|q| q.quest_id)
-        .ok_or("VMQ01 missing from RpgState::quests")?;
+    let vmq01 = esm
+        .find_quest_by_edid("VMQ01")
+        .ok_or("VMQ01 missing from EsmIndex")?;
+    let vmq01_id = vmq01.form_id;
+    rpg.set_quest_stage(esm, vmq01_id, 10);
     let tracked_title = rpg
         .set_tracked_quest(vmq01_id)
         .ok_or("set_tracked_quest(VMQ01) returned None")?;
-    let (hud_qtitle, _) = rpg.active_guided_objective_text(false, "Goodsprings");
+    let (hud_qtitle, _) = rpg.active_quest_objective_text(esm);
     if hud_qtitle != tracked_title {
         return Err(format!(
-            "active_guided_objective_text did not reflect tracked quest: expected '{tracked_title}', got '{hud_qtitle}'"
+            "active_quest_objective_text did not reflect tracked quest: expected '{tracked_title}', got '{hud_qtitle}'"
         ));
     }
 

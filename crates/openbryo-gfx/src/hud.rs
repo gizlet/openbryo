@@ -723,6 +723,14 @@ pub struct HudState {
     pub scene_fade_alpha: f32,
     /// When true, renders the Doc Mitchell clinic wake-up warm vignette & opening eyelids effect.
     pub scene_fade_warm: bool,
+    /// Generic zero-FBO `IMAD` fullscreen fade `[r, g, b, a]` (e.g. `VCG01FadeInFromBlackISFX`, `FadeToBlack2sISFX`).
+    pub imad_fade_rgba: [f32; 4],
+    /// Generic zero-FBO `IMAD` fullscreen tint `[r, g, b, a]` (e.g. `Addiction01ISFX`, `NVEyeAdjustISFX`).
+    pub imad_tint_rgba: [f32; 4],
+    /// Generic zero-FBO `IMAD` feathered peripheral vignette/groggy haze `[0.0..=1.0]`.
+    pub imad_vignette_alpha: f32,
+    /// Generic zero-FBO `TriggerScreenSplatter` peripheral crimson splatter alpha `[0.0..=1.0]`.
+    pub imad_splatter_alpha: f32,
     pub toast: Option<String>,
     pub overlay: UiOverlay,
 }
@@ -758,6 +766,10 @@ impl Default for HudState {
             damage_flash: 0.0,
             scene_fade_alpha: 0.0,
             scene_fade_warm: false,
+            imad_fade_rgba: [0.0; 4],
+            imad_tint_rgba: [0.0; 4],
+            imad_vignette_alpha: 0.0,
+            imad_splatter_alpha: 0.0,
             toast: None,
             overlay: UiOverlay::None,
         }
@@ -1269,6 +1281,51 @@ impl HudRenderer {
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
                     UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
+                }
+
+                // 5b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
+                //     Rendered in the same single 2D HUD batch with ZERO extra FBO passes on Mali-G31!
+                if state.imad_vignette_alpha > 0.005 {
+                    let va = state.imad_vignette_alpha.clamp(0.0, 1.0);
+                    let band_x = (w * 0.065 * va.sqrt()).max(1.0);
+                    let band_y = (h * 0.075 * va.sqrt()).max(1.0);
+                    let a1 = (va * 128.0).min(175.0) as u8;
+                    let a2 = (va * 72.0).min(110.0) as u8;
+                    let a3 = (va * 30.0).min(55.0) as u8;
+                    // Top & bottom feathered vignette
+                    cv.rect(0.0, 0.0, w, band_y, [10, 8, 5, a1]);
+                    cv.rect(0.0, band_y, w, band_y, [14, 11, 7, a2]);
+                    cv.rect(0.0, band_y * 2.0, w, band_y, [18, 14, 9, a3]);
+                    cv.rect(0.0, h - band_y, w, band_y, [10, 8, 5, a1]);
+                    cv.rect(0.0, h - band_y * 2.0, w, band_y, [14, 11, 7, a2]);
+                    cv.rect(0.0, h - band_y * 3.0, w, band_y, [18, 14, 9, a3]);
+                    // Left & right feathered vignette
+                    cv.rect(0.0, 0.0, band_x, h, [10, 8, 5, a1]);
+                    cv.rect(band_x, 0.0, band_x, h, [14, 11, 7, a2]);
+                    cv.rect(band_x * 2.0, 0.0, band_x, h, [18, 14, 9, a3]);
+                    cv.rect(w - band_x, 0.0, band_x, h, [10, 8, 5, a1]);
+                    cv.rect(w - band_x * 2.0, 0.0, band_x, h, [14, 11, 7, a2]);
+                    cv.rect(w - band_x * 3.0, 0.0, band_x, h, [18, 14, 9, a3]);
+                }
+                if state.imad_tint_rgba[3] > 0.005 {
+                    let tr = (state.imad_tint_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    let tg = (state.imad_tint_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    let tb = (state.imad_tint_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    let ta = (state.imad_tint_rgba[3].clamp(0.0, 0.72) * 255.0) as u8;
+                    cv.rect(0.0, 0.0, w, h, [tr, tg, tb, ta]);
+                }
+                if state.imad_fade_rgba[3] > 0.005 {
+                    let fr = (state.imad_fade_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fg = (state.imad_fade_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fb = (state.imad_fade_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fa = (state.imad_fade_rgba[3].clamp(0.0, 1.0) * 255.0) as u8;
+                    cv.rect(0.0, 0.0, w, h, [fr, fg, fb, fa]);
+                }
+                if state.imad_splatter_alpha > 0.005 {
+                    let sa = (state.imad_splatter_alpha.clamp(0.0, 0.85) * 145.0) as u8;
+                    let rim = (h * 0.07).max(6.0);
+                    cv.rect(0.0, 0.0, w, rim, [135, 16, 12, sa]);
+                    cv.rect(0.0, h - rim, w, rim, [135, 16, 12, sa]);
                 }
 
                 // 6. Smooth scene transition / clinic wake-up fade overlay (same single HUD draw call!)

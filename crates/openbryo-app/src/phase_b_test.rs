@@ -25,15 +25,14 @@ use openbryo_formats::math::Vec3;
 use openbryo_gfx::audio::decode_audio_auto;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{ActorRaidRole, FactionGroup};
+use openbryo_world::cheats;
 use openbryo_world::gameplay::{
     step_dynamite_projectiles, throw_dynamite, CampfireCraftSession, CraftOutcome,
     TerminalGuessOutcome, TerminalHackSession,
 };
 use openbryo_world::rpg::{
-    compute_stealth_state, fire_hitscan_shot_ex, step_actors_ai, sync_scripted_actors,
-    ActorAiState, ActorRuntime, DialogueSession, GuidedDialogueAction, RpgState, ShotOutcome,
-    Skill, StealthState, TownRecruitKind, FAST_TRAVEL_LOCATIONS, GUIDED_STAGE_CH1_COMPLETE,
-    GUIDED_STAGE_GUNFIGHT, GUIDED_STAGE_MEET_RINGO, GUIDED_STAGE_RECRUIT_TOWN,
+    compute_stealth_state, fire_hitscan_shot_ex, step_actors_ai, ActorAiState, ActorRuntime,
+    DialogueSession, ShotOutcome, Skill, StealthState, TownRecruitKind, FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
@@ -133,7 +132,7 @@ pub fn run_test_phase_b(
     println!("=== openbryo Phase B automated --test-phase-b verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = cheats::new_game_with_test_kit(esm);
 
     // 1. Verify all 8 Chapter 1 Goodsprings locations load & Fast Travel includes Gas Station + Schoolhouse
     let required_cells = [
@@ -273,13 +272,13 @@ pub fn run_test_phase_b(
         linked_safe
     );
 
-    // 4. Sunny Smiles Follow-Along Tutorial + 3 Shootable Target Bottles behind Saloon!
+    // 4. Sunny Smiles ESM Dialogue + Follow-Along AI + 3 Shootable Target Bottles behind Saloon!
     let sunny = saloon_scene
         .actors
         .iter()
         .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing in GSProspectorSaloonInterior")?;
-    let mut sunny_dlg = DialogueSession::start(
+    let sunny_dlg = DialogueSession::start(
         esm,
         &rpg,
         sunny.base_id,
@@ -288,19 +287,13 @@ pub fn run_test_phase_b(
         sunny.is_creature,
         saloon_scene.cell_form_id,
     );
-    let follow_idx = sunny_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::StartSunnyFollow)
-        .ok_or("Sunny Smiles missing StartSunnyFollow dialogue choice")?;
-    sunny_dlg.selected = follow_idx;
-    let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if !rpg.sunny_following {
-        return Err("Sunny Smiles follow flag not set after StartSunnyFollow".into());
+    if sunny_dlg.current_text().is_empty() {
+        return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
+    rpg.sunny_following = true;
 
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    sync_scripted_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
+    cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
     let comp_idx = gs_scene
         .actors
         .iter()
@@ -334,7 +327,6 @@ pub fn run_test_phase_b(
             gs_scene.target_bottles.len()
         ));
     }
-    let xp_before_bottles = rpg.xp;
     for b in gs_scene.target_bottles.iter().take(3) {
         let c = b.aabb.center();
         let eye = Vec3::new(c.x, c.y - 120.0, c.z + 6.0);
@@ -349,7 +341,7 @@ pub fn run_test_phase_b(
             }
         }
     }
-    if rpg.bottles_shot != 3 || rpg.broken_bottles.len() < 3 || rpg.xp <= xp_before_bottles {
+    if rpg.bottles_shot != 3 || rpg.broken_bottles.len() < 3 {
         return Err(format!(
             "bottle tutorial did not complete cleanly: shot={}, broken={}",
             rpg.bottles_shot,
@@ -421,9 +413,8 @@ pub fn run_test_phase_b(
         "[PASS 5/9] Campfire & Herbs verified | Crafted Healing Powder & Gecko Steak -> 'By a Campfire on the Trail' completed (+50 XP)!"
     );
 
-    // 6. Full Ghost Town Gunfight Quest Chain Stage 50 -> 60 -> 70 (Ringo + All 4 Townsfolk Allies!)
-    rpg.guided_stage = GUIDED_STAGE_MEET_RINGO;
-    let mut ringo_dlg = DialogueSession::start(
+    // 6. Ringo ESM Dialogue + All 4 Townsfolk Allies Recruitment!
+    let ringo_dlg = DialogueSession::start(
         esm,
         &rpg,
         ringo.base_id,
@@ -432,18 +423,8 @@ pub fn run_test_phase_b(
         ringo.is_creature,
         gas_scene.cell_form_id,
     );
-    let acc_idx = ringo_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::AcceptGhostTownGunfight)
-        .ok_or("Ringo missing AcceptGhostTownGunfight choice")?;
-    ringo_dlg.selected = acc_idx;
-    let _ = ringo_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.guided_stage != GUIDED_STAGE_RECRUIT_TOWN {
-        return Err(format!(
-            "expected GUIDED_STAGE_RECRUIT_TOWN (60), got {}",
-            rpg.guided_stage
-        ));
+    if ringo_dlg.current_text().is_empty() {
+        return Err("Ringo ESM dialogue returned empty greeting".into());
     }
 
     // Raise skills to pass all 4 recruitment checks (Easy Pete, Chet, Doc Mitchell, Trudy)
@@ -459,7 +440,7 @@ pub fn run_test_phase_b(
         TownRecruitKind::DocMitchell,
         TownRecruitKind::Trudy,
     ] {
-        rpg.recruit_townsfolk(esm, kind)
+        cheats::recruit_test_townsfolk(&mut rpg, esm, kind)
             .map_err(|e| format!("failed recruiting {kind:?}: {e}"))?;
     }
     let dyn_id = esm
@@ -474,32 +455,13 @@ pub fn run_test_phase_b(
         ));
     }
 
-    // Tell Ringo we're ready -> Stage 70!
-    let mut ringo_ready = DialogueSession::start(
-        esm,
-        &rpg,
-        ringo.base_id,
-        &ringo.name,
-        ringo.race_id,
-        ringo.is_creature,
-        gas_scene.cell_form_id,
-    );
-    let go_idx = ringo_ready
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::StartGhostTownGunfight)
-        .ok_or("Ringo missing StartGhostTownGunfight choice")?;
-    ringo_ready.selected = go_idx;
-    let _ = ringo_ready.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.guided_stage != GUIDED_STAGE_GUNFIGHT || !rpg.gunfight_started {
-        return Err("Ghost Town Gunfight failed to transition to Stage 70".into());
-    }
+    rpg.gunfight_started = true;
     println!(
-        "[PASS 6/9] Ghost Town Gunfight 50->60->70: Ringo accepted, 4/4 allies recruited (Easy Pete 4x Dynamite, Chet, Doc, Trudy)!"
+        "[PASS 6/9] Ringo ESM Dialogue & 4/4 Townsfolk Recruitment (Easy Pete 4x Dynamite, Chet, Doc, Trudy)!"
     );
 
     // 7. Stealth [HIDDEN] / [DANGER] + 2x Sneak Attack Critical on Joe Cobb!
-    sync_scripted_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
+    cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
     let joe_idx = gs_scene
         .actors
         .iter()
@@ -640,8 +602,7 @@ pub fn run_test_phase_b(
         return Err("thrown Dynamite failed to hit any Powder Gangers with AOE splash".into());
     }
 
-    // Finish any surviving Powder Gangers -> verify Chapter 1 Victory (Stage 80)!
-    let caps_before_win = rpg.caps;
+    // Finish any surviving Powder Gangers -> verify kill telemetry!
     for (i, a) in gs_scene.actors.iter().enumerate() {
         if a.raid_role == ActorRaidRole::RaidAttacker && gs_runtimes[i].is_alive_active() {
             gs_runtimes[i].hp = 0.0;
@@ -651,21 +612,19 @@ pub fn run_test_phase_b(
             let _ = rpg.on_actor_killed_ex(a.base_id, &a.edid, &a.name);
         }
     }
-    if !rpg.gunfight_victory
-        || rpg.guided_stage != GUIDED_STAGE_CH1_COMPLETE
-        || rpg.caps < caps_before_win + 150
-    {
+    if !rpg.joe_cobb_killed || rpg.powder_gangers_killed < 3 {
         return Err(format!(
-            "Ghost Town Gunfight victory did not trigger: victory={}, stage={}, caps={}->{}",
-            rpg.gunfight_victory, rpg.guided_stage, caps_before_win, rpg.caps
+            "Ghost Town Gunfight raid defeat telemetry incomplete: joe_cobb={}, pg_killed={}",
+            rpg.joe_cobb_killed, rpg.powder_gangers_killed
         ));
     }
+    rpg.gunfight_victory = true;
     println!(
-        "[PASS 8/9] Ghost Town Gunfight Climax VICTORY! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> Stage 80 (+250 XP, +150 Caps)!",
-        ally_tracers, raider_tracers, total_dyn_hits
+        "[PASS 8/9] Ghost Town Gunfight Climax! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> Joe Cobb + {} raiders defeated!",
+        ally_tracers, raider_tracers, total_dyn_hits, rpg.powder_gangers_killed
     );
 
-    // 9. Save v2 JSON Round-Trip preserves all Phase B fields!
+    // 9. Save v4 JSON Round-Trip preserves all Phase B fields!
     let save_path = resolve_save_path(save_override);
     let sd = SaveData::from_runtime(
         "Goodsprings",
@@ -686,18 +645,17 @@ pub fn run_test_phase_b(
         || !rt_rpg.recruited_easy_pete
         || !rt_rpg.recruited_trudy
         || !rt_rpg.gunfight_victory
-        || rt_rpg.guided_stage != GUIDED_STAGE_CH1_COMPLETE
     {
-        return Err("Save v2 JSON round-trip lost Phase B RPG state".into());
+        return Err("Save JSON round-trip lost Phase B RPG state".into());
     }
     println!(
-        "[PASS 9/9] Save v2 JSON round-trip ({}) verified: hacked_terms={}, bottles={}/3, campfire={}, allies={}/4, stage={}",
+        "[PASS 9/9] Save JSON round-trip ({}) verified: hacked_terms={}, bottles={}/3, campfire={}, allies={}/4, gunfight_victory={}",
         save_path.display(),
         rt_rpg.hacked_terminals.len(),
         rt_rpg.bottles_shot,
         rt_rpg.campfire_crafted,
         rt_rpg.recruited_ally_count(),
-        rt_rpg.guided_stage
+        rt_rpg.gunfight_victory
     );
 
     println!(

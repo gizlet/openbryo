@@ -24,8 +24,7 @@ use openbryo_world::gameplay::{
     required_lockpick_skill, BarterSession, LockpickSession, LockpickTargetKind,
 };
 use openbryo_world::rpg::{
-    compute_dialogue_camera_target, ActorRuntime, DialogueSession, Perk, RpgState, Skill,
-    StimpakOutcome,
+    compute_dialogue_camera_target, ActorRuntime, DialogueSession, Perk, Skill, StimpakOutcome,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
@@ -65,7 +64,7 @@ pub fn run_test_phase_a(
     println!("=== openbryo Phase A automated --test-phase-a verification ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = openbryo_world::cheats::new_game_with_test_kit(esm);
 
     // 1. Load GSDocMitchellHouse and verify Vit-o-matic Vigor Tester activator + Doc Mitchell close-up
     let doc_scene = load_scene_any(

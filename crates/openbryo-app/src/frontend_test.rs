@@ -19,7 +19,6 @@ use openbryo_gfx::audio::AudioEngine;
 use openbryo_gfx::hud::{DeathAction, MainMenuAction, SaveLoadMode};
 use openbryo_gfx::i18n::UiLang;
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::rpg::RpgState;
 use openbryo_world::save::{SaveData, SaveManager, SaveSlotId, UserSettings};
 
 use crate::frontend::{
@@ -153,7 +152,7 @@ pub fn run_test_frontend(
         return Err("MainMenu without saves should default to NewGame".into());
     }
 
-    let mut rpg = RpgState::new_game_with_test_kit(esm);
+    let mut rpg = openbryo_world::cheats::new_game_with_test_kit(esm);
     rpg.level = 2;
     rpg.caps = 188;
     rpg.hp = 96.0;

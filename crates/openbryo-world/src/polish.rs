@@ -1210,6 +1210,9 @@ mod tests {
                 location: None,
                 target: None,
                 conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
             },
         );
         packages.insert(
@@ -1229,6 +1232,9 @@ mod tests {
                 location: None,
                 target: None,
                 conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
             },
         );
         let esm = EsmIndex::from_parts(

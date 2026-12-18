@@ -1,4 +1,5 @@
 pub mod actors;
+pub mod cheats;
 pub mod director;
 pub mod gameplay;
 pub mod identity;

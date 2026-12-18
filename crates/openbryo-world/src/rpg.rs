@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
-    eval_conditions, extract_skill_check, strip_dialogue_stage_tags, ConditionContext,
-    DialogueInfo, EsmIndex,
+    eval_conditions, extract_skill_check, strip_dialogue_stage_tags, CompiledScript,
+    ConditionContext, DialogueInfo, DoorOwner, EsmIndex,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
@@ -15,24 +15,6 @@ use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
-
-pub const GUIDED_STAGE_TALK_DOC: u16 = 10;
-pub const GUIDED_STAGE_LEAVE_CLINIC: u16 = 20;
-pub const GUIDED_STAGE_MEET_SUNNY: u16 = 30;
-pub const GUIDED_STAGE_CLEAR_GECKOS: u16 = 40;
-/// Alias for `GUIDED_STAGE_MEET_RINGO` (kept for backward compatibility with M5/Phase A callers).
-pub const GUIDED_STAGE_EXPLORE_MOJAVE: u16 = 50;
-pub const GUIDED_STAGE_MEET_RINGO: u16 = 50;
-pub const GUIDED_STAGE_RECRUIT_TOWN: u16 = 60;
-pub const GUIDED_STAGE_GUNFIGHT: u16 = 70;
-pub const GUIDED_STAGE_CH1_COMPLETE: u16 = 80;
-
-/// Authentic 3-stage Doc Mitchell clinic escort progression inside `GSDocMitchellHouse`:
-/// `0 = Bedside`, `1 = ToVigorTester`, `2 = ToFrontDoor`, `3 = Complete` (Pip-Boy handed over).
-pub const DOC_CLINIC_STAGE_BEDSIDE: u8 = 0;
-pub const DOC_CLINIC_STAGE_TO_TESTER: u8 = 1;
-pub const DOC_CLINIC_STAGE_TO_FRONT_DOOR: u8 = 2;
-pub const DOC_CLINIC_STAGE_COMPLETE: u8 = 3;
 
 /// Exterior landmark coordinates in `WastelandNV` used for authentic on-foot location discovery.
 pub const GOODSPRINGS_GAS_STATION_EXT_POS: Vec3 = Vec3 {
@@ -674,10 +656,16 @@ pub struct RpgState {
     pub special: [u8; 7],
     /// Courier's chosen name on Doc Mitchell's medical chart (Step 3).
     pub courier_name: String,
+    /// Player gender flag driven by `SexChange` (`0x11E7`) and read by `GetIsSex` (`CTDA` 70 / `0x1046`).
+    pub player_is_female: bool,
+    /// Furniture reference FormID the player is currently sitting/lying on (for `IsCurrentFurnitureRef`).
+    pub player_furniture_ref_id: Option<u32>,
     /// Up to 2 classic Fallout: New Vegas Traits selected during Doc Mitchell's evaluation.
     pub traits: Vec<Trait>,
-    /// 3 Tag Skills (`+15` bonus each) selected on the Vit-o-matic Vigor Tester.
+    /// 3 Tag Skills (`+15` bonus each) selected via `SetPlayerTagSkill` / `SetTagSkills`.
     pub tag_skills: [bool; 13],
+    /// Slot mapping `0..=2` backing `SetPlayerTagSkill <Skill> <Slot>` (`VCG01TestSCRIPT`).
+    pub tag_skill_slots: [Option<Skill>; 3],
     /// Skill points spent on each of the 13 FNV skills during Level-Up.
     pub skill_points_spent: [u8; 13],
     /// Unlocked starter Perks.
@@ -686,7 +674,7 @@ pub struct RpgState {
     pub pending_skill_points: u32,
     /// Unspent perk selections granted on Level-Up.
     pub pending_perks: u32,
-    /// True once the player confirms S.P.E.C.I.A.L. & Tag Skills on the Vit-o-matic Vigor Tester.
+    /// True once the player confirms S.P.E.C.I.A.L. & Tag Skills during character creation.
     pub char_created: bool,
     /// Dialogue skill-check `INFO` FormIDs that have already awarded first-pass `+15 XP`.
     pub passed_skill_checks: HashSet<u32>,
@@ -701,22 +689,18 @@ pub struct RpgState {
     pub dead_actors: HashSet<u32>,
     pub actor_loot: HashMap<u32, Vec<InventoryItem>>,
     pub quests: Vec<QuestProgress>,
-    /// Guided Goodsprings opening quest stage (`10 -> 20 -> 30 -> 40 -> 50`).
-    pub guided_stage: u16,
-    /// Authentic Doc Mitchell clinic escort stage (`0=Bedside, 1=ToVigorTester, 2=ToFrontDoor, 3=Complete`).
-    pub doc_clinic_stage: u8,
-    /// Whether the Courier has received the Pip-Boy 3000 from Doc Mitchell (`false` on fresh New Game).
+    /// Whether the Courier has received the Pip-Boy 3000 (`false` on fresh New Game until real ESM script grants it).
     pub has_pipboy: bool,
     /// Discovered exterior Mojave locations eligible for authentic Pip-Boy DATA Fast Travel.
     pub discovered_locations: HashSet<String>,
     /// Optional `--cheats` God Mode (`tgm`): infinite HP, infinite AP, infinite ammo, 0 damage taken.
     pub god_mode: bool,
-    /// User-selected tracked active quest FormID from the Pip-Boy DATA tab (`None` = auto follow guided stage).
+    /// User-selected or `ForceActiveQuest`-selected tracked quest FormID.
     pub tracked_quest_id: Option<u32>,
-    /// Whether Doc Mitchell's starter kit grant toast has been shown.
-    pub starter_kit_announced: bool,
-    /// Whether the player ran the optional clinic S.P.E.C.I.A.L. vitals tune-up.
-    pub special_tuned_at_clinic: bool,
+    /// Whether Hardcore mode is enabled (`SetHardcore` / `IsHardcore`).
+    pub is_hardcore: bool,
+    /// Global simulation time multiplier (`SetGlobalTimeMultiplier`).
+    pub time_scale: f32,
     pub talked_to_npcs: HashSet<u32>,
     pub geckos_killed: u32,
     /// Runtime `GLOB` values modified by `SCDA` scripts (falls back to `EsmIndex::globals`).
@@ -725,6 +709,12 @@ pub struct RpgState {
     pub unlocked_refs: HashSet<u32>,
     /// `REFR` FormIDs disabled via `Disable`/`MarkForDelete` script opcodes.
     pub disabled_refs: HashSet<u32>,
+    /// `REFR` FormIDs flagged destroyed/inoperable via `SetDestroyed` (e.g. clinic door during intro).
+    pub destroyed_refs: HashSet<u32>,
+    /// `SayOnce` dialogue `INFO` FormIDs already spoken in this playthrough.
+    pub said_infos: HashSet<u32>,
+    /// Topics unlocked via `AddTopic` (`0x1058`) or `INFO::NAME` (`add_topics`).
+    pub known_topics: HashSet<u32>,
     /// Persistent script local variables keyed by `(owner_form_id, var_index)`.
     pub script_locals: HashMap<(u32, u16), f32>,
     /// Completed quest stages `(quest_id, stage)`.
@@ -787,8 +777,11 @@ impl Default for RpgState {
             caps: 50,
             special: [5, 5, 5, 5, 5, 5, 5],
             courier_name: "Courier Six".to_string(),
+            player_is_female: false,
+            player_furniture_ref_id: None,
             traits: Vec::new(),
             tag_skills: [false; 13],
+            tag_skill_slots: [None; 3],
             skill_points_spent: [0; 13],
             perks: Vec::new(),
             pending_skill_points: 0,
@@ -805,19 +798,20 @@ impl Default for RpgState {
             dead_actors: HashSet::new(),
             actor_loot: HashMap::new(),
             quests: Vec::new(),
-            guided_stage: GUIDED_STAGE_TALK_DOC,
-            doc_clinic_stage: DOC_CLINIC_STAGE_BEDSIDE,
             has_pipboy: true,
             discovered_locations: HashSet::new(),
             god_mode: false,
             tracked_quest_id: None,
-            starter_kit_announced: false,
-            special_tuned_at_clinic: false,
+            is_hardcore: false,
+            time_scale: 1.0,
             talked_to_npcs: HashSet::new(),
             geckos_killed: 0,
             globals: HashMap::new(),
             unlocked_refs: HashSet::new(),
             disabled_refs: HashSet::new(),
+            destroyed_refs: HashSet::new(),
+            said_infos: HashSet::new(),
+            known_topics: HashSet::new(),
             script_locals: HashMap::new(),
             completed_stages: HashSet::new(),
             displayed_objectives: HashSet::new(),
@@ -873,10 +867,10 @@ pub enum UseItemOutcome {
 }
 
 impl RpgState {
-    /// Initialize a fresh authentic Fallout: New Vegas Courier save:
-    /// wakes up **empty-handed** inside Doc Mitchell's clinic (`0` weapons, `has_pipboy = false`,
-    /// `0` caps) until Doc Mitchell hands over the Pip-Boy 3000 + starter gear, Sunny Smiles grants
-    /// the Varmint Rifle, and Easy Pete grants Dynamite.
+    /// Initialize a fresh authentic Fallout: New Vegas Courier save (zero-glue Route A):
+    /// wakes up **empty-handed** (`0` weapons, `has_pipboy = false`, `0` caps, `quests = []`),
+    /// seeding only `GLOB` defaults from `esm`. Quests start strictly via
+    /// `ScriptDirector::start_new_game` (`Start Game Enabled` quests + `StartQuest VCG00`)!
     pub fn new_game(esm: &EsmIndex) -> Self {
         let mut s = Self::default();
         s.caps = 0;
@@ -885,223 +879,27 @@ impl RpgState {
         s.equipped_weapon = None;
         s.equipped_armor = None;
         s.weapon_holstered = true;
-        s.guided_stage = GUIDED_STAGE_TALK_DOC;
-        s.doc_clinic_stage = DOC_CLINIC_STAGE_BEDSIDE;
         s.discovered_locations.clear();
         s.god_mode = false;
-        s.starter_kit_announced = false;
-        s.special_tuned_at_clinic = false;
 
         // Seed runtime globals from FalloutNV.esm GLOB defaults
         for (&gid, glob) in &esm.globals {
             s.globals.insert(gid, glob.value);
         }
-
-        // Starter Goodsprings quests resolved from FalloutNV.esm QUST records
-        if let Some(q) = esm.find_quest_by_edid("VCG01") {
-            s.quests.push(QuestProgress {
-                quest_id: q.form_id,
-                edid: q.edid.clone(),
-                title: if !q.full_name.is_empty() {
-                    q.full_name.clone()
-                } else {
-                    "Ain't That a Kick in the Head".to_string()
-                },
-                stage: 10,
-                completed: false,
-                objective: "Talk to Doc Mitchell.".to_string(),
-            });
-        }
-        if let Some(q) = esm.find_quest_by_edid("VCG02") {
-            let obj = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
-            s.quests.push(QuestProgress {
-                quest_id: q.form_id,
-                edid: q.edid.clone(),
-                title: if !q.full_name.is_empty() {
-                    q.full_name.clone()
-                } else {
-                    "Back in the Saddle".to_string()
-                },
-                stage: 5,
-                completed: false,
-                objective: obj,
-            });
-        }
-        if let Some(q) = esm.find_quest_by_edid("VMQ01") {
-            let obj = q
-                .objectives
-                .first()
-                .map(|o| o.text.clone())
-                .unwrap_or_else(|| "Ask around Goodsprings about the men who attacked you.".to_string());
-            s.quests.push(QuestProgress {
-                quest_id: q.form_id,
-                edid: q.edid.clone(),
-                title: if !q.full_name.is_empty() {
-                    q.full_name.clone()
-                } else {
-                    "They Went That-a-Way".to_string()
-                },
-                stage: 10,
-                completed: false,
-                objective: obj,
-            });
-        }
-
         s
     }
 
-    /// Initialize a Courier state pre-equipped with the M3/M4/M5 combat test kit (Pip-Boy 3000,
-    /// 9mm Pistol, Varmint Rifle, armor, Stimpaks, Water, Bobby Pins, 50 Caps) for automated
-    /// regression tests that expect immediate combat weapons at spawn.
-    pub fn new_game_with_test_kit(esm: &EsmIndex) -> Self {
-        let mut s = Self::new_game(esm);
-        s.caps = 50;
-        s.has_pipboy = true;
-        s.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-
-        let mut primary_weap: Option<u32> = None;
-        if let Some(pistol) = esm
-            .find_weapon_by_edid("WeapNV9mmPistol")
-            .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
-        {
-            s.add_item(esm, pistol.form_id, 1);
-            let clip = (pistol.clip_size as u32).max(8);
-            s.ammo_in_clip.insert(pistol.form_id, clip);
-            primary_weap = Some(pistol.form_id);
-            if let Some(ammo_id) = esm.resolve_weapon_ammo(pistol) {
-                s.add_item(esm, ammo_id, 52);
-            }
+    /// Assign one of the 3 Tag Skill slots (`0..=2`), rebuilding `self.tag_skills`.
+    /// Used by `SetPlayerTagSkill <Skill> <Slot>` (`0x11CD`) in `VCG01TestSCRIPT`.
+    pub fn set_tag_skill_slot(&mut self, slot: usize, skill: Skill) {
+        if slot >= 3 {
+            return;
         }
-        if let Some(rifle) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
-            s.add_item(esm, rifle.form_id, 1);
-            let clip = (rifle.clip_size as u32).max(5);
-            s.ammo_in_clip.insert(rifle.form_id, clip);
-            if primary_weap.is_none() {
-                primary_weap = Some(rifle.form_id);
-            }
-            if let Some(ammo_id) = esm.resolve_weapon_ammo(rifle) {
-                s.add_item(esm, ammo_id, 30);
-            }
+        self.tag_skill_slots[slot] = Some(skill);
+        self.tag_skills = [false; 13];
+        for sk in self.tag_skill_slots.into_iter().flatten() {
+            self.tag_skills[sk.index()] = true;
         }
-        s.equipped_weapon = primary_weap;
-        s.weapon_holstered = true;
-
-        if let Some(armored) = esm
-            .find_armor_by_edid("MS03VaultSuit21Armored")
-            .or_else(|| esm.find_armor_by_edid("ArmorLeather"))
-        {
-            s.add_item(esm, armored.form_id, 1);
-            s.equipped_armor = Some(armored.form_id);
-        }
-        if let Some(suit) = esm.find_armor_by_edid("VaultSuit21") {
-            s.add_item(esm, suit.form_id, 1);
-            if s.equipped_armor.is_none() {
-                s.equipped_armor = Some(suit.form_id);
-            }
-        }
-
-        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-            s.add_item(esm, stim.form_id, 3);
-        }
-        if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
-            s.add_item(esm, water.form_id, 2);
-        }
-        let bobby_id = esm
-            .find_misc_by_edid("BobbyPin")
-            .map(|m| m.form_id)
-            .unwrap_or(BOBBY_PIN_FORM_ID);
-        s.add_item(esm, bobby_id, 5);
-        s
-    }
-
-    /// Authentic Doc Mitchell clinic handoff: restores Pip-Boy 3000, Vault 21 Jumpsuit,
-    /// 9mm Pistol + 24× 9mm rounds, 3× Stimpak, 2× Purified Water, 5× Bobby Pins, and 25 Caps.
-    /// Does NOT grant Varmint Rifle (Sunny Smiles) or Dynamite (Easy Pete).
-    /// Returns `true` the first time the kit is granted.
-    pub fn grant_doc_mitchell_starter_kit(&mut self, esm: &EsmIndex) -> bool {
-        if self.has_pipboy && self.starter_kit_announced {
-            return false;
-        }
-        self.has_pipboy = true;
-        self.starter_kit_announced = true;
-        self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-        self.caps = self.caps.saturating_add(25);
-
-        if let Some(suit) = esm
-            .find_armor_by_edid("VaultSuit21")
-            .or_else(|| esm.find_armor_by_edid("ArmorLeather"))
-        {
-            if self.item_count(suit.form_id) == 0 {
-                self.add_item(esm, suit.form_id, 1);
-            }
-            if self.equipped_armor.is_none() {
-                self.equipped_armor = Some(suit.form_id);
-            }
-        }
-
-        if let Some(pistol) = esm
-            .find_weapon_by_edid("WeapNV9mmPistol")
-            .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
-        {
-            if self.item_count(pistol.form_id) == 0 {
-                self.add_item(esm, pistol.form_id, 1);
-            }
-            let clip = (pistol.clip_size as u32).max(8);
-            self.ammo_in_clip.entry(pistol.form_id).or_insert(clip);
-            if let Some(ammo_id) = esm.resolve_weapon_ammo(pistol) {
-                self.add_item(esm, ammo_id, 24);
-            }
-            if self.equipped_weapon.is_none() {
-                self.equipped_weapon = Some(pistol.form_id);
-                self.weapon_holstered = true;
-            }
-        }
-
-        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-            self.add_item(esm, stim.form_id, 3);
-        }
-        if let Some(water) = esm.find_alch_by_edid("WaterPurified") {
-            self.add_item(esm, water.form_id, 2);
-        }
-        let bobby_id = esm
-            .find_misc_by_edid("BobbyPin")
-            .map(|m| m.form_id)
-            .unwrap_or(BOBBY_PIN_FORM_ID);
-        self.add_item(esm, bobby_id, 5);
-
-        if self.guided_stage <= GUIDED_STAGE_TALK_DOC {
-            self.guided_stage = GUIDED_STAGE_LEAVE_CLINIC;
-        }
-        if let Some(q) = self
-            .quests
-            .iter_mut()
-            .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
-        {
-            if q.stage < 50 && !q.completed {
-                q.stage = 50;
-                q.objective = "Leave Doc Mitchell's House into Goodsprings.".to_string();
-            }
-        }
-        true
-    }
-
-    /// Authentic Sunny Smiles (*Back in the Saddle*) reward: grants Varmint Rifle + 25× 5.56mm rounds.
-    /// Returns `true` the first time granted.
-    pub fn grant_sunny_varmint_rifle(&mut self, esm: &EsmIndex) -> bool {
-        let Some(rifle) = esm.find_weapon_by_edid("WeapNVVarmintRifle") else {
-            return false;
-        };
-        if self.item_count(rifle.form_id) > 0 {
-            return false;
-        }
-        self.add_item(esm, rifle.form_id, 1);
-        let clip = (rifle.clip_size as u32).max(5);
-        self.ammo_in_clip.insert(rifle.form_id, clip);
-        if let Some(ammo_id) = esm.resolve_weapon_ammo(rifle) {
-            self.add_item(esm, ammo_id, 25);
-        }
-        self.equipped_weapon = Some(rifle.form_id);
-        true
     }
 
     /// Count total weapons currently owned in `self.inventory`.
@@ -1119,24 +917,53 @@ impl RpgState {
         Some(q.title.clone())
     }
 
-    /// Returns the FormID of the currently tracked quest (explicit user choice, else auto active quest).
-    pub fn effective_tracked_quest_id(&self) -> Option<u32> {
+    /// Returns the FormID of the currently tracked quest generically:
+    /// 1. Explicit `tracked_quest_id` (user Pip-Boy selection or `ForceActiveQuest` opcode) if not completed.
+    /// 2. Highest-priority running quest with at least one displayed uncompleted `QOBJ`.
+    /// 3. Highest-priority running quest with a non-empty localized title (`full_name`).
+    pub fn effective_tracked_quest_id(&self, esm: &EsmIndex) -> Option<u32> {
         if let Some(tid) = self.tracked_quest_id {
-            if self.quests.iter().any(|q| q.quest_id == tid) {
+            if self.quests.iter().any(|q| q.quest_id == tid && !q.completed) {
                 return Some(tid);
             }
         }
-        let target_edid = match self.guided_stage {
-            GUIDED_STAGE_TALK_DOC | GUIDED_STAGE_LEAVE_CLINIC => "VCG01",
-            GUIDED_STAGE_MEET_SUNNY | GUIDED_STAGE_CLEAR_GECKOS => "VCG02",
-            GUIDED_STAGE_MEET_RINGO | GUIDED_STAGE_RECRUIT_TOWN | GUIDED_STAGE_GUNFIGHT => "VMS16",
-            _ => "VMQ01",
-        };
+        // Prefer a running quest that currently has a displayed, uncompleted QOBJ!
+        let best_with_obj = self
+            .quests
+            .iter()
+            .filter(|q| {
+                !q.completed
+                    && self
+                        .displayed_objectives
+                        .iter()
+                        .any(|&(qid, oidx)| qid == q.quest_id && !self.completed_objectives.contains(&(qid, oidx)))
+            })
+            .max_by_key(|q| {
+                let prio = esm.quests.get(&q.quest_id).map(|r| r.priority).unwrap_or(0);
+                let has_name = esm
+                    .quests
+                    .get(&q.quest_id)
+                    .map(|r| !r.full_name.trim().is_empty())
+                    .unwrap_or(!q.title.trim().is_empty());
+                (has_name, prio)
+            });
+        if let Some(q) = best_with_obj {
+            return Some(q.quest_id);
+        }
+        // Fallback: highest-priority active quest that has actually progressed (`stage > 0`)
+        // with a localized display title — never auto-tracks dormant stage-0 background/debug quests!
         self.quests
             .iter()
-            .find(|q| q.edid.eq_ignore_ascii_case(target_edid))
-            .or_else(|| self.quests.iter().find(|q| !q.completed))
-            .or_else(|| self.quests.first())
+            .filter(|q| {
+                !q.completed
+                    && q.stage > 0
+                    && esm
+                        .quests
+                        .get(&q.quest_id)
+                        .map(|r| !r.full_name.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .max_by_key(|q| esm.quests.get(&q.quest_id).map(|r| r.priority).unwrap_or(0))
             .map(|q| q.quest_id)
     }
 
@@ -1423,20 +1250,6 @@ impl RpgState {
         }
         self.traits = deduped;
         self.char_created = true;
-        self.special_tuned_at_clinic = true;
-        if !self.has_pipboy && self.doc_clinic_stage < DOC_CLINIC_STAGE_TO_FRONT_DOOR {
-            self.doc_clinic_stage = DOC_CLINIC_STAGE_TO_FRONT_DOOR;
-            if let Some(q) = self
-                .quests
-                .iter_mut()
-                .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
-            {
-                if !q.completed && q.stage < 40 {
-                    q.stage = 40;
-                    q.objective = "Follow Doc Mitchell to the clinic front door.".to_string();
-                }
-            }
-        }
         self.recompute_derived_vitals();
         self.hp = self.max_hp;
         self.ap = self.max_ap;
@@ -1859,202 +1672,55 @@ impl RpgState {
         None
     }
 
-    /// Authentic Sunny Smiles (*Back in the Saddle*) agreement: sets `sunny_following = true`,
-    /// grants Varmint Rifle + 25× 5.56mm rounds, and advances `VCG02` to Stage 30 (`CLEAR_GECKOS`).
-    /// Never called simply by canceling dialogue!
-    pub fn accept_sunny_tutorial(&mut self, esm: &EsmIndex) -> (bool, Option<String>) {
-        self.sunny_following = true;
-        let granted_rifle = self.grant_sunny_varmint_rifle(esm);
-        let mut updated = false;
-        if self.guided_stage <= GUIDED_STAGE_MEET_SUNNY {
-            self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
-            updated = true;
-        }
-        if let Some(q) = self
-            .quests
-            .iter_mut()
-            .find(|q| q.edid.eq_ignore_ascii_case("VCG02"))
-        {
-            if q.stage < 30 && !q.completed {
-                q.stage = 30;
-                q.objective =
-                    "Shoot 3 bottles behind Saloon or clear Geckos at Goodsprings Source."
-                        .to_string();
-                updated = true;
-            }
-        }
-        let toast = if updated {
-            Some("Quest Updated: Back in the Saddle (Sunny Smiles follows you)".to_string())
-        } else {
-            None
+    /// Generic active quest title & localized ESM `QOBJ::NNAM` objective text for HUD & Pause menu.
+    /// Zero hardcoded Chapter-1 stage strings — reads real `QUST::FULL` & `QOBJ::NNAM` directly from `esm`!
+    pub fn active_quest_objective_text(&self, esm: &EsmIndex) -> (String, String) {
+        let Some(qid) = self.effective_tracked_quest_id(esm) else {
+            return (String::new(), String::new());
         };
-        (granted_rifle, toast)
+        let qrec = esm.quests.get(&qid);
+        let qprog = self.quests.iter().find(|q| q.quest_id == qid);
+        let title = qrec
+            .map(|r| {
+                if !r.full_name.trim().is_empty() {
+                    r.full_name.clone()
+                } else {
+                    r.edid.clone()
+                }
+            })
+            .or_else(|| qprog.map(|q| q.title.clone()))
+            .unwrap_or_default();
+
+        // Pick the active displayed uncompleted `QOBJ` (prefer highest index if multiple displayed)
+        if let Some(rec) = qrec {
+            if let Some(obj) = rec
+                .objectives
+                .iter()
+                .filter(|o| {
+                    self.displayed_objectives.contains(&(qid, o.index))
+                        && !self.completed_objectives.contains(&(qid, o.index))
+                        && !o.text.trim().is_empty()
+                })
+                .max_by_key(|o| o.index)
+            {
+                return (title, obj.text.clone());
+            }
+        }
+
+        let fallback = qprog
+            .map(|q| q.objective.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| title.clone());
+        (title, fallback)
     }
 
-    /// `--cheats` Trainer helper: grants the full Chapter 1 weapons & supplies test kit
-    /// (9mm Pistol, Varmint Rifle, 10mm Pistol, 10x Dynamite, 200 rounds each, 10 Stimpaks, 10 Bobby Pins).
-    pub fn grant_cheat_weapon_kit(&mut self, esm: &EsmIndex) {
-        for edid in [
-            "WeapNV9mmPistol",
-            "WeapNVVarmintRifle",
-            "Weap10mmPistol",
-        ] {
-            if let Some(w) = esm.find_weapon_by_edid(edid) {
-                if self.item_count(w.form_id) == 0 {
-                    self.add_item(esm, w.form_id, 1);
-                }
-                let clip = (w.clip_size as u32).max(8);
-                self.ammo_in_clip.insert(w.form_id, clip);
-                if let Some(aid) = esm.resolve_weapon_ammo(w) {
-                    self.add_item(esm, aid, 200);
-                }
-                if self.equipped_weapon.is_none() {
-                    self.equipped_weapon = Some(w.form_id);
-                    self.weapon_holstered = false;
-                }
-            }
-        }
-        if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
-            self.add_item(esm, dyn_w.form_id, 10);
-        }
-        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-            self.add_item(esm, stim.form_id, 10);
-        }
-        let bobby = self.bobby_pin_form_id(esm);
-        self.add_item(esm, bobby, 10);
-    }
-
-    /// Synchronize the guided quest stage when launching directly into a non-clinic cell (e.g.
-    /// `--cell Goodsprings`, `--cell GSProspectorSaloonInterior`, or `--cell -16,-5`).
-    pub fn sync_guided_stage_for_cell(&mut self, cell_name: &str, display_name: &str) {
-        if crate::identity::is_doc_mitchell_house_cell(cell_name, display_name) {
-            return;
-        }
-        if crate::identity::is_goodsprings_source_cell(cell_name, display_name) {
-            self.has_pipboy = true;
-            self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-            self.discover_location("Goodsprings");
-            self.discover_location("Goodsprings Source");
-            if self.guided_stage < GUIDED_STAGE_CLEAR_GECKOS {
-                self.guided_stage = GUIDED_STAGE_CLEAR_GECKOS;
-                self.starter_kit_announced = true;
-                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
-                    q.stage = 100;
-                    q.completed = true;
-                }
-                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
-                    q.stage = 30;
-                    q.objective = "Clear Geckos at Goodsprings Source.".to_string();
-                }
-            }
-        } else if crate::identity::is_goodsprings_town_or_interior_cell(cell_name, display_name) {
-            self.has_pipboy = true;
-            self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-            self.discover_location("Goodsprings");
-            if self.guided_stage < GUIDED_STAGE_MEET_SUNNY {
-                self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
-                self.starter_kit_announced = true;
-                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
-                    q.stage = 100;
-                    q.completed = true;
-                }
-                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
-                    q.stage = 10;
-                    q.objective = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
-                }
-            }
-        }
-    }
-
-    /// Human-readable active quest title & objective text for HUD and Pause menu.
-    /// Honors the user's explicit `tracked_quest_id` selection from the Pip-Boy DATA tab.
-    pub fn active_guided_objective_text(&self, is_interior: bool, scene_name: &str) -> (String, String) {
-        if let Some(tid) = self.tracked_quest_id {
-            if let Some(q) = self.quests.iter().find(|q| q.quest_id == tid) {
-                let obj = if q.objective.trim().is_empty() {
-                    q.title.clone()
-                } else {
-                    q.objective.clone()
-                };
-                return (q.title.clone(), obj);
-            }
-        }
-        let low = scene_name.to_ascii_lowercase();
-        let (title, obj) = match self.guided_stage {
-            GUIDED_STAGE_TALK_DOC => {
-                let label = match self.doc_clinic_stage {
-                    DOC_CLINIC_STAGE_BEDSIDE => "Talk to Doc Mitchell",
-                    DOC_CLINIC_STAGE_TO_TESTER => "Follow Doc Mitchell to the Vigor Tester",
-                    DOC_CLINIC_STAGE_TO_FRONT_DOOR => "Follow Doc Mitchell to the Front Door",
-                    _ => "Leave Doc Mitchell's House",
-                };
-                ("Ain't That a Kick in the Head", label.to_string())
-            }
-            GUIDED_STAGE_LEAVE_CLINIC => (
-                "Ain't That a Kick in the Head",
-                "Leave Doc Mitchell's House".to_string(),
-            ),
-            GUIDED_STAGE_MEET_SUNNY => {
-                let label = if low.contains("saloon") {
-                    "Talk to Sunny Smiles"
-                } else if is_interior {
-                    "Exit to Goodsprings"
-                } else {
-                    "Meet Sunny Smiles"
-                };
-                ("Back in the Saddle", label.to_string())
-            }
-            GUIDED_STAGE_CLEAR_GECKOS => {
-                let label = if is_interior {
-                    "Exit to Goodsprings"
-                } else if self.bottles_shot < 3 && !low.contains("source") {
-                    "Shoot Bottles / Clear Geckos"
-                } else {
-                    "Clear Geckos at GS Source"
-                };
-                ("Back in the Saddle", label.to_string())
-            }
-            GUIDED_STAGE_MEET_RINGO => {
-                let label = if low.contains("gasstation") {
-                    "Talk to Ringo"
-                } else if is_interior {
-                    "Exit to Goodsprings"
-                } else {
-                    "Meet Ringo at Gas Station"
-                };
-                ("Ghost Town Gunfight", label.to_string())
-            }
-            GUIDED_STAGE_RECRUIT_TOWN => {
-                let n = self.recruited_ally_count();
-                let label = if n == 0 {
-                    "Recruit Townsfolk (0/4)"
-                } else {
-                    "Return to Ringo / Ready!"
-                };
-                ("Ghost Town Gunfight", label.to_string())
-            }
-            GUIDED_STAGE_GUNFIGHT => {
-                let rem = self.gunfight_enemies_remaining();
-                (
-                    "Ghost Town Gunfight",
-                    format!("Defeat Joe Cobb & Raiders ({rem} left)"),
-                )
-            }
-            GUIDED_STAGE_CH1_COMPLETE => (
-                "They Went That-a-Way",
-                "Goodsprings Saved - Head South to Primm".to_string(),
-            ),
-            _ => (
-                "They Went That-a-Way",
-                "Explore Goodsprings & Mojave".to_string(),
-            ),
-        };
-        (title.to_string(), obj)
-    }
-
-    /// Resolve the live 3D quest objective waypoint and compass bearing for the active guided stage.
+    /// 100% generic Bethesda `QOBJ` + `QSTA` Objective & Compass Waypoint Resolver!
+    /// Reads the tracked quest's active displayed uncompleted `QOBJ`, evaluates `QSTA` `CTDA`
+    /// conditions, locates target refs directly inside the current scene OR routes across cells
+    /// via `EsmIndex::door_owners` & `EsmIndex::persistent_positions`!
     pub fn resolve_quest_waypoint(
         &self,
+        esm: &EsmIndex,
         player_pos: Vec3,
         player_yaw_deg: f32,
         scene: &Scene,
@@ -2089,378 +1755,196 @@ impl RpgState {
             }
         };
 
-        let find_living_actor_by = |pred: fn(&str, u32, &str) -> bool| -> Option<Vec3> {
-            scene.actors.iter().enumerate().find_map(|(i, a)| {
-                let rt = runtimes.get(i)?;
-                if rt.is_alive_active() && pred(&a.edid, a.base_id, &a.name) {
-                    Some(rt.pos)
-                } else {
-                    None
-                }
+        let Some(qid) = self.effective_tracked_quest_id(esm) else {
+            return make("", "", None, WaypointTargetKind::None);
+        };
+        let (quest_title, label) = self.active_quest_objective_text(esm);
+
+        let Some(qrec) = esm.quests.get(&qid) else {
+            return make(&quest_title, &label, None, WaypointTargetKind::None);
+        };
+
+        let active_obj = qrec
+            .objectives
+            .iter()
+            .filter(|o| {
+                self.displayed_objectives.contains(&(qid, o.index))
+                    && !self.completed_objectives.contains(&(qid, o.index))
             })
+            .max_by_key(|o| o.index);
+
+        let Some(obj) = active_obj else {
+            return make(&quest_title, &label, None, WaypointTargetKind::None);
         };
 
-        let find_door_by = |pred: fn(&crate::scene::DoorInstance) -> bool| -> Option<Vec3> {
+        let ctx = self.build_condition_context(0, None, false, scene.cell_form_id);
+
+        // Gather candidate target ref FormIDs from `QSTA` (honoring `CTDA` conditions on each target!)
+        let mut candidates: Vec<u32> = Vec::new();
+        if !obj.target_conditions.is_empty() {
+            for (ref_id, conds) in &obj.target_conditions {
+                if *ref_id != 0 && (conds.is_empty() || eval_conditions(conds, &ctx, true)) {
+                    candidates.push(*ref_id);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            for &ref_id in &obj.target_refs {
+                if ref_id != 0 {
+                    candidates.push(ref_id);
+                }
+            }
+        }
+
+        // Helper: find an exterior-exiting door inside an interior cell via `esm.door_owners`.
+        let find_exterior_exit_door = || -> Option<Vec3> {
             scene
                 .doors
                 .iter()
-                .find(|d| pred(d))
-                .map(|d| d.aabb.center())
-        };
-
-        let find_interior_exit_door = || -> Option<Vec3> {
-            scene
-                .doors
-                .iter()
-                .find(|d| crate::identity::door_targets_exterior(d))
+                .find(|d| {
+                    matches!(
+                        esm.door_owners.get(&d.dest_door_ref_id),
+                        Some(DoorOwner::World { .. })
+                    ) || matches!(
+                        d.dest_target,
+                        Some(crate::scene::DoorCellTarget::Exterior { .. })
+                    )
+                })
                 .or_else(|| scene.doors.first())
                 .map(|d| d.aabb.center())
         };
 
-        let effective_stage = if let Some(tid) = self.tracked_quest_id {
-            if let Some(q) = self.quests.iter().find(|q| q.quest_id == tid) {
-                match q.edid.to_ascii_uppercase().as_str() {
-                    "VCG01" => {
-                        if self.has_pipboy {
-                            GUIDED_STAGE_LEAVE_CLINIC
-                        } else {
-                            GUIDED_STAGE_TALK_DOC
-                        }
-                    }
-                    "VCG02" => {
-                        if self.sunny_following {
-                            GUIDED_STAGE_CLEAR_GECKOS
-                        } else {
-                            GUIDED_STAGE_MEET_SUNNY
-                        }
-                    }
-                    "VMS16" => {
-                        if self.gunfight_started && !self.gunfight_victory {
-                            GUIDED_STAGE_GUNFIGHT
-                        } else if self.guided_stage >= GUIDED_STAGE_RECRUIT_TOWN {
-                            GUIDED_STAGE_RECRUIT_TOWN
-                        } else {
-                            GUIDED_STAGE_MEET_RINGO
-                        }
-                    }
-                    "VMQ01" => GUIDED_STAGE_CH1_COMPLETE,
-                    _ => self.guided_stage,
-                }
-            } else {
-                self.guided_stage
+        // Pass 1: Prefer a target ref present and alive/active right inside the current scene!
+        let mut best_in_scene: Option<(f32, Vec3, WaypointTargetKind)> = None;
+        for &ref_id in &candidates {
+            if self.disabled_refs.contains(&ref_id) {
+                continue;
             }
-        } else {
-            self.guided_stage
-        };
-
-        match effective_stage {
-            GUIDED_STAGE_TALK_DOC => {
-                let (label, target_pos, kind) = match self.doc_clinic_stage {
-                    DOC_CLINIC_STAGE_TO_TESTER => {
-                        let tester_pos = scene
-                            .activators
-                            .iter()
-                            .find(|a| a.is_vigor_tester())
-                            .map(|a| a.pos);
-                        let doc_pos = find_living_actor_by(crate::identity::is_doc_mitchell);
-                        // Point at Doc Mitchell while escorting, or directly at the Vigor Tester if closer.
-                        let pos = match (doc_pos, tester_pos) {
-                            (Some(dp), Some(tp)) if dp.sub(tp).length() < 120.0 => Some(tp),
-                            (Some(dp), _) => Some(dp),
-                            (None, Some(tp)) => Some(tp),
-                            (None, None) => None,
-                        };
-                        let k = if pos.is_some() {
-                            WaypointTargetKind::Actor
+            let found = scene
+                .actors
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| {
+                    if a.form_id == ref_id {
+                        let rt = runtimes.get(i)?;
+                        if rt.is_alive_active() {
+                            Some((rt.pos, WaypointTargetKind::Actor))
                         } else {
-                            WaypointTargetKind::None
-                        };
-                        ("Follow Doc Mitchell to the Vigor Tester", pos, k)
-                    }
-                    DOC_CLINIC_STAGE_TO_FRONT_DOOR => {
-                        let doc_pos = find_living_actor_by(crate::identity::is_doc_mitchell);
-                        let door_pos = find_interior_exit_door();
-                        let pos = doc_pos.or(door_pos);
-                        let k = if doc_pos.is_some() {
-                            WaypointTargetKind::Actor
-                        } else if door_pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        };
-                        ("Follow Doc Mitchell to the Front Door", pos, k)
-                    }
-                    _ => {
-                        if let Some(pos) = find_living_actor_by(crate::identity::is_doc_mitchell) {
-                            ("Talk to Doc Mitchell", Some(pos), WaypointTargetKind::Actor)
-                        } else if let Some(pos) = find_door_by(crate::identity::door_targets_doc_house) {
-                            ("Enter Doc Mitchell's House", Some(pos), WaypointTargetKind::Door)
-                        } else {
-                            ("Talk to Doc Mitchell", None, WaypointTargetKind::None)
+                            None
                         }
+                    } else {
+                        None
                     }
-                };
-                make("Ain't That a Kick in the Head", label, target_pos, kind)
-            }
-            GUIDED_STAGE_LEAVE_CLINIC => {
-                if scene.is_interior {
-                    let pos = find_interior_exit_door();
-                    make(
-                        "Ain't That a Kick in the Head",
-                        "Leave Doc Mitchell's House",
-                        pos,
-                        if pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        },
-                    )
-                } else {
-                    make(
-                        "Back in the Saddle",
-                        "Meet Sunny Smiles",
-                        find_door_by(crate::identity::door_targets_saloon),
-                        WaypointTargetKind::Door,
-                    )
-                }
-            }
-            GUIDED_STAGE_MEET_SUNNY => {
-                if let Some(pos) = find_living_actor_by(crate::identity::is_sunny_smiles) {
-                    make(
-                        "Back in the Saddle",
-                        "Talk to Sunny Smiles",
-                        Some(pos),
-                        WaypointTargetKind::Actor,
-                    )
-                } else if scene.is_interior {
-                    let pos = find_interior_exit_door();
-                    make(
-                        "Back in the Saddle",
-                        "Exit to Goodsprings",
-                        pos,
-                        if pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        },
-                    )
-                } else if let Some(pos) = find_door_by(crate::identity::door_targets_saloon) {
-                    make(
-                        "Back in the Saddle",
-                        "Meet Sunny Smiles",
-                        Some(pos),
-                        WaypointTargetKind::Door,
-                    )
-                } else {
-                    make(
-                        "Back in the Saddle",
-                        "Meet Sunny Smiles",
-                        None,
-                        WaypointTargetKind::None,
-                    )
-                }
-            }
-            GUIDED_STAGE_CLEAR_GECKOS => {
-                if scene.is_interior {
-                    let pos = find_interior_exit_door();
-                    make(
-                        "Back in the Saddle",
-                        "Exit to Goodsprings",
-                        pos,
-                        if pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        },
-                    )
-                } else {
-                    // Point to nearest living Gecko if loaded in current grid; otherwise point SE to Goodsprings Source (-16,-5)
-                    let nearest_gecko = scene
-                        .actors
+                })
+                .or_else(|| {
+                    scene
+                        .activators
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, a)| {
-                            let rt = runtimes.get(i)?;
-                            if rt.is_alive_active()
-                                && crate::identity::is_gecko(&a.edid, a.base_id, &a.name)
-                            {
-                                let d2 = rt.pos.sub(player_pos).length_sq();
-                                Some((d2, rt.pos))
-                            } else {
-                                None
-                            }
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .map(|(_, pos)| pos);
-
-                    if let Some(pos) = nearest_gecko {
-                        make(
-                            "Back in the Saddle",
-                            "Clear Geckos",
-                            Some(pos),
-                            WaypointTargetKind::Actor,
-                        )
-                    } else {
-                        make(
-                            "Back in the Saddle",
-                            "Geckos @ GS Source",
-                            Some(GOODSPRINGS_SOURCE_POS),
-                            WaypointTargetKind::Location,
-                        )
-                    }
-                }
-            }
-            GUIDED_STAGE_MEET_RINGO => {
-                if let Some(pos) = find_living_actor_by(crate::identity::is_ringo) {
-                    make(
-                        "Ghost Town Gunfight",
-                        "Talk to Ringo",
-                        Some(pos),
-                        WaypointTargetKind::Actor,
-                    )
-                } else if scene.is_interior {
-                    let pos = find_interior_exit_door();
-                    make(
-                        "Ghost Town Gunfight",
-                        "Exit to Goodsprings",
-                        pos,
-                        if pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        },
-                    )
-                } else if let Some(pos) = find_door_by(crate::identity::door_targets_gas_station) {
-                    make(
-                        "Ghost Town Gunfight",
-                        "Meet Ringo @ Gas Station",
-                        Some(pos),
-                        WaypointTargetKind::Door,
-                    )
-                } else {
-                    make(
-                        "Ghost Town Gunfight",
-                        "Meet Ringo @ Gas Station",
-                        Some(Vec3::new(-75242.0, 4076.0, 8802.0)),
-                        WaypointTargetKind::Location,
-                    )
-                }
-            }
-            GUIDED_STAGE_RECRUIT_TOWN => {
-                if self.recruited_ally_count() >= 1 {
-                    if let Some(pos) = find_living_actor_by(crate::identity::is_ringo) {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Tell Ringo You're Ready",
-                            Some(pos),
-                            WaypointTargetKind::Actor,
-                        )
-                    } else if !scene.is_interior {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Start Gunfight / Talk Ringo",
-                            find_door_by(crate::identity::door_targets_gas_station),
-                            WaypointTargetKind::Door,
-                        )
-                    } else {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Exit to Goodsprings",
-                            find_interior_exit_door(),
-                            WaypointTargetKind::Door,
-                        )
-                    }
-                } else if !self.recruited_easy_pete {
-                    if let Some(pos) = find_living_actor_by(crate::identity::is_easy_pete) {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Recruit Easy Pete",
-                            Some(pos),
-                            WaypointTargetKind::Actor,
-                        )
-                    } else if scene.is_interior {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Exit to Recruit Townsfolk",
-                            find_interior_exit_door(),
-                            WaypointTargetKind::Door,
-                        )
-                    } else {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Recruit Goodsprings Allies",
-                            Some(Vec3::new(-67845.0, 3334.0, 8391.0)),
-                            WaypointTargetKind::Location,
-                        )
-                    }
-                } else {
-                    make(
-                        "Ghost Town Gunfight",
-                        "Recruit Goodsprings Allies",
-                        find_door_by(crate::identity::door_targets_saloon),
-                        WaypointTargetKind::Door,
-                    )
-                }
-            }
-            GUIDED_STAGE_GUNFIGHT => {
-                if scene.is_interior {
-                    let pos = find_interior_exit_door();
-                    make(
-                        "Ghost Town Gunfight",
-                        "Exit to Street Battle!",
-                        pos,
-                        if pos.is_some() {
-                            WaypointTargetKind::Door
-                        } else {
-                            WaypointTargetKind::None
-                        },
-                    )
-                } else {
-                    let nearest_raider = scene
-                        .actors
+                        .find(|a| a.form_id == ref_id)
+                        .map(|a| (a.pos, WaypointTargetKind::Location))
+                })
+                .or_else(|| {
+                    scene
+                        .furniture
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, a)| {
-                            let rt = runtimes.get(i)?;
-                            if rt.is_alive_active()
-                                && (a.faction == FactionGroup::PowderGangers
-                                    || a.raid_role == ActorRaidRole::RaidAttacker)
-                            {
-                                let d2 = rt.pos.sub(player_pos).length_sq();
-                                Some((d2, rt.pos))
-                            } else {
-                                None
-                            }
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .map(|(_, pos)| pos);
-                    if let Some(pos) = nearest_raider {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Defeat Joe Cobb & Raiders",
-                            Some(pos),
-                            WaypointTargetKind::Actor,
-                        )
-                    } else {
-                        make(
-                            "Ghost Town Gunfight",
-                            "Defend Goodsprings Street",
-                            Some(Vec3::new(-68660.0, 2040.0, 8360.0)),
-                            WaypointTargetKind::Location,
-                        )
-                    }
+                        .find(|f| f.form_id == ref_id)
+                        .map(|f| (f.pos, WaypointTargetKind::Location))
+                })
+                .or_else(|| {
+                    scene
+                        .markers
+                        .iter()
+                        .find(|m| m.form_id == ref_id)
+                        .map(|m| (m.pos, WaypointTargetKind::Location))
+                })
+                .or_else(|| {
+                    scene
+                        .doors
+                        .iter()
+                        .find(|d| d.form_id == ref_id)
+                        .map(|d| (d.aabb.center(), WaypointTargetKind::Door))
+                });
+
+            if let Some((pos, kind)) = found {
+                let d2 = pos.sub(player_pos).length_sq();
+                if best_in_scene.map(|(bd, _, _)| d2 < bd).unwrap_or(true) {
+                    best_in_scene = Some((d2, pos, kind));
                 }
-            }
-            _ => {
-                // Stage 80: Chapter 1 Complete! Point south down Highway 15 toward Primm!
-                make(
-                    "They Went That-a-Way",
-                    "Head South Toward Primm",
-                    Some(Vec3::new(-66000.0, -28000.0, 7200.0)),
-                    WaypointTargetKind::Location,
-                )
             }
         }
+        if let Some((_, pos, kind)) = best_in_scene {
+            return make(&quest_title, &label, Some(pos), kind);
+        }
+
+        // Pass 2: Cross-cell generic routing via `esm.door_owners` + `esm.persistent_positions`!
+        for &ref_id in &candidates {
+            if self.dead_actors.contains(&ref_id) || self.disabled_refs.contains(&ref_id) {
+                continue;
+            }
+            match esm.door_owners.get(&ref_id) {
+                Some(DoorOwner::Interior { cell_idx }) => {
+                    // Direct door in current scene leading into `cell_idx`?
+                    if let Some(door_pos) = scene
+                        .doors
+                        .iter()
+                        .find(|d| {
+                            matches!(
+                                esm.door_owners.get(&d.dest_door_ref_id),
+                                Some(DoorOwner::Interior { cell_idx: dc }) if dc == cell_idx
+                            )
+                        })
+                        .map(|d| d.aabb.center())
+                    {
+                        return make(&quest_title, &label, Some(door_pos), WaypointTargetKind::Door);
+                    }
+                    // Otherwise if currently in another interior, exit to exterior first!
+                    if scene.is_interior {
+                        if let Some(exit_pos) = find_exterior_exit_door() {
+                            return make(
+                                &quest_title,
+                                &label,
+                                Some(exit_pos),
+                                WaypointTargetKind::Door,
+                            );
+                        }
+                    }
+                }
+                Some(DoorOwner::World { .. }) => {
+                    if scene.is_interior {
+                        if let Some(exit_pos) = find_exterior_exit_door() {
+                            return make(
+                                &quest_title,
+                                &label,
+                                Some(exit_pos),
+                                WaypointTargetKind::Door,
+                            );
+                        }
+                    } else if let Some(&p) = esm.persistent_positions.get(&ref_id) {
+                        return make(
+                            &quest_title,
+                            &label,
+                            Some(Vec3::new(p[0], p[1], p[2])),
+                            WaypointTargetKind::Location,
+                        );
+                    }
+                }
+                None => {
+                    if !scene.is_interior {
+                        if let Some(&p) = esm.persistent_positions.get(&ref_id) {
+                            return make(
+                                &quest_title,
+                                &label,
+                                Some(Vec3::new(p[0], p[1], p[2])),
+                                WaypointTargetKind::Location,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // If objective has no live ref match yet and we're in an interior with an exterior exit, don't guess.
+        make(&quest_title, &label, None, WaypointTargetKind::None)
     }
 
     /// Award XP (scaled by Swift Learner perk) and handle level-up progression.
@@ -2517,138 +2001,40 @@ impl RpgState {
         })
     }
 
-    /// Update quest progression when closing dialogue with an NPC.
-    /// Authentic PR #15 behavior:
-    /// - Closing bedside dialogue with Doc Mitchell starts Stage 1 (`ToVigorTester`) escort — it
-    ///   NEVER skips to `LEAVE_CLINIC` or fakes a Pip-Boy handout while `has_pipboy == false`!
-    /// - Closing/canceling dialogue with Sunny Smiles NEVER auto-sets `sunny_following = true` or
-    ///   jumps `VCG02` to stage 30; player must explicitly accept her tutorial topic.
-    pub fn on_talked_to_npc(&mut self, npc_base_id: u32, npc_name: &str) -> Option<String> {
-        self.on_talked_to_actor(npc_base_id, "", npc_name)
-    }
-
-    /// Language-agnostic version of [`Self::on_talked_to_npc`] matching on `npc_edid` & `npc_base_id` first.
-    pub fn on_talked_to_actor(
-        &mut self,
-        npc_base_id: u32,
-        npc_edid: &str,
-        npc_name: &str,
-    ) -> Option<String> {
+    /// Record that the player spoke to an NPC (`talked_to_npcs`).
+    /// Quest progression is driven strictly by real ESM `INFO`/`QUST` `SCDA` scripts!
+    pub fn on_talked_to_npc(&mut self, npc_base_id: u32, _npc_name: &str) -> Option<String> {
         self.talked_to_npcs.insert(npc_base_id);
-        let is_doc = crate::identity::is_doc_mitchell(npc_edid, npc_base_id, npc_name);
-        let is_sunny = crate::identity::is_sunny_smiles(npc_edid, npc_base_id, npc_name);
-        let is_ringo = crate::identity::is_ringo(npc_edid, npc_base_id, npc_name);
-
-        if is_doc {
-            if !self.has_pipboy && self.doc_clinic_stage == DOC_CLINIC_STAGE_BEDSIDE {
-                self.doc_clinic_stage = DOC_CLINIC_STAGE_TO_TESTER;
-                if let Some(q) = self
-                    .quests
-                    .iter_mut()
-                    .find(|q| q.edid.eq_ignore_ascii_case("VCG01"))
-                {
-                    if !q.completed && q.stage < 20 {
-                        q.stage = 20;
-                        q.objective = "Follow Doc Mitchell to the Vit-o-matic Vigor Tester.".to_string();
-                    }
-                }
-            }
-            return None;
-        } else if is_sunny {
-            // Closing or canceling Sunny's dialogue must NOT auto-start her tutorial or set sunny_following.
-            return None;
-        } else if is_ringo {
-            if self.guided_stage == GUIDED_STAGE_MEET_RINGO && !self.gunfight_victory {
-                self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
-                self.upsert_quest_raw(
-                    0x0010_4eae,
-                    "VMS16",
-                    "Ghost Town Gunfight",
-                    20,
-                    false,
-                    "Recruit Easy Pete, Chet, Doc Mitchell, or Trudy, then return to Ringo.",
-                );
-                return Some("Quest Started: Ghost Town Gunfight".to_string());
-            }
-        } else if crate::identity::is_goodsprings_hint_npc(npc_edid, npc_base_id, npc_name) {
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
-                if q.stage < 20 && !q.completed {
-                    q.stage = 20;
-                    q.objective = "Follow the trail south toward Primm and Novac.".to_string();
-                    return Some(format!("Quest Updated: {}", q.title));
-                }
-            }
-        }
         None
     }
 
-    /// Update quest progression and authentic exterior location discovery when entering a new cell.
+    /// Record exterior Mojave location discovery when entering a new cell.
     pub fn on_entered_cell(&mut self, cell_name: &str) -> Option<String> {
         self.on_entered_scene(cell_name, cell_name)
     }
 
-    /// Language-agnostic cell transition handler matching cell `EDID` (`scene.name`) first.
+    /// Language-agnostic exterior location discovery when entering a scene.
     pub fn on_entered_scene(&mut self, cell_edid: &str, display_name: &str) -> Option<String> {
-        let is_source = crate::identity::is_goodsprings_source_cell(cell_edid, display_name);
-        let is_goodsprings_ext =
-            crate::identity::is_goodsprings_exterior_cell(cell_edid, display_name);
-
-        if is_source {
+        if crate::identity::is_goodsprings_source_cell(cell_edid, display_name) {
             let discovered_src = self.discover_location("Goodsprings Source");
             self.discover_location("Goodsprings");
             if discovered_src {
                 return Some("Location Discovered: Goodsprings Source".to_string());
             }
-        }
-        if is_goodsprings_ext {
-            let discovered_gs = self.discover_location("Goodsprings");
-            let mut completed_vcg01 = false;
-            if self.guided_stage <= GUIDED_STAGE_LEAVE_CLINIC {
-                self.guided_stage = GUIDED_STAGE_MEET_SUNNY;
-                self.starter_kit_announced = true;
-                self.doc_clinic_stage = DOC_CLINIC_STAGE_COMPLETE;
-                completed_vcg01 = true;
-            }
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG01")) {
-                if !q.completed {
-                    q.stage = 100;
-                    q.completed = true;
-                    q.objective = "Completed: Stepped out into the Mojave Wasteland.".to_string();
-                    completed_vcg01 = true;
-                }
-            }
-            if completed_vcg01 {
-                if let Some(q2) = self
-                    .quests
-                    .iter_mut()
-                    .find(|q| q.edid.eq_ignore_ascii_case("VCG02"))
-                {
-                    if !q2.completed && q2.stage < 10 {
-                        q2.stage = 10;
-                        q2.objective = "Meet Sunny Smiles at the Prospector Saloon.".to_string();
-                    }
-                }
-                if discovered_gs {
-                    return Some(
-                        "Discovered: Goodsprings · Quest Completed: Ain't That a Kick in the Head"
-                            .to_string(),
-                    );
-                }
-                return Some("Quest Completed: Ain't That a Kick in the Head".to_string());
-            }
-            if discovered_gs {
+        } else if crate::identity::is_goodsprings_exterior_cell(cell_edid, display_name) {
+            if self.discover_location("Goodsprings") {
                 return Some("Location Discovered: Goodsprings".to_string());
             }
         }
         None
     }
 
-    /// Update quest progression when defeating an enemy (legacy name-only wrapper).
+    /// Record actor death telemetry (quest stages & reputation are driven by `Begin OnDeath` `SCDA` scripts).
     pub fn on_actor_killed(&mut self, actor_name: &str) -> Option<String> {
         self.on_actor_killed_ex(0, "", actor_name)
     }
 
-    /// Language-agnostic kill handler matching `actor_edid` & `actor_base_id` first.
+    /// Language-agnostic kill telemetry counter.
     pub fn on_actor_killed_ex(
         &mut self,
         actor_base_id: u32,
@@ -2657,153 +2043,12 @@ impl RpgState {
     ) -> Option<String> {
         if crate::identity::is_gecko(actor_edid, actor_base_id, actor_name) {
             self.geckos_killed += 1;
-            let mut completed_now = false;
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
-                if !q.completed {
-                    q.stage = 100;
-                    q.completed = true;
-                    q.objective = format!(
-                        "Completed: Defeated {} Gecko(s) around Goodsprings Source.",
-                        self.geckos_killed
-                    );
-                    completed_now = true;
-                }
-            }
-            if self.guided_stage < GUIDED_STAGE_MEET_RINGO {
-                self.guided_stage = GUIDED_STAGE_MEET_RINGO;
-                self.upsert_quest_raw(
-                    0x0010_4eae,
-                    "VMS16",
-                    "Ghost Town Gunfight",
-                    10,
-                    false,
-                    "Meet Ringo at the Goodsprings Gas Station.",
-                );
-                completed_now = true;
-            }
-            if completed_now {
-                let _ = self.award_xp(100);
-                return Some("Quest Completed: Back in the Saddle (+100 XP)".to_string());
-            }
         } else if crate::identity::is_ringo(actor_edid, actor_base_id, actor_name) {
             self.ringo_killed = true;
-            // Killing Ringo fails Ghost Town Gunfight & shifts Goodsprings/Powder Gangers REPU!
-            let b_gs = self.apply_reputation_simple(
-                crate::director::REPU_GOODSPRINGS_ID,
-                false,
-                6.0,
-            );
-            let b_pg = self.apply_reputation_simple(
-                crate::director::REPU_POWDER_GANGERS_ID,
-                true,
-                8.0,
-            );
-            self.pending_reputation_banners.push(b_gs);
-            self.pending_reputation_banners.push(b_pg);
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
-                q.completed = true;
-                q.objective = "Failed: Ringo was eliminated.".to_string();
-            }
-            if self.evil_route_started && !self.evil_raid_victory {
-                let _ = self.award_xp(50);
-                self.upsert_quest_raw(
-                    0x0015_ec5b,
-                    "VMS16b",
-                    "Run Goodsprings Run",
-                    20,
-                    false,
-                    "Tell Joe Cobb that Ringo is dead, or shake down Chet at the General Store.",
-                );
-                return Some(
-                    "Ringo eliminated! Report to Joe Cobb or shake down Chet (+50 XP)".to_string(),
-                );
-            }
-            return Some("Ringo killed! Goodsprings Infamy Gained!".to_string());
-        } else if self.evil_raid_started
-            && !self.evil_raid_victory
-            && crate::identity::is_goodsprings_defender(actor_edid, actor_base_id, actor_name)
-        {
-            self.goodsprings_defenders_killed += 1;
-            if self.evil_raid_defenders_remaining() == 0 {
-                self.evil_raid_victory = true;
-                self.guided_stage = GUIDED_STAGE_CH1_COMPLETE;
-                self.caps = self.caps.saturating_add(150);
-                let _ = self.award_xp(250);
-                // Authentic VMS16b Stage 100 REPU: Powder Gangers Idolized & Goodsprings Vilified!
-                let b_pg = self.apply_reputation_simple(
-                    crate::director::REPU_POWDER_GANGERS_ID,
-                    true,
-                    24.0,
-                );
-                let b_gs = self.apply_reputation_simple(
-                    crate::director::REPU_GOODSPRINGS_ID,
-                    false,
-                    15.0,
-                );
-                self.pending_reputation_banners.push(b_pg);
-                self.pending_reputation_banners.push(b_gs);
-                self.upsert_quest_raw(
-                    0x0015_ec5b,
-                    "VMS16b",
-                    "Run Goodsprings Run",
-                    100,
-                    true,
-                    "Completed: Seized Goodsprings for Joe Cobb & the Powder Gangers!",
-                );
-                if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
-                    q.completed = true;
-                    q.objective = "Failed: Sided with the Powder Gangers.".to_string();
-                }
-                if let Some(vmq) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
-                    vmq.stage = 30;
-                    vmq.objective = "Head south down Highway 15 toward Primm!".to_string();
-                }
-                return Some(
-                    "Chapter 1 Complete: Run Goodsprings Run! (+250 XP, +150 Caps, Powder Gangers Idolized!)"
-                        .to_string(),
-                );
-            }
+        } else if crate::identity::is_joe_cobb(actor_edid, actor_base_id, actor_name) {
+            self.joe_cobb_killed = true;
         } else if crate::identity::is_powder_ganger(actor_edid, actor_base_id, actor_name) {
-            if crate::identity::is_joe_cobb(actor_edid, actor_base_id, actor_name) {
-                self.joe_cobb_killed = true;
-            } else {
-                self.powder_gangers_killed += 1;
-            }
-            if self.gunfight_started && !self.gunfight_victory && self.gunfight_enemies_remaining() == 0 {
-                self.gunfight_victory = true;
-                self.guided_stage = GUIDED_STAGE_CH1_COMPLETE;
-                self.caps = self.caps.saturating_add(150);
-                let _ = self.award_xp(250);
-                // Authentic VMS16 Stage 100 REPU: Goodsprings Idolized & Powder Gangers Vilified!
-                let b_gs = self.apply_reputation_simple(
-                    crate::director::REPU_GOODSPRINGS_ID,
-                    true,
-                    15.0,
-                );
-                let b_pg = self.apply_reputation_simple(
-                    crate::director::REPU_POWDER_GANGERS_ID,
-                    false,
-                    30.0,
-                );
-                self.pending_reputation_banners.push(b_gs);
-                self.pending_reputation_banners.push(b_pg);
-                self.upsert_quest_raw(
-                    0x0010_4eae,
-                    "VMS16",
-                    "Ghost Town Gunfight",
-                    100,
-                    true,
-                    "Completed: Defended Goodsprings from Joe Cobb & the Powder Gangers!",
-                );
-                if let Some(vmq) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMQ01")) {
-                    vmq.stage = 30;
-                    vmq.objective = "Head south down Highway 15 toward Primm!".to_string();
-                }
-                return Some(
-                    "Chapter 1 Complete: Ghost Town Gunfight! (+250 XP, +150 Caps, Goodsprings Idolized!)"
-                        .to_string(),
-                );
-            }
+            self.powder_gangers_killed += 1;
         }
         None
     }
@@ -2830,6 +2075,45 @@ impl RpgState {
                 completed,
                 objective: objective.to_string(),
             });
+        }
+    }
+
+    /// Return the current stage of `quest_id` (or `0` if not yet started).
+    pub fn quest_stage(&self, quest_id: u32) -> u16 {
+        self.quests
+            .iter()
+            .find(|q| q.quest_id == quest_id)
+            .map(|q| q.stage.max(0) as u16)
+            .unwrap_or(0)
+    }
+
+    /// Generic ESM quest stage updater (inserts the quest from `esm.quests` if not started yet,
+    /// updates its stage & marks `(quest_id, stage)` in `completed_stages`).
+    pub fn set_quest_stage(&mut self, esm: &EsmIndex, quest_id: u32, stage: u16) {
+        self.completed_stages.insert((quest_id, stage as i16));
+        if let Some(q) = self.quests.iter_mut().find(|q| q.quest_id == quest_id) {
+            q.stage = q.stage.max(stage as i16);
+        } else if let Some(qrec) = esm.quests.get(&quest_id) {
+            let title = if !qrec.full_name.is_empty() {
+                qrec.full_name.clone()
+            } else {
+                qrec.edid.clone()
+            };
+            self.quests.push(QuestProgress {
+                quest_id,
+                edid: qrec.edid.clone(),
+                title,
+                stage: stage as i16,
+                completed: false,
+                objective: String::new(),
+            });
+        }
+    }
+
+    /// Mark a quest as completed generically.
+    pub fn complete_quest(&mut self, quest_id: u32) {
+        if let Some(q) = self.quests.iter_mut().find(|q| q.quest_id == quest_id) {
+            q.completed = true;
         }
     }
 
@@ -2899,286 +2183,19 @@ impl RpgState {
         }
     }
 
-    /// Begin the Evil Route (*Run Goodsprings Run*, `VMS16b`): side with Joe Cobb & Powder Gangers.
-    pub fn start_run_goodsprings_run(&mut self, esm: &EsmIndex) -> String {
-        self.evil_route_started = true;
-        self.sunny_following = false;
-        let qid = esm
-            .find_quest_by_edid("VMS16b")
-            .map(|q| q.form_id)
-            .unwrap_or(0x0015_ec5b);
-        let (stage, obj) = if self.ringo_killed {
-            (
-                20,
-                "Shake down Chet at the General Store (optional), then tell Joe Cobb you're ready to raid Goodsprings.",
-            )
-        } else {
-            (10, "Kill Ringo at the Goodsprings Gas Station.")
-        };
-        self.upsert_quest_raw(qid, "VMS16b", "Run Goodsprings Run", stage, false, obj);
-        self.tracked_quest_id = Some(qid);
-        let b_pg = self.apply_reputation_simple(
-            crate::director::REPU_POWDER_GANGERS_ID,
-            true,
-            4.0,
-        );
-        self.pending_reputation_banners.push(b_pg);
-        "Quest Started: Run Goodsprings Run — Eliminate Ringo at the Gas Station!".to_string()
-    }
-
-    /// Evil Route shakedown of Chet at Goodsprings General Store (`[Speech 25]` / `[Barter 25]` or threat).
-    pub fn shakedown_chet(&mut self, esm: &EsmIndex, intimidate: bool) -> Result<String, String> {
-        if self.shakedown_chet_done {
-            return Ok("Chet already handed over armor and ammo for the Powder Gangers.".to_string());
-        }
-        if !intimidate {
-            let sp = self.skill(Skill::Speech);
-            let ba = self.skill(Skill::Barter);
-            if sp < 25 && ba < 25 {
-                return Err(format!(
-                    "Requires [Speech 25] or [Barter 25] (current: Speech {sp}, Barter {ba})"
-                ));
-            }
-        }
-        self.shakedown_chet_done = true;
-        let _ = self.award_xp(20);
-        if let Some(arm) = esm.find_armor_by_edid("ArmorLeather") {
-            self.add_item(esm, arm.form_id, 1);
-        }
-        if let Some(ammo) = esm.find_ammo_by_edid("Ammo9mm") {
-            self.add_item(esm, ammo.form_id, 36);
-        }
-        let b_gs = self.apply_reputation_simple(crate::director::REPU_GOODSPRINGS_ID, false, 5.0);
-        let b_pg = self.apply_reputation_simple(crate::director::REPU_POWDER_GANGERS_ID, true, 6.0);
-        self.pending_reputation_banners.push(b_gs);
-        self.pending_reputation_banners.push(b_pg);
-        let qid = esm
-            .find_quest_by_edid("VMS16b")
-            .map(|q| q.form_id)
-            .unwrap_or(0x0015_ec5b);
-        self.upsert_quest_raw(
-            qid,
-            "VMS16b",
-            "Run Goodsprings Run",
-            30,
-            false,
-            "Return to Joe Cobb when you're ready to take over Goodsprings.",
-        );
-        Ok(if intimidate {
-            "[Intimidate] Chet caved! Seized Leather Armor & 36x 9mm Ammo (+20 XP)".to_string()
-        } else {
-            "[Speech/Barter 25] Shook down Chet for Leather Armor & 36x 9mm Ammo! (+20 XP)".to_string()
-        })
-    }
-
-    /// Optional Evil Route shakedown of Doc Mitchell for spare medical supplies.
-    pub fn shakedown_doc_mitchell(&mut self, esm: &EsmIndex) -> Result<String, String> {
-        if self.shakedown_doc_done {
-            return Ok("Doc Mitchell already handed over his spare medical supplies.".to_string());
-        }
-        let sp = self.skill(Skill::Speech);
-        let med = self.skill(Skill::Medicine);
-        if sp < 25 && med < 25 {
-            return Err(format!(
-                "Requires [Speech 25] or [Medicine 25] (current: Speech {sp}, Medicine {med})"
-            ));
-        }
-        self.shakedown_doc_done = true;
-        let _ = self.award_xp(15);
-        if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-            self.add_item(esm, stim.form_id, 3);
-        }
-        let b_gs = self.apply_reputation_simple(crate::director::REPU_GOODSPRINGS_ID, false, 4.0);
-        let b_pg = self.apply_reputation_simple(crate::director::REPU_POWDER_GANGERS_ID, true, 5.0);
-        self.pending_reputation_banners.push(b_gs);
-        self.pending_reputation_banners.push(b_pg);
-        Ok("[Shakedown] Seized 3x Stimpaks from Doc Mitchell for the Powder Gangers! (+15 XP)"
-            .to_string())
-    }
-
-    /// Launch the Evil Route takeover battle (*Run Goodsprings Run*, Stage 70):
-    /// Joe Cobb & Powder Gangers fight alongside the Courier against Goodsprings defenders!
-    pub fn begin_evil_raid(&mut self, esm: &EsmIndex) -> String {
-        self.evil_route_started = true;
-        self.evil_raid_started = true;
-        self.sunny_following = false;
-        self.guided_stage = GUIDED_STAGE_GUNFIGHT;
-        let qid = esm
-            .find_quest_by_edid("VMS16b")
-            .map(|q| q.form_id)
-            .unwrap_or(0x0015_ec5b);
-        self.upsert_quest_raw(
-            qid,
-            "VMS16b",
-            "Run Goodsprings Run",
-            70,
-            false,
-            "Defeat the Goodsprings militia alongside Joe Cobb & the Powder Gangers!",
-        );
-        self.tracked_quest_id = Some(qid);
-        if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VMS16")) {
-            q.completed = true;
-            q.objective = "Failed: Sided with Joe Cobb & the Powder Gangers.".to_string();
-        }
-        "Run Goodsprings Run! Marching into Goodsprings with Joe Cobb & the Powder Gangers!"
-            .to_string()
-    }
-
-    /// Record a shattered Sunset Sarsaparilla target bottle behind Prospector Saloon.
-    /// Awards `+35 XP` once all 3 bottles are shattered!
+    /// Record a shattered target bottle (`broken_bottles` counter).
     pub fn on_bottle_shattered(&mut self, bottle_ref_id: u32) -> Option<String> {
         if !self.broken_bottles.insert(bottle_ref_id) {
             return None;
         }
-        self.bottles_shot = (self.bottles_shot + 1).min(3);
-        if self.bottles_shot >= 3 {
-            let _ = self.award_xp(35);
-            if let Some(q) = self.quests.iter_mut().find(|q| q.edid.eq_ignore_ascii_case("VCG02")) {
-                if !q.completed {
-                    q.stage = q.stage.max(25);
-                    q.objective = "Follow Sunny Smiles to clear Geckos at Goodsprings Source.".to_string();
-                }
-            }
-            Some("3/3 All Bottles Shattered! (+35 XP)".to_string())
-        } else {
-            Some(format!("Target Bottle Shattered ({}/3)", self.bottles_shot))
-        }
+        self.bottles_shot = self.bottles_shot.saturating_add(1);
+        Some(format!("Target Bottle Shattered ({})", self.bottles_shot))
     }
 
-    /// Complete *By a Campfire on the Trail* (`VCG03`, `+50 XP`) on first campfire craft.
-    pub fn on_campfire_crafted(&mut self, esm: &EsmIndex, crafted_name: &str) -> String {
-        if !self.campfire_crafted {
-            self.campfire_crafted = true;
-            let _ = self.award_xp(50);
-            let qid = esm
-                .find_quest_by_edid("VCG03")
-                .map(|q| q.form_id)
-                .unwrap_or(0x0015_d912);
-            self.upsert_quest_raw(
-                qid,
-                "VCG03",
-                "By a Campfire on the Trail",
-                100,
-                true,
-                &format!("Completed: Crafted {crafted_name} at a Mojave campfire."),
-            );
-            format!("Crafted {crafted_name} - Quest Completed: By a Campfire on the Trail (+50 XP)")
-        } else {
-            format!("Crafted {crafted_name} at campfire")
-        }
-    }
-
-    /// Transition *Ghost Town Gunfight* from `Stage 50` (Meet Ringo) -> `Stage 60` (Recruit Townsfolk).
-    pub fn start_ghost_town_recruitment(&mut self, esm: &EsmIndex) -> String {
-        if self.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
-            self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
-        }
-        let qid = esm
-            .find_quest_by_edid("VMS16")
-            .map(|q| q.form_id)
-            .unwrap_or(0x0010_4eae);
-        self.upsert_quest_raw(
-            qid,
-            "VMS16",
-            "Ghost Town Gunfight",
-            20,
-            false,
-            "Recruit Easy Pete, Chet, Doc Mitchell, or Trudy, then tell Ringo you're ready.",
-        );
-        "Quest Started: Ghost Town Gunfight — Recruit Goodsprings Townsfolk!".to_string()
-    }
-
-    /// Recruit one of the 4 Goodsprings allies with their authentic Fallout skill check (`>= 25`).
-    pub fn recruit_townsfolk(
-        &mut self,
-        esm: &EsmIndex,
-        who: TownRecruitKind,
-    ) -> Result<String, String> {
-        if self.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
-            self.guided_stage = GUIDED_STAGE_RECRUIT_TOWN;
-        }
-        match who {
-            TownRecruitKind::EasyPete => {
-                if self.recruited_easy_pete {
-                    return Ok("Easy Pete already gave you his dynamite stash.".to_string());
-                }
-                let sk = self.skill(Skill::Explosives);
-                if sk < 25 {
-                    return Err(format!("Requires [Explosives 25] (current: {sk})"));
-                }
-                self.recruited_easy_pete = true;
-                let _ = self.award_xp(15);
-                if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
-                    self.add_item(esm, dyn_w.form_id, 5);
-                }
-                Ok("[Explosives 25] Easy Pete gave you 5x Dynamite! (+15 XP)".to_string())
-            }
-            TownRecruitKind::Chet => {
-                if self.recruited_chet {
-                    return Ok("Chet already supplied Leather Armor & 9mm Ammo.".to_string());
-                }
-                let sk = self.skill(Skill::Barter);
-                if sk < 25 {
-                    return Err(format!("Requires [Barter 25] (current: {sk})"));
-                }
-                self.recruited_chet = true;
-                let _ = self.award_xp(15);
-                if let Some(arm) = esm.find_armor_by_edid("ArmorLeather") {
-                    self.add_item(esm, arm.form_id, 1);
-                }
-                if let Some(ammo) = esm.find_ammo_by_edid("Ammo9mm") {
-                    self.add_item(esm, ammo.form_id, 36);
-                }
-                Ok("[Barter 25] Chet supplied Leather Armor & 36x 9mm Ammo! (+15 XP)".to_string())
-            }
-            TownRecruitKind::DocMitchell => {
-                if self.recruited_doc_mitchell {
-                    return Ok("Doc Mitchell already supplied extra Stimpaks.".to_string());
-                }
-                let sk = self.skill(Skill::Medicine);
-                if sk < 25 {
-                    return Err(format!("Requires [Medicine 25] (current: {sk})"));
-                }
-                self.recruited_doc_mitchell = true;
-                let _ = self.award_xp(15);
-                if let Some(stim) = esm.find_alch_by_edid("Stimpak") {
-                    self.add_item(esm, stim.form_id, 3);
-                }
-                Ok("[Medicine 25] Doc Mitchell supplied 3x Stimpaks! (+15 XP)".to_string())
-            }
-            TownRecruitKind::Trudy => {
-                if self.recruited_trudy {
-                    return Ok("Trudy is already joining the street defense!".to_string());
-                }
-                let sk = self.skill(Skill::Speech);
-                if sk < 25 {
-                    return Err(format!("Requires [Speech 25] (current: {sk})"));
-                }
-                self.recruited_trudy = true;
-                let _ = self.award_xp(15);
-                Ok("[Speech 25] Trudy joins Sunny Smiles to defend Goodsprings! (+15 XP)".to_string())
-            }
-        }
-    }
-
-    /// Launch *Ghost Town Gunfight* (`Stage 60 -> 70`): Joe Cobb + 3 Powder Gangers attack Goodsprings!
-    pub fn begin_ghost_town_gunfight(&mut self, esm: &EsmIndex) -> String {
-        self.guided_stage = GUIDED_STAGE_GUNFIGHT;
-        self.gunfight_started = true;
-        self.sunny_following = false;
-        let qid = esm
-            .find_quest_by_edid("VMS16")
-            .map(|q| q.form_id)
-            .unwrap_or(0x0010_4eae);
-        self.upsert_quest_raw(
-            qid,
-            "VMS16",
-            "Ghost Town Gunfight",
-            70,
-            false,
-            "Defeat Joe Cobb and the Powder Gangers on Goodsprings street!",
-        );
-        "Ghost Town Gunfight! Joe Cobb & Powder Gangers are attacking Goodsprings!".to_string()
+    /// Record a campfire craft toast (`campfire_crafted` telemetry).
+    pub fn on_campfire_crafted(&mut self, _esm: &EsmIndex, crafted_name: &str) -> String {
+        self.campfire_crafted = true;
+        format!("Crafted {crafted_name} at campfire")
     }
 
     pub fn build_condition_context(
@@ -3190,10 +2207,13 @@ impl RpgState {
     ) -> ConditionContext {
         let mut quest_stages = HashMap::new();
         let mut running_quests = HashSet::new();
+        let mut completed_quests = HashSet::new();
         let mut completed_stages = self.completed_stages.clone();
         for q in &self.quests {
             quest_stages.insert(q.quest_id, q.stage);
-            if !q.completed {
+            if q.completed {
+                completed_quests.insert(q.quest_id);
+            } else {
                 running_quests.insert(q.quest_id);
             }
             if q.stage > 0 {
@@ -3207,27 +2227,46 @@ impl RpgState {
         }
         let mut actor_values = HashMap::new();
         actor_values.insert(16, self.hp); // Health
-        for (i, &val) in self.special.iter().enumerate() {
+        for (i, &val) in self.effective_special().iter().enumerate() {
             actor_values.insert(5 + i as u32, val as f32);
         }
         for sk in Skill::ALL {
             actor_values.insert(sk.av_index(), self.skill(sk) as f32);
         }
         ConditionContext {
+            speaker_ref_id: speaker_base_id,
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
             speaker_is_female: false,
             speaker_voice_type_id: None,
             speaker_factions: Vec::new(),
+            target_ref_id: 0x0000_0014,
+            target_base_id: 0x0000_0007,
+            player_is_female: self.player_is_female,
             current_cell_id,
+            current_worldspace_id: None,
+            is_interior: current_cell_id.is_some(),
+            is_hardcore: self.is_hardcore,
             quest_stages,
             completed_stages,
             running_quests,
+            completed_quests,
+            displayed_objectives: self.displayed_objectives.clone(),
+            completed_objectives: self.completed_objectives.clone(),
+            script_locals: self.script_locals.clone(),
             dead_actors: self.dead_actors.clone(),
+            dead_base_counts: HashMap::new(),
+            disabled_refs: self.disabled_refs.clone(),
             globals: self.globals.clone(),
             actor_values,
+            player_tag_skills: self.tag_skills,
+            player_perks: HashSet::new(),
             item_counts,
+            player_notes: self.notes.clone(),
+            reputations: self.reputations.clone(),
+            talking_refs: HashSet::new(),
+            distance_to_player: None,
         }
     }
 
@@ -3261,22 +2300,6 @@ impl RpgState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GuidedDialogueAction {
-    None,
-    TuneSpecial,
-    AcceptStarterKit,
-    StartSunnyFollow,
-    AcceptGhostTownGunfight,
-    RecruitTownsfolk(TownRecruitKind),
-    StartGhostTownGunfight,
-    AcceptRunGoodspringsRun,
-    ShakedownChetSkill,
-    ShakedownChetThreat,
-    ShakedownDocMitchell,
-    StartEvilRaid,
-}
-
 /// Real `FalloutNV.esm` `CTDA` skill/S.P.E.C.I.A.L. check badge attached to a dialogue choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogueSkillCheck {
@@ -3297,7 +2320,7 @@ impl DialogueSkillCheck {
     }
 }
 
-/// Selectable player dialogue option in `DialogueSession`.
+/// Selectable player dialogue option in `DialogueSession` (100% generic — ZERO hardcoded quest choices!).
 #[derive(Clone, Debug)]
 pub struct DialogueChoice {
     pub dial_id: u32,
@@ -3307,22 +2330,23 @@ pub struct DialogueChoice {
     pub skill_check: Option<DialogueSkillCheck>,
     pub is_goodbye: bool,
     pub is_barter_shortcut: bool,
-    pub guided_action: GuidedDialogueAction,
+    /// True when advancing a `TCFU` (`follow_up_infos`) multi-INFO monologue step.
+    pub is_continue_followup: bool,
 }
 
-/// Result of selecting a dialogue option (includes any `SCDA` result-script side effects).
+/// Result of selecting a dialogue option (includes any `SCDA` Begin/End result-script side effects).
 #[derive(Clone, Debug, Default)]
 pub struct DialogueSelectOutcome {
     pub closed: bool,
     pub open_barter_discount: Option<i32>,
-    pub open_chargen: bool,
-    pub granted_pipboy_kit: bool,
     pub skill_check_passed: bool,
     pub level_up_toast: Option<String>,
     pub script_report: ScriptExecReport,
 }
 
-/// Active branching dialogue conversation driven directly by `FalloutNV.esm` `DIAL`/`INFO` records.
+/// Active branching dialogue conversation driven strictly by `FalloutNV.esm` `DIAL`/`INFO` records,
+/// `CTDA` conditions, `SayOnce`, `TCLT` linked topics, `TCFU` follow-up chains, and `Begin`/`End`
+/// `SCDA` result scripts!
 #[derive(Clone, Debug)]
 pub struct DialogueSession {
     pub speaker_name: String,
@@ -3341,12 +2365,74 @@ pub struct DialogueSession {
     pub current_dial_id: u32,
     pub current_page: usize,
     pub current_linked: Vec<u32>,
+    pub current_follow_ups: Vec<u32>,
+    pub current_end_scripts: Vec<CompiledScript>,
+    pub current_is_goodbye: bool,
     pub choices: Vec<DialogueChoice>,
     pub selected: usize,
     pub visited_dials: HashSet<u32>,
 }
 
 impl DialogueSession {
+    /// Start an interactive dialogue session, executing the chosen `GREETING` `INFO`'s `Begin`
+    /// `SCDA` scripts and marking `SayOnce` in `rpg`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_interactive(
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        speaker_ref_id: u32,
+        speaker_base_id: u32,
+        speaker_name: &str,
+        speaker_race_id: Option<u32>,
+        speaker_is_creature: bool,
+        cell_form_id: Option<u32>,
+        current_hour: f32,
+    ) -> (Self, ScriptExecReport) {
+        let mut session = Self::start_inner(
+            esm,
+            rpg,
+            speaker_ref_id,
+            speaker_base_id,
+            speaker_name,
+            speaker_race_id,
+            speaker_is_creature,
+            cell_form_id,
+        );
+        let mut report = ScriptExecReport::default();
+        if let Some(info_id) = session.current_info_id {
+            let db = esm.dialogue();
+            if let Some(info) = db.infos.iter().find(|i| i.form_id == info_id) {
+                if info.is_say_once() {
+                    rpg.said_infos.insert(info.form_id);
+                }
+                for &tid in &info.add_topics {
+                    rpg.known_topics.insert(tid);
+                }
+                let ctx = ScriptContext {
+                    owner_id: info.form_id,
+                    self_ref_id: session.speaker_ref_id,
+                    self_base_id: session.speaker_base_id,
+                    current_cell_id: session.cell_form_id,
+                    current_hour,
+                    block_filter: None,
+                    rng_seed: info.form_id ^ 0x51A7_1234,
+                    ..Default::default()
+                };
+                for compiled in &info.result_scripts {
+                    let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
+                    report.merge(rep);
+                }
+                for delta in &report.reputation_changes {
+                    rpg.pending_reputation_banners
+                        .push(crate::director::build_reputation_banner(esm, delta));
+                }
+            }
+        }
+        session.rebuild_choices(esm, rpg);
+        (session, report)
+    }
+
+    /// Read-only preview constructor (evaluates `GREETING` without mutating `rpg`).
     pub fn start(
         esm: &EsmIndex,
         rpg: &RpgState,
@@ -3356,13 +2442,47 @@ impl DialogueSession {
         speaker_is_creature: bool,
         cell_form_id: Option<u32>,
     ) -> Self {
+        let mut s = Self::start_inner(
+            esm,
+            rpg,
+            speaker_base_id,
+            speaker_base_id,
+            speaker_name,
+            speaker_race_id,
+            speaker_is_creature,
+            cell_form_id,
+        );
+        s.rebuild_choices(esm, rpg);
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        speaker_ref_id: u32,
+        speaker_base_id: u32,
+        speaker_name: &str,
+        speaker_race_id: Option<u32>,
+        speaker_is_creature: bool,
+        cell_form_id: Option<u32>,
+    ) -> Self {
         let db = esm.dialogue();
-        let ctx = rpg.build_condition_context(
+        let mut ctx = rpg.build_condition_context_for_actor(
+            esm,
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
             cell_form_id,
         );
+        ctx.speaker_ref_id = speaker_ref_id;
+
+        let speaker_edid = esm
+            .npcs
+            .get(&speaker_base_id)
+            .map(|n| n.edid.clone())
+            .or_else(|| esm.creatures.get(&speaker_base_id).map(|c| c.edid.clone()))
+            .unwrap_or_default();
 
         let mut greeting_pages = Vec::new();
         let mut greeting_resp_nums = Vec::new();
@@ -3370,22 +2490,16 @@ impl DialogueSession {
         let mut greeting_quest_id = 0u32;
         let mut greeting_dial_id = 0u32;
         let mut greeting_linked = Vec::new();
-        let speaker_edid = esm
-            .npcs
-            .get(&speaker_base_id)
-            .map(|n| n.edid.clone())
-            .or_else(|| esm.creatures.get(&speaker_base_id).map(|c| c.edid.clone()))
-            .unwrap_or_default();
-        let is_doc_intro = crate::identity::is_doc_mitchell(&speaker_edid, speaker_base_id, speaker_name)
-            && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC;
-        let vcg01_id = esm.find_quest_by_edid("VCG01").map(|q| q.form_id);
-        let vms16_id = esm.find_quest_by_edid("VMS16").map(|q| q.form_id);
+        let mut greeting_follow_ups = Vec::new();
+        let mut greeting_end_scripts = Vec::new();
+        let mut greeting_is_goodbye = false;
 
+        // Authentic Bethesda `GREETING` selection:
+        // 1. Filter to `GREETING` topic `INFO`s matching speaker (and not already spoken if `SayOnce`).
+        // 2. Sort by `(quest_running DESC, quest_priority DESC, esm_order ASC)`.
+        // 3. Pick the first `INFO` whose `CTDA` conditions ALL pass!
         if let Some(indices) = db.speaker_infos.get(&speaker_base_id) {
-            // Rank GREETING infos: prefer condition-passing, non-combat/non-gunfight greetings with
-            // rich authentic text! Uses quest FormID & INFO FormID (100% language-agnostic) alongside
-            // English keyword fallback so Chinese/localized ESMs select the exact same greeting.
-            let mut best: Option<(i32, &DialogueInfo)> = None;
+            let mut candidates: Vec<(bool, u8, usize, &DialogueInfo)> = Vec::new();
             for &idx in indices {
                 let info = &db.infos[idx];
                 let Some(topic) = db.topics.get(&info.dial_id) else {
@@ -3394,59 +2508,46 @@ impl DialogueSession {
                 if !topic.edid.eq_ignore_ascii_case("GREETING") {
                     continue;
                 }
-                let cleaned_first = strip_dialogue_stage_tags(&info.responses[0]);
-                if cleaned_first.is_empty() {
+                if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
                     continue;
                 }
-                let mut score = 0i32;
-                let cond_ok = eval_conditions(&info.conditions, &ctx, true);
-                if cond_ok {
-                    score += 50;
-                }
-                // Prefer greetings with fewer complex unknown conditions (general/default greetings)
-                score -= (info.conditions.len() as i32) * 4;
-                // Avoid mid-test/gunfight greetings by Quest/INFO FormID (works in every language!)
-                if vms16_id == Some(info.quest_id) && !rpg.gunfight_started && !rpg.gunfight_victory {
-                    score -= 40;
-                }
-                if matches!(
-                    info.form_id,
-                    0x0010_7222 | 0x0010_7223 | 0x0010_558f
-                ) {
-                    score -= 40;
-                }
-                let lower = cleaned_first.to_ascii_lowercase();
-                if lower.contains("gunfight")
-                    || lower.contains("powder gang")
-                    || lower.contains("after this is over")
-                    || lower.contains("word. i want you to say")
-                    || lower.contains("relax")
-                    || lower.contains("finish these tests")
+                if info.responses.is_empty()
+                    || strip_dialogue_stage_tags(&info.responses[0]).is_empty()
                 {
-                    score -= 40;
+                    continue;
                 }
-                if is_doc_intro {
-                    if vcg01_id == Some(info.quest_id) {
-                        score += 60;
-                    }
-                    // Penalize post-clinic "Welcome back" (`0x00107220`) in every language
-                    if info.form_id == 0x0010_7220 || lower.contains("welcome back") {
-                        score -= 70;
-                    }
-                }
-                if !info.linked_topics.is_empty() {
-                    score += 12;
-                }
-                let char_len = cleaned_first.chars().count();
-                if (12..=240).contains(&char_len) {
-                    score += 10;
-                }
-                if best.map(|(bs, _)| score > bs).unwrap_or(true) {
-                    best = Some((score, info));
-                }
+                let q_running = info.quest_id == 0
+                    || ctx.running_quests.contains(&info.quest_id)
+                    || esm
+                        .quests
+                        .get(&info.quest_id)
+                        .map(|q| q.is_start_game_enabled() && !ctx.completed_quests.contains(&info.quest_id))
+                        .unwrap_or(false);
+                let q_prio = esm
+                    .quests
+                    .get(&info.quest_id)
+                    .map(|q| q.priority)
+                    .unwrap_or(0);
+                candidates.push((q_running, q_prio, idx, info));
             }
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
 
-            if let Some((_, info)) = best {
+            let chosen = candidates
+                .iter()
+                .find(|(running, _, _, info)| *running && eval_conditions(&info.conditions, &ctx, true))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|(_, _, _, info)| eval_conditions(&info.conditions, &ctx, true))
+                })
+                .or_else(|| candidates.first())
+                .map(|(_, _, _, info)| *info);
+
+            if let Some(info) = chosen {
                 for (i, r) in info.responses.iter().enumerate() {
                     let cleaned = strip_dialogue_stage_tags(r);
                     if !cleaned.is_empty() {
@@ -3463,20 +2564,15 @@ impl DialogueSession {
                 greeting_quest_id = info.quest_id;
                 greeting_dial_id = info.dial_id;
                 greeting_linked = info.linked_topics.clone();
+                greeting_follow_ups = info.follow_up_infos.clone();
+                greeting_end_scripts = info.end_scripts.clone();
+                greeting_is_goodbye = info.is_goodbye();
             }
         }
 
         if greeting_pages.is_empty() {
-            if is_doc_intro {
-                greeting_pages.push(
-                    "Easy now, you're awake. Take a moment to get your bearings, check your vitals, and grab your Pip-Boy 3000 before stepping out into Goodsprings."
-                        .to_string(),
-                );
-            } else {
-                greeting_pages.push(
-                    "Howdy, traveler. Stay safe out there in the Mojave.".to_string(),
-                );
-            }
+            greeting_pages.push("Howdy, traveler.".to_string());
+            greeting_resp_nums.push(1);
         }
 
         let speaker_is_merchant = esm
@@ -3485,10 +2581,10 @@ impl DialogueSession {
             .map(|n| n.is_merchant())
             .unwrap_or(false);
 
-        let mut session = Self {
+        Self {
             speaker_name: speaker_name.to_string(),
             speaker_edid,
-            speaker_ref_id: speaker_base_id,
+            speaker_ref_id,
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
@@ -3501,17 +2597,52 @@ impl DialogueSession {
             current_dial_id: greeting_dial_id,
             current_page: 0,
             current_linked: greeting_linked,
+            current_follow_ups: greeting_follow_ups,
+            current_end_scripts: greeting_end_scripts,
+            current_is_goodbye: greeting_is_goodbye,
             choices: Vec::new(),
             selected: 0,
             visited_dials: HashSet::new(),
-        };
-        session.rebuild_choices(esm, rpg);
-        session
+        }
     }
 
     pub fn with_speaker_ref(mut self, ref_id: u32) -> Self {
         self.speaker_ref_id = ref_id;
         self
+    }
+
+    /// Execute the active `INFO`'s `End` result scripts (called when leaving an `INFO` or closing).
+    pub fn flush_end_scripts(
+        &mut self,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        current_hour: f32,
+    ) -> ScriptExecReport {
+        let mut combined = ScriptExecReport::default();
+        if self.current_end_scripts.is_empty() {
+            return combined;
+        }
+        let scripts = std::mem::take(&mut self.current_end_scripts);
+        let owner_id = self.current_info_id.unwrap_or(self.speaker_ref_id);
+        let ctx = ScriptContext {
+            owner_id,
+            self_ref_id: self.speaker_ref_id,
+            self_base_id: self.speaker_base_id,
+            current_cell_id: self.cell_form_id,
+            current_hour,
+            block_filter: None,
+            rng_seed: owner_id ^ 0xE1D5_4321,
+            ..Default::default()
+        };
+        for compiled in &scripts {
+            let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
+            combined.merge(rep);
+        }
+        for delta in &combined.reputation_changes {
+            rpg.pending_reputation_banners
+                .push(crate::director::build_reputation_banner(esm, delta));
+        }
+        combined
     }
 
     /// Voice line coordinates `(quest_id, dial_id, info_form_id, response_num_1based)` for the
@@ -3544,6 +2675,66 @@ impl DialogueSession {
         } else {
             false
         }
+    }
+
+    fn enter_info_record(
+        &mut self,
+        info: &DialogueInfo,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        current_hour: f32,
+        combined: &mut ScriptExecReport,
+    ) {
+        if info.is_say_once() {
+            rpg.said_infos.insert(info.form_id);
+        }
+        for &tid in &info.add_topics {
+            rpg.known_topics.insert(tid);
+        }
+        let ctx = ScriptContext {
+            owner_id: info.form_id,
+            self_ref_id: self.speaker_ref_id,
+            self_base_id: self.speaker_base_id,
+            current_cell_id: self.cell_form_id,
+            current_hour,
+            block_filter: None,
+            rng_seed: info.form_id ^ 0xA5A5_1234,
+            ..Default::default()
+        };
+        for compiled in &info.result_scripts {
+            let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
+            combined.merge(rep);
+        }
+        for delta in &combined.reputation_changes {
+            rpg.pending_reputation_banners
+                .push(crate::director::build_reputation_banner(esm, delta));
+        }
+        let mut pages = Vec::new();
+        let mut rnums = Vec::new();
+        for (i, r) in info.responses.iter().enumerate() {
+            let cleaned = strip_dialogue_stage_tags(r);
+            if !cleaned.is_empty() {
+                pages.push(cleaned);
+                rnums.push(
+                    info.response_numbers
+                        .get(i)
+                        .copied()
+                        .unwrap_or((i + 1).min(255) as u8),
+                );
+            }
+        }
+        if !pages.is_empty() {
+            self.current_pages = pages;
+            self.current_response_numbers = rnums;
+            self.current_page = 0;
+        }
+        self.current_info_id = Some(info.form_id);
+        self.current_quest_id = info.quest_id;
+        self.current_dial_id = info.dial_id;
+        self.current_linked = info.linked_topics.clone();
+        self.current_follow_ups = info.follow_up_infos.clone();
+        self.current_end_scripts = info.end_scripts.clone();
+        self.current_is_goodbye = info.is_goodbye();
     }
 
     /// Choose the currently highlighted topic (legacy non-mutating wrapper).
@@ -3585,6 +2776,8 @@ impl DialogueSession {
                     self.current_page = 0;
                 }
                 self.current_linked = info.linked_topics.clone();
+                self.current_follow_ups = info.follow_up_infos.clone();
+                self.current_is_goodbye = info.is_goodbye();
                 self.rebuild_choices(esm, rpg);
                 return false;
             }
@@ -3592,9 +2785,9 @@ impl DialogueSession {
         true
     }
 
-    /// Choose the currently highlighted topic and execute its compiled `INFO` `SCDA` result scripts
-    /// against `rpg` (handling `ShowBarterMenu`, healing, quest stages, XP, items/caps, unlocks,
-    /// and first-pass `+15 XP` dialogue skill checks).
+    /// Choose the currently highlighted topic and execute compiled `INFO` `Begin` + `End` `SCDA`
+    /// result scripts, follow `TCFU` follow-up chains, award first-pass `+15 XP` dialogue skill checks,
+    /// and handle `Goodbye` (`DATA[2] & 0x01`) cleanly!
     pub fn choose_selected_with_scripts(
         &mut self,
         esm: &EsmIndex,
@@ -3606,329 +2799,88 @@ impl DialogueSession {
             return DialogueSelectOutcome::default();
         }
         let Some(choice) = self.choices.get(self.selected).cloned() else {
+            let end_rep = self.flush_end_scripts(esm, rpg, current_hour);
             return DialogueSelectOutcome {
                 closed: true,
+                script_report: end_rep,
                 ..Default::default()
             };
         };
-        if choice.is_goodbye {
+
+        // 1. Follow `TCFU` (`follow_up_infos`) chain (e.g. `0x1057e8` -> `0x1057e4` -> `0x1057e5/6` -> `0x1057e7`)
+        if choice.is_continue_followup {
+            let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
+            let follow_ups = std::mem::take(&mut self.current_follow_ups);
+            let db = esm.dialogue();
+            let mut cond_ctx = rpg.build_condition_context_for_actor(
+                esm,
+                self.speaker_base_id,
+                self.speaker_race_id,
+                self.speaker_is_creature,
+                self.cell_form_id,
+            );
+            cond_ctx.speaker_ref_id = self.speaker_ref_id;
+
+            let next_info = follow_ups
+                .iter()
+                .find_map(|&fid| {
+                    let info = db.infos.iter().find(|i| i.form_id == fid)?;
+                    if eval_conditions(&info.conditions, &cond_ctx, true) {
+                        Some(info)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    follow_ups
+                        .first()
+                        .and_then(|&fid| db.infos.iter().find(|i| i.form_id == fid))
+                });
+
+            if let Some(info) = next_info {
+                let info_clone = info.clone();
+                self.enter_info_record(&info_clone, esm, rpg, current_hour, &mut combined);
+                self.rebuild_choices(esm, rpg);
+                let open_barter_discount = combined.open_barter_discount;
+                return DialogueSelectOutcome {
+                    closed: open_barter_discount.is_some(),
+                    open_barter_discount,
+                    skill_check_passed: false,
+                    level_up_toast: None,
+                    script_report: combined,
+                };
+            }
             return DialogueSelectOutcome {
                 closed: true,
+                script_report: combined,
+                ..Default::default()
+            };
+        }
+
+        if choice.is_goodbye {
+            let end_rep = self.flush_end_scripts(esm, rpg, current_hour);
+            return DialogueSelectOutcome {
+                closed: true,
+                script_report: end_rep,
                 ..Default::default()
             };
         }
         if choice.is_barter_shortcut {
+            let end_rep = self.flush_end_scripts(esm, rpg, current_hour);
             return DialogueSelectOutcome {
                 closed: true,
                 open_barter_discount: Some(0),
+                script_report: end_rep,
                 ..Default::default()
             };
         }
-        match choice.guided_action {
-            GuidedDialogueAction::TuneSpecial => {
-                if !rpg.special_tuned_at_clinic {
-                    rpg.special[1] = (rpg.special[1] + 1).min(10); // Perception
-                    rpg.special[5] = (rpg.special[5] + 1).min(10); // Agility
-                    rpg.recompute_derived_vitals();
-                    rpg.hp = rpg.max_hp;
-                    rpg.ap = rpg.max_ap;
-                    rpg.special_tuned_at_clinic = true;
-                }
-                self.current_pages = vec![
-                    "Step over to the Vit-o-matic Vigor Tester to dial in your S.P.E.C.I.A.L. attributes and Tag Skills. Grab your Pip-Boy 3000 whenever you're ready to head outside."
-                        .to_string(),
-                ];
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                let mut report = ScriptExecReport::default();
-                report
-                    .messages
-                    .push("Vit-o-matic Vigor Tester Ready".to_string());
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: true,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::AcceptStarterKit => {
-                let granted_now = rpg.grant_doc_mitchell_starter_kit(esm);
-                let toast = rpg.on_talked_to_actor(
-                    self.speaker_base_id,
-                    &self.speaker_edid,
-                    &self.speaker_name,
-                );
-                let mut report = ScriptExecReport::default();
-                if granted_now {
-                    report.messages.push(
-                        "Received: Pip-Boy 3000, Vault 21 Jumpsuit, 9mm Pistol (24 rds), 3 Stimpaks, 25 Caps"
-                            .to_string(),
-                    );
-                } else if let Some(msg) = toast {
-                    report.messages.push(msg);
-                }
-                return DialogueSelectOutcome {
-                    closed: true,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: granted_now,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::StartSunnyFollow => {
-                let (granted_rifle, quest_toast) = rpg.accept_sunny_tutorial(esm);
-                let _ = rpg.on_talked_to_actor(
-                    self.speaker_base_id,
-                    &self.speaker_edid,
-                    &self.speaker_name,
-                );
-                self.current_pages = vec![
-                    "Alright, take this Varmint Rifle and stick close! Shoot the 3 Sarsaparilla bottles on the fence behind the saloon, or let's head south to Goodsprings Source and clear those Geckos."
-                        .to_string(),
-                ];
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                let mut report = ScriptExecReport::default();
-                if granted_rifle {
-                    report
-                        .messages
-                        .push("Received: Varmint Rifle + 25x 5.56mm Rounds".to_string());
-                }
-                if let Some(qt) = quest_toast {
-                    report.messages.push(qt);
-                } else {
-                    report
-                        .messages
-                        .push("Sunny Smiles & Cheyenne are now following you!".to_string());
-                }
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::AcceptGhostTownGunfight => {
-                let msg = rpg.start_ghost_town_recruitment(esm);
-                self.current_pages = vec![
-                    "Thank you! Joe Cobb and his Powder Gangers will be coming up the road soon. See if Easy Pete will share his dynamite, check with Chet for gear, Doc Mitchell for stimpaks, and Trudy at the Saloon — then come tell me when you're ready."
-                        .to_string(),
-                ];
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                let mut report = ScriptExecReport::default();
-                report.messages.push(msg);
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::RecruitTownsfolk(kind) => {
-                let mut report = ScriptExecReport::default();
-                let mut passed = false;
-                match rpg.recruit_townsfolk(esm, kind) {
-                    Ok(msg) => {
-                        passed = true;
-                        report.messages.push(msg);
-                        self.current_pages = vec![match kind {
-                            TownRecruitKind::EasyPete => {
-                                "Alright, you seem to know your way around fuses. Take my dynamite stash — just don't blow yourself up!".to_string()
-                            }
-                            TownRecruitKind::Chet => {
-                                "Fine, fine — if the town goes under I'm out of business anyway. Take this Leather Armor and 9mm rounds.".to_string()
-                            }
-                            TownRecruitKind::DocMitchell => {
-                                "You've got steady hands. Take these Stimpaks and watch out for Joe Cobb's crew.".to_string()
-                            }
-                            TownRecruitKind::Trudy => {
-                                "Count me in. Sunny and I will meet you on Goodsprings street when the shooting starts.".to_string()
-                            }
-                        }];
-                    }
-                    Err(err_msg) => {
-                        report.messages.push(err_msg);
-                        self.current_pages = vec![
-                            "Sorry, I don't think you're quite ready for that yet. Come back once you've sharpened your skills."
-                                .to_string(),
-                        ];
-                    }
-                }
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: passed,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::StartGhostTownGunfight => {
-                let msg = rpg.begin_ghost_town_gunfight(esm);
-                let mut report = ScriptExecReport::default();
-                report.messages.push(msg);
-                return DialogueSelectOutcome {
-                    closed: true,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::AcceptRunGoodspringsRun => {
-                let msg = rpg.start_run_goodsprings_run(esm);
-                self.current_pages = vec![
-                    "Smart move. First thing: go over to the Goodsprings Gas Station and put Ringo in the ground. Once he's dead, come find me — and if you want to squeeze Chet at the General Store for leather armor and ammo first, even better."
-                        .to_string(),
-                ];
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                let mut report = ScriptExecReport::default();
-                report.messages.push(msg);
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::ShakedownChetSkill | GuidedDialogueAction::ShakedownChetThreat => {
-                let intimidate = choice.guided_action == GuidedDialogueAction::ShakedownChetThreat;
-                let mut report = ScriptExecReport::default();
-                let mut passed = false;
-                match rpg.shakedown_chet(esm, intimidate) {
-                    Ok(msg) => {
-                        passed = true;
-                        report.messages.push(msg);
-                        self.current_pages = vec![
-                            "Alright, alright! Take the leather armor and 9mm ammo — just tell Joe Cobb to leave my store standing!"
-                                .to_string(),
-                        ];
-                    }
-                    Err(err_msg) => {
-                        report.messages.push(err_msg);
-                        self.current_pages = vec![
-                            "You're bluffing. I'm not handing over my stock without a real reason."
-                                .to_string(),
-                        ];
-                    }
-                }
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: passed,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::ShakedownDocMitchell => {
-                let mut report = ScriptExecReport::default();
-                let mut passed = false;
-                match rpg.shakedown_doc_mitchell(esm) {
-                    Ok(msg) => {
-                        passed = true;
-                        report.messages.push(msg);
-                        self.current_pages = vec![
-                            "I patched you up and this is how you repay Goodsprings? Fine... take the spare stimpaks and leave me out of it."
-                                .to_string(),
-                        ];
-                    }
-                    Err(err_msg) => {
-                        report.messages.push(err_msg);
-                        self.current_pages = vec![
-                            "I'm not handing medical supplies over to Powder Gangers."
-                                .to_string(),
-                        ];
-                    }
-                }
-                self.current_response_numbers = vec![1];
-                self.current_info_id = None;
-                self.current_page = 0;
-                self.rebuild_choices(esm, rpg);
-                return DialogueSelectOutcome {
-                    closed: false,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: passed,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::StartEvilRaid => {
-                let msg = rpg.begin_evil_raid(esm);
-                let mut report = ScriptExecReport::default();
-                report.messages.push(msg);
-                return DialogueSelectOutcome {
-                    closed: true,
-                    open_barter_discount: None,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
-                    skill_check_passed: false,
-                    level_up_toast: None,
-                    script_report: report,
-                };
-            }
-            GuidedDialogueAction::None => {}
-        }
+
         let db = esm.dialogue();
         if let Some(idx) = choice.info_idx {
-            if let Some(info) = db.infos.get(idx) {
-                let mut combined = ScriptExecReport::default();
-                let ctx = ScriptContext {
-                    owner_id: info.form_id,
-                    self_ref_id: self.speaker_ref_id,
-                    self_base_id: self.speaker_base_id,
-                    current_cell_id: self.cell_form_id,
-                    current_hour,
-                    block_filter: None,
-                    rng_seed: info.form_id ^ 0xA5A5_1234,
-                    ..Default::default()
-                };
-                for compiled in &info.result_scripts {
-                    let rep = ScriptVm::execute_compiled(compiled, esm, rpg, &ctx);
-                    combined.merge(rep);
-                }
-                for delta in &combined.reputation_changes {
-                    rpg.pending_reputation_banners
-                        .push(crate::director::build_reputation_banner(esm, delta));
-                }
+            if let Some(info_ref) = db.infos.get(idx) {
+                let info = info_ref.clone();
+                let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
+                self.visited_dials.insert(choice.dial_id);
 
                 // Award +15 XP on first successful dialogue skill check!
                 let mut skill_check_passed = false;
@@ -3945,58 +2897,69 @@ impl DialogueSession {
                     }
                 }
 
-                self.visited_dials.insert(choice.dial_id);
-                let mut pages = Vec::new();
-                let mut rnums = Vec::new();
-                for (i, r) in info.responses.iter().enumerate() {
-                    let cleaned = strip_dialogue_stage_tags(r);
-                    if !cleaned.is_empty() {
-                        pages.push(cleaned);
-                        rnums.push(
-                            info.response_numbers
-                                .get(i)
-                                .copied()
-                                .unwrap_or((i + 1).min(255) as u8),
-                        );
-                    }
-                }
-                if !pages.is_empty() {
-                    self.current_pages = pages;
-                    self.current_response_numbers = rnums;
-                    self.current_info_id = Some(info.form_id);
-                    self.current_quest_id = info.quest_id;
-                    self.current_dial_id = info.dial_id;
-                    self.current_page = 0;
-                }
-                self.current_linked = info.linked_topics.clone();
+                self.enter_info_record(&info, esm, rpg, current_hour, &mut combined);
                 self.rebuild_choices(esm, rpg);
 
                 let open_barter_discount = combined.open_barter_discount;
                 return DialogueSelectOutcome {
                     closed: open_barter_discount.is_some(),
                     open_barter_discount,
-                    open_chargen: false,
-                    granted_pipboy_kit: false,
                     skill_check_passed,
                     level_up_toast,
                     script_report: combined,
                 };
             }
         }
+        let end_rep = self.flush_end_scripts(esm, rpg, current_hour);
         DialogueSelectOutcome {
             closed: true,
+            script_report: end_rep,
             ..Default::default()
         }
     }
 
     fn rebuild_choices(&mut self, esm: &EsmIndex, rpg: &RpgState) {
+        // 1. Multi-INFO `TCFU` monologue step: present single `[Continue]` to step through chain!
+        if !self.current_follow_ups.is_empty() && self.current_linked.is_empty() {
+            self.choices = vec![DialogueChoice {
+                dial_id: 0,
+                info_idx: None,
+                info_form_id: None,
+                prompt: "[Continue]".to_string(),
+                skill_check: None,
+                is_goodbye: false,
+                is_barter_shortcut: false,
+                is_continue_followup: true,
+            }];
+            self.selected = 0;
+            return;
+        }
+
+        // 2. `Goodbye` flagged INFO (`DATA[2] & 0x01`): present clean `[Goodbye]` exit!
+        if self.current_is_goodbye && self.current_linked.is_empty() {
+            self.choices = vec![DialogueChoice {
+                dial_id: 0,
+                info_idx: None,
+                info_form_id: None,
+                prompt: "[Goodbye]".to_string(),
+                skill_check: None,
+                is_goodbye: true,
+                is_barter_shortcut: false,
+                is_continue_followup: false,
+            }];
+            self.selected = 0;
+            return;
+        }
+
         let db = esm.dialogue();
-        let ctx = rpg.build_condition_context(
+        let mut ctx = rpg.build_condition_context_for_actor(
+            esm,
             self.speaker_base_id,
             self.speaker_race_id,
             self.speaker_is_creature,
             self.cell_form_id,
         );
+        ctx.speaker_ref_id = self.speaker_ref_id;
 
         let mut choices = Vec::new();
         let mut seen_prompts: HashSet<String> = HashSet::new();
@@ -4015,100 +2978,117 @@ impl DialogueSession {
         };
 
         // Helper to resolve the best matching INFO for a topic & current speaker
-        let pick_info_for_topic = |dial_id: u32| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
-            let topic = db.topics.get(&dial_id)?;
-            if topic.dialogue_type != 0 || topic.form_id < 0x100 {
-                return None;
-            }
-            if topic.edid.eq_ignore_ascii_case("GREETING")
-                || topic.edid.to_ascii_uppercase().starts_with("PLAYER")
-            {
-                return None;
-            }
-            let info_list = db.topic_infos.get(&dial_id)?;
-            let mut best: Option<(i32, usize, u32, String, Option<DialogueSkillCheck>)> = None;
-            for &idx in info_list {
-                let info = &db.infos[idx];
-                if let Some(spk) = info.speaker_id {
-                    if spk != self.speaker_base_id {
+        let pick_info_for_topic =
+            |dial_id: u32, strict_ctda: bool| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
+                let topic = db.topics.get(&dial_id)?;
+                if topic.dialogue_type != 0 || topic.form_id < 0x100 {
+                    return None;
+                }
+                if topic.edid.eq_ignore_ascii_case("GREETING")
+                    || topic.edid.to_ascii_uppercase().starts_with("PLAYER")
+                {
+                    return None;
+                }
+                let info_list = db.topic_infos.get(&dial_id)?;
+                let mut best: Option<(i32, usize, u32, String, Option<DialogueSkillCheck>)> = None;
+                for &idx in info_list {
+                    let info = &db.infos[idx];
+                    if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
                         continue;
                     }
-                } else {
-                    continue;
-                }
-                let prompt = info
-                    .prompt_override
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&topic.full_name)
-                    .trim()
-                    .to_string();
-                if prompt.is_empty()
-                    || prompt.starts_with("VCG")
-                    || prompt.starts_with("VFreeform")
-                    || prompt.starts_with("VMS")
-                    || prompt.starts_with('<')
-                {
-                    continue;
-                }
-                let ok = eval_conditions(&info.conditions, &ctx, true);
-                let sc = make_skill_check(info);
-                let prompt = if let Some(s) = sc {
-                    if !prompt.starts_with('[') {
-                        let sk_name = actor_value_name_en(s.av_index);
-                        if s.passed {
-                            format!("[{sk_name} {}] {prompt}", s.required)
+                    if let Some(spk) = info.speaker_id {
+                        if spk != self.speaker_base_id {
+                            continue;
+                        }
+                    } else if !strict_ctda {
+                        continue;
+                    }
+                    let ok = eval_conditions(&info.conditions, &ctx, true);
+                    if strict_ctda && !ok {
+                        continue;
+                    }
+                    let prompt = info
+                        .prompt_override
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&topic.full_name)
+                        .trim()
+                        .to_string();
+                    if prompt.is_empty()
+                        || prompt.starts_with("VCG")
+                        || prompt.starts_with("VFreeform")
+                        || prompt.starts_with("VMS")
+                        || prompt.starts_with('<')
+                    {
+                        continue;
+                    }
+                    let sc = make_skill_check(info);
+                    let prompt = if let Some(s) = sc {
+                        if !prompt.starts_with('[') {
+                            let sk_name = actor_value_name_en(s.av_index);
+                            if s.passed {
+                                format!("[{sk_name} {}] {prompt}", s.required)
+                            } else {
+                                format!("[{sk_name} {}/{}] {prompt}", s.current, s.required)
+                            }
                         } else {
-                            format!("[{sk_name} {}/{}] {prompt}", s.current, s.required)
+                            prompt
                         }
                     } else {
                         prompt
+                    };
+                    let mut score = if ok { 100 } else { 0 };
+                    if let Some(cond) = extract_skill_check(&info.conditions) {
+                        let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
+                        let player_passes = cur >= cond.threshold;
+                        if cond.is_pass_branch == player_passes {
+                            score += 45;
+                        } else {
+                            score -= 35;
+                        }
                     }
-                } else {
-                    prompt
-                };
-                let mut score = if ok { 100 } else { 0 };
-                // Prefer the exact matching pass/fail skill branch for the player's current skill!
-                if let Some(cond) = extract_skill_check(&info.conditions) {
-                    let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
-                    let player_passes = cur >= cond.threshold;
-                    if cond.is_pass_branch == player_passes {
-                        score += 45;
-                    } else {
-                        score -= 35;
+                    score -= (info.conditions.len() as i32) * 3;
+                    if best.as_ref().map(|(bs, _, _, _, _)| score > *bs).unwrap_or(true) {
+                        best = Some((score, idx, info.form_id, prompt, sc));
                     }
                 }
-                score -= (info.conditions.len() as i32) * 3;
-                if best.as_ref().map(|(bs, _, _, _, _)| score > *bs).unwrap_or(true) {
-                    best = Some((score, idx, info.form_id, prompt, sc));
+                best.map(|(_, idx, fid, p, sc)| (idx, fid, p, sc))
+            };
+
+        // 3. Linked follow-up topics (`TCLT`) from the current response first!
+        //    When a `TCLT` list is present (e.g. Rorschach test `0x10558f`, farewell choices `0x1057e5/6`),
+        //    present ONLY those authentic linked choices (exact Bethesda behavior!).
+        if !self.current_linked.is_empty() {
+            for &dial_id in &self.current_linked {
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true)
+                    .or_else(|| pick_info_for_topic(dial_id, false))
+                {
+                    let key = prompt.to_ascii_lowercase();
+                    if seen_prompts.insert(key) {
+                        if let Some(s) = sc {
+                            seen_skill_avs.insert(s.av_index);
+                        }
+                        choices.push(DialogueChoice {
+                            dial_id,
+                            info_idx: Some(info_idx),
+                            info_form_id: Some(info_fid),
+                            prompt,
+                            skill_check: sc,
+                            is_goodbye: false,
+                            is_barter_shortcut: false,
+                            is_continue_followup: false,
+                        });
+                    }
                 }
             }
-            best.map(|(_, idx, fid, p, sc)| (idx, fid, p, sc))
-        };
-
-        // 1. Linked follow-up topics (`TCLT`) from the current response first
-        for &dial_id in &self.current_linked {
-            if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
-                let key = prompt.to_ascii_lowercase();
-                if seen_prompts.insert(key) {
-                    if let Some(s) = sc {
-                        seen_skill_avs.insert(s.av_index);
-                    }
-                    choices.push(DialogueChoice {
-                        dial_id,
-                        info_idx: Some(info_idx),
-                        info_form_id: Some(info_fid),
-                        prompt,
-                        skill_check: sc,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::None,
-                    });
-                }
+            if !choices.is_empty() {
+                self.choices = choices;
+                self.selected = 0;
+                return;
             }
         }
 
-        // 2. Top-level topics (`DATA[1] & 0x02`) spoken by this NPC
+        // 4. Open topic menu: top-level (`DATA[1] & 0x02`) + `AddTopic`-unlocked topics spoken by this NPC
         if let Some(indices) = db.speaker_infos.get(&self.speaker_base_id) {
             let mut candidate_dials: Vec<u32> = Vec::new();
             let mut seen_dials = HashSet::new();
@@ -4119,7 +3099,7 @@ impl DialogueSession {
                 }
                 if let Some(topic) = db.topics.get(&dial_id) {
                     if topic.dialogue_type == 0
-                        && topic.is_top_level()
+                        && (topic.is_top_level() || rpg.known_topics.contains(&dial_id))
                         && topic.form_id >= 0x100
                         && !topic.edid.eq_ignore_ascii_case("GREETING")
                     {
@@ -4151,10 +3131,10 @@ impl DialogueSession {
             candidate_dials.sort_by_key(|&id| (self.visited_dials.contains(&id), id));
 
             for dial_id in candidate_dials {
-                if choices.len() >= 4 {
+                if choices.len() >= 5 {
                     break;
                 }
-                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
                         if let Some(s) = sc {
@@ -4168,19 +3148,20 @@ impl DialogueSession {
                             skill_check: sc,
                             is_goodbye: false,
                             is_barter_shortcut: false,
-                            guided_action: GuidedDialogueAction::None,
+                            is_continue_followup: false,
                         });
                     }
                 }
             }
 
-            // 2b. Surface authentic FalloutNV.esm CTDA skill-check topics (e.g. Easy Pete's
-            // [Explosives 25], Chet's [Barter 25], Doc Mitchell's [Medicine 30]/[Speech 30],
-            // Trudy's [Speech 25]/[Barter 20]) selecting the player's matching pass or fail branch!
+            // 4b. Surface authentic `FalloutNV.esm` `CTDA` skill-check topics (condition-passing)
             let mut skill_candidates: HashMap<u32, (i32, usize, u32, u32, String, DialogueSkillCheck)> =
                 HashMap::new();
             for &idx in indices {
                 let info = &db.infos[idx];
+                if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
+                    continue;
+                }
                 let Some(cond) = extract_skill_check(&info.conditions) else {
                     continue;
                 };
@@ -4216,7 +3197,6 @@ impl DialogueSession {
                     current,
                     passed,
                 };
-                // Strongly prefer exact pass/fail branch match for player's current skill level.
                 let mut score = if cond.is_pass_branch == passed { 100 } else { 10 };
                 if !self.visited_dials.contains(&info.dial_id) {
                     score += 20;
@@ -4256,332 +3236,24 @@ impl DialogueSession {
                         skill_check: Some(sc),
                         is_goodbye: false,
                         is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::None,
+                        is_continue_followup: false,
                     });
                 }
             }
         }
 
-        // Authentic 3-stage Doc Mitchell clinic dialogue (PR #15):
-        // - Stage 0 (Bedside): NO instant [Vigor Tester] popup and NO instant [Ready / Starter Kit]!
-        //   Closing bedside greeting triggers Doc Mitchell to briskly escort you to the Vigor Tester.
-        // - Stage 1 (At Vigor Tester): offers [Check Vitals / Vigor Tester] if talking to Doc at the tester.
-        // - Stage 2 (At Front Door): offers [Ready] Pip-Boy 3000 & starter gear handoff!
-        let is_doc_speaker = crate::identity::is_doc_mitchell(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_sunny_speaker = crate::identity::is_sunny_smiles(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_joe_cobb = crate::identity::is_joe_cobb(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_easy_pete = crate::identity::is_easy_pete(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_chet_speaker = crate::identity::is_chet(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_ringo_speaker = crate::identity::is_ringo(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        let is_trudy_speaker = crate::identity::is_trudy(
-            &self.speaker_edid,
-            self.speaker_base_id,
-            &self.speaker_name,
-        );
-        if is_doc_speaker && rpg.guided_stage <= GUIDED_STAGE_TALK_DOC && !rpg.has_pipboy {
-            if rpg.doc_clinic_stage == DOC_CLINIC_STAGE_TO_TESTER && !rpg.char_created {
-                choices.push(DialogueChoice {
-                    dial_id: 0,
-                    info_idx: None,
-                    info_form_id: None,
-                    prompt: "[Check Vitals / S.P.E.C.I.A.L.] Vit-o-matic Vigor Tester".to_string(),
-                    skill_check: None,
-                    is_goodbye: false,
-                    is_barter_shortcut: false,
-                    guided_action: GuidedDialogueAction::TuneSpecial,
-                });
-            } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_FRONT_DOOR {
-                choices.push(DialogueChoice {
-                    dial_id: 0,
-                    info_idx: None,
-                    info_form_id: None,
-                    prompt: "[Ready] Take Pip-Boy 3000 & starter gear, head to Goodsprings."
-                        .to_string(),
-                    skill_check: None,
-                    is_goodbye: false,
-                    is_barter_shortcut: false,
-                    guided_action: GuidedDialogueAction::AcceptStarterKit,
-                });
-            }
-        }
-
-        // Phase B guided choices: Sunny Smiles follow-along, Ringo's Ghost Town Gunfight & Town Recruitment
-        if is_sunny_speaker && !rpg.sunny_following && !rpg.gunfight_started {
-            choices.insert(
-                0,
-                DialogueChoice {
-                    dial_id: 0,
-                    info_idx: None,
-                    info_form_id: None,
-                    prompt: "[Back in the Saddle] Show me how to shoot bottles & hunt Geckos."
-                        .to_string(),
-                    skill_check: None,
-                    is_goodbye: false,
-                    is_barter_shortcut: false,
-                    guided_action: GuidedDialogueAction::StartSunnyFollow,
-                },
-            );
-        }
-        // PR #13 Evil Route (*Run Goodsprings Run*): Joe Cobb, Chet shakedown, Doc Mitchell shakedown
-        if is_joe_cobb && !rpg.gunfight_started && !rpg.gunfight_victory && !rpg.evil_raid_victory {
-            if !rpg.evil_route_started {
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: "[Run Goodsprings Run] Count me in — let's take over Goodsprings."
-                            .to_string(),
-                        skill_check: None,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::AcceptRunGoodspringsRun,
-                    },
-                );
-            } else if rpg.ringo_killed && !rpg.evil_raid_started {
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: "[Run Goodsprings Run] Ringo's dead and we're ready — let's take over Goodsprings!"
-                            .to_string(),
-                        skill_check: None,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::StartEvilRaid,
-                    },
-                );
-            }
-        }
-        if rpg.evil_route_started && !rpg.evil_raid_started && !rpg.evil_raid_victory {
-            if is_chet_speaker && !rpg.shakedown_chet_done {
-                let sp = rpg.skill(Skill::Speech);
-                let ba = rpg.skill(Skill::Barter);
-                let (av, cur) = if sp >= ba {
-                    (Skill::Speech.av_index(), sp)
-                } else {
-                    (Skill::Barter.av_index(), ba)
-                };
-                let passed = cur >= 25;
-                let sk_name = actor_value_name_en(av);
-                let tag = if passed {
-                    format!("[{sk_name} 25]")
-                } else {
-                    format!("[{sk_name} {cur}/25]")
-                };
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: "[Threaten] Hand over leather armor & ammo for Joe Cobb, or we burn your store."
-                            .to_string(),
-                        skill_check: None,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::ShakedownChetThreat,
-                    },
-                );
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: format!(
-                            "{tag} Hand over leather armor and 9mm ammo for the Powder Gangers."
-                        ),
-                        skill_check: Some(DialogueSkillCheck {
-                            av_index: av,
-                            required: 25,
-                            current: cur,
-                            passed,
-                        }),
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::ShakedownChetSkill,
-                    },
-                );
-            } else if is_doc_speaker && !rpg.shakedown_doc_done {
-                let sp = rpg.skill(Skill::Speech);
-                let med = rpg.skill(Skill::Medicine);
-                let (av, cur) = if sp >= med {
-                    (Skill::Speech.av_index(), sp)
-                } else {
-                    (Skill::Medicine.av_index(), med)
-                };
-                let passed = cur >= 25;
-                let sk_name = actor_value_name_en(av);
-                let tag = if passed {
-                    format!("[{sk_name} 25]")
-                } else {
-                    format!("[{sk_name} {cur}/25]")
-                };
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: format!(
-                            "{tag} Hand over your spare Stimpaks for Joe Cobb's crew."
-                        ),
-                        skill_check: Some(DialogueSkillCheck {
-                            av_index: av,
-                            required: 25,
-                            current: cur,
-                            passed,
-                        }),
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::ShakedownDocMitchell,
-                    },
-                );
-            }
-        }
-
-        if is_ringo_speaker && !rpg.gunfight_victory && !rpg.evil_raid_started {
-            if rpg.guided_stage < GUIDED_STAGE_RECRUIT_TOWN {
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: "[Ghost Town Gunfight] I'll help you defend Goodsprings from Joe Cobb."
-                            .to_string(),
-                        skill_check: None,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::AcceptGhostTownGunfight,
-                    },
-                );
-            } else if !rpg.gunfight_started {
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: "[Ghost Town Gunfight] We're ready! Let's take on Joe Cobb on main street."
-                            .to_string(),
-                        skill_check: None,
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::StartGhostTownGunfight,
-                    },
-                );
-            }
-        }
-        if rpg.guided_stage == GUIDED_STAGE_RECRUIT_TOWN && !rpg.gunfight_started {
-            let push_recruit = |choices: &mut Vec<DialogueChoice>,
-                                kind: TownRecruitKind,
-                                av: u32,
-                                cur: u8,
-                                text: &str| {
-                let passed = cur >= 25;
-                let sk_name = actor_value_name_en(av);
-                let tag = if passed {
-                    format!("[{sk_name} 25]")
-                } else {
-                    format!("[{sk_name} {cur}/25]")
-                };
-                choices.insert(
-                    0,
-                    DialogueChoice {
-                        dial_id: 0,
-                        info_idx: None,
-                        info_form_id: None,
-                        prompt: format!("{tag} {text}"),
-                        skill_check: Some(DialogueSkillCheck {
-                            av_index: av,
-                            required: 25,
-                            current: cur,
-                            passed,
-                        }),
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        guided_action: GuidedDialogueAction::RecruitTownsfolk(kind),
-                    },
-                );
-            };
-            if is_easy_pete && !rpg.recruited_easy_pete {
-                push_recruit(
-                    &mut choices,
-                    TownRecruitKind::EasyPete,
-                    Skill::Explosives.av_index(),
-                    rpg.skill(Skill::Explosives),
-                    "We need your dynamite to stop the Powder Gangers.",
-                );
-            } else if is_chet_speaker && !rpg.recruited_chet {
-                push_recruit(
-                    &mut choices,
-                    TownRecruitKind::Chet,
-                    Skill::Barter.av_index(),
-                    rpg.skill(Skill::Barter),
-                    "Supply the town with armor and ammo for the gunfight.",
-                );
-            } else if is_doc_speaker && !rpg.recruited_doc_mitchell {
-                push_recruit(
-                    &mut choices,
-                    TownRecruitKind::DocMitchell,
-                    Skill::Medicine.av_index(),
-                    rpg.skill(Skill::Medicine),
-                    "Can you spare medical supplies for the defense of Goodsprings?",
-                );
-            } else if is_trudy_speaker && !rpg.recruited_trudy {
-                push_recruit(
-                    &mut choices,
-                    TownRecruitKind::Trudy,
-                    Skill::Speech.av_index(),
-                    rpg.skill(Skill::Speech),
-                    "Help us rally Goodsprings against Joe Cobb!",
-                );
-            }
-        }
-
-        // If this NPC is a merchant (`AIDT` barter services) and no choice triggers `ShowBarterMenu`,
-        // surface a clean `[Barter]` topic so the player can always trade with merchants.
-        // Detect real barter choices via compiled `ShowBarterMenu` opcode (`0x1173`) or topic EDID
-        // first so localized Chinese/other ESM barter topics are recognized accurately!
+        // Generic `[Barter]` shortcut for `AIDT` merchant NPCs when no explicit barter topic surfaced
         if self.speaker_is_merchant {
             let show_barter_bytes = crate::script::FN_SHOW_BARTER_MENU.to_le_bytes();
             let has_barter = choices.iter().any(|c| {
                 if let Some(info_i) = c.info_idx {
                     if let Some(info) = db.infos.get(info_i) {
-                        if info.result_scripts.iter().any(|sc| {
-                            sc.bytecode
-                                .windows(2)
-                                .any(|w| w == show_barter_bytes)
-                        }) {
+                        if info
+                            .result_scripts
+                            .iter()
+                            .chain(info.end_scripts.iter())
+                            .any(|sc| sc.bytecode.windows(2).any(|w| w == show_barter_bytes))
+                        {
                             return true;
                         }
                     }
@@ -4610,30 +3282,21 @@ impl DialogueSession {
                         skill_check: None,
                         is_goodbye: false,
                         is_barter_shortcut: true,
-                        guided_action: GuidedDialogueAction::None,
+                        is_continue_followup: false,
                     },
                 );
             }
         }
 
-        // Always provide a clean exit option (at Doc's bedside, cue stepping up to follow Doc!)
-        let goodbye_prompt = if is_doc_speaker
-            && !rpg.has_pipboy
-            && rpg.doc_clinic_stage == DOC_CLINIC_STAGE_BEDSIDE
-        {
-            "Let's take a look around. [Goodbye]".to_string()
-        } else {
-            "[Goodbye]".to_string()
-        };
         choices.push(DialogueChoice {
             dial_id: 0,
             info_idx: None,
             info_form_id: None,
-            prompt: goodbye_prompt,
+            prompt: "[Goodbye]".to_string(),
             skill_check: None,
             is_goodbye: true,
             is_barter_shortcut: false,
-            guided_action: GuidedDialogueAction::None,
+            is_continue_followup: false,
         });
 
         self.choices = choices;
@@ -4756,6 +3419,10 @@ pub struct ActorRuntime {
     pub speaking_level: f32,
     /// Continuous conversational cadence phase (seconds) for head-nod & torso gesture rhythm.
     pub speaking_phase: f32,
+    /// Furniture reference FormID this actor is currently sitting/lying on (`IsCurrentFurnitureRef`).
+    pub current_furniture_ref_id: Option<u32>,
+    /// Most recent `PlayIdle` EDID applied to this actor.
+    pub active_idle_edid: Option<String>,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -4837,6 +3504,8 @@ impl ActorRuntime {
                     kf_animated: false,
                     speaking_level: 0.0,
                     speaking_phase: (idx as f32) * 0.71,
+                    current_furniture_ref_id: None,
+                    active_idle_edid: None,
                 }
             })
             .collect()
@@ -4913,62 +3582,6 @@ pub struct CombatTickEvents {
     pub attacker_name: Option<String>,
     pub tracers: Vec<TracerEvent>,
     pub npc_kills: Vec<(usize, u32, String)>,
-}
-
-/// Synchronize scripted companion & *Ghost Town Gunfight* raid actors with current `RpgState`.
-pub fn sync_scripted_actors(
-    actors: &[ActorInstance],
-    runtimes: &mut [ActorRuntime],
-    rpg: &RpgState,
-) {
-    for (actor, rt) in actors.iter().zip(runtimes.iter_mut()) {
-        if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&actor.form_id) {
-            continue;
-        }
-        let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
-        let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
-        let any_battle = good_battle || evil_battle;
-        match actor.raid_role {
-            ActorRaidRole::Normal => {}
-            ActorRaidRole::RaidAttacker => {
-                if any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Idle;
-                        rt.update_aabb(actor);
-                    }
-                    rt.hostile = good_battle;
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.hostile = false;
-                }
-            }
-            ActorRaidRole::RaidDefender => {
-                if any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Idle;
-                        rt.update_aabb(actor);
-                    }
-                    rt.hostile = evil_battle;
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.hostile = false;
-                }
-            }
-            ActorRaidRole::CompanionFollower => {
-                if rpg.sunny_following && !any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Follow;
-                        rt.following_player = true;
-                        rt.hostile = false;
-                        rt.update_aabb(actor);
-                    }
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.following_player = false;
-                }
-            }
-        }
-    }
 }
 
 /// Advance all scene actors' combat/follow AI for one frame.
@@ -5529,8 +4142,34 @@ mod tests {
     }
 
     #[test]
-    fn guided_goodsprings_quest_chain_transitions_10_to_50() {
-        let esm = EsmIndex::from_parts(
+    fn generic_qobj_qsta_compass_and_cross_cell_door_routing_work() {
+        use openbryo_formats::esm::{QuestObjective, QuestRecord};
+        use crate::scene::{CameraSpawn, DoorCellTarget, DoorInstance, SceneStats};
+
+        let mut quests = HashMap::new();
+        quests.insert(
+            0x0010_A214,
+            QuestRecord {
+                form_id: 0x0010_A214,
+                edid: "VCG02".into(),
+                full_name: "Back in the Saddle".into(),
+                flags: 0,
+                priority: 75,
+                script_id: None,
+                stages: Vec::new(),
+                objectives: vec![QuestObjective {
+                    index: 3,
+                    text: "Talk to Sunny Smiles in the Prospector Saloon.".into(),
+                    target_refs: vec![0x0010_4E85],
+                    target_conditions: vec![(0x0010_4E85, Vec::new())],
+                }],
+            },
+        );
+        let mut door_owners = HashMap::new();
+        door_owners.insert(0x0010_4E85, DoorOwner::Interior { cell_idx: 42 });
+        door_owners.insert(0x0099_8888, DoorOwner::Interior { cell_idx: 42 });
+
+        let mut esm = EsmIndex::from_parts(
             std::path::PathBuf::new(),
             HashMap::new(),
             HashMap::new(),
@@ -5557,65 +4196,92 @@ mod tests {
             HashMap::new(),
             Vec::new(),
             Vec::new(),
-            HashMap::new(),
+            door_owners,
             None,
             None,
         );
+        esm.quests = quests;
+
         let mut rpg = RpgState::new_game(&esm);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
-        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_BEDSIDE);
         assert!(!rpg.has_pipboy);
+        assert!(rpg.quests.is_empty(), "new_game must start empty — quests boot via ScriptDirector");
+        rpg.quests.push(QuestProgress {
+            quest_id: 0x0010_A214,
+            edid: "VCG02".into(),
+            title: "Back in the Saddle".into(),
+            stage: 5,
+            completed: false,
+            objective: String::new(),
+        });
+        rpg.displayed_objectives.insert((0x0010_A214, 3));
 
-        // Stage 0 -> 1: Closing bedside greeting transitions to ToVigorTester WITHOUT skipping to LEAVE_CLINIC or granting Pip-Boy!
-        let t1 = rpg.on_talked_to_npc(0x0010_4c0c, "Doc Mitchell");
-        assert!(t1.is_none(), "bedside close must NOT print fake Pip-Boy toast");
-        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_TO_TESTER);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
-        assert!(!rpg.has_pipboy);
+        let scene = Scene {
+            name: "Goodsprings".into(),
+            display_name: "Goodsprings".into(),
+            cell_form_id: None,
+            cell_owner_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.5; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: vec![DoorInstance {
+                form_id: 0x0077_0001,
+                name: "Prospector Saloon".into(),
+                pos: Vec3::new(0.0, 700.0, 0.0),
+                aabb: Aabb {
+                    min: Vec3::new(-40.0, 680.0, 0.0),
+                    max: Vec3::new(40.0, 720.0, 140.0),
+                },
+                dest_door_ref_id: 0x0099_8888,
+                dest_pos: Vec3::ZERO,
+                dest_rot: [0.0; 3],
+                dest_target: Some(DoorCellTarget::Interior {
+                    edid: "GSProspectorSaloonInterior".into(),
+                }),
+                dest_cell_name: "Prospector Saloon".into(),
+                open_sound_path: None,
+                lock: None,
+                owner_id: None,
+            }],
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
 
-        // Stage 1 -> 2: Completing CharGen at Vigor Tester transitions to ToFrontDoor
-        rpg.apply_chargen([6, 6, 6, 5, 6, 6, 5], [false; 13]);
-        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_TO_FRONT_DOOR);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_TALK_DOC);
-        assert!(!rpg.has_pipboy);
+        let wp = rpg.resolve_quest_waypoint(&esm, Vec3::ZERO, 0.0, &scene, &[]);
+        assert_eq!(wp.quest_title, "Back in the Saddle");
+        assert_eq!(wp.label, "Talk to Sunny Smiles in the Prospector Saloon.");
+        assert_eq!(wp.target_kind, WaypointTargetKind::Door);
+        assert!((wp.distance_meters.unwrap() - 10.0).abs() < 0.2);
 
-        // Stage 2 -> 3: Front Door Handoff grants Pip-Boy & advances to LEAVE_CLINIC
-        assert!(rpg.grant_doc_mitchell_starter_kit(&esm));
-        assert!(rpg.has_pipboy);
-        assert_eq!(rpg.doc_clinic_stage, DOC_CLINIC_STAGE_COMPLETE);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_LEAVE_CLINIC);
-
-        // Stage 20 -> 30: Exit to Goodsprings discovers "Goodsprings" & completes VCG01
+        // Exterior discovery still works cleanly
         assert!(rpg.discovered_fast_travel_targets().is_empty());
         let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_MEET_SUNNY);
         assert!(t2.is_some());
         assert!(rpg.discovered_locations.contains("Goodsprings"));
-        assert_eq!(rpg.discovered_fast_travel_targets().len(), 1);
-
-        // Sunny Smiles: closing dialogue must NOT auto-follow or jump VCG02!
-        let cancel_toast = rpg.on_talked_to_npc(0x0010_4e85, "Sunny Smiles");
-        assert!(cancel_toast.is_none());
-        assert!(!rpg.sunny_following);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_MEET_SUNNY);
-
-        // Explicitly accepting Sunny's tutorial DOES follow and advance to Stage 40!
-        let (_rifle, t3) = rpg.accept_sunny_tutorial(&esm);
-        assert!(rpg.sunny_following);
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_CLEAR_GECKOS);
-        assert!(t3.is_some());
-
-        // Stage 40 -> 50: Defeat a Gecko (+100 XP & Back in the Saddle completed)
-        let xp_before = rpg.xp;
-        let t4 = rpg.on_actor_killed("Young Gecko");
-        assert_eq!(rpg.guided_stage, GUIDED_STAGE_EXPLORE_MOJAVE);
-        assert_eq!(rpg.xp, xp_before + 100);
-        assert!(
-            t4.as_deref()
-                .unwrap_or("")
-                .contains("Back in the Saddle"),
-            "expected quest completion toast, got {t4:?}"
-        );
     }
 
     #[test]
@@ -5784,7 +4450,7 @@ mod tests {
             None,
         );
 
-        let mut rpg = RpgState::new_game_with_test_kit(&esm);
+        let mut rpg = crate::cheats::new_game_with_test_kit(&esm);
         assert!(rpg.weapon_holstered);
         assert_eq!(rpg.equipped_weapon, Some(0x1001));
 
@@ -5822,23 +4488,12 @@ mod tests {
             });
         assert!((rpg.hp - (60.0 + expected_heal)).abs() < 1e-3);
 
-        // Authentic zero-cheat New Game progression: 0 weapons -> Doc Mitchell -> Sunny Smiles!
-        let mut fresh = RpgState::new_game(&esm);
+        // Authentic zero-glue New Game starts completely empty-handed!
+        let fresh = RpgState::new_game(&esm);
         assert!(!fresh.has_pipboy);
         assert_eq!(fresh.owned_weapon_count(&esm), 0);
         assert_eq!(fresh.equipped_weapon, None);
         assert_eq!(fresh.caps, 0);
-
-        assert!(fresh.grant_doc_mitchell_starter_kit(&esm));
-        assert!(fresh.has_pipboy);
-        assert_eq!(fresh.owned_weapon_count(&esm), 1);
-        assert_eq!(fresh.equipped_weapon, Some(0x1001));
-        assert_eq!(fresh.item_count(0x1002), 0, "Varmint Rifle must wait for Sunny Smiles");
-        assert_eq!(fresh.caps, 25);
-
-        assert!(fresh.grant_sunny_varmint_rifle(&esm));
-        assert_eq!(fresh.owned_weapon_count(&esm), 2);
-        assert_eq!(fresh.item_count(0x1002), 1);
     }
 
     #[test]
@@ -6046,66 +4701,6 @@ mod tests {
             }
             other => panic!("expected Actor hit, got {other:?}"),
         }
-
-        // Full Ghost Town Gunfight quest chain 50 -> 60 -> 70 -> 80!
-        use std::path::PathBuf;
-        let esm = EsmIndex::from_parts(
-            PathBuf::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            None,
-            None,
-        );
-        let mut q = RpgState::default();
-        q.guided_stage = GUIDED_STAGE_MEET_RINGO;
-        let _ = q.start_ghost_town_recruitment(&esm);
-        assert_eq!(q.guided_stage, GUIDED_STAGE_RECRUIT_TOWN);
-
-        // Skill check enforcement before & after raising Explosives/Speech >= 25
-        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::EasyPete).is_err());
-        q.skill_points_spent[Skill::Explosives.index()] = 20;
-        q.skill_points_spent[Skill::Speech.index()] = 20;
-        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::EasyPete).is_ok());
-        assert!(q.recruit_townsfolk(&esm, TownRecruitKind::Trudy).is_ok());
-        assert_eq!(q.recruited_ally_count(), 2);
-
-        let _ = q.begin_ghost_town_gunfight(&esm);
-        assert_eq!(q.guided_stage, GUIDED_STAGE_GUNFIGHT);
-        assert!(q.gunfight_started);
-
-        let caps0 = q.caps;
-        assert!(q.on_actor_killed("Powder Ganger").is_none());
-        assert!(q.on_actor_killed("Powder Ganger").is_none());
-        assert!(q.on_actor_killed("Powder Ganger").is_none());
-        let win = q.on_actor_killed("Joe Cobb");
-        assert!(win.is_some());
-        assert_eq!(q.guided_stage, GUIDED_STAGE_CH1_COMPLETE);
-        assert!(q.gunfight_victory);
-        assert_eq!(q.caps, caps0 + 150);
     }
 
     #[test]

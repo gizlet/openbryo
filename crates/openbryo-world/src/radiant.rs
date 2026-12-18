@@ -1,12 +1,13 @@
 //! Generic Bethesda Radiant AI (`PACK`) runtime powered by `NAVM` A* pathfinding,
-//! `XLKR`/`XPRD` patrol circuits, `FURN` sandbox lounging, Doc Mitchell clinic escort flow,
-//! head/body tracking, and ambient `HELLO` voice barks.
+//! `XLKR`/`XPRD` patrol circuits, `FURN` sitting/sandbox lounging, `PACK_TYPE_DIALOGUE` ForceGreet,
+//! `Look`/`StopLook` continuous gaze tracking, `evp`/`AddScriptPackage` overrides, and ambient
+//! `HELLO` voice barks.
 
 use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
-    eval_condition, strip_dialogue_stage_tags, EsmIndex, PackageRecord, PACK_TYPE_ACCOMPANY,
-    PACK_TYPE_AMBUSH, PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_ESCORT,
+    eval_conditions, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
+    PACK_TYPE_ACCOMPANY, PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_ESCORT,
     PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW, PACK_TYPE_GUARD, PACK_TYPE_PATROL,
     PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT, PACK_TYPE_WANDER,
 };
@@ -15,24 +16,9 @@ use openbryo_formats::math::Vec3;
 use crate::actors::ActorInstance;
 use crate::navmesh::NavMeshGraph;
 use crate::physics::SpatialCollider;
-use crate::rpg::{
-    ActorAiState, ActorRuntime, RpgState, DOC_CLINIC_STAGE_COMPLETE,
-    DOC_CLINIC_STAGE_TO_FRONT_DOOR, DOC_CLINIC_STAGE_TO_TESTER,
-};
+use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::{Scene, SceneMarker};
-
-/// Real `FalloutNV.esm` clinic escort marker FormIDs inside `GSDocMitchellHouse`.
-const DOC_MARKER_BEDSIDE: u32 = 0x0010_7235;
-const DOC_MARKER_VIGOR_TESTER: u32 = 0x0010_4C0E;
-const DOC_MARKER_LIVING_ROOM: u32 = 0x0010_55B7;
-const DOC_MARKER_FRONT_DOOR: u32 = 0x0010_5BCF;
-
-/// Real `FalloutNV.esm` `PACK` FormIDs for Doc Mitchell's clinic escort stages.
-const DOC_PACK_BEDSIDE: u32 = 0x0010_7235; // VCG01DocMitchellBedsideStandingPackage ref fallback
-const DOC_PACK_TO_TESTER_EDID: &str = "VCG01DocMitchellTravelToPlayerAtTester";
-const DOC_PACK_TO_EXAM_EDID: &str = "VCG01DocMitchellTravelToExamSpot";
-const DOC_PACK_TO_EXIT_EDID: &str = "VCG01DocMitchellTravelToExit";
-const DOC_PACK_SANDBOX_EDID: &str = "VCG01DocMitchellSandbox";
+use crate::script::PLAYER_REF_ID;
 
 /// Compute actor `yaw_rad` so that an actor faces world direction `(dx, dy)`.
 /// Matches `compute_dialogue_camera_target`: creatures face local `+Y` (`dx.atan2(dy)`),
@@ -64,16 +50,6 @@ pub fn slerp_yaw_rad(current: f32, target: f32, max_delta: f32) -> f32 {
     }
 }
 
-/// Data-driven phases for Doc Mitchell's authentic clinic escort inside `GSDocMitchellHouse`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DocClinicPhase {
-    Bedside = 0,
-    ToVigorTester = 1,
-    ToLivingRoom = 2,
-    ToFrontDoor = 3,
-    Sandbox = 4,
-}
-
 /// Ambient `HELLO` voice bark emitted when the player approaches a friendly NPC.
 #[derive(Clone, Debug)]
 pub struct AmbientBarkEvent {
@@ -87,21 +63,30 @@ pub struct AmbientBarkEvent {
     pub voice_hint: Option<String>,
 }
 
-/// Escort dialogue cue emitted by Doc Mitchell when leading the Courier through the clinic
-/// or pausing to call out when the player lags behind.
-#[derive(Clone, Debug)]
-pub struct EscortCueEvent {
+/// Generic ForceGreet event emitted by `PACK_TYPE_DIALOGUE` once an NPC reaches talk range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForceGreetEvent {
     pub actor_idx: usize,
-    pub speaker_name: String,
-    pub text_en: &'static str,
-    pub text_zh: &'static str,
+    pub actor_form_id: u32,
+    pub pack_id: u32,
+}
+
+/// Package lifecycle `POBA` (`OnBegin`) / `POEA` (`OnEnd`) compiled script event.
+#[derive(Clone, Debug)]
+pub struct PackageScriptEvent {
+    pub actor_ref_id: u32,
+    pub actor_base_id: u32,
+    pub script: CompiledScript,
 }
 
 /// Output events emitted from a single `RadiantAiState::step` call.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
-    pub escort_cues: Vec<EscortCueEvent>,
+    pub force_greets: Vec<ForceGreetEvent>,
+    pub package_scripts: Vec<PackageScriptEvent>,
+    /// Furniture occupancy updates `(actor_ref_id, Option<furniture_ref_id>)` for `IsCurrentFurnitureRef`.
+    pub furniture_updates: Vec<(u32, Option<u32>)>,
 }
 
 /// Diagnostic snapshot for one actor's Radiant AI state (used by debug overlays & E2E tests).
@@ -133,8 +118,11 @@ struct RadiantActorState {
     patrol_cursor: usize,
     patrol_seed_ref: Option<u32>,
     claimed_furniture_idx: Option<usize>,
+    seated_furniture_ref_id: Option<u32>,
     is_seated: bool,
     waiting_for_player: bool,
+    /// Continuous gaze target set by `Look` (`0x105C`), cleared by `StopLook` (`0x105D`).
+    look_target_ref_id: Option<u32>,
     bark_cooldown: f32,
     was_near_player: bool,
     forcegreet_done: bool,
@@ -165,8 +153,10 @@ impl RadiantActorState {
             patrol_cursor: 0,
             patrol_seed_ref: None,
             claimed_furniture_idx: None,
+            seated_furniture_ref_id: None,
             is_seated: false,
             waiting_for_player: false,
+            look_target_ref_id: None,
             bark_cooldown: 0.0,
             was_near_player: false,
             forcegreet_done: false,
@@ -196,28 +186,15 @@ impl RadiantActorState {
     }
 }
 
-/// Complete per-scene Radiant AI + NavMesh controller.
+/// Complete per-scene generic Bethesda Radiant AI + NavMesh controller.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantAiState {
     pub navmesh: NavMeshGraph,
     marker_by_id: HashMap<u32, usize>,
     furniture_indices: Vec<usize>,
     patrol_indices: Vec<usize>,
-    is_doc_clinic_scene: bool,
-    doc_actor_idx: Option<usize>,
-    doc_clinic_phase: DocClinicPhase,
-    doc_arrived_phase: Option<DocClinicPhase>,
-    doc_announced_phase: Option<DocClinicPhase>,
-    doc_wait_cue_cooldown: f32,
-    doc_wait_for_player: bool,
     global_bark_cooldown: f32,
     actors: Vec<RadiantActorState>,
-}
-
-impl Default for DocClinicPhase {
-    fn default() -> Self {
-        Self::Bedside
-    }
 }
 
 impl RadiantAiState {
@@ -238,14 +215,6 @@ impl RadiantAiState {
             }
         }
 
-        let is_doc_clinic_scene =
-            crate::identity::is_doc_mitchell_house_cell(&scene.name, &scene.display_name);
-
-        let doc_actor_idx = scene
-            .actors
-            .iter()
-            .position(|a| crate::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name));
-
         let actors = scene
             .actors
             .iter()
@@ -258,101 +227,42 @@ impl RadiantAiState {
             marker_by_id,
             furniture_indices,
             patrol_indices,
-            is_doc_clinic_scene,
-            doc_actor_idx,
-            doc_clinic_phase: DocClinicPhase::Bedside,
-            doc_arrived_phase: None,
-            doc_announced_phase: None,
-            doc_wait_cue_cooldown: 0.0,
-            doc_wait_for_player: true,
             global_bark_cooldown: 0.0,
             actors,
         }
     }
 
-    pub fn is_doc_clinic(&self) -> bool {
-        self.is_doc_clinic_scene
-    }
-
-    pub fn doc_clinic_phase(&self) -> DocClinicPhase {
-        self.doc_clinic_phase
-    }
-
-    pub fn doc_actor_idx(&self) -> Option<usize> {
-        self.doc_actor_idx
-    }
-
-    /// True once Doc Mitchell has walked to and arrived at the marker for `phase`.
-    pub fn is_doc_arrived_at(&self, phase: DocClinicPhase) -> bool {
-        self.doc_clinic_phase == phase && self.doc_arrived_phase == Some(phase)
-    }
-
-    /// Control whether Doc Mitchell pauses during clinic escort if the player lags >260u behind.
-    pub fn set_doc_wait_for_player(&mut self, wait: bool) {
-        self.doc_wait_for_player = wait;
-    }
-
-    /// Set a script/quest-level override `PACK` FormID on an actor (highest priority).
+    /// Set a script/quest-level override `PACK` FormID on an actor (highest priority, `AddScriptPackage`).
     pub fn set_override_package(&mut self, actor_idx: usize, pack_id: Option<u32>) {
         if let Some(st) = self.actors.get_mut(actor_idx) {
             if st.override_pack_id != pack_id {
                 st.override_pack_id = pack_id;
                 st.clear_path();
                 st.pause_timer = 0.0;
+                st.forcegreet_done = false;
             }
         }
     }
 
-    /// Explicitly advance or set Doc Mitchell's clinic escort phase inside `GSDocMitchellHouse`.
-    pub fn set_doc_clinic_phase(&mut self, phase: DocClinicPhase) {
-        if !self.is_doc_clinic_scene || self.doc_clinic_phase == phase {
-            return;
-        }
-        self.doc_clinic_phase = phase;
-        self.doc_arrived_phase = None;
-        self.doc_wait_cue_cooldown = 0.0;
-        if let Some(doc_idx) = self.doc_actor_idx {
-            if let Some(st) = self.actors.get_mut(doc_idx) {
-                st.clear_path();
-                st.pause_timer = 0.0;
-                st.is_seated = false;
-                st.claimed_furniture_idx = None;
-            }
+    /// Immediately force package re-evaluation on an actor (`EvaluatePackage` / `evp` / `ResetAI`).
+    pub fn evaluate_package_now(&mut self, actor_idx: usize) {
+        if let Some(st) = self.actors.get_mut(actor_idx) {
+            st.clear_path();
+            st.pause_timer = 0.0;
+            st.forcegreet_done = false;
         }
     }
 
-    /// Advance Doc Mitchell's clinic escort phase by one logical stage if in `GSDocMitchellHouse`.
-    pub fn advance_doc_clinic_phase(&mut self) {
-        let next = match self.doc_clinic_phase {
-            DocClinicPhase::Bedside => DocClinicPhase::ToVigorTester,
-            DocClinicPhase::ToVigorTester => DocClinicPhase::ToLivingRoom,
-            DocClinicPhase::ToLivingRoom => DocClinicPhase::ToFrontDoor,
-            DocClinicPhase::ToFrontDoor => DocClinicPhase::Sandbox,
-            DocClinicPhase::Sandbox => DocClinicPhase::Sandbox,
-        };
-        self.set_doc_clinic_phase(next);
+    /// Set or clear an actor's continuous gaze target (`Look` / `StopLook`).
+    pub fn set_look_target(&mut self, actor_idx: usize, target_ref_id: Option<u32>) {
+        if let Some(st) = self.actors.get_mut(actor_idx) {
+            st.look_target_ref_id = target_ref_id;
+        }
     }
 
-    /// Synchronize Doc Mitchell's clinic escort phase automatically with `RpgState` progression.
-    /// Monotonically advances (`Bedside -> ToVigorTester -> ToFrontDoor -> Sandbox`) so authentic
-    /// progression drives Doc immediately after Bedside greeting close, CharGen confirm, and
-    /// Front Door Pip-Boy handoff while preserving explicit phase overrides in tests.
-    pub fn sync_doc_clinic_with_rpg(&mut self, rpg: &RpgState, _scene: &Scene) {
-        if !self.is_doc_clinic_scene {
-            return;
-        }
-        let target_phase = if rpg.has_pipboy || rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_COMPLETE {
-            DocClinicPhase::Sandbox
-        } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_FRONT_DOOR || rpg.char_created {
-            DocClinicPhase::ToFrontDoor
-        } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_TESTER {
-            DocClinicPhase::ToVigorTester
-        } else {
-            DocClinicPhase::Bedside
-        };
-        if target_phase > self.doc_clinic_phase {
-            self.set_doc_clinic_phase(target_phase);
-        }
+    /// Inspect an actor's current `Look` gaze target ref FormID (if any).
+    pub fn look_target(&self, actor_idx: usize) -> Option<u32> {
+        self.actors.get(actor_idx).and_then(|st| st.look_target_ref_id)
     }
 
     /// Immediately re-evaluate all NPC Radiant AI `PACK` schedules after a Sleep / Wait time jump
@@ -372,6 +282,7 @@ impl RadiantAiState {
             st.clear_path();
             st.pause_timer = 0.0;
             st.claimed_furniture_idx = None;
+            st.seated_furniture_ref_id = None;
             st.is_seated = false;
         }
         let _ = self.step(
@@ -407,45 +318,6 @@ impl RadiantAiState {
         })
     }
 
-    /// Find the world position of a Doc Mitchell clinic escort waypoint for a given phase.
-    pub fn resolve_doc_clinic_target(&self, phase: DocClinicPhase, scene: &Scene) -> Option<Vec3> {
-        let by_edid_or_id = |needle: &str, form_id: u32| -> Option<Vec3> {
-            if let Some(&idx) = self.marker_by_id.get(&form_id) {
-                return Some(scene.markers[idx].pos);
-            }
-            let low = needle.to_ascii_lowercase();
-            scene
-                .markers
-                .iter()
-                .find(|m| m.edid.to_ascii_lowercase().contains(&low))
-                .map(|m| m.pos)
-        };
-
-        match phase {
-            DocClinicPhase::Bedside => by_edid_or_id("beside", DOC_MARKER_BEDSIDE)
-                .or_else(|| by_edid_or_id("firstposition", 0x0010_4C0D)),
-            DocClinicPhase::ToVigorTester => by_edid_or_id("facetester", DOC_MARKER_VIGOR_TESTER)
-                .or_else(|| {
-                    scene
-                        .activators
-                        .iter()
-                        .find(|a| a.is_vigor_tester())
-                        .map(|a| Vec3::new(a.pos.x + 65.0, a.pos.y + 30.0, a.pos.z))
-                }),
-            DocClinicPhase::ToLivingRoom => by_edid_or_id("exammarker", DOC_MARKER_LIVING_ROOM)
-                .or_else(|| by_edid_or_id("docmitchellchair", 0x0010_55B8))
-                .or_else(|| by_edid_or_id("docmitchellcouch", 0x0010_3E55)),
-            DocClinicPhase::ToFrontDoor => by_edid_or_id("exitmarker", DOC_MARKER_FRONT_DOOR)
-                .or_else(|| {
-                    scene.doors.first().map(|d| {
-                        let c = d.aabb.center();
-                        Vec3::new(c.x - 85.0, c.y + 75.0, c.z)
-                    })
-                }),
-            DocClinicPhase::Sandbox => None,
-        }
-    }
-
     /// Advance Radiant AI for all living non-combat actors by `dt` seconds.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
@@ -470,14 +342,8 @@ impl RadiantAiState {
         if self.global_bark_cooldown > 0.0 {
             self.global_bark_cooldown = (self.global_bark_cooldown - dt).max(0.0);
         }
-        if self.doc_wait_cue_cooldown > 0.0 {
-            self.doc_wait_cue_cooldown = (self.doc_wait_cue_cooldown - dt).max(0.0);
-        }
 
-        // Keep Doc Mitchell clinic escort synced with RPG state unless explicitly overridden.
-        self.sync_doc_clinic_with_rpg(rpg, scene);
-
-        // Snapshot current actor positions for Follow/Accompany targets & furniture claims.
+        // Snapshot current actor positions for Follow/Accompany/Look targets & furniture claims.
         let actor_positions: Vec<(u32, u32, Vec3, bool)> = scene
             .actors
             .iter()
@@ -500,6 +366,7 @@ impl RadiantAiState {
         for i in 0..count {
             let actor = &scene.actors[i];
             let rt = &mut runtimes[i];
+            let prev_seated_furn = self.actors[i].seated_furniture_ref_id;
 
             if self.actors[i].bark_cooldown > 0.0 {
                 self.actors[i].bark_cooldown = (self.actors[i].bark_cooldown - dt).max(0.0);
@@ -507,33 +374,47 @@ impl RadiantAiState {
 
             if !rt.is_alive_active() {
                 self.actors[i].claimed_furniture_idx = None;
+                self.actors[i].seated_furniture_ref_id = None;
                 self.actors[i].is_seated = false;
+                rt.current_furniture_ref_id = None;
+                if prev_seated_furn.is_some() {
+                    events.furniture_updates.push((actor.form_id, None));
+                }
                 continue;
             }
 
             // Skip hostile / active combat actors (combat AI in `step_actors_ai` owns them).
             if rt.hostile || matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack) {
                 self.actors[i].claimed_furniture_idx = None;
+                self.actors[i].seated_furniture_ref_id = None;
                 self.actors[i].is_seated = false;
                 self.actors[i].waiting_for_player = false;
+                rt.current_furniture_ref_id = None;
+                if prev_seated_furn.is_some() {
+                    events.furniture_updates.push((actor.form_id, None));
+                }
                 continue;
             }
 
             // Freeze locomotion for the actor currently speaking in full-screen dialogue.
             if dialogue_actor_idx == Some(i) {
-                rt.state = ActorAiState::Idle;
+                if !self.actors[i].is_seated {
+                    rt.state = ActorAiState::Idle;
+                }
                 self.actors[i].waiting_for_player = false;
                 continue;
             }
 
             let dist_to_player = horiz_dist(rt.pos, player_foot_pos);
 
-            // 1. Companion Follow (`rt.following_player`, e.g., Sunny Smiles & Cheyenne)
+            // 1. Companion Follow (`rt.following_player`)
             if rt.following_player {
                 self.actors[i].active_pack_type = PACK_TYPE_FOLLOW;
                 self.actors[i].active_pack_edid = "CompanionFollow".to_string();
                 self.actors[i].is_seated = false;
+                self.actors[i].seated_furniture_ref_id = None;
                 self.actors[i].claimed_furniture_idx = None;
+                rt.current_furniture_ref_id = None;
                 self.step_follow_target(
                     i,
                     dt,
@@ -544,162 +425,16 @@ impl RadiantAiState {
                     rt,
                     &scene.collider,
                 );
+                if prev_seated_furn.is_some() {
+                    events.furniture_updates.push((actor.form_id, None));
+                }
                 continue;
             }
 
-            // 2. Doc Mitchell authentic data-driven clinic escort inside `GSDocMitchellHouse`
-            if self.is_doc_clinic_scene && self.doc_actor_idx == Some(i) {
-                let phase = self.doc_clinic_phase;
-                if phase != DocClinicPhase::Sandbox {
-                    if let Some(target_pos) = self.resolve_doc_clinic_target(phase, scene) {
-                        let (pack_edid, pack_id, is_escort) = match phase {
-                            DocClinicPhase::Bedside => (
-                                "VCG01DocMitchellBedsideStandingPackage",
-                                esm.find_package_by_edid("VCG01DocMitchellBedsideStandingPackage")
-                                    .map(|p| p.form_id)
-                                    .or(Some(DOC_PACK_BEDSIDE)),
-                                false,
-                            ),
-                            DocClinicPhase::ToVigorTester => (
-                                DOC_PACK_TO_TESTER_EDID,
-                                esm.find_package_by_edid(DOC_PACK_TO_TESTER_EDID)
-                                    .map(|p| p.form_id),
-                                true,
-                            ),
-                            DocClinicPhase::ToLivingRoom => (
-                                DOC_PACK_TO_EXAM_EDID,
-                                esm.find_package_by_edid(DOC_PACK_TO_EXAM_EDID)
-                                    .map(|p| p.form_id),
-                                true,
-                            ),
-                            DocClinicPhase::ToFrontDoor => (
-                                DOC_PACK_TO_EXIT_EDID,
-                                esm.find_package_by_edid(DOC_PACK_TO_EXIT_EDID)
-                                    .map(|p| p.form_id),
-                                true,
-                            ),
-                            DocClinicPhase::Sandbox => (
-                                DOC_PACK_SANDBOX_EDID,
-                                esm.find_package_by_edid(DOC_PACK_SANDBOX_EDID)
-                                    .map(|p| p.form_id),
-                                false,
-                            ),
-                        };
-                        self.actors[i].active_pack_id = pack_id;
-                        self.actors[i].active_pack_edid = pack_edid.to_string();
-                        self.actors[i].active_pack_type = if is_escort {
-                            PACK_TYPE_ESCORT
-                        } else {
-                            PACK_TYPE_TRAVEL
-                        };
-
-                        // Emit immediate unmistakable escort cue when Doc begins leading to Tester / Front Door
-                        if is_escort && self.doc_announced_phase != Some(phase) {
-                            self.doc_announced_phase = Some(phase);
-                            match phase {
-                                DocClinicPhase::ToVigorTester => {
-                                    events.escort_cues.push(EscortCueEvent {
-                                        actor_idx: i,
-                                        speaker_name: actor.name.clone(),
-                                        text_en: "Come on, let's get you over to the Vit-o-matic Vigor Tester.",
-                                        text_zh: "米切尔医生正带你前往活力测试机，请跟紧他。",
-                                    });
-                                }
-                                DocClinicPhase::ToFrontDoor => {
-                                    events.escort_cues.push(EscortCueEvent {
-                                        actor_idx: i,
-                                        speaker_name: actor.name.clone(),
-                                        text_en: "Looking good! Follow me to the front door and I'll hand back your things.",
-                                        text_zh: "状态不错！跟我前往诊所大门口领取你的装备。",
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        let was_waiting = self.actors[i].waiting_for_player;
-                        let arrived = self.step_travel_or_escort(
-                            i,
-                            dt,
-                            target_pos,
-                            is_escort && self.doc_wait_for_player,
-                            player_foot_pos,
-                            150.0,
-                            actor,
-                            rt,
-                            &scene.collider,
-                        );
-                        if !arrived
-                            && is_escort
-                            && self.actors[i].waiting_for_player
-                            && (!was_waiting || self.doc_wait_cue_cooldown <= 0.0)
-                        {
-                            self.doc_wait_cue_cooldown = 7.5;
-                            let (en, zh) = if phase == DocClinicPhase::ToFrontDoor {
-                                (
-                                    "Right this way — follow me to the front door.",
-                                    "这边走——跟紧我，去诊所大门口。",
-                                )
-                            } else {
-                                (
-                                    "Right this way — follow me to the Vigor Tester.",
-                                    "这边走——跟紧我，去活力测试机。",
-                                )
-                            };
-                            events.escort_cues.push(EscortCueEvent {
-                                actor_idx: i,
-                                speaker_name: actor.name.clone(),
-                                text_en: en,
-                                text_zh: zh,
-                            });
-                        }
-                        if arrived {
-                            let just_arrived = self.doc_arrived_phase != Some(phase);
-                            self.doc_arrived_phase = Some(phase);
-                            // Face the player cleanly upon arriving at clinic checkpoint!
-                            let target_yaw = actor_facing_yaw_rad(
-                                player_foot_pos.x - rt.pos.x,
-                                player_foot_pos.y - rt.pos.y,
-                                actor.is_creature,
-                            );
-                            rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, target_yaw, dt * 4.5);
-                            if just_arrived && phase == DocClinicPhase::ToFrontDoor && !rpg.has_pipboy
-                            {
-                                events.escort_cues.push(EscortCueEvent {
-                                    actor_idx: i,
-                                    speaker_name: actor.name.clone(),
-                                    text_en: "Here by the door — step over and I'll hand back your Pip-Boy and gear.",
-                                    text_zh: "我到大门口了——过来领取你的哔哔小子与随身装备吧。",
-                                });
-                            }
-                            // After reaching living room post-CharGen, proceed to front door once player approaches.
-                            if phase == DocClinicPhase::ToLivingRoom
-                                && rpg.char_created
-                                && !rpg.has_pipboy
-                                && dist_to_player < 260.0
-                            {
-                                self.set_doc_clinic_phase(DocClinicPhase::ToFrontDoor);
-                            }
-                        }
-                        self.maybe_emit_ambient_bark(
-                            i,
-                            dist_to_player,
-                            suppress_barks,
-                            actor,
-                            scene,
-                            esm,
-                            rpg,
-                            &mut events,
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            // 3. Evaluate generic `PACK` stack from ESM (`override_pack_id` -> `PKID` list)
+            // 2. Evaluate generic `PACK` stack from ESM (`override_pack_id` -> `PKID` list via `CTDA`!)
             let chosen_pack = self.select_active_package(i, game_hour, actor, scene, esm, rpg);
 
-            let (pack_id, pack_edid, pack_type, loc_ref_id, loc_radius, target_ref_id) =
+            let (pack_id, pack_edid, pack_type, loc_ref_id, loc_radius, target_ref_id, target_dist) =
                 if let Some(pack) = chosen_pack {
                     (
                         Some(pack.form_id),
@@ -708,6 +443,7 @@ impl RadiantAiState {
                         pack.location.as_ref().map(|l| l.loc_id),
                         pack.location.as_ref().map(|l| l.radius).unwrap_or(420),
                         pack.target.as_ref().map(|t| t.target_id),
+                        pack.target.as_ref().map(|t| t.count_or_dist).unwrap_or(0),
                     )
                 } else {
                     (
@@ -717,15 +453,43 @@ impl RadiantAiState {
                         None,
                         340,
                         None,
+                        0,
                     )
                 };
 
             if self.actors[i].active_pack_id != pack_id {
+                // Emit `POEA` (OnEnd) for previous package and `POBA` (OnBegin) for new package!
+                if let Some(old_pid) = self.actors[i].active_pack_id {
+                    if let Some(old_pack) = esm.packages.get(&old_pid) {
+                        if let Some(sc) = &old_pack.on_end_script {
+                            events.package_scripts.push(PackageScriptEvent {
+                                actor_ref_id: actor.form_id,
+                                actor_base_id: actor.base_id,
+                                script: sc.clone(),
+                            });
+                        }
+                    }
+                }
+                if let Some(new_pid) = pack_id {
+                    if let Some(new_pack) = esm.packages.get(&new_pid) {
+                        if let Some(sc) = &new_pack.on_begin_script {
+                            events.package_scripts.push(PackageScriptEvent {
+                                actor_ref_id: actor.form_id,
+                                actor_base_id: actor.base_id,
+                                script: sc.clone(),
+                            });
+                        }
+                    }
+                }
                 self.actors[i].active_pack_id = pack_id;
                 self.actors[i].active_pack_edid = pack_edid;
                 self.actors[i].active_pack_type = pack_type;
                 self.actors[i].clear_path();
                 self.actors[i].waiting_for_player = false;
+                self.actors[i].forcegreet_done = false;
+                self.actors[i].is_seated = false;
+                self.actors[i].seated_furniture_ref_id = None;
+                self.actors[i].claimed_furniture_idx = None;
             }
 
             match pack_type {
@@ -733,21 +497,57 @@ impl RadiantAiState {
                     self.step_patrol(i, dt, loc_ref_id, actor, rt, scene);
                 }
                 PACK_TYPE_TRAVEL | PACK_TYPE_GUARD | PACK_TYPE_USE_ITEM_AT => {
+                    let target_furn_id = loc_ref_id
+                        .filter(|&id| self.is_furniture_ref(id, scene))
+                        .or_else(|| target_ref_id.filter(|&id| self.is_furniture_ref(id, scene)));
                     let dest = self
                         .resolve_ref_position(loc_ref_id, &actor_positions, scene)
                         .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
                         .unwrap_or(rt.home_pos);
-                    self.step_travel_or_escort(
+                    // Furniture meshes carry solid Havok/visual collision & NavMesh carve-outs,
+                    // so Gamebryo actors enter furniture markers from ~88u in front of the seat!
+                    let arrive_dist = if target_furn_id.is_some() { 92.0 } else { 36.0 };
+                    let arrived = self.step_travel_or_escort(
                         i,
                         dt,
                         dest,
                         false,
                         player_foot_pos,
-                        108.0,
+                        120.0,
+                        arrive_dist,
                         actor,
                         rt,
                         &scene.collider,
                     );
+                    if arrived {
+                        if let Some(fid) = target_furn_id {
+                            self.actors[i].is_seated = true;
+                            self.actors[i].seated_furniture_ref_id = Some(fid);
+                            rt.pos = dest;
+                            rt.state = ActorAiState::Sit;
+                            let furn_rot = self
+                                .marker_by_id
+                                .get(&fid)
+                                .map(|&mi| scene.markers[mi].rot_z)
+                                .or_else(|| {
+                                    scene
+                                        .furniture
+                                        .iter()
+                                        .find(|f| f.form_id == fid)
+                                        .map(|f| f.rot_z)
+                                });
+                            if let Some(rz) = furn_rot {
+                                rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, rz, dt * 5.0);
+                            }
+                            rt.update_aabb_public(actor);
+                        } else {
+                            self.actors[i].is_seated = false;
+                            self.actors[i].seated_furniture_ref_id = None;
+                        }
+                    } else {
+                        self.actors[i].is_seated = false;
+                        self.actors[i].seated_furniture_ref_id = None;
+                    }
                 }
                 PACK_TYPE_ESCORT => {
                     let dest = self
@@ -760,52 +560,71 @@ impl RadiantAiState {
                         dest,
                         true,
                         player_foot_pos,
-                        108.0,
+                        120.0,
+                        36.0,
                         actor,
                         rt,
                         &scene.collider,
                     );
                 }
                 PACK_TYPE_DIALOGUE => {
-                    // ForceGreet / Dialogue approach: approach player within talk range if nearby.
-                    if !self.actors[i].forcegreet_done
-                        && dist_to_player < 850.0
-                        && dist_to_player > 135.0
-                    {
-                        self.step_travel_or_escort(
-                            i,
-                            dt,
-                            player_foot_pos,
-                            false,
-                            player_foot_pos,
-                            115.0,
-                            actor,
-                            rt,
-                            &scene.collider,
-                        );
+                    // Generic Bethesda ForceGreet (`PACK_TYPE_DIALOGUE`): walk to the player/marker
+                    // and emit `ForceGreetEvent` once within talk radius!
+                    let greet_range = if target_dist > 60 {
+                        (target_dist as f32).clamp(130.0, 280.0)
                     } else {
-                        if dist_to_player <= 165.0 {
+                        220.0
+                    };
+                    if !self.actors[i].forcegreet_done {
+                        if dist_to_player <= greet_range {
                             self.actors[i].forcegreet_done = true;
-                        }
-                        // Fallback to gentle sandbox around home/location if player isn't right here
-                        if dist_to_player > 360.0 {
-                            let anchor = self
-                                .resolve_ref_position(loc_ref_id, &actor_positions, scene)
-                                .unwrap_or(rt.home_pos);
-                            let radius = (loc_radius as f32).clamp(180.0, 560.0);
-                            self.step_sandbox(
+                            self.actors[i].clear_path();
+                            rt.state = ActorAiState::Idle;
+                            let yaw = actor_facing_yaw_rad(
+                                player_foot_pos.x - rt.pos.x,
+                                player_foot_pos.y - rt.pos.y,
+                                actor.is_creature,
+                            );
+                            rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, yaw, dt * 6.0);
+                            if let Some(pid) = pack_id {
+                                events.force_greets.push(ForceGreetEvent {
+                                    actor_idx: i,
+                                    actor_form_id: actor.form_id,
+                                    pack_id: pid,
+                                });
+                            }
+                        } else if dist_to_player < 950.0 {
+                            self.step_travel_or_escort(
                                 i,
                                 dt,
-                                anchor,
-                                radius,
-                                &claimed_furniture,
+                                player_foot_pos,
+                                false,
+                                player_foot_pos,
+                                125.0,
+                                36.0,
                                 actor,
                                 rt,
-                                scene,
+                                &scene.collider,
                             );
                         } else {
-                            rt.state = ActorAiState::Idle;
+                            let dest = self
+                                .resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                                .unwrap_or(rt.home_pos);
+                            self.step_travel_or_escort(
+                                i,
+                                dt,
+                                dest,
+                                false,
+                                player_foot_pos,
+                                115.0,
+                                36.0,
+                                actor,
+                                rt,
+                                &scene.collider,
+                            );
                         }
+                    } else {
+                        rt.state = ActorAiState::Idle;
                     }
                 }
                 PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY => {
@@ -870,6 +689,7 @@ impl RadiantAiState {
                         false,
                         player_foot_pos,
                         148.0,
+                        36.0,
                         actor,
                         rt,
                         &scene.collider,
@@ -897,8 +717,30 @@ impl RadiantAiState {
                 }
             }
 
-            // 4. Head / body tracking when player is close (`<= 350u`) and NPC is stationary
-            if dist_to_player <= 350.0
+            // Sync actor's occupied furniture ref into `ActorRuntime` & tick events (for `IsCurrentFurnitureRef`)
+            let cur_seated_furn = self.actors[i].seated_furniture_ref_id;
+            rt.current_furniture_ref_id = cur_seated_furn;
+            if cur_seated_furn != prev_seated_furn {
+                events.furniture_updates.push((actor.form_id, cur_seated_furn));
+            }
+
+            // 4. Continuous gaze tracking (`Look` target takes priority, else near-player head tracking)
+            if let Some(look_id) = self.actors[i].look_target_ref_id {
+                let look_pos = if look_id == PLAYER_REF_ID {
+                    Some(player_foot_pos)
+                } else {
+                    self.resolve_ref_position(Some(look_id), &actor_positions, scene)
+                };
+                if let Some(lp) = look_pos {
+                    let target_yaw = actor_facing_yaw_rad(
+                        lp.x - rt.pos.x,
+                        lp.y - rt.pos.y,
+                        actor.is_creature,
+                    );
+                    rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, target_yaw, dt * 5.2);
+                    rt.update_aabb_public(actor);
+                }
+            } else if dist_to_player <= 350.0
                 && !matches!(
                     rt.state,
                     ActorAiState::Walk
@@ -932,6 +774,15 @@ impl RadiantAiState {
         events
     }
 
+    fn is_furniture_ref(&self, ref_id: u32, scene: &Scene) -> bool {
+        if let Some(&mi) = self.marker_by_id.get(&ref_id) {
+            if scene.markers[mi].is_furniture {
+                return true;
+            }
+        }
+        scene.furniture.iter().any(|f| f.form_id == ref_id)
+    }
+
     fn select_active_package<'a>(
         &self,
         actor_idx: usize,
@@ -941,7 +792,7 @@ impl RadiantAiState {
         esm: &'a EsmIndex,
         rpg: &RpgState,
     ) -> Option<&'a PackageRecord> {
-        // Priority 1: Explicit script/quest override package.
+        // Priority 1: Explicit script/quest override package (`AddScriptPackage`).
         if let Some(ov_id) = self.actors[actor_idx].override_pack_id {
             if let Some(pack) = esm.packages.get(&ov_id) {
                 return Some(pack);
@@ -953,15 +804,14 @@ impl RadiantAiState {
             return None;
         }
 
-        let cond_ctx = rpg.build_condition_context_for_actor(
+        let mut cond_ctx = rpg.build_condition_context_for_actor(
             esm,
             actor.base_id,
             actor.race_id,
             actor.is_creature,
             scene.cell_form_id,
         );
-        let in_gunfight = rpg.gunfight_started && !rpg.gunfight_victory;
-        let actor_low = actor.edid.to_ascii_lowercase();
+        cond_ctx.speaker_ref_id = actor.form_id;
 
         let mut fallback_out_of_scene: Option<&'a PackageRecord> = None;
         let mut fallback_sleep: Option<&'a PackageRecord> = None;
@@ -974,35 +824,8 @@ impl RadiantAiState {
                 continue;
             }
 
-            let edid_low = pack.edid.to_ascii_lowercase();
-            let is_combat_or_flee_pkg = pack.package_type == PACK_TYPE_FLEE_NOT_COMBAT
-                || pack.package_type == PACK_TYPE_AMBUSH
-                || edid_low.contains("gunfight")
-                || edid_low.contains("militia")
-                || edid_low.contains("hideinsaloon")
-                || edid_low.contains("flee")
-                || edid_low.contains("ambush");
-            if is_combat_or_flee_pkg {
-                if !in_gunfight {
-                    continue;
-                }
-                if edid_low.contains("hideinsaloon")
-                    && actor_low.contains("easypete")
-                    && rpg.recruited_easy_pete
-                {
-                    continue;
-                }
-            }
-
-            // Evaluate supported `CTDA` conditions; reject when explicitly false.
-            let mut cond_ok = true;
-            for cond in &pack.conditions {
-                if eval_condition(cond, &cond_ctx) == Some(false) {
-                    cond_ok = false;
-                    break;
-                }
-            }
-            if !cond_ok {
+            // Evaluate authentic `PACK` `CTDA` conditions (with full AND/OR chain semantics!).
+            if !eval_conditions(&pack.conditions, &cond_ctx, true) {
                 continue;
             }
 
@@ -1013,6 +836,8 @@ impl RadiantAiState {
                     0 => {
                         loc.loc_id == 0
                             || self.marker_by_id.contains_key(&loc.loc_id)
+                            || scene.furniture.iter().any(|f| f.form_id == loc.loc_id)
+                            || scene.activators.iter().any(|a| a.form_id == loc.loc_id)
                             || scene.doors.iter().any(|d| d.form_id == loc.loc_id)
                             || scene.actors.iter().any(|a| a.form_id == loc.loc_id)
                     }
@@ -1048,6 +873,12 @@ impl RadiantAiState {
         if let Some(&idx) = self.marker_by_id.get(&id) {
             return Some(scene.markers[idx].pos);
         }
+        if let Some(f) = scene.furniture.iter().find(|f| f.form_id == id) {
+            return Some(f.pos);
+        }
+        if let Some(a) = scene.activators.iter().find(|a| a.form_id == id) {
+            return Some(a.pos);
+        }
         if let Some(d) = scene.doors.iter().find(|d| d.form_id == id) {
             return Some(d.aabb.center());
         }
@@ -1071,12 +902,13 @@ impl RadiantAiState {
         escort_wait_player: bool,
         player_foot_pos: Vec3,
         walk_speed: f32,
+        arrival_radius: f32,
         actor: &ActorInstance,
         rt: &mut ActorRuntime,
         collider: &SpatialCollider,
     ) -> bool {
         let dist_to_goal = horiz_dist(rt.pos, goal);
-        if dist_to_goal <= 36.0 {
+        if dist_to_goal <= arrival_radius {
             self.actors[actor_idx].clear_path();
             self.actors[actor_idx].waiting_for_player = false;
             rt.state = ActorAiState::Idle;
@@ -1323,14 +1155,18 @@ impl RadiantAiState {
             rt.home_pos
         };
 
-        if horiz_dist(rt.pos, goal) <= 42.0 {
+        let sit_radius = if furn_idx.is_some() { 84.0 } else { 42.0 };
+        if horiz_dist(rt.pos, goal) <= sit_radius {
             self.actors[actor_idx].clear_path();
             self.actors[actor_idx].is_seated = furn_idx.is_some();
             if let Some(fi) = furn_idx {
                 let m = &scene.markers[fi];
+                self.actors[actor_idx].seated_furniture_ref_id = Some(m.form_id);
+                rt.pos = m.pos;
                 rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, m.rot_z, dt * 4.0);
                 rt.state = ActorAiState::Sit;
             } else {
+                self.actors[actor_idx].seated_furniture_ref_id = None;
                 rt.state = ActorAiState::Idle;
             }
             rt.update_aabb_public(actor);
@@ -1338,6 +1174,7 @@ impl RadiantAiState {
         }
 
         self.actors[actor_idx].is_seated = false;
+        self.actors[actor_idx].seated_furniture_ref_id = None;
         self.ensure_path_to(actor_idx, rt.pos, goal, dt);
         self.advance_along_path(actor_idx, dt, 98.0, actor, rt, &scene.collider);
     }
@@ -1434,11 +1271,13 @@ impl RadiantAiState {
             self.actors[actor_idx].clear_path();
             if let Some(fi) = self.actors[actor_idx].claimed_furniture_idx {
                 self.actors[actor_idx].is_seated = true;
+                self.actors[actor_idx].seated_furniture_ref_id = Some(scene.markers[fi].form_id);
                 rt.yaw_rad = scene.markers[fi].rot_z;
                 rt.state = ActorAiState::Sit;
                 rt.update_aabb_public(actor);
             } else {
                 self.actors[actor_idx].is_seated = false;
+                self.actors[actor_idx].seated_furniture_ref_id = None;
                 rt.state = ActorAiState::Idle;
             }
             return;
@@ -1714,8 +1553,8 @@ pub fn pick_ambient_hello_bark(
                 }
             }
 
-            for cond in &info.conditions {
-                match eval_condition(cond, &cond_ctx) {
+        for cond in &info.conditions {
+                match openbryo_formats::esm::eval_condition(cond, &cond_ctx) {
                     Some(false) => {
                         rejected = true;
                         break;
@@ -1954,6 +1793,9 @@ mod tests {
                 }),
                 target: None,
                 conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
             },
         );
         let mut npcs = HashMap::new();
@@ -1999,13 +1841,18 @@ mod tests {
             form_id: 0x0060_0001,
             dial_id: 0x0000_00D5,
             quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
             prompt_override: None,
             responses: vec!["Howdy, pardner!".to_string()],
             response_numbers: vec![1],
             conditions: Vec::new(),
             linked_topics: Vec::new(),
+            follow_up_infos: Vec::new(),
+            add_topics: Vec::new(),
             speaker_id: Some(0x0040_0001),
             result_scripts: Vec::new(),
+            end_scripts: Vec::new(),
         });
         dial.topic_infos.insert(0x0000_00D5, vec![0]);
 
@@ -2077,26 +1924,87 @@ mod tests {
     }
 
     #[test]
-    fn doc_clinic_escort_moves_along_navmesh_and_waits_for_lagging_player() {
-        let m_tester = SceneMarker {
-            form_id: DOC_MARKER_VIGOR_TESTER,
-            edid: "VCG01DocMarkerFaceTesterREF".to_string(),
-            pos: Vec3::new(680.0, 680.0, 0.0),
-            rot_z: 0.0,
-            is_furniture: false,
-            furniture_kind: openbryo_formats::esm::FurnitureKind::Other,
+    fn generic_pack_escort_furniture_travel_forcegreet_and_look_work() {
+        let m_chair = SceneMarker {
+            form_id: 0x0010_55B8,
+            edid: "ExamChairREF".to_string(),
+            pos: Vec3::new(620.0, 620.0, 0.0),
+            rot_z: 1.5,
+            is_furniture: true,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Chair,
             linked_ref_id: None,
             patrol_idle_secs: None,
             is_patrol_point: false,
         };
-        let doc = make_test_actor(
+        let npc = make_test_actor(
             0x0010_4C0F,
             0x0010_4C0C,
-            "DocMitchell",
-            "Doc Mitchell",
+            "TestGuide",
+            "Guide",
             Vec3::new(100.0, 100.0, 0.0),
         );
-        let scene = make_test_scene("GSDocMitchellHouse", vec![doc], vec![m_tester]);
+        let scene = make_test_scene("TestInterior", vec![npc], vec![m_chair]);
+        let mut packages = HashMap::new();
+        packages.insert(
+            0x0050_0010,
+            PackageRecord {
+                form_id: 0x0050_0010,
+                edid: "GenericEscortToChair".to_string(),
+                package_type: PACK_TYPE_ESCORT,
+                flags: 0,
+                schedule: PackageSchedule::default(),
+                location: Some(PackageLocation {
+                    loc_type: 0,
+                    loc_id: 0x0010_55B8,
+                    radius: 0,
+                }),
+                target: None,
+                conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
+            },
+        );
+        packages.insert(
+            0x0050_0011,
+            PackageRecord {
+                form_id: 0x0050_0011,
+                edid: "GenericSitChair".to_string(),
+                package_type: PACK_TYPE_TRAVEL,
+                flags: 0,
+                schedule: PackageSchedule::default(),
+                location: Some(PackageLocation {
+                    loc_type: 0,
+                    loc_id: 0x0010_55B8,
+                    radius: 0,
+                }),
+                target: None,
+                conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
+            },
+        );
+        packages.insert(
+            0x0050_0012,
+            PackageRecord {
+                form_id: 0x0050_0012,
+                edid: "GenericForceGreet".to_string(),
+                package_type: PACK_TYPE_DIALOGUE,
+                flags: 0,
+                schedule: PackageSchedule::default(),
+                location: Some(PackageLocation {
+                    loc_type: 0,
+                    loc_id: 0x0010_55B8,
+                    radius: 0,
+                }),
+                target: None,
+                conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
+            },
+        );
         let esm = EsmIndex::from_parts(
             std::path::PathBuf::new(),
             HashMap::new(),
@@ -2127,14 +2035,15 @@ mod tests {
             HashMap::new(),
             None,
             None,
-        );
-        let mut rpg = RpgState::default();
-        rpg.has_pipboy = false;
+        )
+        .with_packages(packages);
+
+        let rpg = RpgState::default();
         let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
         let mut radiant = RadiantAiState::new(&scene, &esm);
-        radiant.set_doc_clinic_phase(DocClinicPhase::ToVigorTester);
+        radiant.set_override_package(0, Some(0x0050_0010));
 
-        // Player lags at (0, 0) while Doc walks ahead -> Doc should walk then pause & wait!
+        // 1. Generic PACK_TYPE_ESCORT pauses when player lags far behind
         let mut waited = false;
         for _ in 0..120 {
             radiant.step(
@@ -2153,27 +2062,29 @@ mod tests {
                 break;
             }
         }
-        assert!(waited, "Doc Mitchell escort should pause when player lags >350u behind");
+        assert!(waited, "PACK_TYPE_ESCORT should pause when player lags behind");
 
-        // Now player catches up -> Doc resumes and arrives at the Vigor Tester!
+        // 2. Generic PACK_TYPE_TRAVEL to FURN seats the actor and records current_furniture_ref_id!
+        radiant.set_override_package(0, Some(0x0050_0011));
         for _ in 0..160 {
             let ppos = runtimes[0].pos;
-            radiant.step(
-                0.05,
-                10.0,
-                ppos,
-                true,
-                None,
-                &scene,
-                &esm,
-                &rpg,
-                &mut runtimes,
-            );
+            radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
         }
-        assert!(
-            horiz_dist(runtimes[0].pos, Vec3::new(680.0, 680.0, 0.0)) < 50.0,
-            "Doc Mitchell should reach Vigor Tester once player catches up, got {:?}",
-            runtimes[0].pos
-        );
+        assert!(radiant.actor_snapshot(0).unwrap().is_seated);
+        assert_eq!(runtimes[0].current_furniture_ref_id, Some(0x0010_55B8));
+        assert_eq!(runtimes[0].state, ActorAiState::Sit);
+
+        // 3. Generic PACK_TYPE_DIALOGUE emits ForceGreetEvent once player is in range!
+        radiant.set_override_package(0, Some(0x0050_0012));
+        let ppos = runtimes[0].pos.add(Vec3::new(100.0, 0.0, 0.0));
+        let ev = radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+        assert_eq!(ev.force_greets.len(), 1);
+        assert_eq!(ev.force_greets[0].actor_form_id, 0x0010_4C0F);
+
+        // 4. Generic Look / StopLook tracks target
+        radiant.set_look_target(0, Some(PLAYER_REF_ID));
+        assert_eq!(radiant.look_target(0), Some(PLAYER_REF_ID));
+        radiant.set_look_target(0, None);
+        assert_eq!(radiant.look_target(0), None);
     }
 }

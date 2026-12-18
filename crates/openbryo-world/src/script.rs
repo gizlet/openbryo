@@ -87,12 +87,14 @@ pub const FN_GET_BUTTON_PRESSED: u16 = 0x101F;
 pub const FN_ENABLE: u16 = 0x1021;
 pub const FN_DISABLE: u16 = 0x1022;
 pub const FN_GET_DISABLED: u16 = 0x1023;
+pub const FN_MENU_MODE: u16 = 0x1024;
 pub const FN_PLACE_AT_ME: u16 = 0x1025;
 pub const FN_PLAY_SOUND: u16 = 0x1026;
 pub const FN_GET_DEAD: u16 = 0x102E;
 pub const FN_GET_ITEM_COUNT: u16 = 0x102F;
 pub const FN_SAY: u16 = 0x1033;
 pub const FN_SAY_TO: u16 = 0x1034;
+pub const FN_GET_SCRIPT_VARIABLE: u16 = 0x1035;
 pub const FN_START_QUEST: u16 = 0x1036;
 pub const FN_STOP_QUEST: u16 = 0x1037;
 pub const FN_GET_QUEST_RUNNING: u16 = 0x1038;
@@ -109,6 +111,7 @@ pub const FN_GET_RANDOM_PERCENT: u16 = 0x104D;
 pub const FN_GET_LEVEL: u16 = 0x1050;
 pub const FN_REMOVE_ITEM: u16 = 0x1052;
 pub const FN_GET_DEAD_COUNT: u16 = 0x1054;
+pub const FN_SHOW_MAP: u16 = 0x1055;
 pub const FN_START_CONVERSATION: u16 = 0x1056;
 pub const FN_ADD_TOPIC: u16 = 0x1058;
 pub const FN_SHOW_MESSAGE: u16 = 0x1059;
@@ -121,6 +124,7 @@ pub const FN_ENABLE_PLAYER_CONTROLS: u16 = 0x1060;
 pub const FN_DISABLE_PLAYER_CONTROLS: u16 = 0x1061;
 pub const FN_GET_PLAYER_CONTROLS_DISABLED: u16 = 0x1062;
 pub const FN_GET_HEADING_ANGLE: u16 = 0x1063;
+pub const FN_IS_WEAPON_OUT: u16 = 0x1065;
 pub const FN_IS_ACTION_REF: u16 = 0x1069;
 pub const FN_GET_KNOCKED_STATE: u16 = 0x106B;
 pub const FN_GET_WEAPON_ANIM_TYPE: u16 = 0x106C;
@@ -165,15 +169,22 @@ pub const FN_GET_UNCONSCIOUS: u16 = 0x10F2;
 pub const FN_SET_RESTRAINED: u16 = 0x10F3;
 pub const FN_GET_RESTRAINED: u16 = 0x10F4;
 pub const FN_FORCE_ACTOR_VALUE: u16 = 0x110E;
+pub const FN_PLAY_BINK: u16 = 0x1114;
 pub const FN_GET_BASE_ACTOR_VALUE: u16 = 0x1115;
 pub const FN_SET_OWNERSHIP: u16 = 0x1117;
+pub const FN_SET_CELL_PUBLIC_FLAG: u16 = 0x1119;
+pub const FN_IS_SNEAKING: u16 = 0x111E;
 pub const FN_IS_IN_COMBAT: u16 = 0x1121;
+pub const FN_FORCE_WEATHER: u16 = 0x112D;
+pub const FN_SET_LEVEL: u16 = 0x1133;
+pub const FN_IS_IN_INTERIOR: u16 = 0x1135;
 pub const FN_GET_IN_WORLDSPACE: u16 = 0x1136;
 pub const FN_GET_PC_MISC_STAT: u16 = 0x1138;
 pub const FN_SET_SCALE: u16 = 0x113C;
 pub const FN_RESET_3D_STATE: u16 = 0x1146;
 pub const FN_ADD_ACHIEVEMENT: u16 = 0x114A;
 pub const FN_RESET_HEALTH: u16 = 0x1150;
+pub const FN_RELEASE_WEATHER_OVERRIDE: u16 = 0x1158;
 pub const FN_SET_ALL_REACHABLE: u16 = 0x1159;
 pub const FN_SET_ALL_VISIBLE: u16 = 0x115A;
 pub const FN_AUTOSAVE: u16 = 0x115E;
@@ -190,16 +201,19 @@ pub const FN_REMOVE_FROM_FACTION: u16 = 0x1180;
 pub const FN_DAMAGE_ACTOR_VALUE: u16 = 0x1181;
 pub const FN_RESTORE_ACTOR_VALUE: u16 = 0x1182;
 pub const FN_SET_DISPOSITION: u16 = 0x1184;
+pub const FN_SET_GLOBAL_TIME_MULTIPLIER: u16 = 0x1186;
 pub const FN_CLEAR_OWNERSHIP: u16 = 0x118C;
 pub const FN_PLAY_IDLE: u16 = 0x1190;
 pub const FN_APPLY_IMAGESPACE_MODIFIER: u16 = 0x1191;
 pub const FN_REMOVE_IMAGESPACE_MODIFIER: u16 = 0x1192;
+pub const FN_IS_KILLER: u16 = 0x1199;
 pub const FN_SET_OBJECTIVE_COMPLETED: u16 = 0x11A2;
 pub const FN_SET_OBJECTIVE_DISPLAYED: u16 = 0x11A3;
 pub const FN_GET_OBJECTIVE_COMPLETED: u16 = 0x11A4;
 pub const FN_GET_OBJECTIVE_DISPLAYED: u16 = 0x11A5;
 pub const FN_PIPBOY_RADIO: u16 = 0x11A7;
 pub const FN_REMOVE_PERK: u16 = 0x11A8;
+pub const FN_COMPLETE_ALL_OBJECTIVES: u16 = 0x11AD;
 pub const FN_GET_HEALTH_PERCENTAGE: u16 = 0x11AF;
 pub const FN_MARK_FOR_DELETE: u16 = 0x11BB;
 pub const FN_ADD_ITEM_HEALTH_PERCENT: u16 = 0x11BC;
@@ -208,13 +222,29 @@ pub const FN_SET_PLAYER_TEAMMATE: u16 = 0x11C5;
 pub const FN_GET_PLAYER_TEAMMATE: u16 = 0x11C6;
 pub const FN_SET_PLAYER_TAG_SKILL: u16 = 0x11CD;
 pub const FN_IS_PLAYER_TAG_SKILL: u16 = 0x11CE;
+pub const FN_SET_BROADCAST_STATE: u16 = 0x11D5;
 pub const FN_CAST_IMMEDIATE_ON_SELF: u16 = 0x11D9;
+pub const FN_FORCE_ACTIVE_QUEST: u16 = 0x11DD;
+pub const FN_GET_PLAYER_NAME: u16 = 0x11E1;
 pub const FN_SHOW_TUTORIAL_MENU: u16 = 0x11E3;
+pub const FN_AGE_RACE: u16 = 0x11E4;
+pub const FN_SEX_CHANGE: u16 = 0x11E7;
 pub const FN_SHOW_BARBER_MENU: u16 = 0x11F1;
+pub const FN_GET_WEAPON_HEALTH_PERC: u16 = 0x11F4;
 pub const FN_RESET_AI: u16 = 0x11FA;
+pub const FN_PLAY_MUSIC: u16 = 0x11FF;
+pub const FN_RESET_PIPBOY_MANAGER: u16 = 0x1201;
 pub const FN_REWARD_KARMA: u16 = 0x1204;
+pub const FN_IS_PS3: u16 = 0x120B;
+pub const FN_IS_WIN32: u16 = 0x120C;
+pub const FN_SET_SPECIAL_POINTS: u16 = 0x1218;
+pub const FN_ADD_SPECIAL_POINTS: u16 = 0x1219;
+pub const FN_SET_TAG_SKILLS: u16 = 0x121A;
+pub const FN_ADD_TAG_SKILLS: u16 = 0x121B;
+pub const FN_ABS: u16 = 0x1221;
 pub const FN_GET_QUEST_COMPLETED: u16 = 0x1222;
 pub const FN_PIPBOY_RADIO_OFF: u16 = 0x1224;
+pub const FN_AUTO_DISPLAY_OBJECTIVES: u16 = 0x1225;
 pub const FN_IS_IMAGESPACE_ACTIVE: u16 = 0x1232;
 pub const FN_SET_REPUTATION: u16 = 0x1238;
 pub const FN_ADD_REPUTATION: u16 = 0x1239;
@@ -222,8 +252,155 @@ pub const FN_REMOVE_REPUTATION: u16 = 0x123A;
 pub const FN_ADD_REPUTATION_EXACT: u16 = 0x123B;
 pub const FN_GET_REPUTATION: u16 = 0x123D;
 pub const FN_GET_REPUTATION_THRESHOLD: u16 = 0x123F;
+pub const FN_TRIGGER_SCREEN_SPLATTER: u16 = 0x1240;
+pub const FN_CLEAR_SCREEN_SPLATTER: u16 = 0x1241;
+pub const FN_SET_SCREEN_SPLATTER_FADE: u16 = 0x1243;
+pub const FN_SHOW_LOVE_TESTER_MENU_PARAMS: u16 = 0x1245;
+pub const FN_IS_HARDCORE: u16 = 0x124A;
 pub const FN_SET_HARDCORE: u16 = 0x124B;
+pub const FN_SHOW_RECIPE_MENU: u16 = 0x1250;
 pub const FN_SHOW_TRAIT_MENU: u16 = 0x1268;
+pub const FN_SWAP_TEXTURE: u16 = 0x1269;
+pub const FN_RESET_XP: u16 = 0x126D;
+
+pub const PIPBOY_FORM_ID: u32 = 0x0001_5038;
+pub const PIPBOY_GLOVE_FORM_ID: u32 = 0x0002_5B83;
+
+/// Authentic Fallout: New Vegas 7-flag (+ Journal) player control locks driven by
+/// `DisablePlayerControls` (`0x1061`) and `EnablePlayerControls` (`0x1060`).
+///
+/// Exact FNV argument order verified against `FalloutNV.esm`:
+/// `[0]=Movement, [1]=Pipboy, [2]=Fighting, [3]=POV, [4]=Looking, [5]=Rollover/Activate, [6]=Sneaking, [7]=Menu/Journal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerControlFlags {
+    pub movement_disabled: bool,
+    pub pipboy_disabled: bool,
+    pub fighting_disabled: bool,
+    pub pov_disabled: bool,
+    pub looking_disabled: bool,
+    pub activate_disabled: bool,
+    pub sneaking_disabled: bool,
+    pub journal_disabled: bool,
+}
+
+impl PlayerControlFlags {
+    pub fn any_disabled(self) -> bool {
+        self.movement_disabled
+            || self.pipboy_disabled
+            || self.fighting_disabled
+            || self.pov_disabled
+            || self.looking_disabled
+            || self.activate_disabled
+            || self.sneaking_disabled
+            || self.journal_disabled
+    }
+
+    pub fn is_flag_disabled(self, idx: usize) -> bool {
+        match idx {
+            0 => self.movement_disabled,
+            1 => self.pipboy_disabled,
+            2 => self.fighting_disabled,
+            3 => self.pov_disabled,
+            4 => self.looking_disabled,
+            5 => self.activate_disabled,
+            6 => self.sneaking_disabled,
+            7 => self.journal_disabled,
+            _ => false,
+        }
+    }
+
+    pub fn set_flag(&mut self, idx: usize, disabled: bool) {
+        match idx {
+            0 => self.movement_disabled = disabled,
+            1 => self.pipboy_disabled = disabled,
+            2 => self.fighting_disabled = disabled,
+            3 => self.pov_disabled = disabled,
+            4 => self.looking_disabled = disabled,
+            5 => self.activate_disabled = disabled,
+            6 => self.sneaking_disabled = disabled,
+            7 => self.journal_disabled = disabled,
+            _ => {}
+        }
+    }
+
+    /// Apply `DisablePlayerControls` arguments. With 0 args, disables `[Movement, Pipboy, Fighting, POV]`
+    /// (authentic FNV defaults). With `>= 1` args, disables every index `i` where `args[i] != 0`.
+    pub fn apply_disable(&mut self, args: &[i32]) {
+        if args.is_empty() {
+            self.movement_disabled = true;
+            self.pipboy_disabled = true;
+            self.fighting_disabled = true;
+            self.pov_disabled = true;
+        } else {
+            for (i, &v) in args.iter().enumerate() {
+                if v != 0 {
+                    self.set_flag(i, true);
+                }
+            }
+        }
+    }
+
+    /// Apply `EnablePlayerControls` arguments. With 0 args, re-enables ALL control flags.
+    /// With `>= 1` args, re-enables every index `i` where `args[i] != 0`.
+    pub fn apply_enable(&mut self, args: &[i32]) {
+        if args.is_empty() {
+            *self = Self::default();
+        } else {
+            for (i, &v) in args.iter().enumerate() {
+                if v != 0 {
+                    self.set_flag(i, false);
+                }
+            }
+        }
+    }
+}
+
+/// Ordered control lock/unlock mutation emitted by `DisablePlayerControls`/`EnablePlayerControls`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerControlPatch {
+    pub disable: bool,
+    pub flags: Vec<i32>,
+}
+
+/// Generic character creation / customization menu hook triggered by real `SCDA` opcodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharGenHookRequest {
+    Name,
+    Race,
+    Special { points: u8 },
+    TagSkills { count: u8, is_review: bool },
+    Traits,
+}
+
+/// Generic intro/cutscene Bink video request emitted by `PlayBink` (`0x1114`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayBinkRequest {
+    pub filename: String,
+    pub interruptible: bool,
+}
+
+/// Continuous gaze command emitted by `Look` (`0x105C`) / `StopLook` (`0x105D`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookCommand {
+    pub actor_ref_id: u32,
+    pub target_ref_id: Option<u32>,
+}
+
+/// Dynamic mesh texture swap emitted by `SwapTexture` (`0x1269`, e.g. Rorschach inkblot cards).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapTextureEvent {
+    pub target_ref_id: u32,
+    pub node_name: String,
+    pub texture_path: String,
+}
+
+/// Lightweight screen splatter effect event (`0x1240` / `0x1241` / `0x1243`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScreenSplatterEvent {
+    Trigger { count: i32, duration: f32 },
+    Clear,
+    Fade { duration: f32 },
+}
 
 /// Multi-NPC spoken dialogue request emitted by `Say`, `SayTo`, or `StartConversation`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,8 +536,14 @@ pub struct ScriptContext {
     pub alerted_refs: Vec<u32>,
     /// Currently active `IMAD` image space modifier FormIDs for `IsImageSpaceActive`.
     pub active_imods: Vec<u32>,
-    /// Whether player controls are currently disabled (`GetPlayerControlsDisabled`).
-    pub controls_disabled: bool,
+    /// Authentic 7-flag player control locks (`GetPlayerControlsDisabled`).
+    pub player_controls: PlayerControlFlags,
+    /// Whether the active cell is an interior (`IsInInterior`).
+    pub is_interior: bool,
+    /// Whether the player is currently sneaking (`IsSneaking`).
+    pub player_sneaking: bool,
+    /// Currently open menu ID (`Some(1036)` for RaceMenu, etc.) for `MenuMode`.
+    pub active_menu_mode: Option<u32>,
     /// Deterministic RNG seed for `GetRandomPercent`.
     pub rng_seed: u32,
     /// Internal recursion guard for `SetStage` executing `QUST` stage result scripts.
@@ -389,7 +572,10 @@ impl Default for ScriptContext {
             combat_refs: Vec::new(),
             alerted_refs: Vec::new(),
             active_imods: Vec::new(),
-            controls_disabled: false,
+            player_controls: PlayerControlFlags::default(),
+            is_interior: false,
+            player_sneaking: false,
+            active_menu_mode: None,
             rng_seed: 0x5EED_0042,
             stage_recursion_depth: 0,
         }
@@ -405,6 +591,10 @@ pub struct ScriptExecReport {
     pub unknown_opcodes: Vec<u16>,
     pub open_barter_discount: Option<i32>,
     pub open_repair_menu: bool,
+    pub open_recipe_menus: Vec<u32>,
+    pub chargen_hooks: Vec<CharGenHookRequest>,
+    pub play_binks: Vec<PlayBinkRequest>,
+    pub music_requests: Vec<(u32, String)>,
     pub messages: Vec<String>,
     pub queued_messages: Vec<u32>,
     pub consumed_button_press: bool,
@@ -418,17 +608,23 @@ pub struct ScriptExecReport {
     pub added_topics: Vec<u32>,
     pub script_packages: Vec<(u32, Option<u32>)>,
     pub evaluate_package_refs: Vec<u32>,
+    pub look_commands: Vec<LookCommand>,
     pub play_idles: Vec<(u32, String)>,
     pub say_requests: Vec<SayRequest>,
+    pub force_greet_refs: Vec<u32>,
+    pub activate_requests: Vec<(u32, u32)>,
+    pub swap_textures: Vec<SwapTextureEvent>,
+    pub splatter_events: Vec<ScreenSplatterEvent>,
     pub reputation_changes: Vec<ReputationDelta>,
     pub faction_reactions: Vec<(u32, u32, bool)>,
     pub faction_memberships: Vec<(u32, u32, Option<i8>)>,
     pub combat_starts: Vec<(u32, u32)>,
     pub combat_stops: Vec<u32>,
-    pub controls_disabled: Option<bool>,
+    pub control_patches: Vec<PlayerControlPatch>,
     pub imod_events: Vec<(u32, bool)>,
     pub spawned_objects: Vec<(u32, u32, u32)>,
     pub destroyed_refs: Vec<(u32, bool)>,
+    pub shown_map_markers: Vec<u32>,
     pub xp_awarded: u32,
     pub healed_hp: f32,
     pub caps_delta: i32,
@@ -444,6 +640,10 @@ impl ScriptExecReport {
             self.open_barter_discount = other.open_barter_discount;
         }
         self.open_repair_menu |= other.open_repair_menu;
+        self.open_recipe_menus.extend(other.open_recipe_menus);
+        self.chargen_hooks.extend(other.chargen_hooks);
+        self.play_binks.extend(other.play_binks);
+        self.music_requests.extend(other.music_requests);
         self.messages.extend(other.messages);
         self.queued_messages.extend(other.queued_messages);
         self.consumed_button_press |= other.consumed_button_press;
@@ -457,19 +657,23 @@ impl ScriptExecReport {
         self.added_topics.extend(other.added_topics);
         self.script_packages.extend(other.script_packages);
         self.evaluate_package_refs.extend(other.evaluate_package_refs);
+        self.look_commands.extend(other.look_commands);
         self.play_idles.extend(other.play_idles);
         self.say_requests.extend(other.say_requests);
+        self.force_greet_refs.extend(other.force_greet_refs);
+        self.activate_requests.extend(other.activate_requests);
+        self.swap_textures.extend(other.swap_textures);
+        self.splatter_events.extend(other.splatter_events);
         self.reputation_changes.extend(other.reputation_changes);
         self.faction_reactions.extend(other.faction_reactions);
         self.faction_memberships.extend(other.faction_memberships);
         self.combat_starts.extend(other.combat_starts);
         self.combat_stops.extend(other.combat_stops);
-        if other.controls_disabled.is_some() {
-            self.controls_disabled = other.controls_disabled;
-        }
+        self.control_patches.extend(other.control_patches);
         self.imod_events.extend(other.imod_events);
         self.spawned_objects.extend(other.spawned_objects);
         self.destroyed_refs.extend(other.destroyed_refs);
+        self.shown_map_markers.extend(other.shown_map_markers);
         self.xp_awarded = self.xp_awarded.saturating_add(other.xp_awarded);
         self.healed_hp += other.healed_hp;
         self.caps_delta += other.caps_delta;
@@ -653,9 +857,10 @@ impl ScriptVm {
                         None => true,
                     };
 
-                    // Optional block parameter filter (e.g. `Begin OnTriggerEnter player`,
-                    // `Begin SayToDone <topic>`, `Begin OnHitWith <weap>`):
-                    // encoded as `num_args:u16 (==1), 'r':u8, scro_idx:u16`.
+                    // Optional block parameter filter:
+                    // - Reference param (`Begin OnTriggerEnter player`, `Begin SayToDone <topic>`,
+                    //   `Begin OnHitWith <weap>`): `num_args:u16 (>=1), 'r':u8, scro_idx:u16`
+                    // - Integer param (`Begin MenuMode 1036`): `num_args:u16 (>=1), 'n':u8, val:i32`
                     if enter_block && extra.len() >= 5 {
                         let num_args = u16_le(extra, 0);
                         if num_args >= 1 && extra[2] == b'r' {
@@ -666,6 +871,14 @@ impl ScriptVm {
                                     if ev_id != req_id && !matches_base {
                                         enter_block = false;
                                     }
+                                }
+                            }
+                        } else if num_args >= 1 && extra[2] == b'n' && extra.len() >= 7 {
+                            let req_num = i32_le(extra, 3) as u32;
+                            match ctx.event_param_id {
+                                Some(ev_id) if ev_id == req_num => {}
+                                _ => {
+                                    enter_block = false;
                                 }
                             }
                         }
@@ -1200,13 +1413,13 @@ fn takes_axis_first_arg(func_op: u16) -> bool {
 }
 
 fn takes_string_first_arg(func_op: u16) -> bool {
-    matches!(func_op, FN_PLAY_IDLE | FN_PIPBOY_RADIO)
+    matches!(func_op, FN_PLAY_IDLE | FN_PIPBOY_RADIO | FN_PLAY_BINK)
 }
 
 fn takes_u16_first_arg(func_op: u16) -> bool {
     matches!(
         func_op,
-        FN_PLAY_GROUP | FN_GET_IS_SEX | FN_GET_PC_MISC_STAT
+        FN_PLAY_GROUP | FN_GET_IS_SEX | FN_GET_PC_MISC_STAT | FN_SEX_CHANGE
     )
 }
 
@@ -1245,7 +1458,9 @@ fn parse_call_args(
             pos += 1;
             continue;
         }
-        if arg_i == 0 && takes_string_first_arg(func_op) {
+        if (arg_i == 0 && takes_string_first_arg(func_op))
+            || (func_op == FN_SWAP_TEXTURE && arg_i >= 1)
+        {
             if pos + 2 <= params.len() {
                 let slen = u16_le(params, pos) as usize;
                 pos += 2;
@@ -1349,19 +1564,13 @@ fn exec_builtin_call(
         // ---- Inventory & Items ----
         FN_ADD_ITEM | FN_ADD_ITEM_HEALTH_PERCENT => {
             if let (Some(item_arg), Some(cnt_arg)) = (args.first(), args.get(1)) {
-                let item_id = item_arg.as_u32();
+                let raw_item_id = item_arg.as_u32();
                 let count = cnt_arg.as_i32().max(0) as u32;
-                if is_player && item_id != 0 && count > 0 {
-                    let caps_before = rpg.caps;
-                    rpg.add_item(esm, item_id, count);
-                    let caps_diff = rpg.caps as i32 - caps_before as i32;
-                    report.caps_delta += caps_diff;
-                    let name = if item_id == CAPS_FORM_ID {
-                        "Caps".to_string()
-                    } else {
-                        esm.item_display_name(item_id)
-                    };
-                    report.messages.push(format!("Added {name} ({count})"));
+                if is_player && raw_item_id != 0 && count > 0 {
+                    // Resolve `LVLI` leveled items (e.g. Doc Mitchell's `CondNV9mmPistolLoot`,
+                    // `Ammo9mm75`, Sunny's `CondNVVarmintRifleLoot`) into real inventory items!
+                    let concrete_id = esm.resolve_leveled_item(raw_item_id, 4).unwrap_or(raw_item_id);
+                    grant_player_script_item(esm, rpg, report, concrete_id, count);
                 }
             }
             0.0
@@ -1371,6 +1580,9 @@ fn exec_builtin_call(
                 let item_id = item_arg.as_u32();
                 let count = cnt_arg.as_i32().max(0) as u32;
                 if is_player && item_id != 0 && count > 0 {
+                    if item_id == PIPBOY_FORM_ID {
+                        rpg.has_pipboy = false;
+                    }
                     if item_id == CAPS_FORM_ID {
                         let spent = rpg.caps.min(count);
                         rpg.caps -= spent;
@@ -1500,15 +1712,142 @@ fn exec_builtin_call(
             }
         }
         FN_ENABLE_PLAYER_CONTROLS => {
-            report.controls_disabled = Some(false);
+            let flags: Vec<i32> = args.iter().map(|a| a.as_i32()).collect();
+            report.control_patches.push(PlayerControlPatch {
+                disable: false,
+                flags,
+            });
             0.0
         }
         FN_DISABLE_PLAYER_CONTROLS => {
-            report.controls_disabled = Some(true);
+            let flags: Vec<i32> = args.iter().map(|a| a.as_i32()).collect();
+            report.control_patches.push(PlayerControlPatch {
+                disable: true,
+                flags,
+            });
             0.0
         }
         FN_GET_PLAYER_CONTROLS_DISABLED => {
-            if ctx.controls_disabled { 1.0 } else { 0.0 }
+            if args.is_empty() {
+                if ctx.player_controls.any_disabled() { 1.0 } else { 0.0 }
+            } else {
+                let mut any = false;
+                for (i, a) in args.iter().enumerate() {
+                    if a.as_i32() != 0 && ctx.player_controls.is_flag_disabled(i) {
+                        any = true;
+                        break;
+                    }
+                }
+                if any { 1.0 } else { 0.0 }
+            }
+        }
+        FN_MENU_MODE => {
+            let req = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            match ctx.active_menu_mode {
+                Some(active) if req == 0 || active as i32 == req => 1.0,
+                _ => 0.0,
+            }
+        }
+        FN_PLAY_BINK => {
+            if let Some(fname) = args.first().map(|a| a.as_text()).filter(|s| !s.is_empty()) {
+                let interruptible = args.get(1).map(|a| a.as_i32() != 0).unwrap_or(true);
+                report.play_binks.push(PlayBinkRequest {
+                    filename: fname.to_string(),
+                    interruptible,
+                });
+            }
+            0.0
+        }
+        FN_PLAY_MUSIC => {
+            if let Some(mid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                let fname = esm
+                    .musics
+                    .get(&mid)
+                    .map(|m| m.filename.clone())
+                    .unwrap_or_default();
+                report.music_requests.push((mid, fname));
+            }
+            0.0
+        }
+        FN_GET_PLAYER_NAME => {
+            report.chargen_hooks.push(CharGenHookRequest::Name);
+            0.0
+        }
+        FN_SHOW_RACE_MENU => {
+            report.chargen_hooks.push(CharGenHookRequest::Race);
+            0.0
+        }
+        FN_SHOW_LOVE_TESTER_MENU_PARAMS | FN_SET_SPECIAL_POINTS | FN_ADD_SPECIAL_POINTS => {
+            let pts = args
+                .first()
+                .map(|a| a.as_i32().clamp(1, 70) as u8)
+                .unwrap_or(40);
+            report
+                .chargen_hooks
+                .push(CharGenHookRequest::Special { points: pts });
+            0.0
+        }
+        FN_SET_TAG_SKILLS | FN_ADD_TAG_SKILLS => {
+            let count = args
+                .first()
+                .map(|a| a.as_i32().clamp(1, 13) as u8)
+                .unwrap_or(3);
+            let is_review = args.get(1).map(|a| a.as_i32() != 0).unwrap_or(false);
+            report
+                .chargen_hooks
+                .push(CharGenHookRequest::TagSkills { count, is_review });
+            0.0
+        }
+        FN_SHOW_TRAIT_MENU => {
+            report.chargen_hooks.push(CharGenHookRequest::Traits);
+            0.0
+        }
+        FN_SHOW_RECIPE_MENU => {
+            let flst = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            report.open_recipe_menus.push(flst);
+            0.0
+        }
+        FN_SEX_CHANGE => {
+            let sex = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            rpg.player_is_female = sex != 0;
+            0.0
+        }
+        FN_SWAP_TEXTURE => {
+            let target = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let node = args.get(1).map(|a| a.as_text()).unwrap_or("").to_string();
+            let tex = args.get(2).map(|a| a.as_text()).unwrap_or("").to_string();
+            if !tex.is_empty() {
+                report.swap_textures.push(SwapTextureEvent {
+                    target_ref_id: target,
+                    node_name: node,
+                    texture_path: tex,
+                });
+            }
+            0.0
+        }
+        FN_TRIGGER_SCREEN_SPLATTER => {
+            let count = args.first().map(|a| a.as_i32()).unwrap_or(1);
+            let dur = args.get(2).map(|a| a.as_f32()).unwrap_or(2.0);
+            report.splatter_events.push(ScreenSplatterEvent::Trigger {
+                count,
+                duration: dur.max(0.2),
+            });
+            0.0
+        }
+        FN_CLEAR_SCREEN_SPLATTER => {
+            report.splatter_events.push(ScreenSplatterEvent::Clear);
+            0.0
+        }
+        FN_SET_SCREEN_SPLATTER_FADE => {
+            let dur = args.first().map(|a| a.as_f32()).unwrap_or(1.5);
+            report.splatter_events.push(ScreenSplatterEvent::Fade {
+                duration: dur.max(0.1),
+            });
+            0.0
         }
         FN_SHOW_BARTER_MENU => {
             let discount = args.first().map(|a| a.as_i32()).unwrap_or(0);
@@ -1571,14 +1910,50 @@ fn exec_builtin_call(
             }
             0.0
         }
+        FN_LOOK => {
+            let look_target = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(PLAYER_REF_ID);
+            report.look_commands.push(LookCommand {
+                actor_ref_id: effective_target,
+                target_ref_id: Some(look_target),
+            });
+            0.0
+        }
+        FN_STOP_LOOK => {
+            report.look_commands.push(LookCommand {
+                actor_ref_id: effective_target,
+                target_ref_id: None,
+            });
+            0.0
+        }
+        FN_ACTIVATE => {
+            let activator = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(PLAYER_REF_ID);
+            if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                report.activate_requests.push((effective_target, activator));
+            }
+            0.0
+        }
         FN_IS_CURRENT_FURNITURE_REF => {
             let furn_ref = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if furn_ref == 0 {
+                return 0.0;
+            }
+            if is_player && rpg.player_furniture_ref_id == Some(furn_ref) {
+                return 1.0;
+            }
             let cur = rpg
                 .script_locals
                 .get(&(effective_target, 0xFF12))
                 .map(|&v| v as u32)
                 .unwrap_or(0);
-            if furn_ref != 0 && cur == furn_ref { 1.0 } else { 0.0 }
+            if cur == furn_ref { 1.0 } else { 0.0 }
         }
         FN_GET_FURNITURE_MARKER_ID => rpg
             .script_locals
@@ -1586,11 +1961,12 @@ fn exec_builtin_call(
             .copied()
             .unwrap_or(-1.0) as f64,
         FN_GET_SITTING => {
-            let sitting = rpg
-                .script_locals
-                .get(&(effective_target, 0xFF12))
-                .map(|&v| v != 0.0)
-                .unwrap_or(false);
+            let sitting = (is_player && rpg.player_furniture_ref_id.is_some())
+                || rpg
+                    .script_locals
+                    .get(&(effective_target, 0xFF12))
+                    .map(|&v| v != 0.0)
+                    .unwrap_or(false);
             if sitting { 3.0 } else { 0.0 }
         }
         FN_SET_ALERT => {
@@ -1640,6 +2016,11 @@ fn exec_builtin_call(
                     target_ref_id: conv_target,
                     topic_id,
                 });
+            } else if conv_target == Some(PLAYER_REF_ID) || conv_target.is_none() {
+                // `Actor.StartConversation Player` with no topic opens interactive GREETING dialogue!
+                if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                    report.force_greet_refs.push(effective_target);
+                }
             }
             0.0
         }
@@ -1920,11 +2301,18 @@ fn exec_builtin_call(
             let val = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
             rpg.script_locals
                 .insert((effective_target, 0xFF02), if val { 1.0 } else { 0.0 });
+            if val {
+                rpg.destroyed_refs.insert(effective_target);
+            } else {
+                rpg.destroyed_refs.remove(&effective_target);
+            }
             report.destroyed_refs.push((effective_target, val));
             0.0
         }
         FN_GET_DESTROYED => {
-            if *rpg.script_locals.get(&(effective_target, 0xFF02)).unwrap_or(&0.0) > 0.5 {
+            if rpg.destroyed_refs.contains(&effective_target)
+                || *rpg.script_locals.get(&(effective_target, 0xFF02)).unwrap_or(&0.0) > 0.5
+            {
                 1.0
             } else {
                 0.0
@@ -1956,7 +2344,8 @@ fn exec_builtin_call(
         }
         FN_START_QUEST => {
             if let Some(qid) = args.first().map(|a| a.as_u32()) {
-                ensure_quest_entry(esm, rpg, qid);
+                let q = ensure_quest_entry(esm, rpg, qid);
+                q.completed = false;
             }
             0.0
         }
@@ -2015,12 +2404,19 @@ fn exec_builtin_call(
                     } else {
                         Vec::new()
                     };
+                let has_display_title = esm
+                    .quests
+                    .get(&qid)
+                    .map(|qr| !qr.full_name.trim().is_empty())
+                    .unwrap_or(false);
                 let title = q.title.clone();
                 rpg.completed_stages.insert((qid, stage));
                 if !already_done {
-                    report.messages.push(format!("Quest Updated: {title}"));
+                    if has_display_title && stage > 0 {
+                        report.messages.push(format!("Quest Updated: {title}"));
+                    }
                     // Execute authentic `QUST` stage result `SCDA` scripts!
-                    if !stage_scripts.is_empty() && ctx.stage_recursion_depth < 4 {
+                    if !stage_scripts.is_empty() && ctx.stage_recursion_depth < 6 {
                         let mut sub_ctx = ctx.clone();
                         sub_ctx.owner_id = qid;
                         sub_ctx.block_filter = None;
@@ -2098,6 +2494,34 @@ fn exec_builtin_call(
             let qid = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let oidx = args.get(1).map(|a| a.as_i32()).unwrap_or(0);
             if rpg.completed_objectives.contains(&(qid, oidx)) { 1.0 } else { 0.0 }
+        }
+        FN_COMPLETE_ALL_OBJECTIVES => {
+            if let Some(qid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                if let Some(qrec) = esm.quests.get(&qid) {
+                    for obj in &qrec.objectives {
+                        rpg.completed_objectives.insert((qid, obj.index));
+                    }
+                }
+            }
+            0.0
+        }
+        FN_FORCE_ACTIVE_QUEST => {
+            if let Some(qid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                let _ = ensure_quest_entry(esm, rpg, qid);
+                rpg.tracked_quest_id = Some(qid);
+            }
+            0.0
+        }
+        FN_SHOW_MAP => {
+            if let Some(marker_id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                report.shown_map_markers.push(marker_id);
+                if let Some(base) = esm.base_objects.get(&marker_id) {
+                    if !base.full_name.is_empty() {
+                        rpg.discover_location(&base.full_name);
+                    }
+                }
+            }
+            0.0
         }
 
         // ---- Actor Values, Skills, Perks, Health ----
@@ -2202,10 +2626,16 @@ fn exec_builtin_call(
             }
         }
         FN_SET_PLAYER_TAG_SKILL => {
+            // Authentic FNV signature: `SetPlayerTagSkill <Skill> <SlotIndex 0..=2>`
+            // (used by `VCG01TestSCRIPT` to assign the 3 recommended Tag Skills from Rorschach answers!).
             let av = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let flag = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
+            let slot = args.get(1).map(|a| a.as_i32()).unwrap_or(0);
             if let Some(sk) = Skill::from_av_index(av) {
-                rpg.tag_skills[sk.index()] = flag;
+                if (0..=2).contains(&slot) {
+                    rpg.set_tag_skill_slot(slot as usize, sk);
+                } else {
+                    rpg.tag_skills[sk.index()] = true;
+                }
             }
             0.0
         }
@@ -2403,13 +2833,76 @@ fn exec_builtin_call(
             ((*rng_state >> 16) % 100) as f64
         }
         FN_GET_LEVEL => rpg.level as f64,
-        FN_GET_IS_SEX => 0.0,
+        FN_SET_LEVEL => {
+            if let Some(lvl) = args.first().map(|a| a.as_i32().max(1) as u32) {
+                if is_player {
+                    rpg.level = lvl;
+                    rpg.recompute_derived_vitals();
+                }
+            }
+            0.0
+        }
+        FN_RESET_XP => {
+            rpg.xp = 0;
+            0.0
+        }
+        FN_GET_IS_SEX => {
+            let want_female = args.first().map(|a| a.as_i32() != 0).unwrap_or(false);
+            let actual_female = if is_player {
+                rpg.player_is_female
+            } else {
+                esm.npcs
+                    .get(&ctx.self_base_id)
+                    .map(|n| n.is_female)
+                    .unwrap_or(false)
+            };
+            if actual_female == want_female { 1.0 } else { 0.0 }
+        }
+        FN_GET_SCRIPT_VARIABLE => {
+            let var_idx = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            *rpg.script_locals
+                .get(&(effective_target, var_idx))
+                .unwrap_or(&0.0) as f64
+        }
+        FN_ABS => args.first().map(|a| a.as_f32().abs() as f64).unwrap_or(0.0),
+        FN_IS_IN_INTERIOR => {
+            if ctx.is_interior { 1.0 } else { 0.0 }
+        }
+        FN_IS_SNEAKING => {
+            if is_player && ctx.player_sneaking { 1.0 } else { 0.0 }
+        }
+        FN_IS_WEAPON_OUT => {
+            if is_player && rpg.equipped_weapon.is_some() && !rpg.weapon_holstered {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_WEAPON_HEALTH_PERC => 1.0,
+        FN_IS_KILLER => 0.0,
+        FN_IS_PS3 => 0.0,
+        FN_IS_WIN32 => 1.0,
+        FN_IS_HARDCORE => {
+            if rpg.is_hardcore { 1.0 } else { 0.0 }
+        }
         FN_GET_SCALE => 1.0,
         FN_GET_KNOCKED_STATE => 0.0,
         FN_GET_PC_MISC_STAT => 0.0,
         FN_SET_HARDCORE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            rpg.is_hardcore = v != 0;
             rpg.script_locals.insert((PLAYER_REF_ID, 0xFF21), v as f32);
+            0.0
+        }
+        FN_SET_GLOBAL_TIME_MULTIPLIER => {
+            let mult = args.first().map(|a| a.as_f32()).unwrap_or(1.0).clamp(0.05, 2.0);
+            rpg.time_scale = mult;
+            0.0
+        }
+        FN_RESET_PIPBOY_MANAGER => {
+            if rpg.item_count(PIPBOY_FORM_ID) > 0 {
+                rpg.has_pipboy = true;
+            }
             0.0
         }
         FN_ADD_NOTE => {
@@ -2430,21 +2923,17 @@ fn exec_builtin_call(
         }
 
         // ---- Benign recognized FNV opcodes (cleanly accounted for, zero diagnostic noise) ----
-        FN_ACTIVATE
-        | FN_ADD_SPELL
+        FN_ADD_SPELL
         | FN_REMOVE_SPELL
         | FN_CAST_IMMEDIATE_ON_SELF
         | FN_SET_ANGLE
         | FN_PLAY_GROUP
-        | FN_LOOK
-        | FN_STOP_LOOK
         | FN_SET_COMBAT_STYLE
-        | FN_SHOW_RACE_MENU
-        | FN_SHOW_TRAIT_MENU
         | FN_SHOW_BARBER_MENU
         | FN_SET_GHOST
         | FN_SET_OWNERSHIP
         | FN_CLEAR_OWNERSHIP
+        | FN_SET_CELL_PUBLIC_FLAG
         | FN_SET_SCALE
         | FN_RESET_3D_STATE
         | FN_ADD_ACHIEVEMENT
@@ -2453,7 +2942,12 @@ fn exec_builtin_call(
         | FN_AUTOSAVE
         | FN_SET_DISPOSITION
         | FN_PIPBOY_RADIO
-        | FN_PIPBOY_RADIO_OFF => 0.0,
+        | FN_PIPBOY_RADIO_OFF
+        | FN_FORCE_WEATHER
+        | FN_RELEASE_WEATHER_OVERRIDE
+        | FN_SET_BROADCAST_STATE
+        | FN_AGE_RACE
+        | FN_AUTO_DISPLAY_OBJECTIVES => 0.0,
 
         // Unknown / long-tail opcode: record non-fatal diagnostic counter and continue safely.
         other => {
@@ -2461,6 +2955,57 @@ fn exec_builtin_call(
             0.0
         }
     }
+}
+
+fn grant_player_script_item(
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    report: &mut ScriptExecReport,
+    item_id: u32,
+    count: u32,
+) {
+    if item_id == 0 || count == 0 {
+        return;
+    }
+    let is_pipboy = item_id == PIPBOY_FORM_ID
+        || esm
+            .armors
+            .get(&item_id)
+            .map(|a| a.edid.eq_ignore_ascii_case("PipBoy"))
+            .unwrap_or(false)
+        || esm
+            .base_objects
+            .get(&item_id)
+            .map(|b| b.edid.eq_ignore_ascii_case("PipBoy"))
+            .unwrap_or(false);
+    if is_pipboy {
+        rpg.has_pipboy = true;
+    }
+    let caps_before = rpg.caps;
+    rpg.add_item(esm, item_id, count);
+    if let Some(weap) = esm.weapons.get(&item_id) {
+        if !weap.is_melee() && !weap.is_explosive() {
+            let clip = (weap.clip_size as u32).max(1);
+            rpg.ammo_in_clip.entry(item_id).or_insert(clip);
+        }
+        if rpg.equipped_weapon.is_none() {
+            rpg.equipped_weapon = Some(item_id);
+        }
+    } else if esm.armors.contains_key(&item_id)
+        && item_id != PIPBOY_FORM_ID
+        && item_id != PIPBOY_GLOVE_FORM_ID
+        && rpg.equipped_armor.is_none()
+    {
+        rpg.equipped_armor = Some(item_id);
+    }
+    let caps_diff = rpg.caps as i32 - caps_before as i32;
+    report.caps_delta += caps_diff;
+    let name = if item_id == CAPS_FORM_ID {
+        "Caps".to_string()
+    } else {
+        esm.item_display_name(item_id)
+    };
+    report.messages.push(format!("Added {name} ({count})"));
 }
 
 fn ensure_quest_entry<'a>(esm: &EsmIndex, rpg: &'a mut RpgState, qid: u32) -> &'a mut QuestProgress {
@@ -2520,7 +3065,12 @@ fn resolve_scro(refs: &[u32], scro_idx: u16) -> Option<u32> {
     if scro_idx == 0 {
         return None;
     }
-    refs.get((scro_idx - 1) as usize).copied()
+    let raw = refs.get((scro_idx - 1) as usize).copied()?;
+    if (raw & 0xFFFF_0000) == openbryo_formats::esm::SCRV_REF_TAG {
+        None
+    } else {
+        Some(raw)
+    }
 }
 
 #[inline]
@@ -2750,6 +3300,8 @@ mod tests {
                 form_id: 0x0010_4EAE,
                 edid: "VMS16".into(),
                 full_name: "Ghost Town Gunfight".into(),
+                flags: 0,
+                priority: 55,
                 script_id: Some(0x0010_5D4E),
                 stages: Vec::new(),
                 objectives: Vec::new(),
@@ -2817,6 +3369,8 @@ mod tests {
                 form_id: 0x0010_4EAE,
                 edid: "VMS16".into(),
                 full_name: "Ghost Town Gunfight".into(),
+                flags: 0,
+                priority: 55,
                 script_id: None,
                 stages: vec![QuestStage {
                     index: 100,
@@ -2863,5 +3417,199 @@ mod tests {
         assert_eq!(rep.script_packages, vec![(0x0010_4C68, Some(0x0016_ADDC))]);
         assert_eq!(rep.evaluate_package_refs, vec![0x0010_4C68]);
         assert_eq!(rep.unknown_opcodes, vec![0x1FFF]);
+    }
+
+    #[test]
+    fn route_a_phase1_vcg_opcodes_controls_chargen_look_idle_bink_music_tag_skills_and_scrv() {
+        let mut esm = empty_esm();
+        esm.musics.insert(
+            0x0011_0001,
+            openbryo_formats::esm::MuscRecord {
+                form_id: 0x0011_0001,
+                edid: "MUSGoodsprings".into(),
+                filename: "Data\\Music\\Special\\MUS_NewVegas_Intro.mp3".into(),
+            },
+        );
+        esm.quests.insert(
+            0x0010_4C1C,
+            QuestRecord {
+                form_id: 0x0010_4C1C,
+                edid: "VCG01".into(),
+                full_name: "Ain't That a Kick in the Head".into(),
+                flags: 0x01, // Start Game Enabled
+                priority: 80,
+                script_id: None,
+                stages: Vec::new(),
+                objectives: Vec::new(),
+            },
+        );
+
+        let mut rpg = RpgState::new_game(&esm);
+        let mut controls = PlayerControlFlags::default();
+
+        // Build clean synthetic bytecode exercising:
+        // 1. DisablePlayerControls 1 1 0 0 1 1 1 (movement/fighting/menu/activate locked; looking=0 FREE!)
+        // 2. ApplyImageSpaceModifier ref[1] (0x0012_0001)
+        // 3. PlayBink "FNVIntro.bik" 1
+        // 4. PlayMusic ref[2] (0x0011_0001)
+        // 5. ref[3].Look ref[4] (Doc looks at Player)
+        // 6. ref[3].PlayIdle "LooseDocMitchellSit"
+        // 7. GetPlayerName + ShowRaceMenu + ShowLoveTesterMenuParams 40 + SetTagSkills 3 1 + ShowTraitMenu + ShowRecipeMenu ref[5] + SexChange 1
+        // 8. SetPlayerTagSkill Guns(34) 0, Speech(43) 1, Survival(44) 2
+        // 9. Set local[1] to abs(-7)
+        // 10. StartQuest ref[7] (index 7 AFTER SCRV placeholder at index 6!)
+        let mut scda = Vec::new();
+        let push_stmt = |buf: &mut Vec<u8>, op: u16, params: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            buf.extend_from_slice(params);
+        };
+        let push_int_arg = |p: &mut Vec<u8>, v: i32| {
+            p.push(b'n');
+            p.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_ref_arg = |p: &mut Vec<u8>, idx: u16| {
+            p.push(b'r');
+            p.extend_from_slice(&idx.to_le_bytes());
+        };
+        let push_str_arg = |p: &mut Vec<u8>, s: &str| {
+            p.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            p.extend_from_slice(s.as_bytes());
+        };
+
+        // 1. DisablePlayerControls 1 1 1 0 0 1 1 (movement/pipboy/fighting/activate/sneaking locked; POV & looking FREE!)
+        let mut p = 7u16.to_le_bytes().to_vec();
+        for v in [1, 1, 1, 0, 0, 1, 1] {
+            push_int_arg(&mut p, v);
+        }
+        push_stmt(&mut scda, FN_DISABLE_PLAYER_CONTROLS, &p);
+
+        // 2. ApplyImageSpaceModifier ref[1]
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_ref_arg(&mut p, 1);
+        push_stmt(&mut scda, FN_APPLY_IMAGESPACE_MODIFIER, &p);
+
+        // 3. PlayBink "FNVIntro.bik" 1
+        let mut p = 2u16.to_le_bytes().to_vec();
+        push_str_arg(&mut p, "FNVIntro.bik");
+        push_int_arg(&mut p, 1);
+        push_stmt(&mut scda, FN_PLAY_BINK, &p);
+
+        // 4. PlayMusic ref[2]
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_ref_arg(&mut p, 2);
+        push_stmt(&mut scda, FN_PLAY_MUSIC, &p);
+
+        // 5. ref[3].Look ref[4]
+        scda.extend_from_slice(&OP_REF.to_le_bytes());
+        scda.extend_from_slice(&3u16.to_le_bytes());
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_ref_arg(&mut p, 4);
+        push_stmt(&mut scda, FN_LOOK, &p);
+
+        // 6. ref[3].PlayIdle "LooseDocMitchellSit"
+        scda.extend_from_slice(&OP_REF.to_le_bytes());
+        scda.extend_from_slice(&3u16.to_le_bytes());
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_str_arg(&mut p, "LooseDocMitchellSit");
+        push_stmt(&mut scda, FN_PLAY_IDLE, &p);
+
+        // 7. CharGen + Recipe + SexChange hooks
+        push_stmt(&mut scda, FN_GET_PLAYER_NAME, &0u16.to_le_bytes());
+        push_stmt(&mut scda, FN_SHOW_RACE_MENU, &0u16.to_le_bytes());
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_int_arg(&mut p, 40);
+        push_stmt(&mut scda, FN_SHOW_LOVE_TESTER_MENU_PARAMS, &p);
+        let mut p = 2u16.to_le_bytes().to_vec();
+        push_int_arg(&mut p, 3);
+        push_int_arg(&mut p, 1);
+        push_stmt(&mut scda, FN_SET_TAG_SKILLS, &p);
+        push_stmt(&mut scda, FN_SHOW_TRAIT_MENU, &0u16.to_le_bytes());
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_ref_arg(&mut p, 5);
+        push_stmt(&mut scda, FN_SHOW_RECIPE_MENU, &p);
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_int_arg(&mut p, 1);
+        push_stmt(&mut scda, FN_SEX_CHANGE, &p);
+
+        // 8. SetPlayerTagSkill Guns(41) 0, Speech(43) 1, Survival(44) 2 (ActorValue arg is raw u16!)
+        for (av, slot) in [(41u16, 0i32), (43u16, 1i32), (44u16, 2i32)] {
+            let mut p = 2u16.to_le_bytes().to_vec();
+            p.extend_from_slice(&av.to_le_bytes());
+            push_int_arg(&mut p, slot);
+            push_stmt(&mut scda, FN_SET_PLAYER_TAG_SKILL, &p);
+        }
+
+        // 9. Set local[1] to abs(-7)
+        let mut abs_params = 1u16.to_le_bytes().to_vec();
+        abs_params.push(b'z');
+        abs_params.extend_from_slice(&(-7.0f64).to_le_bytes());
+        let mut expr = vec![b' ', b'X'];
+        expr.extend_from_slice(&FN_ABS.to_le_bytes());
+        expr.extend_from_slice(&(abs_params.len() as u16).to_le_bytes());
+        expr.extend_from_slice(&abs_params);
+        let mut set_payload = vec![b's'];
+        set_payload.extend_from_slice(&1u16.to_le_bytes());
+        set_payload.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+        set_payload.extend_from_slice(&expr);
+        push_stmt(&mut scda, OP_SET, &set_payload);
+
+        // 10. StartQuest ref[7] (index 6 is an SCRV sentinel — verifies SCRO alignment!)
+        let mut p = 1u16.to_le_bytes().to_vec();
+        push_ref_arg(&mut p, 7);
+        push_stmt(&mut scda, FN_START_QUEST, &p);
+
+        let refs = vec![
+            0x0012_0001,                                // ref 1: IMAD
+            0x0011_0001,                                // ref 2: MUSC
+            0x0010_4C0F,                                // ref 3: DocMitchellREF
+            PLAYER_REF_ID,                              // ref 4: Player
+            0x0015_0001,                                // ref 5: Recipe FLST
+            openbryo_formats::esm::SCRV_REF_TAG | 0x03, // ref 6: SCRV local ref var #3
+            0x0010_4C1C,                                // ref 7: VCG01 QUST
+        ];
+
+        let ctx = ScriptContext {
+            owner_id: 0x0010_4C1C,
+            ..Default::default()
+        };
+        let rep = ScriptVm::execute(&scda, &refs, &esm, &mut rpg, &ctx);
+
+        for patch in &rep.control_patches {
+            if patch.disable {
+                controls.apply_disable(&patch.flags);
+            } else {
+                controls.apply_enable(&patch.flags);
+            }
+        }
+        assert!(controls.movement_disabled);
+        assert!(controls.pipboy_disabled);
+        assert!(controls.fighting_disabled);
+        assert!(!controls.pov_disabled);
+        assert!(!controls.looking_disabled, "looking must remain enabled during wake-up!");
+        assert!(controls.activate_disabled);
+        assert!(controls.sneaking_disabled);
+
+        assert_eq!(rep.imod_events.len(), 1);
+        assert_eq!(rep.play_binks.len(), 1);
+        assert_eq!(rep.play_binks[0].filename, "FNVIntro.bik");
+        assert_eq!(rep.music_requests.len(), 1);
+        assert_eq!(rep.music_requests[0].0, 0x0011_0001);
+        assert_eq!(rep.look_commands.len(), 1);
+        assert_eq!(rep.look_commands[0].actor_ref_id, 0x0010_4C0F);
+        assert_eq!(rep.look_commands[0].target_ref_id, Some(PLAYER_REF_ID));
+        assert_eq!(rep.play_idles, vec![(0x0010_4C0F, "LooseDocMitchellSit".to_string())]);
+        assert_eq!(rep.chargen_hooks.len(), 5);
+        assert_eq!(rep.open_recipe_menus, vec![0x0015_0001]);
+        assert!(rpg.player_is_female);
+        assert_eq!(
+            rpg.tag_skill_slots,
+            [Some(Skill::Guns), Some(Skill::Speech), Some(Skill::Survival)]
+        );
+        assert_eq!(rpg.script_locals.get(&(0x0010_4C1C, 1)), Some(&7.0));
+        assert!(
+            rpg.quests.iter().any(|q| q.quest_id == 0x0010_4C1C && !q.completed),
+            "SCRV entry at ref[6] must not shift SCRO ref[7] (VCG01)"
+        );
     }
 }

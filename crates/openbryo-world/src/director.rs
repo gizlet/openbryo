@@ -4,29 +4,147 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use openbryo_formats::esm::{CompiledScript, EsmIndex};
+use openbryo_formats::esm::{eval_conditions, CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::math::Vec3;
 
-use crate::radiant::{actor_facing_yaw_rad, slerp_yaw_rad, RadiantAiState};
+use crate::radiant::{actor_facing_yaw_rad, slerp_yaw_rad, RadiantAiState, RadiantTickEvents};
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::Scene;
 use crate::script::{
-    reputation_tier_for_score, ReputationDelta, SayKind, SayRequest, ScriptContext,
-    ScriptExecReport, ScriptVm, BLOCK_GAME_MODE, BLOCK_ON_ACTIVATE, BLOCK_ON_DEATH, BLOCK_ON_HIT,
-    BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_TRIGGER, BLOCK_ON_TRIGGER_ENTER,
-    BLOCK_ON_TRIGGER_LEAVE, BLOCK_SAY_TO_DONE, PLAYER_REF_ID,
+    reputation_tier_for_score, CharGenHookRequest, PlayBinkRequest, PlayerControlFlags,
+    ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext, ScriptExecReport,
+    ScriptVm, SwapTextureEvent, BLOCK_GAME_MODE, BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
+    BLOCK_ON_DEATH, BLOCK_ON_HIT, BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_TRIGGER,
+    BLOCK_ON_TRIGGER_ENTER, BLOCK_ON_TRIGGER_LEAVE, BLOCK_SAY_TO_DONE, PLAYER_REF_ID,
 };
 
 /// Well-known Fallout: New Vegas Goodsprings `REPU` FormIDs.
 pub const REPU_GOODSPRINGS_ID: u32 = 0x0010_4C22;
 pub const REPU_POWDER_GANGERS_ID: u32 = 0x0015_58E6;
 
-/// Well-known Prospector Saloon confrontation FormIDs.
-pub const REF_JOE_COBB_SALOON: u32 = 0x0010_4C68;
-pub const REF_TRUDY_SALOON: u32 = 0x0010_4C6D;
-pub const REF_JOE_COBB_TRIGGER: u32 = 0x0010_521E;
-pub const DIAL_JOE_COBB_INTRO: u32 = 0x0010_4DE7;
-pub const DIAL_TRUDY_TO_JOE: u32 = 0x0010_5216;
+/// Zero-FBO aggregated `IMAD` (ImageSpace Modifier) visual parameters sampled each frame.
+/// Rendered as lightweight 2D overlay quads + subtle camera wobble on Mali-G31 (0 extra FBO passes!).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImadComposite {
+    /// Fullscreen fade color `[r, g, b, a]` (e.g. black/white wake-up fade).
+    pub fade_rgba: [f32; 4],
+    /// Fullscreen additive/multiplicative tint color `[r, g, b, a]`.
+    pub tint_rgba: [f32; 4],
+    /// Lightweight edge-vignette/groggy blur proxy intensity `[0.0..=1.0]`.
+    pub blur_strength: f32,
+    /// Camera roll/sway wobble intensity `[0.0..=1.0]` (e.g. `Addiction01ISFX` / clinic wake-up).
+    pub wobble_strength: f32,
+    /// Peripheral dark vignette strength `[0.0..=1.0]`.
+    pub vignette_strength: f32,
+    /// Subtle crimson screen splatter overlay alpha `[0.0..=1.0]`.
+    pub splatter_alpha: f32,
+    /// Number of currently active `IMAD` modifiers on the stack.
+    pub active_count: usize,
+}
+
+/// Generic runtime stack of active `IMAD` records driven by `ApplyImageSpaceModifier` (`0x1191`)
+/// and `RemoveImageSpaceModifier` (`0x1192`), plus lightweight screen splatter decay.
+#[derive(Clone, Debug, Default)]
+pub struct ImageSpaceModifierState {
+    /// Active `IMAD` FormID -> elapsed seconds since applied.
+    pub active: HashMap<u32, f32>,
+    /// Screen splatter intensity `[0.0..=1.0]` & remaining fade duration.
+    pub splatter_alpha: f32,
+    pub splatter_fade_rate: f32,
+}
+
+impl ImageSpaceModifierState {
+    pub fn apply(&mut self, imod_id: u32) {
+        if imod_id != 0 {
+            self.active.insert(imod_id, 0.0);
+        }
+    }
+
+    pub fn remove(&mut self, imod_id: u32) {
+        self.active.remove(&imod_id);
+    }
+
+    pub fn is_active(&self, imod_id: u32) -> bool {
+        self.active.contains_key(&imod_id)
+    }
+
+    pub fn active_ids(&self) -> Vec<u32> {
+        self.active.keys().copied().collect()
+    }
+
+    pub fn apply_splatter(&mut self, ev: ScreenSplatterEvent) {
+        match ev {
+            ScreenSplatterEvent::Trigger { count, duration } => {
+                let boost = ((count.max(1) as f32) * 0.22).clamp(0.18, 0.75);
+                self.splatter_alpha = (self.splatter_alpha + boost).clamp(0.0, 0.85);
+                self.splatter_fade_rate = self.splatter_alpha / duration.max(0.25);
+            }
+            ScreenSplatterEvent::Clear => {
+                self.splatter_alpha = 0.0;
+                self.splatter_fade_rate = 0.0;
+            }
+            ScreenSplatterEvent::Fade { duration } => {
+                self.splatter_fade_rate = self.splatter_alpha.max(0.1) / duration.max(0.1);
+            }
+        }
+    }
+
+    /// Advance elapsed timers for all active `IMAD` records; animatable modifiers expire cleanly
+    /// when `elapsed >= record.duration`, while static hold modifiers (e.g. `WhiteISFX`) remain
+    /// active until explicitly removed via `RemoveImageSpaceModifier`.
+    pub fn step(&mut self, dt: f32, esm: &EsmIndex) {
+        let dt = dt.max(0.0);
+        self.active.retain(|&id, elapsed| {
+            *elapsed += dt;
+            if let Some(rec) = esm.imads.get(&id) {
+                if rec.animatable {
+                    let dur = rec.duration.max(0.25);
+                    *elapsed < dur
+                } else {
+                    // Static IMAD (animatable == false): persists until `rimod`
+                    true
+                }
+            } else {
+                // Unknown IMAD fallback: auto-expire after 2.5s so screen never sticks
+                *elapsed < 2.5
+            }
+        });
+        if self.splatter_alpha > 0.0 {
+            let rate = if self.splatter_fade_rate > 0.0 {
+                self.splatter_fade_rate
+            } else {
+                0.5
+            };
+            self.splatter_alpha = (self.splatter_alpha - rate * dt).max(0.0);
+        }
+    }
+
+    /// Sample and composite all active `IMAD` curves into one zero-FBO render payload.
+    pub fn composite(&self, esm: &EsmIndex) -> ImadComposite {
+        let mut out = ImadComposite {
+            splatter_alpha: self.splatter_alpha,
+            active_count: self.active.len(),
+            ..Default::default()
+        };
+        for (&id, &elapsed) in &self.active {
+            let sample: ImadSample = if let Some(rec) = esm.imads.get(&id) {
+                rec.sample_at(elapsed)
+            } else {
+                ImadSample::default()
+            };
+            if sample.fade_rgba[3] > out.fade_rgba[3] {
+                out.fade_rgba = sample.fade_rgba;
+            }
+            if sample.tint_rgba[3] > out.tint_rgba[3] {
+                out.tint_rgba = sample.tint_rgba;
+            }
+            out.blur_strength = out.blur_strength.max(sample.blur_strength);
+            out.wobble_strength = out.wobble_strength.max(sample.wobble_strength);
+            out.vignette_strength = out.vignette_strength.max(sample.vignette_strength);
+        }
+        out
+    }
+}
 
 /// Authentic Fallout: New Vegas 4×4 Faction Reputation Title Matrix `(fame_tier, infamy_tier)`.
 /// Returns `(English title, Chinese title)`.
@@ -303,7 +421,11 @@ pub struct ActiveSceneLine {
     pub text: String,
     pub duration_secs: f32,
     pub elapsed_secs: f32,
-    pub result_scripts: Vec<CompiledScript>,
+    /// `INFO` Begin scripts executed when the line starts speaking.
+    pub begin_scripts: Vec<CompiledScript>,
+    /// `INFO` End scripts executed when the line finishes speaking (e.g. `VCG01Intro` stage advances!).
+    pub end_scripts: Vec<CompiledScript>,
+    pub is_say_once: bool,
     pub linked_topics: Vec<u32>,
     pub started: bool,
 }
@@ -330,6 +452,14 @@ pub struct DirectorTickOutput {
     pub speech_starts: Vec<SceneSpeechStartEvent>,
     pub reputation_banners: Vec<ReputationBannerEvent>,
     pub queued_messages: Vec<u32>,
+    pub chargen_hooks: Vec<CharGenHookRequest>,
+    pub play_binks: Vec<PlayBinkRequest>,
+    pub music_changes: Vec<String>,
+    pub recipe_menus: Vec<u32>,
+    pub force_greet_refs: Vec<u32>,
+    pub swap_textures: Vec<SwapTextureEvent>,
+    pub play_idles: Vec<(u32, String, Option<String>)>,
+    pub player_moved_to: Option<Vec3>,
     pub toasts: Vec<String>,
     pub sounds: Vec<String>,
     pub blocks_executed: usize,
@@ -342,6 +472,16 @@ impl DirectorTickOutput {
         self.speech_starts.extend(other.speech_starts);
         self.reputation_banners.extend(other.reputation_banners);
         self.queued_messages.extend(other.queued_messages);
+        self.chargen_hooks.extend(other.chargen_hooks);
+        self.play_binks.extend(other.play_binks);
+        self.music_changes.extend(other.music_changes);
+        self.recipe_menus.extend(other.recipe_menus);
+        self.force_greet_refs.extend(other.force_greet_refs);
+        self.swap_textures.extend(other.swap_textures);
+        self.play_idles.extend(other.play_idles);
+        if other.player_moved_to.is_some() {
+            self.player_moved_to = other.player_moved_to;
+        }
         self.toasts.extend(other.toasts);
         self.sounds.extend(other.sounds);
         self.blocks_executed += other.blocks_executed;
@@ -351,8 +491,9 @@ impl DirectorTickOutput {
 }
 
 /// Live event-driven `SCDA` Script Director managing active `QUST` `GameMode` scripts,
-/// `XPRM` `TriggerVolume` enter/inside/leave transitions, `OnActivate`/`OnDeath`/`OnHit`
-/// dispatch, `MESG`/`GetButtonPressed` queues, and multi-NPC `Say`/`SayTo` scenes.
+/// cell-object `GameMode` scripts, `XPRM` `TriggerVolume` enter/inside/leave transitions,
+/// `OnActivate`/`OnDeath`/`OnHit`/`MenuMode` dispatch, `MESG`/`GetButtonPressed` queues,
+/// `IMAD` screen modifiers, 7-flag `PlayerControlFlags`, and multi-NPC `Say`/`SayTo` scenes.
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
@@ -366,16 +507,28 @@ pub struct ScriptDirector {
     pub scene_queue: VecDeque<ActiveSceneLine>,
     /// Queued `ShowMessage` `MESG` FormIDs waiting for UI modal/toast presentation.
     pub pending_mesg_queue: VecDeque<u32>,
+    /// Queued character creation hooks (`GetPlayerName`, `ShowRaceMenu`, `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`).
+    pub pending_chargen_hooks: VecDeque<CharGenHookRequest>,
+    /// Queued `PlayBink` video requests.
+    pub pending_binks: VecDeque<PlayBinkRequest>,
+    /// Queued `ShowRecipeMenu` crafting list FormIDs.
+    pub pending_recipe_menus: VecDeque<u32>,
+    /// Queued ForceGreet actor FormIDs (`StartConversation Player` / `PACK_TYPE_DIALOGUE`).
+    pub pending_force_greets: VecDeque<u32>,
     /// Button index clicked on the most recent `MESG` modal (consumed by `GetButtonPressed`).
     pub last_button_pressed: Option<i32>,
-    /// Active `IMAD` image space modifier FormIDs with remaining fade durations.
-    pub active_imods: HashMap<u32, f32>,
-    /// Player controls disabled flag driven by `DisablePlayerControls`/`EnablePlayerControls`.
-    pub controls_disabled: bool,
-    /// Post-argument walkout steering for Joe Cobb inside Prospector Saloon.
-    saloon_cobb_exit_walk: bool,
+    /// Generic `IMAD` ImageSpace Modifier state (zero FBO cost on Mali-G31).
+    pub imad_state: ImageSpaceModifierState,
+    /// Authentic 7-flag player control locks driven by `DisablePlayerControls`/`EnablePlayerControls`.
+    pub player_controls: PlayerControlFlags,
+    /// Active BGM track requested by `PlayMusic`.
+    pub current_music_track: Option<String>,
+    /// Active `SwapTexture` overrides keyed by target `REFR` FormID (`(node_name, texture_path)`).
+    pub active_swap_textures: HashMap<u32, (String, String)>,
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
+    /// Internal recursion guard for script-triggered `Activate` calls.
+    activate_recursion_depth: u8,
     // Diagnostic telemetry
     pub total_ticks: u64,
     pub total_blocks_executed: u64,
@@ -389,6 +542,16 @@ impl ScriptDirector {
         Self::default()
     }
 
+    /// True if any player control flag is currently locked.
+    pub fn controls_disabled(&self) -> bool {
+        self.player_controls.any_disabled()
+    }
+
+    /// Sample the active `IMAD` ImageSpace Modifier stack for the current frame.
+    pub fn sample_imad(&self, esm: &EsmIndex) -> ImadComposite {
+        self.imad_state.composite(esm)
+    }
+
     /// Feed the clicked button index from a `MESG` modal back to `GetButtonPressed`.
     pub fn notify_mesg_button(&mut self, button_idx: i32) {
         self.last_button_pressed = Some(button_idx);
@@ -397,6 +560,238 @@ impl ScriptDirector {
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
     pub fn pop_pending_mesg(&mut self) -> Option<u32> {
         self.pending_mesg_queue.pop_front()
+    }
+
+    /// Pop the next character creation script hook (`GetPlayerName`, `ShowRaceMenu`, `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`).
+    pub fn pop_chargen_hook(&mut self) -> Option<CharGenHookRequest> {
+        self.pending_chargen_hooks.pop_front()
+    }
+
+    /// Pop the next `PlayBink` video request emitted by `SCDA`.
+    pub fn pop_bink_request(&mut self) -> Option<PlayBinkRequest> {
+        self.pending_binks.pop_front()
+    }
+
+    /// Pop the next `ShowRecipeMenu` crafting request emitted by `SCDA`.
+    pub fn pop_recipe_menu(&mut self) -> Option<u32> {
+        self.pending_recipe_menus.pop_front()
+    }
+
+    /// Pop the next ForceGreet actor FormID emitted by `StartConversation Player` or `PACK_TYPE_DIALOGUE`.
+    pub fn pop_force_greet(&mut self) -> Option<u32> {
+        self.pending_force_greets.pop_front()
+    }
+
+    /// Boot a fresh New Game strictly via real `FalloutNV.esm` quests:
+    /// 1. Starts every `Start Game Enabled` (`QUST::DATA & 0x01`) quest in `esm` (`VCG01`, `VCG01Test`,
+    ///    `VFreeformGoodsprings`, etc.).
+    /// 2. Starts `VCG00` and executes `VCG00` Stage 0 compiled `SCDA` bytecode (`imod WhiteISFX`,
+    ///    `player.moveto VCG01PlayerStartMarkerREF`, `playmusic`, `PlayBink`, `SetStage VCG00 90`)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_new_game(
+        &mut self,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+
+        // 1. Register every `Start Game Enabled` quest from `FalloutNV.esm` generically.
+        for qrec in esm.start_game_enabled_quests() {
+            if !rpg.quests.iter().any(|q| q.quest_id == qrec.form_id) {
+                let title = if !qrec.full_name.is_empty() {
+                    qrec.full_name.clone()
+                } else {
+                    qrec.edid.clone()
+                };
+                rpg.quests.push(crate::rpg::QuestProgress {
+                    quest_id: qrec.form_id,
+                    edid: qrec.edid.clone(),
+                    title,
+                    stage: 0,
+                    completed: false,
+                    objective: String::new(),
+                });
+            }
+        }
+
+        // 2. Start `VCG00` and execute Stage 0 real `SCDA` result scripts!
+        if let Some(vcg00) = esm.find_quest_by_edid("VCG00") {
+            let qid = vcg00.form_id;
+            if !rpg.quests.iter().any(|q| q.quest_id == qid) {
+                rpg.quests.push(crate::rpg::QuestProgress {
+                    quest_id: qid,
+                    edid: vcg00.edid.clone(),
+                    title: if !vcg00.full_name.is_empty() {
+                        vcg00.full_name.clone()
+                    } else {
+                        vcg00.edid.clone()
+                    },
+                    stage: 0,
+                    completed: false,
+                    objective: String::new(),
+                });
+            }
+            if let Some(st0) = vcg00.stages.iter().find(|s| s.index == 0) {
+                let scripts = st0.result_scripts.clone();
+                rpg.completed_stages.insert((qid, 0));
+                for rs in &scripts {
+                    let ctx = self.build_context(
+                        qid,
+                        qid,
+                        qid,
+                        player_pos.to_array(),
+                        player_pos,
+                        scene,
+                        runtimes,
+                        hour,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                        PLAYER_REF_ID,
+                        None,
+                    );
+                    let rep = ScriptVm::execute_compiled(rs, esm, rpg, &ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+                }
+            }
+        }
+
+        self.refresh_active_quests(esm, rpg);
+        out
+    }
+
+    /// Dispatch `Begin MenuMode <menu_id>` across active quest scripts (e.g. `MenuMode 1036`
+    /// for `ShowRaceMenu`, advancing `VCG01` Stage 36 -> Stage 40 cleanly via real bytecode!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_menu_mode(
+        &mut self,
+        menu_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        self.refresh_active_quests(esm, rpg);
+        let qids = self.active_quest_ids.clone();
+        for qid in qids {
+            let Some(sc) = esm
+                .quests
+                .get(&qid)
+                .and_then(|q| q.script_id)
+                .and_then(|sid| esm.scripts.get(&sid))
+            else {
+                continue;
+            };
+            let ctx = self.build_context(
+                qid,
+                qid,
+                qid,
+                player_pos.to_array(),
+                player_pos,
+                scene,
+                runtimes,
+                hour,
+                0.0,
+                Some(BLOCK_MENU_MODE),
+                Some(menu_id),
+                None,
+                PLAYER_REF_ID,
+                Some(menu_id),
+            );
+            let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
+        out
+    }
+
+    /// Apply a `ScriptExecReport` produced externally (e.g. by interactive `DialogueSession`
+    /// `INFO` Begin/End scripts) so `AddScriptPackage`, `evp`, `PlayIdle`, `Look`, `SwapTexture`,
+    /// `Activate`, `DisablePlayerControls`, `ShowTraitMenu`, `PlayMusic`, and `IMAD` take effect immediately!
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_external_report(
+        &mut self,
+        rep: ScriptExecReport,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        out
+    }
+
+    /// Process generic `RadiantTickEvents` emitted by `RadiantAiState::step`:
+    /// 1. Syncs NPC furniture occupancy (`IsCurrentFurnitureRef` slot `0xFF12`),
+    /// 2. Executes `PACK` `POBA`/`POEA` (`OnBegin`/`OnEnd`) compiled scripts via `ScriptVm`,
+    /// 3. Queues `PACK_TYPE_DIALOGUE` ForceGreet requests onto `pending_force_greets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_radiant_events(
+        &mut self,
+        events: &RadiantTickEvents,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        for &(actor_ref_id, furn_opt) in &events.furniture_updates {
+            if let Some(fid) = furn_opt {
+                rpg.script_locals.insert((actor_ref_id, 0xFF12), fid as f32);
+            } else {
+                rpg.script_locals.remove(&(actor_ref_id, 0xFF12));
+            }
+        }
+        for ps in &events.package_scripts {
+            let pos = scene
+                .actors
+                .iter()
+                .zip(runtimes.iter())
+                .find(|(a, _)| a.form_id == ps.actor_ref_id)
+                .map(|(_, rt)| rt.pos.to_array())
+                .unwrap_or(player_pos.to_array());
+            let ctx = self.build_context(
+                ps.actor_ref_id,
+                ps.actor_ref_id,
+                ps.actor_base_id,
+                pos,
+                player_pos,
+                scene,
+                runtimes,
+                hour,
+                0.0,
+                None,
+                None,
+                None,
+                PLAYER_REF_ID,
+                None,
+            );
+            let rep = ScriptVm::execute_compiled(&ps.script, esm, rpg, &ctx);
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
+        for fg in &events.force_greets {
+            if !self.pending_force_greets.contains(&fg.actor_form_id) {
+                self.pending_force_greets.push_back(fg.actor_form_id);
+            }
+            out.force_greet_refs.push(fg.actor_form_id);
+        }
+        out
     }
 
     /// True if the given actor reference is currently speaking a `Say`/`SayTo` scene line.
@@ -419,9 +814,9 @@ impl ScriptDirector {
             .map(|l| (l.speaker_name.as_str(), l.text.as_str()))
     }
 
-    /// Reset per-cell trigger/load state when entering a new cell, register active Goodsprings
-    /// quests, fire `Begin OnLoad` on scripted cell refs, and check entry triggers (such as
-    /// `GSJoeCobbTriggerRef` in `GSProspectorSaloonInterior`!).
+    /// Reset per-cell trigger/load state when entering a new cell, fire `Begin OnLoad` on scripted
+    /// cell refs, and run an immediate generic `XPRM` `TriggerVolume` containment check (so entry
+    /// triggers like `GSJoeCobbTriggerRef` in Prospector Saloon fire naturally with zero special-casing!).
     #[allow(clippy::too_many_arguments)]
     pub fn on_enter_cell(
         &mut self,
@@ -437,7 +832,6 @@ impl ScriptDirector {
         self.fired_onload.clear();
         self.current_scene_line = None;
         self.scene_queue.clear();
-        self.saloon_cobb_exit_walk = false;
 
         self.refresh_active_quests(esm, rpg);
 
@@ -480,54 +874,15 @@ impl ScriptDirector {
                     None,
                     None,
                     PLAYER_REF_ID,
+                    None,
                 );
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, &mut out);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
             }
         }
 
-        // 2. Authentic Prospector Saloon entrance hook:
-        //    Entering `GSProspectorSaloonInterior` while Joe Cobb & Trudy are alive and the
-        //    argument hasn't played yet triggers `GSJoeCobbTriggerRef`'s real `SCDA` script
-        //    (`GSJoeCobbTriggerScript::Begin OnTriggerEnter player`), firing Joe Cobb vs. Trudy!
-        if scene.name.eq_ignore_ascii_case("GSProspectorSaloonInterior")
-            && !rpg.saloon_argument_seen
-            && !rpg.joe_cobb_killed
-            && !rpg.gunfight_started
-            && !rpg.evil_raid_started
-            && !rpg.disabled_refs.contains(&REF_JOE_COBB_TRIGGER)
-        {
-            if let Some(tv) = scene
-                .triggers
-                .iter()
-                .find(|t| t.form_id == REF_JOE_COBB_TRIGGER || t.edid.eq_ignore_ascii_case("GSJoeCobbTriggerRef"))
-                .cloned()
-            {
-                let has_cobb = scene.actors.iter().any(|a| a.form_id == REF_JOE_COBB_SALOON);
-                let has_trudy = scene.actors.iter().any(|a| a.form_id == REF_TRUDY_SALOON);
-                if has_cobb && has_trudy {
-                    self.trigger_inside
-                        .entry(tv.form_id)
-                        .or_default()
-                        .insert(PLAYER_REF_ID);
-                    self.dispatch_trigger_block(
-                        &tv,
-                        BLOCK_ON_TRIGGER_ENTER,
-                        PLAYER_REF_ID,
-                        None,
-                        scene,
-                        esm,
-                        rpg,
-                        radiant,
-                        runtimes,
-                        player_pos,
-                        hour,
-                        0.0,
-                        &mut out,
-                    );
-                }
-            }
-        }
+        // 2. Generic immediate `XPRM` Trigger Volume containment check at spawn position.
+        self.step_trigger_volumes(0.0, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
 
         // 3. Immediately start any queued scene speech line so entry scenes begin seamlessly.
         self.step_scene_dialogue(0.0, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
@@ -536,9 +891,10 @@ impl ScriptDirector {
     }
 
     /// Advance the live Script Director by `dt` seconds:
+    /// - Advances `IMAD` image space modifier curves & screen splatter decay
     /// - Evaluates exact 3D `TriggerVolume` enter/inside/leave transitions every frame
-    /// - Ticks active `QUST` `Begin GameMode` scripts at `4 Hz` (`0.25s`) with accurate `GetSecondsPassed`
-    /// - Advances multi-NPC `Say` / `SayTo` scenes with smooth speaker/target facing & `TCLT` chaining
+    /// - Ticks active `QUST` AND cell-object `Begin GameMode` scripts at `4 Hz` (`0.25s`)
+    /// - Advances multi-NPC `Say` / `SayTo` scenes with smooth speaker/target facing, Begin/End scripts & `TCLT` chaining
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -554,11 +910,8 @@ impl ScriptDirector {
         let dt = dt.clamp(0.0, 0.25);
         let mut out = DirectorTickOutput::default();
 
-        // Decay active IMOD timers
-        self.active_imods.retain(|_, rem| {
-            *rem -= dt;
-            *rem > 0.0
-        });
+        // 0. Step `IMAD` curves & splatter decay (zero FBO overhead!)
+        self.imad_state.step(dt, esm);
 
         // 1. Live `XPRM` Trigger Volume containment detector (Player + active scene actors)
         self.step_trigger_volumes(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
@@ -572,7 +925,7 @@ impl ScriptDirector {
             self.total_ticks += 1;
             self.refresh_active_quests(esm, rpg);
 
-            // Tick active `QUST::SCRI` `GameMode` scripts
+            // 2a. Tick active `QUST::SCRI` `Begin GameMode` scripts
             let qids = self.active_quest_ids.clone();
             for qid in qids {
                 let Some(qrec) = esm.quests.get(&qid) else {
@@ -598,50 +951,65 @@ impl ScriptDirector {
                     None,
                     None,
                     PLAYER_REF_ID,
+                    None,
                 );
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, &mut out);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
             }
-        }
 
-        // 3. Advance active multi-NPC `Say` / `SayTo` scene lines + facing + `SayToDone`
-        self.step_scene_dialogue(dt, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
-
-        // 4. Post-argument Joe Cobb exit walk inside Prospector Saloon
-        if self.saloon_cobb_exit_walk && scene.name.eq_ignore_ascii_case("GSProspectorSaloonInterior")
-        {
-            if let Some(cobb_idx) = scene
-                .actors
-                .iter()
-                .position(|a| a.form_id == REF_JOE_COBB_SALOON)
-            {
-                if let Some(door) = scene.doors.first() {
-                    let rt = &mut runtimes[cobb_idx];
-                    if rt.is_alive_active() {
-                        let to_door = Vec3::new(
-                            door.pos.x - rt.pos.x,
-                            door.pos.y - rt.pos.y,
-                            0.0,
-                        );
-                        let dist = to_door.length();
-                        if dist > 48.0 {
-                            let desired_yaw = actor_facing_yaw_rad(to_door.x, to_door.y, false);
-                            rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * 6.0);
-                            let step = (88.0 * dt).min(dist - 40.0);
-                            let nx = to_door.x / dist;
-                            let ny = to_door.y / dist;
-                            rt.pos.x += nx * step;
-                            rt.pos.y += ny * step;
-                            rt.state = ActorAiState::Walk;
-                            rt.update_aabb_public(&scene.actors[cobb_idx]);
-                        } else {
-                            rt.state = ActorAiState::Idle;
-                            self.saloon_cobb_exit_walk = false;
-                        }
+            // 2b. Tick `Begin GameMode` on scripted cell triggers, activators, and living actors!
+            //     (Drives `VCG01DocMitchellCouchTriggerSCRIPT`, `VCG01DocMitchellChairTriggerSCRIPT`,
+            //      `VCG01CasualHardcoreMessageSCRIPT`, `GSDocMitchellScript`, etc. natively!)
+            let mut ref_scripts: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
+            for tv in &scene.triggers {
+                if !rpg.disabled_refs.contains(&tv.form_id) && tv.script_id != 0 {
+                    ref_scripts.push((tv.form_id, tv.base_id, tv.script_id, tv.pos.to_array()));
+                }
+            }
+            for act in &scene.activators {
+                if !rpg.disabled_refs.contains(&act.form_id) {
+                    if let Some(sid) = esm.resolve_object_script(act.base_id) {
+                        ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
                     }
                 }
             }
+            for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
+                if !rpg.disabled_refs.contains(&a.form_id) && rt.is_alive_active() {
+                    if let Some(sid) = esm.resolve_object_script(a.base_id) {
+                        ref_scripts.push((a.form_id, a.base_id, sid, rt.pos.to_array()));
+                    }
+                }
+            }
+            for (ref_id, base_id, script_id, pos) in ref_scripts {
+                if rpg.disabled_refs.contains(&ref_id) {
+                    continue;
+                }
+                let Some(sc) = esm.scripts.get(&script_id) else {
+                    continue;
+                };
+                let ctx = self.build_context(
+                    ref_id,
+                    ref_id,
+                    base_id,
+                    pos,
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    seconds_passed,
+                    Some(BLOCK_GAME_MODE),
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+            }
         }
+
+        // 3. Advance active multi-NPC `Say` / `SayTo` scene lines + facing + Begin/End scripts + `SayToDone`
+        self.step_scene_dialogue(dt, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
 
         out
     }
@@ -685,9 +1053,10 @@ impl ScriptDirector {
             Some(activator_id),
             None,
             activator_id,
+            None,
         );
         let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, &mut out);
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
     }
 
@@ -730,9 +1099,10 @@ impl ScriptDirector {
             Some(killer_id),
             None,
             killer_id,
+            None,
         );
         let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, &mut out);
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
     }
 
@@ -776,9 +1146,10 @@ impl ScriptDirector {
             Some(attacker_id),
             None,
             attacker_id,
+            None,
         );
         let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx_hit);
-        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, &mut out);
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
 
         if let Some(wid) = weapon_id {
             let ctx_with = self.build_context(
@@ -795,16 +1166,23 @@ impl ScriptDirector {
                 Some(wid),
                 None,
                 attacker_id,
+                None,
             );
             let rep2 = ScriptVm::execute_script_record(sc, esm, rpg, ctx_with);
-            self.apply_report(rep2, scene, esm, rpg, radiant, runtimes, &mut out);
+            self.apply_report(rep2, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         }
         out
     }
 
     /// Manually enqueue a `Say` / `SayTo` / `StartConversation` request onto the live scene queue.
-    pub fn enqueue_say_request(&mut self, req: SayRequest, scene: &Scene, esm: &EsmIndex) -> bool {
-        if let Some(line) = resolve_scene_line(&req, scene, esm) {
+    pub fn enqueue_say_request(
+        &mut self,
+        req: SayRequest,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+    ) -> bool {
+        if let Some(line) = resolve_scene_line(&req, scene, esm, rpg) {
             self.scene_queue.push_back(line);
             true
         } else {
@@ -833,11 +1211,22 @@ impl ScriptDirector {
         }
 
         let mut finished_line: Option<ActiveSceneLine> = None;
+        let mut begin_exec: Option<(u32, u32, Vec<CompiledScript>)> = None;
 
         if let Some(line) = self.current_scene_line.as_mut() {
             if !line.started {
                 line.started = true;
                 self.total_scenes_played += 1;
+                if line.is_say_once {
+                    rpg.said_infos.insert(line.info_form_id);
+                }
+                if !line.begin_scripts.is_empty() {
+                    begin_exec = Some((
+                        line.speaker_ref_id,
+                        line.speaker_base_id,
+                        line.begin_scripts.clone(),
+                    ));
+                }
                 out.speech_starts.push(SceneSpeechStartEvent {
                     speaker_ref_id: line.speaker_ref_id,
                     speaker_name: line.speaker_name.clone(),
@@ -905,12 +1294,39 @@ impl ScriptDirector {
             }
         }
 
+        // Execute `INFO` Begin scripts immediately when line starts speaking.
+        if let Some((spk_ref, spk_base, scripts)) = begin_exec {
+            let self_pos = self
+                .find_ref_pos(spk_ref, scene, runtimes)
+                .unwrap_or(player_pos);
+            for rs in &scripts {
+                let ctx = self.build_context(
+                    spk_ref,
+                    spk_ref,
+                    spk_base,
+                    self_pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_compiled(rs, esm, rpg, &ctx);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+            }
+        }
+
         if let Some(done) = finished_line {
-            // 1. Run `INFO` result scripts for the finished scene line
+            // 1. Run `INFO` End scripts for the finished scene line (drives `VCG01Intro` & all `SayTo` chains!)
             let self_pos = self
                 .find_ref_pos(done.speaker_ref_id, scene, runtimes)
                 .unwrap_or(player_pos);
-            for rs in &done.result_scripts {
+            for rs in &done.end_scripts {
                 let ctx = self.build_context(
                     done.speaker_ref_id,
                     done.speaker_ref_id,
@@ -925,9 +1341,10 @@ impl ScriptDirector {
                     None,
                     None,
                     PLAYER_REF_ID,
+                    None,
                 );
                 let rep = ScriptVm::execute_compiled(rs, esm, rpg, &ctx);
-                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, out);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
             }
 
             // 2. Fire `Begin SayToDone <topic_id>` on the speaker's script if attached
@@ -947,9 +1364,10 @@ impl ScriptDirector {
                         Some(done.topic_id),
                         None,
                         done.target_ref_id.unwrap_or(PLAYER_REF_ID),
+                        None,
                     );
                     let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, out);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
                 }
             }
 
@@ -964,14 +1382,7 @@ impl ScriptDirector {
                     target_ref_id: next_target,
                     topic_id: next_topic,
                 };
-                self.enqueue_say_request(req, scene, esm);
-            }
-
-            // 4. Mark Prospector Saloon argument complete once Trudy replies (`GSTrudyToJoe`)
-            //    and start Joe Cobb's storm-off walk toward the front door!
-            if done.topic_id == DIAL_TRUDY_TO_JOE {
-                rpg.saloon_argument_seen = true;
-                self.saloon_cobb_exit_walk = true;
+                self.enqueue_say_request(req, scene, esm, rpg);
             }
 
             // Immediately start the next queued line on the same tick for zero-gap cadence
@@ -1122,13 +1533,14 @@ impl ScriptDirector {
             Some(actor_id),
             actor_base_id,
             actor_id,
+            None,
         );
         let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
         if rep.blocks_entered > 0 {
             self.total_triggers_fired += 1;
             out.triggers_fired += 1;
         }
-        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, out);
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
     }
 
     fn refresh_active_quests(&mut self, esm: &EsmIndex, rpg: &RpgState) {
@@ -1138,12 +1550,13 @@ impl ScriptDirector {
                 self.active_quest_ids.push(q.quest_id);
             }
         }
-        // Always include core Goodsprings ambient quests if present in ESM
-        for edid in ["VFreeformGoodsprings", "VMS16", "VMS16b"] {
-            if let Some(q) = esm.find_quest_by_edid(edid) {
-                if !self.active_quest_ids.contains(&q.form_id) {
-                    self.active_quest_ids.push(q.form_id);
-                }
+        // Include any Start Game Enabled quests with scripts if not yet completed in `rpg.quests`.
+        for qrec in esm.start_game_enabled_quests() {
+            if qrec.script_id.is_some()
+                && !self.active_quest_ids.contains(&qrec.form_id)
+                && !rpg.quests.iter().any(|q| q.quest_id == qrec.form_id && q.completed)
+            {
+                self.active_quest_ids.push(qrec.form_id);
             }
         }
     }
@@ -1157,6 +1570,9 @@ impl ScriptDirector {
         }
         if let Some(a) = scene.activators.iter().find(|a| a.form_id == ref_id) {
             return Some(a.pos);
+        }
+        if let Some(f) = scene.furniture.iter().find(|f| f.form_id == ref_id) {
+            return Some(f.pos);
         }
         if let Some(d) = scene.doors.iter().find(|d| d.form_id == ref_id) {
             return Some(d.pos);
@@ -1180,6 +1596,7 @@ impl ScriptDirector {
         event_param_id: Option<u32>,
         event_param_base_id: Option<u32>,
         action_ref_id: u32,
+        active_menu_mode: Option<u32>,
     ) -> ScriptContext {
         let mut talking_refs = Vec::new();
         if let Some(l) = &self.current_scene_line {
@@ -1195,7 +1612,7 @@ impl ScriptDirector {
                 alerted_refs.push(a.form_id);
             }
         }
-        let active_imods: Vec<u32> = self.active_imods.keys().copied().collect();
+        let active_imods = self.imad_state.active_ids();
         ScriptContext {
             owner_id,
             self_ref_id,
@@ -1216,7 +1633,10 @@ impl ScriptDirector {
             combat_refs,
             alerted_refs,
             active_imods,
-            controls_disabled: self.controls_disabled,
+            player_controls: self.player_controls,
+            is_interior: scene.is_interior,
+            player_sneaking: false,
+            active_menu_mode,
             rng_seed: (self.total_ticks as u32).wrapping_mul(0x9E37_79B9) ^ owner_id,
             stage_recursion_depth: 0,
         }
@@ -1228,9 +1648,11 @@ impl ScriptDirector {
         rep: ScriptExecReport,
         scene: &Scene,
         esm: &EsmIndex,
-        _rpg: &mut RpgState,
+        rpg: &mut RpgState,
         radiant: &mut RadiantAiState,
         runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
         out: &mut DirectorTickOutput,
     ) {
         if rep.blocks_entered > 0 {
@@ -1244,24 +1666,82 @@ impl ScriptDirector {
         if rep.consumed_button_press {
             self.last_button_pressed = None;
         }
-        if let Some(dis) = rep.controls_disabled {
-            self.controls_disabled = dis;
+        for patch in rep.control_patches {
+            if patch.disable {
+                self.player_controls.apply_disable(&patch.flags);
+            } else {
+                self.player_controls.apply_enable(&patch.flags);
+            }
         }
         for (imod_id, apply) in rep.imod_events {
             if apply {
-                self.active_imods.insert(imod_id, 2.5);
+                self.imad_state.apply(imod_id);
             } else {
-                self.active_imods.remove(&imod_id);
+                self.imad_state.remove(imod_id);
             }
+        }
+        for sp in rep.splatter_events {
+            self.imad_state.apply_splatter(sp);
         }
         for mid in rep.queued_messages {
             self.pending_mesg_queue.push_back(mid);
             out.queued_messages.push(mid);
         }
+        for hook in rep.chargen_hooks {
+            self.pending_chargen_hooks.push_back(hook);
+            out.chargen_hooks.push(hook);
+        }
+        for bink in rep.play_binks {
+            self.pending_binks.push_back(bink.clone());
+            out.play_binks.push(bink);
+        }
+        for (_mid, fname) in rep.music_requests {
+            self.current_music_track = if fname.is_empty() { None } else { Some(fname.clone()) };
+            out.music_changes.push(fname);
+        }
+        for flst in rep.open_recipe_menus {
+            self.pending_recipe_menus.push_back(flst);
+            out.recipe_menus.push(flst);
+        }
+        for fg_ref in rep.force_greet_refs {
+            self.pending_force_greets.push_back(fg_ref);
+            out.force_greet_refs.push(fg_ref);
+        }
+        for sw in rep.swap_textures {
+            self.active_swap_textures
+                .insert(sw.target_ref_id, (sw.node_name.clone(), sw.texture_path.clone()));
+            out.swap_textures.push(sw);
+        }
+        for tid in rep.added_topics {
+            rpg.known_topics.insert(tid);
+        }
         for (actor_ref, pkg_opt) in rep.script_packages {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 radiant.set_override_package(idx, pkg_opt);
             }
+        }
+        for actor_ref in rep.evaluate_package_refs {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                radiant.evaluate_package_now(idx);
+            }
+        }
+        for cmd in rep.look_commands {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == cmd.actor_ref_id) {
+                radiant.set_look_target(idx, cmd.target_ref_id);
+            }
+        }
+        for (actor_ref, idle_edid) in rep.play_idles {
+            let kf_path = esm
+                .find_idle_by_edid(&idle_edid)
+                .and_then(|rec| rec.kf_path.clone());
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                runtimes[idx].active_idle_edid = Some(idle_edid.clone());
+                let low = idle_edid.to_ascii_lowercase();
+                if low.contains("sit") || low.contains("chair") {
+                    runtimes[idx].state = ActorAiState::Sit;
+                }
+            }
+            out.play_idles.push((actor_ref, idle_edid, kf_path));
         }
         for actor_ref in rep.disabled_refs {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
@@ -1280,8 +1760,10 @@ impl ScriptDirector {
             }
         }
         for (actor_ref, dest_ref) in rep.moved_refs {
-            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                if let Some(dest_pos) = self.find_ref_pos(dest_ref, scene, runtimes) {
+            if let Some(dest_pos) = self.find_ref_pos(dest_ref, scene, runtimes) {
+                if actor_ref == PLAYER_REF_ID {
+                    out.player_moved_to = Some(dest_pos);
+                } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                     runtimes[idx].pos = dest_pos;
                     runtimes[idx].update_aabb_public(&scene.actors[idx]);
                 }
@@ -1310,7 +1792,7 @@ impl ScriptDirector {
             }
         }
         for req in rep.say_requests {
-            self.enqueue_say_request(req, scene, esm);
+            self.enqueue_say_request(req, scene, esm, rpg);
         }
         for delta in rep.reputation_changes {
             let banner = build_reputation_banner(esm, &delta);
@@ -1318,43 +1800,140 @@ impl ScriptDirector {
         }
         out.sounds.extend(rep.sounds);
         out.toasts.extend(rep.messages);
+
+        // Dispatch script-triggered `Activate` calls (e.g. `VCG01CasualHardcoreMessageREF.Activate player 1`)
+        if self.activate_recursion_depth < 3 {
+            self.activate_recursion_depth += 1;
+            for (target_ref, activator_ref) in rep.activate_requests {
+                let base_id = scene
+                    .activators
+                    .iter()
+                    .find(|a| a.form_id == target_ref)
+                    .map(|a| a.base_id)
+                    .or_else(|| {
+                        scene
+                            .triggers
+                            .iter()
+                            .find(|t| t.form_id == target_ref)
+                            .map(|t| t.base_id)
+                    })
+                    .or_else(|| {
+                        scene
+                            .actors
+                            .iter()
+                            .find(|a| a.form_id == target_ref)
+                            .map(|a| a.base_id)
+                    })
+                    .unwrap_or(0);
+                if base_id != 0 {
+                    let sub = self.on_activate(
+                        target_ref,
+                        base_id,
+                        activator_ref,
+                        scene,
+                        esm,
+                        rpg,
+                        radiant,
+                        runtimes,
+                        player_pos,
+                        hour,
+                    );
+                    out.merge(sub);
+                }
+            }
+            self.activate_recursion_depth -= 1;
+        }
     }
 }
 
-/// Resolve a `Say` / `SayTo` / `StartConversation` request against real `EsmIndex::dialogue()`.
-fn resolve_scene_line(req: &SayRequest, scene: &Scene, esm: &EsmIndex) -> Option<ActiveSceneLine> {
+/// Resolve a `Say` / `SayTo` / `StartConversation` request against real `EsmIndex::dialogue()`,
+/// honoring authentic Bethesda `SayOnce` (`rpg.said_infos`) and full `CTDA` conditions!
+fn resolve_scene_line(
+    req: &SayRequest,
+    scene: &Scene,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+) -> Option<ActiveSceneLine> {
     let dlg = esm.dialogue();
     let topic_infos = dlg.topic_infos.get(&req.topic_id)?;
     if topic_infos.is_empty() {
         return None;
     }
 
-    let (speaker_base_id, speaker_name, is_creature) = scene
+    let (speaker_base_id, speaker_race_id, speaker_name, is_creature) = scene
         .actors
         .iter()
         .find(|a| a.form_id == req.speaker_ref_id)
-        .map(|a| (a.base_id, a.name.clone(), a.is_creature))
+        .map(|a| (a.base_id, a.race_id, a.name.clone(), a.is_creature))
         .unwrap_or_else(|| {
             if let Some(n) = esm.npcs.get(&req.speaker_ref_id) {
-                (n.form_id, n.full_name.clone(), false)
+                (n.form_id, n.race_id, n.full_name.clone(), false)
             } else {
-                (req.speaker_ref_id, format!("NPC 0x{:08x}", req.speaker_ref_id), false)
+                (
+                    req.speaker_ref_id,
+                    None,
+                    format!("NPC 0x{:08x}", req.speaker_ref_id),
+                    false,
+                )
             }
         });
 
-    // Prefer an INFO matching speaker's base_id, falling back to first non-empty INFO in topic.
+    let mut cond_ctx = rpg.build_condition_context_for_actor(
+        esm,
+        speaker_base_id,
+        speaker_race_id,
+        is_creature,
+        scene.cell_form_id,
+    );
+    cond_ctx.speaker_ref_id = req.speaker_ref_id;
+    if let Some(tid) = req.target_ref_id {
+        cond_ctx.target_ref_id = tid;
+        if tid == PLAYER_REF_ID {
+            cond_ctx.target_base_id = 0x0000_0007;
+        } else if let Some(ta) = scene.actors.iter().find(|a| a.form_id == tid) {
+            cond_ctx.target_base_id = ta.base_id;
+        } else {
+            cond_ctx.target_base_id = tid;
+        }
+    }
+
+    // Authentic Bethesda `Say`/`SayTo` resolution: iterate `topic_infos` in ESM order,
+    // skipping `SayOnce` lines already spoken, verifying speaker match & `CTDA` conditions.
     let info = topic_infos
         .iter()
         .map(|&idx| &dlg.infos[idx])
-        .find(|i| i.speaker_id == Some(speaker_base_id) && !i.responses.is_empty())
+        .find(|i| {
+            if i.responses.is_empty() {
+                return false;
+            }
+            if i.is_say_once() && rpg.said_infos.contains(&i.form_id) {
+                return false;
+            }
+            if let Some(spk) = i.speaker_id {
+                if spk != speaker_base_id {
+                    return false;
+                }
+            }
+            eval_conditions(&i.conditions, &cond_ctx, true)
+        })
         .or_else(|| {
             topic_infos
                 .iter()
                 .map(|&idx| &dlg.infos[idx])
-                .find(|i| !i.responses.is_empty())
+                .find(|i| {
+                    !i.responses.is_empty()
+                        && (!i.is_say_once() || !rpg.said_infos.contains(&i.form_id))
+                        && i.speaker_id.map(|s| s == speaker_base_id).unwrap_or(true)
+                })
         })?;
 
-    let text = info.responses.join(" ");
+    let text = info
+        .responses
+        .iter()
+        .map(|r| openbryo_formats::esm::strip_dialogue_stage_tags(r))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let response_num = info.response_numbers.first().copied().unwrap_or(1);
     let quest_edid = esm
         .quests
@@ -1364,7 +1943,8 @@ fn resolve_scene_line(req: &SayRequest, scene: &Scene, esm: &EsmIndex) -> Option
     let voice_type = esm
         .resolve_actor_voice_type(speaker_base_id, is_creature)
         .map(|s| s.to_string());
-    let duration_secs = ((text.len() as f32) * 0.055).clamp(2.5, 5.2);
+    let char_count = text.chars().count();
+    let duration_secs = ((char_count as f32) * 0.055).clamp(1.8, 4.8);
 
     Some(ActiveSceneLine {
         kind: req.kind.clone(),
@@ -1380,7 +1960,9 @@ fn resolve_scene_line(req: &SayRequest, scene: &Scene, esm: &EsmIndex) -> Option
         text,
         duration_secs,
         elapsed_secs: 0.0,
-        result_scripts: info.result_scripts.clone(),
+        begin_scripts: info.result_scripts.clone(),
+        end_scripts: info.end_scripts.clone(),
+        is_say_once: info.is_say_once(),
         linked_topics: info.linked_topics.clone(),
         started: false,
     })
@@ -1515,6 +2097,11 @@ mod tests {
 
     #[test]
     fn script_director_trigger_enter_chains_saloon_startconversation_and_facing() {
+        const REF_JOE_COBB_SALOON: u32 = 0x0010_4C68;
+        const REF_TRUDY_SALOON: u32 = 0x0010_4C6D;
+        const REF_JOE_COBB_TRIGGER: u32 = 0x0010_521E;
+        const DIAL_JOE_COBB_INTRO: u32 = 0x0010_4DE7;
+        const DIAL_TRUDY_TO_JOE: u32 = 0x0010_5216;
         let mut dlg = DialogueDatabase::default();
         dlg.topics.insert(
             DIAL_JOE_COBB_INTRO,
@@ -1540,25 +2127,35 @@ mod tests {
             form_id: 0x0010_5219,
             dial_id: DIAL_JOE_COBB_INTRO,
             quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
             prompt_override: None,
             responses: vec!["Look Trudy, hand over Ringo and nobody gets hurt.".into()],
             response_numbers: vec![1],
             conditions: Vec::new(),
             linked_topics: vec![DIAL_TRUDY_TO_JOE],
+            follow_up_infos: Vec::new(),
+            add_topics: Vec::new(),
             speaker_id: Some(0x0010_4C67),
             result_scripts: Vec::new(),
+            end_scripts: Vec::new(),
         });
         dlg.infos.push(DialogueInfo {
             form_id: 0x0010_5218,
             dial_id: DIAL_TRUDY_TO_JOE,
             quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
             prompt_override: None,
             responses: vec!["Get out of my saloon, Joe Cobb!".into()],
             response_numbers: vec![1],
             conditions: Vec::new(),
             linked_topics: Vec::new(),
+            follow_up_infos: Vec::new(),
+            add_topics: Vec::new(),
             speaker_id: Some(0x0010_4C6C),
             result_scripts: Vec::new(),
+            end_scripts: Vec::new(),
         });
         dlg.topic_infos.insert(DIAL_JOE_COBB_INTRO, vec![0]);
         dlg.topic_infos.insert(DIAL_TRUDY_TO_JOE, vec![1]);
@@ -1717,7 +2314,6 @@ mod tests {
             }
         }
         assert!(trudy_spoke, "Trudy must automatically reply to Joe Cobb via TCLT");
-        assert!(rpg.saloon_argument_seen, "saloon argument completion flag must set");
     }
 
     #[test]
@@ -1895,5 +2491,172 @@ mod tests {
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 3)), Some(&3.0));
         let _ = dir.on_death(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 4)), Some(&4.0));
+    }
+
+    #[test]
+    fn imad_state_animatable_and_static_compositing_plus_start_new_game_vcg00() {
+        use openbryo_formats::esm::{
+            ImadColorKey, ImadFloatKey, ImadRecord, QuestRecord, QuestStage,
+        };
+
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.imads.insert(
+            0x0020_0001,
+            ImadRecord {
+                form_id: 0x0020_0001,
+                edid: "FadeInFromBlack2sISFX".into(),
+                animatable: true,
+                duration: 2.0,
+                fade_keys: vec![
+                    ImadColorKey { time: 0.0, rgba: [0.0, 0.0, 0.0, 1.0] },
+                    ImadColorKey { time: 1.0, rgba: [0.0, 0.0, 0.0, 0.0] },
+                ],
+                tint_keys: vec![
+                    ImadColorKey { time: 0.0, rgba: [0.8, 0.6, 0.3, 0.4] },
+                    ImadColorKey { time: 1.0, rgba: [0.8, 0.6, 0.3, 0.0] },
+                ],
+                blur_keys: vec![
+                    ImadFloatKey { time: 0.0, value: 4.0 },
+                    ImadFloatKey { time: 1.0, value: 0.0 },
+                ],
+                wobble_keys: Vec::new(),
+                radial_keys: vec![
+                    ImadFloatKey { time: 0.0, value: 0.4 },
+                    ImadFloatKey { time: 1.0, value: 0.0 },
+                ],
+                is_blackout: false,
+            },
+        );
+        esm.quests.insert(
+            0x0020_0010,
+            QuestRecord {
+                form_id: 0x0020_0010,
+                edid: "VCG01".into(),
+                full_name: "Opening Quest".into(),
+                flags: 0x01, // Start Game Enabled
+                priority: 80,
+                script_id: None,
+                stages: Vec::new(),
+                objectives: Vec::new(),
+            },
+        );
+        // VCG00 Stage 0 applies FadeInFromBlack2sISFX (`0x1191 ref[1]`)!
+        let mut stage0_scda = Vec::new();
+        stage0_scda.extend_from_slice(&crate::script::FN_APPLY_IMAGESPACE_MODIFIER.to_le_bytes());
+        stage0_scda.extend_from_slice(&5u16.to_le_bytes());
+        stage0_scda.extend_from_slice(&1u16.to_le_bytes());
+        stage0_scda.push(b'r');
+        stage0_scda.extend_from_slice(&1u16.to_le_bytes());
+        esm.quests.insert(
+            0x0020_0009,
+            QuestRecord {
+                form_id: 0x0020_0009,
+                edid: "VCG00".into(),
+                full_name: String::new(),
+                flags: 0,
+                priority: 90,
+                script_id: None,
+                stages: vec![QuestStage {
+                    index: 0,
+                    log_entry: String::new(),
+                    result_scripts: vec![openbryo_formats::esm::CompiledScript {
+                        bytecode: stage0_scda,
+                        refs: vec![0x0020_0001],
+                    }],
+                }],
+                objectives: Vec::new(),
+            },
+        );
+
+        let scene = Scene {
+            name: "Clinic".into(),
+            display_name: "Clinic".into(),
+            cell_form_id: Some(1),
+            cell_owner_id: None,
+            is_interior: true,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.5; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+
+        let mut rpg = RpgState::new_game(&esm);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut runtimes = Vec::new();
+        let mut dir = ScriptDirector::new();
+
+        let _ = dir.start_new_game(&scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 9.0);
+        // Start-game-enabled VCG01 registered automatically, and VCG00 Stage 0 applied IMAD!
+        assert!(rpg.quests.iter().any(|q| q.quest_id == 0x0020_0010));
+        assert_eq!(dir.imad_state.active_ids(), vec![0x0020_0001]);
+
+        let c0 = dir.sample_imad(&esm);
+        assert!((c0.fade_rgba[3] - 1.0).abs() < 1e-3);
+        assert!(c0.blur_strength > 0.7);
+
+        // Step 1.0s (halfway): fade should interpolate cleanly to ~0.5
+        dir.imad_state.step(1.0, &esm);
+        let c1 = dir.sample_imad(&esm);
+        assert!((c1.fade_rgba[3] - 0.5).abs() < 0.05);
+
+        // Step past 2.0s duration: animatable IMAD expires cleanly!
+        dir.imad_state.step(1.25, &esm);
+        assert!(dir.imad_state.active_ids().is_empty());
     }
 }

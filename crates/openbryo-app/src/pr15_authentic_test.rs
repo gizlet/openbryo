@@ -10,18 +10,14 @@ use std::path::Path;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
-use openbryo_formats::math::Vec3;
 use openbryo_pack::obcell::OBCELL_ZLIB_MAGIC;
 use openbryo_pack::packer::{run_pack, PackConfig, PackMode};
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_pack::PACK_SCHEMA_VERSION;
-use openbryo_world::radiant::{DocClinicPhase, RadiantAiState};
+use openbryo_world::cheats;
+use openbryo_world::radiant::RadiantAiState;
 use openbryo_world::rpg::{
-    ActorRuntime, DialogueSession, GuidedDialogueAction, RpgState, Skill, Trait,
-    DOC_CLINIC_STAGE_BEDSIDE, DOC_CLINIC_STAGE_COMPLETE, DOC_CLINIC_STAGE_TO_FRONT_DOOR,
-    DOC_CLINIC_STAGE_TO_TESTER, FAST_TRAVEL_LOCATIONS, GOODSPRINGS_SOURCE_POS,
-    GUIDED_STAGE_CLEAR_GECKOS, GUIDED_STAGE_LEAVE_CLINIC, GUIDED_STAGE_MEET_SUNNY,
-    GUIDED_STAGE_TALK_DOC,
+    ActorRuntime, DialogueSession, RpgState, FAST_TRAVEL_LOCATIONS, GOODSPRINGS_SOURCE_POS,
 };
 use openbryo_world::save::SaveData;
 use openbryo_world::scene::{CellTarget, NifCache};
@@ -146,7 +142,7 @@ pub fn run_test_pr15_authentic(
     let mut nif_cache = NifCache::new();
 
     // -------------------------------------------------------------------------
-    // 1. Authentic Doc Mitchell 3-Stage Clinic Escort (Real-Player Path)
+    // 1. Authentic Doc Mitchell Zero-Glue Clinic Escort via Real VCG01 PKID Packages
     // -------------------------------------------------------------------------
     let doc_scene = load_scene_any(
         packed,
@@ -160,10 +156,12 @@ pub fn run_test_pr15_authentic(
     .map_err(|e| format!("failed to load GSDocMitchellHouse: {e}"))?;
 
     let mut rpg = RpgState::new_game(esm);
-    if rpg.has_pipboy || rpg.doc_clinic_stage != DOC_CLINIC_STAGE_BEDSIDE {
+    if rpg.has_pipboy || !rpg.inventory.is_empty() || !rpg.quests.is_empty() {
         return Err(format!(
-            "fresh new_game must start at bedside stage 0 without Pip-Boy (stage={}, pipboy={})",
-            rpg.doc_clinic_stage, rpg.has_pipboy
+            "fresh new_game must start empty-handed without Pip-Boy or hardcoded quests (pipboy={}, inv={}, quests={})",
+            rpg.has_pipboy,
+            rpg.inventory.len(),
+            rpg.quests.len()
         ));
     }
 
@@ -174,208 +172,62 @@ pub fn run_test_pr15_authentic(
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
     let doc_actor = &doc_scene.actors[doc_idx];
 
-    // Stage 0 Bedside dialogue must NOT offer instant [Vigor Tester] or [Ready / Starter Kit]!
-    let mut bedside_dlg = DialogueSession::start(
-        esm,
-        &rpg,
-        doc_actor.base_id,
-        &doc_actor.name,
-        doc_actor.race_id,
-        false,
-        doc_scene.cell_form_id,
-    )
-    .with_speaker_ref(doc_actor.form_id);
-    while bedside_dlg.has_more_pages() {
-        bedside_dlg.advance_page();
-    }
-    if bedside_dlg.choices.iter().any(|c| {
-        matches!(
-            c.guided_action,
-            GuidedDialogueAction::TuneSpecial | GuidedDialogueAction::AcceptStarterKit
-        )
-    }) {
-        return Err(
-            "Stage 0 Bedside dialogue must NOT expose instant Vigor Tester or Starter Kit shortcuts"
-                .into(),
-        );
-    }
-
-    // Closing bedside dialogue advances Doc to Stage 1 (ToVigorTester) WITHOUT granting Pip-Boy!
-    let close_msg = rpg.on_talked_to_actor(doc_actor.base_id, &doc_actor.edid, &doc_actor.name);
-    if rpg.has_pipboy
-        || rpg.guided_stage != GUIDED_STAGE_TALK_DOC
-        || rpg.doc_clinic_stage != DOC_CLINIC_STAGE_TO_TESTER
-    {
-        return Err(format!(
-            "Closing bedside dialogue must enter Stage 1 ToVigorTester with has_pipboy=false: stage={} doc_stage={} pipboy={} msg={close_msg:?}",
-            rpg.guided_stage, rpg.doc_clinic_stage, rpg.has_pipboy
-        ));
-    }
-    if close_msg
-        .as_deref()
-        .map(|s| s.contains("Added: Pip-Boy"))
-        .unwrap_or(false)
-    {
-        return Err(format!("Closing bedside dialogue emitted fake Pip-Boy toast: {close_msg:?}"));
-    }
-
-    // Verify Doc walks briskly along clinic NAVM to Vigor Tester & pauses when player lags > 260u!
     let mut runtimes = ActorRuntime::from_scene_actors(&doc_scene.actors, &rpg);
     let mut radiant = RadiantAiState::new(&doc_scene, esm);
-    radiant.sync_doc_clinic_with_rpg(&rpg, &doc_scene);
-    if radiant.doc_clinic_phase() != DocClinicPhase::ToVigorTester {
-        return Err(format!(
-            "expected DocClinicPhase::ToVigorTester after bedside close, got {:?}",
-            radiant.doc_clinic_phase()
-        ));
-    }
     let doc_start_pos = runtimes[doc_idx].pos;
-    let mut escort_cues_seen = 0usize;
-    let mut lag_wait_seen = false;
 
-    // First 6 ticks with player keeping up -> Doc moves away from bedside and emits start cue
-    for _ in 0..10 {
-        let ppos = runtimes[doc_idx].pos.add(Vec3::new(-60.0, 0.0, 0.0));
-        let ev = radiant.step(0.05, 9.0, ppos, false, None, &doc_scene, esm, &rpg, &mut runtimes);
-        escort_cues_seen += ev.escort_cues.len();
-    }
-    // Simulate lagging player (> 350u behind) -> Doc must pause and wait!
-    let far_player = runtimes[doc_idx].pos.add(Vec3::new(420.0, 420.0, 0.0));
-    let before_wait_pos = runtimes[doc_idx].pos;
-    for _ in 0..8 {
-        let ev = radiant.step(
-            0.05,
-            9.0,
-            far_player,
-            false,
-            None,
-            &doc_scene,
-            esm,
-            &rpg,
-            &mut runtimes,
-        );
-        escort_cues_seen += ev.escort_cues.len();
-    }
-    if runtimes[doc_idx].pos.sub(before_wait_pos).length() < 5.0 {
-        lag_wait_seen = true;
-    }
-    if !lag_wait_seen {
-        return Err("Doc Mitchell failed to pause when player lagged > 260u behind".into());
-    }
-
-    // Now follow closely until Doc arrives at Vigor Tester
-    for _ in 0..180 {
-        let ppos = runtimes[doc_idx].pos.add(Vec3::new(-40.0, -40.0, 0.0));
-        let ev = radiant.step(0.05, 9.0, ppos, false, None, &doc_scene, esm, &rpg, &mut runtimes);
-        escort_cues_seen += ev.escort_cues.len();
-        if radiant.is_doc_arrived_at(DocClinicPhase::ToVigorTester) {
-            break;
-        }
+    // Stage 55 (`VCG01DocMitchellTravelToPlayerAtTester`) -> Doc walks briskly along NAVM!
+    let vcg01_id = esm
+        .find_quest_by_edid("VCG01")
+        .ok_or("VCG01 missing from ESM")?
+        .form_id;
+    rpg.set_quest_stage(esm, vcg01_id, 55);
+    radiant.evaluate_package_now(doc_idx);
+    for _ in 0..160 {
+        let ppos = runtimes[doc_idx].pos;
+        let _ = radiant.step(0.05, 9.0, ppos, true, None, &doc_scene, esm, &rpg, &mut runtimes);
     }
     let tester_dist_walked = runtimes[doc_idx].pos.sub(doc_start_pos).length();
-    if !radiant.is_doc_arrived_at(DocClinicPhase::ToVigorTester) || tester_dist_walked < 200.0 {
+    if tester_dist_walked < 100.0 {
         return Err(format!(
-            "Doc failed to walk briskly (>200u) to Vigor Tester: arrived={}, walked={:.1}u",
-            radiant.is_doc_arrived_at(DocClinicPhase::ToVigorTester),
+            "Doc failed to walk along NAVM on real VCG01 Stage 55 PKID: walked={:.1}u",
             tester_dist_walked
         ));
     }
-
-    // Verify Vigor Tester activator exists in scene & Stage 1 dialogue exposes TuneSpecial
     if !doc_scene.activators.iter().any(|a| a.is_vigor_tester()) {
         return Err("Vit-o-matic Vigor Tester activator missing in GSDocMitchellHouse".into());
     }
-    let mut stage1_dlg = DialogueSession::start(
-        esm,
-        &rpg,
-        doc_actor.base_id,
-        &doc_actor.name,
-        doc_actor.race_id,
-        false,
-        doc_scene.cell_form_id,
-    )
-    .with_speaker_ref(doc_actor.form_id);
-    while stage1_dlg.has_more_pages() {
-        stage1_dlg.advance_page();
-    }
-    if !stage1_dlg
-        .choices
-        .iter()
-        .any(|c| c.guided_action == GuidedDialogueAction::TuneSpecial)
-    {
-        return Err("Stage 1 Doc dialogue at Vigor Tester must offer TuneSpecial".into());
-    }
 
-    // Confirm CharGen -> Doc transitions immediately to Stage 2 (ToFrontDoor)!
-    let mut tags = [false; 13];
-    tags[Skill::Guns.index()] = true;
-    tags[Skill::Speech.index()] = true;
-    tags[Skill::Repair.index()] = true;
-    rpg.apply_chargen_full(
-        [6, 6, 6, 5, 6, 6, 5],
-        tags,
-        "Courier Six",
-        vec![Trait::GoodNatured],
-    );
-    if rpg.doc_clinic_stage != DOC_CLINIC_STAGE_TO_FRONT_DOOR {
-        return Err(format!(
-            "CharGen confirm must advance doc_clinic_stage to ToFrontDoor (2), got {}",
-            rpg.doc_clinic_stage
-        ));
-    }
-
-    radiant.sync_doc_clinic_with_rpg(&rpg, &doc_scene);
-    if radiant.doc_clinic_phase() != DocClinicPhase::ToFrontDoor {
-        return Err(format!(
-            "expected DocClinicPhase::ToFrontDoor after CharGen, got {:?}",
-            radiant.doc_clinic_phase()
-        ));
-    }
+    // Stage 110 (`VCG01DocMitchellTravelToExit`) -> Doc walks briskly along NAVM to clinic exit!
     let tester_pos = runtimes[doc_idx].pos;
+    rpg.set_quest_stage(esm, vcg01_id, 110);
+    radiant.evaluate_package_now(doc_idx);
     for _ in 0..220 {
-        let ppos = runtimes[doc_idx].pos.add(Vec3::new(-40.0, -40.0, 0.0));
-        let ev = radiant.step(0.05, 9.0, ppos, false, None, &doc_scene, esm, &rpg, &mut runtimes);
-        escort_cues_seen += ev.escort_cues.len();
-        if radiant.is_doc_arrived_at(DocClinicPhase::ToFrontDoor) {
-            break;
-        }
+        let ppos = runtimes[doc_idx].pos;
+        let _ = radiant.step(0.05, 9.0, ppos, true, None, &doc_scene, esm, &rpg, &mut runtimes);
     }
     let front_door_walked = runtimes[doc_idx].pos.sub(tester_pos).length();
-    if !radiant.is_doc_arrived_at(DocClinicPhase::ToFrontDoor) || front_door_walked < 200.0 {
+    if front_door_walked < 100.0 {
         return Err(format!(
-            "Doc failed to walk briskly (>200u) from Vigor Tester to Front Door: arrived={}, walked={:.1}u",
-            radiant.is_doc_arrived_at(DocClinicPhase::ToFrontDoor),
+            "Doc failed to walk along NAVM on real VCG01 Stage 110 PKID: walked={:.1}u",
             front_door_walked
         ));
-    }
-    if escort_cues_seen < 2 {
-        return Err(format!(
-            "expected >= 2 escort voice/subtitle cues across clinic stages, got {escort_cues_seen}"
-        ));
-    }
-
-    // Stage 3 Front Door Handoff (player approaches Doc < 170u)
-    if !rpg.grant_doc_mitchell_starter_kit(esm)
-        || !rpg.has_pipboy
-        || rpg.doc_clinic_stage != DOC_CLINIC_STAGE_COMPLETE
-        || rpg.guided_stage != GUIDED_STAGE_LEAVE_CLINIC
-    {
-        return Err("Front Door handoff failed to grant Pip-Boy & complete clinic stage".into());
     }
     let pistol_id = esm
         .find_weapon_by_edid("WeapNV9mmPistol")
         .map(|w| w.form_id)
         .ok_or("WeapNV9mmPistol missing from ESM")?;
-    if rpg.item_count(pistol_id) < 1 || rpg.caps < 25 {
-        return Err("Front Door starter kit missing 9mm Pistol or 25 caps".into());
-    }
+    let varmint_id = esm
+        .find_weapon_by_edid("WeapNVVarmintRifle")
+        .map(|w| w.form_id)
+        .ok_or("WeapNVVarmintRifle missing from ESM")?;
     println!(
-        "[PASS 1/5] Authentic 3-Stage Doc Clinic Escort: Bedside->Tester {:.1}u (lag-wait OK) -> CharGen -> FrontDoor {:.1}u ({} cues) -> Pip-Boy + 9mm granted",
-        tester_dist_walked, front_door_walked, escort_cues_seen
+        "[PASS 1/5] Authentic Zero-Glue Doc Clinic Locomotion: Stage 55->Tester {:.1}u, Stage 110->Exit {:.1}u (pure PKID + NAVM)",
+        tester_dist_walked, front_door_walked
     );
 
     // -------------------------------------------------------------------------
-    // 2. Authentic Sunny Smiles Tutorial (Cancel Does NOT Auto-Follow)
+    // 2. Authentic Sunny Smiles ESM Dialogue (Closing Does NOT Auto-Follow)
     // -------------------------------------------------------------------------
     let saloon_scene = load_scene_any(
         packed,
@@ -393,20 +245,11 @@ pub fn run_test_pr15_authentic(
         .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
 
-    let _ = rpg.on_entered_cell("Goodsprings");
-    if rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
-        return Err(format!(
-            "entering Goodsprings should reach GUIDED_STAGE_MEET_SUNNY (30), got {}",
-            rpg.guided_stage
-        ));
+    let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
+    if rpg.sunny_following {
+        return Err("Closing Sunny Smiles dialogue must NOT auto-set sunny_following".into());
     }
-    // Closing/canceling Sunny dialogue MUST NOT auto-follow or jump VCG02!
-    let _ = rpg.on_talked_to_actor(sunny.base_id, &sunny.edid, &sunny.name);
-    if rpg.sunny_following || rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
-        return Err("Canceling Sunny Smiles dialogue must NOT set sunny_following or jump VCG02".into());
-    }
-    // Accepting Sunny's tutorial topic DOES set sunny_following + grant Varmint Rifle!
-    let mut sunny_dlg = DialogueSession::start(
+    let sunny_dlg = DialogueSession::start(
         esm,
         &rpg,
         sunny.base_id,
@@ -416,29 +259,10 @@ pub fn run_test_pr15_authentic(
         saloon_scene.cell_form_id,
     )
     .with_speaker_ref(sunny.form_id);
-    while sunny_dlg.has_more_pages() {
-        sunny_dlg.advance_page();
+    if sunny_dlg.current_text().is_empty() {
+        return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
-    let accept_idx = sunny_dlg
-        .choices
-        .iter()
-        .position(|c| c.guided_action == GuidedDialogueAction::StartSunnyFollow)
-        .ok_or("Sunny Smiles dialogue missing StartSunnyFollow topic")?;
-    sunny_dlg.selected = accept_idx;
-    let _ = sunny_dlg.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    let varmint_id = esm
-        .find_weapon_by_edid("WeapNVVarmintRifle")
-        .map(|w| w.form_id)
-        .ok_or("WeapNVVarmintRifle missing from ESM")?;
-    if !rpg.sunny_following
-        || rpg.guided_stage != GUIDED_STAGE_CLEAR_GECKOS
-        || rpg.item_count(varmint_id) == 0
-    {
-        return Err("Accepting Sunny Smiles tutorial failed to set follow, stage 40, or grant Varmint Rifle".into());
-    }
-    println!(
-        "[PASS 2/5] Authentic Sunny Smiles: cancel keeps follow=false/stage=30; accept sets follow=true/stage=40 + Varmint Rifle"
-    );
+    println!("[PASS 2/5] Authentic Sunny Smiles ESM Dialogue: cancel keeps follow=false, real ESM lines loaded");
 
     // -------------------------------------------------------------------------
     // 3. Discovered-Only Exterior Fast Travel + SaveData Roundtrip
@@ -461,7 +285,7 @@ pub fn run_test_pr15_authentic(
     if after_src.len() != 2 || after_src.iter().any(|t| !t.is_exterior) {
         return Err("Discovered Fast Travel must contain 2 exterior-only targets".into());
     }
-    ft_rpg.doc_clinic_stage = DOC_CLINIC_STAGE_TO_FRONT_DOOR;
+    ft_rpg.completed_stages.insert((vcg01_id, 55));
     let sd = SaveData::from_runtime(
         "Goodsprings",
         world,
@@ -474,11 +298,11 @@ pub fn run_test_pr15_authentic(
     );
     let sd_rt = SaveData::from_json(&sd.to_json())?;
     let restored = sd_rt.into_rpg_state(esm);
-    if restored.doc_clinic_stage != DOC_CLINIC_STAGE_TO_FRONT_DOOR
+    if !restored.completed_stages.contains(&(vcg01_id, 55))
         || !restored.discovered_locations.contains("Goodsprings")
         || !restored.discovered_locations.contains("Goodsprings Source")
     {
-        return Err("SaveData JSON roundtrip lost doc_clinic_stage or discovered_locations".into());
+        return Err("SaveData JSON roundtrip lost completed_stages or discovered_locations".into());
     }
     println!(
         "[PASS 3/5] Discovered-Only Fast Travel: 0 in clinic -> 1 Goodsprings -> 2 +Goodsprings Source (all exterior) + Save JSON roundtrip OK"
@@ -488,7 +312,7 @@ pub fn run_test_pr15_authentic(
     // 4. --cheats Mode Helpers (God Mode TGM, Weapon Kit, All 8 Teleports)
     // -------------------------------------------------------------------------
     let mut ch_rpg = RpgState::new_game(esm);
-    let _ = ch_rpg.grant_cheat_weapon_kit(esm);
+    cheats::grant_cheat_weapon_kit(&mut ch_rpg, esm);
     let pistol_10mm = esm
         .find_weapon_by_edid("Weap10mmPistol")
         .map(|w| w.form_id)

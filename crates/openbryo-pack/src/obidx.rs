@@ -11,11 +11,12 @@ use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, ByteSpan, CellLighting, CellMeta,
     CompiledScript, Condition, ContRecord, CreaRecord, DialogueDatabase, DialogueInfo,
     DialogueTopic, DoorOwner, EsmIndex, EyesRecord, FormListRecord, GlobalRecord, HairRecord,
-    HeadPartRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord, LightRecord,
-    LoadingScreenRecord, MessageRecord, MiscRecord, NpcRecord, PackageLocation, PackageRecord,
-    PackageSchedule, PackageTarget, QuestObjective, QuestRecord, QuestStage, RaceGenderParts,
-    RaceRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem,
-    TerminalRecord, TextureSet, WeaponRecord, WorldMeta,
+    HeadPartRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, LandTexture,
+    LeveledCreatureRecord, LeveledItemRecord, LightRecord, LoadingScreenRecord, MessageRecord,
+    MiscRecord, MuscRecord, NpcRecord, PackageLocation, PackageRecord, PackageSchedule,
+    PackageTarget, QuestObjective, QuestRecord, QuestStage, RaceGenderParts, RaceRecord,
+    ReputationRecord, ScriptRecord, ScriptVar, SoundRecord, TerminalMenuItem, TerminalRecord,
+    TextureSet, WeaponRecord, WorldMeta,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -325,6 +326,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.form_id);
         w.write_str(&r.edid);
         w.write_str(&r.full_name);
+        w.write_u8(r.flags);
+        w.write_u8(r.priority);
         w.write_opt_u32(r.script_id);
         w.write_u32(r.stages.len() as u32);
         for st in &r.stages {
@@ -342,6 +345,11 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_i32(obj.index);
             w.write_str(&obj.text);
             write_u32_vec(&mut w, &obj.target_refs);
+            w.write_u32(obj.target_conditions.len() as u32);
+            for (tref, conds) in &obj.target_conditions {
+                w.write_u32(*tref);
+                write_conditions(&mut w, conds);
+            }
         }
     }
 
@@ -514,15 +522,10 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             }
             None => w.write_u8(0),
         }
-        w.write_u32(p.conditions.len() as u32);
-        for c in &p.conditions {
-            w.write_u8(c.operator);
-            w.write_f32(c.comp_val);
-            w.write_u16(c.func_id);
-            w.write_u32(c.param1);
-            w.write_u32(c.param2);
-            w.write_u32(c.run_on);
-        }
+        write_conditions(&mut w, &p.conditions);
+        write_opt_compiled_script(&mut w, p.on_begin_script.as_ref());
+        write_opt_compiled_script(&mut w, p.on_end_script.as_ref());
+        write_opt_compiled_script(&mut w, p.on_change_script.as_ref());
     }
 
     // 31. Messages (`MESG`)
@@ -554,6 +557,70 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&rep.icon);
         w.write_f32(rep.positive_threshold);
         w.write_f32(rep.negative_threshold);
+    }
+
+    // 33. ImageSpace Modifiers (`IMAD`)
+    let imad_keys = sorted_keys(&esm.imads);
+    w.write_u32(imad_keys.len() as u32);
+    for k in imad_keys {
+        let im = &esm.imads[&k];
+        w.write_u32(im.form_id);
+        w.write_str(&im.edid);
+        w.write_bool(im.animatable);
+        w.write_f32(im.duration);
+        w.write_bool(im.is_blackout);
+        write_imad_color_keys(&mut w, &im.fade_keys);
+        write_imad_color_keys(&mut w, &im.tint_keys);
+        write_imad_float_keys(&mut w, &im.blur_keys);
+        write_imad_float_keys(&mut w, &im.wobble_keys);
+        write_imad_float_keys(&mut w, &im.radial_keys);
+    }
+
+    // 34. ImageSpaces (`IMGS`)
+    let imgs_keys = sorted_keys(&esm.imgs);
+    w.write_u32(imgs_keys.len() as u32);
+    for k in imgs_keys {
+        let im = &esm.imgs[&k];
+        w.write_u32(im.form_id);
+        w.write_str(&im.edid);
+        w.write_f32(im.saturation);
+        w.write_f32(im.brightness);
+        w.write_f32(im.contrast);
+        w.write_f32(im.tint_amount);
+        w.write_f32x3(im.tint_color);
+    }
+
+    // 35. Idle Animations (`IDLE`)
+    let idle_keys = sorted_keys(&esm.idles);
+    w.write_u32(idle_keys.len() as u32);
+    for k in idle_keys {
+        let id = &esm.idles[&k];
+        w.write_u32(id.form_id);
+        w.write_str(&id.edid);
+        w.write_opt_str(id.kf_path.as_deref());
+        w.write_u8(id.anim_flags);
+        w.write_u8(id.loop_min);
+        w.write_u8(id.loop_max);
+        w.write_opt_u32(id.parent_id);
+        w.write_opt_u32(id.prev_sibling_id);
+    }
+
+    // 36. Music Types (`MUSC`)
+    let musc_keys = sorted_keys(&esm.musics);
+    w.write_u32(musc_keys.len() as u32);
+    for k in musc_keys {
+        let m = &esm.musics[&k];
+        w.write_u32(m.form_id);
+        w.write_str(&m.edid);
+        w.write_str(&m.filename);
+    }
+
+    // 37. Persistent ref positions (for QSTA compass & MoveTo resolution)
+    let ppos_keys = sorted_keys(&esm.persistent_positions);
+    w.write_u32(ppos_keys.len() as u32);
+    for k in ppos_keys {
+        w.write_u32(k);
+        w.write_f32x3(esm.persistent_positions[&k]);
     }
 
     w.into_bytes()
@@ -1085,6 +1152,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let full_name = r.read_str()?;
+        let flags = r.read_u8()?;
+        let priority = r.read_u8()?;
         let script_id = r.read_opt_u32()?;
         let sn = r.read_u32()? as usize;
         let mut stages = Vec::with_capacity(sn);
@@ -1111,10 +1180,18 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let index = r.read_i32()?;
             let text = r.read_str()?;
             let target_refs = read_u32_vec(&mut r)?;
+            let tcn = r.read_u32()? as usize;
+            let mut target_conditions = Vec::with_capacity(tcn);
+            for _ in 0..tcn {
+                let tref = r.read_u32()?;
+                let conds = read_conditions(&mut r)?;
+                target_conditions.push((tref, conds));
+            }
             objectives.push(QuestObjective {
                 index,
                 text,
                 target_refs,
+                target_conditions,
             });
         }
         quests.insert(
@@ -1123,6 +1200,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 form_id,
                 edid,
                 full_name,
+                flags,
+                priority,
                 script_id,
                 stages,
                 objectives,
@@ -1376,18 +1455,10 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             None
         };
-        let cn = r.read_u32()? as usize;
-        let mut conditions = Vec::with_capacity(cn);
-        for _ in 0..cn {
-            conditions.push(Condition {
-                operator: r.read_u8()?,
-                comp_val: r.read_f32()?,
-                func_id: r.read_u16()?,
-                param1: r.read_u32()?,
-                param2: r.read_u32()?,
-                run_on: r.read_u32()?,
-            });
-        }
+        let conditions = read_conditions(&mut r)?;
+        let on_begin_script = read_opt_compiled_script(&mut r)?;
+        let on_end_script = read_opt_compiled_script(&mut r)?;
+        let on_change_script = read_opt_compiled_script(&mut r)?;
         packages.insert(
             form_id,
             PackageRecord {
@@ -1399,6 +1470,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 location,
                 target,
                 conditions,
+                on_begin_script,
+                on_end_script,
+                on_change_script,
             },
         );
     }
@@ -1457,6 +1531,115 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         );
     }
 
+    // 33. ImageSpace Modifiers (`IMAD`)
+    let imad_n = r.read_u32()? as usize;
+    let mut imads = HashMap::with_capacity(imad_n);
+    for _ in 0..imad_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let animatable = r.read_bool()?;
+        let duration = r.read_f32()?;
+        let is_blackout = r.read_bool()?;
+        let fade_keys = read_imad_color_keys(&mut r)?;
+        let tint_keys = read_imad_color_keys(&mut r)?;
+        let blur_keys = read_imad_float_keys(&mut r)?;
+        let wobble_keys = read_imad_float_keys(&mut r)?;
+        let radial_keys = read_imad_float_keys(&mut r)?;
+        imads.insert(
+            form_id,
+            ImadRecord {
+                form_id,
+                edid,
+                animatable,
+                duration,
+                fade_keys,
+                tint_keys,
+                blur_keys,
+                wobble_keys,
+                radial_keys,
+                is_blackout,
+            },
+        );
+    }
+
+    // 34. ImageSpaces (`IMGS`)
+    let imgs_n = r.read_u32()? as usize;
+    let mut imgs = HashMap::with_capacity(imgs_n);
+    for _ in 0..imgs_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let saturation = r.read_f32()?;
+        let brightness = r.read_f32()?;
+        let contrast = r.read_f32()?;
+        let tint_amount = r.read_f32()?;
+        let tint_color = r.read_f32x3()?;
+        imgs.insert(
+            form_id,
+            ImgsRecord {
+                form_id,
+                edid,
+                saturation,
+                brightness,
+                contrast,
+                tint_amount,
+                tint_color,
+            },
+        );
+    }
+
+    // 35. Idle Animations (`IDLE`)
+    let idle_n = r.read_u32()? as usize;
+    let mut idles = HashMap::with_capacity(idle_n);
+    for _ in 0..idle_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let kf_path = r.read_opt_str()?;
+        let anim_flags = r.read_u8()?;
+        let loop_min = r.read_u8()?;
+        let loop_max = r.read_u8()?;
+        let parent_id = r.read_opt_u32()?;
+        let prev_sibling_id = r.read_opt_u32()?;
+        idles.insert(
+            form_id,
+            IdleRecord {
+                form_id,
+                edid,
+                kf_path,
+                anim_flags,
+                loop_min,
+                loop_max,
+                parent_id,
+                prev_sibling_id,
+            },
+        );
+    }
+
+    // 36. Music Types (`MUSC`)
+    let musc_n = r.read_u32()? as usize;
+    let mut musics = HashMap::with_capacity(musc_n);
+    for _ in 0..musc_n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let filename = r.read_str()?;
+        musics.insert(
+            form_id,
+            MuscRecord {
+                form_id,
+                edid,
+                filename,
+            },
+        );
+    }
+
+    // 37. Persistent ref positions
+    let ppos_n = r.read_u32()? as usize;
+    let mut persistent_positions = HashMap::with_capacity(ppos_n);
+    for _ in 0..ppos_n {
+        let fid = r.read_u32()?;
+        let pos = r.read_f32x3()?;
+        persistent_positions.insert(fid, pos);
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -1494,7 +1677,12 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_factions(factions)
     .with_packages(packages)
     .with_messages(messages)
-    .with_reputations(reputations))
+    .with_reputations(reputations)
+    .with_imads(imads)
+    .with_imgs(imgs)
+    .with_idles(idles)
+    .with_musics(musics)
+    .with_persistent_positions(persistent_positions))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -1714,6 +1902,8 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
         w.write_u32(info.form_id);
         w.write_u32(info.dial_id);
         w.write_u32(info.quest_id);
+        w.write_u8(info.flags);
+        w.write_opt_u32(info.prev_info_id);
         w.write_opt_str(info.prompt_override.as_deref());
         w.write_u32(info.responses.len() as u32);
         for resp in &info.responses {
@@ -1721,19 +1911,19 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
         }
         w.write_u32(info.response_numbers.len() as u32);
         w.write_bytes(&info.response_numbers);
-        w.write_u32(info.conditions.len() as u32);
-        for c in &info.conditions {
-            w.write_u8(c.operator);
-            w.write_f32(c.comp_val);
-            w.write_u16(c.func_id);
-            w.write_u32(c.param1);
-            w.write_u32(c.param2);
-            w.write_u32(c.run_on);
-        }
+        write_conditions(w, &info.conditions);
         write_u32_vec(w, &info.linked_topics);
+        write_u32_vec(w, &info.follow_up_infos);
+        write_u32_vec(w, &info.add_topics);
         w.write_opt_u32(info.speaker_id);
         w.write_u32(info.result_scripts.len() as u32);
         for rs in &info.result_scripts {
+            w.write_u32(rs.bytecode.len() as u32);
+            w.write_bytes(&rs.bytecode);
+            write_u32_vec(w, &rs.refs);
+        }
+        w.write_u32(info.end_scripts.len() as u32);
+        for rs in &info.end_scripts {
             w.write_u32(rs.bytecode.len() as u32);
             w.write_bytes(&rs.bytecode);
             write_u32_vec(w, &rs.refs);
@@ -1780,6 +1970,8 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         let form_id = r.read_u32()?;
         let dial_id = r.read_u32()?;
         let quest_id = r.read_u32()?;
+        let flags = r.read_u8()?;
+        let prev_info_id = r.read_opt_u32()?;
         let prompt_override = r.read_opt_str()?;
         let rn = r.read_u32()? as usize;
         let mut responses = Vec::with_capacity(rn);
@@ -1788,19 +1980,10 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         }
         let rnum_len = r.read_u32()? as usize;
         let response_numbers = r.read_slice(rnum_len)?.to_vec();
-        let cn = r.read_u32()? as usize;
-        let mut conditions = Vec::with_capacity(cn);
-        for _ in 0..cn {
-            conditions.push(Condition {
-                operator: r.read_u8()?,
-                comp_val: r.read_f32()?,
-                func_id: r.read_u16()?,
-                param1: r.read_u32()?,
-                param2: r.read_u32()?,
-                run_on: r.read_u32()?,
-            });
-        }
+        let conditions = read_conditions(r)?;
         let linked_topics = read_u32_vec(r)?;
+        let follow_up_infos = read_u32_vec(r)?;
+        let add_topics = read_u32_vec(r)?;
         let speaker_id = r.read_opt_u32()?;
         let rsn = r.read_u32()? as usize;
         let mut result_scripts = Vec::with_capacity(rsn);
@@ -1810,18 +1993,31 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
             let refs = read_u32_vec(r)?;
             result_scripts.push(CompiledScript { bytecode, refs });
         }
+        let esn = r.read_u32()? as usize;
+        let mut end_scripts = Vec::with_capacity(esn);
+        for _ in 0..esn {
+            let blen = r.read_u32()? as usize;
+            let bytecode = r.read_slice(blen)?.to_vec();
+            let refs = read_u32_vec(r)?;
+            end_scripts.push(CompiledScript { bytecode, refs });
+        }
         topic_infos.entry(dial_id).or_default().push(idx);
         infos.push(DialogueInfo {
             form_id,
             dial_id,
             quest_id,
+            flags,
+            prev_info_id,
             prompt_override,
             responses,
             response_numbers,
             conditions,
             linked_topics,
+            follow_up_infos,
+            add_topics,
             speaker_id,
             result_scripts,
+            end_scripts,
         });
     }
 
@@ -1843,6 +2039,100 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         speaker_infos,
         topic_infos,
     })
+}
+
+fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
+    w.write_u32(conds.len() as u32);
+    for c in conds {
+        w.write_u8(c.operator);
+        w.write_f32(c.comp_val);
+        w.write_u16(c.func_id);
+        w.write_u32(c.param1);
+        w.write_u32(c.param2);
+        w.write_u32(c.run_on);
+    }
+}
+
+fn read_conditions(r: &mut BinReader<'_>) -> Result<Vec<Condition>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(Condition {
+            operator: r.read_u8()?,
+            comp_val: r.read_f32()?,
+            func_id: r.read_u16()?,
+            param1: r.read_u32()?,
+            param2: r.read_u32()?,
+            run_on: r.read_u32()?,
+        });
+    }
+    Ok(out)
+}
+
+fn write_opt_compiled_script(w: &mut BinWriter, sc: Option<&CompiledScript>) {
+    match sc {
+        Some(cs) => {
+            w.write_u8(1);
+            w.write_u32(cs.bytecode.len() as u32);
+            w.write_bytes(&cs.bytecode);
+            write_u32_vec(w, &cs.refs);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn read_opt_compiled_script(r: &mut BinReader<'_>) -> Result<Option<CompiledScript>> {
+    if r.read_u8()? != 0 {
+        let blen = r.read_u32()? as usize;
+        let bytecode = r.read_slice(blen)?.to_vec();
+        let refs = read_u32_vec(r)?;
+        Ok(Some(CompiledScript { bytecode, refs }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_imad_color_keys(w: &mut BinWriter, keys: &[ImadColorKey]) {
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        w.write_f32(k.time);
+        w.write_f32(k.rgba[0]);
+        w.write_f32(k.rgba[1]);
+        w.write_f32(k.rgba[2]);
+        w.write_f32(k.rgba[3]);
+    }
+}
+
+fn read_imad_color_keys(r: &mut BinReader<'_>) -> Result<Vec<ImadColorKey>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(ImadColorKey {
+            time: r.read_f32()?,
+            rgba: [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?],
+        });
+    }
+    Ok(out)
+}
+
+fn write_imad_float_keys(w: &mut BinWriter, keys: &[ImadFloatKey]) {
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        w.write_f32(k.time);
+        w.write_f32(k.value);
+    }
+}
+
+fn read_imad_float_keys(r: &mut BinReader<'_>) -> Result<Vec<ImadFloatKey>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(ImadFloatKey {
+            time: r.read_f32()?,
+            value: r.read_f32()?,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1915,6 +2205,8 @@ mod tests {
             form_id: 0x1F01,
             dial_id: 0xD001,
             quest_id: 0x5000,
+            flags: 0x04,
+            prev_info_id: None,
             prompt_override: Some("Hello Doc!".into()),
             responses: vec!["Welcome back to Goodsprings.".into()],
             response_numbers: vec![1],
@@ -1927,10 +2219,16 @@ mod tests {
                 run_on: 0,
             }],
             linked_topics: vec![0xD002],
+            follow_up_infos: vec![0x1F02],
+            add_topics: vec![0xD003],
             speaker_id: Some(0x104C0C),
             result_scripts: vec![CompiledScript {
                 bytecode: vec![0x1E, 0x00, 0x00, 0x00],
                 refs: vec![0x0000_000F],
+            }],
+            end_scripts: vec![CompiledScript {
+                bytecode: vec![0x1E, 0x00, 0x00, 0x00],
+                refs: vec![0x0010_4C1C],
             }],
         });
         dlg.speaker_infos.insert(0x104C0C, vec![0]);
@@ -2102,8 +2400,66 @@ mod tests {
                 }),
                 target: None,
                 conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
             },
         )]))
+        .with_imads(HashMap::from([(
+            0x0012_0E95,
+            ImadRecord {
+                form_id: 0x0012_0E95,
+                edid: "VCG01FadeInFromBlackISFX".into(),
+                animatable: true,
+                duration: 7.0,
+                fade_keys: vec![
+                    ImadColorKey { time: 0.0, rgba: [1.0, 1.0, 1.0, 1.0] },
+                    ImadColorKey { time: 0.71, rgba: [1.0, 1.0, 1.0, 0.0] },
+                ],
+                tint_keys: Vec::new(),
+                blur_keys: vec![
+                    ImadFloatKey { time: 0.0, value: 5.0 },
+                    ImadFloatKey { time: 1.0, value: 0.0 },
+                ],
+                wobble_keys: vec![ImadFloatKey { time: 0.0, value: 0.1 }],
+                radial_keys: Vec::new(),
+                is_blackout: false,
+            },
+        )]))
+        .with_imgs(HashMap::from([(
+            0x000A_0001,
+            ImgsRecord {
+                form_id: 0x000A_0001,
+                edid: "DefaultImageSpace".into(),
+                saturation: 1.0,
+                brightness: 1.0,
+                contrast: 1.0,
+                tint_amount: 0.0,
+                tint_color: [1.0, 1.0, 1.0],
+            },
+        )]))
+        .with_idles(HashMap::from([(
+            0x0010_5501,
+            IdleRecord {
+                form_id: 0x0010_5501,
+                edid: "VCG01DocGiveMirror".into(),
+                kf_path: Some("meshes\\characters\\_male\\idleanims\\docgivemirror.kf".into()),
+                anim_flags: 1,
+                loop_min: 0,
+                loop_max: 0,
+                parent_id: None,
+                prev_sibling_id: None,
+            },
+        )]))
+        .with_musics(HashMap::from([(
+            0x000A_0002,
+            MuscRecord {
+                form_id: 0x000A_0002,
+                edid: "MUSGoodsprings".into(),
+                filename: "music\\goodsprings\\explore.mp3".into(),
+            },
+        )]))
+        .with_persistent_positions(HashMap::from([(0x0010_4E85, [-72000.0, 4200.0, 8800.0])]))
         .with_messages(HashMap::from([(
             0x0009_871a,
             MessageRecord {
@@ -2181,5 +2537,23 @@ mod tests {
             decoded.find_reputation_by_edid("RepNVGoodsprings").unwrap().full_name,
             "Goodsprings"
         );
+        assert_eq!(
+            decoded.find_imad_by_edid("VCG01FadeInFromBlackISFX").unwrap().duration,
+            7.0
+        );
+        assert_eq!(decoded.imgs.len(), 1);
+        assert_eq!(
+            decoded.find_idle_by_edid("VCG01DocGiveMirror").unwrap().kf_path.as_deref(),
+            Some("meshes\\characters\\_male\\idleanims\\docgivemirror.kf")
+        );
+        assert_eq!(
+            decoded.find_musc_by_edid("MUSGoodsprings").unwrap().filename,
+            "music\\goodsprings\\explore.mp3"
+        );
+        assert_eq!(decoded.persistent_positions[&0x0010_4E85], [-72000.0, 4200.0, 8800.0]);
+        assert!(dd.infos[0].is_say_once());
+        assert_eq!(dd.infos[0].follow_up_infos, vec![0x1F02]);
+        assert_eq!(dd.infos[0].add_topics, vec![0xD003]);
+        assert_eq!(dd.infos[0].end_scripts.len(), 1);
     }
 }
