@@ -16620,7 +16620,7 @@ fn main() {
                         runtimes,
                         &mut anim_lib,
                         &vfs,
-                        &renderer,
+                        &mut renderer,
                         &mut actor_skin_bufs,
                         player.eye_pos(),
                         0.0,
