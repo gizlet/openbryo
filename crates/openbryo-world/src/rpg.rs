@@ -11,6 +11,7 @@ use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
 use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
 use crate::physics::SpatialCollider;
+use crate::portal::WorldActorRegistry;
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 
@@ -519,6 +520,20 @@ pub struct InventoryItem {
     pub count: u32,
 }
 
+/// Active timed scripted magic/ingestible effect driving `Begin ScriptEffectStart` (`0x0011`),
+/// `Begin ScriptEffectUpdate` (`0x0013`), and `Begin ScriptEffectFinish` (`0x0012`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveScriptEffect {
+    pub target_ref_id: u32,
+    pub target_base_id: u32,
+    pub source_form_id: u32,
+    pub mgef_id: u32,
+    pub script_id: u32,
+    pub duration_secs: f32,
+    pub elapsed_secs: f32,
+    pub started: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestProgress {
     pub quest_id: u32,
@@ -762,6 +777,32 @@ pub struct RpgState {
     pub local_theft_count: u32,
     /// Runtime on/off toggle states for interactive world tabletop radios (`REFR` FormID -> is_on).
     pub radio_states: HashMap<u32, bool>,
+    /// Route A Phase 2: whether fast travel is enabled (`EnableFastTravel` `0x1111`, default `true`).
+    pub fast_travel_enabled: bool,
+    /// Route A Phase 2: map marker FormIDs revealed via `ShowMap` (`0x1055`) / `ShowAllMapMarkers` (`0x11f8`).
+    pub shown_map_markers: HashSet<u32>,
+    /// Route A Phase 2: factions explicitly hostile to player (`SetPCEnemyOfFaction` `0x10c6`).
+    pub pc_enemy_factions: HashSet<u32>,
+    /// Route A Phase 2: radio broadcast station states (`SetBroadcastState` `0x11d5`).
+    pub broadcast_states: HashMap<u32, bool>,
+    /// Route A Phase 2: destructible ref accumulated damage & stage (`0..=3`) for `DamageObject` / `OnDestructionStageChange`.
+    pub destruction_stages: HashMap<u32, (f32, u8)>,
+    /// Route A Phase 2: active timed scripted `MGEF` effects (`ScriptEffectStart`/`Update`/`Finish`).
+    pub active_script_effects: Vec<ActiveScriptEffect>,
+    /// Route A Phase 2: unlocked challenge FormIDs (`UnlockChallenge` `0x125e`).
+    pub unlocked_challenges: HashSet<u32>,
+    /// Route A Phase 2: runtime `AddFormToFormList` (`0x1233`) additions (`flst_id -> form_ids`).
+    pub dynamic_form_lists: HashMap<u32, Vec<u32>>,
+    /// Route A Phase 2: per-quest script tick delay overrides (`SetQuestDelay` `0x11dc`).
+    pub quest_delays: HashMap<u32, f32>,
+    /// Route A Phase 2: Power Armor training flag (`SetPCCanUsePowerArmor` `0x1229`).
+    pub pc_can_use_power_armor: bool,
+    /// Route A Phase 2: tracked PC misc stat counters (`GetPCMiscStat` / `ModPCMiscStat` / `IncrementPCMiscStat`).
+    pub pc_misc_stats: HashMap<u16, i32>,
+    /// Route A Phase 2: active player teammate ref FormIDs (`SetPlayerTeammate` `0x11c5`).
+    pub player_teammates: HashSet<u32>,
+    /// Route A Phase 2: persistent cross-cell actor placements (`WorldActorRegistry`).
+    pub world_actors: WorldActorRegistry,
 }
 
 impl Default for RpgState {
@@ -844,6 +885,19 @@ impl Default for RpgState {
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
             radio_states: HashMap::new(),
+            fast_travel_enabled: true,
+            shown_map_markers: HashSet::new(),
+            pc_enemy_factions: HashSet::new(),
+            broadcast_states: HashMap::new(),
+            destruction_stages: HashMap::new(),
+            active_script_effects: Vec::new(),
+            unlocked_challenges: HashSet::new(),
+            dynamic_form_lists: HashMap::new(),
+            quest_delays: HashMap::new(),
+            pc_can_use_power_armor: false,
+            pc_misc_stats: HashMap::new(),
+            player_teammates: HashSet::new(),
+            world_actors: WorldActorRegistry::new(),
         }
     }
 }
@@ -3457,21 +3511,29 @@ impl ActorRuntime {
                 let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
                 let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
                 let any_battle = good_battle || evil_battle;
+                let is_teammate = rpg.player_teammates.contains(&a.form_id)
+                    || rpg
+                        .world_actors
+                        .get(a.form_id)
+                        .map(|p| p.is_following_player)
+                        .unwrap_or(false);
                 let active_role = match a.raid_role {
                     ActorRaidRole::Normal => true,
                     ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
-                    ActorRaidRole::CompanionFollower => rpg.sunny_following && !any_battle,
+                    ActorRaidRole::CompanionFollower => {
+                        (rpg.sunny_following || is_teammate) && !any_battle
+                    }
                 };
                 let state = if is_dead {
                     ActorAiState::Dead
                 } else if !active_role {
                     ActorAiState::Inactive
-                } else if a.raid_role == ActorRaidRole::CompanionFollower {
+                } else if a.raid_role == ActorRaidRole::CompanionFollower || is_teammate {
                     ActorAiState::Follow
                 } else {
                     ActorAiState::Idle
                 };
-                let hostile = if is_dead || !active_role {
+                let hostile = if is_dead || !active_role || is_teammate {
                     false
                 } else if a.raid_role == ActorRaidRole::RaidAttacker {
                     good_battle
@@ -3485,7 +3547,9 @@ impl ActorRuntime {
                     hp: if is_dead { 0.0 } else { a.max_hp },
                     max_hp: a.max_hp,
                     hostile,
-                    following_player: a.raid_role == ActorRaidRole::CompanionFollower && active_role,
+                    following_player: (a.raid_role == ActorRaidRole::CompanionFollower
+                        && active_role)
+                        || (is_teammate && !is_dead),
                     state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,

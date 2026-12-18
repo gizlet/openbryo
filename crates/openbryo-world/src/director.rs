@@ -7,15 +7,24 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use openbryo_formats::esm::{eval_conditions, CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::math::Vec3;
 
-use crate::radiant::{actor_facing_yaw_rad, slerp_yaw_rad, RadiantAiState, RadiantTickEvents};
-use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
+use crate::portal::ActorWorldPlacement;
+use crate::radiant::{
+    actor_facing_yaw_rad, slerp_yaw_rad, PackageLifecycleKind, PortalTransitionEvent,
+    RadiantAiState, RadiantTickEvents,
+};
+use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, RpgState};
 use crate::scene::Scene;
 use crate::script::{
     reputation_tier_for_score, CharGenHookRequest, PlayBinkRequest, PlayerControlFlags,
     ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext, ScriptExecReport,
     ScriptVm, SwapTextureEvent, BLOCK_GAME_MODE, BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
-    BLOCK_ON_DEATH, BLOCK_ON_HIT, BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_TRIGGER,
-    BLOCK_ON_TRIGGER_ENTER, BLOCK_ON_TRIGGER_LEAVE, BLOCK_SAY_TO_DONE, PLAYER_REF_ID,
+    BLOCK_ON_ACTOR_EQUIP, BLOCK_ON_ADD, BLOCK_ON_COMBAT_END, BLOCK_ON_DEATH,
+    BLOCK_ON_DESTRUCTION_STAGE_CHANGE, BLOCK_ON_DROP, BLOCK_ON_EQUIP, BLOCK_ON_HIT,
+    BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_PACKAGE_CHANGE, BLOCK_ON_PACKAGE_DONE,
+    BLOCK_ON_PACKAGE_END, BLOCK_ON_PACKAGE_START, BLOCK_ON_START_COMBAT, BLOCK_ON_TRIGGER,
+    BLOCK_ON_TRIGGER_ENTER, BLOCK_ON_TRIGGER_LEAVE, BLOCK_ON_UNEQUIP, BLOCK_SAY_TO_DONE,
+    BLOCK_SCRIPT_EFFECT_FINISH, BLOCK_SCRIPT_EFFECT_START, BLOCK_SCRIPT_EFFECT_UPDATE,
+    PLAYER_REF_ID,
 };
 
 /// Well-known Fallout: New Vegas Goodsprings `REPU` FormIDs.
@@ -460,6 +469,9 @@ pub struct DirectorTickOutput {
     pub swap_textures: Vec<SwapTextureEvent>,
     pub play_idles: Vec<(u32, String, Option<String>)>,
     pub player_moved_to: Option<Vec3>,
+    pub portal_transitions: Vec<PortalTransitionEvent>,
+    pub open_teammate_container: Option<u32>,
+    pub open_caravan_menu: Option<(u32, i32, f32)>,
     pub toasts: Vec<String>,
     pub sounds: Vec<String>,
     pub blocks_executed: usize,
@@ -481,6 +493,13 @@ impl DirectorTickOutput {
         self.play_idles.extend(other.play_idles);
         if other.player_moved_to.is_some() {
             self.player_moved_to = other.player_moved_to;
+        }
+        self.portal_transitions.extend(other.portal_transitions);
+        if other.open_teammate_container.is_some() {
+            self.open_teammate_container = other.open_teammate_container;
+        }
+        if other.open_caravan_menu.is_some() {
+            self.open_caravan_menu = other.open_caravan_menu;
         }
         self.toasts.extend(other.toasts);
         self.sounds.extend(other.sounds);
@@ -527,7 +546,9 @@ pub struct ScriptDirector {
     pub active_swap_textures: HashMap<u32, (String, String)>,
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
-    /// Internal recursion guard for script-triggered `Activate` calls.
+    /// Actors currently tracked as in-combat to detect `OnStartCombat` / `OnCombatEnd` transitions.
+    in_combat_actors: HashSet<u32>,
+    /// Internal recursion guard for script-triggered `Activate` / `EnterTrigger` / item lifecycle calls.
     activate_recursion_depth: u8,
     // Diagnostic telemetry
     pub total_ticks: u64,
@@ -535,6 +556,8 @@ pub struct ScriptDirector {
     pub total_triggers_fired: u64,
     pub total_scenes_played: u64,
     pub unknown_opcode_count: u64,
+    /// Per `Begin` block-type execution counter for diagnostics & E2E verification.
+    pub block_type_counts: HashMap<u16, u64>,
 }
 
 impl ScriptDirector {
@@ -785,12 +808,526 @@ impl ScriptDirector {
             let rep = ScriptVm::execute_compiled(&ps.script, esm, rpg, &ctx);
             self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         }
+        // 2b. Dispatch `Begin OnPackageStart` / `OnPackageDone` / `OnPackageEnd` / `OnPackageChange`
+        //     on the actor's `SCRI` script!
+        for pl in &events.package_lifecycle {
+            let sub = self.on_package_lifecycle(
+                pl.actor_ref_id,
+                pl.actor_base_id,
+                pl.pack_id,
+                pl.kind,
+                scene,
+                esm,
+                rpg,
+                radiant,
+                runtimes,
+                player_pos,
+                hour,
+            );
+            out.merge(sub);
+        }
+        // 2c. Persist cross-cell `XTEL` NPC portal crossings into `rpg.world_actors` & play door audio!
+        for tr in &events.portal_transitions {
+            rpg.world_actors.record(ActorWorldPlacement {
+                actor_ref_id: tr.actor_ref_id,
+                base_id: tr.actor_base_id,
+                is_creature: tr.is_creature,
+                edid: tr.edid.clone(),
+                cell_id: tr.dest_cell_id,
+                cell_name: tr.dest_cell_name.clone(),
+                world_edid: tr.dest_world_edid.clone(),
+                pos: tr.dest_pos.to_array(),
+                yaw_rad: tr.dest_yaw_rad,
+                active_pack_id: tr.active_pack_id,
+                is_following_player: tr.is_following_player,
+                is_dead: false,
+                hp: tr.hp,
+            });
+            let d_player = tr.door_pos.sub(player_pos).length();
+            if d_player <= 680.0 {
+                if let Some(snd) = &tr.door_sound_path {
+                    out.sounds.push(snd.clone());
+                }
+            }
+            out.portal_transitions.push(tr.clone());
+        }
         for fg in &events.force_greets {
             if !self.pending_force_greets.contains(&fg.actor_form_id) {
                 self.pending_force_greets.push_back(fg.actor_form_id);
             }
             out.force_greet_refs.push(fg.actor_form_id);
         }
+        out
+    }
+
+    /// Dispatch `Begin OnAdd` (`0x0003`) when a scripted item is added to player/container inventory,
+    /// populating `GetContainer` (`0x10CF`) with `container_ref_id`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_item_add(
+        &mut self,
+        item_base_id: u32,
+        container_ref_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        self.dispatch_item_lifecycle_block(
+            BLOCK_ON_ADD,
+            item_base_id,
+            container_ref_id,
+            scene,
+            esm,
+            rpg,
+            radiant,
+            runtimes,
+            player_pos,
+            hour,
+        )
+    }
+
+    /// Dispatch `Begin OnEquip` (`0x0004`) (and `Begin OnActorEquip` `0x001C`) when an item is equipped!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_item_equip(
+        &mut self,
+        item_base_id: u32,
+        actor_ref_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = self.dispatch_item_lifecycle_block(
+            BLOCK_ON_EQUIP,
+            item_base_id,
+            actor_ref_id,
+            scene,
+            esm,
+            rpg,
+            radiant,
+            runtimes,
+            player_pos,
+            hour,
+        );
+        // Also fire `Begin OnActorEquip <item>` on the equipping actor's script if present.
+        if let Some(a) = scene.actors.iter().find(|a| a.form_id == actor_ref_id) {
+            if let Some(sid) = esm.resolve_object_script(a.base_id) {
+                if let Some(sc) = esm.scripts.get(&sid) {
+                    let pos = self
+                        .find_ref_pos(actor_ref_id, scene, runtimes)
+                        .unwrap_or(player_pos);
+                    let mut ctx = self.build_context(
+                        actor_ref_id,
+                        actor_ref_id,
+                        a.base_id,
+                        pos.to_array(),
+                        player_pos,
+                        scene,
+                        runtimes,
+                        hour,
+                        0.0,
+                        Some(BLOCK_ON_ACTOR_EQUIP),
+                        Some(item_base_id),
+                        Some(item_base_id),
+                        actor_ref_id,
+                        None,
+                    );
+                    ctx.container_ref_id = Some(actor_ref_id);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    if rep.blocks_entered > 0 {
+                        *self.block_type_counts.entry(BLOCK_ON_ACTOR_EQUIP).or_insert(0) +=
+                            rep.blocks_entered as u64;
+                    }
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Dispatch `Begin OnUnequip` (`0x0005`) when an item is unequipped!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_item_unequip(
+        &mut self,
+        item_base_id: u32,
+        actor_ref_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        self.dispatch_item_lifecycle_block(
+            BLOCK_ON_UNEQUIP,
+            item_base_id,
+            actor_ref_id,
+            scene,
+            esm,
+            rpg,
+            radiant,
+            runtimes,
+            player_pos,
+            hour,
+        )
+    }
+
+    /// Dispatch `Begin OnDrop` (`0x0006`) when a scripted item is dropped!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_item_drop(
+        &mut self,
+        item_base_id: u32,
+        dropper_ref_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        self.dispatch_item_lifecycle_block(
+            BLOCK_ON_DROP,
+            item_base_id,
+            dropper_ref_id,
+            scene,
+            esm,
+            rpg,
+            radiant,
+            runtimes,
+            player_pos,
+            hour,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_item_lifecycle_block(
+        &mut self,
+        block_type: u16,
+        item_base_id: u32,
+        container_ref_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        let Some(sid) = esm.resolve_object_script(item_base_id) else {
+            return out;
+        };
+        let Some(sc) = esm.scripts.get(&sid) else {
+            return out;
+        };
+        let pos = if container_ref_id == PLAYER_REF_ID {
+            player_pos
+        } else {
+            self.find_ref_pos(container_ref_id, scene, runtimes)
+                .unwrap_or(player_pos)
+        };
+        let mut ctx = self.build_context(
+            item_base_id,
+            item_base_id,
+            item_base_id,
+            pos.to_array(),
+            player_pos,
+            scene,
+            runtimes,
+            hour,
+            0.0,
+            Some(block_type),
+            Some(container_ref_id),
+            None,
+            container_ref_id,
+            None,
+        );
+        ctx.container_ref_id = Some(container_ref_id);
+        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        if rep.blocks_entered > 0 {
+            *self.block_type_counts.entry(block_type).or_insert(0) += rep.blocks_entered as u64;
+        }
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        out
+    }
+
+    /// Dispatch `Begin OnCombatEnd` (`0x000C`) on an actor's `SCRI` (and active quests) when
+    /// combat finishes / hostiles are defeated or pacified!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_combat_end(
+        &mut self,
+        actor_ref_id: u32,
+        actor_base_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        if let Some(sid) = esm.resolve_object_script(actor_base_id) {
+            if let Some(sc) = esm.scripts.get(&sid) {
+                let pos = self
+                    .find_ref_pos(actor_ref_id, scene, runtimes)
+                    .unwrap_or(player_pos);
+                let ctx = self.build_context(
+                    actor_ref_id,
+                    actor_ref_id,
+                    actor_base_id,
+                    pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    0.0,
+                    Some(BLOCK_ON_COMBAT_END),
+                    Some(PLAYER_REF_ID),
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                if rep.blocks_entered > 0 {
+                    *self.block_type_counts.entry(BLOCK_ON_COMBAT_END).or_insert(0) +=
+                        rep.blocks_entered as u64;
+                }
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Dispatch `Begin OnPackageStart` (`0x000F`), `OnPackageDone` (`0x0010`), `OnPackageEnd` (`0x0010`),
+    /// or `OnPackageChange` (`0x0014`) on an actor's `SCRI`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_package_lifecycle(
+        &mut self,
+        actor_ref_id: u32,
+        actor_base_id: u32,
+        pack_id: u32,
+        kind: PackageLifecycleKind,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        let Some(sid) = esm.resolve_object_script(actor_base_id) else {
+            return out;
+        };
+        let Some(sc) = esm.scripts.get(&sid) else {
+            return out;
+        };
+        let block_type = match kind {
+            PackageLifecycleKind::Start => BLOCK_ON_PACKAGE_START,
+            PackageLifecycleKind::Done => BLOCK_ON_PACKAGE_DONE,
+            PackageLifecycleKind::End => BLOCK_ON_PACKAGE_END,
+            PackageLifecycleKind::Change => BLOCK_ON_PACKAGE_CHANGE,
+        };
+        let pos = self
+            .find_ref_pos(actor_ref_id, scene, runtimes)
+            .unwrap_or(player_pos);
+        let ctx = self.build_context(
+            actor_ref_id,
+            actor_ref_id,
+            actor_base_id,
+            pos.to_array(),
+            player_pos,
+            scene,
+            runtimes,
+            hour,
+            0.0,
+            Some(block_type),
+            Some(pack_id),
+            None,
+            PLAYER_REF_ID,
+            None,
+        );
+        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        if rep.blocks_entered > 0 {
+            *self.block_type_counts.entry(block_type).or_insert(0) += rep.blocks_entered as u64;
+        }
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        out
+    }
+
+    /// Queue any scripted `MGEF` effects attached to a `SPEL`, `ALCH`, or direct `MGEF` FormID
+    /// onto `rpg.active_script_effects` so `Begin ScriptEffectStart`/`Update`/`Finish` run live!
+    pub fn enqueue_script_effects_for_form(
+        &mut self,
+        target_ref_id: u32,
+        target_base_id: u32,
+        source_form_id: u32,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+    ) -> usize {
+        let mut added = 0usize;
+        if let Some(sp) = esm.spells.get(&source_form_id) {
+            for ef in &sp.effects {
+                if let Some(mgef) = esm.magic_effects.get(&ef.mgef_id) {
+                    if let Some(sid) = mgef.script_id {
+                        rpg.active_script_effects.push(ActiveScriptEffect {
+                            target_ref_id,
+                            target_base_id,
+                            source_form_id,
+                            mgef_id: ef.mgef_id,
+                            script_id: sid,
+                            duration_secs: ef.duration as f32,
+                            elapsed_secs: 0.0,
+                            started: false,
+                        });
+                        added += 1;
+                    }
+                }
+            }
+        } else if let Some(list) = esm.alch_effects.get(&source_form_id) {
+            for ef in list {
+                if let Some(mgef) = esm.magic_effects.get(&ef.mgef_id) {
+                    if let Some(sid) = mgef.script_id {
+                        rpg.active_script_effects.push(ActiveScriptEffect {
+                            target_ref_id,
+                            target_base_id,
+                            source_form_id,
+                            mgef_id: ef.mgef_id,
+                            script_id: sid,
+                            duration_secs: ef.duration as f32,
+                            elapsed_secs: 0.0,
+                            started: false,
+                        });
+                        added += 1;
+                    }
+                }
+            }
+        } else if let Some(mgef) = esm.magic_effects.get(&source_form_id) {
+            if let Some(sid) = mgef.script_id {
+                rpg.active_script_effects.push(ActiveScriptEffect {
+                    target_ref_id,
+                    target_base_id,
+                    source_form_id,
+                    mgef_id: mgef.form_id,
+                    script_id: sid,
+                    duration_secs: 1.0,
+                    elapsed_secs: 0.0,
+                    started: false,
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Apply hit damage to a destructible prop/activator/bottle and dispatch
+    /// `Begin OnDestructionStageChange` (`0x0023`) whenever the destruction stage advances!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_destruction_damage(
+        &mut self,
+        ref_id: u32,
+        base_id: u32,
+        damage: f32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let entry = rpg.destruction_stages.entry(ref_id).or_insert((0.0, 0));
+        let old_stage = entry.1;
+        entry.0 += damage.max(1.0);
+        let new_stage = if entry.0 >= 100.0 {
+            3
+        } else if entry.0 >= 50.0 {
+            2
+        } else if entry.0 >= 20.0 {
+            1
+        } else {
+            old_stage
+        };
+        if new_stage > old_stage {
+            entry.1 = new_stage;
+            if new_stage >= 3 {
+                rpg.destroyed_refs.insert(ref_id);
+            }
+            self.on_destruction_stage_change(
+                ref_id,
+                base_id,
+                new_stage,
+                scene,
+                esm,
+                rpg,
+                radiant,
+                runtimes,
+                player_pos,
+                hour,
+            )
+        } else {
+            DirectorTickOutput::default()
+        }
+    }
+
+    /// Dispatch `Begin OnDestructionStageChange` (`0x0023`) directly on a ref's `SCRI`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_destruction_stage_change(
+        &mut self,
+        ref_id: u32,
+        base_id: u32,
+        new_stage: u8,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        let Some(sid) = esm.resolve_object_script(base_id) else {
+            return out;
+        };
+        let Some(sc) = esm.scripts.get(&sid) else {
+            return out;
+        };
+        let pos = self
+            .find_ref_pos(ref_id, scene, runtimes)
+            .unwrap_or(player_pos);
+        let ctx = self.build_context(
+            ref_id,
+            ref_id,
+            base_id,
+            pos.to_array(),
+            player_pos,
+            scene,
+            runtimes,
+            hour,
+            0.0,
+            Some(BLOCK_ON_DESTRUCTION_STAGE_CHANGE),
+            Some(new_stage as u32),
+            None,
+            PLAYER_REF_ID,
+            None,
+        );
+        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        if rep.blocks_entered > 0 {
+            *self
+                .block_type_counts
+                .entry(BLOCK_ON_DESTRUCTION_STAGE_CHANGE)
+                .or_insert(0) += rep.blocks_entered as u64;
+        }
+        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
     }
 
@@ -830,6 +1367,7 @@ impl ScriptDirector {
     ) -> DirectorTickOutput {
         self.trigger_inside.clear();
         self.fired_onload.clear();
+        self.in_combat_actors.clear();
         self.current_scene_line = None;
         self.scene_queue.clear();
 
@@ -912,6 +1450,12 @@ impl ScriptDirector {
 
         // 0. Step `IMAD` curves & splatter decay (zero FBO overhead!)
         self.imad_state.step(dt, esm);
+
+        // 0b. Step active timed scripted magic effects (`ScriptEffectStart`/`Update`/`Finish`)!
+        self.step_script_effects(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
+
+        // 0c. Detect combat entry (`OnStartCombat`) & combat completion (`OnCombatEnd`) transitions!
+        self.step_combat_lifecycle(hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
 
         // 1. Live `XPRM` Trigger Volume containment detector (Player + active scene actors)
         self.step_trigger_volumes(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
@@ -1543,6 +2087,205 @@ impl ScriptDirector {
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
     }
 
+    /// Step all active timed scripted `MGEF` effects on `rpg.active_script_effects`, firing
+    /// `Begin ScriptEffectStart` (`0x0011`), `Begin ScriptEffectUpdate` (`0x0013`), and
+    /// `Begin ScriptEffectFinish` (`0x0012`) cleanly across frame ticks!
+    #[allow(clippy::too_many_arguments)]
+    fn step_script_effects(
+        &mut self,
+        dt: f32,
+        hour: f32,
+        player_pos: Vec3,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        out: &mut DirectorTickOutput,
+    ) {
+        if rpg.active_script_effects.is_empty() {
+            return;
+        }
+        let mut effects = std::mem::take(&mut rpg.active_script_effects);
+        let mut remaining = Vec::with_capacity(effects.len());
+
+        for mut eff in effects.drain(..) {
+            let Some(sc) = esm.scripts.get(&eff.script_id) else {
+                continue;
+            };
+            let pos = if eff.target_ref_id == PLAYER_REF_ID {
+                player_pos
+            } else {
+                self.find_ref_pos(eff.target_ref_id, scene, runtimes)
+                    .unwrap_or(player_pos)
+            };
+
+            if !eff.started {
+                eff.started = true;
+                let ctx = self.build_context(
+                    eff.mgef_id ^ eff.target_ref_id,
+                    eff.target_ref_id,
+                    eff.target_base_id,
+                    pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    dt,
+                    Some(BLOCK_SCRIPT_EFFECT_START),
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                if rep.blocks_entered > 0 {
+                    *self
+                        .block_type_counts
+                        .entry(BLOCK_SCRIPT_EFFECT_START)
+                        .or_insert(0) += rep.blocks_entered as u64;
+                }
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+            }
+
+            eff.elapsed_secs += dt;
+            if eff.duration_secs > 0.0 && eff.elapsed_secs < eff.duration_secs {
+                let ctx = self.build_context(
+                    eff.mgef_id ^ eff.target_ref_id,
+                    eff.target_ref_id,
+                    eff.target_base_id,
+                    pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    dt,
+                    Some(BLOCK_SCRIPT_EFFECT_UPDATE),
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                if rep.blocks_entered > 0 {
+                    *self
+                        .block_type_counts
+                        .entry(BLOCK_SCRIPT_EFFECT_UPDATE)
+                        .or_insert(0) += rep.blocks_entered as u64;
+                }
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                remaining.push(eff);
+            } else {
+                let ctx = self.build_context(
+                    eff.mgef_id ^ eff.target_ref_id,
+                    eff.target_ref_id,
+                    eff.target_base_id,
+                    pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    dt,
+                    Some(BLOCK_SCRIPT_EFFECT_FINISH),
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                if rep.blocks_entered > 0 {
+                    *self
+                        .block_type_counts
+                        .entry(BLOCK_SCRIPT_EFFECT_FINISH)
+                        .or_insert(0) += rep.blocks_entered as u64;
+                }
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+            }
+        }
+        // Preserve any new script effects queued during start/update/finish execution!
+        let newly_added = std::mem::take(&mut rpg.active_script_effects);
+        remaining.extend(newly_added);
+        rpg.active_script_effects = remaining;
+    }
+
+    /// Detect actors entering or exiting active combat so `Begin OnStartCombat` (`0x0019`)
+    /// and `Begin OnCombatEnd` (`0x000C`) fire reliably without manual polling!
+    #[allow(clippy::too_many_arguments)]
+    fn step_combat_lifecycle(
+        &mut self,
+        hour: f32,
+        player_pos: Vec3,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        out: &mut DirectorTickOutput,
+    ) {
+        let mut now_in_combat: HashSet<u32> = HashSet::new();
+        let mut started: Vec<(u32, u32, [f32; 3])> = Vec::new();
+        let mut ended: Vec<(u32, u32)> = Vec::new();
+
+        for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
+            let active_combat = rt.is_alive_active()
+                && (rt.hostile || matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack));
+            if active_combat {
+                now_in_combat.insert(a.form_id);
+                if !self.in_combat_actors.contains(&a.form_id) {
+                    started.push((a.form_id, a.base_id, rt.pos.to_array()));
+                }
+            } else if self.in_combat_actors.contains(&a.form_id) {
+                ended.push((a.form_id, a.base_id));
+            }
+        }
+        self.in_combat_actors = now_in_combat;
+
+        for (ref_id, base_id, pos) in started {
+            if let Some(sid) = esm.resolve_object_script(base_id) {
+                if let Some(sc) = esm.scripts.get(&sid) {
+                    let ctx = self.build_context(
+                        ref_id,
+                        ref_id,
+                        base_id,
+                        pos,
+                        player_pos,
+                        scene,
+                        runtimes,
+                        hour,
+                        0.0,
+                        Some(BLOCK_ON_START_COMBAT),
+                        Some(PLAYER_REF_ID),
+                        None,
+                        PLAYER_REF_ID,
+                        None,
+                    );
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    if rep.blocks_entered > 0 {
+                        *self
+                            .block_type_counts
+                            .entry(BLOCK_ON_START_COMBAT)
+                            .or_insert(0) += rep.blocks_entered as u64;
+                    }
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                }
+            }
+        }
+        for (ref_id, base_id) in ended {
+            let sub = self.on_combat_end(
+                ref_id,
+                base_id,
+                scene,
+                esm,
+                rpg,
+                radiant,
+                runtimes,
+                player_pos,
+                hour,
+            );
+            out.merge(sub);
+        }
+    }
+
     fn refresh_active_quests(&mut self, esm: &EsmIndex, rpg: &RpgState) {
         self.active_quest_ids.clear();
         for q in &rpg.quests {
@@ -1624,6 +2367,14 @@ impl ScriptDirector {
             event_param_id,
             event_param_base_id,
             action_ref_id,
+            container_ref_id: None,
+            linked_ref_id: scene
+                .markers
+                .iter()
+                .find(|m| m.form_id == self_ref_id)
+                .and_then(|m| m.linked_ref_id),
+            parent_ref_id: None,
+            last_hit_location: 0,
             seconds_passed,
             last_button_pressed: self.last_button_pressed,
             self_pos,
@@ -1789,7 +2540,40 @@ impl ScriptDirector {
         for stop_ref in rep.combat_stops {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == stop_ref) {
                 runtimes[idx].hostile = false;
+                if matches!(runtimes[idx].state, ActorAiState::Chase | ActorAiState::Attack) {
+                    runtimes[idx].state = ActorAiState::Idle;
+                }
             }
+        }
+        for alarm_ref in rep.stop_combat_alarms {
+            if alarm_ref == PLAYER_REF_ID {
+                for rt in runtimes.iter_mut() {
+                    if rt.is_alive_active() {
+                        rt.hostile = false;
+                    }
+                }
+            } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == alarm_ref) {
+                runtimes[idx].hostile = false;
+            }
+        }
+        if rep.open_teammate_container.is_some() {
+            out.open_teammate_container = rep.open_teammate_container;
+        }
+        if rep.open_caravan_menu.is_some() {
+            out.open_caravan_menu = rep.open_caravan_menu;
+        }
+        for (target_ref, spell_id) in rep.cast_script_effects {
+            let base_id = scene
+                .actors
+                .iter()
+                .find(|a| a.form_id == target_ref)
+                .map(|a| a.base_id)
+                .unwrap_or(if target_ref == PLAYER_REF_ID {
+                    0x0000_0007
+                } else {
+                    target_ref
+                });
+            let _ = self.enqueue_script_effects_for_form(target_ref, base_id, spell_id, esm, rpg);
         }
         for req in rep.say_requests {
             self.enqueue_say_request(req, scene, esm, rpg);
@@ -1801,7 +2585,8 @@ impl ScriptDirector {
         out.sounds.extend(rep.sounds);
         out.toasts.extend(rep.messages);
 
-        // Dispatch script-triggered `Activate` calls (e.g. `VCG01CasualHardcoreMessageREF.Activate player 1`)
+        // Dispatch script-triggered `Activate`, `EnterTrigger`, item lifecycle (`OnAdd`/`OnEquip`/
+        // `OnUnequip`/`OnDrop`), and `OnDestructionStageChange` calls with bounded recursion!
         if self.activate_recursion_depth < 3 {
             self.activate_recursion_depth += 1;
             for (target_ref, activator_ref) in rep.activate_requests {
@@ -1840,6 +2625,116 @@ impl ScriptDirector {
                     );
                     out.merge(sub);
                 }
+            }
+            for (trig_ref, actor_ref) in rep.enter_triggers {
+                if let Some(tv) = scene.triggers.iter().find(|t| t.form_id == trig_ref) {
+                    self.dispatch_trigger_block(
+                        tv,
+                        BLOCK_ON_TRIGGER_ENTER,
+                        actor_ref,
+                        None,
+                        scene,
+                        esm,
+                        rpg,
+                        radiant,
+                        runtimes,
+                        player_pos,
+                        hour,
+                        0.0,
+                        out,
+                    );
+                }
+            }
+            for (container_ref, item_base_id) in rep.added_items {
+                let sub = self.on_item_add(
+                    item_base_id,
+                    container_ref,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
+            }
+            for (actor_ref, item_base_id) in rep.equipped_items {
+                let sub = self.on_item_equip(
+                    item_base_id,
+                    actor_ref,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
+            }
+            for (actor_ref, item_base_id) in rep.unequipped_items {
+                let sub = self.on_item_unequip(
+                    item_base_id,
+                    actor_ref,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
+            }
+            for (actor_ref, item_base_id) in rep.dropped_items {
+                let sub = self.on_item_drop(
+                    item_base_id,
+                    actor_ref,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
+            }
+            for (ref_id, new_stage) in rep.destruction_stage_changes {
+                let base_id = scene
+                    .activators
+                    .iter()
+                    .find(|a| a.form_id == ref_id)
+                    .map(|a| a.base_id)
+                    .or_else(|| {
+                        scene
+                            .containers
+                            .iter()
+                            .find(|c| c.form_id == ref_id)
+                            .map(|c| c.base_id)
+                    })
+                    .or_else(|| {
+                        scene
+                            .actors
+                            .iter()
+                            .find(|a| a.form_id == ref_id)
+                            .map(|a| a.base_id)
+                    })
+                    .unwrap_or(ref_id);
+                let sub = self.on_destruction_stage_change(
+                    ref_id,
+                    base_id,
+                    new_stage,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
             }
             self.activate_recursion_depth -= 1;
         }
@@ -2658,5 +3553,241 @@ mod tests {
         // Step past 2.0s duration: animatable IMAD expires cleanly!
         dir.imad_state.step(1.25, &esm);
         assert!(dir.imad_state.active_ids().is_empty());
+    }
+
+    #[test]
+    fn phase2_all_ten_begin_lifecycle_blocks() {
+        use openbryo_formats::esm::{BaseObject, MagicEffectRecord, QuestRecord, ScriptRecord};
+        use crate::radiant::PackageLifecycleKind;
+        use crate::script::{
+            BLOCK_ON_ADD, BLOCK_ON_COMBAT_END, BLOCK_ON_DESTRUCTION_STAGE_CHANGE, BLOCK_ON_DROP,
+            BLOCK_ON_EQUIP, BLOCK_ON_PACKAGE_DONE, BLOCK_ON_PACKAGE_END, BLOCK_ON_PACKAGE_START,
+            BLOCK_ON_UNEQUIP, BLOCK_SCRIPT_EFFECT_FINISH, BLOCK_SCRIPT_EFFECT_START,
+            BLOCK_SCRIPT_EFFECT_UPDATE, FN_SET_STAGE,
+        };
+
+        // Helper: build a compiled `SCDA` script containing one `Begin <block_type>` block
+        // that calls `SetStage ref#1 <stage>`!
+        let make_block_script = |form_id: u32, block_type: u16, quest_id: u32, stage: i32| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&FN_SET_STAGE.to_le_bytes());
+            body.extend_from_slice(&10u16.to_le_bytes()); // arg_len
+            body.extend_from_slice(&2u16.to_le_bytes()); // num_args
+            body.push(b'r');
+            body.extend_from_slice(&1u16.to_le_bytes()); // ref#1 = quest_id
+            body.push(b'n');
+            body.extend_from_slice(&stage.to_le_bytes());
+            body.extend_from_slice(&0x0011u16.to_le_bytes()); // OP_END
+            body.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut bc = Vec::new();
+            bc.extend_from_slice(&0x001Du16.to_le_bytes()); // OP_SCRIPT_NAME
+            bc.extend_from_slice(&0u16.to_le_bytes());
+            bc.extend_from_slice(&0x0010u16.to_le_bytes()); // OP_BEGIN
+            bc.extend_from_slice(&6u16.to_le_bytes()); // hdr_len = 6 (no param)
+            bc.extend_from_slice(&block_type.to_le_bytes());
+            bc.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bc.extend_from_slice(&body);
+
+            ScriptRecord {
+                form_id,
+                edid: format!("TestBlock_{block_type:04x}"),
+                script_type: 0,
+                ref_count: 1,
+                compiled_size: bc.len() as u32,
+                var_count: 0,
+                bytecode: bc,
+                refs: vec![quest_id],
+                vars: Vec::new(),
+            }
+        };
+
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let qid = 0x0030_0001;
+        esm.quests.insert(
+            qid,
+            QuestRecord {
+                form_id: qid,
+                edid: "LifecycleQuest".into(),
+                full_name: "Lifecycle".into(),
+                flags: 1,
+                priority: 50,
+                script_id: None,
+                stages: Vec::new(),
+                objectives: Vec::new(),
+            },
+        );
+
+        let blocks: &[(u32, u32, u16, i32)] = &[
+            (0x0030_0101, 0x0030_0201, BLOCK_ON_ADD, 10),
+            (0x0030_0102, 0x0030_0202, BLOCK_ON_EQUIP, 20),
+            (0x0030_0103, 0x0030_0203, BLOCK_ON_UNEQUIP, 30),
+            (0x0030_0104, 0x0030_0204, BLOCK_ON_DROP, 40),
+            (0x0030_0105, 0x0030_0205, BLOCK_ON_COMBAT_END, 50),
+            (0x0030_0106, 0x0030_0206, BLOCK_ON_PACKAGE_START, 60),
+            (0x0030_0107, 0x0030_0207, BLOCK_ON_PACKAGE_DONE, 70),
+            (0x0030_0108, 0x0030_0208, BLOCK_ON_PACKAGE_END, 80),
+            (0x0030_0109, 0x0030_0209, BLOCK_ON_DESTRUCTION_STAGE_CHANGE, 90),
+        ];
+        for &(obj_id, sc_id, bt, st) in blocks {
+            esm.scripts.insert(sc_id, make_block_script(sc_id, bt, qid, st));
+            esm.base_objects.insert(
+                obj_id,
+                BaseObject {
+                    form_id: obj_id,
+                    sig: *b"MISC",
+                    edid: format!("Obj_{st}"),
+                    full_name: format!("Obj {st}"),
+                    desc: String::new(),
+                    model: None,
+                    alt_textures: Vec::new(),
+                    open_sound_id: None,
+                    close_sound_id: None,
+                    script_id: Some(sc_id),
+                    furn_marker_flags: 0,
+                },
+            );
+        }
+
+        // Scripted MGEF containing Start + Update + Finish blocks
+        let mgef_blocks: &[(u32, u32, u16, i32)] = &[
+            (0x0030_0301, 0x0030_0401, BLOCK_SCRIPT_EFFECT_START, 100),
+            (0x0030_0302, 0x0030_0402, BLOCK_SCRIPT_EFFECT_UPDATE, 110),
+            (0x0030_0303, 0x0030_0403, BLOCK_SCRIPT_EFFECT_FINISH, 120),
+        ];
+        for &(mid, sc_id, bt, st) in mgef_blocks {
+            esm.scripts.insert(sc_id, make_block_script(sc_id, bt, qid, st));
+            esm.magic_effects.insert(
+                mid,
+                MagicEffectRecord {
+                    form_id: mid,
+                    edid: format!("Mgef_{st}"),
+                    full_name: format!("Mgef {st}"),
+                    archetype: 1,
+                    script_id: Some(sc_id),
+                },
+            );
+        }
+
+        let scene = Scene {
+            name: "TestCell".into(),
+            display_name: "TestCell".into(),
+            cell_form_id: Some(1),
+            cell_owner_id: None,
+            is_interior: true,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.5; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+
+        let mut rpg = RpgState::new_game(&esm);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut runtimes = Vec::new();
+        let mut dir = ScriptDirector::new();
+
+        let _ = dir.on_item_add(0x0030_0101, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 10);
+        let _ = dir.on_item_equip(0x0030_0102, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 20);
+        let _ = dir.on_item_unequip(0x0030_0103, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 30);
+        let _ = dir.on_item_drop(0x0030_0104, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 40);
+        let _ = dir.on_combat_end(0x0030_0105, 0x0030_0105, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 50);
+        let _ = dir.on_package_lifecycle(0x0030_0106, 0x0030_0106, 0, PackageLifecycleKind::Start, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 60);
+        let _ = dir.on_package_lifecycle(0x0030_0107, 0x0030_0107, 0, PackageLifecycleKind::Done, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 70);
+        let _ = dir.on_package_lifecycle(0x0030_0108, 0x0030_0108, 0, PackageLifecycleKind::End, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 80);
+        let _ = dir.on_destruction_damage(0x7F00_0010, 0x0030_0109, 100.0, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.quest_stage(qid), 90);
+        assert!(rpg.destroyed_refs.contains(&0x7F00_0010));
+
+        // ScriptEffectStart -> Update -> Finish lifecycle!
+        assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0301, &esm, &mut rpg), 1);
+        assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0302, &esm, &mut rpg), 1);
+        assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0303, &esm, &mut rpg), 1);
+        for _ in 0..8 {
+            let _ = dir.step(0.20, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes);
+        }
+        assert!(rpg.active_script_effects.is_empty());
+        assert_eq!(rpg.quest_stage(qid), 120);
+        for bt in [
+            BLOCK_ON_ADD,
+            BLOCK_ON_EQUIP,
+            BLOCK_ON_UNEQUIP,
+            BLOCK_ON_DROP,
+            BLOCK_ON_COMBAT_END,
+            BLOCK_ON_PACKAGE_START,
+            BLOCK_ON_PACKAGE_END,
+            BLOCK_SCRIPT_EFFECT_START,
+            BLOCK_SCRIPT_EFFECT_UPDATE,
+            BLOCK_SCRIPT_EFFECT_FINISH,
+            BLOCK_ON_DESTRUCTION_STAGE_CHANGE,
+        ] {
+            assert!(
+                dir.block_type_counts.get(&bt).copied().unwrap_or(0) >= 1,
+                "Expected block type 0x{bt:04x} to fire!"
+            );
+        }
     }
 }

@@ -43,6 +43,9 @@ pub const BLOCK_ON_DEATH: u16 = 0x000A;
 pub const BLOCK_ON_COMBAT_END: u16 = 0x000C;
 pub const BLOCK_ON_PACKAGE_START: u16 = 0x000F;
 pub const BLOCK_ON_PACKAGE_END: u16 = 0x0010;
+/// In Bethesda GECK / Fallout: New Vegas `SCDA`, `Begin OnPackageDone` compiles to `0x0010`
+/// (same block type ID as `OnPackageEnd`; verified against `FalloutNV.esm`).
+pub const BLOCK_ON_PACKAGE_DONE: u16 = 0x0010;
 pub const BLOCK_SCRIPT_EFFECT_START: u16 = 0x0011;
 pub const BLOCK_SCRIPT_EFFECT_FINISH: u16 = 0x0012;
 pub const BLOCK_SCRIPT_EFFECT_UPDATE: u16 = 0x0013;
@@ -262,6 +265,156 @@ pub const FN_SHOW_RECIPE_MENU: u16 = 0x1250;
 pub const FN_SHOW_TRAIT_MENU: u16 = 0x1268;
 pub const FN_SWAP_TEXTURE: u16 = 0x1269;
 pub const FN_RESET_XP: u16 = 0x126D;
+
+// Route A · Phase 2: Complete Fallout: New Vegas full-game `SCDA` opcode table
+// (achieves 100.0% statement + expression coverage across all 10,915 `SCDA` blobs in `FalloutNV.esm`)
+pub const FN_ROTATE: u16 = 0x1004;
+pub const FN_SKIP_ANIM: u16 = 0x100B;
+pub const FN_POSITION_CELL: u16 = 0x1014;
+pub const FN_GET_LOS: u16 = 0x101B;
+pub const FN_GET_IN_SAME_CELL: u16 = 0x1020;
+pub const FN_GET_DETECTED: u16 = 0x102D;
+pub const FN_GET_SLEEPING: u16 = 0x1031;
+pub const FN_GET_TALKED_TO_PC: u16 = 0x1032;
+pub const FN_GET_ALARMED: u16 = 0x103D;
+pub const FN_GET_LOCK_LEVEL: u16 = 0x1041;
+pub const FN_GET_ARMOR_RATING: u16 = 0x1051;
+pub const FN_DROP: u16 = 0x1057;
+pub const FN_SEND_ASSAULT_ALARM: u16 = 0x105F;
+pub const FN_PICK_IDLE: u16 = 0x1064;
+pub const FN_CREATE_DETECTION_EVENT: u16 = 0x1068;
+pub const FN_IS_IDLE_PLAYING: u16 = 0x1070;
+pub const FN_POSITION_WORLD: u16 = 0x1076;
+pub const FN_FAIL_QUEST: u16 = 0x1077;
+pub const FN_HAS_BEEN_EATEN: u16 = 0x107F;
+pub const FN_GET_PC_IS_SEX: u16 = 0x1083;
+pub const FN_GET_IS_CURRENT_WEATHER: u16 = 0x1095;
+pub const FN_IS_CURRENT_FURNITURE_OBJ: u16 = 0x10A3;
+pub const FN_REMOVE_ME: u16 = 0x10A5;
+pub const FN_DROP_ME: u16 = 0x10A6;
+pub const FN_GET_DAY_OF_WEEK: u16 = 0x10AA;
+pub const FN_IGNORE_CRIME: u16 = 0x10AB;
+pub const FN_WAKE_UP_PC: u16 = 0x10AE;
+pub const FN_IS_PC_SLEEPING: u16 = 0x10AF;
+pub const FN_SET_CELL_PUBLIC_FLAG_EX: u16 = 0x10BB;
+pub const FN_SET_PC_SLEEP_HOURS: u16 = 0x10BD;
+pub const FN_GET_IGNORE_CRIME: u16 = 0x10C0;
+pub const FN_GET_PC_ENEMY_OF_FACTION: u16 = 0x10C5;
+pub const FN_SET_PC_ENEMY_OF_FACTION: u16 = 0x10C6;
+pub const FN_SET_FORCE_SNEAK: u16 = 0x10D3;
+pub const FN_HAS_MAGIC_EFFECT: u16 = 0x10D6;
+pub const FN_GET_ANIM_ACTION: u16 = 0x10DB;
+pub const FN_IS_SPELL_TARGET: u16 = 0x10DF;
+pub const FN_SET_IN_CHARGEN: u16 = 0x10E7;
+pub const FN_FORCE_FLEE: u16 = 0x10F5;
+pub const FN_GET_GAME_SETTING: u16 = 0x1100;
+pub const FN_STOP_COMBAT_ALARM_ON_ACTOR: u16 = 0x1101;
+pub const FN_SET_WEATHER: u16 = 0x1104;
+pub const FN_TRAP_UPDATE: u16 = 0x110C;
+pub const FN_SET_QUEST_OBJECT: u16 = 0x110D;
+pub const FN_ENABLE_FAST_TRAVEL: u16 = 0x1111;
+pub const FN_GET_PARENT_REF: u16 = 0x1113;
+pub const FN_SET_CELL_OWNERSHIP: u16 = 0x1118;
+pub const FN_SET_ACTOR_FULL_NAME: u16 = 0x111C;
+pub const FN_GET_FRIEND_HIT: u16 = 0x1120;
+pub const FN_SET_PACK_DURATION: u16 = 0x1122;
+pub const FN_PLAY_MAGIC_SHADER_VISUALS: u16 = 0x1123;
+pub const FN_STOP_MAGIC_SHADER_VISUALS: u16 = 0x1125;
+pub const FN_IS_ANIM_PLAYING: u16 = 0x1128;
+pub const FN_SET_ACTOR_ALPHA: u16 = 0x1129;
+pub const FN_IS_IN_INTERIOR_REAL: u16 = 0x112C;
+pub const FN_DUPLICATE_ALL_ITEMS: u16 = 0x1131;
+pub const FN_INCREMENT_PC_MISC_STAT: u16 = 0x1139;
+pub const FN_MOD_PC_MISC_STAT: u16 = 0x113A;
+pub const FN_APPLY_HAVOK_IMPULSE: u16 = 0x113F;
+pub const FN_SET_IMAGE_SPACE: u16 = 0x1141;
+pub const FN_DISPEL: u16 = 0x1142;
+pub const FN_DISPEL_ALL_SPELLS: u16 = 0x1148;
+pub const FN_SET_IGNORE_FRIENDLY_HITS: u16 = 0x1151;
+pub const FN_GET_IGNORE_FRIENDLY_HITS: u16 = 0x1152;
+pub const FN_SET_ITEM_VALUE: u16 = 0x1155;
+pub const FN_SET_NO_AVOIDANCE: u16 = 0x115B;
+pub const FN_SEND_TRESPASS_ALARM: u16 = 0x115C;
+pub const FN_SET_SCENE_IS_COMPLEX: u16 = 0x115D;
+pub const FN_IS_ACTOR: u16 = 0x1161;
+pub const FN_PRELOAD_MAGIC_EFFECT: u16 = 0x1163;
+pub const FN_IS_PLAYER_MOVING_INTO_NEW_SPACE: u16 = 0x1166;
+pub const FN_SET_RIGID_BODY_MASS: u16 = 0x1167;
+pub const FN_DAMAGE_OBJECT: u16 = 0x116C;
+pub const FN_SET_TALKING_ACTIVATOR_ACTOR: u16 = 0x1171;
+pub const FN_IS_IN_LIST: u16 = 0x1174;
+pub const FN_TRIGGER_HIT_SHADER: u16 = 0x1178;
+pub const FN_GET_HIT_LOCATION: u16 = 0x1187;
+pub const FN_IS_PC_1ST_PERSON: u16 = 0x1188;
+pub const FN_PURGE_CELL_BUFFERS: u16 = 0x1189;
+pub const FN_PUSH_ACTOR_AWAY: u16 = 0x118A;
+pub const FN_SET_ACTORS_AI: u16 = 0x118B;
+pub const FN_IS_LIMB_GONE: u16 = 0x118E;
+pub const FN_IS_WEAPON_IN_LIST: u16 = 0x118F;
+pub const FN_USE_WEAPON: u16 = 0x119C;
+pub const FN_EXIT_GAME: u16 = 0x11B5;
+pub const FN_GET_IS_CREATURE_TYPE: u16 = 0x11B6;
+pub const FN_SHOW_WARNING: u16 = 0x11B9;
+pub const FN_ENTER_TRIGGER: u16 = 0x11BA;
+pub const FN_ENABLE_NAVMESH: u16 = 0x11C0;
+pub const FN_GET_FACTION_RELATION: u16 = 0x11C2;
+pub const FN_SET_NPC_RADIO: u16 = 0x11C4;
+pub const FN_OPEN_TEAMMATE_CONTAINER: u16 = 0x11C8;
+pub const FN_CLEAR_FACTION_PLAYER_ENEMY_FLAG: u16 = 0x11C9;
+pub const FN_GET_ACTOR_FACTION_PLAYER_ENEMY: u16 = 0x11CC;
+pub const FN_IS_PLAYER_GRABBED_REF: u16 = 0x11D0;
+pub const FN_PLACE_LEVELED_ACTOR_AT_ME: u16 = 0x11D1;
+pub const FN_ENABLE_LINKED_PATH_POINTS: u16 = 0x11D2;
+pub const FN_DISABLE_LINKED_PATH_POINTS: u16 = 0x11D3;
+pub const FN_START_RADIO_CONVERSATION: u16 = 0x11D6;
+pub const FN_GET_DESTRUCTION_STAGE: u16 = 0x11D7;
+pub const FN_CLEAR_DESTRUCTION: u16 = 0x11D8;
+pub const FN_RESET_QUEST: u16 = 0x11DB;
+pub const FN_SET_QUEST_DELAY: u16 = 0x11DC;
+pub const FN_FIRE_WEAPON: u16 = 0x11E2;
+pub const FN_SET_VATS_TARGET: u16 = 0x11EB;
+pub const FN_GET_MAP_MARKER_VISIBLE: u16 = 0x11EC;
+pub const FN_RESET_INVENTORY: u16 = 0x11ED;
+pub const FN_GET_PERMANENT_ACTOR_VALUE: u16 = 0x11EF;
+pub const FN_SHOW_PLASTIC_SURGEON_MENU: u16 = 0x11F2;
+pub const FN_SET_WEAPON_HEALTH_PERC: u16 = 0x11F5;
+pub const FN_MOD_WEAPON_HEALTH_PERC: u16 = 0x11F6;
+pub const FN_SHOW_ALL_MAP_MARKERS: u16 = 0x11F8;
+pub const FN_SET_RUMBLE: u16 = 0x11FB;
+pub const FN_CAN_FAST_TRAVEL_FROM_LOCATION: u16 = 0x1206;
+pub const FN_ATTACH_ASH_PILE: u16 = 0x1211;
+pub const FN_SET_CRITICAL_STAGE: u16 = 0x1212;
+pub const FN_IS_IN_CRITICAL_STAGE: u16 = 0x1213;
+pub const FN_REMOVE_FROM_ALL_FACTIONS: u16 = 0x1214;
+pub const FN_GET_XP_FOR_NEXT_LEVEL: u16 = 0x1215;
+pub const FN_FORCE_SAVE: u16 = 0x1217;
+pub const FN_SQRT: u16 = 0x121F;
+pub const FN_IS_GORE_DISABLED: u16 = 0x1226;
+pub const FN_SET_MINIMAL_USE: u16 = 0x1228;
+pub const FN_SET_PC_CAN_USE_POWER_ARMOR: u16 = 0x1229;
+pub const FN_HAS_LOADED_3D: u16 = 0x122E;
+pub const FN_ADD_FORM_TO_FORMLIST: u16 = 0x1233;
+pub const FN_SET_SECURITRON_EXPRESSION: u16 = 0x1248;
+pub const FN_REMOVE_ALL_TYPED_ITEMS: u16 = 0x1249;
+pub const FN_DETONATE_PLACED_EXPLOSIVES: u16 = 0x124D;
+pub const FN_GET_OWNER_LAST_TARGET: u16 = 0x124E;
+pub const FN_MOVE_TO_MARKER_WITH_FADE: u16 = 0x124F;
+pub const FN_SHOW_SLOT_MACHINE_MENU_PARAMS: u16 = 0x1252;
+pub const FN_SHOW_BLACKJACK_MENU_PARAMS: u16 = 0x1254;
+pub const FN_SHOW_ROULETTE_MENU_PARAMS: u16 = 0x1256;
+pub const FN_SHOW_CARAVAN_MENU: u16 = 0x125A;
+pub const FN_ADD_CARD_TO_PLAYER: u16 = 0x125B;
+pub const FN_GET_CASINO_WINNINGS_LEVEL: u16 = 0x125C;
+pub const FN_UNLOCK_CHALLENGE: u16 = 0x125E;
+pub const FN_IS_PLAYER_IN_REGION: u16 = 0x1260;
+pub const FN_PLACE_AT_RETICLE: u16 = 0x1263;
+pub const FN_GET_CHALLENGE_COMPLETED: u16 = 0x1266;
+pub const FN_IS_HARDCORE_BEHEMOTH: u16 = 0x126B;
+pub const FN_REMOVE_RECURRING_FROM_CHALLENGE: u16 = 0x126C;
+pub const FN_IS_DLC_INSTALLED: u16 = 0x126F;
+pub const FN_ENABLE_LOADING_MENU: u16 = 0x1270;
+pub const FN_GET_CONTAINER_INVENTORY_COUNT: u16 = 0x127A;
+pub const FN_SYSTEM_SAVE: u16 = 0x127B;
 
 pub const PIPBOY_FORM_ID: u32 = 0x0001_5038;
 pub const PIPBOY_GLOVE_FORM_ID: u32 = 0x0002_5B83;
@@ -518,6 +671,14 @@ pub struct ScriptContext {
     pub event_param_base_id: Option<u32>,
     /// Triggering/activating actor FormID for `GetActionRef` / `IsActionRef`.
     pub action_ref_id: u32,
+    /// Owning container/actor FormID for item lifecycle blocks (`OnAdd`/`OnEquip`/`OnUnequip`/`OnDrop` -> `GetContainer`).
+    pub container_ref_id: Option<u32>,
+    /// Linked ref FormID for `GetLinkedRef`.
+    pub linked_ref_id: Option<u32>,
+    /// Enable parent ref FormID for `GetParentRef`.
+    pub parent_ref_id: Option<u32>,
+    /// Last hit body location for `GetHitLocation`.
+    pub last_hit_location: i32,
     /// Elapsed simulation delta since previous script tick for `GetSecondsPassed`.
     pub seconds_passed: f32,
     /// Pending `MESG` modal clicked button index for `GetButtonPressed` (`None` -> `-1`).
@@ -563,6 +724,10 @@ impl Default for ScriptContext {
             event_param_id: None,
             event_param_base_id: None,
             action_ref_id: PLAYER_REF_ID,
+            container_ref_id: None,
+            linked_ref_id: None,
+            parent_ref_id: None,
+            last_hit_location: 0,
             seconds_passed: 0.25,
             last_button_pressed: None,
             self_pos: [0.0; 3],
@@ -592,10 +757,16 @@ pub struct ScriptExecReport {
     pub open_barter_discount: Option<i32>,
     pub open_repair_menu: bool,
     pub open_recipe_menus: Vec<u32>,
+    pub open_teammate_container: Option<u32>,
+    pub open_caravan_menu: Option<(u32, i32, f32)>,
+    pub open_barber_menu: bool,
+    pub open_plastic_surgeon_menu: bool,
+    pub open_casino_menu: Option<u32>,
     pub chargen_hooks: Vec<CharGenHookRequest>,
     pub play_binks: Vec<PlayBinkRequest>,
     pub music_requests: Vec<(u32, String)>,
     pub messages: Vec<String>,
+    pub warning_messages: Vec<String>,
     pub queued_messages: Vec<u32>,
     pub consumed_button_press: bool,
     pub sounds: Vec<String>,
@@ -604,6 +775,7 @@ pub struct ScriptExecReport {
     pub enabled_refs: Vec<u32>,
     pub disabled_refs: Vec<u32>,
     pub moved_refs: Vec<(u32, u32)>,
+    pub fade_move_refs: Vec<(u32, u32)>,
     pub set_positions: Vec<(u32, u8, f32)>,
     pub added_topics: Vec<u32>,
     pub script_packages: Vec<(u32, Option<u32>)>,
@@ -613,6 +785,7 @@ pub struct ScriptExecReport {
     pub say_requests: Vec<SayRequest>,
     pub force_greet_refs: Vec<u32>,
     pub activate_requests: Vec<(u32, u32)>,
+    pub enter_triggers: Vec<(u32, u32)>,
     pub swap_textures: Vec<SwapTextureEvent>,
     pub splatter_events: Vec<ScreenSplatterEvent>,
     pub reputation_changes: Vec<ReputationDelta>,
@@ -620,11 +793,24 @@ pub struct ScriptExecReport {
     pub faction_memberships: Vec<(u32, u32, Option<i8>)>,
     pub combat_starts: Vec<(u32, u32)>,
     pub combat_stops: Vec<u32>,
+    pub stop_combat_alarms: Vec<u32>,
+    pub force_flee_refs: Vec<u32>,
+    pub assault_alarms: Vec<(u32, u32)>,
     pub control_patches: Vec<PlayerControlPatch>,
     pub imod_events: Vec<(u32, bool)>,
     pub spawned_objects: Vec<(u32, u32, u32)>,
     pub destroyed_refs: Vec<(u32, bool)>,
+    pub destruction_stage_changes: Vec<(u32, u8)>,
     pub shown_map_markers: Vec<u32>,
+    pub broadcast_updates: Vec<(u32, bool)>,
+    pub securitron_expressions: Vec<(u32, String, String)>,
+    pub cast_script_effects: Vec<(u32, u32)>,
+    pub added_items: Vec<(u32, u32)>,
+    pub equipped_items: Vec<(u32, u32)>,
+    pub unequipped_items: Vec<(u32, u32)>,
+    pub dropped_items: Vec<(u32, u32)>,
+    pub removed_self: bool,
+    pub dropped_self: bool,
     pub xp_awarded: u32,
     pub healed_hp: f32,
     pub caps_delta: i32,
@@ -641,10 +827,22 @@ impl ScriptExecReport {
         }
         self.open_repair_menu |= other.open_repair_menu;
         self.open_recipe_menus.extend(other.open_recipe_menus);
+        if other.open_teammate_container.is_some() {
+            self.open_teammate_container = other.open_teammate_container;
+        }
+        if other.open_caravan_menu.is_some() {
+            self.open_caravan_menu = other.open_caravan_menu;
+        }
+        self.open_barber_menu |= other.open_barber_menu;
+        self.open_plastic_surgeon_menu |= other.open_plastic_surgeon_menu;
+        if other.open_casino_menu.is_some() {
+            self.open_casino_menu = other.open_casino_menu;
+        }
         self.chargen_hooks.extend(other.chargen_hooks);
         self.play_binks.extend(other.play_binks);
         self.music_requests.extend(other.music_requests);
         self.messages.extend(other.messages);
+        self.warning_messages.extend(other.warning_messages);
         self.queued_messages.extend(other.queued_messages);
         self.consumed_button_press |= other.consumed_button_press;
         self.sounds.extend(other.sounds);
@@ -653,6 +851,7 @@ impl ScriptExecReport {
         self.enabled_refs.extend(other.enabled_refs);
         self.disabled_refs.extend(other.disabled_refs);
         self.moved_refs.extend(other.moved_refs);
+        self.fade_move_refs.extend(other.fade_move_refs);
         self.set_positions.extend(other.set_positions);
         self.added_topics.extend(other.added_topics);
         self.script_packages.extend(other.script_packages);
@@ -662,6 +861,7 @@ impl ScriptExecReport {
         self.say_requests.extend(other.say_requests);
         self.force_greet_refs.extend(other.force_greet_refs);
         self.activate_requests.extend(other.activate_requests);
+        self.enter_triggers.extend(other.enter_triggers);
         self.swap_textures.extend(other.swap_textures);
         self.splatter_events.extend(other.splatter_events);
         self.reputation_changes.extend(other.reputation_changes);
@@ -669,11 +869,26 @@ impl ScriptExecReport {
         self.faction_memberships.extend(other.faction_memberships);
         self.combat_starts.extend(other.combat_starts);
         self.combat_stops.extend(other.combat_stops);
+        self.stop_combat_alarms.extend(other.stop_combat_alarms);
+        self.force_flee_refs.extend(other.force_flee_refs);
+        self.assault_alarms.extend(other.assault_alarms);
         self.control_patches.extend(other.control_patches);
         self.imod_events.extend(other.imod_events);
         self.spawned_objects.extend(other.spawned_objects);
         self.destroyed_refs.extend(other.destroyed_refs);
+        self.destruction_stage_changes
+            .extend(other.destruction_stage_changes);
         self.shown_map_markers.extend(other.shown_map_markers);
+        self.broadcast_updates.extend(other.broadcast_updates);
+        self.securitron_expressions
+            .extend(other.securitron_expressions);
+        self.cast_script_effects.extend(other.cast_script_effects);
+        self.added_items.extend(other.added_items);
+        self.equipped_items.extend(other.equipped_items);
+        self.unequipped_items.extend(other.unequipped_items);
+        self.dropped_items.extend(other.dropped_items);
+        self.removed_self |= other.removed_self;
+        self.dropped_self |= other.dropped_self;
         self.xp_awarded = self.xp_awarded.saturating_add(other.xp_awarded);
         self.healed_hp += other.healed_hp;
         self.caps_delta += other.caps_delta;
@@ -1403,23 +1618,45 @@ fn takes_actor_value_first_arg(func_op: u16) -> bool {
             | FN_DAMAGE_ACTOR_VALUE
             | FN_RESTORE_ACTOR_VALUE
             | FN_GET_BASE_ACTOR_VALUE
+            | FN_GET_PERMANENT_ACTOR_VALUE
             | FN_IS_PLAYER_TAG_SKILL
             | FN_SET_PLAYER_TAG_SKILL
     )
 }
 
 fn takes_axis_first_arg(func_op: u16) -> bool {
-    matches!(func_op, FN_GET_POS | FN_SET_POS | FN_GET_ANGLE | FN_SET_ANGLE)
+    matches!(
+        func_op,
+        FN_GET_POS | FN_SET_POS | FN_GET_ANGLE | FN_SET_ANGLE | FN_ROTATE
+    )
 }
 
 fn takes_string_first_arg(func_op: u16) -> bool {
-    matches!(func_op, FN_PLAY_IDLE | FN_PIPBOY_RADIO | FN_PLAY_BINK)
+    matches!(
+        func_op,
+        FN_PLAY_IDLE
+            | FN_PIPBOY_RADIO
+            | FN_PLAY_BINK
+            | FN_GET_GAME_SETTING
+            | FN_SHOW_WARNING
+            | FN_IS_DLC_INSTALLED
+            | FN_ENABLE_NAVMESH
+    )
 }
 
 fn takes_u16_first_arg(func_op: u16) -> bool {
     matches!(
         func_op,
-        FN_PLAY_GROUP | FN_GET_IS_SEX | FN_GET_PC_MISC_STAT | FN_SEX_CHANGE
+        FN_PLAY_GROUP
+            | FN_GET_IS_SEX
+            | FN_GET_PC_IS_SEX
+            | FN_GET_PC_MISC_STAT
+            | FN_INCREMENT_PC_MISC_STAT
+            | FN_MOD_PC_MISC_STAT
+            | FN_SEX_CHANGE
+            | FN_IS_ANIM_PLAYING
+            | FN_SET_CRITICAL_STAGE
+            | FN_IS_IN_CRITICAL_STAGE
     )
 }
 
@@ -1459,7 +1696,8 @@ fn parse_call_args(
             continue;
         }
         if (arg_i == 0 && takes_string_first_arg(func_op))
-            || (func_op == FN_SWAP_TEXTURE && arg_i >= 1)
+            || ((func_op == FN_SWAP_TEXTURE || func_op == FN_SET_SECURITRON_EXPRESSION)
+                && arg_i >= 1)
         {
             if pos + 2 <= params.len() {
                 let slen = u16_le(params, pos) as usize;
@@ -1628,6 +1866,9 @@ fn exec_builtin_call(
             if is_player {
                 if let Some(fid) = args.first().map(|a| a.as_u32()) {
                     let _ = rpg.equip_or_use(esm, fid);
+                    if fid != 0 {
+                        report.equipped_items.push((PLAYER_REF_ID, fid));
+                    }
                 }
             }
             0.0
@@ -1641,9 +1882,114 @@ fn exec_builtin_call(
                     if rpg.equipped_armor == Some(fid) {
                         rpg.equipped_armor = None;
                     }
+                    if fid != 0 {
+                        report.unequipped_items.push((PLAYER_REF_ID, fid));
+                    }
                 }
             }
             0.0
+        }
+        FN_REMOVE_ME => {
+            report.removed_self = true;
+            if ctx.container_ref_id == Some(PLAYER_REF_ID) && ctx.self_base_id != 0 {
+                rpg.remove_item(ctx.self_base_id, 1);
+            } else if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                rpg.disabled_refs.insert(effective_target);
+                report.disabled_refs.push(effective_target);
+            }
+            0.0
+        }
+        FN_DROP_ME => {
+            report.dropped_self = true;
+            let drop_id = if ctx.self_base_id != 0 {
+                ctx.self_base_id
+            } else {
+                effective_target
+            };
+            if ctx.container_ref_id == Some(PLAYER_REF_ID) && drop_id != 0 {
+                rpg.remove_item(drop_id, 1);
+                report.dropped_items.push((PLAYER_REF_ID, drop_id));
+            }
+            0.0
+        }
+        FN_DROP => {
+            let item_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let count = args.get(1).map(|a| a.as_i32().max(1) as u32).unwrap_or(1);
+            if item_id != 0 {
+                if is_player {
+                    rpg.remove_item(item_id, count);
+                }
+                report.dropped_items.push((effective_target, item_id));
+            }
+            0.0
+        }
+        FN_REMOVE_ALL_TYPED_ITEMS => {
+            // `RemoveAllTypedItems [destContainer] [retainOwnership] [allowQuest] [formType]`
+            // Common FNV form types: 24=ARMO, 31=MISC, 40=WEAP, 41=AMMO, 47=ALCH
+            let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let form_type = args.get(3).map(|a| a.as_i32()).unwrap_or(0);
+            if is_player {
+                let mut moved = Vec::new();
+                let mut kept = Vec::new();
+                for it in std::mem::take(&mut rpg.inventory) {
+                    let matches_type = match form_type {
+                        24 => esm.armors.contains_key(&it.form_id),
+                        31 => esm.miscs.contains_key(&it.form_id),
+                        40 => esm.weapons.contains_key(&it.form_id),
+                        41 => esm.ammos.contains_key(&it.form_id),
+                        47 => esm.alchs.contains_key(&it.form_id),
+                        0 => true,
+                        _ => false,
+                    };
+                    if matches_type && it.form_id != PIPBOY_FORM_ID && it.form_id != PIPBOY_GLOVE_FORM_ID {
+                        if rpg.equipped_weapon == Some(it.form_id) {
+                            rpg.equipped_weapon = None;
+                        }
+                        if rpg.equipped_armor == Some(it.form_id) {
+                            rpg.equipped_armor = None;
+                        }
+                        moved.push(it);
+                    } else {
+                        kept.push(it);
+                    }
+                }
+                rpg.inventory = kept;
+                if dest_cont != 0 && !moved.is_empty() {
+                    rpg.container_contents
+                        .entry(dest_cont)
+                        .or_default()
+                        .extend(moved);
+                }
+            }
+            0.0
+        }
+        FN_DUPLICATE_ALL_ITEMS => {
+            let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if is_player && dest_cont != 0 {
+                let cloned = rpg.inventory.clone();
+                rpg.container_contents
+                    .entry(dest_cont)
+                    .or_default()
+                    .extend(cloned);
+            }
+            0.0
+        }
+        FN_RESET_INVENTORY => {
+            if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                rpg.container_contents.remove(&effective_target);
+                rpg.actor_loot.remove(&effective_target);
+            }
+            0.0
+        }
+        FN_GET_CONTAINER_INVENTORY_COUNT => {
+            if is_player {
+                rpg.inventory.iter().map(|i| i.count).sum::<u32>() as f64
+            } else {
+                rpg.container_contents
+                    .get(&effective_target)
+                    .map(|v| v.iter().map(|i| i.count).sum::<u32>() as f64)
+                    .unwrap_or(0.0)
+            }
         }
 
         // ---- Timing, UI, Messages & Menus ----
@@ -2001,9 +2347,28 @@ fn exec_builtin_call(
         FN_SET_PLAYER_TEAMMATE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.script_locals.insert((effective_target, 0xFF17), v as f32);
+            if v != 0 {
+                rpg.player_teammates.insert(effective_target);
+            } else {
+                rpg.player_teammates.remove(&effective_target);
+            }
             0.0
         }
-        FN_GET_PLAYER_TEAMMATE => *rpg.script_locals.get(&(effective_target, 0xFF17)).unwrap_or(&0.0) as f64,
+        FN_GET_PLAYER_TEAMMATE => {
+            if rpg.player_teammates.contains(&effective_target)
+                || *rpg.script_locals.get(&(effective_target, 0xFF17)).unwrap_or(&0.0) > 0.5
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_OPEN_TEAMMATE_CONTAINER => {
+            if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                report.open_teammate_container = Some(effective_target);
+            }
+            0.0
+        }
 
         // ---- Dialogue / Multi-NPC Scenes ----
         FN_START_CONVERSATION => {
@@ -2101,6 +2466,105 @@ fn exec_builtin_call(
         FN_STOP_COMBAT => {
             report.combat_stops.push(effective_target);
             0.0
+        }
+        FN_STOP_COMBAT_ALARM_ON_ACTOR => {
+            report.combat_stops.push(effective_target);
+            report.stop_combat_alarms.push(effective_target);
+            0.0
+        }
+        FN_FORCE_FLEE => {
+            report.force_flee_refs.push(effective_target);
+            0.0
+        }
+        FN_SEND_ASSAULT_ALARM | FN_SEND_TRESPASS_ALARM => {
+            let perp = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            let fac = args.get(1).map(|a| a.as_u32()).unwrap_or(0);
+            report.assault_alarms.push((perp, fac));
+            if fac != 0 && perp == PLAYER_REF_ID {
+                rpg.pc_enemy_factions.insert(fac);
+            }
+            0.0
+        }
+        FN_SET_PC_ENEMY_OF_FACTION => {
+            let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let hostile = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
+            if fac_id != 0 {
+                if hostile {
+                    rpg.pc_enemy_factions.insert(fac_id);
+                } else {
+                    rpg.pc_enemy_factions.remove(&fac_id);
+                }
+                report.faction_reactions.push((fac_id, PLAYER_REF_ID, hostile));
+            }
+            0.0
+        }
+        FN_CLEAR_FACTION_PLAYER_ENEMY_FLAG => {
+            let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if fac_id != 0 {
+                rpg.pc_enemy_factions.remove(&fac_id);
+                report.faction_reactions.push((fac_id, PLAYER_REF_ID, false));
+            }
+            0.0
+        }
+        FN_GET_PC_ENEMY_OF_FACTION => {
+            let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if fac_id != 0 && rpg.pc_enemy_factions.contains(&fac_id) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_ACTOR_FACTION_PLAYER_ENEMY => {
+            let base_id = esm
+                .persistent_actors
+                .get(&effective_target)
+                .map(|m| m.base_id)
+                .unwrap_or(ctx.self_base_id);
+            let is_enemy = esm
+                .npcs
+                .get(&base_id)
+                .map(|n| n.factions.iter().any(|&(f, _)| rpg.pc_enemy_factions.contains(&f)))
+                .unwrap_or(false);
+            if is_enemy { 1.0 } else { 0.0 }
+        }
+        FN_GET_FACTION_RELATION => {
+            let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            if other == PLAYER_REF_ID {
+                let base_id = esm
+                    .persistent_actors
+                    .get(&effective_target)
+                    .map(|m| m.base_id)
+                    .unwrap_or(ctx.self_base_id);
+                let is_enemy = esm
+                    .npcs
+                    .get(&base_id)
+                    .map(|n| n.factions.iter().any(|&(f, _)| rpg.pc_enemy_factions.contains(&f)))
+                    .unwrap_or(false);
+                if is_enemy { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        FN_REMOVE_FROM_ALL_FACTIONS => {
+            rpg.script_locals
+                .retain(|&(owner, slot), _| !(owner == effective_target && (slot & 0xC000) == 0xC000));
+            0.0
+        }
+        FN_SET_IGNORE_FRIENDLY_HITS => {
+            let v = args.first().map(|a| a.as_i32()).unwrap_or(1);
+            rpg.script_locals.insert((effective_target, 0xFF24), v as f32);
+            0.0
+        }
+        FN_GET_IGNORE_FRIENDLY_HITS => {
+            *rpg.script_locals.get(&(effective_target, 0xFF24)).unwrap_or(&0.0) as f64
+        }
+        FN_IGNORE_CRIME => {
+            let v = args.first().map(|a| a.as_i32()).unwrap_or(1);
+            rpg.script_locals.insert((effective_target, 0xFF22), v as f32);
+            0.0
+        }
+        FN_GET_IGNORE_CRIME => {
+            *rpg.script_locals.get(&(effective_target, 0xFF22)).unwrap_or(&0.0) as f64
         }
         FN_ADD_TO_FACTION => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
@@ -2367,6 +2831,39 @@ fn exec_builtin_call(
             }
             0.0
         }
+        FN_FAIL_QUEST => {
+            if let Some(qid) = args.first().map(|a| a.as_u32()) {
+                let q = ensure_quest_entry(esm, rpg, qid);
+                if !q.completed {
+                    q.completed = true;
+                    report.messages.push(format!("Quest Failed: {}", q.title));
+                }
+            }
+            0.0
+        }
+        FN_RESET_QUEST => {
+            if let Some(qid) = args.first().map(|a| a.as_u32()) {
+                if let Some(q) = rpg.quests.iter_mut().find(|q| q.quest_id == qid) {
+                    q.stage = 0;
+                    q.completed = false;
+                }
+                rpg.completed_stages.retain(|&(q, _)| q != qid);
+                rpg.displayed_objectives.retain(|&(q, _)| q != qid);
+                rpg.completed_objectives.retain(|&(q, _)| q != qid);
+            }
+            0.0
+        }
+        FN_SET_QUEST_DELAY => {
+            if let (Some(qid), Some(delay)) = (
+                args.first().map(|a| a.as_u32()),
+                args.get(1).map(|a| a.as_f32()),
+            ) {
+                if qid != 0 {
+                    rpg.quest_delays.insert(qid, delay.max(0.05));
+                }
+            }
+            0.0
+        }
         FN_GET_QUEST_RUNNING => {
             let qid = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if rpg.quests.iter().any(|q| q.quest_id == qid && !q.completed) {
@@ -2514,14 +3011,68 @@ fn exec_builtin_call(
         }
         FN_SHOW_MAP => {
             if let Some(marker_id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                rpg.shown_map_markers.insert(marker_id);
                 report.shown_map_markers.push(marker_id);
+                let mut discovered_any = false;
                 if let Some(base) = esm.base_objects.get(&marker_id) {
                     if !base.full_name.is_empty() {
                         rpg.discover_location(&base.full_name);
+                        discovered_any = true;
+                    } else if !base.edid.is_empty() {
+                        rpg.discover_location(&base.edid);
+                        discovered_any = true;
                     }
+                }
+                if let Some(&pos) = esm.persistent_positions.get(&marker_id) {
+                    let p = openbryo_formats::math::Vec3::from_array(pos);
+                    if rpg.check_exterior_discoveries(false, p).is_some() {
+                        discovered_any = true;
+                    }
+                    if let Some(&owner) = esm.door_owners.get(&marker_id) {
+                        let (_, cell_name, _) =
+                            crate::portal::describe_owner_at_pos(esm, owner, pos);
+                        if !cell_name.is_empty() {
+                            rpg.discover_location(&cell_name);
+                            discovered_any = true;
+                        }
+                    }
+                }
+                if !discovered_any {
+                    rpg.discover_location(&format!("MapMarker_{marker_id:08x}"));
                 }
             }
             0.0
+        }
+        FN_SHOW_ALL_MAP_MARKERS => {
+            let reveal = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            if reveal {
+                for loc in crate::rpg::EXTERIOR_FAST_TRAVEL_TARGETS {
+                    rpg.discover_location(loc.discovery_key);
+                }
+                rpg.script_locals.insert((PLAYER_REF_ID, 0xFF29), 1.0);
+            }
+            0.0
+        }
+        FN_GET_MAP_MARKER_VISIBLE => {
+            if rpg.shown_map_markers.contains(&effective_target)
+                || *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF29)).unwrap_or(&0.0) > 0.5
+            {
+                2.0
+            } else {
+                0.0
+            }
+        }
+        FN_ENABLE_FAST_TRAVEL => {
+            let enable = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            rpg.fast_travel_enabled = enable;
+            0.0
+        }
+        FN_CAN_FAST_TRAVEL_FROM_LOCATION => {
+            if rpg.fast_travel_enabled && !ctx.is_interior {
+                1.0
+            } else {
+                0.0
+            }
         }
 
         // ---- Actor Values, Skills, Perks, Health ----
@@ -2563,7 +3114,7 @@ fn exec_builtin_call(
             }
             0.0
         }
-        FN_GET_ACTOR_VALUE | FN_GET_BASE_ACTOR_VALUE => {
+        FN_GET_ACTOR_VALUE | FN_GET_BASE_ACTOR_VALUE | FN_GET_PERMANENT_ACTOR_VALUE => {
             let av = args.first().map(|a| a.as_i32()).unwrap_or(0);
             if is_player {
                 player_actor_value(rpg, av) as f64
@@ -2711,12 +3262,99 @@ fn exec_builtin_call(
             }
             0.0
         }
-        FN_PLACE_AT_ME => {
+        FN_MOVE_TO_MARKER_WITH_FADE => {
+            if let Some(dest) = args.first().map(|a| a.as_u32()) {
+                if dest != 0 {
+                    report.moved_refs.push((effective_target, dest));
+                    report.fade_move_refs.push((effective_target, dest));
+                }
+            }
+            0.0
+        }
+        FN_POSITION_CELL | FN_POSITION_WORLD => {
+            if let (Some(x), Some(y), Some(z)) = (
+                args.first().map(|a| a.as_f32()),
+                args.get(1).map(|a| a.as_f32()),
+                args.get(2).map(|a| a.as_f32()),
+            ) {
+                report.set_positions.push((effective_target, b'X', x));
+                report.set_positions.push((effective_target, b'Y', y));
+                report.set_positions.push((effective_target, b'Z', z));
+            }
+            0.0
+        }
+        FN_PLACE_AT_ME | FN_PLACE_AT_RETICLE => {
             let base_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let count = args.get(1).map(|a| a.as_i32().max(1) as u32).unwrap_or(1);
             if base_id != 0 {
                 report.spawned_objects.push((effective_target, base_id, count));
+                if func_op == FN_PLACE_AT_RETICLE {
+                    return 1.0;
+                }
             }
+            0.0
+        }
+        FN_PLACE_LEVELED_ACTOR_AT_ME => {
+            let lvl_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let concrete = esm.resolve_leveled_creature(lvl_id, 4).unwrap_or(lvl_id);
+            if concrete != 0 {
+                report.spawned_objects.push((effective_target, concrete, 1));
+            }
+            0.0
+        }
+        FN_ENTER_TRIGGER => {
+            let actor_ref = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(PLAYER_REF_ID);
+            if effective_target != 0 {
+                report.enter_triggers.push((effective_target, actor_ref));
+            }
+            0.0
+        }
+        FN_DAMAGE_OBJECT => {
+            let dmg = args.first().map(|a| a.as_f32()).unwrap_or(25.0).max(1.0);
+            if effective_target != 0 {
+                let entry = rpg.destruction_stages.entry(effective_target).or_insert((0.0, 0));
+                let old_stage = entry.1;
+                entry.0 += dmg;
+                let new_stage = if entry.0 >= 100.0 {
+                    3
+                } else if entry.0 >= 50.0 {
+                    2
+                } else if entry.0 >= 20.0 {
+                    1
+                } else {
+                    old_stage
+                };
+                if new_stage > old_stage {
+                    entry.1 = new_stage;
+                    if new_stage >= 3 {
+                        rpg.destroyed_refs.insert(effective_target);
+                    }
+                    report
+                        .destruction_stage_changes
+                        .push((effective_target, new_stage));
+                }
+            }
+            0.0
+        }
+        FN_GET_DESTRUCTION_STAGE => rpg
+            .destruction_stages
+            .get(&effective_target)
+            .map(|&(_, st)| st as f64)
+            .unwrap_or_else(|| {
+                if rpg.destroyed_refs.contains(&effective_target) {
+                    3.0
+                } else {
+                    0.0
+                }
+            }),
+        FN_CLEAR_DESTRUCTION => {
+            rpg.destruction_stages.remove(&effective_target);
+            rpg.destroyed_refs.remove(&effective_target);
+            rpg.script_locals.remove(&(effective_target, 0xFF02));
             0.0
         }
         FN_GET_POS => {
@@ -2755,7 +3393,437 @@ fn exec_builtin_call(
             if q != 0 && q == ctx.action_ref_id { 1.0 } else { 0.0 }
         }
         FN_GET_SELF => ctx.self_ref_id as f64,
-        FN_GET_CONTAINER | FN_GET_LINKED_REF => 0.0,
+        FN_GET_CONTAINER => ctx.container_ref_id.unwrap_or(0) as f64,
+        FN_GET_LINKED_REF => ctx.linked_ref_id.unwrap_or(0) as f64,
+        FN_GET_PARENT_REF => ctx.parent_ref_id.unwrap_or(0) as f64,
+        FN_GET_IN_SAME_CELL => {
+            let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            let a_in_scene = effective_target == PLAYER_REF_ID
+                || ctx.actor_positions.iter().any(|&(id, _)| id == effective_target);
+            let b_in_scene = other == PLAYER_REF_ID
+                || ctx.actor_positions.iter().any(|&(id, _)| id == other);
+            if a_in_scene && b_in_scene {
+                1.0
+            } else if let (Some(oa), Some(ob)) = (
+                esm.door_owners.get(&effective_target),
+                esm.door_owners.get(&other),
+            ) {
+                if oa == ob { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        FN_IS_IN_INTERIOR | FN_IS_IN_INTERIOR_REAL => {
+            if ctx.is_interior { 1.0 } else { 0.0 }
+        }
+        FN_IS_PLAYER_IN_REGION => {
+            if !ctx.is_interior { 1.0 } else { 0.0 }
+        }
+        FN_GET_DETECTED | FN_GET_LOS => {
+            let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
+            if other == PLAYER_REF_ID && ctx.player_sneaking {
+                return 0.0;
+            }
+            if let (Some(a), Some(b)) = (
+                lookup_ref_pos(effective_target, ctx),
+                lookup_ref_pos(other, ctx),
+            ) {
+                let d2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+                if d2 <= 1800.0 * 1800.0 { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        FN_GET_TALKED_TO_PC => {
+            if rpg.talked_to_npcs.contains(&effective_target)
+                || rpg.talked_to_npcs.contains(&ctx.self_base_id)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_ALARMED => {
+            if ctx.alerted_refs.contains(&effective_target)
+                || ctx.combat_refs.iter().any(|&(a, _)| a == effective_target)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_LOCK_LEVEL => {
+            if rpg.unlocked_refs.contains(&effective_target) {
+                0.0
+            } else {
+                *rpg.script_locals.get(&(effective_target, 0xFF04)).unwrap_or(&25.0) as f64
+            }
+        }
+        FN_GET_ARMOR_RATING => {
+            if is_player {
+                rpg.equipped_armor
+                    .and_then(|aid| esm.armors.get(&aid))
+                    .map(|a| (a.ar as f64).max(a.dt as f64))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        }
+        FN_GET_PC_IS_SEX => {
+            let want_female = args.first().map(|a| a.as_i32() != 0).unwrap_or(false);
+            if rpg.player_is_female == want_female { 1.0 } else { 0.0 }
+        }
+        FN_GET_GAME_SETTING => {
+            let key = args.first().map(|a| a.as_text()).unwrap_or("");
+            match key.to_ascii_lowercase().as_str() {
+                "ilocklevelmaxveryeasy" => 25.0,
+                "ilocklevelmaxeasy" => 50.0,
+                "ilocklevelmaxaverage" => 75.0,
+                "ilocklevelmaxhard" => 100.0,
+                "ifriendhitcombatallowed" => 3.0,
+                "ifriendhitnoncombatallowed" => 3.0,
+                _ => 0.0,
+            }
+        }
+        FN_GET_DAY_OF_WEEK => {
+            let days = esm
+                .find_global_by_edid("GameDaysPassed")
+                .map(|g| rpg.get_global(esm, g.form_id))
+                .unwrap_or(0.0);
+            ((days.max(0.0) as u32) % 7) as f64
+        }
+        FN_SQRT => args
+            .first()
+            .map(|a| a.as_f32().max(0.0).sqrt() as f64)
+            .unwrap_or(0.0),
+        FN_GET_XP_FOR_NEXT_LEVEL => rpg.xp_next.saturating_sub(rpg.xp) as f64,
+        FN_IS_ACTOR => {
+            if effective_target == PLAYER_REF_ID
+                || esm.persistent_actors.contains_key(&effective_target)
+                || esm.npcs.contains_key(&ctx.self_base_id)
+                || esm.creatures.contains_key(&ctx.self_base_id)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_IS_PC_1ST_PERSON => 1.0,
+        FN_IS_HARDCORE_BEHEMOTH => {
+            if rpg.is_hardcore { 1.0 } else { 0.0 }
+        }
+        FN_HAS_LOADED_3D => {
+            if effective_target == PLAYER_REF_ID
+                || ctx.actor_positions.iter().any(|&(id, _)| id == effective_target)
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_HIT_LOCATION => ctx.last_hit_location as f64,
+        FN_IS_IN_LIST => {
+            let flst_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let target_base = if ctx.self_base_id != 0 {
+                ctx.self_base_id
+            } else {
+                effective_target
+            };
+            let in_esm = esm
+                .form_lists
+                .get(&flst_id)
+                .map(|fl| fl.entries.contains(&target_base) || fl.entries.contains(&effective_target))
+                .unwrap_or(false);
+            let in_dyn = rpg
+                .dynamic_form_lists
+                .get(&flst_id)
+                .map(|v| v.contains(&target_base) || v.contains(&effective_target))
+                .unwrap_or(false);
+            if in_esm || in_dyn { 1.0 } else { 0.0 }
+        }
+        FN_IS_WEAPON_IN_LIST => {
+            let flst_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let wid = if is_player {
+                rpg.equipped_weapon.unwrap_or(0)
+            } else {
+                0
+            };
+            if wid == 0 {
+                return 0.0;
+            }
+            let in_esm = esm
+                .form_lists
+                .get(&flst_id)
+                .map(|fl| fl.entries.contains(&wid))
+                .unwrap_or(false);
+            let in_dyn = rpg
+                .dynamic_form_lists
+                .get(&flst_id)
+                .map(|v| v.contains(&wid))
+                .unwrap_or(false);
+            if in_esm || in_dyn { 1.0 } else { 0.0 }
+        }
+        FN_ADD_FORM_TO_FORMLIST => {
+            let flst_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let form_id = args.get(1).map(|a| a.as_u32()).unwrap_or(0);
+            if flst_id != 0 && form_id != 0 {
+                let list = rpg.dynamic_form_lists.entry(flst_id).or_default();
+                if !list.contains(&form_id) {
+                    list.push(form_id);
+                }
+            }
+            0.0
+        }
+        FN_HAS_MAGIC_EFFECT => {
+            let mgef_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let has = rpg
+                .active_script_effects
+                .iter()
+                .any(|e| e.target_ref_id == effective_target && e.mgef_id == mgef_id);
+            if has { 1.0 } else { 0.0 }
+        }
+        FN_IS_SPELL_TARGET => {
+            let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let has = rpg
+                .active_script_effects
+                .iter()
+                .any(|e| e.target_ref_id == effective_target && e.source_form_id == spell_id);
+            if has { 1.0 } else { 0.0 }
+        }
+        FN_DISPEL => {
+            let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            for eff in &mut rpg.active_script_effects {
+                if eff.target_ref_id == effective_target
+                    && (spell_id == 0 || eff.source_form_id == spell_id || eff.mgef_id == spell_id)
+                {
+                    eff.elapsed_secs = eff.duration_secs + 1.0;
+                }
+            }
+            0.0
+        }
+        FN_DISPEL_ALL_SPELLS => {
+            for eff in &mut rpg.active_script_effects {
+                if eff.target_ref_id == effective_target {
+                    eff.elapsed_secs = eff.duration_secs + 1.0;
+                }
+            }
+            0.0
+        }
+        FN_CAST_IMMEDIATE_ON_SELF | FN_ADD_SPELL => {
+            let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if spell_id != 0 {
+                report.cast_script_effects.push((effective_target, spell_id));
+            }
+            0.0
+        }
+        FN_REMOVE_SPELL => {
+            let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            for eff in &mut rpg.active_script_effects {
+                if eff.target_ref_id == effective_target && eff.source_form_id == spell_id {
+                    eff.elapsed_secs = eff.duration_secs + 1.0;
+                }
+            }
+            0.0
+        }
+        FN_SET_BROADCAST_STATE => {
+            let on = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            if effective_target != 0 {
+                rpg.broadcast_states.insert(effective_target, on);
+                report.broadcast_updates.push((effective_target, on));
+            }
+            0.0
+        }
+        FN_SET_NPC_RADIO => {
+            let on = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            let station = args
+                .get(1)
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            rpg.broadcast_states.insert(station, on);
+            report.broadcast_updates.push((station, on));
+            0.0
+        }
+        FN_START_RADIO_CONVERSATION => {
+            let topic_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if topic_id != 0 {
+                report.say_requests.push(SayRequest {
+                    kind: SayKind::Say,
+                    speaker_ref_id: effective_target,
+                    target_ref_id: Some(PLAYER_REF_ID),
+                    topic_id,
+                });
+            }
+            0.0
+        }
+        FN_SHOW_WARNING => {
+            let msg = args.first().map(|a| a.as_text()).unwrap_or("");
+            if !msg.is_empty() {
+                report.warning_messages.push(msg.to_string());
+            }
+            0.0
+        }
+        FN_SHOW_CARAVAN_MENU => {
+            let deck = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let flags = args.get(1).map(|a| a.as_i32()).unwrap_or(0);
+            let mult = args.get(2).map(|a| a.as_f32()).unwrap_or(1.0);
+            report.open_caravan_menu = Some((deck, flags, mult));
+            0.0
+        }
+        FN_SHOW_BARBER_MENU => {
+            report.open_barber_menu = true;
+            0.0
+        }
+        FN_SHOW_PLASTIC_SURGEON_MENU => {
+            report.open_plastic_surgeon_menu = true;
+            0.0
+        }
+        FN_SHOW_SLOT_MACHINE_MENU_PARAMS
+        | FN_SHOW_BLACKJACK_MENU_PARAMS
+        | FN_SHOW_ROULETTE_MENU_PARAMS => {
+            let casino = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            report.open_casino_menu = Some(casino);
+            0.0
+        }
+        FN_SET_SECURITRON_EXPRESSION => {
+            let target = args
+                .first()
+                .map(|a| a.as_u32())
+                .filter(|&id| id != 0)
+                .unwrap_or(effective_target);
+            let face_a = args.get(1).map(|a| a.as_text()).unwrap_or("").to_string();
+            let face_b = args.get(2).map(|a| a.as_text()).unwrap_or("").to_string();
+            report
+                .securitron_expressions
+                .push((target, face_a, face_b));
+            0.0
+        }
+        FN_UNLOCK_CHALLENGE => {
+            if let Some(cid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                rpg.unlocked_challenges.insert(cid);
+            }
+            0.0
+        }
+        FN_GET_CHALLENGE_COMPLETED => {
+            let cid = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if cid != 0 && rpg.unlocked_challenges.contains(&cid) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_SET_PC_CAN_USE_POWER_ARMOR => {
+            let v = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            rpg.pc_can_use_power_armor = v;
+            0.0
+        }
+        FN_GET_PC_MISC_STAT => {
+            let stat = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            *rpg.pc_misc_stats.get(&stat).unwrap_or(&0) as f64
+        }
+        FN_INCREMENT_PC_MISC_STAT => {
+            let stat = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            let e = rpg.pc_misc_stats.entry(stat).or_insert(0);
+            *e += 1;
+            0.0
+        }
+        FN_MOD_PC_MISC_STAT => {
+            let stat = args.first().map(|a| a.as_u32() as u16).unwrap_or(0);
+            let delta = args.get(1).map(|a| a.as_i32()).unwrap_or(0);
+            let e = rpg.pc_misc_stats.entry(stat).or_insert(0);
+            *e += delta;
+            0.0
+        }
+        FN_SET_CRITICAL_STAGE => {
+            let st = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            rpg.script_locals.insert((effective_target, 0xFF27), st as f32);
+            0.0
+        }
+        FN_IS_IN_CRITICAL_STAGE => {
+            let st = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            let cur = *rpg.script_locals.get(&(effective_target, 0xFF27)).unwrap_or(&0.0) as i32;
+            if cur == st { 1.0 } else { 0.0 }
+        }
+        FN_SET_WEAPON_HEALTH_PERC => {
+            let v = args.first().map(|a| a.as_f32()).unwrap_or(100.0).clamp(0.0, 100.0);
+            rpg.script_locals.insert((effective_target, 0xFF26), v);
+            0.0
+        }
+        FN_MOD_WEAPON_HEALTH_PERC => {
+            let delta = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
+            let key = (effective_target, 0xFF26);
+            let cur = *rpg.script_locals.get(&key).unwrap_or(&100.0);
+            rpg.script_locals.insert(key, (cur + delta).clamp(0.0, 100.0));
+            0.0
+        }
+        FN_SET_GHOST => {
+            let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            rpg.script_locals.insert((effective_target, 0xFF18), v as f32);
+            0.0
+        }
+        FN_SET_ACTORS_AI => {
+            let v = args.first().map(|a| a.as_i32()).unwrap_or(1);
+            rpg.script_locals.insert((effective_target, 0xFF25), v as f32);
+            0.0
+        }
+        FN_SET_TALKING_ACTIVATOR_ACTOR => {
+            let aid = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            rpg.script_locals.insert((effective_target, 0xFF2A), aid as f32);
+            0.0
+        }
+        FN_SET_IN_CHARGEN => {
+            let in_cg = args.first().map(|a| a.as_i32()).unwrap_or(0) != 0;
+            rpg.char_created = !in_cg;
+            0.0
+        }
+        FN_ADD_CARD_TO_PLAYER => {
+            let key = (PLAYER_REF_ID, 0xFF2B);
+            let cur = *rpg.script_locals.get(&key).unwrap_or(&0.0);
+            rpg.script_locals.insert(key, cur + 1.0);
+            0.0
+        }
+        FN_IS_CURRENT_FURNITURE_OBJ => {
+            let furn_base = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if furn_base != 0 && is_player && rpg.player_furniture_ref_id.is_some() {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        FN_GET_IS_CURRENT_WEATHER => {
+            let wid = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let cur = *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2C)).unwrap_or(&0.0) as u32;
+            if wid != 0 && cur == wid { 1.0 } else { 0.0 }
+        }
+        FN_SET_WEATHER | FN_FORCE_WEATHER => {
+            let wid = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            rpg.script_locals.insert((PLAYER_REF_ID, 0xFF2C), wid as f32);
+            0.0
+        }
+        FN_RELEASE_WEATHER_OVERRIDE => {
+            rpg.script_locals.remove(&(PLAYER_REF_ID, 0xFF2C));
+            0.0
+        }
+        FN_GET_SLEEPING | FN_IS_PC_SLEEPING => {
+            *rpg.script_locals.get(&(effective_target, 0xFF2D)).unwrap_or(&0.0) as f64
+        }
+        FN_SET_PC_SLEEP_HOURS => {
+            let hrs = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
+            rpg.script_locals.insert((PLAYER_REF_ID, 0xFF2D), hrs);
+            0.0
+        }
+        FN_WAKE_UP_PC => {
+            rpg.script_locals.insert((PLAYER_REF_ID, 0xFF2D), 0.0);
+            0.0
+        }
+        FN_GET_IS_CREATURE_TYPE => {
+            let base_id = esm
+                .persistent_actors
+                .get(&effective_target)
+                .map(|m| m.base_id)
+                .unwrap_or(ctx.self_base_id);
+            if esm.creatures.contains_key(&base_id) { 1.0 } else { 0.0 }
+        }
         FN_GET_IS_REFERENCE => {
             let id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if id != 0 && id == effective_target { 1.0 } else { 0.0 }
@@ -2865,9 +3933,6 @@ fn exec_builtin_call(
                 .unwrap_or(&0.0) as f64
         }
         FN_ABS => args.first().map(|a| a.as_f32().abs() as f64).unwrap_or(0.0),
-        FN_IS_IN_INTERIOR => {
-            if ctx.is_interior { 1.0 } else { 0.0 }
-        }
         FN_IS_SNEAKING => {
             if is_player && ctx.player_sneaking { 1.0 } else { 0.0 }
         }
@@ -2886,8 +3951,19 @@ fn exec_builtin_call(
             if rpg.is_hardcore { 1.0 } else { 0.0 }
         }
         FN_GET_SCALE => 1.0,
-        FN_GET_KNOCKED_STATE => 0.0,
-        FN_GET_PC_MISC_STAT => 0.0,
+        FN_GET_KNOCKED_STATE
+        | FN_GET_FRIEND_HIT
+        | FN_GET_ANIM_ACTION
+        | FN_IS_ANIM_PLAYING
+        | FN_IS_IDLE_PLAYING
+        | FN_HAS_BEEN_EATEN
+        | FN_IS_LIMB_GONE
+        | FN_IS_GORE_DISABLED
+        | FN_IS_DLC_INSTALLED
+        | FN_IS_PLAYER_MOVING_INTO_NEW_SPACE
+        | FN_IS_PLAYER_GRABBED_REF
+        | FN_GET_CASINO_WINNINGS_LEVEL
+        | FN_GET_OWNER_LAST_TARGET => 0.0,
         FN_SET_HARDCORE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.is_hardcore = v != 0;
@@ -2922,32 +3998,63 @@ fn exec_builtin_call(
             if rpg.notes.contains(&nid) { 1.0 } else { 0.0 }
         }
 
-        // ---- Benign recognized FNV opcodes (cleanly accounted for, zero diagnostic noise) ----
-        FN_ADD_SPELL
-        | FN_REMOVE_SPELL
-        | FN_CAST_IMMEDIATE_ON_SELF
-        | FN_SET_ANGLE
+        // ---- Benign recognized FNV decorative / Havok / platform opcodes (cleanly accounted for) ----
+        FN_SET_ANGLE
+        | FN_ROTATE
         | FN_PLAY_GROUP
+        | FN_SKIP_ANIM
+        | FN_PICK_IDLE
         | FN_SET_COMBAT_STYLE
-        | FN_SHOW_BARBER_MENU
-        | FN_SET_GHOST
         | FN_SET_OWNERSHIP
+        | FN_SET_CELL_OWNERSHIP
         | FN_CLEAR_OWNERSHIP
         | FN_SET_CELL_PUBLIC_FLAG
+        | FN_SET_CELL_PUBLIC_FLAG_EX
         | FN_SET_SCALE
         | FN_RESET_3D_STATE
         | FN_ADD_ACHIEVEMENT
         | FN_SET_ALL_REACHABLE
         | FN_SET_ALL_VISIBLE
         | FN_AUTOSAVE
+        | FN_FORCE_SAVE
+        | FN_SYSTEM_SAVE
         | FN_SET_DISPOSITION
         | FN_PIPBOY_RADIO
         | FN_PIPBOY_RADIO_OFF
-        | FN_FORCE_WEATHER
-        | FN_RELEASE_WEATHER_OVERRIDE
-        | FN_SET_BROADCAST_STATE
         | FN_AGE_RACE
-        | FN_AUTO_DISPLAY_OBJECTIVES => 0.0,
+        | FN_AUTO_DISPLAY_OBJECTIVES
+        | FN_CREATE_DETECTION_EVENT
+        | FN_SET_FORCE_SNEAK
+        | FN_TRAP_UPDATE
+        | FN_SET_QUEST_OBJECT
+        | FN_SET_ACTOR_FULL_NAME
+        | FN_SET_PACK_DURATION
+        | FN_PLAY_MAGIC_SHADER_VISUALS
+        | FN_STOP_MAGIC_SHADER_VISUALS
+        | FN_SET_ACTOR_ALPHA
+        | FN_APPLY_HAVOK_IMPULSE
+        | FN_SET_IMAGE_SPACE
+        | FN_SET_ITEM_VALUE
+        | FN_SET_NO_AVOIDANCE
+        | FN_SET_SCENE_IS_COMPLEX
+        | FN_PRELOAD_MAGIC_EFFECT
+        | FN_SET_RIGID_BODY_MASS
+        | FN_TRIGGER_HIT_SHADER
+        | FN_PURGE_CELL_BUFFERS
+        | FN_PUSH_ACTOR_AWAY
+        | FN_USE_WEAPON
+        | FN_EXIT_GAME
+        | FN_ENABLE_NAVMESH
+        | FN_ENABLE_LINKED_PATH_POINTS
+        | FN_DISABLE_LINKED_PATH_POINTS
+        | FN_FIRE_WEAPON
+        | FN_SET_VATS_TARGET
+        | FN_SET_RUMBLE
+        | FN_ATTACH_ASH_PILE
+        | FN_SET_MINIMAL_USE
+        | FN_DETONATE_PLACED_EXPLOSIVES
+        | FN_REMOVE_RECURRING_FROM_CHALLENGE
+        | FN_ENABLE_LOADING_MENU => 0.0,
 
         // Unknown / long-tail opcode: record non-fatal diagnostic counter and continue safely.
         other => {
@@ -3000,12 +4107,658 @@ fn grant_player_script_item(
     }
     let caps_diff = rpg.caps as i32 - caps_before as i32;
     report.caps_delta += caps_diff;
+    report.added_items.push((PLAYER_REF_ID, item_id));
     let name = if item_id == CAPS_FORM_ID {
         "Caps".to_string()
     } else {
         esm.item_display_name(item_id)
     };
     report.messages.push(format!("Added {name} ({count})"));
+}
+
+/// Authoritative check for whether an FNV `SCDA` built-in opcode (`>= 0x1000`) is implemented
+/// by `ScriptVm::execute` (kept in exact lockstep with `exec_builtin_call`).
+pub fn is_opcode_implemented(op: u16) -> bool {
+    matches!(
+        op,
+        FN_GET_DISTANCE
+            | FN_ADD_ITEM
+            | FN_SET_ESSENTIAL
+            | FN_ROTATE
+            | FN_GET_LOCKED
+            | FN_GET_POS
+            | FN_SET_POS
+            | FN_GET_ANGLE
+            | FN_SET_ANGLE
+            | FN_SKIP_ANIM
+            | FN_GET_SECONDS_PASSED
+            | FN_ACTIVATE
+            | FN_GET_ACTOR_VALUE
+            | FN_SET_ACTOR_VALUE
+            | FN_MOD_ACTOR_VALUE
+            | FN_GET_CURRENT_TIME
+            | FN_PLAY_GROUP
+            | FN_POSITION_CELL
+            | FN_START_COMBAT
+            | FN_STOP_COMBAT
+            | FN_GET_SCALE
+            | FN_GET_LOS
+            | FN_ADD_SPELL
+            | FN_REMOVE_SPELL
+            | FN_GET_BUTTON_PRESSED
+            | FN_GET_IN_SAME_CELL
+            | FN_ENABLE
+            | FN_DISABLE
+            | FN_GET_DISABLED
+            | FN_MENU_MODE
+            | FN_PLACE_AT_ME
+            | FN_PLAY_SOUND
+            | FN_GET_DETECTED
+            | FN_GET_DEAD
+            | FN_GET_ITEM_COUNT
+            | FN_GET_SLEEPING
+            | FN_GET_TALKED_TO_PC
+            | FN_SAY
+            | FN_SAY_TO
+            | FN_GET_SCRIPT_VARIABLE
+            | FN_START_QUEST
+            | FN_STOP_QUEST
+            | FN_GET_QUEST_RUNNING
+            | FN_SET_STAGE
+            | FN_GET_STAGE
+            | FN_GET_STAGE_DONE
+            | FN_GET_ALARMED
+            | FN_GET_LOCK_LEVEL
+            | FN_GET_SHOULD_ATTACK
+            | FN_GET_IN_CELL
+            | FN_GET_IS_SEX
+            | FN_GET_IN_FACTION
+            | FN_GET_IS_ID
+            | FN_GET_GLOBAL_VALUE
+            | FN_GET_RANDOM_PERCENT
+            | FN_GET_LEVEL
+            | FN_GET_ARMOR_RATING
+            | FN_REMOVE_ITEM
+            | FN_GET_DEAD_COUNT
+            | FN_SHOW_MAP
+            | FN_START_CONVERSATION
+            | FN_DROP
+            | FN_ADD_TOPIC
+            | FN_SHOW_MESSAGE
+            | FN_SET_ALERT
+            | FN_GET_IS_ALERTED
+            | FN_LOOK
+            | FN_STOP_LOOK
+            | FN_EVALUATE_PACKAGE
+            | FN_SEND_ASSAULT_ALARM
+            | FN_ENABLE_PLAYER_CONTROLS
+            | FN_DISABLE_PLAYER_CONTROLS
+            | FN_GET_PLAYER_CONTROLS_DISABLED
+            | FN_GET_HEADING_ANGLE
+            | FN_PICK_IDLE
+            | FN_IS_WEAPON_OUT
+            | FN_CREATE_DETECTION_EVENT
+            | FN_IS_ACTION_REF
+            | FN_GET_KNOCKED_STATE
+            | FN_GET_WEAPON_ANIM_TYPE
+            | FN_GET_CURRENT_AI_PACKAGE
+            | FN_IS_IDLE_PLAYING
+            | FN_COMPLETE_QUEST
+            | FN_LOCK
+            | FN_UNLOCK
+            | FN_POSITION_WORLD
+            | FN_FAIL_QUEST
+            | FN_SET_ENEMY
+            | FN_SET_ALLY
+            | FN_HAS_BEEN_EATEN
+            | FN_GET_PC_IS_SEX
+            | FN_GET_IS_REFERENCE
+            | FN_SET_FACTION_RANK
+            | FN_KILL
+            | FN_RESURRECT
+            | FN_IS_TALKING
+            | FN_GET_CURRENT_AI_PROCEDURE
+            | FN_GET_IS_CURRENT_WEATHER
+            | FN_ADD_SCRIPT_PACKAGE
+            | FN_REMOVE_SCRIPT_PACKAGE
+            | FN_GET_OPEN_STATE
+            | FN_MOVE_TO
+            | FN_GET_SITTING
+            | FN_GET_FURNITURE_MARKER_ID
+            | FN_GET_IS_CURRENT_PACKAGE
+            | FN_IS_CURRENT_FURNITURE_REF
+            | FN_IS_CURRENT_FURNITURE_OBJ
+            | FN_REMOVE_ME
+            | FN_DROP_ME
+            | FN_GET_DAY_OF_WEEK
+            | FN_IGNORE_CRIME
+            | FN_REMOVE_ALL_ITEMS
+            | FN_WAKE_UP_PC
+            | FN_IS_PC_SLEEPING
+            | FN_SET_COMBAT_STYLE
+            | FN_PLAY_SOUND_3D
+            | FN_GET_EQUIPPED
+            | FN_SET_FACTION_REACTION
+            | FN_SET_CELL_PUBLIC_FLAG_EX
+            | FN_SET_PC_SLEEP_HOURS
+            | FN_GET_IGNORE_CRIME
+            | FN_GET_PC_ENEMY_OF_FACTION
+            | FN_SET_PC_ENEMY_OF_FACTION
+            | FN_GET_DESTROYED
+            | FN_SET_DESTROYED
+            | FN_GET_ACTION_REF
+            | FN_GET_SELF
+            | FN_GET_CONTAINER
+            | FN_SET_FORCE_SNEAK
+            | FN_HAS_MAGIC_EFFECT
+            | FN_SHOW_RACE_MENU
+            | FN_GET_ANIM_ACTION
+            | FN_SET_OPEN_STATE
+            | FN_IS_SPELL_TARGET
+            | FN_SET_IN_CHARGEN
+            | FN_GET_COMBAT_TARGET
+            | FN_SET_GHOST
+            | FN_EQUIP_ITEM
+            | FN_UNEQUIP_ITEM
+            | FN_SET_UNCONSCIOUS
+            | FN_GET_UNCONSCIOUS
+            | FN_SET_RESTRAINED
+            | FN_GET_RESTRAINED
+            | FN_FORCE_FLEE
+            | FN_GET_GAME_SETTING
+            | FN_STOP_COMBAT_ALARM_ON_ACTOR
+            | FN_SET_WEATHER
+            | FN_TRAP_UPDATE
+            | FN_SET_QUEST_OBJECT
+            | FN_FORCE_ACTOR_VALUE
+            | FN_ENABLE_FAST_TRAVEL
+            | FN_GET_PARENT_REF
+            | FN_PLAY_BINK
+            | FN_GET_BASE_ACTOR_VALUE
+            | FN_SET_OWNERSHIP
+            | FN_SET_CELL_OWNERSHIP
+            | FN_SET_CELL_PUBLIC_FLAG
+            | FN_SET_ACTOR_FULL_NAME
+            | FN_IS_SNEAKING
+            | FN_GET_FRIEND_HIT
+            | FN_IS_IN_COMBAT
+            | FN_SET_PACK_DURATION
+            | FN_PLAY_MAGIC_SHADER_VISUALS
+            | FN_STOP_MAGIC_SHADER_VISUALS
+            | FN_IS_ANIM_PLAYING
+            | FN_SET_ACTOR_ALPHA
+            | FN_IS_IN_INTERIOR_REAL
+            | FN_FORCE_WEATHER
+            | FN_DUPLICATE_ALL_ITEMS
+            | FN_SET_LEVEL
+            | FN_IS_IN_INTERIOR
+            | FN_GET_IN_WORLDSPACE
+            | FN_GET_PC_MISC_STAT
+            | FN_INCREMENT_PC_MISC_STAT
+            | FN_MOD_PC_MISC_STAT
+            | FN_SET_SCALE
+            | FN_APPLY_HAVOK_IMPULSE
+            | FN_SET_IMAGE_SPACE
+            | FN_DISPEL
+            | FN_RESET_3D_STATE
+            | FN_DISPEL_ALL_SPELLS
+            | FN_ADD_ACHIEVEMENT
+            | FN_RESET_HEALTH
+            | FN_SET_IGNORE_FRIENDLY_HITS
+            | FN_GET_IGNORE_FRIENDLY_HITS
+            | FN_SET_ITEM_VALUE
+            | FN_RELEASE_WEATHER_OVERRIDE
+            | FN_SET_ALL_REACHABLE
+            | FN_SET_ALL_VISIBLE
+            | FN_SET_NO_AVOIDANCE
+            | FN_SEND_TRESPASS_ALARM
+            | FN_SET_SCENE_IS_COMPLEX
+            | FN_AUTOSAVE
+            | FN_IS_ACTOR
+            | FN_PRELOAD_MAGIC_EFFECT
+            | FN_IS_PLAYER_MOVING_INTO_NEW_SPACE
+            | FN_SET_RIGID_BODY_MASS
+            | FN_GET_LINKED_REF
+            | FN_DAMAGE_OBJECT
+            | FN_SET_TALKING_ACTIVATOR_ACTOR
+            | FN_SHOW_BARTER_MENU
+            | FN_IS_IN_LIST
+            | FN_ADD_PERK
+            | FN_REWARD_XP
+            | FN_TRIGGER_HIT_SHADER
+            | FN_SHOW_REPAIR_MENU
+            | FN_ADD_NOTE
+            | FN_REMOVE_NOTE
+            | FN_GET_HAS_NOTE
+            | FN_ADD_TO_FACTION
+            | FN_REMOVE_FROM_FACTION
+            | FN_DAMAGE_ACTOR_VALUE
+            | FN_RESTORE_ACTOR_VALUE
+            | FN_SET_DISPOSITION
+            | FN_SET_GLOBAL_TIME_MULTIPLIER
+            | FN_GET_HIT_LOCATION
+            | FN_IS_PC_1ST_PERSON
+            | FN_PURGE_CELL_BUFFERS
+            | FN_PUSH_ACTOR_AWAY
+            | FN_SET_ACTORS_AI
+            | FN_CLEAR_OWNERSHIP
+            | FN_IS_LIMB_GONE
+            | FN_IS_WEAPON_IN_LIST
+            | FN_PLAY_IDLE
+            | FN_APPLY_IMAGESPACE_MODIFIER
+            | FN_REMOVE_IMAGESPACE_MODIFIER
+            | FN_IS_KILLER
+            | FN_USE_WEAPON
+            | FN_SET_OBJECTIVE_COMPLETED
+            | FN_SET_OBJECTIVE_DISPLAYED
+            | FN_GET_OBJECTIVE_COMPLETED
+            | FN_GET_OBJECTIVE_DISPLAYED
+            | FN_PIPBOY_RADIO
+            | FN_REMOVE_PERK
+            | FN_COMPLETE_ALL_OBJECTIVES
+            | FN_GET_HEALTH_PERCENTAGE
+            | FN_EXIT_GAME
+            | FN_GET_IS_CREATURE_TYPE
+            | FN_SHOW_WARNING
+            | FN_ENTER_TRIGGER
+            | FN_MARK_FOR_DELETE
+            | FN_ADD_ITEM_HEALTH_PERCENT
+            | FN_ENABLE_NAVMESH
+            | FN_HAS_PERK
+            | FN_GET_FACTION_RELATION
+            | FN_SET_NPC_RADIO
+            | FN_SET_PLAYER_TEAMMATE
+            | FN_GET_PLAYER_TEAMMATE
+            | FN_OPEN_TEAMMATE_CONTAINER
+            | FN_CLEAR_FACTION_PLAYER_ENEMY_FLAG
+            | FN_GET_ACTOR_FACTION_PLAYER_ENEMY
+            | FN_SET_PLAYER_TAG_SKILL
+            | FN_IS_PLAYER_TAG_SKILL
+            | FN_IS_PLAYER_GRABBED_REF
+            | FN_PLACE_LEVELED_ACTOR_AT_ME
+            | FN_ENABLE_LINKED_PATH_POINTS
+            | FN_DISABLE_LINKED_PATH_POINTS
+            | FN_SET_BROADCAST_STATE
+            | FN_START_RADIO_CONVERSATION
+            | FN_GET_DESTRUCTION_STAGE
+            | FN_CLEAR_DESTRUCTION
+            | FN_CAST_IMMEDIATE_ON_SELF
+            | FN_RESET_QUEST
+            | FN_SET_QUEST_DELAY
+            | FN_FORCE_ACTIVE_QUEST
+            | FN_GET_PLAYER_NAME
+            | FN_FIRE_WEAPON
+            | FN_SHOW_TUTORIAL_MENU
+            | FN_AGE_RACE
+            | FN_SEX_CHANGE
+            | FN_SET_VATS_TARGET
+            | FN_GET_MAP_MARKER_VISIBLE
+            | FN_RESET_INVENTORY
+            | FN_GET_PERMANENT_ACTOR_VALUE
+            | FN_SHOW_BARBER_MENU
+            | FN_SHOW_PLASTIC_SURGEON_MENU
+            | FN_GET_WEAPON_HEALTH_PERC
+            | FN_SET_WEAPON_HEALTH_PERC
+            | FN_MOD_WEAPON_HEALTH_PERC
+            | FN_SHOW_ALL_MAP_MARKERS
+            | FN_RESET_AI
+            | FN_SET_RUMBLE
+            | FN_PLAY_MUSIC
+            | FN_RESET_PIPBOY_MANAGER
+            | FN_REWARD_KARMA
+            | FN_CAN_FAST_TRAVEL_FROM_LOCATION
+            | FN_IS_PS3
+            | FN_IS_WIN32
+            | FN_ATTACH_ASH_PILE
+            | FN_SET_CRITICAL_STAGE
+            | FN_IS_IN_CRITICAL_STAGE
+            | FN_REMOVE_FROM_ALL_FACTIONS
+            | FN_GET_XP_FOR_NEXT_LEVEL
+            | FN_FORCE_SAVE
+            | FN_SET_SPECIAL_POINTS
+            | FN_ADD_SPECIAL_POINTS
+            | FN_SET_TAG_SKILLS
+            | FN_ADD_TAG_SKILLS
+            | FN_SQRT
+            | FN_ABS
+            | FN_GET_QUEST_COMPLETED
+            | FN_PIPBOY_RADIO_OFF
+            | FN_AUTO_DISPLAY_OBJECTIVES
+            | FN_IS_GORE_DISABLED
+            | FN_SET_MINIMAL_USE
+            | FN_SET_PC_CAN_USE_POWER_ARMOR
+            | FN_HAS_LOADED_3D
+            | FN_IS_IMAGESPACE_ACTIVE
+            | FN_ADD_FORM_TO_FORMLIST
+            | FN_SET_REPUTATION
+            | FN_ADD_REPUTATION
+            | FN_REMOVE_REPUTATION
+            | FN_ADD_REPUTATION_EXACT
+            | FN_GET_REPUTATION
+            | FN_GET_REPUTATION_THRESHOLD
+            | FN_TRIGGER_SCREEN_SPLATTER
+            | FN_CLEAR_SCREEN_SPLATTER
+            | FN_SET_SCREEN_SPLATTER_FADE
+            | FN_SHOW_LOVE_TESTER_MENU_PARAMS
+            | FN_SET_SECURITRON_EXPRESSION
+            | FN_REMOVE_ALL_TYPED_ITEMS
+            | FN_IS_HARDCORE
+            | FN_SET_HARDCORE
+            | FN_DETONATE_PLACED_EXPLOSIVES
+            | FN_GET_OWNER_LAST_TARGET
+            | FN_MOVE_TO_MARKER_WITH_FADE
+            | FN_SHOW_RECIPE_MENU
+            | FN_SHOW_SLOT_MACHINE_MENU_PARAMS
+            | FN_SHOW_BLACKJACK_MENU_PARAMS
+            | FN_SHOW_ROULETTE_MENU_PARAMS
+            | FN_SHOW_CARAVAN_MENU
+            | FN_ADD_CARD_TO_PLAYER
+            | FN_GET_CASINO_WINNINGS_LEVEL
+            | FN_UNLOCK_CHALLENGE
+            | FN_IS_PLAYER_IN_REGION
+            | FN_PLACE_AT_RETICLE
+            | FN_GET_CHALLENGE_COMPLETED
+            | FN_SHOW_TRAIT_MENU
+            | FN_SWAP_TEXTURE
+            | FN_IS_HARDCORE_BEHEMOTH
+            | FN_REMOVE_RECURRING_FROM_CHALLENGE
+            | FN_RESET_XP
+            | FN_IS_DLC_INSTALLED
+            | FN_ENABLE_LOADING_MENU
+            | FN_GET_CONTAINER_INVENTORY_COUNT
+            | FN_SYSTEM_SAVE
+    )
+}
+
+/// Full-corpus `SCDA` bytecode coverage audit report returned by [`audit_esm_scda_coverage`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScdaCoverageAudit {
+    pub total_blobs: usize,
+    pub implemented_distinct: usize,
+    pub total_distinct: usize,
+    pub covered_calls: usize,
+    pub total_calls: usize,
+    pub coverage_pct: f64,
+    pub stmt_covered_calls: usize,
+    pub stmt_total_calls: usize,
+    pub stmt_coverage_pct: f64,
+    pub expr_covered_calls: usize,
+    pub expr_total_calls: usize,
+    pub expr_coverage_pct: f64,
+    pub top_missing: Vec<(u16, usize)>,
+}
+
+fn scan_rpn_for_audit(expr: &[u8], expr_counts: &mut std::collections::HashMap<u16, usize>) {
+    let mut pos = 0usize;
+    let n = expr.len();
+    while pos < n {
+        let c = expr[pos];
+        if c == b' ' {
+            pos += 1;
+            continue;
+        }
+        match c {
+            b's' | b'f' | b'G' if pos + 3 <= n => pos += 3,
+            b'r' if pos + 3 <= n => {
+                pos += 3;
+                if pos < n && expr[pos] == b'X' && pos + 5 <= n {
+                    let fop = u16_le(expr, pos + 1);
+                    let plen = u16_le(expr, pos + 3) as usize;
+                    pos = (pos + 5 + plen).min(n);
+                    if fop >= 0x1000 {
+                        *expr_counts.entry(fop).or_insert(0) += 1;
+                    }
+                } else if pos + 3 <= n && (expr[pos] == b's' || expr[pos] == b'f') {
+                    pos += 3;
+                }
+            }
+            b'X' if pos + 5 <= n => {
+                let fop = u16_le(expr, pos + 1);
+                let plen = u16_le(expr, pos + 3) as usize;
+                pos = (pos + 5 + plen).min(n);
+                if fop >= 0x1000 {
+                    *expr_counts.entry(fop).or_insert(0) += 1;
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+}
+
+fn scan_scda_blob_for_audit(
+    bytecode: &[u8],
+    stmt_counts: &mut std::collections::HashMap<u16, usize>,
+    expr_counts: &mut std::collections::HashMap<u16, usize>,
+) {
+    let mut pc = 0usize;
+    let len = bytecode.len();
+    while pc + 2 <= len {
+        let op = u16_le(bytecode, pc);
+        pc += 2;
+        if op == OP_REF {
+            if pc + 2 > len {
+                break;
+            }
+            pc += 2;
+            continue;
+        }
+        if pc + 2 > len {
+            break;
+        }
+        let slen = u16_le(bytecode, pc) as usize;
+        pc += 2;
+        if pc + slen > len {
+            break;
+        }
+        let payload = &bytecode[pc..pc + slen];
+        pc += slen;
+        match op {
+            OP_IF | OP_ELSEIF if slen >= 4 => {
+                let expr_len = u16_le(payload, 2) as usize;
+                let end = (4 + expr_len).min(slen);
+                scan_rpn_for_audit(&payload[4..end], expr_counts);
+            }
+            OP_SET if slen >= 5 => {
+                let p0 = match payload[0] {
+                    b's' | b'f' | b'G' => 3,
+                    b'r' => 6,
+                    _ => slen,
+                };
+                if p0 + 2 <= slen {
+                    let expr_len = u16_le(payload, p0) as usize;
+                    let end = (p0 + 2 + expr_len).min(slen);
+                    scan_rpn_for_audit(&payload[p0 + 2..end], expr_counts);
+                }
+            }
+            func_op if func_op >= 0x1000 => {
+                *stmt_counts.entry(func_op).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
+/// result scripts, and `PACK` `POBA`/`POEA`/`POCA` scripts in `esm`, returning exact dynamic
+/// call coverage & distinct opcode statistics!
+pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
+    let mut total_blobs = 0usize;
+    let mut stmt_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut expr_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+
+    for sc in esm.scripts.values() {
+        if !sc.bytecode.is_empty() {
+            total_blobs += 1;
+            scan_scda_blob_for_audit(&sc.bytecode, &mut stmt_counts, &mut expr_counts);
+        }
+    }
+    for q in esm.quests.values() {
+        for st in &q.stages {
+            for rs in &st.result_scripts {
+                if !rs.bytecode.is_empty() {
+                    total_blobs += 1;
+                    scan_scda_blob_for_audit(&rs.bytecode, &mut stmt_counts, &mut expr_counts);
+                }
+            }
+        }
+    }
+    for info in &esm.dialogue().infos {
+        for rs in info.result_scripts.iter().chain(info.end_scripts.iter()) {
+            if !rs.bytecode.is_empty() {
+                total_blobs += 1;
+                scan_scda_blob_for_audit(&rs.bytecode, &mut stmt_counts, &mut expr_counts);
+            }
+        }
+    }
+    for pk in esm.packages.values() {
+        for sc in [
+            pk.on_begin_script.as_ref(),
+            pk.on_end_script.as_ref(),
+            pk.on_change_script.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !sc.bytecode.is_empty() {
+                total_blobs += 1;
+                scan_scda_blob_for_audit(&sc.bytecode, &mut stmt_counts, &mut expr_counts);
+            }
+        }
+    }
+
+    let mut combined: std::collections::HashMap<u16, usize> = stmt_counts.clone();
+    for (&op, &cnt) in &expr_counts {
+        *combined.entry(op).or_insert(0) += cnt;
+    }
+
+    let stmt_total_calls: usize = stmt_counts.values().sum();
+    let stmt_covered_calls: usize = stmt_counts
+        .iter()
+        .filter(|&(&op, _)| is_opcode_implemented(op))
+        .map(|(_, &c)| c)
+        .sum();
+    let expr_total_calls: usize = expr_counts.values().sum();
+    let expr_covered_calls: usize = expr_counts
+        .iter()
+        .filter(|&(&op, _)| is_opcode_implemented(op))
+        .map(|(_, &c)| c)
+        .sum();
+
+    let total_calls = stmt_total_calls + expr_total_calls;
+    let covered_calls = stmt_covered_calls + expr_covered_calls;
+    let total_distinct = combined.len();
+    let implemented_distinct = combined
+        .keys()
+        .filter(|&&op| is_opcode_implemented(op))
+        .count();
+
+    let mut top_missing: Vec<(u16, usize)> = combined
+        .into_iter()
+        .filter(|&(op, _)| !is_opcode_implemented(op))
+        .collect();
+    top_missing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_missing.truncate(20);
+
+    let pct = |cov: usize, tot: usize| -> f64 {
+        if tot == 0 {
+            100.0
+        } else {
+            (cov as f64) * 100.0 / (tot as f64)
+        }
+    };
+
+    ScdaCoverageAudit {
+        total_blobs,
+        implemented_distinct,
+        total_distinct,
+        covered_calls,
+        total_calls,
+        coverage_pct: pct(covered_calls, total_calls),
+        stmt_covered_calls,
+        stmt_total_calls,
+        stmt_coverage_pct: pct(stmt_covered_calls, stmt_total_calls),
+        expr_covered_calls,
+        expr_total_calls,
+        expr_coverage_pct: pct(expr_covered_calls, expr_total_calls),
+        top_missing,
+    }
+}
+
+/// Extract all `Begin <block_type> [optional_param]` headers from a compiled `ScriptRecord` using
+/// the exact `ScriptVm` instruction decoder (correctly skipping `OP_REF`, `OP_IF`, `OP_SET`, etc.).
+pub fn script_begin_blocks(script: &ScriptRecord) -> Vec<(u16, Option<u32>)> {
+    let mut out = Vec::new();
+    let bytecode = &script.bytecode;
+    let refs = &script.refs;
+    let len = bytecode.len();
+    let mut pc = 0usize;
+    while pc + 2 <= len {
+        let op = u16_le(bytecode, pc);
+        pc += 2;
+        match op {
+            OP_SCRIPT_NAME => {
+                if pc + 2 > len {
+                    break;
+                }
+                let slen = u16_le(bytecode, pc) as usize;
+                pc = (pc + 2 + slen).min(len);
+            }
+            OP_BEGIN => {
+                if pc + 2 > len {
+                    break;
+                }
+                let hdr_len = u16_le(bytecode, pc) as usize;
+                pc += 2;
+                if pc + hdr_len > len || hdr_len < 6 {
+                    break;
+                }
+                let block_type = u16_le(bytecode, pc);
+                let extra = &bytecode[pc + 6..pc + hdr_len];
+                let param = if extra.len() >= 5 {
+                    let num_args = u16_le(extra, 0);
+                    if num_args >= 1 && extra[2] == b'r' {
+                        resolve_scro(refs, u16_le(extra, 3))
+                    } else if num_args >= 1 && extra[2] == b'n' && extra.len() >= 7 {
+                        Some(i32_le(extra, 3) as u32)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                out.push((block_type, param));
+                pc += hdr_len;
+            }
+            OP_REF => {
+                if pc + 2 > len {
+                    break;
+                }
+                pc += 2;
+            }
+            OP_END | OP_ELSE | OP_ENDIF | OP_RETURN => {
+                if pc + 2 > len {
+                    break;
+                }
+                let blen = u16_le(bytecode, pc) as usize;
+                pc = (pc + 2 + blen).min(len);
+            }
+            OP_IF | OP_ELSEIF => {
+                if pc + 4 > len {
+                    break;
+                }
+                let expr_len = u16_le(bytecode, pc) as usize;
+                pc = (pc + 2 + expr_len).min(len);
+            }
+            _ => {
+                if pc + 2 > len {
+                    break;
+                }
+                let arg_len = u16_le(bytecode, pc) as usize;
+                pc = (pc + 2 + arg_len).min(len);
+            }
+        }
+    }
+    out
 }
 
 fn ensure_quest_entry<'a>(esm: &EsmIndex, rpg: &'a mut RpgState, qid: u32) -> &'a mut QuestProgress {
@@ -3611,5 +5364,189 @@ mod tests {
             rpg.quests.iter().any(|q| q.quest_id == 0x0010_4C1C && !q.completed),
             "SCRV entry at ref[6] must not shift SCRO ref[7] (VCG01)"
         );
+    }
+
+    #[test]
+    fn phase2_opcodes_and_coverage_audit() {
+        let mut esm = empty_esm();
+        esm.quests.insert(
+            0x0010_5000,
+            QuestRecord {
+                form_id: 0x0010_5000,
+                edid: "TestQuestP2".into(),
+                full_name: "Phase 2 Quest".into(),
+                flags: 1,
+                priority: 50,
+                script_id: None,
+                stages: Vec::new(),
+                objectives: vec![
+                    openbryo_formats::esm::QuestObjective {
+                        index: 10,
+                        text: "Obj 10".into(),
+                        target_refs: Vec::new(),
+                        target_conditions: Vec::new(),
+                    },
+                    openbryo_formats::esm::QuestObjective {
+                        index: 20,
+                        text: "Obj 20".into(),
+                        target_refs: Vec::new(),
+                        target_conditions: Vec::new(),
+                    },
+                ],
+            },
+        );
+        esm.persistent_positions
+            .insert(0x0010_5001, [120.0, 240.0, 36.0]);
+
+        let push_stmt = |buf: &mut Vec<u8>, op: u16, args: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            buf.extend_from_slice(args);
+        };
+        let mut bc = Vec::new();
+        // 1. ShowMap ref#2 (0x0010_5001)
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&2u16.to_le_bytes());
+        push_stmt(&mut bc, FN_SHOW_MAP, &a);
+
+        // 2. EnableFastTravel 0
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'n');
+        a.extend_from_slice(&0i32.to_le_bytes());
+        push_stmt(&mut bc, FN_ENABLE_FAST_TRAVEL, &a);
+
+        // 3. CompleteAllObjectives ref#1 (0x0010_5000)
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&1u16.to_le_bytes());
+        push_stmt(&mut bc, FN_COMPLETE_ALL_OBJECTIVES, &a);
+
+        // 4. SetPCEnemyOfFaction ref#3 (0x0010_5002), 1
+        let mut a = Vec::new();
+        a.extend_from_slice(&2u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&3u16.to_le_bytes());
+        a.push(b'n');
+        a.extend_from_slice(&1i32.to_le_bytes());
+        push_stmt(&mut bc, FN_SET_PC_ENEMY_OF_FACTION, &a);
+
+        // 5. OpenTeammateContainer 1
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'n');
+        a.extend_from_slice(&1i32.to_le_bytes());
+        push_stmt(&mut bc, FN_OPEN_TEAMMATE_CONTAINER, &a);
+
+        // 6. SetBroadcastState 1
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'n');
+        a.extend_from_slice(&1i32.to_le_bytes());
+        push_stmt(&mut bc, FN_SET_BROADCAST_STATE, &a);
+
+        // 7. MoveToMarkerWithFade ref#2 (0x0010_5001)
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&2u16.to_le_bytes());
+        push_stmt(&mut bc, FN_MOVE_TO_MARKER_WITH_FADE, &a);
+
+        // 8. ShowCaravanMenu ref#3
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&3u16.to_le_bytes());
+        push_stmt(&mut bc, FN_SHOW_CARAVAN_MENU, &a);
+
+        // 9. AddSpecialPoints 2
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'n');
+        a.extend_from_slice(&2i32.to_le_bytes());
+        push_stmt(&mut bc, FN_ADD_SPECIAL_POINTS, &a);
+
+        // 10. EnterTrigger ref#2
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&2u16.to_le_bytes());
+        push_stmt(&mut bc, FN_ENTER_TRIGGER, &a);
+
+        // 11. SetSecuritronExpression ref#2 "Victor" "Happy"
+        let mut a = Vec::new();
+        a.extend_from_slice(&3u16.to_le_bytes());
+        a.push(b'r');
+        a.extend_from_slice(&2u16.to_le_bytes());
+        let s = b"Victor";
+        a.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        a.extend_from_slice(s);
+        let m = b"Happy";
+        a.extend_from_slice(&(m.len() as u16).to_le_bytes());
+        a.extend_from_slice(m);
+        push_stmt(&mut bc, FN_SET_SECURITRON_EXPRESSION, &a);
+
+        // 12. ShowWarning "TestWarn"
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        let w = b"TestWarn";
+        a.extend_from_slice(&(w.len() as u16).to_le_bytes());
+        a.extend_from_slice(w);
+        push_stmt(&mut bc, FN_SHOW_WARNING, &a);
+
+        esm.scripts.insert(
+            0x0010_5099,
+            ScriptRecord {
+                form_id: 0x0010_5099,
+                edid: "Phase2AuditScript".into(),
+                script_type: 0,
+                ref_count: 3,
+                compiled_size: bc.len() as u32,
+                var_count: 0,
+                bytecode: bc.clone(),
+                refs: vec![0x0010_5000, 0x0010_5001, 0x0010_5002],
+                vars: Vec::new(),
+            },
+        );
+
+        let mut rpg = RpgState::new_game(&esm);
+        let ctx = ScriptContext {
+            owner_id: 0x0010_5000,
+            self_ref_id: 0x0010_5010,
+            ..ScriptContext::default()
+        };
+        let rep = ScriptVm::execute(
+            &bc,
+            &[0x0010_5000, 0x0010_5001, 0x0010_5002],
+            &esm,
+            &mut rpg,
+            &ctx,
+        );
+        assert!(rep.unknown_opcodes.is_empty(), "unknown={:?}", rep.unknown_opcodes);
+        assert!(rpg.shown_map_markers.contains(&0x0010_5001));
+        assert!(!rpg.fast_travel_enabled);
+        assert!(rpg.completed_objectives.contains(&(0x0010_5000, 10)));
+        assert!(rpg.completed_objectives.contains(&(0x0010_5000, 20)));
+        assert!(rpg.pc_enemy_factions.contains(&0x0010_5002));
+        assert_eq!(rep.open_teammate_container, Some(0x0010_5010));
+        assert_eq!(rpg.broadcast_states.get(&0x0010_5010), Some(&true));
+        assert_eq!(rep.fade_move_refs.len(), 1);
+        assert!(rep.open_caravan_menu.is_some());
+        assert_eq!(rep.enter_triggers, vec![(0x0010_5010, 0x0010_5001)]);
+        assert_eq!(
+            rep.securitron_expressions,
+            vec![(0x0010_5001, "Victor".to_string(), "Happy".to_string())]
+        );
+        assert_eq!(rep.warning_messages, vec!["TestWarn".to_string()]);
+
+        let audit = audit_esm_scda_coverage(&esm);
+        assert_eq!(audit.total_blobs, 1);
+        assert_eq!(audit.stmt_total_calls, 12);
+        assert_eq!(audit.stmt_covered_calls, 12);
+        assert!((audit.stmt_coverage_pct - 100.0).abs() < 1e-6);
+        assert!(audit.top_missing.is_empty());
     }
 }

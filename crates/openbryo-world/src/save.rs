@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openbryo_formats::esm::EsmIndex;
 
+use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 4;
+pub const SAVE_FORMAT_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -94,6 +95,13 @@ pub struct SaveData {
     pub evil_raid_started: bool,
     pub evil_raid_victory: bool,
     pub goodsprings_defenders_killed: u32,
+    /// Route A Phase 2: `SCDA` world flags & persistent cross-cell actor placements.
+    pub fast_travel_enabled: bool,
+    pub shown_map_markers: Vec<u32>,
+    pub pc_enemy_factions: Vec<u32>,
+    pub player_teammates: Vec<u32>,
+    pub pc_can_use_power_armor: bool,
+    pub world_actors: Vec<ActorWorldPlacement>,
 }
 
 impl SaveData {
@@ -201,6 +209,16 @@ impl SaveData {
             rpg.discovered_locations.iter().cloned().collect();
         discovered_locations.sort_unstable();
 
+        let mut shown_map_markers: Vec<u32> = rpg.shown_map_markers.iter().copied().collect();
+        shown_map_markers.sort_unstable();
+        let mut pc_enemy_factions: Vec<u32> = rpg.pc_enemy_factions.iter().copied().collect();
+        pc_enemy_factions.sort_unstable();
+        let mut player_teammates: Vec<u32> = rpg.player_teammates.iter().copied().collect();
+        player_teammates.sort_unstable();
+        let mut world_actors: Vec<ActorWorldPlacement> =
+            rpg.world_actors.placements.values().cloned().collect();
+        world_actors.sort_unstable_by_key(|p| p.actor_ref_id);
+
         let quest_title = rpg
             .quests
             .first()
@@ -301,6 +319,12 @@ impl SaveData {
             evil_raid_started: rpg.evil_raid_started,
             evil_raid_victory: rpg.evil_raid_victory,
             goodsprings_defenders_killed: rpg.goodsprings_defenders_killed,
+            fast_travel_enabled: rpg.fast_travel_enabled,
+            shown_map_markers,
+            pc_enemy_factions,
+            player_teammates,
+            pc_can_use_power_armor: rpg.pc_can_use_power_armor,
+            world_actors,
         }
     }
 
@@ -467,6 +491,25 @@ impl SaveData {
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
             radio_states: HashMap::new(),
+            fast_travel_enabled: self.fast_travel_enabled,
+            shown_map_markers: self.shown_map_markers.iter().copied().collect(),
+            pc_enemy_factions: self.pc_enemy_factions.iter().copied().collect(),
+            broadcast_states: HashMap::new(),
+            destruction_stages: HashMap::new(),
+            active_script_effects: Vec::new(),
+            unlocked_challenges: HashSet::new(),
+            dynamic_form_lists: HashMap::new(),
+            quest_delays: HashMap::new(),
+            pc_can_use_power_armor: self.pc_can_use_power_armor,
+            pc_misc_stats: HashMap::new(),
+            player_teammates: self.player_teammates.iter().copied().collect(),
+            world_actors: {
+                let mut reg = WorldActorRegistry::new();
+                for pl in &self.world_actors {
+                    reg.record(pl.clone());
+                }
+                reg
+            },
         }
     }
 
@@ -697,7 +740,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {},\n  \"saloon_argument_seen\": {},\n  \"evil_route_started\": {},\n  \"ringo_killed\": {},\n  \"shakedown_chet_done\": {},\n  \"shakedown_doc_done\": {},\n  \"evil_raid_started\": {},\n  \"evil_raid_victory\": {},\n  \"goodsprings_defenders_killed\": {}\n}}\n",
+                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {},\n  \"saloon_argument_seen\": {},\n  \"evil_route_started\": {},\n  \"ringo_killed\": {},\n  \"shakedown_chet_done\": {},\n  \"shakedown_doc_done\": {},\n  \"evil_raid_started\": {},\n  \"evil_raid_victory\": {},\n  \"goodsprings_defenders_killed\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
                 self.bottles_shot,
                 self.campfire_crafted,
                 self.sunny_following,
@@ -717,8 +760,50 @@ impl SaveData {
                 self.evil_raid_started,
                 self.evil_raid_victory,
                 self.goodsprings_defenders_killed,
+                self.fast_travel_enabled,
+                self.pc_can_use_power_armor,
             ),
         );
+        write_u32_list(&mut out, "shown_map_markers", &self.shown_map_markers);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "pc_enemy_factions", &self.pc_enemy_factions);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "player_teammates", &self.player_teammates);
+        out.push_str(",\n  \"world_actors\": [");
+        for (i, pl) in self.world_actors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let pack_json = match pl.active_pack_id {
+                Some(pid) => pid.to_string(),
+                None => "null".to_string(),
+            };
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "\n    [{}, {}, {}, {}, {}, {}, {}, [{:.3}, {:.3}, {:.3}], {:.4}, {}, {}, {}, {:.2}]",
+                    pl.actor_ref_id,
+                    pl.base_id,
+                    pl.is_creature,
+                    json_str(&pl.edid),
+                    pl.cell_id,
+                    json_str(&pl.cell_name),
+                    json_str(&pl.world_edid),
+                    pl.pos[0],
+                    pl.pos[1],
+                    pl.pos[2],
+                    pl.yaw_rad,
+                    pack_json,
+                    pl.is_following_player,
+                    pl.is_dead,
+                    pl.hp,
+                ),
+            );
+        }
+        if !self.world_actors.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("]\n}\n");
         out
     }
 
@@ -1080,6 +1165,48 @@ impl SaveData {
             evil_raid_started: get_bool("evil_raid_started", false),
             evil_raid_victory: get_bool("evil_raid_victory", false),
             goodsprings_defenders_killed: get_u32("goodsprings_defenders_killed", 0),
+            fast_travel_enabled: get_bool("fast_travel_enabled", true),
+            shown_map_markers: parse_u32s("shown_map_markers"),
+            pc_enemy_factions: parse_u32s("pc_enemy_factions"),
+            player_teammates: parse_u32s("player_teammates"),
+            pc_can_use_power_armor: get_bool("pc_can_use_power_armor", false),
+            world_actors: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("world_actors") {
+                    for entry in arr {
+                        if let JsonVal::Array(row) = entry {
+                            if row.len() >= 13 {
+                                let p3 = match &row[7] {
+                                    JsonVal::Array(a) if a.len() >= 3 => [
+                                        a[0].as_f64().unwrap_or(0.0) as f32,
+                                        a[1].as_f64().unwrap_or(0.0) as f32,
+                                        a[2].as_f64().unwrap_or(0.0) as f32,
+                                    ],
+                                    _ => [0.0; 3],
+                                };
+                                let active_pack_id =
+                                    row[9].as_f64().filter(|&v| v > 0.0).map(|v| v as u32);
+                                out.push(ActorWorldPlacement {
+                                    actor_ref_id: row[0].as_f64().unwrap_or(0.0) as u32,
+                                    base_id: row[1].as_f64().unwrap_or(0.0) as u32,
+                                    is_creature: row[2].as_bool().unwrap_or(false),
+                                    edid: row[3].as_str().unwrap_or("").to_string(),
+                                    cell_id: row[4].as_f64().unwrap_or(0.0) as u32,
+                                    cell_name: row[5].as_str().unwrap_or("").to_string(),
+                                    world_edid: row[6].as_str().unwrap_or("WastelandNV").to_string(),
+                                    pos: p3,
+                                    yaw_rad: row[8].as_f64().unwrap_or(0.0) as f32,
+                                    active_pack_id,
+                                    is_following_player: row[10].as_bool().unwrap_or(false),
+                                    is_dead: row[11].as_bool().unwrap_or(false),
+                                    hp: row[12].as_f64().unwrap_or(100.0) as f32,
+                                });
+                            }
+                        }
+                    }
+                }
+                out
+            },
         })
     }
 
@@ -2149,5 +2276,92 @@ mod tests {
             Some(&(28.0, 0.0))
         );
         assert!(restored.evil_raid_victory);
+    }
+
+    #[test]
+    fn phase2_save_v5_world_actors_and_scda_roundtrip() {
+        let mut rpg = RpgState::default();
+        rpg.fast_travel_enabled = false;
+        rpg.pc_can_use_power_armor = true;
+        rpg.shown_map_markers.insert(0x0010_82C3);
+        rpg.pc_enemy_factions.insert(0x0010_4C6E);
+        rpg.player_teammates.insert(0x0010_4E85);
+        rpg.world_actors.record(crate::portal::ActorWorldPlacement {
+            actor_ref_id: 0x0010_4C67,
+            base_id: 0x0010_4C68,
+            is_creature: false,
+            edid: "GSJoeCobb".into(),
+            cell_id: 0x000D_A7E7,
+            cell_name: "Goodsprings".into(),
+            world_edid: "WastelandNV".into(),
+            pos: [-72500.0, 1400.0, 8820.0],
+            yaw_rad: 1.25,
+            active_pack_id: Some(0x0010_663E),
+            is_following_player: false,
+            is_dead: false,
+            hp: 95.0,
+        });
+
+        let sd = SaveData::from_runtime(
+            "GSProspectorSaloonInterior",
+            "WastelandNV",
+            [10.0, 20.0, 30.0],
+            90.0,
+            0.0,
+            true,
+            15.5,
+            &rpg,
+        );
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v5 JSON parse");
+        assert_eq!(parsed.version, SAVE_FORMAT_VERSION);
+        assert!(!parsed.fast_travel_enabled);
+        assert!(parsed.pc_can_use_power_armor);
+        assert_eq!(parsed.shown_map_markers, vec![0x0010_82C3]);
+        assert_eq!(parsed.pc_enemy_factions, vec![0x0010_4C6E]);
+        assert_eq!(parsed.player_teammates, vec![0x0010_4E85]);
+        assert_eq!(parsed.world_actors.len(), 1);
+
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let restored = parsed.into_rpg_state(&esm);
+        assert!(!restored.fast_travel_enabled);
+        assert!(restored.pc_can_use_power_armor);
+        assert!(restored.shown_map_markers.contains(&0x0010_82C3));
+        assert!(restored.pc_enemy_factions.contains(&0x0010_4C6E));
+        assert!(restored.player_teammates.contains(&0x0010_4E85));
+        let pl = restored.world_actors.get(0x0010_4C67).expect("Joe Cobb placement");
+        assert_eq!(pl.cell_name, "Goodsprings");
+        assert_eq!(pl.active_pack_id, Some(0x0010_663E));
+        assert!((pl.hp - 95.0).abs() < 1e-3);
     }
 }

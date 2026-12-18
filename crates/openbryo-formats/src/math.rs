@@ -60,6 +60,15 @@ impl Vec3 {
     }
 
     #[inline]
+    pub const fn from_array(a: [f32; 3]) -> Self {
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+        }
+    }
+
+    #[inline]
     pub const fn to_array(self) -> [f32; 3] {
         [self.x, self.y, self.z]
     }

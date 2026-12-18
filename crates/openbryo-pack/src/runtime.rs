@@ -224,4 +224,59 @@ impl PackedDataset {
         };
         Ok(Some(self.load_scene_entry(entry)?))
     }
+
+    /// Find and extract a pre-baked `ActorInstance` by `actor_ref_id` (or `base_id` fallback)
+    /// from its home packed `.obcell` (or any packed cell) for standalone cross-cell spawning!
+    pub fn find_actor_instance_in_packed_cells(
+        &self,
+        esm: &EsmIndex,
+        actor_ref_id: u32,
+        base_id: u32,
+    ) -> Option<openbryo_world::actors::ActorInstance> {
+        let mut preferred_keys: Vec<&PackedCellEntry> = Vec::new();
+        if let Some(meta) = esm.persistent_actors.get(&actor_ref_id) {
+            match meta.home_owner {
+                openbryo_formats::esm::DoorOwner::Interior { cell_idx } => {
+                    if let Some(cm) = esm.interior_cells.get(cell_idx) {
+                        if let Some(e) = self.manifest.cells.iter().find(|c| {
+                            c.is_interior && c.edid.eq_ignore_ascii_case(&cm.edid)
+                        }) {
+                            preferred_keys.push(e);
+                        }
+                    }
+                }
+                openbryo_formats::esm::DoorOwner::World { world_idx } => {
+                    if let Some(wm) = esm.worlds.get(world_idx) {
+                        let gx = (meta.home_pos[0] / 4096.0).floor() as i32;
+                        let gy = (meta.home_pos[1] / 4096.0).floor() as i32;
+                        if let Some(e) = self.find_exterior_cell(&wm.edid, gx, gy) {
+                            preferred_keys.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        // Check preferred home cell first, then scan remaining packed cells cleanly.
+        for entry in preferred_keys
+            .into_iter()
+            .chain(self.manifest.cells.iter())
+        {
+            if let Ok(sc) = self.load_scene_entry(entry) {
+                if let Some(a) = sc.actors.into_iter().find(|a| a.form_id == actor_ref_id) {
+                    return Some(a);
+                }
+            }
+        }
+        if base_id != 0 {
+            for entry in &self.manifest.cells {
+                if let Ok(sc) = self.load_scene_entry(entry) {
+                    if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id) {
+                        a.form_id = actor_ref_id;
+                        return Some(a);
+                    }
+                }
+            }
+        }
+        None
+    }
 }

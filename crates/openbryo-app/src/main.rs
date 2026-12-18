@@ -10,6 +10,7 @@ mod phase_a_test;
 mod phase_b_test;
 mod pr15_authentic_test;
 mod route_a_phase1_test;
+mod route_a_phase2_test;
 mod script_director_test;
 
 use std::collections::HashSet;
@@ -91,6 +92,10 @@ use openbryo_world::polish::{
     is_world_radio_on, step_speaking_motion, toggle_world_radio, ClinicWakeupState, LocalMapData,
     LocalMapNpcKind, SleepWaitState, TheftOutcome,
 };
+use openbryo_world::portal::{
+    reconcile_scene_actors, simulate_scheduled_portal_transitions, sync_reconciled_runtimes,
+    transfer_followers_through_portal, ActorTemplateCache, CellPortalGraph,
+};
 use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, compute_base_skill, compute_dialogue_camera_target,
@@ -171,6 +176,7 @@ struct CliArgs {
     test_authentic_polish: bool,
     test_pr15_authentic: bool,
     test_route_a_phase1: bool,
+    test_route_a_phase2: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -222,6 +228,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_authentic_polish = false;
     let mut test_pr15_authentic = false;
     let mut test_route_a_phase1 = false;
+    let mut test_route_a_phase2 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -345,6 +352,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-authentic-polish" => test_authentic_polish = true,
             "--test-pr15-authentic" => test_pr15_authentic = true,
             "--test-route-a-phase1" => test_route_a_phase1 = true,
+            "--test-route-a-phase2" => test_route_a_phase2 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -402,6 +410,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_authentic_polish,
         test_pr15_authentic,
         test_route_a_phase1,
+        test_route_a_phase2,
         bench_pack,
         cam_override,
     })
@@ -4526,6 +4535,19 @@ fn main() {
         return;
     }
 
+    if args.test_route_a_phase2 {
+        if let Err(e) = route_a_phase2_test::run_test_route_a_phase2(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("Route A Phase 2 full SCDA + Begin lifecycle + cross-cell portal E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
     let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
 
@@ -4766,6 +4788,10 @@ fn main() {
         }
     }
 
+    // Session-scoped generic Mojave `XTEL` portal graph & cross-cell actor mesh cache
+    let portal_graph = CellPortalGraph::from_esm(&esm);
+    let mut actor_templates = ActorTemplateCache::new();
+
     // Helper closure-style builder for loading a 3D cell into `ActiveWorld` & uploading to GPU
     let is_screenshot_mode = args.screenshot.is_some();
     let load_cell_into_active = |cell_spec: &str,
@@ -4775,11 +4801,12 @@ fn main() {
                                  nif_cache_ref: &mut NifCache,
                                  anim_lib_ref: &mut AnimLibrary,
                                  skin_bufs_ref: &mut Vec<Vec<Vec<Vertex>>>,
+                                 templates_ref: &mut ActorTemplateCache,
                                  use_cli_cam: bool|
      -> Result<ActiveWorld, String> {
         let target = CellTarget::parse(cell_spec);
         let t_scene = Instant::now();
-        let (scene, world_streamer) = load_scene_and_streamer(
+        let (mut scene, world_streamer) = load_scene_and_streamer(
             packed.as_ref(),
             &vfs,
             &esm,
@@ -4789,6 +4816,19 @@ fn main() {
             nif_cache_ref,
         )
         .map_err(|e| format!("error loading cell '{cell_spec}': {e}"))?;
+
+        let _ = reconcile_scene_actors(
+            &mut scene,
+            &esm,
+            rpg_st,
+            templates_ref,
+            if packed.is_none() { Some(&vfs) } else { None },
+            |aid, bid| {
+                packed
+                    .as_ref()
+                    .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+            },
+        );
 
         if !scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
             rpg_st.weapon_holstered = false;
@@ -4932,7 +4972,8 @@ fn main() {
             true,
         );
 
-        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut radiant = RadiantAiState::new_with_portal_graph(&scene, Some(portal_graph.clone()));
+        sync_reconciled_runtimes(&scene, rpg_st, &mut runtimes, &mut radiant);
         let mut director = ScriptDirector::new();
         if !is_screenshot_mode {
             let _ = director.on_enter_cell(
@@ -4970,6 +5011,7 @@ fn main() {
             &mut nif_cache,
             &mut anim_lib,
             &mut actor_skin_bufs,
+            &mut actor_templates,
             true,
         ) {
             Ok(w) => w,
@@ -4978,7 +5020,7 @@ fn main() {
                 process::exit(1);
             }
         };
-        let scene = &aw.scene;
+        let scene = &mut aw.scene;
         let runtimes = &mut aw.runtimes;
         let player = &mut aw.player;
         // Apply authentic `.kf` skeletal animation pose to all actors before rendering!
@@ -5227,6 +5269,233 @@ fn main() {
                 shot_hide_telemetry = true;
                 look_hit = LookHit::None;
                 AppOverlay::None
+            }
+            Some("pr18-cobb-crosscell") => {
+                // Real Saloon Cobb↔Trudy scene -> Joe Cobb walks through Saloon XTEL door ->
+                // spawns alive outside Prospector Saloon in Goodsprings via `WorldActorRegistry`!
+                rpg = RpgState::new_game(&esm);
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut cobb_templates = ActorTemplateCache::new();
+                match route_a_phase2_test::stage_cobb_crosscell_outside(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    &args.world,
+                    &portal_graph,
+                    &mut cobb_templates,
+                    &mut rpg,
+                    scene,
+                    &mut nif_cache,
+                ) {
+                    Ok(st) => {
+                        actor_skin_bufs.clear();
+                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                        let mut gs_rad = RadiantAiState::new_with_portal_graph(
+                            scene,
+                            Some(portal_graph.clone()),
+                        );
+                        sync_reconciled_runtimes(scene, &rpg, runtimes, &mut gs_rad);
+                        if args.cam_override.is_none() {
+                            if let Some(p) = find_clean_actor_spawn(
+                                scene,
+                                runtimes,
+                                st.cobb_idx_outside,
+                                148.0,
+                                true,
+                            ) {
+                                *player = p;
+                                // Face Joe Cobb cleanly toward the Courier using the canonical yaw helper!
+                                let cpos = runtimes[st.cobb_idx_outside].pos;
+                                let to_player = player.foot_pos.sub(cpos);
+                                runtimes[st.cobb_idx_outside].yaw_rad =
+                                    openbryo_world::radiant::actor_facing_yaw_rad(
+                                        to_player.x,
+                                        to_player.y,
+                                        scene.actors[st.cobb_idx_outside].is_creature,
+                                    );
+                                runtimes[st.cobb_idx_outside].state = ActorAiState::Walk;
+                                runtimes[st.cobb_idx_outside]
+                                    .update_aabb_public(&scene.actors[st.cobb_idx_outside]);
+                                camera = camera_from_player(player, scene, 62.0);
+                            }
+                        }
+                        apply_kf_animations(
+                            scene,
+                            runtimes,
+                            &mut anim_lib,
+                            &vfs,
+                            &renderer,
+                            &mut actor_skin_bufs,
+                            player.eye_pos(),
+                            0.55,
+                            true,
+                        );
+                        shot_corner_notifs.push(if lang.is_zh() {
+                            format!("跨格传送: {} 已离开探矿者酒吧", scene.actors[st.cobb_idx_outside].name)
+                        } else {
+                            format!(
+                                "Cross-Cell Portal: {} exited Saloon",
+                                scene.actors[st.cobb_idx_outside].name
+                            )
+                        });
+                        if let Some((sp_name, sp_text)) = st.last_speech {
+                            shot_ambient_subtitle = Some((sp_name, sp_text));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("warning: pr18-cobb-crosscell staging error: {e}");
+                    }
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
+            Some("pr18-follower-portal") => {
+                // Real Goodsprings -> Prospector Saloon XTEL door transition bringing Sunny Smiles
+                // & Cheyenne cleanly onto destination `NAVM` via `transfer_followers_through_portal`!
+                rpg = RpgState::new_game(&esm);
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                let mut f_templates = ActorTemplateCache::new();
+                match route_a_phase2_test::stage_follower_crosscell_portal(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    &args.world,
+                    &portal_graph,
+                    &mut f_templates,
+                    &mut rpg,
+                    &mut nif_cache,
+                ) {
+                    Ok(fst) => {
+                        *scene = fst.dest_scene;
+                        *runtimes = fst.dest_runtimes;
+                        actor_skin_bufs.clear();
+                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        if args.cam_override.is_none() {
+                            let sunny_pos = runtimes[fst.sunny_idx].pos;
+                            let look_target = if let Some(cidx) = fst.cheyenne_idx {
+                                let mid = sunny_pos.add(runtimes[cidx].pos).scale(0.5);
+                                Vec3::new(mid.x, mid.y, sunny_pos.z + 52.0)
+                            } else {
+                                Vec3::new(sunny_pos.x, sunny_pos.y, sunny_pos.z + 64.0)
+                            };
+                            // Position camera inside the General Store's open aisle (verified unobstructed)
+                            // looking straight at Sunny Smiles & Cheyenne who just crossed the XTEL door!
+                            let mut p = find_clean_actor_spawn(
+                                scene,
+                                runtimes,
+                                fst.sunny_idx,
+                                175.0,
+                                true,
+                            )
+                            .or_else(|| {
+                                find_clean_actor_spawn(
+                                    scene,
+                                    runtimes,
+                                    fst.sunny_idx,
+                                    145.0,
+                                    true,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                PlayerController::spawn_grounded(
+                                    scene.default_camera.pos,
+                                    scene.default_camera.yaw_deg,
+                                    scene.default_camera.pitch_deg,
+                                    false,
+                                    true,
+                                    &scene.collider,
+                                )
+                            });
+                            let eye = p.eye_pos();
+                            let d = look_target.sub(eye).normalize_or_z();
+                            p.yaw_deg = d.x.atan2(d.y).to_degrees().rem_euclid(360.0);
+                            p.pitch_deg = d.z.clamp(-0.35, 0.35).asin().to_degrees();
+                            *player = p;
+
+                            let to_player = player.foot_pos.sub(sunny_pos);
+                            runtimes[fst.sunny_idx].yaw_rad =
+                                openbryo_world::radiant::actor_facing_yaw_rad(
+                                    to_player.x,
+                                    to_player.y,
+                                    scene.actors[fst.sunny_idx].is_creature,
+                                );
+                            runtimes[fst.sunny_idx].update_aabb_public(&scene.actors[fst.sunny_idx]);
+                            if let Some(cidx) = fst.cheyenne_idx {
+                                let cpos = runtimes[cidx].pos;
+                                let cp = player.foot_pos.sub(cpos);
+                                runtimes[cidx].yaw_rad =
+                                    openbryo_world::radiant::actor_facing_yaw_rad(
+                                        cp.x,
+                                        cp.y,
+                                        scene.actors[cidx].is_creature,
+                                    );
+                                runtimes[cidx].update_aabb_public(&scene.actors[cidx]);
+                            }
+                            camera = camera_from_player(player, scene, 70.0);
+                        }
+                        apply_kf_animations(
+                            scene,
+                            runtimes,
+                            &mut anim_lib,
+                            &vfs,
+                            &renderer,
+                            &mut actor_skin_bufs,
+                            player.eye_pos(),
+                            0.35,
+                            true,
+                        );
+                        shot_corner_notifs.push(if lang.is_zh() {
+                            format!(
+                                "同伴随行跨门: 桑尼+夏延 ({}人进入杂货店)",
+                                fst.transferred_ids.len()
+                            )
+                        } else {
+                            format!(
+                                "Follower Portal: Sunny+Cheyenne ({} arrived)",
+                                fst.transferred_ids.len()
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("warning: pr18-follower-portal staging error: {e}");
+                    }
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::None
+            }
+            Some("pr18-scda-pipboy") => {
+                // Real compiled `SCDA` execution (`ShowMap`, `EnableFastTravel`, `CompleteAllObjectives`,
+                // `SetPCEnemyOfFaction`, `SetBroadcastState`) shown in Pip-Boy DATA / Quests & Map!
+                rpg = RpgState::new_game(&esm);
+                if let Ok(summary) = route_a_phase2_test::stage_scda_pipboy_showcase(&esm, &mut rpg) {
+                    shot_corner_notifs.push(summary);
+                }
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Data,
+                    data_selected: 1,
+                    ..PipBoyState::default()
+                })
             }
             Some("pr15-doc-leading") | Some("doc-escort") => {
                 // Real `VCG01` Stage 55 `PKID` (`VCG01DocMitchellTravelToPlayerAtTester`) walking Doc along NAVM!
@@ -6786,6 +7055,7 @@ fn main() {
             &mut nif_cache,
             &mut anim_lib,
             &mut actor_skin_bufs,
+            &mut actor_templates,
             true,
         ) {
             Ok(mut aw) => {
@@ -7656,6 +7926,7 @@ fn main() {
                     &mut nif_cache,
                     &mut anim_lib,
                     &mut actor_skin_bufs,
+                    &mut actor_templates,
                     false,
                 ) {
                     Ok(mut aw) => {
@@ -7741,8 +8012,20 @@ fn main() {
                             args.radius,
                             &mut nif_cache,
                         ) {
-                            Ok((next_scene, next_streamer)) => {
+                            Ok((mut next_scene, next_streamer)) => {
                                 rpg = sd.into_rpg_state(&esm);
+                                let _ = reconcile_scene_actors(
+                                    &mut next_scene,
+                                    &esm,
+                                    &rpg,
+                                    &mut actor_templates,
+                                    if packed.is_none() { Some(&vfs) } else { None },
+                                    |aid, bid| {
+                                        packed.as_ref().and_then(|p| {
+                                            p.find_actor_instance_in_packed_cells(&esm, aid, bid)
+                                        })
+                                    },
+                                );
                                 actor_skin_bufs.clear();
                                 renderer.upload_scene(
                                     &next_scene,
@@ -7782,7 +8065,16 @@ fn main() {
                                 );
                                 hour = sd.hour;
                                 play_time_secs = sd.play_time_secs as f64;
-                                let mut radiant = RadiantAiState::new(&next_scene, &esm);
+                                let mut radiant = RadiantAiState::new_with_portal_graph(
+                                    &next_scene,
+                                    Some(portal_graph.clone()),
+                                );
+                                sync_reconciled_runtimes(
+                                    &next_scene,
+                                    &rpg,
+                                    &mut runtimes,
+                                    &mut radiant,
+                                );
                                 let mut director = ScriptDirector::new();
                                 let dir_init = director.on_enter_cell(
                                     &next_scene,
@@ -8864,6 +9156,17 @@ fn main() {
                                     let fid = ids[pb.item_selected];
                                     match rpg.equip_or_use(&esm, fid) {
                                         UseItemOutcome::EquippedWeapon(name) => {
+                                            let _ = director.on_item_equip(
+                                                fid,
+                                                PLAYER_REF_ID,
+                                                scene,
+                                                &esm,
+                                                &mut rpg,
+                                                radiant,
+                                                runtimes,
+                                                player.foot_pos,
+                                                hour,
+                                            );
                                             renderer.set_viewmodel_weapon(
                                                 &vfs,
                                                 tex_pack,
@@ -8876,6 +9179,17 @@ fn main() {
                                                 Some((format!("Equipped {name}"), now + 2.0));
                                         }
                                         UseItemOutcome::UnequippedWeapon(name) => {
+                                            let _ = director.on_item_unequip(
+                                                fid,
+                                                PLAYER_REF_ID,
+                                                scene,
+                                                &esm,
+                                                &mut rpg,
+                                                radiant,
+                                                runtimes,
+                                                player.foot_pos,
+                                                hour,
+                                            );
                                             renderer.set_viewmodel_weapon(
                                                 &vfs,
                                                 tex_pack,
@@ -8888,14 +9202,43 @@ fn main() {
                                                 Some((format!("Unequipped {name}"), now + 2.0));
                                         }
                                         UseItemOutcome::EquippedArmor(name) => {
+                                            let _ = director.on_item_equip(
+                                                fid,
+                                                PLAYER_REF_ID,
+                                                scene,
+                                                &esm,
+                                                &mut rpg,
+                                                radiant,
+                                                runtimes,
+                                                player.foot_pos,
+                                                hour,
+                                            );
                                             toast_msg =
                                                 Some((format!("Equipped {name}"), now + 2.0));
                                         }
                                         UseItemOutcome::UnequippedArmor(name) => {
+                                            let _ = director.on_item_unequip(
+                                                fid,
+                                                PLAYER_REF_ID,
+                                                scene,
+                                                &esm,
+                                                &mut rpg,
+                                                radiant,
+                                                runtimes,
+                                                player.foot_pos,
+                                                hour,
+                                            );
                                             toast_msg =
                                                 Some((format!("Unequipped {name}"), now + 2.0));
                                         }
                                         UseItemOutcome::Healed { name, amount } => {
+                                            let _ = director.enqueue_script_effects_for_form(
+                                                PLAYER_REF_ID,
+                                                0x0000_0007,
+                                                fid,
+                                                &esm,
+                                                &mut rpg,
+                                            );
                                             if let Some(sfx) = heal_wav.as_deref() {
                                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
                                             }
@@ -9022,12 +9365,23 @@ fn main() {
                                             ));
                                         }
                                     } else if let Some(ft) = discovered_ft.get(act_idx - 3) {
-                                        pending_fast_travel = Some((
-                                            ft.cell_spec.to_string(),
-                                            ft.world_edid.to_string(),
-                                            ft.label.to_string(),
-                                        ));
-                                        close_overlay = true;
+                                        if !rpg.fast_travel_enabled {
+                                            toast_msg = Some((
+                                                lang.pick(
+                                                    "Fast travel is currently unavailable.",
+                                                    "当前无法快速旅行。",
+                                                )
+                                                .into(),
+                                                now + 2.4,
+                                            ));
+                                        } else {
+                                            pending_fast_travel = Some((
+                                                ft.cell_spec.to_string(),
+                                                ft.world_edid.to_string(),
+                                                ft.label.to_string(),
+                                            ));
+                                            close_overlay = true;
+                                        }
                                     }
                                 }
                             }
@@ -9103,6 +9457,52 @@ fn main() {
                             radiant,
                             runtimes,
                         );
+                        let _ = simulate_scheduled_portal_transitions(
+                            hour,
+                            scene,
+                            &portal_graph,
+                            &esm,
+                            &mut rpg,
+                        );
+                        let (suppressed, spawned) = reconcile_scene_actors(
+                            scene,
+                            &esm,
+                            &rpg,
+                            &mut actor_templates,
+                            if packed.is_none() { Some(&vfs) } else { None },
+                            |aid, bid| {
+                                packed
+                                    .as_ref()
+                                    .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                            },
+                        );
+                        if suppressed > 0 || spawned > 0 {
+                            actor_skin_bufs.clear();
+                            renderer.upload_scene(
+                                scene,
+                                &vfs,
+                                tex_pack,
+                                args.max_tex,
+                                args.compact_tex,
+                            );
+                            *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                            *radiant = RadiantAiState::new_with_portal_graph(
+                                scene,
+                                Some(portal_graph.clone()),
+                            );
+                            sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                            apply_kf_animations(
+                                scene,
+                                runtimes,
+                                &mut anim_lib,
+                                &vfs,
+                                &renderer,
+                                &mut actor_skin_bufs,
+                                player.eye_pos(),
+                                anim_clock,
+                                true,
+                            );
+                        }
                         if let Some(sfx) = if sw.is_sleep {
                             heal_wav.as_deref().or(ui_ok_wav.as_deref())
                         } else {
@@ -9173,6 +9573,17 @@ fn main() {
                             let n = taken.len();
                             for it in taken {
                                 rpg.add_item(&esm, it.form_id, it.count);
+                                let _ = director.on_item_add(
+                                    it.form_id,
+                                    PLAYER_REF_ID,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
                             }
                             if let Some(sfx) = pickup_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
@@ -9243,6 +9654,17 @@ fn main() {
                             };
                             let iname = esm.item_display_name(item.form_id);
                             rpg.add_item(&esm, item.form_id, item.count);
+                            let _ = director.on_item_add(
+                                item.form_id,
+                                PLAYER_REF_ID,
+                                scene,
+                                &esm,
+                                &mut rpg,
+                                radiant,
+                                runtimes,
+                                player.foot_pos,
+                                hour,
+                            );
                             if let Some(sfx) = pickup_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
                             }
@@ -10411,10 +10833,24 @@ fn main() {
                 args.radius,
                 &mut nif_cache,
             ) {
-                Ok((next_scene, next_streamer)) => {
+                Ok((mut next_scene, next_streamer)) => {
+                    rpg = sd.into_rpg_state(&esm);
+                    let _ = reconcile_scene_actors(
+                        &mut next_scene,
+                        &esm,
+                        &rpg,
+                        &mut actor_templates,
+                        if packed.is_none() { Some(&vfs) } else { None },
+                        |aid, bid| {
+                            packed
+                                .as_ref()
+                                .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                        },
+                    );
                     *scene = next_scene;
                     *world_streamer = next_streamer;
-                    *radiant = RadiantAiState::new(scene, &esm);
+                    *radiant =
+                        RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                     actor_skin_bufs.clear();
                     renderer.upload_scene(
                         scene,
@@ -10423,7 +10859,6 @@ fn main() {
                         args.max_tex,
                         args.compact_tex,
                     );
-                    rpg = sd.into_rpg_state(&esm);
                     renderer.set_viewmodel_weapon(
                         &vfs,
                         tex_pack,
@@ -10433,6 +10868,7 @@ fn main() {
                         args.compact_tex,
                     );
                     *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -10497,7 +10933,7 @@ fn main() {
             );
             rpg.hp = rpg.max_hp;
             rpg.ap = rpg.max_ap;
-            if let Ok(doc_scene) = load_scene_any(
+            if let Ok(mut doc_scene) = load_scene_any(
                 packed.as_ref(),
                 &vfs,
                 &esm,
@@ -10506,13 +10942,27 @@ fn main() {
                 args.radius,
                 &mut nif_cache,
             ) {
+                let _ = reconcile_scene_actors(
+                    &mut doc_scene,
+                    &esm,
+                    &rpg,
+                    &mut actor_templates,
+                    if packed.is_none() { Some(&vfs) } else { None },
+                    |aid, bid| {
+                        packed
+                            .as_ref()
+                            .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                    },
+                );
                 *scene = doc_scene;
                 *world_streamer = None;
-                *radiant = RadiantAiState::new(scene, &esm);
+                *radiant =
+                    RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                 actor_skin_bufs.clear();
                 *current_cell = "GSDocMitchellHouse".to_string();
                 renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                 *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                 *player = PlayerController::spawn_grounded(
                     scene.default_camera.pos,
                     scene.default_camera.yaw_deg,
@@ -10578,7 +11028,7 @@ fn main() {
                         &vfs,
                         tex_pack,
                     );
-                    if let Ok((next_scene, next_streamer)) = load_door_and_streamer(
+                    if let Ok((mut next_scene, next_streamer)) = load_door_and_streamer(
                         packed.as_ref(),
                         &vfs,
                         &esm,
@@ -10586,12 +11036,46 @@ fn main() {
                         args.radius,
                         &mut nif_cache,
                     ) {
+                        let _ = transfer_followers_through_portal(
+                            scene,
+                            runtimes,
+                            radiant,
+                            &next_scene,
+                            door.dest_pos,
+                            door.dest_rot[2],
+                            &esm,
+                            &mut rpg,
+                            &mut actor_templates,
+                        );
+                        let _ = simulate_scheduled_portal_transitions(
+                            hour,
+                            &next_scene,
+                            &portal_graph,
+                            &esm,
+                            &mut rpg,
+                        );
+                        let _ = reconcile_scene_actors(
+                            &mut next_scene,
+                            &esm,
+                            &rpg,
+                            &mut actor_templates,
+                            if packed.is_none() { Some(&vfs) } else { None },
+                            |aid, bid| {
+                                packed
+                                    .as_ref()
+                                    .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                            },
+                        );
                         *scene = next_scene;
                         *world_streamer = next_streamer;
-                        *radiant = RadiantAiState::new(scene, &esm);
+                        *radiant = RadiantAiState::new_with_portal_graph(
+                            scene,
+                            Some(portal_graph.clone()),
+                        );
                         actor_skin_bufs.clear();
                         renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
                         *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                        sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                         let keep_walk = player.walk_mode;
                         *player = PlayerController::spawn_grounded(
                             door.dest_pos,
@@ -10662,10 +11146,41 @@ fn main() {
                 args.radius,
                 &mut nif_cache,
             ) {
-                Ok((next_scene, next_streamer)) => {
+                Ok((mut next_scene, next_streamer)) => {
+                    let _ = transfer_followers_through_portal(
+                        scene,
+                        runtimes,
+                        radiant,
+                        &next_scene,
+                        next_scene.default_camera.pos,
+                        next_scene.default_camera.yaw_deg.to_radians(),
+                        &esm,
+                        &mut rpg,
+                        &mut actor_templates,
+                    );
+                    let _ = simulate_scheduled_portal_transitions(
+                        hour,
+                        &next_scene,
+                        &portal_graph,
+                        &esm,
+                        &mut rpg,
+                    );
+                    let _ = reconcile_scene_actors(
+                        &mut next_scene,
+                        &esm,
+                        &rpg,
+                        &mut actor_templates,
+                        if packed.is_none() { Some(&vfs) } else { None },
+                        |aid, bid| {
+                            packed
+                                .as_ref()
+                                .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                        },
+                    );
                     *scene = next_scene;
                     *world_streamer = next_streamer;
-                    *radiant = RadiantAiState::new(scene, &esm);
+                    *radiant =
+                        RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                     actor_skin_bufs.clear();
                     live_tracers.clear();
                     live_impacts.clear();
@@ -10684,6 +11199,7 @@ fn main() {
                         args.compact_tex,
                     );
                     *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                     let keep_walk = player.walk_mode;
                     *player = PlayerController::spawn_grounded(
                         scene.default_camera.pos,
@@ -11140,11 +11656,23 @@ fn main() {
                                 }
                             }
                             ShotOutcome::Bottle {
+                                bottle_ref_id,
                                 hit_point,
                                 toast,
                                 all_shattered,
-                                ..
                             } => {
+                                let _ = director.on_destruction_damage(
+                                    bottle_ref_id,
+                                    bottle_ref_id,
+                                    100.0,
+                                    scene,
+                                    &esm,
+                                    &mut rpg,
+                                    radiant,
+                                    runtimes,
+                                    player.foot_pos,
+                                    hour,
+                                );
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
@@ -11344,10 +11872,45 @@ fn main() {
                                     args.radius,
                                     &mut nif_cache,
                                 ) {
-                                    Ok((next_scene, next_streamer)) => {
+                                    Ok((mut next_scene, next_streamer)) => {
+                                        let _ = transfer_followers_through_portal(
+                                            scene,
+                                            runtimes,
+                                            radiant,
+                                            &next_scene,
+                                            door.dest_pos,
+                                            door.dest_rot[2],
+                                            &esm,
+                                            &mut rpg,
+                                            &mut actor_templates,
+                                        );
+                                        let _ = simulate_scheduled_portal_transitions(
+                                            hour,
+                                            &next_scene,
+                                            &portal_graph,
+                                            &esm,
+                                            &mut rpg,
+                                        );
+                                        let _ = reconcile_scene_actors(
+                                            &mut next_scene,
+                                            &esm,
+                                            &rpg,
+                                            &mut actor_templates,
+                                            if packed.is_none() { Some(&vfs) } else { None },
+                                            |aid, bid| {
+                                                packed.as_ref().and_then(|p| {
+                                                    p.find_actor_instance_in_packed_cells(
+                                                        &esm, aid, bid,
+                                                    )
+                                                })
+                                            },
+                                        );
                                         *scene = next_scene;
                                         *world_streamer = next_streamer;
-                                        *radiant = RadiantAiState::new(scene, &esm);
+                                        *radiant = RadiantAiState::new_with_portal_graph(
+                                            scene,
+                                            Some(portal_graph.clone()),
+                                        );
                                         actor_skin_bufs.clear();
                                         live_tracers.clear();
                                         live_impacts.clear();
@@ -11365,6 +11928,7 @@ fn main() {
                                         );
                                         *runtimes =
                                             ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                                        sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                                         let keep_walk = player.walk_mode;
                                         *player = PlayerController::spawn_grounded(
                                             door.dest_pos,
@@ -11455,10 +12019,22 @@ fn main() {
                     }
                     LookHit::WorldItem(idx) => {
                         let item = &scene.world_items[idx];
+                        let item_base_id = item.base_id;
                         let item_name = item.name.clone();
                         let is_steal = is_item_stealing(item, scene, runtimes);
-                        rpg.add_item(&esm, item.base_id, 1);
+                        rpg.add_item(&esm, item_base_id, 1);
                         rpg.picked_up_refs.insert(item.form_id);
+                        let _ = director.on_item_add(
+                            item_base_id,
+                            PLAYER_REF_ID,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
                         if let Some(sfx) = pickup_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.72);
                         }
@@ -12165,6 +12741,26 @@ fn main() {
                 if toast_msg.is_none() {
                     toast_msg = Some((msg, now + 2.8));
                 }
+            }
+            if let Some(mate_ref) = dir_out.open_teammate_container {
+                if matches!(overlay, AppOverlay::None) {
+                    if let Some(aidx) = scene.actors.iter().position(|a| a.form_id == mate_ref) {
+                        saved_capture_before_modal = mouse_captured;
+                        mouse_captured = false;
+                        window.set_relative_mouse(false);
+                        overlay = AppOverlay::Loot(LootOverlayState {
+                            source: LootSource::Actor(aidx),
+                            selected: 0,
+                        });
+                    }
+                }
+            }
+            if dir_out.open_caravan_menu.is_some() {
+                let msg = lang
+                    .pick("Caravan match invited!", "收到大篷车牌局邀请！")
+                    .to_string();
+                corner_notifs.push((msg.clone(), now + 3.2));
+                toast_msg = Some((msg, now + 2.6));
             }
             if matches!(overlay, AppOverlay::None) {
                 if let Some(_bink) = director.pop_bink_request() {
