@@ -4183,18 +4183,21 @@ fn exec_builtin_call(
             }
         }
         FN_GET_WEAPON_HEALTH_PERC => {
+            // Bethesda GECK `GetWeaponHealthPerc` returns `0..=100` (matching `SetWeaponHealthPerc`
+            // and `VCGTutorialSCRIPT`'s `player.GetWeaponHealthPerc < 25` repair check), and `100`
+            // when unarmed / no weapon is equipped.
             if is_player {
                 let cond = rpg
                     .equipped_weapon
                     .map(|wid| rpg.item_condition(wid))
                     .unwrap_or(100.0);
-                (cond / 100.0).clamp(0.0, 1.0) as f64
+                cond.clamp(0.0, 100.0) as f64
             } else {
                 let raw = *rpg
                     .script_locals
                     .get(&(effective_target, 0xFF26))
                     .unwrap_or(&100.0);
-                (raw / 100.0).clamp(0.0, 1.0) as f64
+                raw.clamp(0.0, 100.0) as f64
             }
         }
         FN_IS_KILLER => {
@@ -6516,7 +6519,7 @@ mod tests {
         assert!(rpg.disabled_navmeshes.contains(&0x000B_E880));
         assert_eq!(rep.detonate_placed_explosives, vec![actor_ref]);
 
-        // Verify player GetWeaponHealthPerc (0.40) and IsLimbGone(1=Head) == 1.0
+        // Verify player GetWeaponHealthPerc (40.0 out of 100.0) and IsLimbGone(1=Head) == 1.0
         let mut p_bc = Vec::new();
         push_set_from(&mut p_bc, 10, FN_GET_WEAPON_HEALTH_PERC, &[0, 0]);
         let mut lp = vec![1, 0, b'n'];
@@ -6528,8 +6531,12 @@ mod tests {
             ..ScriptContext::default()
         };
         let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
-        assert!((rpg.script_locals[&(0x0010_9901, 10)] - 0.40).abs() < 1e-3);
+        assert!((rpg.script_locals[&(0x0010_9901, 10)] - 40.0).abs() < 1e-2);
         assert!((rpg.script_locals[&(0x0010_9901, 11)] - 1.0).abs() < 1e-3);
+        // Unarmed player must return 100.0 so `GetWeaponHealthPerc < 25` does not false-trigger.
+        rpg.equipped_weapon = None;
+        let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
+        assert!((rpg.script_locals[&(0x0010_9901, 10)] - 100.0).abs() < 1e-2);
     }
 
     #[test]

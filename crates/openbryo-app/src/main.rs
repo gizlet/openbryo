@@ -38,14 +38,14 @@ use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
 use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation, OUTPUT_SAMPLE_RATE};
-use openbryo_gfx::font::FontConfig;
+use openbryo_gfx::font::{FontAtlas, FontConfig};
 use openbryo_gfx::gfx::{BackendPreference, GfxDevice};
 use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CaravanStackUi, CaravanTrackUi, CaravanUiState, CasinoUiState,
     CharGenUiState, CheatsUiState, CompanionTransferItemRow,
     CompanionTransferUiState, CompanionWheelUiState, CompassState, CraftIngredientRow,
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
-    HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LocalMapNpcKindUi, LockpickUiState,
+    HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LoadingUiState, LocalMapNpcKindUi, LockpickUiState,
     LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
     PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyItemRow, PipBoyLocalMapDoorUi,
     PipBoyLocalMapNpcUi, PipBoyLocalMapUi, PlayingCardUi,
@@ -240,6 +240,38 @@ struct CliArgs {
     audit_nifs: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
+}
+
+impl CliArgs {
+    fn is_cli_only(&self) -> bool {
+        self.headless_stats
+            || self.bench_pack
+            || self.audit_esm
+            || self.audit_nifs
+            || self.test_walk_door
+            || self.test_rpg
+            || self.test_m4
+            || self.test_m5
+            || self.test_phase_a
+            || self.test_phase_b
+            || self.test_frontend
+            || self.test_ch1_complete
+            || self.test_living_world
+            || self.test_script_director
+            || self.test_authentic_polish
+            || self.test_pr15_authentic
+            || self.test_route_a_phase1
+            || self.test_route_a_phase2
+            || self.test_route_a_phase3
+            || self.test_route_a_phase4
+            || self.test_engine_stage1
+            || self.test_engine_stage2
+            || self.test_engine_stage3
+            || self.test_engine_stage4
+            || self.test_engine_b1
+            || self.test_engine_b2
+            || self.test_engine_b3
+    }
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -4031,6 +4063,7 @@ fn build_hud_state(
         rad_stage_label,
         weather_badge: None,
         toast: toast.map(ToString::to_string),
+        skip_fade_hint: None,
         overlay: ui_overlay,
     }
 }
@@ -5377,6 +5410,335 @@ fn position_camera_for_actor(
     ))
 }
 
+/// Format active `IMAD` FormIDs concisely for diagnostic logging.
+fn format_imad_entry(esm: &EsmIndex, id: u32) -> String {
+    if let Some(rec) = esm.imads.get(&id) {
+        let mode = if rec.animatable {
+            format!("anim {:.1}s", rec.duration)
+        } else if rec.is_blackout {
+            "static blackout".to_string()
+        } else {
+            "static".to_string()
+        };
+        format!("{} (0x{id:08x}, {mode})", rec.edid)
+    } else {
+        format!("0x{id:08x}")
+    }
+}
+
+/// Print `[IMAD]` transitions whenever the active `ImageSpaceModifierState` stack changes.
+fn log_imad_transitions(prev: &mut Vec<u32>, current: &[u32], esm: &EsmIndex) {
+    if prev.as_slice() == current {
+        return;
+    }
+    let mut parts = Vec::new();
+    for &id in current {
+        if !prev.contains(&id) {
+            parts.push(format!("+{}", format_imad_entry(esm, id)));
+        }
+    }
+    for &id in prev.iter() {
+        if !current.contains(&id) {
+            parts.push(format!("-{}", format_imad_entry(esm, id)));
+        }
+    }
+    if !parts.is_empty() {
+        println!("[IMAD] {}", parts.join(" | "));
+    }
+    prev.clear();
+    prev.extend_from_slice(current);
+}
+
+/// Generically fast-forward a static opaque `IMAD` hold (such as the post-`PlayBink` 3s silent
+/// blackout while waiting for an intro cutscene to conclude) in `0.25s` script ticks until the
+/// hold lifts or an interactive prompt/speech starts. Keeps `ScriptDirector::start_new_game` pure.
+fn fast_forward_static_blackout(
+    aw: &mut ActiveWorld,
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    hour: f32,
+    out: &mut DirectorTickOutput,
+    reason: &str,
+) -> usize {
+    if !aw.director.imad_state.has_static_opaque_imad(esm) {
+        return 0;
+    }
+    const STEP_DT: f32 = 0.25;
+    const MAX_STEPS: usize = 32; // up to 8.0s simulated script time
+    let mut ticks = 0usize;
+    let mut stop_reason = "cleared";
+    while ticks < MAX_STEPS && aw.director.imad_state.has_static_opaque_imad(esm) {
+        let rad_ev = aw.radiant.step(
+            STEP_DT,
+            hour,
+            aw.player.foot_pos,
+            false,
+            None,
+            &aw.scene,
+            esm,
+            rpg,
+            &mut aw.runtimes,
+        );
+        let rad_out = aw.director.apply_radiant_events(
+            &rad_ev,
+            &aw.scene,
+            esm,
+            rpg,
+            &mut aw.radiant,
+            &mut aw.runtimes,
+            aw.player.foot_pos,
+            hour,
+        );
+        let step_out = aw.director.step(
+            STEP_DT,
+            hour,
+            aw.player.foot_pos,
+            &aw.scene,
+            esm,
+            rpg,
+            &mut aw.radiant,
+            &mut aw.runtimes,
+        );
+        // Drain any duplicate intro PlayBink queued while still inside the post-bink blackout.
+        let _ = aw.director.pop_bink_request();
+        out.merge(rad_out);
+        out.merge(step_out);
+        ticks += 1;
+        if aw.director.has_pending_modal_prompt() {
+            // Only stop early for actual blocking modal `MESG` (`DNAM & 0x01`) or CharGen hooks.
+            let has_blocking_mesg = aw.director.pending_mesg_queue.iter().any(|mid| {
+                esm.messages
+                    .get(mid)
+                    .map(|m| m.is_message_box())
+                    .unwrap_or(true)
+            });
+            if has_blocking_mesg || !aw.director.pending_chargen_hooks.is_empty() {
+                stop_reason = "modal-prompt";
+                break;
+            }
+        }
+    }
+    if ticks >= MAX_STEPS && aw.director.imad_state.has_static_opaque_imad(esm) {
+        stop_reason = "max-steps";
+    }
+    if ticks > 0 {
+        let active: Vec<String> = aw
+            .director
+            .imad_state
+            .active_ids()
+            .into_iter()
+            .map(|id| format_imad_entry(esm, id))
+            .collect();
+        let mesg_desc: Vec<String> = aw
+            .director
+            .pending_mesg_queue
+            .iter()
+            .map(|id| {
+                let edid = esm
+                    .messages
+                    .get(id)
+                    .map(|m| m.edid.as_str())
+                    .unwrap_or("?");
+                format!("{edid}(0x{id:08x})")
+            })
+            .collect();
+        println!(
+            "[OPENING] Fast-forwarded static blackout ({reason}, {stop_reason}) by {:.2}s ({ticks} ticks) | speech={} fg={} mesg=[{}] hooks={:?} -> active IMADs: [{}]",
+            ticks as f32 * STEP_DT,
+            out.speech_starts.len(),
+            aw.director.pending_force_greets.len(),
+            mesg_desc.join(", "),
+            aw.director.pending_chargen_hooks,
+            active.join(", "),
+        );
+    }
+    ticks
+}
+
+struct BootDataResult {
+    packed: Option<PackedDataset>,
+    vfs: Vfs,
+    esm: EsmIndex,
+    source_label: String,
+    plugin_logs: Vec<String>,
+    pack_ms: f64,
+    vfs_ms: f64,
+    esm_ms: f64,
+    lazy_ms: f64,
+    total_ms: f64,
+}
+
+fn load_boot_data(
+    data_dir: &Path,
+    esm_override: Option<&Path>,
+    explicit_plugins: &[PathBuf],
+    preload_lazy_packs: bool,
+) -> Result<BootDataResult, String> {
+    let t_all = Instant::now();
+    let t_pack = Instant::now();
+    let packed = PackedDataset::try_open(data_dir)
+        .map_err(|e| format!("error opening packed dataset at {}: {e}", data_dir.display()))?;
+    let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+
+    let (vfs_res, vfs_ms, lazy_ms, esm_res, esm_ms) = if packed.is_some() && preload_lazy_packs {
+        std::thread::scope(|scope| {
+            let h_vfs = scope.spawn(|| {
+                let t = Instant::now();
+                let r = Vfs::open(data_dir);
+                (r, t.elapsed().as_secs_f64() * 1000.0)
+            });
+            let packed_ref = packed.as_ref();
+            let h_lazy = scope.spawn(move || {
+                let t = Instant::now();
+                if let Some(p) = packed_ref {
+                    let _ = p.meshes();
+                    let _ = p.anims();
+                }
+                t.elapsed().as_secs_f64() * 1000.0
+            });
+            let t_esm = Instant::now();
+            let er = load_esm_from_source(data_dir, esm_override, packed_ref, None);
+            let e_ms = t_esm.elapsed().as_secs_f64() * 1000.0;
+            let (vr, v_ms) = h_vfs
+                .join()
+                .map_err(|_| "VFS loader thread panicked".to_string())
+                .unwrap_or_else(|msg| (Err(openbryo_formats::FormatError::InvalidData(msg)), 0.0));
+            let l_ms = h_lazy.join().unwrap_or(0.0);
+            (vr, v_ms, l_ms, er, e_ms)
+        })
+    } else {
+        let t_vfs = Instant::now();
+        let vr = Vfs::open(data_dir);
+        let v_ms = t_vfs.elapsed().as_secs_f64() * 1000.0;
+        let t_esm = Instant::now();
+        let er = match vr.as_ref() {
+            Ok(v) => load_esm_from_source(data_dir, esm_override, packed.as_ref(), Some(v)),
+            Err(_) => Err(String::new()),
+        };
+        let e_ms = t_esm.elapsed().as_secs_f64() * 1000.0;
+        (vr, v_ms, 0.0, er, e_ms)
+    };
+
+    let vfs = vfs_res.map_err(|e| format!("error opening VFS at {}: {e}", data_dir.display()))?;
+    let (mut esm, mut source_label) = esm_res?;
+
+    // Standard Bethesda `.esp` plugin load order: auto-discover `Data/plugins.txt` + repeatable `--plugin`.
+    let mut plugin_logs = Vec::new();
+    let mut plugin_paths = discover_plugins_txt(data_dir);
+    for explicit in explicit_plugins {
+        let resolved = if explicit.is_file() {
+            explicit.clone()
+        } else {
+            let candidate = data_dir.join(explicit);
+            if candidate.is_file() {
+                candidate
+            } else {
+                explicit.clone()
+            }
+        };
+        if !plugin_paths.iter().any(|p| p == &resolved) {
+            plugin_paths.push(resolved);
+        }
+    }
+    for plugin_path in plugin_paths {
+        match esm.apply_plugin(&plugin_path) {
+            Ok(rep) => {
+                plugin_logs.push(format!(
+                    "Applied plugin '{}' (slot 0x{:02x}): {} records merged, {} deleted",
+                    rep.plugin_name, rep.plugin_slot, rep.records_applied, rep.records_deleted
+                ));
+                source_label.push_str(&format!(" + {}", rep.plugin_name));
+            }
+            Err(e) => return Err(format!("error applying plugin {}: {e}", plugin_path.display())),
+        }
+    }
+
+    Ok(BootDataResult {
+        packed,
+        vfs,
+        esm,
+        source_label,
+        plugin_logs,
+        pack_ms,
+        vfs_ms,
+        esm_ms,
+        lazy_ms,
+        total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn load_esm_from_source(
+    data_dir: &Path,
+    esm_override: Option<&Path>,
+    packed: Option<&PackedDataset>,
+    vfs: Option<&Vfs>,
+) -> Result<(EsmIndex, String), String> {
+    if let Some(esm_ov) = esm_override {
+        let resolved = if esm_ov.is_file() {
+            esm_ov.to_path_buf()
+        } else {
+            let rel = data_dir.join(esm_ov);
+            if rel.is_file() {
+                rel
+            } else {
+                esm_ov.to_path_buf()
+            }
+        };
+        let esm = EsmIndex::open_at_path(&resolved)
+            .map_err(|e| format!("error indexing --esm override {}: {e}", resolved.display()))?;
+        let label = format!(
+            "ESM override {}",
+            resolved
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("esm")
+        );
+        Ok((esm, label))
+    } else if let Some(pack) = packed {
+        let esm = pack
+            .load_esm_index()
+            .map_err(|e| format!("error loading packed index.obidx: {e}"))?;
+        let label = format!(
+            "PACKED {} (mode={}, {} cells, {} ETC2 tex, {} meshes)",
+            pack.manifest().source_plugin,
+            pack.manifest().mode,
+            pack.manifest().cells.len(),
+            pack.manifest().texture_count,
+            pack.manifest().mesh_count,
+        );
+        Ok((esm, label))
+    } else {
+        let esm_path = vfs
+            .and_then(|v| v.find_plugin("FalloutNV.esm"))
+            .or_else(|| {
+                std::fs::read_dir(data_dir)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("esm"))
+                            .unwrap_or(false)
+                    })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "error: no .esm master file or .openbryo/pack.json found in {}",
+                    data_dir.display()
+                )
+            })?;
+        let esm = EsmIndex::open_at_path(&esm_path)
+            .map_err(|e| format!("error indexing ESM {}: {e}", esm_path.display()))?;
+        let label = esm_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("esm")
+            .to_string();
+        Ok((esm, label))
+    }
+}
+
 fn main() {
     // Subcommand dispatch: `openbryo pack ...` / `openbryo split-assets ...`
     let raw_args: Vec<String> = env::args().collect();
@@ -5398,144 +5760,246 @@ fn main() {
     };
 
     let t_start = Instant::now();
-    let packed = match PackedDataset::try_open(&args.data_dir) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!(
-                "error opening packed dataset at {}: {e}",
-                args.data_dir.display()
-            );
-            process::exit(1);
-        }
-    };
-    let vfs = match Vfs::open(&args.data_dir) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error opening VFS at {}: {e}", args.data_dir.display());
-            process::exit(1);
-        }
-    };
+    let is_cli_only = args.is_cli_only();
+    let is_screenshot = args.screenshot.is_some();
+    let is_interactive_gui = !is_cli_only && !is_screenshot;
+    let start_in_title_screen = args.title_screen
+        || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
-    let (mut esm, mut source_label) = if let Some(esm_ov) = args.esm_override.as_ref() {
-        let resolved = if esm_ov.is_file() {
-            esm_ov.clone()
-        } else {
-            let rel = args.data_dir.join(esm_ov);
-            if rel.is_file() {
-                rel
-            } else {
-                esm_ov.clone()
-            }
-        };
-        let esm = match EsmIndex::open_at_path(&resolved) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("error indexing --esm override {}: {e}", resolved.display());
-                process::exit(1);
-            }
-        };
-        let label = format!(
-            "ESM override {}",
-            resolved
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("esm")
-        );
-        (esm, label)
-    } else if let Some(pack) = packed.as_ref() {
-        let esm = match pack.load_esm_index() {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("error loading packed index.obidx: {e}");
-                process::exit(1);
-            }
-        };
-        let label = format!(
-            "PACKED {} (mode={}, {} cells, {} ETC2 tex, {} meshes)",
-            pack.manifest().source_plugin,
-            pack.manifest().mode,
-            pack.manifest().cells.len(),
-            pack.manifest().texture_count,
-            pack.manifest().mesh_count,
-        );
-        (esm, label)
+    let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
+    let save_path = resolve_save_path(args.save_path.as_deref());
+    let mut settings = UserSettings::load_from_dir(&save_dir);
+    let mut lang = if args.lang_explicit {
+        args.lang
+    } else if settings.lang != "auto" {
+        UiLang::parse(&settings.lang)
     } else {
-        let esm_path = vfs
-            .find_plugin("FalloutNV.esm")
-            .or_else(|| {
-                std::fs::read_dir(&args.data_dir)
-                    .ok()?
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("esm"))
-                            .unwrap_or(false)
-                    })
-            })
-            .unwrap_or_else(|| {
-                eprintln!(
-                    "error: no .esm master file or .openbryo/pack.json found in {}",
-                    args.data_dir.display()
-                );
-                process::exit(1);
-            });
-
-        let esm = match EsmIndex::open_at_path(&esm_path) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("error indexing ESM {}: {e}", esm_path.display());
-                process::exit(1);
-            }
-        };
-        let label = esm_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("esm")
-            .to_string();
-        (esm, label)
+        args.lang
     };
-    // Standard Bethesda `.esp` plugin load order: auto-discover `Data/plugins.txt` + repeatable `--plugin`.
-    {
-        let mut plugin_paths = discover_plugins_txt(&args.data_dir);
-        for explicit in &args.plugins {
-            let resolved = if explicit.is_file() {
-                explicit.clone()
-            } else {
-                let candidate = args.data_dir.join(explicit);
-                if candidate.is_file() {
-                    candidate
-                } else {
-                    explicit.clone()
-                }
+    settings.lang = lang.code().to_string();
+    let mut render_scale = if args.render_scale_explicit {
+        args.render_scale
+    } else {
+        settings.render_scale
+    };
+    settings.render_scale = render_scale;
+
+    // Kick off pure-CPU CJK font parsing on a background thread at t=0 whenever a GUI/screenshot
+    // will use TTF typography so it overlaps with packed-dataset loading and window/shader init.
+    let mut font_handle = if !is_cli_only && !args.bitmap_font {
+        let font_path_bg = args.font_path.clone();
+        Some(std::thread::spawn(move || {
+            let tf = Instant::now();
+            let cfg = FontConfig {
+                explicit_path: font_path_bg,
+                force_bitmap: false,
             };
-            if !plugin_paths.iter().any(|p| p == &resolved) {
-                plugin_paths.push(resolved);
-            }
-        }
-        for plugin_path in plugin_paths {
-            match esm.apply_plugin(&plugin_path) {
-                Ok(rep) => {
-                    println!(
-                        "Applied plugin '{}' (slot 0x{:02x}): {} records merged, {} deleted",
-                        rep.plugin_name, rep.plugin_slot, rep.records_applied, rep.records_deleted
-                    );
-                    source_label.push_str(&format!(" + {}", rep.plugin_name));
-                }
+            (FontAtlas::from_config(&cfg), tf.elapsed().as_secs_f64() * 1000.0)
+        }))
+    } else {
+        None
+    };
+
+    let mut preboot_gui: Option<(SdlWindow, Renderer, AudioEngine, Option<PathBuf>)> = None;
+    let mut splash_ms = 0.0f64;
+    let mut win_ms = 0.0f64;
+    let mut pipes_ms = 0.0f64;
+    let mut audio_ms = 0.0f64;
+    let mut font_ms = 0.0f64;
+
+    let boot_data = if is_interactive_gui {
+        // Load pack + ESM + VFS + lazy archives in parallel while the main thread opens the
+        // window, starts MainTitle music, and presents the instant backdrop + loading spinner.
+        let data_dir_bg = args.data_dir.clone();
+        let esm_ov_bg = args.esm_override.clone();
+        let plugins_bg = args.plugins.clone();
+        let mut data_handle = Some(std::thread::spawn(move || {
+            load_boot_data(&data_dir_bg, esm_ov_bg.as_deref(), &plugins_bg, true)
+        }));
+
+        let splash_tex = PackedDataset::try_open_textures(&args.data_dir);
+        let main_title_music_path = find_special_music_mp3(&args.data_dir, "MainTitle.mp3");
+        let empty_vfs = Vfs::empty();
+        let splash_bd = resolve_main_backdrop_path(&empty_vfs, splash_tex.as_ref());
+
+        let t_win = Instant::now();
+        let win_cfg = WindowConfig::new("openbryo", args.width, args.height);
+        let (window, gpu) =
+            match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    eprintln!("error applying plugin {}: {e}", plugin_path.display());
+                    eprintln!("error creating SDL2/GFX window: {e}");
                     process::exit(1);
                 }
+            };
+        win_ms = t_win.elapsed().as_secs_f64() * 1000.0;
+
+        let t_pipes = Instant::now();
+        let mut renderer = match Renderer::new_with_atlas(gpu, FontAtlas::bitmap_only()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error initializing renderer: {e}");
+                process::exit(1);
+            }
+        };
+        pipes_ms = t_pipes.elapsed().as_secs_f64() * 1000.0;
+
+        let t_audio = Instant::now();
+        let mut audio = if args.enable_audio {
+            let mut eng = AudioEngine::try_open(&window);
+            eng.set_master_volume(settings.master_volume as f32 / 100.0);
+            eng.set_music_volume(settings.music_volume as f32 / 100.0);
+            if start_in_title_screen {
+                if let Some(p) = main_title_music_path.as_deref() {
+                    eng.start_music_file(p, 0.42);
+                }
+            }
+            eng
+        } else {
+            AudioEngine::disabled()
+        };
+        audio_ms = t_audio.elapsed().as_secs_f64() * 1000.0;
+
+        let mut loaded_data: Option<BootDataResult> = None;
+        let mut font_swapped = font_handle.is_none();
+        let mut first_frame_logged = false;
+        let splash_start = Instant::now();
+        loop {
+            while let Some(ev) = window.poll_event() {
+                if matches!(ev, SdlEvent::Quit) {
+                    process::exit(0);
+                }
+            }
+            if loaded_data.is_none() {
+                if data_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                    match data_handle.take().unwrap().join() {
+                        Ok(Ok(d)) => loaded_data = Some(d),
+                        Ok(Err(e)) => {
+                            eprintln!("{e}");
+                            process::exit(1);
+                        }
+                        Err(_) => {
+                            eprintln!("error: dataset loader thread panicked");
+                            process::exit(1);
+                        }
+                    }
+                }
+            }
+            if !font_swapped {
+                if font_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                    if let Ok((atlas, fms)) = font_handle.take().unwrap().join() {
+                        font_ms = fms;
+                        if let Err(e) = renderer.replace_font_atlas(atlas) {
+                            eprintln!("warning: failed to install TTF font atlas: {e}");
+                        }
+                    }
+                    font_swapped = true;
+                }
+            }
+
+            if loaded_data.is_some() && font_swapped {
+                break;
+            }
+
+            let elapsed = splash_start.elapsed().as_secs_f32();
+            let (dw, dh) = window.drawable_size();
+            let splash_lang = if renderer.hud_uses_ttf() {
+                lang
+            } else {
+                UiLang::En
+            };
+            let (tip, progress) = match (loaded_data.is_some(), font_swapped) {
+                (false, false) => (
+                    splash_lang.pick(
+                        "Loading Mojave world index and typography...",
+                        "正在加载莫哈韦世界索引与字体...",
+                    ),
+                    (0.18 + (elapsed * 0.08).min(0.42)),
+                ),
+                (true, false) => (
+                    splash_lang.pick(
+                        "Preparing CJK typography...",
+                        "正在准备中文字体...",
+                    ),
+                    (0.68 + (elapsed * 0.04).min(0.24)),
+                ),
+                (false, true) => (
+                    splash_lang.pick(
+                        "Loading Mojave world index...",
+                        "正在加载莫哈韦世界索引...",
+                    ),
+                    (0.55 + (elapsed * 0.08).min(0.37)),
+                ),
+                (true, true) => ("", 1.0),
+            };
+            let loading_ui = LoadingUiState {
+                destination: splash_lang
+                    .pick("FALLOUT: NEW VEGAS", "辐射：新维加斯")
+                    .to_string(),
+                tip: tip.to_string(),
+                lore_tag: splash_lang.pick("OPENBRYO", "OPENBRYO 引擎").to_string(),
+                progress,
+                spinner_phase: elapsed * 3.0,
+            };
+            renderer.render_loading_screen_art(
+                dw,
+                dh,
+                splash_lang,
+                splash_bd,
+                &empty_vfs,
+                splash_tex.as_ref(),
+                loading_ui,
+            );
+            window.swap();
+            audio.pump(&window);
+            if !first_frame_logged {
+                splash_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                println!("First splash frame rendered in {splash_ms:.1} ms");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                first_frame_logged = true;
+            }
+            // Pace splash at ~30 Hz so RK3326 cores & memory bandwidth favor font/ESM loaders.
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+        drop(splash_tex);
+        preboot_gui = Some((window, renderer, audio, main_title_music_path));
+        loaded_data.unwrap()
+    } else {
+        match load_boot_data(
+            &args.data_dir,
+            args.esm_override.as_deref(),
+            &args.plugins,
+            false,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
             }
         }
+    };
+
+    let BootDataResult {
+        packed,
+        vfs,
+        esm,
+        source_label,
+        plugin_logs,
+        pack_ms,
+        vfs_ms,
+        esm_ms,
+        lazy_ms,
+        total_ms: data_total_ms,
+    } = boot_data;
+    for line in plugin_logs {
+        println!("{line}");
     }
     if args.world.trim().is_empty() {
         args.world = esm.default_world_edid().to_string();
     } else if let Some(wm) = esm.find_world(&args.world) {
         args.world = wm.edid.clone();
     }
-    let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let startup_ms = data_total_ms;
     println!(
         "Loaded VFS ({} BSAs, {} files) & {} ({} base, {} WEAP, {} ARMO, {} ALCH, {} CONT, {} QUST, {} doors indexed) in {:.1} ms",
         vfs.archive_count(),
@@ -5884,34 +6348,13 @@ fn main() {
     }
 
     let tex_pack = packed.as_ref().and_then(PackedDataset::textures);
-    let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
-
     let mut anim_lib = AnimLibrary::new();
-    if let Some(pack) = packed.as_ref() {
-        pack.populate_anim_library(&mut anim_lib);
-    }
     let mut actor_skin_bufs: Vec<Vec<Vec<Vertex>>> = Vec::new();
     let mut nif_cache = NifCache::new();
 
-    let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
-    let save_path = resolve_save_path(args.save_path.as_deref());
-    let mut settings = UserSettings::load_from_dir(&save_dir);
-    let mut lang = if args.lang_explicit {
-        args.lang
-    } else if settings.lang != "auto" {
-        UiLang::parse(&settings.lang)
-    } else {
-        args.lang
-    };
-    settings.lang = lang.code().to_string();
-    let mut render_scale = if args.render_scale_explicit {
-        args.render_scale
-    } else {
-        settings.render_scale
-    };
-    settings.render_scale = render_scale;
-
+    let t_rpg = Instant::now();
     let mut rpg = RpgState::new_game(&esm);
+    let rpg_ms = t_rpg.elapsed().as_secs_f64() * 1000.0;
     if args.hardcore {
         rpg.is_hardcore = true;
         rpg.refresh_modifiers(&esm);
@@ -5953,29 +6396,57 @@ fn main() {
         return;
     }
 
-    // Create SDL2 window & RHI device immediately BEFORE loading 3D geometry so the Main Title
-    // Screen boots in < 0.5s on handheld hardware!
-    let is_screenshot = args.screenshot.is_some();
-    let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
-    win_cfg.hidden = is_screenshot;
-    let (mut window, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("error creating SDL2/GFX window: {e}");
-            process::exit(1);
-        }
-    };
-    let font_cfg = FontConfig {
-        explicit_path: args.font_path.clone(),
-        force_bitmap: args.bitmap_font,
-    };
-    let mut renderer = match Renderer::new_with_font(gpu, &font_cfg) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error initializing renderer: {e}");
-            process::exit(1);
-        }
-    };
+    let t_anim = Instant::now();
+    let mesh_pack = packed.as_ref().and_then(PackedDataset::meshes);
+    if let Some(pack) = packed.as_ref() {
+        pack.populate_anim_library(&mut anim_lib);
+    }
+    let anim_ms = t_anim.elapsed().as_secs_f64() * 1000.0;
+
+    // Create SDL2 window & RHI device (or reuse the ones already opened for the instant splash).
+    let (mut window, mut renderer, preboot_audio, preboot_title_music) =
+        if let Some((w, r, a, m)) = preboot_gui.take() {
+            (w, r, Some(a), m)
+        } else {
+            let t_win = Instant::now();
+            let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
+            win_cfg.hidden = is_screenshot;
+            let (w, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error creating SDL2/GFX window: {e}");
+                    process::exit(1);
+                }
+            };
+            win_ms = t_win.elapsed().as_secs_f64() * 1000.0;
+            let t_pipes = Instant::now();
+            let r = if let Some(h) = font_handle.take() {
+                let (atlas, fms) = match h.join() {
+                    Ok(pair) => pair,
+                    Err(_) => (FontAtlas::bitmap_only(), 0.0),
+                };
+                font_ms = fms;
+                Renderer::new_with_atlas(gpu, atlas)
+            } else {
+                let font_cfg = FontConfig {
+                    explicit_path: args.font_path.clone(),
+                    force_bitmap: args.bitmap_font,
+                };
+                let tf = Instant::now();
+                let atlas = FontAtlas::from_config(&font_cfg);
+                font_ms = tf.elapsed().as_secs_f64() * 1000.0;
+                Renderer::new_with_atlas(gpu, atlas)
+            };
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error initializing renderer: {e}");
+                    process::exit(1);
+                }
+            };
+            pipes_ms = t_pipes.elapsed().as_secs_f64() * 1000.0;
+            (w, r, None, None)
+        };
     let (gl_renderer, gl_version) = renderer.gl_info();
     let backend = renderer.gfx_caps().backend;
     println!(
@@ -6123,7 +6594,9 @@ fn main() {
     }
 
     // Session-scoped generic Mojave `XTEL` portal graph & cross-cell actor mesh cache
+    let t_portal = Instant::now();
     let portal_graph = CellPortalGraph::from_esm(&esm);
+    let portal_ms = t_portal.elapsed().as_secs_f64() * 1000.0;
     let mut actor_templates = ActorTemplateCache::new();
 
     // Helper closure-style builder for loading a 3D cell into `ActiveWorld` & uploading to GPU
@@ -9111,7 +9584,8 @@ fn main() {
     }
 
     // Initialize non-blocking SDL2 audio (Main Title + Intro Slideshow + Ambient + Mojave Music Radio)
-    let main_title_music_path = find_special_music_mp3(&args.data_dir, "MainTitle.mp3");
+    let main_title_music_path =
+        preboot_title_music.or_else(|| find_special_music_mp3(&args.data_dir, "MainTitle.mp3"));
     let intro_music_path = find_special_music_mp3(&args.data_dir, "mus_endgameslideshow.mp3");
     let ambient_music_path = find_ambient_music_mp3(&args.data_dir);
     let mojave_radio_tracks = find_mojave_radio_mp3s(&args.data_dir);
@@ -9122,10 +9596,22 @@ fn main() {
     } else {
         RadioStation::Off
     };
-    let mut audio = if args.enable_audio {
+    let mut audio = if let Some(eng) = preboot_audio {
+        if eng.is_active() {
+            println!(
+                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks",
+                main_title_music_path.is_some(),
+                intro_music_path.is_some(),
+                mojave_radio_tracks.len(),
+            );
+        }
+        eng
+    } else if args.enable_audio {
+        let t_audio = Instant::now();
         let mut eng = AudioEngine::try_open(&window);
         eng.set_master_volume(settings.master_volume as f32 / 100.0);
         eng.set_music_volume(settings.music_volume as f32 / 100.0);
+        audio_ms = t_audio.elapsed().as_secs_f64() * 1000.0;
         if eng.is_active() {
             println!(
                 "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks",
@@ -9139,14 +9625,18 @@ fn main() {
         AudioEngine::disabled()
     };
 
-    let start_in_title_screen = args.title_screen
-        || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
+    println!(
+        "Boot phases: splash={splash_ms:.1}ms win={win_ms:.1}ms pipes={pipes_ms:.1}ms audio={audio_ms:.1}ms | data={data_total_ms:.1}ms (pack={pack_ms:.1}ms esm={esm_ms:.1}ms vfs={vfs_ms:.1}ms lazy={lazy_ms:.1}ms) | font={font_ms:.1}ms anim={anim_ms:.1}ms rpg={rpg_ms:.1}ms portal={portal_ms:.1}ms"
+    );
 
     let mut active_world: Option<ActiveWorld> = None;
     let mut world_lod: Option<WorldLodManager> = None;
+    let mut prev_imad_ids: Vec<u32> = Vec::new();
     let mut overlay = if start_in_title_screen {
-        if let Some(p) = main_title_music_path.as_deref().or(ambient_music_path.as_deref()) {
-            audio.start_music_file(p, 0.42);
+        if audio.current_music_path().is_none() {
+            if let Some(p) = main_title_music_path.as_deref().or(ambient_music_path.as_deref()) {
+                audio.start_music_file(p, 0.42);
+            }
         }
         println!(
             "Booted to Main Title Screen in {:.1} ms (lazy 3D load)",
@@ -9177,7 +9667,7 @@ fn main() {
         ) {
             Ok(mut aw) => {
                 if aw.scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
-                    let _ = aw.director.start_new_game(
+                    let mut start_out = aw.director.start_new_game(
                         &aw.scene,
                         &esm,
                         &mut rpg,
@@ -9186,6 +9676,17 @@ fn main() {
                         aw.player.foot_pos,
                         hour,
                     );
+                    if aw.director.pop_bink_request().is_some() {
+                        fast_forward_static_blackout(
+                            &mut aw,
+                            &esm,
+                            &mut rpg,
+                            hour,
+                            &mut start_out,
+                            "quick-start post-bink",
+                        );
+                    }
+                    log_imad_transitions(&mut prev_imad_ids, &aw.director.imad_state.active_ids(), &esm);
                 }
                 active_world = Some(aw);
                 apply_radio_station(
@@ -10123,7 +10624,7 @@ fn main() {
                     false,
                 ) {
                     Ok(mut aw) => {
-                        let start_out = aw.director.start_new_game(
+                        let mut start_out = aw.director.start_new_game(
                             &aw.scene,
                             &esm,
                             &mut rpg,
@@ -10132,8 +10633,24 @@ fn main() {
                             aw.player.foot_pos,
                             hour,
                         );
-                        // Drain any PlayBink from VCG00 Stage 0 when we already just played the front-end intro!
-                        let _ = aw.director.pop_bink_request();
+                        // Drain any PlayBink from the opening quest when we already played/skipped
+                        // the front-end intro, and fast-forward its static post-bink blackout hold
+                        // so the player enters directly into the wake-up fade instead of dead black.
+                        if aw.director.pop_bink_request().is_some() {
+                            fast_forward_static_blackout(
+                                &mut aw,
+                                &esm,
+                                &mut rpg,
+                                hour,
+                                &mut start_out,
+                                "new-game post-bink",
+                            );
+                        }
+                        log_imad_transitions(
+                            &mut prev_imad_ids,
+                            &aw.director.imad_state.active_ids(),
+                            &esm,
+                        );
                         for sp in start_out.speech_starts {
                             play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
                             ambient_subtitle = Some((
@@ -10424,14 +10941,38 @@ fn main() {
         if scene_fade_timer > 0.0 {
             scene_fade_timer = (scene_fade_timer - dt).max(0.0);
         }
-        // Iconic Doc Mitchell Clinic Bed Wake-Up POV (~2.4s supine -> blink -> rise to bedside)
+        // Iconic Doc Mitchell Clinic Bed Wake-Up POV (~2.4s supine -> blink -> rise to bedside).
+        // Pause the wake-up timer while a static opaque `IMAD` blackout covers the screen so the
+        // eyelid animation is never swallowed behind solid black; pressing A/Enter/Space skips both
+        // wake-up eyelids and any active heavy `IMAD` fade immediately.
         let mut wakeup_eyelid_alpha = 0.0f32;
+        let static_blackout_active = director.imad_state.has_static_opaque_imad(&esm);
+        let heavy_anim_fade_active = director.imad_state.has_animatable_fade(&esm, 0.25);
+        if matches!(overlay, AppOverlay::None) && skip_wakeup_pressed {
+            let skipped_fade = if heavy_anim_fade_active {
+                director.imad_state.skip_animatable_fades(&esm)
+            } else {
+                false
+            };
+            let skipped_wakeup = clinic_wakeup.is_some();
+            if skipped_fade || skipped_wakeup {
+                interact_pressed = false;
+                jump_pressed = false;
+            }
+            if skipped_fade {
+                log_imad_transitions(&mut prev_imad_ids, &director.imad_state.active_ids(), &esm);
+            }
+        }
         if let Some(wk) = clinic_wakeup.as_mut() {
             if matches!(overlay, AppOverlay::None) {
                 if skip_wakeup_pressed {
                     wk.skip();
                     let _ = wk.apply_to_player(player);
                     intro_banner_timer = 0.0;
+                    let _ = director.imad_state.skip_animatable_fades(&esm);
+                } else if static_blackout_active {
+                    let sample = wk.sample();
+                    wakeup_eyelid_alpha = sample.eyelid_alpha;
                 } else {
                     wk.tick(dt);
                     let sample = wk.apply_to_player(player);
@@ -10444,7 +10985,7 @@ fn main() {
             }
         }
         let wakeup_active = clinic_wakeup.is_some();
-        if intro_banner_timer > 0.0 {
+        if intro_banner_timer > 0.0 && !static_blackout_active {
             intro_banner_timer = (intro_banner_timer - dt).max(0.0);
         }
 
@@ -16855,9 +17396,11 @@ fn main() {
                 running = false;
             }
             if matches!(overlay, AppOverlay::None) {
+                let blackout_hold = director.imad_state.has_static_opaque_imad(&esm);
                 if let Some(_bink) = director.pop_bink_request() {
                     // Drain any runtime `PlayBink` request cleanly; front-end already plays `intro.obvid`.
-                } else if let Some(hook) = director.pop_chargen_hook() {
+                } else if !blackout_hold {
+                if let Some(hook) = director.pop_chargen_hook() {
                     if matches!(hook, CharGenHookRequest::Race) {
                         let _ = director.dispatch_menu_mode(
                             1036,
@@ -16884,10 +17427,28 @@ fn main() {
                         CraftStationKind::Campfire,
                     ));
                 } else if let Some(mesg_id) = director.pop_pending_mesg() {
-                    saved_capture_before_modal = mouse_captured;
-                    mouse_captured = false;
-                    window.set_relative_mouse(false);
-                    overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang));
+                    let is_modal = esm
+                        .messages
+                        .get(&mesg_id)
+                        .map(|m| m.is_message_box())
+                        .unwrap_or(true);
+                    if is_modal {
+                        saved_capture_before_modal = mouse_captured;
+                        mouse_captured = false;
+                        window.set_relative_mouse(false);
+                        overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang));
+                    } else if let Some(m) = esm.messages.get(&mesg_id) {
+                        let text = m.cleaned_desc();
+                        let note = if !text.trim().is_empty() {
+                            text.trim().to_string()
+                        } else {
+                            m.title.trim().to_string()
+                        };
+                        if !note.is_empty() {
+                            let dur = (m.display_time as f64).clamp(2.5, 8.0);
+                            corner_notifs.push((note, now + dur));
+                        }
+                    }
                 } else if let Some(fg_ref) = director.pop_force_greet() {
                     if let Some((aidx, actor)) = scene
                         .actors
@@ -16929,6 +17490,7 @@ fn main() {
                         window.set_relative_mouse(false);
                         overlay = AppOverlay::Dialogue(sess);
                     }
+                }
                 }
             }
             if !ai_events.tracers.is_empty() {
@@ -17503,6 +18065,7 @@ fn main() {
                         false,
                     ));
                 }
+                log_imad_transitions(&mut prev_imad_ids, &director.imad_state.active_ids(), &esm);
                 if imad.active_count > 0 || imad.splatter_alpha > 0.0 {
                     hs.imad_fade_rgba = imad.fade_rgba;
                     hs.imad_tint_rgba = imad.tint_rgba;
@@ -17514,6 +18077,14 @@ fn main() {
                     if imad.hit_shader_alpha > 0.005 {
                         hs.damage_flash = hs.damage_flash.max(imad.hit_shader_alpha * 0.72);
                     }
+                }
+                if matches!(overlay, AppOverlay::None)
+                    && (wakeup_active || director.imad_state.has_animatable_fade(&esm, 0.25))
+                {
+                    hs.skip_fade_hint = Some(
+                        lang.pick("[A / Enter] Skip", "[A / Enter] 跳过")
+                            .to_string(),
+                    );
                 }
                 corner_notifs.retain(|(_, until)| now < *until);
                 hs.corner_notifications = corner_notifs

@@ -2940,13 +2940,18 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
-                    // Decode UTF-8 cleanly
+                    // Scan the entire contiguous unescaped span in O(len) instead of
+                    // re-validating `&self.bytes[start..]` on every single byte (O(N^2)).
                     let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..])
+                    while self.pos < self.bytes.len()
+                        && self.bytes[self.pos] != b'"'
+                        && self.bytes[self.pos] != b'\\'
+                    {
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    out.push_str(s);
                 }
             }
         }

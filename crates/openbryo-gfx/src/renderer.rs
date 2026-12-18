@@ -28,7 +28,7 @@ use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
 
-use crate::font::FontConfig;
+use crate::font::{FontAtlas, FontConfig};
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
 use crate::i18n::UiLang;
 use crate::shader::{
@@ -1732,9 +1732,14 @@ impl Renderer {
         Self::new_with_font(gpu, &FontConfig::default())
     }
 
-    pub fn new_with_font(mut gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
+    pub fn new_with_font(gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
+        let font = FontAtlas::from_config(font_cfg);
+        Self::new_with_atlas(gpu, font)
+    }
+
+    pub fn new_with_atlas(mut gpu: GfxDevice, font: FontAtlas) -> Result<Self, String> {
         let pipelines = Pipelines::create(&mut gpu)?;
-        let hud = HudRenderer::new_with_font(&mut gpu, font_cfg)?;
+        let hud = HudRenderer::new_with_atlas(&mut gpu, font)?;
         let vfx_vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
             usage: BufferUsage::Stream,
@@ -1803,6 +1808,12 @@ impl Renderer {
 
     pub fn hud_uses_ttf(&self) -> bool {
         self.hud.is_ttf()
+    }
+
+    /// Hot-swap the HUD font atlas texture (e.g. upgrading from the instant bitmap boot splash
+    /// font to the dynamically loaded system CJK TTF atlas once its background thread finishes).
+    pub fn replace_font_atlas(&mut self, font: FontAtlas) -> Result<(), String> {
+        self.hud.replace_font_atlas(&mut self.gpu, font)
     }
 
     /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
