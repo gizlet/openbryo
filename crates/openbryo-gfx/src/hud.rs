@@ -7,14 +7,18 @@
 //! scaled cleanly for both 640x480 handhelds and 1280x720+ desktops.
 
 use std::mem::size_of;
-use std::os::raw::c_void;
 
+use game_kit_gfx::{
+    impl_gfx_pod, slice_as_bytes, upload_font_atlas_dirty, Bindings, BlendState, BufferDesc,
+    BufferId, BufferKind, BufferUsage, CullMode, DepthState, GfxDevice, Pass, PipelineDesc,
+    PipelineId, SamplerDesc, ShaderId, TextureDesc, TextureFormat, TextureId, TextureMip,
+    VertexAttr, VertexBufferLayout, VertexFormat, VertexStep,
+};
 use openbryo_formats::lip::LipPose;
 
 use crate::font::{FontAtlas, FontConfig};
-use crate::gl::*;
 use crate::i18n::UiLang;
-use crate::shader::HudProgram;
+use crate::shader::{self, HudUniforms};
 
 const COL_BG: [u8; 4] = [16, 12, 8, 214];
 const COL_BG_MODAL: [u8; 4] = [14, 10, 6, 238];
@@ -1077,6 +1081,8 @@ struct HudVertex {
     color: [u8; 4],
 }
 
+impl_gfx_pod!(HudVertex);
+
 /// Scratch geometry builder sharing the active `FontAtlas` (ensures 1 single draw call).
 struct HudCanvas<'a> {
     verts: Vec<HudVertex>,
@@ -1240,75 +1246,81 @@ impl<'a> HudCanvas<'a> {
 }
 
 pub struct HudRenderer {
-    program: HudProgram,
-    atlas_tex: GLuint,
-    vao: GLuint,
-    vbo: GLuint,
+    shader: ShaderId,
+    pipeline: PipelineId,
+    atlas_tex: TextureId,
+    vbo: BufferId,
     font: FontAtlas,
 }
 
 impl HudRenderer {
-    pub fn new(gl: &Gl) -> Result<Self, String> {
-        Self::new_with_font(gl, &FontConfig::default())
+    pub fn new(gpu: &mut GfxDevice) -> Result<Self, String> {
+        Self::new_with_font(gpu, &FontConfig::default())
     }
 
-    pub fn new_with_font(gl: &Gl, font_cfg: &FontConfig) -> Result<Self, String> {
-        let program = HudProgram::build(gl)?;
+    pub fn new_with_font(gpu: &mut GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
+        let shader = gpu.create_shader(&shader::HUD)?;
+        const ATTRS: [VertexAttr; 3] = [
+            VertexAttr {
+                location: 0,
+                offset: 0,
+                format: VertexFormat::Float2,
+            },
+            VertexAttr {
+                location: 1,
+                offset: 8,
+                format: VertexFormat::Float2,
+            },
+            VertexAttr {
+                location: 2,
+                offset: 16,
+                format: VertexFormat::UByte4Norm,
+            },
+        ];
+        let layouts = [VertexBufferLayout {
+            stride: size_of::<HudVertex>() as u32,
+            step: VertexStep::PerVertex,
+            attrs: &ATTRS,
+        }];
+        let pipeline = gpu.create_pipeline(&PipelineDesc {
+            shader,
+            vertex_buffers: &layouts,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "hud",
+            ..Default::default()
+        })?;
+
         let font = FontAtlas::from_config(font_cfg);
         let (aw, ah) = font.atlas_dims();
         let atlas_rgba = font.initial_rgba();
-
-        let mut atlas_tex = 0;
-        let mut vao = 0;
-        let mut vbo = 0;
-        let stride = size_of::<HudVertex>() as GLsizei;
-
-        unsafe {
-            (gl.GenTextures)(1, &mut atlas_tex);
-            (gl.BindTexture)(GL_TEXTURE_2D, atlas_tex);
-            (gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
-            (gl.TexImage2D)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8 as GLint,
-                aw as GLsizei,
-                ah as GLsizei,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                atlas_rgba.as_ptr() as *const c_void,
-            );
-            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-            (gl.GenVertexArrays)(1, &mut vao);
-            (gl.BindVertexArray)(vao);
-            (gl.GenBuffers)(1, &mut vbo);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, vbo);
-
-            (gl.EnableVertexAttribArray)(0);
-            (gl.VertexAttribPointer)(0, 2, GL_FLOAT, GL_FALSE, stride, std::ptr::null());
-            (gl.EnableVertexAttribArray)(1);
-            (gl.VertexAttribPointer)(1, 2, GL_FLOAT, GL_FALSE, stride, 8 as *const c_void);
-            (gl.EnableVertexAttribArray)(2);
-            (gl.VertexAttribPointer)(
-                2,
-                4,
-                GL_UNSIGNED_BYTE,
-                GL_TRUE,
-                stride,
-                16 as *const c_void,
-            );
-
-            (gl.BindVertexArray)(0);
-        }
+        let atlas_tex = gpu.create_texture(&TextureDesc {
+            width: aw as u32,
+            height: ah as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::nearest_clamp(),
+            mips: &[TextureMip {
+                width: aw as u32,
+                height: ah as u32,
+                data: &atlas_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "hud_font_atlas",
+        })?;
+        let vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Stream,
+            size: 0,
+            data: None,
+            label: "hud_vbo",
+        })?;
 
         Ok(Self {
-            program,
+            shader,
+            pipeline,
             atlas_tex,
-            vao,
             vbo,
             font,
         })
@@ -1322,7 +1334,9 @@ impl HudRenderer {
         self.font.is_ttf()
     }
 
-    pub fn draw(&mut self, gl: &Gl, width: i32, height: i32, state: &HudState) {
+    /// Build HUD vertices, flush dirty glyph atlas rows, and upload the vertex buffer.
+    /// Must be called outside an active [`Pass`]; follow with [`Self::draw_prepared`] inside the pass.
+    pub fn prepare(&mut self, gpu: &mut GfxDevice, width: i32, height: i32, state: &HudState) -> u32 {
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
         let s = if h >= 640.0 && w >= 1000.0 { 2.0 } else { 1.0 };
@@ -1687,51 +1701,35 @@ impl HudRenderer {
             }
         };
 
-        crate::gl::upload_font_atlas_dirty(gl, &mut self.font, self.atlas_tex);
-        self.flush(gl, w, h, &verts);
+        upload_font_atlas_dirty(gpu, &mut self.font, self.atlas_tex);
+        if !verts.is_empty() {
+            gpu.update_buffer(self.vbo, slice_as_bytes(&verts));
+        }
+        verts.len() as u32
     }
 
-    fn flush(&self, gl: &Gl, w: f32, h: f32, verts: &[HudVertex]) {
-        if verts.is_empty() {
+    pub fn draw_prepared(&self, pass: &mut Pass<'_>, vertex_count: u32, width: i32, height: i32) {
+        if vertex_count == 0 {
             return;
         }
-        unsafe {
-            (gl.Disable)(GL_DEPTH_TEST);
-            (gl.DepthMask)(GL_FALSE);
-            (gl.Disable)(GL_CULL_FACE);
-            (gl.Enable)(GL_BLEND);
-            (gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-            (gl.UseProgram)(self.program.program);
-            (gl.Uniform2f)(self.program.u_screen_size, w, h);
-            (gl.Uniform1i)(self.program.u_atlas, 0);
-            (gl.ActiveTexture)(GL_TEXTURE0);
-            (gl.BindTexture)(GL_TEXTURE_2D, self.atlas_tex);
-
-            (gl.BindVertexArray)(self.vao);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, self.vbo);
-            (gl.BufferData)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * size_of::<HudVertex>()) as GLsizeiptr,
-                verts.as_ptr() as *const c_void,
-                GL_DYNAMIC_DRAW,
-            );
-            (gl.DrawArrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
-
-            (gl.BindVertexArray)(0);
-            (gl.Disable)(GL_BLEND);
-            (gl.DepthMask)(GL_TRUE);
-            (gl.Enable)(GL_DEPTH_TEST);
-        }
+        let u = HudUniforms {
+            screen: [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0],
+        };
+        pass.set_pipeline(self.pipeline);
+        pass.set_uniform(0, &u);
+        pass.set_bindings(&Bindings {
+            vertex_buffers: &[self.vbo],
+            textures: &[self.atlas_tex],
+            ..Default::default()
+        });
+        pass.draw(0, vertex_count, 1);
     }
 
-    pub fn destroy(&mut self, gl: &Gl) {
-        unsafe {
-            (gl.DeleteBuffers)(1, &self.vbo);
-            (gl.DeleteVertexArrays)(1, &self.vao);
-            (gl.DeleteTextures)(1, &self.atlas_tex);
-            (gl.DeleteProgram)(self.program.program);
-        }
+    pub fn destroy(&mut self, gpu: &mut GfxDevice) {
+        gpu.destroy_buffer(self.vbo);
+        gpu.destroy_texture(self.atlas_tex);
+        gpu.destroy_pipeline(self.pipeline);
+        gpu.destroy_shader(self.shader);
     }
 }
 

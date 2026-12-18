@@ -1,24 +1,25 @@
-//! Static-batch + dynamic-actor OpenGL 3.3 / GLES 3.0 renderer with compact RGB565 textures,
-//! 8 active point lights, dynamic Mojave sky/time-of-day, animated water, crisp 2D HUD,
-//! exact VRAM accounting, frustum culling, and offscreen PPM screenshots.
+//! Static-batch + dynamic-actor RHI renderer (OpenGL 3.3 Core / GLES 3.0 / Vulkan 1.3 via
+//! `game-kit-gfx`) with compact RGB565/ETC2 textures, 8 active point lights, dynamic Mojave
+//! sky/time-of-day, animated water, crisp 2D HUD, exact VRAM accounting, frustum culling,
+//! and offscreen PPM screenshots.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Write;
 use std::mem::size_of;
-use std::os::raw::c_void;
 use std::path::Path;
 
+use game_kit_gfx::{
+    slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferKind, BufferUsage, CullMode,
+    DepthState, Filter, FrontFace, GfxCaps, GfxDevice, IndexType, LoadOp, Pass, PassAction,
+    PipelineDesc, PipelineId, PolygonOffset, Primitive, RenderTargetDesc, RenderTargetId,
+    SamplerDesc, ShaderId, StoreOp, TextureDesc, TextureFormat, TextureId, TextureMip, VertexAttr,
+    VertexBufferLayout, VertexFormat, VertexStep, Wrap,
+};
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::lod::{LodTileKey, LodTileKind};
 use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
-#[cfg(target_os = "macos")]
-use openbryo_pack::etc2::decode_etc2_rgba;
-#[cfg(not(target_os = "macos"))]
-use openbryo_pack::etc2::EncodedEtc2Texture;
-use openbryo_pack::etc2::Etc2Format;
+use openbryo_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
 use openbryo_pack::oblod::LodPack;
 use openbryo_pack::obmsh::MeshPack;
 use openbryo_pack::obtex::TexturePack;
@@ -28,11 +29,11 @@ use openbryo_world::scene::{PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
 
 use crate::font::FontConfig;
-use crate::gl::*;
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
 use crate::i18n::UiLang;
 use crate::shader::{
-    BackdropProgram, BlitProgram, SkyProgram, WaterProgram, WorldProgram, MAX_POINT_LIGHTS,
+    self, BackdropUniforms, BlitUniforms, SkyUniforms, WaterUniforms, WorldDrawUniforms,
+    WorldFrameUniforms, MAX_POINT_LIGHTS,
 };
 
 /// Cap persistent cross-cell GPU texture cache strictly (`<= 64 MiB` on Linux handhelds,
@@ -1290,12 +1291,11 @@ impl GpuMemoryStats {
 }
 
 struct GpuBatch {
-    vao: GLuint,
-    vbo: GLuint,
-    ebo: GLuint,
+    vbo: BufferId,
+    ebo: BufferId,
     vertex_count: usize,
-    index_count: GLsizei,
-    texture: GLuint,
+    index_count: u32,
+    texture: TextureId,
     alpha_mode: AlphaMode,
     double_sided: bool,
     unlit: bool,
@@ -1383,7 +1383,7 @@ pub fn compute_backdrop_uv_rect(
 }
 
 struct CachedTexture {
-    id: GLuint,
+    id: TextureId,
     width: u32,
     height: u32,
     bytes: usize,
@@ -1405,9 +1405,7 @@ enum DecodedTexPayload {
         pixels: Vec<u8>,
         vram_bytes: usize,
     },
-    #[cfg(not(target_os = "macos"))]
     Etc2Compressed(EncodedEtc2Texture),
-    #[cfg(target_os = "macos")]
     Etc2DecodedMips {
         format: Etc2Format,
         etc2_bytes: usize,
@@ -1417,24 +1415,20 @@ enum DecodedTexPayload {
 }
 
 struct ScaleTarget {
-    fbo: GLuint,
-    color_tex: GLuint,
-    depth_rb: GLuint,
+    rt: RenderTargetId,
     width: i32,
     height: i32,
 }
 
 struct GpuWater {
-    vao: GLuint,
-    vbo: GLuint,
-    vertex_count: GLsizei,
+    vbo: BufferId,
+    vertex_count: u32,
 }
 
 struct GpuLodTile {
-    vao: GLuint,
-    vbo: GLuint,
-    ebo: GLuint,
-    index_count: GLsizei,
+    vbo: BufferId,
+    ebo: BufferId,
+    index_count: u32,
     tex_key: Option<String>,
     model: Mat4,
     aabb: Aabb,
@@ -1444,8 +1438,249 @@ struct GpuLodTile {
 }
 
 struct GpuLodTexture {
-    id: GLuint,
+    id: TextureId,
     bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Pipelines {
+    world_opaque_sh: ShaderId,
+    world_alpha_sh: ShaderId,
+    sky_sh: ShaderId,
+    water_sh: ShaderId,
+    blit_sh: ShaderId,
+    backdrop_sh: ShaderId,
+    /// `[single_sided (CullMode::Back), double_sided (CullMode::None)]`
+    opaque: [PipelineId; 2],
+    splat: [PipelineId; 2],
+    alpha_test: [PipelineId; 2],
+    alpha_blend: [PipelineId; 2],
+    additive: [PipelineId; 2],
+    skyline: PipelineId,
+    sky: PipelineId,
+    water: PipelineId,
+    blit: PipelineId,
+    backdrop: PipelineId,
+}
+
+impl Pipelines {
+    fn create(gpu: &mut GfxDevice) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let (opaque_desc, alpha_desc) =
+            (&shader::WORLD_DESKTOP_OPAQUE, &shader::WORLD_DESKTOP_ALPHA);
+        #[cfg(not(target_os = "macos"))]
+        let (opaque_desc, alpha_desc) = (
+            &shader::WORLD_HANDHELD_OPAQUE,
+            &shader::WORLD_HANDHELD_ALPHA,
+        );
+
+        let world_opaque_sh = gpu.create_shader(opaque_desc)?;
+        let world_alpha_sh = gpu.create_shader(alpha_desc)?;
+        let sky_sh = gpu.create_shader(&shader::SKY)?;
+        let water_sh = gpu.create_shader(&shader::WATER)?;
+        let blit_sh = gpu.create_shader(&shader::BLIT)?;
+        let backdrop_sh = gpu.create_shader(&shader::BACKDROP)?;
+
+        const WORLD_ATTRS: [VertexAttr; 4] = [
+            VertexAttr {
+                location: 0,
+                offset: 0,
+                format: VertexFormat::Float3,
+            },
+            VertexAttr {
+                location: 1,
+                offset: 12,
+                format: VertexFormat::Float3,
+            },
+            VertexAttr {
+                location: 2,
+                offset: 24,
+                format: VertexFormat::Float2,
+            },
+            VertexAttr {
+                location: 3,
+                offset: 32,
+                format: VertexFormat::UByte4Norm,
+            },
+        ];
+        let world_layout = [VertexBufferLayout {
+            stride: size_of::<Vertex>() as u32,
+            step: VertexStep::PerVertex,
+            attrs: &WORLD_ATTRS,
+        }];
+        const WATER_ATTRS: [VertexAttr; 1] = [VertexAttr {
+            location: 0,
+            offset: 0,
+            format: VertexFormat::Float3,
+        }];
+        let water_layout = [VertexBufferLayout {
+            stride: size_of::<[f32; 3]>() as u32,
+            step: VertexStep::PerVertex,
+            attrs: &WATER_ATTRS,
+        }];
+
+        let mut make_pair = |sh: ShaderId,
+                             depth: DepthState,
+                             blend: Option<BlendState>,
+                             polygon_offset: Option<PolygonOffset>,
+                             label: &str|
+         -> Result<[PipelineId; 2], String> {
+            let mut base = PipelineDesc {
+                shader: sh,
+                vertex_buffers: &world_layout,
+                primitive: Primitive::Triangles,
+                cull: CullMode::Back,
+                front_face: FrontFace::Ccw,
+                depth,
+                blend,
+                polygon_offset,
+                has_depth_attachment: true,
+                label,
+                ..Default::default()
+            };
+            let single = gpu.create_pipeline(&base)?;
+            base.cull = CullMode::None;
+            let double = gpu.create_pipeline(&base)?;
+            Ok([single, double])
+        };
+
+        let opaque = make_pair(world_opaque_sh, DepthState::LESS_WRITE, None, None, "opaque")?;
+        let splat = make_pair(
+            world_alpha_sh,
+            DepthState::LEQUAL_READ,
+            Some(BlendState::ALPHA),
+            Some(PolygonOffset {
+                factor: -1.0,
+                units: -1.0,
+            }),
+            "splat",
+        )?;
+        let alpha_test = make_pair(
+            world_alpha_sh,
+            DepthState::LESS_WRITE,
+            None,
+            None,
+            "alpha_test",
+        )?;
+        let alpha_blend = make_pair(
+            world_alpha_sh,
+            DepthState::LESS_READ,
+            Some(BlendState::ALPHA),
+            None,
+            "alpha_blend",
+        )?;
+        let additive = make_pair(
+            world_alpha_sh,
+            DepthState::LESS_READ,
+            Some(BlendState::ADDITIVE),
+            None,
+            "additive",
+        )?;
+        let skyline = gpu.create_pipeline(&PipelineDesc {
+            shader: world_opaque_sh,
+            vertex_buffers: &world_layout,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "skyline",
+            ..Default::default()
+        })?;
+        let sky = gpu.create_pipeline(&PipelineDesc {
+            shader: sky_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "sky",
+            ..Default::default()
+        })?;
+        let water = gpu.create_pipeline(&PipelineDesc {
+            shader: water_sh,
+            vertex_buffers: &water_layout,
+            cull: CullMode::None,
+            depth: DepthState::LESS_READ,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "water",
+            ..Default::default()
+        })?;
+        let blit = gpu.create_pipeline(&PipelineDesc {
+            shader: blit_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: true,
+            label: "blit",
+            ..Default::default()
+        })?;
+        let backdrop = gpu.create_pipeline(&PipelineDesc {
+            shader: backdrop_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: true,
+            label: "backdrop",
+            ..Default::default()
+        })?;
+
+        Ok(Self {
+            world_opaque_sh,
+            world_alpha_sh,
+            sky_sh,
+            water_sh,
+            blit_sh,
+            backdrop_sh,
+            opaque,
+            splat,
+            alpha_test,
+            alpha_blend,
+            additive,
+            skyline,
+            sky,
+            water,
+            blit,
+            backdrop,
+        })
+    }
+
+    fn destroy(&self, gpu: &mut GfxDevice) {
+        for p in [
+            self.opaque[0],
+            self.opaque[1],
+            self.splat[0],
+            self.splat[1],
+            self.alpha_test[0],
+            self.alpha_test[1],
+            self.alpha_blend[0],
+            self.alpha_blend[1],
+            self.additive[0],
+            self.additive[1],
+            self.skyline,
+            self.sky,
+            self.water,
+            self.blit,
+            self.backdrop,
+        ] {
+            gpu.destroy_pipeline(p);
+        }
+        for s in [
+            self.world_opaque_sh,
+            self.world_alpha_sh,
+            self.sky_sh,
+            self.water_sh,
+            self.blit_sh,
+            self.backdrop_sh,
+        ] {
+            gpu.destroy_shader(s);
+        }
+    }
+}
+
+struct PreparedBackdrop {
+    tex: TextureId,
+    uniforms: BackdropUniforms,
+    has_tex: bool,
 }
 
 struct SceneLightingState {
@@ -1461,24 +1696,16 @@ struct SceneLightingState {
 }
 
 pub struct Renderer {
-    gl: Gl,
-    world_opaque: WorldProgram,
-    world_alpha: WorldProgram,
-    sky_prog: SkyProgram,
-    water_prog: WaterProgram,
-    blit_prog: BlitProgram,
-    backdrop_prog: BackdropProgram,
+    gpu: GfxDevice,
+    pipelines: Pipelines,
     hud: HudRenderer,
-    empty_vao: GLuint,
-    vfx_vao: GLuint,
-    vfx_vbo: GLuint,
-    skyline_vao: GLuint,
-    skyline_vbo: GLuint,
-    skyline_ebo: GLuint,
-    skyline_cache: std::cell::Cell<(GLsizei, f32, f32)>,
-    white_tex: GLuint,
-    missing_tex: GLuint,
-    video_tex: GLuint,
+    vfx_vbo: BufferId,
+    skyline_vbo: BufferId,
+    skyline_ebo: BufferId,
+    skyline_cache: (u32, f32, f32),
+    white_tex: TextureId,
+    missing_tex: TextureId,
+    video_tex: TextureId,
     video_tex_size: (u32, u32),
     textures: HashMap<String, CachedTexture>,
     cache_gen: u64,
@@ -1501,85 +1728,34 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gl: Gl) -> Result<Self, String> {
-        Self::new_with_font(gl, &FontConfig::default())
+    pub fn new(gpu: GfxDevice) -> Result<Self, String> {
+        Self::new_with_font(gpu, &FontConfig::default())
     }
 
-    pub fn new_with_font(gl: Gl, font_cfg: &FontConfig) -> Result<Self, String> {
-        let world_opaque = WorldProgram::build(&gl, false)?;
-        let world_alpha = WorldProgram::build(&gl, true)?;
-        let sky_prog = SkyProgram::build(&gl)?;
-        let water_prog = WaterProgram::build(&gl)?;
-        let blit_prog = BlitProgram::build(&gl)?;
-        let backdrop_prog = BackdropProgram::build(&gl)?;
-        let hud = HudRenderer::new_with_font(&gl, font_cfg)?;
-
-        let mut empty_vao = 0;
-        let mut vfx_vao = 0;
-        let mut vfx_vbo = 0;
-        let mut skyline_vao = 0;
-        let mut skyline_vbo = 0;
-        let mut skyline_ebo = 0;
-        unsafe {
-            (gl.GenVertexArrays)(1, &mut empty_vao);
-            (gl.GenVertexArrays)(1, &mut vfx_vao);
-            (gl.GenBuffers)(1, &mut vfx_vbo);
-            (gl.BindVertexArray)(vfx_vao);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, vfx_vbo);
-            let stride = size_of::<Vertex>() as GLsizei;
-            (gl.EnableVertexAttribArray)(0);
-            (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, 0 as *const c_void);
-            (gl.EnableVertexAttribArray)(1);
-            (gl.VertexAttribPointer)(1, 3, GL_FLOAT, GL_FALSE, stride, 12 as *const c_void);
-            (gl.EnableVertexAttribArray)(2);
-            (gl.VertexAttribPointer)(2, 2, GL_FLOAT, GL_FALSE, stride, 24 as *const c_void);
-            (gl.EnableVertexAttribArray)(3);
-            (gl.VertexAttribPointer)(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, 32 as *const c_void);
-            (gl.GenVertexArrays)(1, &mut skyline_vao);
-            (gl.GenBuffers)(1, &mut skyline_vbo);
-            (gl.GenBuffers)(1, &mut skyline_ebo);
-            (gl.BindVertexArray)(skyline_vao);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, skyline_vbo);
-            (gl.BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, skyline_ebo);
-            (gl.EnableVertexAttribArray)(0);
-            (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, 0 as *const c_void);
-            (gl.EnableVertexAttribArray)(1);
-            (gl.VertexAttribPointer)(1, 3, GL_FLOAT, GL_FALSE, stride, 12 as *const c_void);
-            (gl.EnableVertexAttribArray)(2);
-            (gl.VertexAttribPointer)(2, 2, GL_FLOAT, GL_FALSE, stride, 24 as *const c_void);
-            (gl.EnableVertexAttribArray)(3);
-            (gl.VertexAttribPointer)(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, 32 as *const c_void);
-            (gl.BindVertexArray)(0);
-            (gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
-            (gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
-            (gl.Enable)(GL_DEPTH_TEST);
-            (gl.DepthFunc)(GL_LESS);
-            (gl.FrontFace)(GL_CCW);
-            (gl.CullFace)(GL_BACK);
-        }
-
-        let white_tex = upload_solid_rgba(&gl, [255, 255, 255, 255]);
-        let missing_tex = upload_solid_rgba(&gl, [185, 175, 160, 255]);
+    pub fn new_with_font(mut gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
+        let pipelines = Pipelines::create(&mut gpu)?;
+        let hud = HudRenderer::new_with_font(&mut gpu, font_cfg)?;
+        let vfx_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Stream,
+            size: 0,
+            data: None,
+            label: "world_vfx_vbo",
+        })?;
+        let white_tex = upload_solid_rgba(&mut gpu, [255, 255, 255, 255])?;
+        let missing_tex = upload_solid_rgba(&mut gpu, [185, 175, 160, 255])?;
 
         Ok(Self {
-            gl,
-            world_opaque,
-            world_alpha,
-            sky_prog,
-            water_prog,
-            blit_prog,
-            backdrop_prog,
+            gpu,
+            pipelines,
             hud,
-            empty_vao,
-            vfx_vao,
             vfx_vbo,
-            skyline_vao,
-            skyline_vbo,
-            skyline_ebo,
-            skyline_cache: std::cell::Cell::new((0, -100.0, -1000.0)),
+            skyline_vbo: BufferId::INVALID,
+            skyline_ebo: BufferId::INVALID,
+            skyline_cache: (0, -100.0, -1000.0),
             white_tex,
             missing_tex,
-            video_tex: 0,
+            video_tex: TextureId::INVALID,
             video_tex_size: (0, 0),
             textures: HashMap::new(),
             cache_gen: 1,
@@ -1613,10 +1789,12 @@ impl Renderer {
     }
 
     pub fn gl_info(&self) -> (String, String) {
-        (
-            self.gl.info_string(GL_RENDERER),
-            self.gl.info_string(GL_VERSION),
-        )
+        let caps = self.gpu.caps();
+        (caps.renderer_name.clone(), caps.version_name.clone())
+    }
+
+    pub fn gfx_caps(&self) -> &GfxCaps {
+        self.gpu.caps()
     }
 
     pub fn hud_font_name(&self) -> &str {
@@ -1629,24 +1807,21 @@ impl Renderer {
 
     /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
     pub fn clear_scene(&mut self) {
-        unsafe {
-            for b in self.batches.drain(..) {
-                delete_gpu_batch(&self.gl, &b);
+        for b in self.batches.drain(..) {
+            delete_gpu_batch(&mut self.gpu, &b);
+        }
+        for actor in self.actors.drain(..) {
+            for b in &actor.batches {
+                delete_gpu_batch(&mut self.gpu, b);
             }
-            for actor in self.actors.drain(..) {
-                for b in &actor.batches {
-                    delete_gpu_batch(&self.gl, b);
-                }
+        }
+        for item in self.world_items.drain(..) {
+            for b in &item.batches {
+                delete_gpu_batch(&mut self.gpu, b);
             }
-            for item in self.world_items.drain(..) {
-                for b in &item.batches {
-                    delete_gpu_batch(&self.gl, b);
-                }
-            }
-            if let Some(w) = self.water.take() {
-                (self.gl.DeleteBuffers)(1, &w.vbo);
-                (self.gl.DeleteVertexArrays)(1, &w.vao);
-            }
+        }
+        if let Some(w) = self.water.take() {
+            self.gpu.destroy_buffer(w.vbo);
         }
         self.point_lights.clear();
         self.mem_stats.geometry_vram_bytes = 0;
@@ -1654,18 +1829,15 @@ impl Renderer {
 
     /// Free all uploaded World LOD GPU buffers and diffuse textures (called on interior entry & `Drop`).
     pub fn clear_world_lod(&mut self) {
-        unsafe {
-            for (_, tile) in self.lod_tiles.drain() {
-                (self.gl.DeleteBuffers)(1, &tile.ebo);
-                (self.gl.DeleteBuffers)(1, &tile.vbo);
-                (self.gl.DeleteVertexArrays)(1, &tile.vao);
-                self.lod_evicted_tiles_total += 1;
-            }
-            for (_, tex) in self.lod_textures.drain() {
-                if tex.id != 0 && tex.id != self.missing_tex && tex.id != self.white_tex {
-                    (self.gl.DeleteTextures)(1, &tex.id);
-                    self.lod_evicted_textures_total += 1;
-                }
+        for (_, tile) in self.lod_tiles.drain() {
+            self.gpu.destroy_buffer(tile.ebo);
+            self.gpu.destroy_buffer(tile.vbo);
+            self.lod_evicted_tiles_total += 1;
+        }
+        for (_, tex) in self.lod_textures.drain() {
+            if tex.id.is_valid() && tex.id != self.missing_tex && tex.id != self.white_tex {
+                self.gpu.destroy_texture(tex.id);
+                self.lod_evicted_textures_total += 1;
             }
         }
         self.lod_order.clear();
@@ -1711,11 +1883,8 @@ impl Renderer {
             .collect();
         for key in stale {
             if let Some(tile) = self.lod_tiles.remove(&key) {
-                unsafe {
-                    (self.gl.DeleteBuffers)(1, &tile.ebo);
-                    (self.gl.DeleteBuffers)(1, &tile.vbo);
-                    (self.gl.DeleteVertexArrays)(1, &tile.vao);
-                }
+                self.gpu.destroy_buffer(tile.ebo);
+                self.gpu.destroy_buffer(tile.vbo);
                 self.lod_evicted_tiles_total += 1;
             }
         }
@@ -1738,7 +1907,7 @@ impl Renderer {
             if data.vertices.is_empty() || data.indices.len() < 3 {
                 continue;
             }
-            let (vao, vbo, ebo) = upload_mesh(&self.gl, &data.vertices, &data.indices);
+            let (vbo, ebo) = upload_mesh(&mut self.gpu, &data.vertices, &data.indices);
             let geom_bytes = data.vertices.len() * size_of::<Vertex>()
                 + data.indices.len() * size_of::<u32>();
             let is_terrain = key.kind == LodTileKind::Terrain;
@@ -1751,10 +1920,9 @@ impl Renderer {
             self.lod_tiles.insert(
                 key,
                 GpuLodTile {
-                    vao,
                     vbo,
                     ebo,
-                    index_count: data.indices.len() as GLsizei,
+                    index_count: data.indices.len() as u32,
                     tex_key,
                     model,
                     aabb: data.aabb,
@@ -1779,10 +1947,8 @@ impl Renderer {
             .collect();
         for tk in stale_tex {
             if let Some(tex) = self.lod_textures.remove(&tk) {
-                if tex.id != 0 && tex.id != self.missing_tex && tex.id != self.white_tex {
-                    unsafe {
-                        (self.gl.DeleteTextures)(1, &tex.id);
-                    }
+                if tex.id.is_valid() && tex.id != self.missing_tex && tex.id != self.white_tex {
+                    self.gpu.destroy_texture(tex.id);
                     self.lod_evicted_textures_total += 1;
                 }
             }
@@ -1801,11 +1967,8 @@ impl Renderer {
                 break;
             };
             if let Some(tile) = self.lod_tiles.remove(&drop_key) {
-                unsafe {
-                    (self.gl.DeleteBuffers)(1, &tile.ebo);
-                    (self.gl.DeleteBuffers)(1, &tile.vbo);
-                    (self.gl.DeleteVertexArrays)(1, &tile.vao);
-                }
+                self.gpu.destroy_buffer(tile.ebo);
+                self.gpu.destroy_buffer(tile.vbo);
                 self.lod_evicted_tiles_total += 1;
             }
             self.recompute_lod_vram();
@@ -1825,83 +1988,75 @@ impl Renderer {
         vfs: Option<&Vfs>,
         lod_pack: Option<&LodPack>,
     ) {
-        let wrap = if clamp_edge {
-            GL_CLAMP_TO_EDGE
-        } else {
-            GL_REPEAT
-        };
+        let sampler = trilinear_sampler(clamp_edge);
+        let supports_etc2 = self.gpu.caps().supports_etc2;
         // 1. Prefer pre-baked ETC2 mip-chain from `world_lod.oblod`.
         if let Some(lp) = lod_pack {
             if let Ok(Some(enc)) = lp.read_texture(tex_key) {
-                let mut id = 0u32;
-                let bytes = unsafe {
-                    (self.gl.GenTextures)(1, &mut id);
-                    (self.gl.BindTexture)(GL_TEXTURE_2D, id);
-                    #[cfg(not(target_os = "macos"))]
-                    let vbytes = {
-                        let fmt = match enc.format {
-                            Etc2Format::Rgb8 => GL_COMPRESSED_RGB8_ETC2,
-                            Etc2Format::Rgba8Eac => GL_COMPRESSED_RGBA8_ETC2_EAC,
-                        };
-                        for lvl in 0..enc.mip_count {
-                            if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
-                                (self.gl.CompressedTexImage2D)(
-                                    GL_TEXTURE_2D,
-                                    lvl as GLint,
-                                    fmt,
-                                    mw as GLsizei,
-                                    mh as GLsizei,
-                                    0,
-                                    slice.len() as GLsizei,
-                                    slice.as_ptr() as *const c_void,
-                                );
-                            }
-                        }
-                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-                        (self.gl.TexParameteri)(
-                            GL_TEXTURE_2D,
-                            GL_TEXTURE_MAX_LEVEL,
-                            enc.mip_count.saturating_sub(1) as GLint,
-                        );
-                        enc.data.len()
+                let uploaded = if supports_etc2 {
+                    let fmt = match enc.format {
+                        Etc2Format::Rgb8 => TextureFormat::Etc2Rgb8,
+                        Etc2Format::Rgba8Eac => TextureFormat::Etc2Rgba8,
                     };
-                    #[cfg(target_os = "macos")]
-                    let vbytes = {
-                        let mut tot = 0usize;
-                        for lvl in 0..enc.mip_count {
-                            if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
-                                let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
-                                tot += rgba.len();
-                                (self.gl.TexImage2D)(
-                                    GL_TEXTURE_2D,
-                                    lvl as GLint,
-                                    GL_RGBA8 as GLint,
-                                    mw as GLsizei,
-                                    mh as GLsizei,
-                                    0,
-                                    GL_RGBA,
-                                    GL_UNSIGNED_BYTE,
-                                    rgba.as_ptr() as *const c_void,
-                                );
-                            }
+                    let mut mips = Vec::with_capacity(enc.mip_count as usize);
+                    for lvl in 0..enc.mip_count {
+                        if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
+                            mips.push(TextureMip {
+                                width: mw,
+                                height: mh,
+                                data: slice,
+                            });
                         }
-                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-                        (self.gl.TexParameteri)(
-                            GL_TEXTURE_2D,
-                            GL_TEXTURE_MAX_LEVEL,
-                            enc.mip_count.saturating_sub(1) as GLint,
-                        );
-                        tot
-                    };
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
-                    vbytes
+                    }
+                    self.gpu
+                        .create_texture(&TextureDesc {
+                            width: enc.width,
+                            height: enc.height,
+                            format: fmt,
+                            sampler,
+                            mips: &mips,
+                            generate_mipmaps: false,
+                            label: "lod_etc2",
+                        })
+                        .ok()
+                        .map(|id| (id, enc.data.len()))
+                } else {
+                    let mut decoded = Vec::with_capacity(enc.mip_count as usize);
+                    let mut tot = 0usize;
+                    for lvl in 0..enc.mip_count {
+                        if let Some((mw, mh, slice)) = enc.mip_slice(lvl) {
+                            let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
+                            tot += rgba.len();
+                            decoded.push((mw, mh, rgba));
+                        }
+                    }
+                    let mips: Vec<TextureMip<'_>> = decoded
+                        .iter()
+                        .map(|(mw, mh, data)| TextureMip {
+                            width: *mw,
+                            height: *mh,
+                            data: data.as_slice(),
+                        })
+                        .collect();
+                    let (bw, bh) = decoded.first().map(|(w, h, _)| (*w, *h)).unwrap_or((1, 1));
+                    self.gpu
+                        .create_texture(&TextureDesc {
+                            width: bw,
+                            height: bh,
+                            format: TextureFormat::Rgba8,
+                            sampler,
+                            mips: &mips,
+                            generate_mipmaps: false,
+                            label: "lod_etc2_rgba",
+                        })
+                        .ok()
+                        .map(|id| (id, tot))
                 };
-                self.lod_textures
-                    .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
-                return;
+                if let Some((id, bytes)) = uploaded {
+                    self.lod_textures
+                        .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
+                    return;
+                }
             }
         }
         // 2. Fallback to raw VFS DDS (capped at 128px for terrain LOD lean VRAM, 256px for buildings).
@@ -1909,35 +2064,24 @@ impl Renderer {
             let max_dim = if clamp_edge { 128 } else { 256 };
             if let Ok(raw) = vfs.read(tex_key) {
                 if let Ok(img) = decode_dds(&raw, max_dim) {
-                    let mut id = 0u32;
                     let bytes = (img.width as usize) * (img.height as usize) * 4;
-                    unsafe {
-                        (self.gl.GenTextures)(1, &mut id);
-                        (self.gl.BindTexture)(GL_TEXTURE_2D, id);
-                        (self.gl.TexImage2D)(
-                            GL_TEXTURE_2D,
-                            0,
-                            GL_RGBA8 as GLint,
-                            img.width as GLsizei,
-                            img.height as GLsizei,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            img.rgba.as_ptr() as *const c_void,
-                        );
-                        (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-                        (self.gl.TexParameteri)(
-                            GL_TEXTURE_2D,
-                            GL_TEXTURE_MIN_FILTER,
-                            GL_LINEAR_MIPMAP_LINEAR,
-                        );
-                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
-                        (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+                    if let Ok(id) = self.gpu.create_texture(&TextureDesc {
+                        width: img.width,
+                        height: img.height,
+                        format: TextureFormat::Rgba8,
+                        sampler,
+                        mips: &[TextureMip {
+                            width: img.width,
+                            height: img.height,
+                            data: &img.rgba,
+                        }],
+                        generate_mipmaps: true,
+                        label: "lod_dds",
+                    }) {
+                        self.lod_textures
+                            .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
+                        return;
                     }
-                    self.lod_textures
-                        .insert(tex_key.to_string(), GpuLodTexture { id, bytes });
-                    return;
                 }
             }
         }
@@ -2016,16 +2160,15 @@ impl Renderer {
                 None => self.white_tex,
             };
 
-            let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+            let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
             self.mem_stats.geometry_vram_bytes +=
                 batch.vertices.len() * size_of::<Vertex>() + batch.indices.len() * size_of::<u32>();
 
             self.batches.push(GpuBatch {
-                vao,
                 vbo,
                 ebo,
                 vertex_count: batch.vertices.len(),
-                index_count: batch.indices.len() as GLsizei,
+                index_count: batch.indices.len() as u32,
                 texture,
                 alpha_mode: batch.alpha_mode,
                 double_sided: batch.double_sided,
@@ -2035,8 +2178,8 @@ impl Renderer {
             });
         }
 
-        // 3. Upload actor groups (1:1 aligned with `scene.actors` & `actor.batches`, GL_DYNAMIC_DRAW
-        //    so `.kf` skeletal re-skinning updates VBO vertices in-place via glBufferSubData)
+        // 3. Upload actor groups (1:1 aligned with `scene.actors` & `actor.batches`, dynamic VBO
+        //    so `.kf` skeletal re-skinning updates vertices without GPU pipeline stalls)
         for actor in &scene.actors {
             let mut gpu_batches = Vec::with_capacity(actor.batches.len());
             for batch in &actor.batches {
@@ -2046,16 +2189,19 @@ impl Renderer {
                     }
                     None => self.white_tex,
                 };
-                let (vao, vbo, ebo) =
-                    upload_mesh_usage(&self.gl, &batch.vertices, &batch.indices, GL_DYNAMIC_DRAW);
+                let (vbo, ebo) = upload_mesh_usage(
+                    &mut self.gpu,
+                    &batch.vertices,
+                    &batch.indices,
+                    BufferUsage::Dynamic,
+                );
                 self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
                     + batch.indices.len() * size_of::<u32>();
                 gpu_batches.push(GpuBatch {
-                    vao,
                     vbo,
                     ebo,
                     vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as GLsizei,
+                    index_count: batch.indices.len() as u32,
                     texture,
                     alpha_mode: batch.alpha_mode,
                     double_sided: batch.double_sided,
@@ -2085,15 +2231,14 @@ impl Renderer {
                     }
                     None => self.white_tex,
                 };
-                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
                 self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
                     + batch.indices.len() * size_of::<u32>();
                 gpu_batches.push(GpuBatch {
-                    vao,
                     vbo,
                     ebo,
                     vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as GLsizei,
+                    index_count: batch.indices.len() as u32,
                     texture,
                     alpha_mode: batch.alpha_mode,
                     double_sided: batch.double_sided,
@@ -2123,15 +2268,14 @@ impl Renderer {
                     }
                     None => self.white_tex,
                 };
-                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
                 self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
                     + batch.indices.len() * size_of::<u32>();
                 gpu_batches.push(GpuBatch {
-                    vao,
                     vbo,
                     ebo,
                     vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as GLsizei,
+                    index_count: batch.indices.len() as u32,
                     texture,
                     alpha_mode: batch.alpha_mode,
                     double_sided: batch.double_sided,
@@ -2150,7 +2294,7 @@ impl Renderer {
         }
 
         if let Some(wp) = scene.water {
-            self.water = Some(upload_water_plane(&self.gl, wp));
+            self.water = upload_water_plane(&mut self.gpu, wp);
         }
 
         // Evict stale textures only if persistent cache exceeds 96 MiB budget
@@ -2176,10 +2320,8 @@ impl Renderer {
         }
         // Clear previous viewmodel GPU buffers
         if let Some(old) = self.viewmodel.take() {
-            unsafe {
-                for b in &old.batches {
-                    delete_gpu_batch(&self.gl, b);
-                }
+            for b in &old.batches {
+                delete_gpu_batch(&mut self.gpu, b);
             }
         }
         let Some(path) = model_path else {
@@ -2201,13 +2343,12 @@ impl Renderer {
                     }
                     None => self.white_tex,
                 };
-                let (vao, vbo, ebo) = upload_mesh(&self.gl, &batch.vertices, &batch.indices);
+                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
                 vm_batches.push(GpuBatch {
-                    vao,
                     vbo,
                     ebo,
                     vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as GLsizei,
+                    index_count: batch.indices.len() as u32,
                     texture,
                     alpha_mode: batch.alpha_mode,
                     double_sided: batch.double_sided,
@@ -2268,13 +2409,12 @@ impl Renderer {
                         color: mesh.colors[i],
                     });
                 }
-                let (vao, vbo, ebo) = upload_mesh(&self.gl, &verts, &mesh.indices);
+                let (vbo, ebo) = upload_mesh(&mut self.gpu, &verts, &mesh.indices);
                 vm_batches.push(GpuBatch {
-                    vao,
                     vbo,
                     ebo,
                     vertex_count: verts.len(),
-                    index_count: mesh.indices.len() as GLsizei,
+                    index_count: mesh.indices.len() as u32,
                     texture,
                     alpha_mode,
                     double_sided: mesh.double_sided,
@@ -2319,26 +2459,17 @@ impl Renderer {
         self.recompute_texture_stats();
     }
 
-    /// Update dynamic vertex buffers for an animated actor via VBO orphaning (`glBufferData`
-    /// with `GL_STREAM_DRAW`), avoiding synchronous GPU pipeline stalls on Mali-G31 Panfrost.
-    pub fn update_actor_vertices(&self, actor_idx: usize, batches: &[Vec<Vertex>]) {
+    /// Update dynamic vertex buffers for an animated actor via the RHI's ring/orphaned upload path,
+    /// avoiding synchronous GPU pipeline stalls on Mali-G31 Panfrost and Vulkan.
+    pub fn update_actor_vertices(&mut self, actor_idx: usize, batches: &[Vec<Vertex>]) {
         let Some(actor) = self.actors.get(actor_idx) else {
             return;
         };
-        unsafe {
-            for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
-                if verts.is_empty() || verts.len() != gb.vertex_count {
-                    continue;
-                }
-                (self.gl.BindBuffer)(GL_ARRAY_BUFFER, gb.vbo);
-                (self.gl.BufferData)(
-                    GL_ARRAY_BUFFER,
-                    (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
-                    verts.as_ptr() as *const c_void,
-                    GL_STREAM_DRAW,
-                );
+        for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
+            if verts.is_empty() || verts.len() != gb.vertex_count || !gb.vbo.is_valid() {
+                continue;
             }
-            (self.gl.BindBuffer)(GL_ARRAY_BUFFER, 0);
+            self.gpu.update_buffer(gb.vbo, vertex_slice_bytes(verts));
         }
     }
 
@@ -2346,12 +2477,6 @@ impl Renderer {
     pub fn render_loading_screen(&mut self, width: i32, height: i32, message: &str) {
         let w = width.max(1);
         let h = height.max(1);
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.ClearColor)(0.05, 0.04, 0.03, 1.0);
-            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        }
         let state = HudState {
             overlay: UiOverlay::Loading(LoadingUiState {
                 destination: message.to_string(),
@@ -2362,7 +2487,16 @@ impl Renderer {
             }),
             ..Default::default()
         };
-        self.hud.draw(&self.gl, w, h, &state);
+        let hud_verts = self.hud.prepare(&mut self.gpu, w, h, &state);
+        self.gpu.resize(w as u32, h as u32);
+        {
+            let mut pass = self
+                .gpu
+                .begin_pass(None, PassAction::clear([0.05, 0.04, 0.03, 1.0]));
+            pass.set_viewport(0, 0, w, h);
+            self.hud.draw_prepared(&mut pass, hud_verts, w, h);
+        }
+        self.gpu.commit();
     }
 
     /// Render an authentic full-screen Fallout Loading Screen with real DDS/ETC2 artwork,
@@ -2391,6 +2525,45 @@ impl Renderer {
         self.render_backdrop_and_hud(Some(&bd), vfs, tex_pack, &state, width, height);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_backdrop(
+        &mut self,
+        tex_path: &str,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        pan_phase: f32,
+        darken_alpha: f32,
+        w: i32,
+        h: i32,
+    ) -> PreparedBackdrop {
+        let (tex, tw, th, has_tex) = if !tex_path.is_empty() {
+            let norm = openbryo_formats::normalize_vfs_path(tex_path);
+            let id = self.get_or_upload_backdrop_texture(&norm, vfs, tex_pack);
+            if let Some(entry) = self.textures.get(&norm) {
+                let valid = entry.kind != TexStorageKind::Missing && entry.id != self.missing_tex;
+                (id, entry.width.max(1), entry.height.max(1), valid)
+            } else {
+                (self.missing_tex, 1024, 512, false)
+            }
+        } else {
+            (self.missing_tex, 1024, 512, false)
+        };
+        let (uv_scale, uv_offset) = compute_backdrop_uv_rect(tw, th, w, h, pan_phase);
+        PreparedBackdrop {
+            tex,
+            uniforms: BackdropUniforms {
+                uv_rect: [uv_scale[0], uv_scale[1], uv_offset[0], uv_offset[1]],
+                params: [
+                    darken_alpha.clamp(0.0, 0.92),
+                    1.0,
+                    if has_tex { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+            },
+            has_tex,
+        }
+    }
+
     /// Draw a full-screen Fallout DDS/ETC2 artwork backdrop with aspect-preserving cover-crop,
     /// subtle Ken Burns zoom/pan (`1.00..1.05`), and dark gradient vignette scrim.
     /// Falls back cleanly to a warm Fallout-amber atmospheric gradient if the texture is absent.
@@ -2407,49 +2580,53 @@ impl Renderer {
     ) -> bool {
         let w = width.max(1);
         let h = height.max(1);
-        let (tex_id, tw, th, has_tex) = if !tex_path.is_empty() {
-            let norm = openbryo_formats::normalize_vfs_path(tex_path);
-            let id = self.get_or_upload_backdrop_texture(&norm, vfs, tex_pack);
-            if let Some(entry) = self.textures.get(&norm) {
-                let valid = entry.kind != TexStorageKind::Missing && entry.id != self.missing_tex;
-                (id, entry.width.max(1), entry.height.max(1), valid)
-            } else {
-                (self.missing_tex, 1024, 512, false)
-            }
-        } else {
-            (self.missing_tex, 1024, 512, false)
-        };
-
-        let (uv_scale, uv_offset) = compute_backdrop_uv_rect(tw, th, w, h, pan_phase);
-
-        unsafe {
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.Disable)(GL_DEPTH_TEST);
-            (self.gl.DepthMask)(GL_FALSE);
-            (self.gl.Disable)(GL_CULL_FACE);
-            (self.gl.Disable)(GL_BLEND);
-
-            (self.gl.UseProgram)(self.backdrop_prog.program);
-            (self.gl.ActiveTexture)(GL_TEXTURE0);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
-            (self.gl.Uniform1i)(self.backdrop_prog.u_tex, 0);
-            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_scale, uv_scale[0], uv_scale[1]);
-            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_offset, uv_offset[0], uv_offset[1]);
-            (self.gl.Uniform1f)(self.backdrop_prog.u_darken, darken_alpha.clamp(0.0, 0.92));
-            (self.gl.Uniform1f)(self.backdrop_prog.u_vignette, 1.0);
-            (self.gl.Uniform1f)(self.backdrop_prog.u_has_tex, if has_tex { 1.0 } else { 0.0 });
-
-            (self.gl.BindVertexArray)(self.empty_vao);
-            (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
-            (self.gl.BindVertexArray)(0);
-            (self.gl.DepthMask)(GL_TRUE);
-            (self.gl.Enable)(GL_DEPTH_TEST);
-        }
-        has_tex
+        let prep = self.prepare_backdrop(tex_path, vfs, tex_pack, pan_phase, darken_alpha, w, h);
+        let pipeline = self.pipelines.backdrop;
+        let mut pass = self.gpu.begin_pass(None, PassAction::load());
+        pass.set_viewport(0, 0, w, h);
+        record_backdrop(&mut pass, pipeline, prep.tex, &prep.uniforms);
+        prep.has_tex
     }
 
-    /// Render a full-screen Fallout artwork backdrop plus single-draw-call HUD directly to `fbo = 0`
-    /// without requiring any 3D world geometry to be loaded (instant Main Title / Intro / Loading).
+    #[allow(clippy::too_many_arguments)]
+    fn render_backdrop_and_hud_into(
+        &mut self,
+        target: Option<RenderTargetId>,
+        backdrop: Option<&BackdropSpec<'_>>,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        hud_state: &HudState,
+        w: i32,
+        h: i32,
+    ) {
+        let prep = if let Some(bd) = backdrop {
+            self.prepare_backdrop(
+                bd.tex_path,
+                vfs,
+                tex_pack,
+                bd.pan_phase,
+                bd.darken_alpha,
+                w,
+                h,
+            )
+        } else {
+            self.prepare_backdrop("", vfs, tex_pack, 0.0, 0.25, w, h)
+        };
+        let hud_verts = self.hud.prepare(&mut self.gpu, w, h, hud_state);
+        if target.is_none() {
+            self.gpu.resize(w as u32, h as u32);
+        }
+        let pipeline = self.pipelines.backdrop;
+        let mut pass = self
+            .gpu
+            .begin_pass(target, PassAction::clear([0.05, 0.035, 0.02, 1.0]));
+        pass.set_viewport(0, 0, w, h);
+        record_backdrop(&mut pass, pipeline, prep.tex, &prep.uniforms);
+        self.hud.draw_prepared(&mut pass, hud_verts, w, h);
+    }
+
+    /// Render a full-screen Fallout artwork backdrop plus single-draw-call HUD directly to the
+    /// window framebuffer without requiring any 3D world geometry to be loaded.
     pub fn render_backdrop_and_hud(
         &mut self,
         backdrop: Option<&BackdropSpec<'_>>,
@@ -2459,32 +2636,20 @@ impl Renderer {
         width: i32,
         height: i32,
     ) {
-        let w = width.max(1);
-        let h = height.max(1);
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.ClearColor)(0.05, 0.035, 0.02, 1.0);
-            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        }
-        if let Some(bd) = backdrop {
-            self.draw_backdrop_texture(
-                bd.tex_path,
-                vfs,
-                tex_pack,
-                bd.pan_phase,
-                bd.darken_alpha,
-                w,
-                h,
-            );
-        } else {
-            self.draw_backdrop_texture("", vfs, tex_pack, 0.0, 0.25, w, h);
-        }
-        self.hud.draw(&self.gl, w, h, hud_state);
+        self.render_backdrop_and_hud_into(
+            None,
+            backdrop,
+            vfs,
+            tex_pack,
+            hud_state,
+            width.max(1),
+            height.max(1),
+        );
+        self.gpu.commit();
     }
 
     /// Render a decoded `.obvid` RGBA8888 video frame (aspect-preserving letterbox) + HUD directly
-    /// to `fbo = 0`, reusing a single dynamic GL texture (zero per-frame GL allocations).
+    /// to the window framebuffer, reusing a single texture (zero per-frame allocations).
     pub fn render_rgba_frame_and_hud(
         &mut self,
         rgba: &[u8],
@@ -2500,87 +2665,62 @@ impl Renderer {
         if img_w == 0 || img_h == 0 || rgba.len() < expected {
             return;
         }
-        unsafe {
-            if self.video_tex == 0 {
-                (self.gl.GenTextures)(1, &mut self.video_tex);
-                (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as GLint);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as GLint);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as GLint);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as GLint);
-            } else {
-                (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
-            }
-            if self.video_tex_size != (img_w, img_h) {
-                (self.gl.TexImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA as GLint,
-                    img_w as GLsizei,
-                    img_h as GLsizei,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    rgba.as_ptr() as *const c_void,
-                );
-                self.video_tex_size = (img_w, img_h);
-            } else {
-                (self.gl.TexSubImage2D)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    img_w as GLsizei,
-                    img_h as GLsizei,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    rgba.as_ptr() as *const c_void,
-                );
-            }
-
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.ClearColor)(0.02, 0.015, 0.01, 1.0);
-            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-            // Aspect-preserving letterbox viewport inside (w, h)
-            let vid_aspect = (img_w as f32) / (img_h as f32);
-            let win_aspect = (w as f32) / (h as f32);
-            let (vx, vy, vw, vh) = if vid_aspect > win_aspect {
-                let nh = ((w as f32) / vid_aspect).round().max(1.0) as i32;
-                (0, (h - nh) / 2, w, nh)
-            } else {
-                let nw = ((h as f32) * vid_aspect).round().max(1.0) as i32;
-                ((w - nw) / 2, 0, nw, h)
+        if !self.video_tex.is_valid() || self.video_tex_size != (img_w, img_h) {
+            self.gpu.destroy_texture(self.video_tex);
+            let Ok(tex) = self.gpu.create_texture(&TextureDesc {
+                width: img_w,
+                height: img_h,
+                format: TextureFormat::Rgba8,
+                sampler: SamplerDesc::linear_clamp(),
+                mips: &[TextureMip {
+                    width: img_w,
+                    height: img_h,
+                    data: &rgba[..expected],
+                }],
+                generate_mipmaps: false,
+                label: "video_frame",
+            }) else {
+                return;
             };
-
-            (self.gl.Viewport)(vx, vy, vw, vh);
-            (self.gl.Disable)(GL_DEPTH_TEST);
-            (self.gl.DepthMask)(GL_FALSE);
-            (self.gl.Disable)(GL_CULL_FACE);
-            (self.gl.Disable)(GL_BLEND);
-
-            (self.gl.UseProgram)(self.backdrop_prog.program);
-            (self.gl.ActiveTexture)(GL_TEXTURE0);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, self.video_tex);
-            (self.gl.Uniform1i)(self.backdrop_prog.u_tex, 0);
-            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_scale, 1.0, 1.0);
-            (self.gl.Uniform2f)(self.backdrop_prog.u_uv_offset, 0.0, 0.0);
-            (self.gl.Uniform1f)(self.backdrop_prog.u_darken, 0.04);
-            (self.gl.Uniform1f)(self.backdrop_prog.u_vignette, 0.35);
-            (self.gl.Uniform1f)(self.backdrop_prog.u_has_tex, 1.0);
-
-            (self.gl.BindVertexArray)(self.empty_vao);
-            (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
-            (self.gl.BindVertexArray)(0);
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.DepthMask)(GL_TRUE);
-            (self.gl.Enable)(GL_DEPTH_TEST);
+            self.video_tex = tex;
+            self.video_tex_size = (img_w, img_h);
+        } else {
+            self.gpu
+                .update_texture_region(self.video_tex, 0, 0, img_w, img_h, &rgba[..expected]);
         }
-        self.hud.draw(&self.gl, w, h, hud_state);
+
+        let hud_verts = self.hud.prepare(&mut self.gpu, w, h, hud_state);
+        self.gpu.resize(w as u32, h as u32);
+
+        // Aspect-preserving letterbox viewport inside (w, h)
+        let vid_aspect = (img_w as f32) / (img_h as f32);
+        let win_aspect = (w as f32) / (h as f32);
+        let (vx, vy, vw, vh) = if vid_aspect > win_aspect {
+            let nh = ((w as f32) / vid_aspect).round().max(1.0) as i32;
+            (0, (h - nh) / 2, w, nh)
+        } else {
+            let nw = ((h as f32) * vid_aspect).round().max(1.0) as i32;
+            ((w - nw) / 2, 0, nw, h)
+        };
+        let bd_u = BackdropUniforms {
+            uv_rect: [1.0, 1.0, 0.0, 0.0],
+            params: [0.04, 0.35, 1.0, 0.0],
+        };
+        let pipeline = self.pipelines.backdrop;
+        let video_tex = self.video_tex;
+        {
+            let mut pass = self
+                .gpu
+                .begin_pass(None, PassAction::clear([0.02, 0.015, 0.01, 1.0]));
+            pass.set_viewport(vx, vy, vw, vh);
+            record_backdrop(&mut pass, pipeline, video_tex, &bd_u);
+            pass.set_viewport(0, 0, w, h);
+            self.hud.draw_prepared(&mut pass, hud_verts, w, h);
+        }
+        self.gpu.commit();
     }
 
-    /// Render a full-screen Fallout artwork backdrop + HUD into an offscreen FBO and save to PPM.
+    /// Render a full-screen Fallout artwork backdrop + HUD into an offscreen target and save to PPM.
     #[allow(clippy::too_many_arguments)]
     pub fn render_backdrop_hud_to_ppm<P: AsRef<Path>>(
         &mut self,
@@ -2594,98 +2734,18 @@ impl Renderer {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-
-        let mut fbo = 0;
-        let mut color_rb = 0;
-        let mut depth_rb = 0;
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-
-        unsafe {
-            (self.gl.GenFramebuffers)(1, &mut fbo);
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-
-            (self.gl.GenRenderbuffers)(1, &mut color_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, color_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_RGBA8, w, h);
-            (self.gl.FramebufferRenderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_RENDERBUFFER,
-                color_rb,
-            );
-
-            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-            (self.gl.FramebufferRenderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_DEPTH_ATTACHMENT,
-                GL_RENDERBUFFER,
-                depth_rb,
-            );
-
-            let status = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-                (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-                (self.gl.DeleteRenderbuffers)(1, &color_rb);
-                (self.gl.DeleteFramebuffers)(1, &fbo);
-                return Err(format!("offscreen FBO incomplete: 0x{status:x}"));
-            }
-
-            (self.gl.Viewport)(0, 0, w, h);
-            (self.gl.ClearColor)(0.05, 0.035, 0.02, 1.0);
-            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        }
-
-        if let Some(bd) = backdrop {
-            self.draw_backdrop_texture(
-                bd.tex_path,
-                vfs,
-                tex_pack,
-                bd.pan_phase,
-                bd.darken_alpha,
-                w,
-                h,
-            );
-        } else {
-            self.draw_backdrop_texture("", vfs, tex_pack, 0.0, 0.25, w, h);
-        }
-        self.hud.draw(&self.gl, w, h, hud_state);
-
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-            (self.gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
-            (self.gl.ReadPixels)(
-                0,
-                0,
-                w,
-                h,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels.as_mut_ptr() as *mut c_void,
-            );
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-            (self.gl.DeleteRenderbuffers)(1, &color_rb);
-            (self.gl.DeleteFramebuffers)(1, &fbo);
-        }
-
-        let mut f = File::create(out_path.as_ref())
-            .map_err(|e| format!("failed to create PPM {}: {e}", out_path.as_ref().display()))?;
-        write!(f, "P6\n{w} {h}\n255\n").map_err(|e| format!("PPM header write failed: {e}"))?;
-        let mut row_rgb = vec![0u8; (w as usize) * 3];
-        for y in (0..h as usize).rev() {
-            let row_src = &pixels[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            for x in 0..w as usize {
-                row_rgb[x * 3] = row_src[x * 4];
-                row_rgb[x * 3 + 1] = row_src[x * 4 + 1];
-                row_rgb[x * 3 + 2] = row_src[x * 4 + 2];
-            }
-            f.write_all(&row_rgb)
-                .map_err(|e| format!("PPM write failed: {e}"))?;
-        }
-        Ok(())
+        let rt = self.gpu.create_render_target(&RenderTargetDesc {
+            width: w as u32,
+            height: h as u32,
+            with_depth: true,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "backdrop_ppm_rt",
+        })?;
+        self.render_backdrop_and_hud_into(Some(rt), backdrop, vfs, tex_pack, hud_state, w, h);
+        let res = self.gpu.save_target_ppm(rt, w as u32, h as u32, out_path);
+        self.gpu.destroy_render_target(rt);
+        self.gpu.commit();
+        res
     }
 
     fn preload_textures_parallel(
@@ -2714,8 +2774,9 @@ impl Renderer {
             .unwrap_or(2)
             .min(missing.len());
 
+        let supports_etc2 = self.gpu.caps().supports_etc2;
         let decode_one = |path: &str| -> Option<DecodedTexPayload> {
-            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex)
+            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex, supports_etc2)
         };
 
         let decoded: Vec<(String, Option<DecodedTexPayload>)> = if workers <= 1 || missing.len() < 4
@@ -2747,11 +2808,16 @@ impl Renderer {
         };
 
         for (path, payload) in decoded {
-            self.upload_decoded_texture(path, payload);
+            self.upload_decoded_texture(path, payload, false);
         }
     }
 
-    fn upload_decoded_texture(&mut self, path: String, payload: Option<DecodedTexPayload>) -> GLuint {
+    fn upload_decoded_texture(
+        &mut self,
+        path: String,
+        payload: Option<DecodedTexPayload>,
+        clamp_edge: bool,
+    ) -> TextureId {
         let cur_gen = self.cache_gen;
         let Some(data) = payload else {
             self.textures.insert(
@@ -2769,130 +2835,133 @@ impl Renderer {
             return self.missing_tex;
         };
 
-        let mut tex_id = 0;
-        let (tex_w, tex_h, vram_bytes, etc2_bytes, kind) = unsafe {
-            (self.gl.GenTextures)(1, &mut tex_id);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
-            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
-
-            let res = match data {
-                DecodedTexPayload::Rgb565 {
+        let sampler = trilinear_sampler(clamp_edge);
+        let uploaded = match data {
+            DecodedTexPayload::Rgb565 {
+                width,
+                height,
+                pixels,
+                vram_bytes,
+            } => self
+                .gpu
+                .create_texture(&TextureDesc {
                     width,
                     height,
-                    pixels,
-                    vram_bytes,
-                } => {
-                    #[cfg(target_os = "macos")]
-                    let internal_fmt = GL_RGB as GLint;
-                    #[cfg(not(target_os = "macos"))]
-                    let internal_fmt = GL_RGB565 as GLint;
-                    (self.gl.TexImage2D)(
-                        GL_TEXTURE_2D,
-                        0,
-                        internal_fmt,
-                        width as GLsizei,
-                        height as GLsizei,
-                        0,
-                        GL_RGB,
-                        GL_UNSIGNED_SHORT_5_6_5,
-                        pixels.as_ptr() as *const c_void,
-                    );
-                    (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-                    (width, height, vram_bytes, 0, TexStorageKind::Rgb565)
-                }
-                DecodedTexPayload::Rgba8 {
+                    format: TextureFormat::Rgb565,
+                    sampler,
+                    mips: &[TextureMip {
+                        width,
+                        height,
+                        data: slice_as_bytes(&pixels),
+                    }],
+                    generate_mipmaps: true,
+                    label: "tex_rgb565",
+                })
+                .ok()
+                .map(|id| (id, width, height, vram_bytes, 0, TexStorageKind::Rgb565)),
+            DecodedTexPayload::Rgba8 {
+                width,
+                height,
+                pixels,
+                vram_bytes,
+            } => self
+                .gpu
+                .create_texture(&TextureDesc {
                     width,
                     height,
-                    pixels,
-                    vram_bytes,
-                } => {
-                    (self.gl.TexImage2D)(
-                        GL_TEXTURE_2D,
-                        0,
-                        GL_RGBA8 as GLint,
-                        width as GLsizei,
-                        height as GLsizei,
-                        0,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        pixels.as_ptr() as *const c_void,
-                    );
-                    (self.gl.GenerateMipmap)(GL_TEXTURE_2D);
-                    (width, height, vram_bytes, 0, TexStorageKind::Rgba8)
-                }
-                #[cfg(not(target_os = "macos"))]
-                DecodedTexPayload::Etc2Compressed(enc) => {
-                    let internal_fmt = match enc.format {
-                        Etc2Format::Rgb8 => GL_COMPRESSED_RGB8_ETC2,
-                        Etc2Format::Rgba8Eac => GL_COMPRESSED_RGBA8_ETC2_EAC,
-                    };
-                    for level in 0..enc.mip_count {
-                        if let Some((mw, mh, slice)) = enc.mip_slice(level) {
-                            (self.gl.CompressedTexImage2D)(
-                                GL_TEXTURE_2D,
-                                level as GLint,
-                                internal_fmt,
-                                mw as GLsizei,
-                                mh as GLsizei,
-                                0,
-                                slice.len() as GLsizei,
-                                slice.as_ptr() as *const c_void,
-                            );
-                        }
+                    format: TextureFormat::Rgba8,
+                    sampler,
+                    mips: &[TextureMip {
+                        width,
+                        height,
+                        data: &pixels,
+                    }],
+                    generate_mipmaps: true,
+                    label: "tex_rgba8",
+                })
+                .ok()
+                .map(|id| (id, width, height, vram_bytes, 0, TexStorageKind::Rgba8)),
+            DecodedTexPayload::Etc2Compressed(enc) => {
+                let fmt = match enc.format {
+                    Etc2Format::Rgb8 => TextureFormat::Etc2Rgb8,
+                    Etc2Format::Rgba8Eac => TextureFormat::Etc2Rgba8,
+                };
+                let mut mips = Vec::with_capacity(enc.mip_count as usize);
+                for level in 0..enc.mip_count {
+                    if let Some((mw, mh, slice)) = enc.mip_slice(level) {
+                        mips.push(TextureMip {
+                            width: mw,
+                            height: mh,
+                            data: slice,
+                        });
                     }
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-                    (self.gl.TexParameteri)(
-                        GL_TEXTURE_2D,
-                        GL_TEXTURE_MAX_LEVEL,
-                        enc.mip_count.saturating_sub(1) as GLint,
-                    );
-                    let etc2_sz = enc.data.len();
-                    let kind = match enc.format {
-                        Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
-                        Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
-                    };
-                    (enc.width, enc.height, etc2_sz, etc2_sz, kind)
                 }
-                #[cfg(target_os = "macos")]
-                DecodedTexPayload::Etc2DecodedMips {
-                    format,
-                    etc2_bytes,
-                    vram_bytes,
-                    mips,
-                } => {
-                    let (bw, bh) = mips.first().map(|(w, h, _)| (*w, *h)).unwrap_or((1, 1));
-                    for (level, (mw, mh, pixels)) in mips.iter().enumerate() {
-                        (self.gl.TexImage2D)(
-                            GL_TEXTURE_2D,
-                            level as GLint,
-                            GL_RGBA8 as GLint,
-                            *mw as GLsizei,
-                            *mh as GLsizei,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            pixels.as_ptr() as *const c_void,
-                        );
-                    }
-                    (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-                    (self.gl.TexParameteri)(
-                        GL_TEXTURE_2D,
-                        GL_TEXTURE_MAX_LEVEL,
-                        mips.len().saturating_sub(1) as GLint,
-                    );
-                    let kind = match format {
-                        Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
-                        Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
-                    };
-                    (bw, bh, vram_bytes, etc2_bytes, kind)
-                }
-            };
+                let etc2_sz = enc.data.len();
+                let kind = match enc.format {
+                    Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
+                    Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
+                };
+                self.gpu
+                    .create_texture(&TextureDesc {
+                        width: enc.width,
+                        height: enc.height,
+                        format: fmt,
+                        sampler,
+                        mips: &mips,
+                        generate_mipmaps: false,
+                        label: "tex_etc2",
+                    })
+                    .ok()
+                    .map(|id| (id, enc.width, enc.height, etc2_sz, etc2_sz, kind))
+            }
+            DecodedTexPayload::Etc2DecodedMips {
+                format,
+                etc2_bytes,
+                vram_bytes,
+                mips,
+            } => {
+                let (bw, bh) = mips.first().map(|(w, h, _)| (*w, *h)).unwrap_or((1, 1));
+                let views: Vec<TextureMip<'_>> = mips
+                    .iter()
+                    .map(|(mw, mh, px)| TextureMip {
+                        width: *mw,
+                        height: *mh,
+                        data: px.as_slice(),
+                    })
+                    .collect();
+                let kind = match format {
+                    Etc2Format::Rgb8 => TexStorageKind::Etc2Rgb8,
+                    Etc2Format::Rgba8Eac => TexStorageKind::Etc2Rgba8,
+                };
+                self.gpu
+                    .create_texture(&TextureDesc {
+                        width: bw,
+                        height: bh,
+                        format: TextureFormat::Rgba8,
+                        sampler,
+                        mips: &views,
+                        generate_mipmaps: false,
+                        label: "tex_etc2_rgba",
+                    })
+                    .ok()
+                    .map(|id| (id, bw, bh, vram_bytes, etc2_bytes, kind))
+            }
+        };
 
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            res
+        let Some((tex_id, tex_w, tex_h, vram_bytes, etc2_bytes, kind)) = uploaded else {
+            self.textures.insert(
+                path,
+                CachedTexture {
+                    id: self.missing_tex,
+                    width: 1,
+                    height: 1,
+                    bytes: 0,
+                    etc2_bytes: 0,
+                    last_used_gen: cur_gen,
+                    kind: TexStorageKind::Missing,
+                },
+            );
+            return self.missing_tex;
         };
 
         self.textures.insert(
@@ -2917,15 +2986,17 @@ impl Renderer {
         tex_pack: Option<&TexturePack>,
         max_tex: u32,
         compact_tex: bool,
-    ) -> GLuint {
+    ) -> TextureId {
         let cur_gen = self.cache_gen;
         if let Some(entry) = self.textures.get_mut(path) {
             entry.last_used_gen = cur_gen;
             return entry.id;
         }
 
-        let payload = decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex);
-        self.upload_decoded_texture(path.to_string(), payload)
+        let supports_etc2 = self.gpu.caps().supports_etc2;
+        let payload =
+            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex, supports_etc2);
+        self.upload_decoded_texture(path.to_string(), payload, false)
     }
 
     fn get_or_upload_backdrop_texture(
@@ -2933,7 +3004,7 @@ impl Renderer {
         path: &str,
         vfs: &Vfs,
         tex_pack: Option<&TexturePack>,
-    ) -> GLuint {
+    ) -> TextureId {
         let cur_gen = self.cache_gen;
         if let Some(entry) = self.textures.get_mut(path) {
             entry.last_used_gen = cur_gen;
@@ -2941,15 +3012,9 @@ impl Renderer {
         }
 
         // Decode backdrops up to 1024px so full-screen Fallout artwork stays razor sharp.
-        let payload = decode_texture_payload(path, vfs, tex_pack, 1024, false);
-        let id = self.upload_decoded_texture(path.to_string(), payload);
-        if id != self.missing_tex {
-            unsafe {
-                (self.gl.BindTexture)(GL_TEXTURE_2D, id);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            }
-        }
+        let supports_etc2 = self.gpu.caps().supports_etc2;
+        let payload = decode_texture_payload(path, vfs, tex_pack, 1024, false, supports_etc2);
+        let id = self.upload_decoded_texture(path.to_string(), payload, true);
         self.recompute_texture_stats();
         id
     }
@@ -2999,9 +3064,7 @@ impl Renderer {
             if let Some(removed) = self.textures.remove(&key) {
                 total_bytes = total_bytes.saturating_sub(removed.bytes);
                 if removed.kind != TexStorageKind::Missing && removed.id != self.missing_tex {
-                    unsafe {
-                        (self.gl.DeleteTextures)(1, &removed.id);
-                    }
+                    self.gpu.destroy_texture(removed.id);
                     evicted += 1;
                     self.evicted_textures_total += 1;
                 }
@@ -3063,83 +3126,54 @@ impl Renderer {
         self.mem_stats.etc2_vram_bytes = etc2_bytes;
     }
 
-    fn ensure_scale_target(&mut self, w: i32, h: i32) -> Option<GLuint> {
+    fn ensure_scale_target(&mut self, w: i32, h: i32) -> Option<RenderTargetId> {
         if let Some(st) = &self.scale_target {
             if st.width == w && st.height == h {
-                return Some(st.fbo);
+                return Some(st.rt);
             }
         }
         self.destroy_scale_target();
-
-        let mut fbo = 0;
-        let mut color_tex = 0;
-        let mut depth_rb = 0;
-        unsafe {
-            (self.gl.GenFramebuffers)(1, &mut fbo);
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-
-            (self.gl.GenTextures)(1, &mut color_tex);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, color_tex);
-            (self.gl.TexImage2D)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8 as GLint,
-                w,
-                h,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (self.gl.FramebufferTexture2D)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                color_tex,
-                0,
-            );
-
-            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-            (self.gl.FramebufferRenderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_DEPTH_ATTACHMENT,
-                GL_RENDERBUFFER,
-                depth_rb,
-            );
-
-            let ok = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            if !ok {
-                (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-                (self.gl.DeleteTextures)(1, &color_tex);
-                (self.gl.DeleteFramebuffers)(1, &fbo);
-                return None;
-            }
-        }
+        let rt = self
+            .gpu
+            .create_render_target(&RenderTargetDesc {
+                width: w as u32,
+                height: h as u32,
+                with_depth: true,
+                sampler: SamplerDesc::linear_clamp(),
+                label: "scale_target",
+            })
+            .ok()?;
         self.scale_target = Some(ScaleTarget {
-            fbo,
-            color_tex,
-            depth_rb,
+            rt,
             width: w,
             height: h,
         });
-        Some(fbo)
+        Some(rt)
     }
 
     fn destroy_scale_target(&mut self) {
         if let Some(st) = self.scale_target.take() {
-            unsafe {
-                (self.gl.DeleteRenderbuffers)(1, &st.depth_rb);
-                (self.gl.DeleteTextures)(1, &st.color_tex);
-                (self.gl.DeleteFramebuffers)(1, &st.fbo);
-            }
+            self.gpu.destroy_render_target(st.rt);
         }
+    }
+
+    fn ensure_skyline_mesh(&mut self, camera: &Camera, hour: f32, env: &MojaveEnvironment) {
+        let bearing = compute_lucky38_bearing_deg(camera.pos.x, camera.pos.y);
+        let hour_norm = hour.rem_euclid(24.0);
+        let (index_count, cached_hour, cached_bearing) = self.skyline_cache;
+        let needs_rebuild = index_count == 0
+            || (hour_norm - cached_hour).abs() > 0.03
+            || (bearing - cached_bearing).abs() > 0.5;
+        if !needs_rebuild {
+            return;
+        }
+        let (verts, indices) = build_mojave_skyline_mesh(env, bearing);
+        self.gpu.destroy_buffer(self.skyline_vbo);
+        self.gpu.destroy_buffer(self.skyline_ebo);
+        let (vbo, ebo) = upload_mesh(&mut self.gpu, &verts, &indices);
+        self.skyline_vbo = vbo;
+        self.skyline_ebo = ebo;
+        self.skyline_cache = (indices.len() as u32, hour_norm, bearing);
     }
 
     pub fn render(
@@ -3149,12 +3183,14 @@ impl Renderer {
         height: i32,
         params: &RenderParams<'_>,
     ) -> FrameStats {
-        self.render_into_fbo(0, camera, width, height, params)
+        let stats = self.render_into_target(None, camera, width, height, params);
+        self.gpu.commit();
+        stats
     }
 
-    fn render_into_fbo(
+    fn render_into_target(
         &mut self,
-        dest_fbo: GLuint,
+        dest: Option<RenderTargetId>,
         camera: &Camera,
         width: i32,
         height: i32,
@@ -3163,66 +3199,24 @@ impl Renderer {
         let out_w = width.max(1);
         let out_h = height.max(1);
         let scale = params.render_scale.clamp(0.5, 1.0);
-        let use_scaled_fbo = scale < 0.995;
+        let use_scaled = scale < 0.995;
 
-        let (world_fbo, world_w, world_h) = if use_scaled_fbo {
+        let (world_target, world_w, world_h) = if use_scaled {
             let sw = ((out_w as f32 * scale).round() as i32).max(64);
             let sh = ((out_h as f32 * scale).round() as i32).max(64);
-            if let Some(sfbo) = self.ensure_scale_target(sw, sh) {
-                (sfbo, sw, sh)
+            if let Some(srt) = self.ensure_scale_target(sw, sh) {
+                (Some(srt), sw, sh)
             } else {
-                (dest_fbo, out_w, out_h)
+                (dest, out_w, out_h)
             }
         } else {
-            (dest_fbo, out_w, out_h)
+            (dest, out_w, out_h)
         };
 
-        let mut stats = self.render_world_pass(world_fbo, camera, world_w, world_h, params);
-
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, dest_fbo);
-            (self.gl.Viewport)(0, 0, out_w, out_h);
-
-            // If 3D world rendered into an internal scaled FBO, blit it cleanly with bilinear upscaling.
-            if world_fbo != dest_fbo {
-                if let Some(st) = &self.scale_target {
-                    (self.gl.Disable)(GL_DEPTH_TEST);
-                    (self.gl.DepthMask)(GL_FALSE);
-                    (self.gl.Disable)(GL_CULL_FACE);
-                    (self.gl.Disable)(GL_BLEND);
-                    (self.gl.UseProgram)(self.blit_prog.program);
-                    (self.gl.ActiveTexture)(GL_TEXTURE0);
-                    (self.gl.BindTexture)(GL_TEXTURE_2D, st.color_tex);
-                    (self.gl.Uniform1i)(self.blit_prog.u_tex, 0);
-                    (self.gl.BindVertexArray)(self.empty_vao);
-                    (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
-                    (self.gl.DepthMask)(GL_TRUE);
-                    (self.gl.Enable)(GL_DEPTH_TEST);
-                }
-            }
-
-            // Crisp native-resolution 2D HUD & RPG overlays
-            if let Some(hud_state) = params.hud {
-                self.hud.draw(&self.gl, out_w, out_h, hud_state);
-                stats.draw_calls += 1;
-            }
-        }
-
-        stats
-    }
-
-    fn render_world_pass(
-        &self,
-        target_fbo: GLuint,
-        camera: &Camera,
-        width: i32,
-        height: i32,
-        params: &RenderParams<'_>,
-    ) -> FrameStats {
         let time_sec = params.time_sec;
         let hour = params.hour;
         let dist_scale = params.draw_dist_scale;
-        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let aspect = (world_w.max(1) as f32) / (world_h.max(1) as f32);
         let view = camera.view_matrix();
         let proj = camera.proj_matrix(aspect);
         let vp = proj.mul(&view);
@@ -3265,8 +3259,8 @@ impl Renderer {
                 )
             };
 
-        let mut light_rel_rad = [0.0f32; MAX_POINT_LIGHTS * 4];
-        let mut light_col_int = [0.0f32; MAX_POINT_LIGHTS * 4];
+        let mut light_rel_rad = [[0.0f32; 4]; MAX_POINT_LIGHTS];
+        let mut light_col_int = [[0.0f32; 4]; MAX_POINT_LIGHTS];
         let mut active_lights = self.select_active_lights(
             camera.pos,
             time_sec,
@@ -3283,14 +3277,13 @@ impl Renderer {
                 MAX_POINT_LIGHTS - 1
             };
             let rel = camera.forward().scale(36.0).add(camera.right().scale(8.0));
-            light_rel_rad[slot * 4] = rel.x;
-            light_rel_rad[slot * 4 + 1] = rel.y;
-            light_rel_rad[slot * 4 + 2] = rel.z;
-            light_rel_rad[slot * 4 + 3] = 420.0;
-            light_col_int[slot * 4] = 1.0;
-            light_col_int[slot * 4 + 1] = 0.72;
-            light_col_int[slot * 4 + 2] = 0.30;
-            light_col_int[slot * 4 + 3] = 2.6 * params.viewmodel.muzzle_flash.clamp(0.0, 1.0);
+            light_rel_rad[slot] = [rel.x, rel.y, rel.z, 420.0];
+            light_col_int[slot] = [
+                1.0,
+                0.72,
+                0.30,
+                2.6 * params.viewmodel.muzzle_flash.clamp(0.0, 1.0),
+            ];
         }
         if let Some(vfx) = params.vfx {
             for exp in &vfx.explosions {
@@ -3305,121 +3298,209 @@ impl Renderer {
                     MAX_POINT_LIGHTS - 1
                 };
                 let rel = exp.pos.sub(camera.pos);
-                light_rel_rad[slot * 4] = rel.x;
-                light_rel_rad[slot * 4 + 1] = rel.y;
-                light_rel_rad[slot * 4 + 2] = rel.z;
-                light_rel_rad[slot * 4 + 3] = (exp.radius * 2.6).max(650.0);
-                light_col_int[slot * 4] = 1.0;
-                light_col_int[slot * 4 + 1] = 0.56;
-                light_col_int[slot * 4 + 2] = 0.14;
-                light_col_int[slot * 4 + 3] = 3.8 * exp.alpha.clamp(0.0, 1.0);
+                light_rel_rad[slot] = [rel.x, rel.y, rel.z, (exp.radius * 2.6).max(650.0)];
+                light_col_int[slot] = [1.0, 0.56, 0.14, 3.8 * exp.alpha.clamp(0.0, 1.0)];
             }
         }
+
+        // Perform all dynamic buffer uploads BEFORE opening a render pass.
+        if !self.lighting.is_interior && !self.has_world_lod() {
+            self.ensure_skyline_mesh(camera, params.hour, &env);
+        }
+        let vfx_vert_count = if let Some(vfx) = params.vfx {
+            if !vfx.tracers.is_empty()
+                || !vfx.dynamites.is_empty()
+                || !vfx.explosions.is_empty()
+                || !vfx.impacts.is_empty()
+            {
+                let verts = build_world_vfx_vertices(camera.pos, camera.right(), camera.up(), vfx);
+                if !verts.is_empty() {
+                    self.gpu
+                        .update_buffer(self.vfx_vbo, vertex_slice_bytes(&verts));
+                }
+                verts.len() as u32
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let hud_verts = if let Some(hud_state) = params.hud {
+            self.hud.prepare(&mut self.gpu, out_w, out_h, hud_state)
+        } else {
+            0
+        };
+
+        if dest.is_none() {
+            self.gpu.resize(out_w as u32, out_h as u32);
+        }
+
+        let clear_color = if self.lighting.is_interior {
+            [fog_color[0], fog_color[1], fog_color[2], 1.0]
+        } else {
+            [env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0]
+        };
+
+        let world_frame = WorldFrameUniforms {
+            view_proj: vp.c,
+            cam_pos: vec3_pad(camera.pos),
+            sun_dir: vec3_pad(sun_dir),
+            sun_color: rgb_pad(sun_color),
+            ambient_color: rgb_pad(ambient_color),
+            sky_color: rgb_pad(sky_color),
+            ground_color: rgb_pad(ground_color),
+            fog_color: rgb_pad(fog_color),
+            fog_params: [fog_near, fog_far, active_lights as f32, 0.0],
+            light_rel_rad,
+            light_col_int,
+        };
 
         let mut stats = FrameStats {
             active_point_lights: active_lights,
             ..Default::default()
         };
+        let modal_open = matches!(
+            params.hud.map(|h| &h.overlay),
+            Some(
+                UiOverlay::MainMenu(_)
+                    | UiOverlay::IntroCinematic(_)
+                    | UiOverlay::Dialogue(_)
+                    | UiOverlay::CharGen(_)
+                    | UiOverlay::LevelUp(_)
+                    | UiOverlay::PipBoy(_)
+                    | UiOverlay::Loot(_)
+                    | UiOverlay::Pickpocket(_)
+                    | UiOverlay::Barter(_)
+                    | UiOverlay::Lockpick(_)
+                    | UiOverlay::Terminal(_)
+                    | UiOverlay::Craft(_)
+                    | UiOverlay::Pause(_)
+                    | UiOverlay::SaveLoad(_)
+                    | UiOverlay::Settings(_)
+                    | UiOverlay::Death(_)
+                    | UiOverlay::Loading(_)
+            )
+        );
+        let origin_top_left = self.gpu.caps().origin_top_left;
+        let scaled_blit = world_target != dest;
+        let scale_tex = if scaled_blit {
+            self.scale_target
+                .as_ref()
+                .map(|st| self.gpu.render_target_texture(st.rt))
+        } else {
+            None
+        };
 
-        // Precompute visible actor model matrices using live AI poses (skipping Inactive scripted actors).
-        let visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = self
-            .actors
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| {
-                let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
-                    if !pose.visible {
-                        return None;
-                    }
-                    (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
-                } else {
-                    (actor_idle_model_matrix(a, time_sec), a.aabb)
-                };
-                if frustum.intersects_aabb(&aabb) {
-                    Some((a, model, aabb))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Pass 1: 3D world (plus native-res HUD in the same pass when render_scale == 1.0).
+        {
+            let pipelines = self.pipelines;
+            let white_tex = self.white_tex;
+            let missing_tex = self.missing_tex;
+            let vfx_vbo = self.vfx_vbo;
+            let skyline_vbo = self.skyline_vbo;
+            let skyline_ebo = self.skyline_ebo;
+            let skyline_indices = self.skyline_cache.0;
+            let is_interior = self.lighting.is_interior;
+            let water_fog = (self.lighting.fog_near, self.lighting.fog_far);
+            let batches = &self.batches;
+            let actors = &self.actors;
+            let world_items = &self.world_items;
+            let viewmodel = self.viewmodel.as_ref();
+            let water = self.water.as_ref();
+            let lod_tiles = &self.lod_tiles;
+            let lod_order = &self.lod_order;
+            let lod_textures = &self.lod_textures;
+            let hud = &self.hud;
 
-        // Filter visible un-looted loose world items (distance + frustum culled).
-        let visible_items: Vec<&GpuWorldItem> = self
-            .world_items
-            .iter()
-            .filter(|it| {
-                if params.hidden_refs.contains(&it.form_id) {
-                    return false;
-                }
-                if !frustum.intersects_aabb(&it.aabb) {
-                    stats.culled_batches += 1;
-                    return false;
-                }
-                if let Some(first) = it.batches.first() {
-                    let effective_max = if first.max_draw_dist > 0.0 {
-                        first.max_draw_dist
-                    } else if it.aabb.max.sub(it.aabb.min).length_sq() < 64.0 * 64.0 {
-                        750.0
+            let visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = actors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
+                        if !pose.visible {
+                            return None;
+                        }
+                        (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
                     } else {
-                        0.0
+                        (actor_idle_model_matrix(a, time_sec), a.aabb)
                     };
-                    if should_distance_cull(camera.pos, &it.aabb, effective_max, dist_scale) {
-                        stats.dist_culled_batches += 1;
+                    if frustum.intersects_aabb(&aabb) {
+                        Some((a, model, aabb))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let visible_items: Vec<&GpuWorldItem> = world_items
+                .iter()
+                .filter(|it| {
+                    if params.hidden_refs.contains(&it.form_id) {
                         return false;
                     }
-                }
-                true
-            })
-            .collect();
+                    if !frustum.intersects_aabb(&it.aabb) {
+                        stats.culled_batches += 1;
+                        return false;
+                    }
+                    if let Some(first) = it.batches.first() {
+                        let effective_max = if first.max_draw_dist > 0.0 {
+                            first.max_draw_dist
+                        } else if it.aabb.max.sub(it.aabb.min).length_sq() < 64.0 * 64.0 {
+                            750.0
+                        } else {
+                            0.0
+                        };
+                        if should_distance_cull(camera.pos, &it.aabb, effective_max, dist_scale) {
+                            stats.dist_culled_batches += 1;
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
 
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, target_fbo);
-            (self.gl.Viewport)(0, 0, width.max(1), height.max(1));
-            (self.gl.DepthMask)(GL_TRUE);
-            if self.lighting.is_interior {
-                (self.gl.ClearColor)(fog_color[0], fog_color[1], fog_color[2], 1.0);
-            } else {
-                (self.gl.ClearColor)(env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0);
-            }
-            (self.gl.Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            let mut pass = self
+                .gpu
+                .begin_pass(world_target, PassAction::clear(clear_color));
+            pass.set_viewport(0, 0, world_w, world_h);
 
             // Sky pass + Real 2-pass World LOD (or procedural Mojave horizon skyline fallback).
-            if !self.lighting.is_interior {
-                self.draw_sky(camera, aspect, &env);
-                if self.has_world_lod() {
-                    self.draw_world_lod(camera, aspect, &env, fog_color, &mut stats);
-                } else {
-                    self.draw_mojave_skyline(camera, aspect, params.hour, &env, &mut stats);
+            if !is_interior {
+                record_sky(&mut pass, pipelines.sky, camera, aspect, &env);
+                if !lod_tiles.is_empty() {
+                    record_world_lod(
+                        &mut pass,
+                        pipelines.opaque[1],
+                        camera,
+                        aspect,
+                        &env,
+                        fog_color,
+                        lod_tiles,
+                        lod_order,
+                        lod_textures,
+                        missing_tex,
+                        &mut stats,
+                    );
+                } else if skyline_indices > 0 {
+                    record_mojave_skyline(
+                        &mut pass,
+                        pipelines.skyline,
+                        skyline_vbo,
+                        skyline_ebo,
+                        skyline_indices,
+                        white_tex,
+                        camera,
+                        aspect,
+                        &mut stats,
+                    );
                 }
             }
 
-            // Bind opaque shader (ZERO `discard` -> keeps Mali-G31 hardware Early-Z active!)
-            self.bind_world_uniforms(
-                &self.world_opaque,
-                &vp,
-                camera.pos,
-                sun_dir,
-                sun_color,
-                ambient_color,
-                sky_color,
-                ground_color,
-                fog_color,
-                fog_near,
-                fog_far,
-                active_lights,
-                &light_rel_rad,
-                &light_col_int,
-            );
+            // Shared per-frame lighting/fog UBO for Passes 1-3 (both opaque and alpha pipelines).
+            pass.set_uniform(0, &world_frame);
 
-            (self.gl.ActiveTexture)(GL_TEXTURE0);
-            (self.gl.Enable)(GL_DEPTH_TEST);
-
-            // Pass 1: Opaque world + loose items + opaque actors
-            (self.gl.Disable)(GL_BLEND);
-            (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
-            (self.gl.DepthFunc)(GL_LESS);
-            (self.gl.DepthMask)(GL_TRUE);
-            for b in &self.batches {
+            // Pass 1: Opaque world + loose items + opaque actors (zero `discard` -> Early-Z).
+            for b in batches {
                 if !matches!(b.alpha_mode, AlphaMode::Opaque) {
                     continue;
                 }
@@ -3431,51 +3512,46 @@ impl Renderer {
                     stats.dist_culled_batches += 1;
                     continue;
                 }
-                self.draw_batch(&self.world_opaque, b, &mut stats);
+                record_batch(
+                    &mut pass,
+                    pipelines.opaque[b.double_sided as usize],
+                    b,
+                    Mat4::IDENTITY.c,
+                    0.0,
+                    &mut stats,
+                );
             }
             for item in &visible_items {
                 for b in &item.batches {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
-                        self.draw_batch(&self.world_opaque, b, &mut stats);
+                        record_batch(
+                            &mut pass,
+                            pipelines.opaque[b.double_sided as usize],
+                            b,
+                            Mat4::IDENTITY.c,
+                            0.0,
+                            &mut stats,
+                        );
                     }
                 }
             }
             for (actor, model, _) in &visible_actors {
-                (self.gl.UniformMatrix4fv)(self.world_opaque.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
-                        self.draw_batch(&self.world_opaque, b, &mut stats);
+                        record_batch(
+                            &mut pass,
+                            pipelines.opaque[b.double_sided as usize],
+                            b,
+                            model.c,
+                            0.0,
+                            &mut stats,
+                        );
                     }
                 }
             }
 
-            // Switch to alpha-test/blend shader for Pass 2 (terrain splats), Pass 3 (cutouts), Pass 5 (blended).
-            self.bind_world_uniforms(
-                &self.world_alpha,
-                &vp,
-                camera.pos,
-                sun_dir,
-                sun_color,
-                ambient_color,
-                sky_color,
-                ground_color,
-                fog_color,
-                fog_near,
-                fog_far,
-                active_lights,
-                &light_rel_rad,
-                &light_col_int,
-            );
-
             // Pass 2: Terrain alpha splats
-            (self.gl.Enable)(GL_BLEND);
-            (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            (self.gl.DepthFunc)(GL_LEQUAL);
-            (self.gl.DepthMask)(GL_FALSE);
-            (self.gl.Enable)(GL_POLYGON_OFFSET_FILL);
-            (self.gl.PolygonOffset)(-1.0, -1.0);
-            (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.004);
-            for b in &self.batches {
+            for b in batches {
                 if !matches!(b.alpha_mode, AlphaMode::TerrainSplat) {
                     continue;
                 }
@@ -3483,15 +3559,18 @@ impl Renderer {
                     stats.culled_batches += 1;
                     continue;
                 }
-                self.draw_batch(&self.world_alpha, b, &mut stats);
+                record_batch(
+                    &mut pass,
+                    pipelines.splat[b.double_sided as usize],
+                    b,
+                    Mat4::IDENTITY.c,
+                    0.004,
+                    &mut stats,
+                );
             }
-            (self.gl.Disable)(GL_POLYGON_OFFSET_FILL);
 
             // Pass 3: Alpha-tested cutouts (foliage, fences, grates, items, actor hair/beards)
-            (self.gl.Disable)(GL_BLEND);
-            (self.gl.DepthFunc)(GL_LESS);
-            (self.gl.DepthMask)(GL_TRUE);
-            for b in &self.batches {
+            for b in batches {
                 let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                     continue;
                 };
@@ -3503,39 +3582,52 @@ impl Renderer {
                     stats.dist_culled_batches += 1;
                     continue;
                 }
-                (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
-                self.draw_batch(&self.world_alpha, b, &mut stats);
+                record_batch(
+                    &mut pass,
+                    pipelines.alpha_test[b.double_sided as usize],
+                    b,
+                    Mat4::IDENTITY.c,
+                    thresh as f32 / 255.0,
+                    &mut stats,
+                );
             }
             for item in &visible_items {
                 for b in &item.batches {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                         continue;
                     };
-                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
-                    self.draw_batch(&self.world_alpha, b, &mut stats);
+                    record_batch(
+                        &mut pass,
+                        pipelines.alpha_test[b.double_sided as usize],
+                        b,
+                        Mat4::IDENTITY.c,
+                        thresh as f32 / 255.0,
+                        &mut stats,
+                    );
                 }
             }
             for (actor, model, _) in &visible_actors {
-                (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, model.c.as_ptr());
                 for b in &actor.batches {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                         continue;
                     };
-                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
-                    self.draw_batch(&self.world_alpha, b, &mut stats);
+                    record_batch(
+                        &mut pass,
+                        pipelines.alpha_test[b.double_sided as usize],
+                        b,
+                        model.c,
+                        thresh as f32 / 255.0,
+                        &mut stats,
+                    );
                 }
             }
-            (self.gl.UniformMatrix4fv)(
-                self.world_alpha.u_model,
-                1,
-                GL_FALSE,
-                Mat4::IDENTITY.c.as_ptr(),
-            );
 
             // Pass 4: Water surface (if cell has valid XCLW water plane)
-            if let Some(water) = &self.water {
-                self.draw_water(
-                    water,
+            if let Some(w) = water {
+                record_water(
+                    &mut pass,
+                    pipelines.water,
+                    w,
                     &vp,
                     camera.pos,
                     time_sec,
@@ -3543,14 +3635,15 @@ impl Renderer {
                     sun_color,
                     sky_color,
                     fog_color,
+                    water_fog,
                     &mut stats,
                 );
-                (self.gl.UseProgram)(self.world_alpha.program);
+                pass.set_uniform(0, &world_frame);
             }
 
             // Pass 5: Alpha-blended & additive transparent geometry (sorted back-to-front)
             let mut blended: Vec<(f32, &GpuBatch, Option<Mat4>)> = Vec::new();
-            for b in &self.batches {
+            for b in batches {
                 if !matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
                     continue;
                 }
@@ -3583,195 +3676,97 @@ impl Renderer {
             }
             blended.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-            (self.gl.Enable)(GL_BLEND);
-            (self.gl.DepthMask)(GL_FALSE);
-            (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.01);
             for (_, b, model_opt) in blended {
-                if matches!(b.alpha_mode, AlphaMode::Additive) {
-                    (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE);
+                let pipe = if matches!(b.alpha_mode, AlphaMode::Additive) {
+                    pipelines.additive[b.double_sided as usize]
                 } else {
-                    (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                }
+                    pipelines.alpha_blend[b.double_sided as usize]
+                };
                 let m = model_opt.unwrap_or(Mat4::IDENTITY);
-                (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, m.c.as_ptr());
-                self.draw_batch(&self.world_alpha, b, &mut stats);
+                record_batch(&mut pass, pipe, b, m.c, 0.01, &mut stats);
             }
 
-            // Pass 5b: Single-draw-call additive 3D World VFX (gunfire tracers, muzzle flashes, thrown dynamite & 3D explosion fireballs)
-            if let Some(vfx) = params.vfx {
-                self.draw_world_vfx(camera, vfx, &mut stats);
+            // Pass 5b: Single-draw-call 3D World VFX (tracers, muzzle flashes, dynamite, fireballs)
+            if vfx_vert_count > 0 {
+                let draw_u = WorldDrawUniforms {
+                    model: Mat4::IDENTITY.c,
+                    params: [0.0, 1.0, 0.0, 0.0],
+                };
+                pass.set_pipeline(pipelines.alpha_blend[1]);
+                pass.set_uniform(1, &draw_u);
+                pass.set_bindings(&Bindings {
+                    vertex_buffers: &[vfx_vbo],
+                    textures: &[white_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, vfx_vert_count, 1);
+                stats.draw_calls += 1;
+                stats.triangles += (vfx_vert_count as usize) / 3;
             }
 
-            // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane; hidden behind modal UI)
-            let modal_open = matches!(
-                params.hud.map(|h| &h.overlay),
-                Some(
-                    UiOverlay::MainMenu(_)
-                        | UiOverlay::IntroCinematic(_)
-                        | UiOverlay::Dialogue(_)
-                        | UiOverlay::CharGen(_)
-                        | UiOverlay::LevelUp(_)
-                        | UiOverlay::PipBoy(_)
-                        | UiOverlay::Loot(_)
-                        | UiOverlay::Pickpocket(_)
-                        | UiOverlay::Barter(_)
-                        | UiOverlay::Lockpick(_)
-                        | UiOverlay::Terminal(_)
-                        | UiOverlay::Craft(_)
-                        | UiOverlay::Pause(_)
-                        | UiOverlay::SaveLoad(_)
-                        | UiOverlay::Settings(_)
-                        | UiOverlay::Death(_)
-                        | UiOverlay::Loading(_)
-                )
-            );
+            // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane)
             if !modal_open {
-                if let Some(vm) = &self.viewmodel {
-                    self.draw_viewmodel(vm, camera, aspect, params.viewmodel, &mut stats);
+                if let Some(vm) = viewmodel {
+                    record_viewmodel(
+                        &mut pass,
+                        pipelines.alpha_test,
+                        vm,
+                        camera,
+                        aspect,
+                        params.viewmodel,
+                        &world_frame,
+                        &mut stats,
+                    );
                 }
             }
 
-            (self.gl.DepthMask)(GL_TRUE);
-            (self.gl.Disable)(GL_BLEND);
-            (self.gl.BindVertexArray)(0);
+            if !scaled_blit && hud_verts > 0 {
+                pass.set_viewport(0, 0, out_w, out_h);
+                hud.draw_prepared(&mut pass, hud_verts, out_w, out_h);
+                stats.draw_calls += 1;
+            }
+        }
+
+        // Pass 2 (only when render_scale < 1.0): bilinear upscale blit + native-res 2D HUD.
+        if scaled_blit {
+            let blit_pipe = self.pipelines.blit;
+            let blit_u = BlitUniforms {
+                flags: [if origin_top_left { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            };
+            let mut pass = self.gpu.begin_pass(
+                dest,
+                PassAction {
+                    color_load: LoadOp::DontCare,
+                    color_store: StoreOp::Store,
+                    depth_load: LoadOp::DontCare,
+                    depth_store: StoreOp::DontCare,
+                },
+            );
+            pass.set_viewport(0, 0, out_w, out_h);
+            if let Some(tex) = scale_tex {
+                pass.set_pipeline(blit_pipe);
+                pass.set_uniform(0, &blit_u);
+                pass.set_bindings(&Bindings {
+                    textures: &[tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+            }
+            if hud_verts > 0 {
+                self.hud.draw_prepared(&mut pass, hud_verts, out_w, out_h);
+                stats.draw_calls += 1;
+            }
         }
 
         stats
-    }
-
-    unsafe fn draw_world_vfx(
-        &self,
-        camera: &Camera,
-        vfx: &WorldVfxFrame,
-        stats: &mut FrameStats,
-    ) {
-        if vfx.tracers.is_empty()
-            && vfx.dynamites.is_empty()
-            && vfx.explosions.is_empty()
-            && vfx.impacts.is_empty()
-        {
-            return;
-        }
-        let verts = build_world_vfx_vertices(camera.pos, camera.right(), camera.up(), vfx);
-        if verts.is_empty() {
-            return;
-        }
-
-        (self.gl.UseProgram)(self.world_alpha.program);
-        (self.gl.UniformMatrix4fv)(
-            self.world_alpha.u_model,
-            1,
-            GL_FALSE,
-            Mat4::IDENTITY.c.as_ptr(),
-        );
-        (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
-        (self.gl.Uniform1f)(self.world_alpha.u_unlit, 1.0);
-        (self.gl.Disable)(GL_CULL_FACE);
-        (self.gl.Enable)(GL_BLEND);
-        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        (self.gl.DepthMask)(GL_FALSE);
-        (self.gl.BindTexture)(GL_TEXTURE_2D, self.white_tex);
-
-        (self.gl.BindVertexArray)(self.vfx_vao);
-        (self.gl.BindBuffer)(GL_ARRAY_BUFFER, self.vfx_vbo);
-        (self.gl.BufferData)(
-            GL_ARRAY_BUFFER,
-            (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
-            verts.as_ptr() as *const c_void,
-            GL_DYNAMIC_DRAW,
-        );
-        (self.gl.DrawArrays)(GL_TRIANGLES, 0, verts.len() as GLsizei);
-        (self.gl.BindVertexArray)(0);
-
-        stats.draw_calls += 1;
-        stats.triangles += verts.len() / 3;
-    }
-
-    unsafe fn draw_viewmodel(
-        &self,
-        vm: &GpuViewmodel,
-        camera: &Camera,
-        aspect: f32,
-        anim: ViewmodelAnim,
-        stats: &mut FrameStats,
-    ) {
-        // CRITICAL: DepthMask MUST be GL_TRUE before glClear(GL_DEPTH_BUFFER_BIT) — otherwise OpenGL masks out the clear!
-        (self.gl.DepthMask)(GL_TRUE);
-        (self.gl.Enable)(GL_DEPTH_TEST);
-        (self.gl.DepthFunc)(GL_LESS);
-        (self.gl.Disable)(GL_BLEND);
-        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
-
-        // Tight near-plane viewmodel projection so weapon never clips into near plane or walls
-        let vm_proj = Mat4::perspective(54.0_f32.to_radians(), aspect, 0.5, 250.0);
-        let vm_vp = vm_proj.mul(&camera.view_matrix());
-
-        let fwd = camera.forward();
-        let right = camera.right();
-        let up = camera.up();
-
-        // Hip vs ADS offset in camera space (right, forward, up)
-        let aim = anim.aim_blend.clamp(0.0, 1.0);
-        let bob_x = (anim.bob_phase).cos() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
-        let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
-        let recoil = anim.recoil.clamp(0.0, 1.0);
-        let reload = anim.reload_dip.clamp(0.0, 1.0);
-
-        let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x;
-        let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8;
-        let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 + recoil * 0.6;
-
-        let anchor = camera
-            .pos
-            .add(right.scale(off_right))
-            .add(fwd.scale(off_fwd))
-            .add(up.scale(off_up));
-
-        // Camera basis matrix: columns are (right, fwd, up) so weapon +X=right, +Y=forward, +Z=up
-        let cam_basis = Mat3::from_rows([
-            right.x, fwd.x, up.x, //
-            right.y, fwd.y, up.y, //
-            right.z, fwd.z, up.z,
-        ]);
-        // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload tilt
-        let yaw_in = (7.5_f32 * (1.0 - aim)).to_radians();
-        let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0).to_radians();
-        let roll_tilt = (reload * 18.0).to_radians();
-        let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
-            .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
-            .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, roll_tilt));
-
-        let rot = cam_basis.mul_mat3(&local_anim_rot).mul_mat3(&vm.align_rot);
-        let center_offset = rot.mul_vec3(vm.local_center).scale(vm.norm_scale);
-        let model = Mat4::from_transform(&Transform {
-            translation: anchor.sub(center_offset),
-            rotation: rot,
-            scale: vm.norm_scale,
-        });
-
-        (self.gl.UseProgram)(self.world_alpha.program);
-        (self.gl.UniformMatrix4fv)(self.world_alpha.u_view_proj, 1, GL_FALSE, vm_vp.c.as_ptr());
-        (self.gl.UniformMatrix4fv)(self.world_alpha.u_model, 1, GL_FALSE, model.c.as_ptr());
-        (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
-
-        for b in &vm.batches {
-            if matches!(b.alpha_mode, AlphaMode::AlphaTest(t) if t > 0) {
-                if let AlphaMode::AlphaTest(thresh) = b.alpha_mode {
-                    (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, thresh as f32 / 255.0);
-                }
-            } else {
-                (self.gl.Uniform1f)(self.world_alpha.u_alpha_ref, 0.0);
-            }
-            self.draw_batch(&self.world_alpha, b, stats);
-        }
     }
 
     fn select_active_lights(
         &self,
         cam_pos: Vec3,
         time_sec: f32,
-        out_rel_rad: &mut [f32; MAX_POINT_LIGHTS * 4],
-        out_col_int: &mut [f32; MAX_POINT_LIGHTS * 4],
+        out_rel_rad: &mut [[f32; 4]; MAX_POINT_LIGHTS],
+        out_col_int: &mut [[f32; 4]; MAX_POINT_LIGHTS],
     ) -> usize {
         if self.point_lights.is_empty() {
             return 0;
@@ -3797,390 +3792,13 @@ impl Renderer {
                     + (time_sec * 13.7 + l.phase * 1.9).cos() * 0.4;
                 intensity *= 0.88 + 0.12 * wave;
             }
-            out_rel_rad[i * 4] = rel.x;
-            out_rel_rad[i * 4 + 1] = rel.y;
-            out_rel_rad[i * 4 + 2] = rel.z;
-            out_rel_rad[i * 4 + 3] = l.radius;
-
-            out_col_int[i * 4] = l.color[0];
-            out_col_int[i * 4 + 1] = l.color[1];
-            out_col_int[i * 4 + 2] = l.color[2];
-            out_col_int[i * 4 + 3] = intensity;
+            out_rel_rad[i] = [rel.x, rel.y, rel.z, l.radius];
+            out_col_int[i] = [l.color[0], l.color[1], l.color[2], intensity];
         }
         count
     }
 
-    unsafe fn draw_sky(&self, camera: &Camera, aspect: f32, env: &MojaveEnvironment) {
-        let fwd = camera.forward();
-        let right = camera.right();
-        let up = camera.up();
-        let tan_half = (0.5 * camera.fov_y_deg.to_radians()).tan();
-
-        (self.gl.Disable)(GL_DEPTH_TEST);
-        (self.gl.DepthMask)(GL_FALSE);
-        (self.gl.Disable)(GL_CULL_FACE);
-        (self.gl.Enable)(GL_BLEND);
-        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-        (self.gl.UseProgram)(self.sky_prog.program);
-        (self.gl.Uniform3f)(self.sky_prog.u_cam_forward, fwd.x, fwd.y, fwd.z);
-        (self.gl.Uniform3f)(self.sky_prog.u_cam_right, right.x, right.y, right.z);
-        (self.gl.Uniform3f)(self.sky_prog.u_cam_up, up.x, up.y, up.z);
-        (self.gl.Uniform2f)(self.sky_prog.u_proj_scale, tan_half * aspect, tan_half);
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_sun_dir,
-            env.sun_dir.x,
-            env.sun_dir.y,
-            env.sun_dir.z,
-        );
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_sun_color,
-            env.sun_color[0],
-            env.sun_color[1],
-            env.sun_color[2],
-        );
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_moon_dir,
-            env.moon_dir.x,
-            env.moon_dir.y,
-            env.moon_dir.z,
-        );
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_sky_top,
-            env.sky_top[0],
-            env.sky_top[1],
-            env.sky_top[2],
-        );
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_sky_mid,
-            env.sky_mid[0],
-            env.sky_mid[1],
-            env.sky_mid[2],
-        );
-        (self.gl.Uniform3f)(
-            self.sky_prog.u_sky_horizon,
-            env.sky_horizon[0],
-            env.sky_horizon[1],
-            env.sky_horizon[2],
-        );
-        (self.gl.Uniform1f)(self.sky_prog.u_night_factor, env.night_factor);
-
-        (self.gl.BindVertexArray)(self.empty_vao);
-        (self.gl.DrawArrays)(GL_TRIANGLES, 0, 3);
-        (self.gl.DepthMask)(GL_TRUE);
-        (self.gl.Enable)(GL_DEPTH_TEST);
-    }
-
-    unsafe fn draw_mojave_skyline(
-        &self,
-        camera: &Camera,
-        aspect: f32,
-        hour: f32,
-        env: &MojaveEnvironment,
-        stats: &mut FrameStats,
-    ) {
-        let bearing = compute_lucky38_bearing_deg(camera.pos.x, camera.pos.y);
-        let hour_norm = hour.rem_euclid(24.0);
-        let (mut index_count, cached_hour, cached_bearing) = self.skyline_cache.get();
-        let needs_rebuild = index_count == 0
-            || (hour_norm - cached_hour).abs() > 0.03
-            || (bearing - cached_bearing).abs() > 0.5;
-        if needs_rebuild {
-            let (verts, indices) = build_mojave_skyline_mesh(env, bearing);
-            index_count = indices.len() as GLsizei;
-            self.skyline_cache.set((index_count, hour_norm, bearing));
-            (self.gl.BindVertexArray)(self.skyline_vao);
-            (self.gl.BindBuffer)(GL_ARRAY_BUFFER, self.skyline_vbo);
-            (self.gl.BufferData)(
-                GL_ARRAY_BUFFER,
-                (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
-                verts.as_ptr() as *const c_void,
-                GL_STATIC_DRAW,
-            );
-            (self.gl.BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, self.skyline_ebo);
-            (self.gl.BufferData)(
-                GL_ELEMENT_ARRAY_BUFFER,
-                (indices.len() * size_of::<u32>()) as GLsizeiptr,
-                indices.as_ptr() as *const c_void,
-                GL_STATIC_DRAW,
-            );
-            (self.gl.BindVertexArray)(0);
-        }
-        if index_count <= 0 {
-            return;
-        }
-
-        let sky_view = Mat4::look_at(Vec3::ZERO, camera.forward(), Vec3::Z);
-        let sky_proj = Mat4::perspective(camera.fov_y_deg.to_radians(), aspect, 50.0, 25000.0);
-        let sky_vp = sky_proj.mul(&sky_view);
-
-        (self.gl.Disable)(GL_DEPTH_TEST);
-        (self.gl.DepthMask)(GL_FALSE);
-        (self.gl.Disable)(GL_CULL_FACE);
-        (self.gl.Enable)(GL_BLEND);
-        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-        (self.gl.UseProgram)(self.world_opaque.program);
-        (self.gl.UniformMatrix4fv)(self.world_opaque.u_view_proj, 1, GL_FALSE, sky_vp.c.as_ptr());
-        (self.gl.UniformMatrix4fv)(
-            self.world_opaque.u_model,
-            1,
-            GL_FALSE,
-            Mat4::IDENTITY.c.as_ptr(),
-        );
-        (self.gl.Uniform3f)(self.world_opaque.u_cam_pos, 0.0, 0.0, 0.0);
-        (self.gl.Uniform2f)(self.world_opaque.u_fog_range, 1.0e9, 2.0e9);
-        (self.gl.Uniform1f)(self.world_opaque.u_unlit, 1.0);
-        (self.gl.Uniform1i)(self.world_opaque.u_tex, 0);
-        (self.gl.ActiveTexture)(GL_TEXTURE0);
-        (self.gl.BindTexture)(GL_TEXTURE_2D, self.white_tex);
-
-        (self.gl.BindVertexArray)(self.skyline_vao);
-        (self.gl.DrawElements)(
-            GL_TRIANGLES,
-            index_count,
-            GL_UNSIGNED_INT,
-            std::ptr::null(),
-        );
-        (self.gl.BindVertexArray)(0);
-
-        (self.gl.Disable)(GL_BLEND);
-        (self.gl.DepthMask)(GL_TRUE);
-        (self.gl.Enable)(GL_DEPTH_TEST);
-        stats.draw_calls += 1;
-        stats.triangles += (index_count as usize) / 3;
-    }
-
-    /// 2-pass distant World LOD rendering using the untouched opaque world shader (`shader.rs`).
-    /// Uses `[near=2000, far=450000]` for full 24-bit depth precision across the Mojave, then clears
-    /// `GL_DEPTH_BUFFER_BIT` so the active `3×3` near world draws cleanly on top with zero z-fighting.
-    unsafe fn draw_world_lod(
-        &self,
-        camera: &Camera,
-        aspect: f32,
-        env: &MojaveEnvironment,
-        fog_color: [f32; 3],
-        stats: &mut FrameStats,
-    ) {
-        if self.lod_tiles.is_empty() {
-            return;
-        }
-        let lod_view = camera.view_matrix();
-        let lod_proj = Mat4::perspective(
-            camera.fov_y_deg.to_radians(),
-            aspect,
-            2_000.0,
-            450_000.0,
-        );
-        let lod_vp = lod_proj.mul(&lod_view);
-        let lod_frustum = Frustum::from_view_proj(&lod_vp);
-        let zero_rel = [0.0f32; MAX_POINT_LIGHTS * 4];
-        let zero_col = [0.0f32; MAX_POINT_LIGHTS * 4];
-
-        // Blend LOD horizon fog softly toward `env.sky_horizon` so far ridges dissolve into sky.
-        let lod_fog = [
-            fog_color[0] * 0.65 + env.sky_horizon[0] * 0.35,
-            fog_color[1] * 0.65 + env.sky_horizon[1] * 0.35,
-            fog_color[2] * 0.65 + env.sky_horizon[2] * 0.35,
-        ];
-
-        (self.gl.DepthMask)(GL_TRUE);
-        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
-        (self.gl.Enable)(GL_DEPTH_TEST);
-        (self.gl.DepthFunc)(GL_LESS);
-        (self.gl.Disable)(GL_BLEND);
-        (self.gl.Disable)(GL_CULL_FACE);
-
-        self.bind_world_uniforms(
-            &self.world_opaque,
-            &lod_vp,
-            camera.pos,
-            env.light_dir,
-            env.sun_color,
-            env.ambient_color,
-            env.sky_mid,
-            env.ground_color,
-            lod_fog,
-            14_000.0,
-            260_000.0,
-            0,
-            &zero_rel,
-            &zero_col,
-        );
-        (self.gl.Uniform1f)(self.world_opaque.u_unlit, 0.0);
-        (self.gl.ActiveTexture)(GL_TEXTURE0);
-
-        let mut drawn = 0usize;
-        for key in &self.lod_order {
-            if drawn >= LOD_MAX_ACTIVE_TILES {
-                break;
-            }
-            let Some(tile) = self.lod_tiles.get(key) else {
-                continue;
-            };
-            if tile.index_count <= 0 || !lod_frustum.intersects_aabb(&tile.aabb) {
-                continue;
-            }
-            let tex_id = tile
-                .tex_key
-                .as_ref()
-                .and_then(|k| self.lod_textures.get(k))
-                .map(|t| t.id)
-                .unwrap_or(self.missing_tex);
-            let _ = tile.is_terrain;
-            (self.gl.UniformMatrix4fv)(
-                self.world_opaque.u_model,
-                1,
-                GL_FALSE,
-                tile.model.c.as_ptr(),
-            );
-            (self.gl.BindTexture)(GL_TEXTURE_2D, tex_id);
-            (self.gl.BindVertexArray)(tile.vao);
-            (self.gl.DrawElements)(
-                GL_TRIANGLES,
-                tile.index_count,
-                GL_UNSIGNED_INT,
-                std::ptr::null(),
-            );
-            drawn += 1;
-            stats.draw_calls += 1;
-            stats.triangles += tile.triangle_count;
-        }
-        (self.gl.BindVertexArray)(0);
-
-        // Clear depth buffer before rendering the near [6..28000] active 3×3 world pass.
-        (self.gl.DepthMask)(GL_TRUE);
-        (self.gl.Clear)(GL_DEPTH_BUFFER_BIT);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_water(
-        &self,
-        water: &GpuWater,
-        vp: &Mat4,
-        cam_pos: Vec3,
-        time_sec: f32,
-        sun_dir: Vec3,
-        sun_color: [f32; 3],
-        sky_color: [f32; 3],
-        fog_color: [f32; 3],
-        stats: &mut FrameStats,
-    ) {
-        (self.gl.Enable)(GL_BLEND);
-        (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        (self.gl.DepthMask)(GL_FALSE);
-        (self.gl.Disable)(GL_CULL_FACE);
-
-        (self.gl.UseProgram)(self.water_prog.program);
-        (self.gl.UniformMatrix4fv)(self.water_prog.u_view_proj, 1, GL_FALSE, vp.c.as_ptr());
-        (self.gl.Uniform3f)(self.water_prog.u_cam_pos, cam_pos.x, cam_pos.y, cam_pos.z);
-        (self.gl.Uniform1f)(self.water_prog.u_time, time_sec);
-        (self.gl.Uniform3f)(self.water_prog.u_sun_dir, sun_dir.x, sun_dir.y, sun_dir.z);
-        (self.gl.Uniform3f)(
-            self.water_prog.u_sun_color,
-            sun_color[0],
-            sun_color[1],
-            sun_color[2],
-        );
-        (self.gl.Uniform3f)(
-            self.water_prog.u_sky_color,
-            sky_color[0],
-            sky_color[1],
-            sky_color[2],
-        );
-        (self.gl.Uniform3f)(
-            self.water_prog.u_fog_color,
-            fog_color[0],
-            fog_color[1],
-            fog_color[2],
-        );
-        (self.gl.Uniform2f)(
-            self.water_prog.u_fog_range,
-            self.lighting.fog_near,
-            self.lighting.fog_far,
-        );
-
-        (self.gl.BindVertexArray)(water.vao);
-        (self.gl.DrawArrays)(GL_TRIANGLES, 0, water.vertex_count);
-        stats.draw_calls += 1;
-        stats.triangles += (water.vertex_count as usize) / 3;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn bind_world_uniforms(
-        &self,
-        prog: &WorldProgram,
-        vp: &Mat4,
-        cam_pos: Vec3,
-        sun_dir: Vec3,
-        sun_color: [f32; 3],
-        ambient_color: [f32; 3],
-        sky_color: [f32; 3],
-        ground_color: [f32; 3],
-        fog_color: [f32; 3],
-        fog_near: f32,
-        fog_far: f32,
-        active_lights: usize,
-        light_rel_rad: &[f32; MAX_POINT_LIGHTS * 4],
-        light_col_int: &[f32; MAX_POINT_LIGHTS * 4],
-    ) {
-        (self.gl.UseProgram)(prog.program);
-        (self.gl.UniformMatrix4fv)(prog.u_view_proj, 1, GL_FALSE, vp.c.as_ptr());
-        (self.gl.UniformMatrix4fv)(prog.u_model, 1, GL_FALSE, Mat4::IDENTITY.c.as_ptr());
-        (self.gl.Uniform3f)(prog.u_cam_pos, cam_pos.x, cam_pos.y, cam_pos.z);
-        (self.gl.Uniform1i)(prog.u_tex, 0);
-        (self.gl.Uniform3f)(prog.u_sun_dir, sun_dir.x, sun_dir.y, sun_dir.z);
-        (self.gl.Uniform3f)(prog.u_sun_color, sun_color[0], sun_color[1], sun_color[2]);
-        (self.gl.Uniform3f)(
-            prog.u_ambient_color,
-            ambient_color[0],
-            ambient_color[1],
-            ambient_color[2],
-        );
-        (self.gl.Uniform3f)(prog.u_sky_color, sky_color[0], sky_color[1], sky_color[2]);
-        (self.gl.Uniform3f)(
-            prog.u_ground_color,
-            ground_color[0],
-            ground_color[1],
-            ground_color[2],
-        );
-        (self.gl.Uniform3f)(prog.u_fog_color, fog_color[0], fog_color[1], fog_color[2]);
-        (self.gl.Uniform2f)(prog.u_fog_range, fog_near, fog_far);
-        (self.gl.Uniform1i)(prog.u_num_lights, active_lights as GLint);
-        if active_lights > 0 {
-            (self.gl.Uniform4fv)(
-                prog.u_light_rel_rad,
-                MAX_POINT_LIGHTS as GLsizei,
-                light_rel_rad.as_ptr(),
-            );
-            (self.gl.Uniform4fv)(
-                prog.u_light_col_int,
-                MAX_POINT_LIGHTS as GLsizei,
-                light_col_int.as_ptr(),
-            );
-        }
-    }
-
-    unsafe fn draw_batch(&self, prog: &WorldProgram, b: &GpuBatch, stats: &mut FrameStats) {
-        if b.double_sided {
-            (self.gl.Disable)(GL_CULL_FACE);
-        } else {
-            (self.gl.Enable)(GL_CULL_FACE);
-        }
-        (self.gl.Uniform1f)(prog.u_unlit, if b.unlit { 1.0 } else { 0.0 });
-        (self.gl.BindTexture)(GL_TEXTURE_2D, b.texture);
-        (self.gl.BindVertexArray)(b.vao);
-        (self.gl.DrawElements)(
-            GL_TRIANGLES,
-            b.index_count,
-            GL_UNSIGNED_INT,
-            std::ptr::null(),
-        );
-        stats.draw_calls += 1;
-        stats.triangles += (b.index_count as usize) / 3;
-    }
-
-    /// Render the scene (including viewmodel & HUD if provided) into an offscreen FBO of exact
+    /// Render the scene (including viewmodel & HUD if provided) into an offscreen target of exact
     /// `(width, height)` and write a binary P6 PPM file.
     pub fn render_to_ppm<P: AsRef<Path>>(
         &mut self,
@@ -4190,12 +3808,344 @@ impl Renderer {
         params: &RenderParams<'_>,
         out_path: P,
     ) -> Result<FrameStats, String> {
-        let target = OffscreenTarget::create(&self.gl, width, height, GL_LINEAR)?;
-        let stats = self.render_into_fbo(target.fbo, camera, target.width, target.height, params);
-        let res = target.save_ppm(&self.gl, out_path);
-        target.destroy(&self.gl);
+        let w = width.max(1);
+        let h = height.max(1);
+        let rt = self.gpu.create_render_target(&RenderTargetDesc {
+            width: w as u32,
+            height: h as u32,
+            with_depth: true,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "scene_ppm_rt",
+        })?;
+        let stats = self.render_into_target(Some(rt), camera, w, h, params);
+        let res = self.gpu.save_target_ppm(rt, w as u32, h as u32, out_path);
+        self.gpu.destroy_render_target(rt);
+        self.gpu.commit();
         res?;
         Ok(stats)
+    }
+}
+
+#[inline]
+fn vec3_pad(v: Vec3) -> [f32; 4] {
+    [v.x, v.y, v.z, 0.0]
+}
+
+#[inline]
+fn rgb_pad(c: [f32; 3]) -> [f32; 4] {
+    [c[0], c[1], c[2], 0.0]
+}
+
+fn record_backdrop(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    tex: TextureId,
+    uniforms: &BackdropUniforms,
+) {
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, uniforms);
+    pass.set_bindings(&Bindings {
+        textures: &[tex],
+        ..Default::default()
+    });
+    pass.draw(0, 3, 1);
+}
+
+fn record_batch(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    b: &GpuBatch,
+    model: [f32; 16],
+    alpha_ref: f32,
+    stats: &mut FrameStats,
+) {
+    if b.index_count == 0 {
+        return;
+    }
+    let draw_u = WorldDrawUniforms {
+        model,
+        params: [alpha_ref, if b.unlit { 1.0 } else { 0.0 }, 0.0, 0.0],
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(1, &draw_u);
+    pass.set_bindings(&Bindings {
+        vertex_buffers: &[b.vbo],
+        index_buffer: Some((b.ebo, IndexType::U32, 0)),
+        textures: &[b.texture],
+        ..Default::default()
+    });
+    pass.draw_indexed(0, b.index_count, 1);
+    stats.draw_calls += 1;
+    stats.triangles += (b.index_count as usize) / 3;
+}
+
+fn record_sky(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    camera: &Camera,
+    aspect: f32,
+    env: &MojaveEnvironment,
+) {
+    let tan_half = (0.5 * camera.fov_y_deg.to_radians()).tan();
+    let u = SkyUniforms {
+        cam_forward: vec3_pad(camera.forward()),
+        cam_right: vec3_pad(camera.right()),
+        cam_up: vec3_pad(camera.up()),
+        proj_night: [tan_half * aspect, tan_half, env.night_factor, 0.0],
+        sun_dir: vec3_pad(env.sun_dir),
+        sun_color: rgb_pad(env.sun_color),
+        moon_dir: vec3_pad(env.moon_dir),
+        sky_top: rgb_pad(env.sky_top),
+        sky_mid: rgb_pad(env.sky_mid),
+        sky_horizon: rgb_pad(env.sky_horizon),
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, &u);
+    pass.set_bindings(&Bindings::default());
+    pass.draw(0, 3, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mojave_skyline(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    vbo: BufferId,
+    ebo: BufferId,
+    index_count: u32,
+    white_tex: TextureId,
+    camera: &Camera,
+    aspect: f32,
+    stats: &mut FrameStats,
+) {
+    let sky_view = Mat4::look_at(Vec3::ZERO, camera.forward(), Vec3::Z);
+    let sky_proj = Mat4::perspective(camera.fov_y_deg.to_radians(), aspect, 50.0, 25000.0);
+    let sky_vp = sky_proj.mul(&sky_view);
+    let frame_u = WorldFrameUniforms {
+        view_proj: sky_vp.c,
+        cam_pos: [0.0; 4],
+        sun_dir: [0.0, 0.0, 1.0, 0.0],
+        sun_color: [0.0; 4],
+        ambient_color: [0.0; 4],
+        sky_color: [0.0; 4],
+        ground_color: [0.0; 4],
+        fog_color: [0.0; 4],
+        fog_params: [1.0e9, 2.0e9, 0.0, 0.0],
+        light_rel_rad: [[0.0; 4]; MAX_POINT_LIGHTS],
+        light_col_int: [[0.0; 4]; MAX_POINT_LIGHTS],
+    };
+    let draw_u = WorldDrawUniforms {
+        model: Mat4::IDENTITY.c,
+        params: [0.0, 1.0, 0.0, 0.0],
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, &frame_u);
+    pass.set_uniform(1, &draw_u);
+    pass.set_bindings(&Bindings {
+        vertex_buffers: &[vbo],
+        index_buffer: Some((ebo, IndexType::U32, 0)),
+        textures: &[white_tex],
+        ..Default::default()
+    });
+    pass.draw_indexed(0, index_count, 1);
+    stats.draw_calls += 1;
+    stats.triangles += (index_count as usize) / 3;
+}
+
+/// 2-pass distant World LOD rendering using the opaque world pipeline.
+/// Uses `[near=2000, far=450000]` for full 24-bit depth precision across the Mojave, then clears
+/// depth so the active `3×3` near world draws cleanly on top with zero z-fighting.
+#[allow(clippy::too_many_arguments)]
+fn record_world_lod(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    camera: &Camera,
+    aspect: f32,
+    env: &MojaveEnvironment,
+    fog_color: [f32; 3],
+    lod_tiles: &HashMap<LodTileKey, GpuLodTile>,
+    lod_order: &[LodTileKey],
+    lod_textures: &HashMap<String, GpuLodTexture>,
+    missing_tex: TextureId,
+    stats: &mut FrameStats,
+) {
+    let lod_view = camera.view_matrix();
+    let lod_proj = Mat4::perspective(camera.fov_y_deg.to_radians(), aspect, 2_000.0, 450_000.0);
+    let lod_vp = lod_proj.mul(&lod_view);
+    let lod_frustum = Frustum::from_view_proj(&lod_vp);
+    let lod_fog = [
+        fog_color[0] * 0.65 + env.sky_horizon[0] * 0.35,
+        fog_color[1] * 0.65 + env.sky_horizon[1] * 0.35,
+        fog_color[2] * 0.65 + env.sky_horizon[2] * 0.35,
+    ];
+    let frame_u = WorldFrameUniforms {
+        view_proj: lod_vp.c,
+        cam_pos: vec3_pad(camera.pos),
+        sun_dir: vec3_pad(env.light_dir),
+        sun_color: rgb_pad(env.sun_color),
+        ambient_color: rgb_pad(env.ambient_color),
+        sky_color: rgb_pad(env.sky_mid),
+        ground_color: rgb_pad(env.ground_color),
+        fog_color: rgb_pad(lod_fog),
+        fog_params: [14_000.0, 260_000.0, 0.0, 0.0],
+        light_rel_rad: [[0.0; 4]; MAX_POINT_LIGHTS],
+        light_col_int: [[0.0; 4]; MAX_POINT_LIGHTS],
+    };
+
+    pass.clear_depth(1.0);
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, &frame_u);
+
+    let mut drawn = 0usize;
+    for key in lod_order {
+        if drawn >= LOD_MAX_ACTIVE_TILES {
+            break;
+        }
+        let Some(tile) = lod_tiles.get(key) else {
+            continue;
+        };
+        if tile.index_count == 0 || !lod_frustum.intersects_aabb(&tile.aabb) {
+            continue;
+        }
+        let tex_id = tile
+            .tex_key
+            .as_ref()
+            .and_then(|k| lod_textures.get(k))
+            .map(|t| t.id)
+            .unwrap_or(missing_tex);
+        let _ = tile.is_terrain;
+        let draw_u = WorldDrawUniforms {
+            model: tile.model.c,
+            params: [0.0; 4],
+        };
+        pass.set_uniform(1, &draw_u);
+        pass.set_bindings(&Bindings {
+            vertex_buffers: &[tile.vbo],
+            index_buffer: Some((tile.ebo, IndexType::U32, 0)),
+            textures: &[tex_id],
+            ..Default::default()
+        });
+        pass.draw_indexed(0, tile.index_count, 1);
+        drawn += 1;
+        stats.draw_calls += 1;
+        stats.triangles += tile.triangle_count;
+    }
+
+    // Clear depth buffer before rendering the near [6..28000] active 3×3 world pass.
+    pass.clear_depth(1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_water(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    water: &GpuWater,
+    vp: &Mat4,
+    cam_pos: Vec3,
+    time_sec: f32,
+    sun_dir: Vec3,
+    sun_color: [f32; 3],
+    sky_color: [f32; 3],
+    fog_color: [f32; 3],
+    fog_range: (f32, f32),
+    stats: &mut FrameStats,
+) {
+    let u = WaterUniforms {
+        view_proj: vp.c,
+        cam_pos_time: [cam_pos.x, cam_pos.y, cam_pos.z, time_sec],
+        sun_dir: vec3_pad(sun_dir),
+        sun_color: rgb_pad(sun_color),
+        sky_color: rgb_pad(sky_color),
+        fog_color: rgb_pad(fog_color),
+        fog_range: [fog_range.0, fog_range.1, 0.0, 0.0],
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, &u);
+    pass.set_bindings(&Bindings {
+        vertex_buffers: &[water.vbo],
+        ..Default::default()
+    });
+    pass.draw(0, water.vertex_count, 1);
+    stats.draw_calls += 1;
+    stats.triangles += (water.vertex_count as usize) / 3;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_viewmodel(
+    pass: &mut Pass<'_>,
+    alpha_test_pipes: [PipelineId; 2],
+    vm: &GpuViewmodel,
+    camera: &Camera,
+    aspect: f32,
+    anim: ViewmodelAnim,
+    base_frame: &WorldFrameUniforms,
+    stats: &mut FrameStats,
+) {
+    pass.clear_depth(1.0);
+
+    // Tight near-plane viewmodel projection so weapon never clips into near plane or walls
+    let vm_proj = Mat4::perspective(54.0_f32.to_radians(), aspect, 0.5, 250.0);
+    let vm_vp = vm_proj.mul(&camera.view_matrix());
+
+    let fwd = camera.forward();
+    let right = camera.right();
+    let up = camera.up();
+
+    // Hip vs ADS offset in camera space (right, forward, up)
+    let aim = anim.aim_blend.clamp(0.0, 1.0);
+    let bob_x = (anim.bob_phase).cos() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+    let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+    let recoil = anim.recoil.clamp(0.0, 1.0);
+    let reload = anim.reload_dip.clamp(0.0, 1.0);
+
+    let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x;
+    let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8;
+    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 + recoil * 0.6;
+
+    let anchor = camera
+        .pos
+        .add(right.scale(off_right))
+        .add(fwd.scale(off_fwd))
+        .add(up.scale(off_up));
+
+    // Camera basis matrix: columns are (right, fwd, up) so weapon +X=right, +Y=forward, +Z=up
+    let cam_basis = Mat3::from_rows([
+        right.x, fwd.x, up.x, //
+        right.y, fwd.y, up.y, //
+        right.z, fwd.z, up.z,
+    ]);
+    // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload tilt
+    let yaw_in = (7.5_f32 * (1.0 - aim)).to_radians();
+    let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0).to_radians();
+    let roll_tilt = (reload * 18.0).to_radians();
+    let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
+        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
+        .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, roll_tilt));
+
+    let rot = cam_basis.mul_mat3(&local_anim_rot).mul_mat3(&vm.align_rot);
+    let center_offset = rot.mul_vec3(vm.local_center).scale(vm.norm_scale);
+    let model = Mat4::from_transform(&Transform {
+        translation: anchor.sub(center_offset),
+        rotation: rot,
+        scale: vm.norm_scale,
+    });
+
+    let mut vm_frame = *base_frame;
+    vm_frame.view_proj = vm_vp.c;
+    pass.set_uniform(0, &vm_frame);
+
+    for b in &vm.batches {
+        let alpha_ref = match b.alpha_mode {
+            AlphaMode::AlphaTest(t) if t > 0 => t as f32 / 255.0,
+            _ => 0.0,
+        };
+        record_batch(
+            pass,
+            alpha_test_pipes[b.double_sided as usize],
+            b,
+            model.c,
+            alpha_ref,
+            stats,
+        );
     }
 }
 
@@ -4205,39 +4155,23 @@ impl Drop for Renderer {
         self.clear_scene();
         self.destroy_scale_target();
         if let Some(vm) = self.viewmodel.take() {
-            unsafe {
-                for b in &vm.batches {
-                    delete_gpu_batch(&self.gl, b);
-                }
+            for b in &vm.batches {
+                delete_gpu_batch(&mut self.gpu, b);
             }
         }
-        unsafe {
-            for (_, tex) in self.textures.drain() {
-                if tex.kind != TexStorageKind::Missing && tex.id != self.missing_tex {
-                    (self.gl.DeleteTextures)(1, &tex.id);
-                }
+        for (_, tex) in self.textures.drain() {
+            if tex.kind != TexStorageKind::Missing && tex.id != self.missing_tex {
+                self.gpu.destroy_texture(tex.id);
             }
         }
-        self.hud.destroy(&self.gl);
-        unsafe {
-            if self.video_tex != 0 {
-                (self.gl.DeleteTextures)(1, &self.video_tex);
-            }
-            (self.gl.DeleteTextures)(1, &self.white_tex);
-            (self.gl.DeleteTextures)(1, &self.missing_tex);
-            (self.gl.DeleteBuffers)(1, &self.vfx_vbo);
-            (self.gl.DeleteVertexArrays)(1, &self.vfx_vao);
-            (self.gl.DeleteBuffers)(1, &self.skyline_vbo);
-            (self.gl.DeleteBuffers)(1, &self.skyline_ebo);
-            (self.gl.DeleteVertexArrays)(1, &self.skyline_vao);
-            (self.gl.DeleteVertexArrays)(1, &self.empty_vao);
-            (self.gl.DeleteProgram)(self.world_opaque.program);
-            (self.gl.DeleteProgram)(self.world_alpha.program);
-            (self.gl.DeleteProgram)(self.sky_prog.program);
-            (self.gl.DeleteProgram)(self.water_prog.program);
-            (self.gl.DeleteProgram)(self.blit_prog.program);
-            (self.gl.DeleteProgram)(self.backdrop_prog.program);
-        }
+        self.hud.destroy(&mut self.gpu);
+        self.gpu.destroy_texture(self.video_tex);
+        self.gpu.destroy_texture(self.white_tex);
+        self.gpu.destroy_texture(self.missing_tex);
+        self.gpu.destroy_buffer(self.vfx_vbo);
+        self.gpu.destroy_buffer(self.skyline_vbo);
+        self.gpu.destroy_buffer(self.skyline_ebo);
+        self.pipelines.destroy(&mut self.gpu);
     }
 }
 
@@ -4247,34 +4181,31 @@ fn decode_texture_payload(
     tex_pack: Option<&TexturePack>,
     max_tex: u32,
     compact_tex: bool,
+    supports_etc2: bool,
 ) -> Option<DecodedTexPayload> {
     // 1. Prefer pre-baked mip-chained ETC2 archive (`textures.obtex`) when available.
     if let Some(pack) = tex_pack {
         if let Ok(enc) = pack.read(path) {
-            #[cfg(not(target_os = "macos"))]
-            {
+            if supports_etc2 {
                 return Some(DecodedTexPayload::Etc2Compressed(enc));
             }
-            #[cfg(target_os = "macos")]
-            {
-                let etc2_bytes = enc.data.len();
-                let mut mips = Vec::with_capacity(enc.mip_count as usize);
-                let mut vram_bytes = 0usize;
-                for level in 0..enc.mip_count {
-                    if let Some((mw, mh, slice)) = enc.mip_slice(level) {
-                        let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
-                        vram_bytes += rgba.len();
-                        mips.push((mw, mh, rgba));
-                    }
+            let etc2_bytes = enc.data.len();
+            let mut mips = Vec::with_capacity(enc.mip_count as usize);
+            let mut vram_bytes = 0usize;
+            for level in 0..enc.mip_count {
+                if let Some((mw, mh, slice)) = enc.mip_slice(level) {
+                    let rgba = decode_etc2_rgba(slice, mw, mh, enc.format);
+                    vram_bytes += rgba.len();
+                    mips.push((mw, mh, rgba));
                 }
-                if !mips.is_empty() {
-                    return Some(DecodedTexPayload::Etc2DecodedMips {
-                        format: enc.format,
-                        etc2_bytes,
-                        vram_bytes,
-                        mips,
-                    });
-                }
+            }
+            if !mips.is_empty() {
+                return Some(DecodedTexPayload::Etc2DecodedMips {
+                    format: enc.format,
+                    etc2_bytes,
+                    vram_bytes,
+                    mips,
+                });
             }
         }
     }
@@ -4357,13 +4288,36 @@ fn actor_idle_model_matrix(actor: &GpuActorGroup, time_sec: f32) -> Mat4 {
     })
 }
 
-unsafe fn delete_gpu_batch(gl: &Gl, b: &GpuBatch) {
-    (gl.DeleteBuffers)(1, &b.ebo);
-    (gl.DeleteBuffers)(1, &b.vbo);
-    (gl.DeleteVertexArrays)(1, &b.vao);
+const _: () = assert!(size_of::<Vertex>() == 36);
+
+#[inline]
+fn vertex_slice_bytes(verts: &[Vertex]) -> &[u8] {
+    // SAFETY: `openbryo_world::Vertex` is `#[repr(C)]` containing `[f32; 3]`, `[f32; 3]`,
+    // `[f32; 2]`, and `[u8; 4]` (12 + 12 + 8 + 4 = 36 bytes, zero padding).
+    unsafe { std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(verts)) }
 }
 
-fn upload_water_plane(gl: &Gl, wp: WaterPlane) -> GpuWater {
+const fn trilinear_sampler(clamp_edge: bool) -> SamplerDesc {
+    let wrap = if clamp_edge {
+        Wrap::ClampToEdge
+    } else {
+        Wrap::Repeat
+    };
+    SamplerDesc {
+        min_filter: Filter::Linear,
+        mag_filter: Filter::Linear,
+        mip_filter: Some(Filter::Linear),
+        wrap_u: wrap,
+        wrap_v: wrap,
+    }
+}
+
+fn delete_gpu_batch(gpu: &mut GfxDevice, b: &GpuBatch) {
+    gpu.destroy_buffer(b.ebo);
+    gpu.destroy_buffer(b.vbo);
+}
+
+fn upload_water_plane(gpu: &mut GfxDevice, wp: WaterPlane) -> Option<GpuWater> {
     let z = wp.height;
     let verts: [[f32; 3]; 6] = [
         [wp.min_x, wp.min_y, z],
@@ -4373,106 +4327,74 @@ fn upload_water_plane(gl: &Gl, wp: WaterPlane) -> GpuWater {
         [wp.max_x, wp.max_y, z],
         [wp.min_x, wp.max_y, z],
     ];
-    let mut vao = 0;
-    let mut vbo = 0;
-    unsafe {
-        (gl.GenVertexArrays)(1, &mut vao);
-        (gl.BindVertexArray)(vao);
-        (gl.GenBuffers)(1, &mut vbo);
-        (gl.BindBuffer)(GL_ARRAY_BUFFER, vbo);
-        (gl.BufferData)(
-            GL_ARRAY_BUFFER,
-            (verts.len() * size_of::<[f32; 3]>()) as GLsizeiptr,
-            verts.as_ptr() as *const c_void,
-            GL_STATIC_DRAW,
-        );
-        (gl.EnableVertexAttribArray)(0);
-        (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, 12, std::ptr::null());
-        (gl.BindVertexArray)(0);
-    }
-    GpuWater {
-        vao,
+    let vbo = gpu
+        .create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&verts)),
+            label: "water_vbo",
+        })
+        .ok()?;
+    Some(GpuWater {
         vbo,
         vertex_count: 6,
-    }
+    })
 }
 
-fn upload_solid_rgba(gl: &Gl, rgba: [u8; 4]) -> GLuint {
-    let mut id = 0;
-    unsafe {
-        (gl.GenTextures)(1, &mut id);
-        (gl.BindTexture)(GL_TEXTURE_2D, id);
-        (gl.TexImage2D)(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8 as GLint,
-            1,
-            1,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            rgba.as_ptr() as *const c_void,
-        );
-        (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    }
-    id
+fn upload_solid_rgba(gpu: &mut GfxDevice, rgba: [u8; 4]) -> Result<TextureId, String> {
+    gpu.create_texture(&TextureDesc {
+        width: 1,
+        height: 1,
+        format: TextureFormat::Rgba8,
+        sampler: SamplerDesc::linear_clamp(),
+        mips: &[TextureMip {
+            width: 1,
+            height: 1,
+            data: &rgba,
+        }],
+        generate_mipmaps: false,
+        label: "solid_rgba",
+    })
 }
 
-fn upload_mesh(gl: &Gl, verts: &[Vertex], indices: &[u32]) -> (GLuint, GLuint, GLuint) {
-    upload_mesh_usage(gl, verts, indices, GL_STATIC_DRAW)
+fn upload_mesh(gpu: &mut GfxDevice, verts: &[Vertex], indices: &[u32]) -> (BufferId, BufferId) {
+    upload_mesh_usage(gpu, verts, indices, BufferUsage::Immutable)
 }
 
 fn upload_mesh_usage(
-    gl: &Gl,
+    gpu: &mut GfxDevice,
     verts: &[Vertex],
     indices: &[u32],
-    vbo_usage: GLenum,
-) -> (GLuint, GLuint, GLuint) {
-    let mut vao = 0;
-    let mut vbo = 0;
-    let mut ebo = 0;
-    let stride = size_of::<Vertex>() as GLsizei;
-
-    unsafe {
-        (gl.GenVertexArrays)(1, &mut vao);
-        (gl.BindVertexArray)(vao);
-
-        (gl.GenBuffers)(1, &mut vbo);
-        (gl.BindBuffer)(GL_ARRAY_BUFFER, vbo);
-        (gl.BufferData)(
-            GL_ARRAY_BUFFER,
-            (verts.len() * size_of::<Vertex>()) as GLsizeiptr,
-            verts.as_ptr() as *const c_void,
-            vbo_usage,
-        );
-
-        (gl.GenBuffers)(1, &mut ebo);
-        (gl.BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, ebo);
-        (gl.BufferData)(
-            GL_ELEMENT_ARRAY_BUFFER,
-            (indices.len() * size_of::<u32>()) as GLsizeiptr,
-            indices.as_ptr() as *const c_void,
-            GL_STATIC_DRAW,
-        );
-
-        // layout(location=0) pos: [f32; 3] @ offset 0
-        (gl.EnableVertexAttribArray)(0);
-        (gl.VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, stride, std::ptr::null());
-        // layout(location=1) normal: [f32; 3] @ offset 12
-        (gl.EnableVertexAttribArray)(1);
-        (gl.VertexAttribPointer)(1, 3, GL_FLOAT, GL_FALSE, stride, 12 as *const c_void);
-        // layout(location=2) uv: [f32; 2] @ offset 24
-        (gl.EnableVertexAttribArray)(2);
-        (gl.VertexAttribPointer)(2, 2, GL_FLOAT, GL_FALSE, stride, 24 as *const c_void);
-        // layout(location=3) color: [u8; 4] normalized @ offset 32
-        (gl.EnableVertexAttribArray)(3);
-        (gl.VertexAttribPointer)(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, 32 as *const c_void);
-
-        (gl.BindVertexArray)(0);
-    }
-
-    (vao, vbo, ebo)
+    vbo_usage: BufferUsage,
+) -> (BufferId, BufferId) {
+    let vbo = gpu
+        .create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: vbo_usage,
+            size: 0,
+            data: if verts.is_empty() {
+                None
+            } else {
+                Some(vertex_slice_bytes(verts))
+            },
+            label: "mesh_vbo",
+        })
+        .unwrap_or(BufferId::INVALID);
+    let ebo = gpu
+        .create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: if indices.is_empty() {
+                None
+            } else {
+                Some(slice_as_bytes(indices))
+            },
+            label: "mesh_ebo",
+        })
+        .unwrap_or(BufferId::INVALID);
+    (vbo, ebo)
 }
 
 #[cfg(test)]
