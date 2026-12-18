@@ -298,6 +298,9 @@ impl VatsSession {
     }
 
     pub fn remaining_ap(&self, rpg: &RpgState) -> f32 {
+        if rpg.god_mode {
+            return rpg.max_ap;
+        }
         (rpg.ap - self.committed_ap()).max(0.0)
     }
 
@@ -467,7 +470,7 @@ impl VatsSession {
         }
 
         // Spend AP and ammo (auto-reload from reserve if clip empty during V.A.T.S. burst)
-        rpg.ap = (rpg.ap - shot.ap_cost).max(0.0);
+        rpg.spend_ap(shot.ap_cost);
         if !self.is_melee && !rpg.consume_equipped_shot(esm) {
             let loaded = rpg.reload_equipped(esm);
             if loaded == 0 || !rpg.consume_equipped_shot(esm) {

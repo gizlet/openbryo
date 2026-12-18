@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
-use openbryo_formats::esm::EsmIndex;
+use openbryo_formats::esm::{discover_plugins_txt, EsmIndex};
 use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::math::Aabb;
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
@@ -95,6 +95,8 @@ pub struct PackConfig {
     pub include_bsa: bool,
     /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
     pub intro_video: Option<PathBuf>,
+    /// Optional ordered `.esp` plugin overlay files applied on top of `FalloutNV.esm` before baking.
+    pub plugins: Vec<PathBuf>,
 }
 
 impl PackConfig {
@@ -110,6 +112,7 @@ impl PackConfig {
             mode: PackMode::Hybrid,
             include_bsa: false,
             intro_video: None,
+            plugins: Vec::new(),
         }
     }
 }
@@ -166,9 +169,45 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let cells_dir = pack_dir.join("cells");
     fs::create_dir_all(&cells_dir)?;
 
-    // 1. Index ESM + eagerly parse full DialogueDatabase and write `index.obidx`.
+    // 1. Index ESM + apply auto-discovered `plugins.txt` and explicit `--plugin` `.esp` overlays
+    //    BEFORE serializing `index.obidx` and baking `.obcell` scenes so standalone handheld builds
+    //    bake translations/mods with ZERO runtime `.esp` files needed!
     let t_idx = Instant::now();
-    let esm = EsmIndex::open(&esm_path)?;
+    let mut esm = EsmIndex::open(&esm_path)?;
+    let mut ordered_plugins = discover_plugins_txt(&cfg.input);
+    let mut seen_plugins: HashSet<String> = ordered_plugins
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()))
+        .collect();
+    for p in &cfg.plugins {
+        let resolved = if p.is_file() {
+            p.clone()
+        } else {
+            let rel = cfg.input.join(p);
+            if rel.is_file() { rel } else { p.clone() }
+        };
+        let key = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if key.is_empty() || seen_plugins.insert(key) {
+            ordered_plugins.push(resolved);
+        }
+    }
+    for plugin_path in &ordered_plugins {
+        let rep = esm.apply_plugin(plugin_path)?;
+        println!(
+            "Applied plugin [0x{:02X}]: {} ({} records, {} DIAL, {} INFO, {} cells, {} deleted)",
+            rep.plugin_slot,
+            rep.plugin_name,
+            rep.records_applied,
+            rep.dialogue_topics_applied,
+            rep.dialogue_infos_applied,
+            rep.cells_updated,
+            rep.records_deleted
+        );
+    }
     let _ = esm.dialogue(); // populate full DIAL/INFO database before writing
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
@@ -1213,4 +1252,234 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::PackedDataset;
+
+    fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn rec(sig: &[u8; 4], form_id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&form_id.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn grup(label: &[u8; 4], gtype: u32, children: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GRUP");
+        out.extend_from_slice(&((24 + children.len()) as u32).to_le_bytes());
+        out.extend_from_slice(label);
+        out.extend_from_slice(&gtype.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(children);
+        out
+    }
+
+    #[test]
+    fn pack_standalone_v9_bakes_gb18030_chinese_esp_plugin_overrides() {
+        let to_gbk = |s: &str| -> Vec<u8> {
+            let mut v = encoding_rs::GB18030.encode(s).0.into_owned();
+            v.push(0);
+            v
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "openbryo_pack_esp_zh_test_{}",
+            std::process::id()
+        ));
+        let in_dir = root.join("raw");
+        let out_dir = root.join("packed");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&in_dir).unwrap();
+
+        // Synthetic FalloutNV.esm with 1 interior cell, Doc Mitchell, 9mm Pistol, VCG01, DIAL/INFO, MESG
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        esm.extend_from_slice(&grup(
+            b"NPC_",
+            0,
+            &rec(
+                b"NPC_",
+                0x0010_4C0C,
+                &[sub(b"EDID", b"DocMitchell\0"), sub(b"FULL", b"Doc Mitchell\0")].concat(),
+            ),
+        ));
+        esm.extend_from_slice(&grup(
+            b"WEAP",
+            0,
+            &rec(
+                b"WEAP",
+                0x000E_3778,
+                &[sub(b"EDID", b"WeapNV9mmPistol\0"), sub(b"FULL", b"9mm Pistol\0")].concat(),
+            ),
+        ));
+        esm.extend_from_slice(&grup(
+            b"QUST",
+            0,
+            &rec(
+                b"QUST",
+                0x0010_4C1C,
+                &[
+                    sub(b"EDID", b"VCG01\0"),
+                    sub(b"FULL", b"Ain't That a Kick in the Head\0"),
+                    sub(b"QOBJ", &10i32.to_le_bytes()),
+                    sub(b"NNAM", b"Talk to Doc Mitchell.\0"),
+                ]
+                .concat(),
+            ),
+        ));
+        let mut ctda_doc = vec![0u8; 24];
+        ctda_doc[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        ctda_doc[8..10].copy_from_slice(&72u16.to_le_bytes()); // GetIsID
+        ctda_doc[12..16].copy_from_slice(&0x0010_4C0Cu32.to_le_bytes());
+        let dial_rec = rec(
+            b"DIAL",
+            0x0010_5000,
+            &[sub(b"EDID", b"GREETING\0"), sub(b"FULL", b"Greeting\0"), sub(b"DATA", &[0, 2])].concat(),
+        );
+        let info_rec = rec(
+            b"INFO",
+            0x0010_5001,
+            &[
+                sub(b"QSTI", &0x0010_4C1Cu32.to_le_bytes()),
+                sub(b"NAM1", b"Easy now, you're awake.\0"),
+                sub(b"CTDA", &ctda_doc),
+            ]
+            .concat(),
+        );
+        esm.extend_from_slice(&grup(
+            b"DIAL",
+            0,
+            &[dial_rec, grup(&0x0010_5000u32.to_le_bytes(), 7, &info_rec)].concat(),
+        ));
+        esm.extend_from_slice(&grup(
+            b"MESG",
+            0,
+            &rec(
+                b"MESG",
+                0x0010_6000,
+                &[
+                    sub(b"EDID", b"VCG01PipBoyMsg\0"),
+                    sub(b"FULL", b"Pip-Boy 3000\0"),
+                    sub(b"DESC", b"Added Pip-Boy 3000.\0"),
+                    sub(b"DNAM", &1u32.to_le_bytes()),
+                ]
+                .concat(),
+            ),
+        ));
+        let cell_rec = rec(
+            b"CELL",
+            0x0010_4C00,
+            &[
+                sub(b"EDID", b"GSDocMitchellHouse\0"),
+                sub(b"FULL", b"Doc Mitchell's House\0"),
+                sub(b"DATA", &[0x01u8]),
+            ]
+            .concat(),
+        );
+        let cell_children = grup(&0x0010_4C00u32.to_le_bytes(), 6, &grup(&0x0010_4C00u32.to_le_bytes(), 8, &[]));
+        esm.extend_from_slice(&grup(b"CELL", 0, &[cell_rec, cell_children].concat()));
+        fs::write(in_dir.join("FalloutNV.esm"), &esm).unwrap();
+
+        // Synthetic GB18030 Chinese `.esp` translation patch
+        let mut esp = Vec::new();
+        esp.extend_from_slice(&rec(b"TES4", 0, &sub(b"MAST", b"FalloutNV.esm\0")));
+        esp.extend_from_slice(&grup(
+            b"NPC_",
+            0,
+            &rec(b"NPC_", 0x0010_4C0C, &sub(b"FULL", &to_gbk("米切尔医生"))),
+        ));
+        esp.extend_from_slice(&grup(
+            b"WEAP",
+            0,
+            &rec(b"WEAP", 0x000E_3778, &sub(b"FULL", &to_gbk("9毫米手枪"))),
+        ));
+        esp.extend_from_slice(&grup(
+            b"QUST",
+            0,
+            &rec(
+                b"QUST",
+                0x0010_4C1C,
+                &[
+                    sub(b"FULL", &to_gbk("当头一棒")),
+                    sub(b"QOBJ", &10i32.to_le_bytes()),
+                    sub(b"NNAM", &to_gbk("与米切尔医生交谈。")),
+                ]
+                .concat(),
+            ),
+        ));
+        let dial_zh = rec(b"DIAL", 0x0010_5000, &sub(b"FULL", &to_gbk("问候")));
+        let info_zh = rec(b"INFO", 0x0010_5001, &sub(b"NAM1", &to_gbk("放轻松，你终于醒了。")));
+        esp.extend_from_slice(&grup(
+            b"DIAL",
+            0,
+            &[dial_zh, grup(&0x0010_5000u32.to_le_bytes(), 7, &info_zh)].concat(),
+        ));
+        esp.extend_from_slice(&grup(
+            b"MESG",
+            0,
+            &rec(
+                b"MESG",
+                0x0010_6000,
+                &[
+                    sub(b"FULL", &to_gbk("哔哔小子 3000")),
+                    sub(b"DESC", &to_gbk("已获得哔哔小子 3000。")),
+                ]
+                .concat(),
+            ),
+        ));
+        esp.extend_from_slice(&grup(
+            b"CELL",
+            0,
+            &rec(b"CELL", 0x0010_4C00, &sub(b"FULL", &to_gbk("米切尔医生的家"))),
+        ));
+        let esp_path = root.join("FNV_ZH_Synthetic.esp");
+        fs::write(&esp_path, &esp).unwrap();
+
+        let mut cfg = PackConfig::with_defaults(in_dir.clone(), out_dir.clone());
+        cfg.mode = PackMode::Standalone;
+        cfg.cells = vec!["GSDocMitchellHouse".to_string()];
+        cfg.plugins = vec![esp_path];
+
+        let report = run_pack(&cfg).unwrap();
+        assert_eq!(report.manifest.version, 9);
+        assert!(!out_dir.join("FalloutNV.esm").exists());
+        assert!(!out_dir.join("FNV_ZH_Synthetic.esp").exists());
+
+        // Verify .obcell on disk starts with OBC9 zlib header
+        let cell_key = &report.manifest.cells[0].key;
+        let cell_bytes = fs::read(out_dir.join(format!(".openbryo/cells/{cell_key}.obcell"))).unwrap();
+        assert_eq!(&cell_bytes[0..4], b"OBC9");
+
+        // Reopen Standalone PackedData v9 and confirm ALL Chinese .esp overrides survived!
+        let ds = PackedDataset::try_open(&out_dir).unwrap().unwrap();
+        let packed_esm = ds.load_esm_index().unwrap();
+        assert_eq!(packed_esm.npcs[&0x0010_4C0C].full_name, "米切尔医生");
+        assert_eq!(packed_esm.weapons[&0x000E_3778].full_name, "9毫米手枪");
+        assert_eq!(packed_esm.quests[&0x0010_4C1C].full_name, "当头一棒");
+        assert_eq!(packed_esm.dialogue().infos[0].responses[0], "放轻松，你终于醒了。");
+        assert_eq!(packed_esm.messages[&0x0010_6000].title, "哔哔小子 3000");
+
+        let packed_scene = ds
+            .try_load_scene("WastelandNV", &CellTarget::Name("GSDocMitchellHouse".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(packed_scene.display_name, "米切尔医生的家");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

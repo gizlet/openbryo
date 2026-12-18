@@ -42,6 +42,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_bytes(&b.sig);
         w.write_str(&b.edid);
         w.write_str(&b.full_name);
+        w.write_str(&b.desc);
         w.write_opt_str(b.model.as_deref());
         write_alt_textures(&mut w, &b.alt_textures);
         w.write_opt_u32(b.open_sound_id);
@@ -591,6 +592,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let sig = r.read_array::<4>()?;
         let edid = r.read_str()?;
         let full_name = r.read_str()?;
+        let desc = r.read_str()?;
         let model = r.read_opt_str()?;
         let alt_textures = read_alt_textures(&mut r)?;
         let open_sound_id = r.read_opt_u32()?;
@@ -604,6 +606,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 sig,
                 edid,
                 full_name,
+                desc,
                 model,
                 alt_textures,
                 open_sound_id,
@@ -1856,6 +1859,7 @@ mod tests {
                 sig: *b"STAT",
                 edid: "TestHouse".into(),
                 full_name: "Test House".into(),
+                desc: "A quiet clinic in Goodsprings.".into(),
                 model: Some("meshes\\test\\house.nif".into()),
                 alt_textures: vec![AltTexture {
                     node_name: "Wall".into(),

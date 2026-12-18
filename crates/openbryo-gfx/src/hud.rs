@@ -34,6 +34,9 @@ const COL_TERM_DIM: [u8; 4] = [44, 142, 72, 224];
 const COL_TERM_DARK: [u8; 4] = [8, 26, 12, 255];
 const COL_SHADOW: [u8; 4] = [8, 6, 3, 235];
 const COL_DARK_TEXT: [u8; 4] = [18, 12, 6, 255];
+const COL_CYAN: [u8; 4] = [72, 214, 240, 245];
+const COL_CYAN_BRIGHT: [u8; 4] = [152, 242, 255, 255];
+const COL_CYAN_DIM: [u8; 4] = [44, 138, 162, 224];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrosshairTarget {
@@ -366,6 +369,8 @@ pub enum PauseAction {
     Wait,
     MainMenu,
     Quit,
+    /// Optional `--cheats` developer/trainer overlay (only present when `--cheats` is passed).
+    Cheats,
 }
 
 impl PauseAction {
@@ -381,6 +386,21 @@ impl PauseAction {
         Self::Wait,
         Self::MainMenu,
         Self::Quit,
+    ];
+
+    pub const ALL_WITH_CHEATS: [Self; 12] = [
+        Self::Resume,
+        Self::SaveGame,
+        Self::LoadGame,
+        Self::QuickSave,
+        Self::Settings,
+        Self::Controls,
+        Self::ToggleFreeFly,
+        Self::LevelUp,
+        Self::Wait,
+        Self::MainMenu,
+        Self::Quit,
+        Self::Cheats,
     ];
 }
 
@@ -532,17 +552,33 @@ pub struct DeathUiState {
 pub struct PauseMenuState {
     pub selected: usize,
     pub show_controls: bool,
+    pub cheats_enabled: bool,
     pub status: String,
 }
 
 impl PauseMenuState {
+    pub fn with_cheats(cheats_enabled: bool) -> Self {
+        Self {
+            cheats_enabled,
+            ..Self::default()
+        }
+    }
+
+    pub fn actions(&self) -> &'static [PauseAction] {
+        if self.cheats_enabled {
+            &PauseAction::ALL_WITH_CHEATS
+        } else {
+            &PauseAction::ALL
+        }
+    }
+
     pub fn move_selection(&mut self, delta: i32) {
-        let n = PauseAction::ALL.len() as i32;
+        let n = self.actions().len() as i32;
         self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
     }
 
     pub fn current_action(&self) -> PauseAction {
-        PauseAction::ALL
+        self.actions()
             .get(self.selected)
             .copied()
             .unwrap_or(PauseAction::Resume)
@@ -556,8 +592,27 @@ pub struct PauseUiState {
     pub show_controls: bool,
     pub walk_mode: bool,
     pub pending_level_up: bool,
+    pub cheats_enabled: bool,
     pub quest_title: String,
     pub quest_objective: String,
+    pub status_line: String,
+}
+
+/// Optional `--cheats` Fallout amber/cyan Developer & Trainer overlay.
+#[derive(Clone, Debug)]
+pub struct CheatsUiState {
+    pub selected: usize,
+    pub god_mode: bool,
+    pub has_pipboy: bool,
+    pub teleport_idx: usize,
+    pub teleport_count: usize,
+    pub teleport_label: String,
+    pub quest_idx: usize,
+    pub quest_count: usize,
+    pub quest_label: String,
+    pub game_hour: f32,
+    pub caps: u32,
+    pub level: u32,
     pub status_line: String,
 }
 
@@ -626,6 +681,7 @@ pub enum UiOverlay {
     Craft(CraftUiState),
     SleepWait(SleepWaitUiState),
     Pause(PauseUiState),
+    Cheats(CheatsUiState),
     SaveLoad(SaveLoadUiState),
     Settings(SettingsUiState),
     Death(DeathUiState),
@@ -1007,6 +1063,7 @@ impl HudRenderer {
                         UiOverlay::PipBoy(_)
                             | UiOverlay::Barter(_)
                             | UiOverlay::Pause(_)
+                            | UiOverlay::Cheats(_)
                             | UiOverlay::CharGen(_)
                             | UiOverlay::LevelUp(_)
                             | UiOverlay::Dialogue(_)
@@ -1033,6 +1090,7 @@ impl HudRenderer {
 
                 // 2. Active Objective & Compact Hint Strip (top-right, stacks cleanly under telemetry on narrow screens)
                 let mut right_stack_bottom = 8.0 * s;
+                let mut right_obj_left = w;
                 if !modal_open {
                     if let Some(obj) = state.objective_banner.as_deref() {
                         if !obj.is_empty() {
@@ -1054,6 +1112,7 @@ impl HudRenderer {
                             cv.rect(bx, by, (3.0 * s).max(2.0), bh, COL_AMBER_BRIGHT);
                             cv.text_shadow(bx + pad_x + 2.0 * s, by + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
                             right_stack_bottom = by + bh;
+                            right_obj_left = bx;
                         }
                     }
                 }
@@ -1118,13 +1177,22 @@ impl HudRenderer {
                     let pad_x = 8.0 * s;
                     let pad_y = 4.0 * s;
                     let th = cv.text_h(s);
+                    // Avoid colliding with the top-right objective strip at narrow 640x480 widths
+                    if ny < right_stack_bottom && (right_obj_left - 18.0 * s) < 220.0 * s {
+                        ny = right_stack_bottom + 5.0 * s;
+                    }
                     for note in state.corner_notifications.iter().take(3) {
                         if note.is_empty() {
                             continue;
                         }
-                        let txt = cv.truncate(note, s, max_nw - pad_x * 2.0 - 4.0 * s);
+                        let row_max_w = if ny < right_stack_bottom {
+                            (right_obj_left - 18.0 * s).max(120.0 * s).min(max_nw)
+                        } else {
+                            max_nw
+                        };
+                        let txt = cv.truncate(note, s, row_max_w - pad_x * 2.0 - 4.0 * s);
                         let tw = cv.measure(&txt, s);
-                        let bw = (tw + pad_x * 2.0 + 4.0 * s).min(max_nw);
+                        let bw = (tw + pad_x * 2.0 + 4.0 * s).min(row_max_w);
                         let bh = th + pad_y * 2.0;
                         let bx = 10.0 * s;
                         cv.panel(bx, ny, bw, bh, 1.2 * s, COL_BG, COL_AMBER);
@@ -1152,6 +1220,7 @@ impl HudRenderer {
                                 | UiOverlay::MessageBox(_)
                                 | UiOverlay::SaveLoad(_)
                                 | UiOverlay::Settings(_)
+                                | UiOverlay::Cheats(_)
                                 | UiOverlay::Death(_)
                         )
                     {
@@ -1196,6 +1265,7 @@ impl HudRenderer {
                     UiOverlay::Craft(craft) => draw_craft_overlay(&mut cv, w, h, s, lang, craft),
                     UiOverlay::SleepWait(sw) => draw_sleep_wait_overlay(&mut cv, w, h, s, lang, sw),
                     UiOverlay::Pause(pause) => draw_pause_overlay(&mut cv, w, h, s, lang, pause),
+                    UiOverlay::Cheats(cheats) => draw_cheats_overlay(&mut cv, w, h, s, lang, cheats),
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
                     UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
@@ -4407,9 +4477,9 @@ fn draw_pause_overlay(
     let line_h = cv.line_h(s);
 
     let (pw, ph) = if pause.show_controls {
-        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(410.0 * s))
+        ((w - 20.0 * s).min(616.0 * s), (h - 16.0 * s).min(432.0 * s))
     } else {
-        ((w - 32.0 * s).min(380.0 * s), (h - 20.0 * s).min(400.0 * s))
+        ((w - 32.0 * s).min(388.0 * s), (h - 16.0 * s).min(426.0 * s))
     };
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
@@ -4444,19 +4514,25 @@ fn draw_pause_overlay(
     } else {
         lang.pick("LEVEL UP / SKILLS", "角色技能与升级")
     };
-    let items: [&str; 11] = [
-        lang.pick("RESUME", "继续游戏"),
-        lang.pick("SAVE GAME", "保存游戏"),
-        lang.pick("LOAD GAME", "读取存档"),
-        lang.pick("QUICK SAVE", "快速存档"),
-        lang.pick("SETTINGS", "系统设置"),
-        controls_label,
-        debug_label,
-        level_label,
-        lang.pick("WAIT", "原地等待"),
-        lang.pick("MAIN MENU", "返回主菜单"),
-        lang.pick("QUIT GAME", "退出游戏"),
+    let mut items: Vec<(&str, PauseAction)> = vec![
+        (lang.pick("RESUME", "继续游戏"), PauseAction::Resume),
+        (lang.pick("SAVE GAME", "保存游戏"), PauseAction::SaveGame),
+        (lang.pick("LOAD GAME", "读取存档"), PauseAction::LoadGame),
+        (lang.pick("QUICK SAVE", "快速存档"), PauseAction::QuickSave),
+        (lang.pick("SETTINGS", "系统设置"), PauseAction::Settings),
+        (controls_label, PauseAction::Controls),
+        (debug_label, PauseAction::ToggleFreeFly),
+        (level_label, PauseAction::LevelUp),
+        (lang.pick("WAIT", "原地等待"), PauseAction::Wait),
+        (lang.pick("MAIN MENU", "返回主菜单"), PauseAction::MainMenu),
+        (lang.pick("QUIT GAME", "退出游戏"), PauseAction::Quit),
     ];
+    if pause.cheats_enabled {
+        items.push((
+            lang.pick("CHEATS / TRAINER [F1]", "金手指 (Cheats) [F1]"),
+            PauseAction::Cheats,
+        ));
+    }
 
     let left_x = px + pad;
     let left_w = if pause.show_controls { (194.0 * s).min(pw * 0.34) } else { pw - pad * 2.0 };
@@ -4466,23 +4542,26 @@ fn draw_pause_overlay(
         y += line_h + 2.0 * s;
     }
 
-    let row_h = (th + 5.5 * s).round();
-    for (i, label) in items.iter().enumerate() {
+    let row_h = (th + if pause.cheats_enabled { 4.2 } else { 5.5 } * s).round();
+    for (i, (label, action)) in items.iter().enumerate() {
         let ry = y + (i as f32) * row_h;
         let is_sel = i == pause.selected;
         let prefix = if is_sel { "> " } else { "  " };
         let line = cv.truncate(&format!("{prefix}{label}"), s, left_w - 4.0 * s);
         if is_sel {
-            let bg = if i == 7 && pause.pending_level_up { COL_GREEN } else { COL_AMBER };
+            let bg = match action {
+                PauseAction::LevelUp if pause.pending_level_up => COL_GREEN,
+                PauseAction::Cheats => COL_CYAN,
+                _ => COL_AMBER,
+            };
             cv.rect(left_x - 2.0 * s, ry - 1.0 * s, left_w + 2.0 * s, row_h - 1.5 * s, bg);
             cv.text(left_x, ry + 1.5 * s, s, &line, COL_DARK_TEXT);
         } else {
-            let col = if i == 10 {
-                COL_RED_BRIGHT
-            } else if i == 7 && pause.pending_level_up {
-                COL_GREEN_TEXT
-            } else {
-                COL_AMBER_BRIGHT
+            let col = match action {
+                PauseAction::Quit => COL_RED_BRIGHT,
+                PauseAction::LevelUp if pause.pending_level_up => COL_GREEN_TEXT,
+                PauseAction::Cheats => COL_CYAN_BRIGHT,
+                _ => COL_AMBER_BRIGHT,
             };
             cv.text_shadow(left_x, ry + 1.5 * s, s, &line, col, COL_SHADOW);
         }
@@ -4523,6 +4602,215 @@ fn draw_pause_overlay(
         "[上下] 移动  [A/Enter] 确认  [B/Start/Esc] 继续游戏",
     );
     cv.text_shadow(px + pad, footer_y, s, &cv.truncate(foot, s, pw - pad * 2.0), COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_cheats_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    ch: &CheatsUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let pw = (w - 20.0 * s).min(608.0 * s);
+    let ph = (h - 16.0 * s).min(448.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_CYAN);
+    // Amber inner accent strip along top edge for authentic Fallout + Debug blend
+    cv.rect(px + 3.0 * s, py + 3.0 * s, pw - 6.0 * s, (2.0 * s).max(1.0), COL_AMBER);
+
+    let pad = 12.0 * s;
+    let hdr_y = py + 9.0 * s;
+    let title = lang.pick(
+        "CHEATS / TRAINER [--cheats]",
+        "金手指 / 调试器 (CHEATS)",
+    );
+    cv.text_shadow(px + pad, hdr_y, s, title, COL_CYAN_BRIGHT, COL_SHADOW);
+
+    let hh = (ch.game_hour.floor() as u32) % 24;
+    let mm = ((ch.game_hour.fract() * 60.0).round() as u32) % 60;
+    let meta = match lang {
+        UiLang::En => format!("LV {}  CAPS {}  {:02}:{:02}", ch.level, ch.caps, hh, mm),
+        UiLang::Zh => format!("等级 {}  瓶盖 {}  {:02}:{:02}", ch.level, ch.caps, hh, mm),
+    };
+    let meta_w = cv.measure(&meta, s);
+    cv.text_shadow(
+        (px + pw - pad - meta_w).floor(),
+        hdr_y,
+        s,
+        &meta,
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+
+    let content_top = py + th + 18.0 * s;
+    let footer_y = py + ph - th - 8.0 * s;
+    let status_y = footer_y - th - 10.0 * s;
+    cv.rect(px + 8.0 * s, content_top - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_CYAN);
+    cv.rect(px + 8.0 * s, status_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_CYAN_DIM);
+    cv.rect(px + 8.0 * s, footer_y - 5.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    let tgm_badge = if ch.god_mode {
+        lang.pick("[ON]", "[开]")
+    } else {
+        lang.pick("[OFF]", "[关]")
+    };
+    let clinic_badge = if ch.has_pipboy {
+        lang.pick("[DONE]", "[已领取]")
+    } else {
+        lang.pick("[RUN]", "[执行]")
+    };
+    let time_badge = format!("[{:02}:{:02} +4h]", hh, mm);
+    let tp_badge = format!(
+        "< {}/{} {} >",
+        ch.teleport_idx + 1,
+        ch.teleport_count.max(1),
+        ch.teleport_label
+    );
+    let q_badge = format!(
+        "< {}/{} {} >",
+        ch.quest_idx + 1,
+        ch.quest_count.max(1),
+        ch.quest_label
+    );
+
+    let rows: [(&str, String, bool); 10] = [
+        (
+            lang.pick("God Mode (TGM: Inf HP / AP / Ammo)", "无敌模式 (God Mode · TGM)"),
+            tgm_badge.to_string(),
+            ch.god_mode,
+        ),
+        (
+            lang.pick("Skip Clinic + Grant Starter Kit (Pip-Boy & 9mm)", "跳过诊所并领取全套新手装备 (Pip-Boy + 9mm)"),
+            clinic_badge.to_string(),
+            ch.has_pipboy,
+        ),
+        (
+            lang.pick("Open CharGen Anytime (S.P.E.C.I.A.L. / Skills / Traits)", "随时打开捏人界面 (S.P.E.C.I.A.L. / 技能 / 特质)"),
+            lang.pick("[OPEN]", "[打开]").to_string(),
+            false,
+        ),
+        (
+            lang.pick("Full Weapon Test Kit (9mm/Varmint/10mm/Dyn + 200 Ammo)", "全武器测试包 (9mm/捕兽步枪/10mm/炸药/补给)"),
+            lang.pick("[GIVE]", "[发放]").to_string(),
+            false,
+        ),
+        (
+            lang.pick("Add +500 Bottle Caps", "增加 500 瓶盖 (+500 Caps)"),
+            "+500".to_string(),
+            false,
+        ),
+        (
+            lang.pick("Add +500 XP (Instant Level-Up Ready)", "增加 500 经验 (+500 XP 立即升级)"),
+            "+500 XP".to_string(),
+            false,
+        ),
+        (
+            lang.pick("Full Heal (Restore HP & AP to 100%)", "满血满 AP (Full Heal)"),
+            "100%".to_string(),
+            false,
+        ),
+        (
+            lang.pick("Advance Time +4 Hours (Test NPC PACK Schedule)", "时间推进 +4 小时 (测试昼夜 PACK 日程)"),
+            time_badge,
+            false,
+        ),
+        (
+            lang.pick("Teleport Cell [L/R]", "任意场景传送 [左右切换]"),
+            tp_badge,
+            true,
+        ),
+        (
+            lang.pick("Quest Quick-Advance [L/R]", "任务快捷推进 [左右切换]"),
+            q_badge,
+            true,
+        ),
+    ];
+
+    let inner_w = pw - pad * 2.0;
+    let avail_h = (status_y - content_top - 10.0 * s).max(160.0 * s);
+    let row_h = (avail_h / (rows.len() as f32)).min((th + 8.0 * s).round()).max(th + 3.0 * s);
+    let y0 = content_top + 2.0 * s;
+
+    for (i, (label, badge, highlight)) in rows.iter().enumerate() {
+        let ry = y0 + (i as f32) * row_h;
+        let is_sel = i == ch.selected;
+        let badge_max = if i >= 8 { inner_w * 0.54 } else { inner_w * 0.28 };
+        let badge_txt = cv.truncate(badge, s, badge_max);
+        let badge_w = cv.measure(&badge_txt, s);
+        let label_max = (inner_w - badge_w - 16.0 * s).max(100.0 * s);
+        let prefix = if is_sel { "> " } else { "  " };
+        let left_txt = cv.truncate(&format!("{prefix}{label}"), s, label_max);
+        let text_y = ry + ((row_h - th) * 0.5).max(0.5 * s);
+
+        if is_sel {
+            let bg = if i == 0 && ch.god_mode {
+                COL_GREEN
+            } else if i >= 8 {
+                COL_CYAN
+            } else {
+                COL_AMBER
+            };
+            cv.rect(px + pad - 3.0 * s, ry + 0.5 * s, inner_w + 6.0 * s, row_h - 1.5 * s, bg);
+            cv.text(px + pad, text_y, s, &left_txt, COL_DARK_TEXT);
+            cv.text((px + pw - pad - badge_w).floor(), text_y, s, &badge_txt, COL_DARK_TEXT);
+        } else {
+            if i % 2 == 1 {
+                cv.rect(px + pad - 2.0 * s, ry + 0.5 * s, inner_w + 4.0 * s, row_h - 1.5 * s, [24, 20, 14, 96]);
+            }
+            let l_col = if i == 0 && ch.god_mode {
+                COL_GREEN_TEXT
+            } else if i >= 8 {
+                COL_CYAN_BRIGHT
+            } else {
+                COL_AMBER_BRIGHT
+            };
+            let b_col = if i == 0 && ch.god_mode {
+                COL_GREEN
+            } else if *highlight {
+                COL_CYAN_BRIGHT
+            } else {
+                COL_AMBER
+            };
+            cv.text_shadow(px + pad, text_y, s, &left_txt, l_col, COL_SHADOW);
+            cv.text_shadow((px + pw - pad - badge_w).floor(), text_y, s, &badge_txt, b_col, COL_SHADOW);
+        }
+    }
+
+    let status_default = lang.pick(
+        "Active --cheats session. Normal gameplay has zero cheat shortcuts.",
+        "当前已开启 --cheats 调试模式；普通启动模式下所有金手指默认完全隐藏。",
+    );
+    let status_txt = if ch.status_line.is_empty() {
+        status_default
+    } else {
+        ch.status_line.as_str()
+    };
+    let status_col = if ch.status_line.is_empty() { COL_CYAN_DIM } else { COL_GREEN_TEXT };
+    cv.text_shadow(
+        px + pad,
+        status_y,
+        s,
+        &cv.truncate(status_txt, s, inner_w),
+        status_col,
+        COL_SHADOW,
+    );
+
+    let foot = lang.pick(
+        "[UP/DN] Select  [L/R] Cycle Teleport/Quest  [A/Enter] Apply  [F1/B/Esc] Close",
+        "[上下] 选择  [左右] 切换传送/任务  [A/Enter] 执行  [F1/B/Esc] 关闭",
+    );
+    cv.text_shadow(
+        px + pad,
+        footer_y,
+        s,
+        &cv.truncate(foot, s, inner_w),
+        COL_AMBER_DIM,
+        COL_SHADOW,
+    );
 }
 
 fn draw_controls_guide_table(
@@ -5538,6 +5826,11 @@ mod tests {
         assert_eq!(pm.current_action(), PauseAction::Controls);
         pm.show_controls = !pm.show_controls;
         assert!(pm.show_controls);
+
+        // When --cheats is enabled, PauseAction::Cheats appears at the bottom.
+        let mut pm_ch = PauseMenuState::with_cheats(true);
+        pm_ch.move_selection(-1);
+        assert_eq!(pm_ch.current_action(), PauseAction::Cheats);
     }
 
     #[test]

@@ -14,3 +14,4 @@ openbryo-formats.workspace = true
 openbryo-world.workspace = true
 openbryo-pack.workspace = true
 openbryo-gfx.workspace = true
+encoding_rs.workspace = true

@@ -158,6 +158,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut mode = PackMode::Hybrid;
     let mut include_bsa = false;
     let mut intro_video: Option<PathBuf> = None;
+    let mut plugins: Vec<PathBuf> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -221,6 +222,11 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 let v = args.get(i).ok_or("--intro-video requires a video file path")?;
                 intro_video = Some(PathBuf::from(v));
             }
+            "--plugin" => {
+                i += 1;
+                let v = args.get(i).ok_or("--plugin requires a .esp/.esm plugin path")?;
+                plugins.push(PathBuf::from(v));
+            }
             other => return Err(format!("unknown pack argument: {other}")),
         }
         i += 1;
@@ -239,6 +245,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         mode,
         include_bsa,
         intro_video,
+        plugins,
     })
 }
 
@@ -296,6 +303,7 @@ fn print_pack_usage() {
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\
            --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
            --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\
-           --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid"
+           --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
+           --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"
     );
 }

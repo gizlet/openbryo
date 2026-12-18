@@ -107,6 +107,7 @@ pub const SCANCODE_TAB: usize = 43;
 pub const SCANCODE_SPACE: usize = 44;
 pub const SCANCODE_LEFTBRACKET: usize = 47;
 pub const SCANCODE_RIGHTBRACKET: usize = 48;
+pub const SCANCODE_F1: usize = 58;
 pub const SCANCODE_F2: usize = 59;
 pub const SCANCODE_F5: usize = 62;
 pub const SCANCODE_F9: usize = 66;

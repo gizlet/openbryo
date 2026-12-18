@@ -15,7 +15,10 @@ use openbryo_formats::math::Vec3;
 use crate::actors::ActorInstance;
 use crate::navmesh::NavMeshGraph;
 use crate::physics::SpatialCollider;
-use crate::rpg::{ActorAiState, ActorRuntime, RpgState, GUIDED_STAGE_LEAVE_CLINIC};
+use crate::rpg::{
+    ActorAiState, ActorRuntime, RpgState, DOC_CLINIC_STAGE_COMPLETE,
+    DOC_CLINIC_STAGE_TO_FRONT_DOOR, DOC_CLINIC_STAGE_TO_TESTER,
+};
 use crate::scene::{Scene, SceneMarker};
 
 /// Real `FalloutNV.esm` clinic escort marker FormIDs inside `GSDocMitchellHouse`.
@@ -84,10 +87,21 @@ pub struct AmbientBarkEvent {
     pub voice_hint: Option<String>,
 }
 
+/// Escort dialogue cue emitted by Doc Mitchell when leading the Courier through the clinic
+/// or pausing to call out when the player lags behind.
+#[derive(Clone, Debug)]
+pub struct EscortCueEvent {
+    pub actor_idx: usize,
+    pub speaker_name: String,
+    pub text_en: &'static str,
+    pub text_zh: &'static str,
+}
+
 /// Output events emitted from a single `RadiantAiState::step` call.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
+    pub escort_cues: Vec<EscortCueEvent>,
 }
 
 /// Diagnostic snapshot for one actor's Radiant AI state (used by debug overlays & E2E tests).
@@ -192,6 +206,9 @@ pub struct RadiantAiState {
     is_doc_clinic_scene: bool,
     doc_actor_idx: Option<usize>,
     doc_clinic_phase: DocClinicPhase,
+    doc_arrived_phase: Option<DocClinicPhase>,
+    doc_announced_phase: Option<DocClinicPhase>,
+    doc_wait_cue_cooldown: f32,
     doc_wait_for_player: bool,
     global_bark_cooldown: f32,
     actors: Vec<RadiantActorState>,
@@ -247,6 +264,9 @@ impl RadiantAiState {
             is_doc_clinic_scene,
             doc_actor_idx,
             doc_clinic_phase: DocClinicPhase::Bedside,
+            doc_arrived_phase: None,
+            doc_announced_phase: None,
+            doc_wait_cue_cooldown: 0.0,
             doc_wait_for_player: true,
             global_bark_cooldown: 0.0,
             actors,
@@ -265,7 +285,12 @@ impl RadiantAiState {
         self.doc_actor_idx
     }
 
-    /// Control whether Doc Mitchell pauses during clinic escort if the player lags >350u behind.
+    /// True once Doc Mitchell has walked to and arrived at the marker for `phase`.
+    pub fn is_doc_arrived_at(&self, phase: DocClinicPhase) -> bool {
+        self.doc_clinic_phase == phase && self.doc_arrived_phase == Some(phase)
+    }
+
+    /// Control whether Doc Mitchell pauses during clinic escort if the player lags >260u behind.
     pub fn set_doc_wait_for_player(&mut self, wait: bool) {
         self.doc_wait_for_player = wait;
     }
@@ -287,6 +312,8 @@ impl RadiantAiState {
             return;
         }
         self.doc_clinic_phase = phase;
+        self.doc_arrived_phase = None;
+        self.doc_wait_cue_cooldown = 0.0;
         if let Some(doc_idx) = self.doc_actor_idx {
             if let Some(st) = self.actors.get_mut(doc_idx) {
                 st.clear_path();
@@ -310,32 +337,24 @@ impl RadiantAiState {
     }
 
     /// Synchronize Doc Mitchell's clinic escort phase automatically with `RpgState` progression.
-    pub fn sync_doc_clinic_with_rpg(&mut self, rpg: &RpgState, scene: &Scene) {
+    /// Monotonically advances (`Bedside -> ToVigorTester -> ToFrontDoor -> Sandbox`) so authentic
+    /// progression drives Doc immediately after Bedside greeting close, CharGen confirm, and
+    /// Front Door Pip-Boy handoff while preserving explicit phase overrides in tests.
+    pub fn sync_doc_clinic_with_rpg(&mut self, rpg: &RpgState, _scene: &Scene) {
         if !self.is_doc_clinic_scene {
             return;
         }
-        let doc_talked = self
-            .doc_actor_idx
-            .and_then(|i| scene.actors.get(i))
-            .map(|a| rpg.talked_to_npcs.contains(&a.base_id))
-            .unwrap_or(false);
-
-        if rpg.has_pipboy || rpg.guided_stage >= GUIDED_STAGE_LEAVE_CLINIC {
-            if self.doc_clinic_phase < DocClinicPhase::ToFrontDoor
-                && self
-                    .resolve_doc_clinic_target(DocClinicPhase::ToFrontDoor, scene)
-                    .is_some()
-            {
-                self.set_doc_clinic_phase(DocClinicPhase::ToFrontDoor);
-            }
-        } else if rpg.char_created {
-            // SPECIAL + Tag skills complete -> walk to couch/living room or front door for handoff
-            if self.doc_clinic_phase < DocClinicPhase::ToLivingRoom {
-                self.set_doc_clinic_phase(DocClinicPhase::ToLivingRoom);
-            }
-        } else if doc_talked && self.doc_clinic_phase == DocClinicPhase::Bedside {
-            // Initial greeting done -> escort player to Vit-o-matic Vigor Tester!
-            self.set_doc_clinic_phase(DocClinicPhase::ToVigorTester);
+        let target_phase = if rpg.has_pipboy || rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_COMPLETE {
+            DocClinicPhase::Sandbox
+        } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_FRONT_DOOR || rpg.char_created {
+            DocClinicPhase::ToFrontDoor
+        } else if rpg.doc_clinic_stage >= DOC_CLINIC_STAGE_TO_TESTER {
+            DocClinicPhase::ToVigorTester
+        } else {
+            DocClinicPhase::Bedside
+        };
+        if target_phase > self.doc_clinic_phase {
+            self.set_doc_clinic_phase(target_phase);
         }
     }
 
@@ -453,6 +472,9 @@ impl RadiantAiState {
 
         if self.global_bark_cooldown > 0.0 {
             self.global_bark_cooldown = (self.global_bark_cooldown - dt).max(0.0);
+        }
+        if self.doc_wait_cue_cooldown > 0.0 {
+            self.doc_wait_cue_cooldown = (self.doc_wait_cue_cooldown - dt).max(0.0);
         }
 
         // Keep Doc Mitchell clinic escort synced with RPG state unless explicitly overridden.
@@ -574,18 +596,69 @@ impl RadiantAiState {
                             PACK_TYPE_TRAVEL
                         };
 
+                        // Emit immediate unmistakable escort cue when Doc begins leading to Tester / Front Door
+                        if is_escort && self.doc_announced_phase != Some(phase) {
+                            self.doc_announced_phase = Some(phase);
+                            match phase {
+                                DocClinicPhase::ToVigorTester => {
+                                    events.escort_cues.push(EscortCueEvent {
+                                        actor_idx: i,
+                                        speaker_name: actor.name.clone(),
+                                        text_en: "Come on, let's get you over to the Vit-o-matic Vigor Tester.",
+                                        text_zh: "米切尔医生正带你前往活力测试机，请跟紧他。",
+                                    });
+                                }
+                                DocClinicPhase::ToFrontDoor => {
+                                    events.escort_cues.push(EscortCueEvent {
+                                        actor_idx: i,
+                                        speaker_name: actor.name.clone(),
+                                        text_en: "Looking good! Follow me to the front door and I'll hand back your things.",
+                                        text_zh: "状态不错！跟我前往诊所大门口领取你的装备。",
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let was_waiting = self.actors[i].waiting_for_player;
                         let arrived = self.step_travel_or_escort(
                             i,
                             dt,
                             target_pos,
                             is_escort && self.doc_wait_for_player,
                             player_foot_pos,
-                            112.0,
+                            150.0,
                             actor,
                             rt,
                             &scene.collider,
                         );
+                        if !arrived
+                            && is_escort
+                            && self.actors[i].waiting_for_player
+                            && (!was_waiting || self.doc_wait_cue_cooldown <= 0.0)
+                        {
+                            self.doc_wait_cue_cooldown = 7.5;
+                            let (en, zh) = if phase == DocClinicPhase::ToFrontDoor {
+                                (
+                                    "Right this way — follow me to the front door.",
+                                    "这边走——跟紧我，去诊所大门口。",
+                                )
+                            } else {
+                                (
+                                    "Right this way — follow me to the Vigor Tester.",
+                                    "这边走——跟紧我，去活力测试机。",
+                                )
+                            };
+                            events.escort_cues.push(EscortCueEvent {
+                                actor_idx: i,
+                                speaker_name: actor.name.clone(),
+                                text_en: en,
+                                text_zh: zh,
+                            });
+                        }
                         if arrived {
+                            let just_arrived = self.doc_arrived_phase != Some(phase);
+                            self.doc_arrived_phase = Some(phase);
                             // Face the player cleanly upon arriving at clinic checkpoint!
                             let target_yaw = actor_facing_yaw_rad(
                                 player_foot_pos.x - rt.pos.x,
@@ -593,6 +666,15 @@ impl RadiantAiState {
                                 actor.is_creature,
                             );
                             rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, target_yaw, dt * 4.5);
+                            if just_arrived && phase == DocClinicPhase::ToFrontDoor && !rpg.has_pipboy
+                            {
+                                events.escort_cues.push(EscortCueEvent {
+                                    actor_idx: i,
+                                    speaker_name: actor.name.clone(),
+                                    text_en: "Here by the door — step over and I'll hand back your Pip-Boy and gear.",
+                                    text_zh: "我到大门口了——过来领取你的哔哔小子与随身装备吧。",
+                                });
+                            }
                             // After reaching living room post-CharGen, proceed to front door once player approaches.
                             if phase == DocClinicPhase::ToLivingRoom
                                 && rpg.char_created
@@ -1008,14 +1090,14 @@ impl RadiantAiState {
             return true;
         }
 
-        // Escort pause-and-look-back if the player falls > 350u behind while escorting!
+        // Escort pause-and-look-back if the player falls > 260u behind while escorting (resume < 210u)!
         if escort_wait_player {
             let p_dist = horiz_dist(rt.pos, player_foot_pos);
             let p_to_goal = horiz_dist(player_foot_pos, goal);
             let waiting = if self.actors[actor_idx].waiting_for_player {
-                p_dist > 275.0 && p_to_goal > dist_to_goal
+                p_dist >= 210.0 && p_to_goal > dist_to_goal
             } else {
-                p_dist > 350.0 && p_to_goal > dist_to_goal + 40.0
+                p_dist > 260.0 && p_to_goal > dist_to_goal + 24.0
             };
             if waiting {
                 self.actors[actor_idx].waiting_for_player = true;
