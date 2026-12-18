@@ -576,14 +576,13 @@ fn run_chapter1_playthrough(
     }
 
     // 2c. Doc sits in exam chair -> Player sits on couch -> VCG01Test Rorschach dialogue
-    for _ in 0..240 {
+    //     Verify player can sit right when QOBJ 40 is posted (even before Doc finishes walking/sitting)
+    //     and still receive the Rorschach ForceGreet without deadlocking!
+    for _ in 0..160 {
         let _ = step_tick(0.25, hour, &mut ppos, &doc_scene, esm, &mut rpg, &mut radiant, &mut director, &mut runtimes);
         let m = inv.pump_one_mesg(&mut director, esm).map(|x| x.1).unwrap_or(false);
-        inv.check(0.25, "VCG01-chair-walk", &director, esm, m)?;
-        if q_stage(esm, &rpg, "VCG01") >= 80 && runtimes[doc_idx].current_furniture_ref_id.is_some() {
-            for _ in 0..16 {
-                let _ = step_tick(0.25, hour, &mut ppos, &doc_scene, esm, &mut rpg, &mut radiant, &mut director, &mut runtimes);
-            }
+        inv.check(0.25, "VCG01-psych-intro", &director, esm, m)?;
+        if q_stage(esm, &rpg, "VCG01") >= 80 && rpg.displayed_objectives.contains(&(vcg01_id, 40)) {
             break;
         }
     }
@@ -592,15 +591,13 @@ fn run_chapter1_playthrough(
         .iter()
         .find(|f| f.form_id == 0x0010_3E55 || f.edid.to_ascii_lowercase().contains("couch"))
         .ok_or("DocMitchellCouchREF missing")?;
-    ppos = doc_scene
-        .triggers
-        .iter()
-        .find(|t| {
-            t.edid.to_ascii_lowercase().contains("couch")
-                || t.base_edid.to_ascii_lowercase().contains("couch")
-        })
-        .map(|t| t.pos)
-        .unwrap_or(couch.pos);
+    ppos = {
+        let mut pl = openbryo_world::physics::PlayerController::spawn_grounded(
+            ppos, 0.0, 0.0, true, true, &doc_scene.collider,
+        );
+        pl.sit_on(couch.pos, couch.rot_z, couch.aabb);
+        pl.foot_pos
+    };
     rpg.player_furniture_ref_id = Some(couch.form_id);
     let _ = director.on_activate(
         couch.form_id,
@@ -614,12 +611,18 @@ fn run_chapter1_playthrough(
         ppos,
         hour,
     );
-    for _ in 0..80 {
+    let mut got_couch_fg = false;
+    for _ in 0..160 {
         let _ = step_tick(0.25, hour, &mut ppos, &doc_scene, esm, &mut rpg, &mut radiant, &mut director, &mut runtimes);
-        inv.check(0.25, "VCG01-couch-fg", &director, esm, false)?;
-        if director.pop_force_greet() == Some(doc_scene.actors[doc_idx].form_id) {
+        if !director.has_unconsumed_button_press()
+            && director.pop_force_greet() == Some(doc_scene.actors[doc_idx].form_id)
+        {
+            got_couch_fg = true;
             break;
         }
+    }
+    if !got_couch_fg {
+        return Err("VCG01 couch ForceGreet did not fire when sitting early via sit_on()".into());
     }
     let doc_actor = &doc_scene.actors[doc_idx];
     let (couch_sess, greet_rep) = DialogueSession::start_interactive(
@@ -633,6 +636,9 @@ fn run_chapter1_playthrough(
         doc_scene.cell_form_id,
         hour,
     );
+    if crate::dialogue_allows_back_exit(&couch_sess, director.player_controls) {
+        return Err("dialogue_allows_back_exit must be false on mandatory couch Rorschach exam".into());
+    }
     let _ = director.ingest_external_report(
         greet_rep, &doc_scene, esm, &mut rpg, &mut radiant, &mut runtimes, ppos, hour,
     );
@@ -1055,4 +1061,101 @@ pub fn run_test_playthrough(
         t0.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+
+#[cfg(test)]
+mod modal_guard_tests {
+    use openbryo_formats::esm::EsmIndex;
+    use openbryo_world::rpg::{DialogueChoice, DialogueSession, RpgState};
+    use openbryo_world::script::PlayerControlFlags;
+
+    fn make_session(pages: &[&str], choices: Vec<DialogueChoice>) -> DialogueSession {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        let (mut sess, _) =
+            DialogueSession::start_interactive(&esm, &mut rpg, 1, 2, "NPC", None, false, Some(0), 12.0);
+        sess.current_pages = pages.iter().map(|s| s.to_string()).collect();
+        sess.current_page = 0;
+        sess.choices = choices;
+        sess
+    }
+
+    #[test]
+    fn dialogue_back_exit_blocks_mandatory_and_locked_conversations() {
+        let unlocked = PlayerControlFlags::default();
+        let locked_move = PlayerControlFlags {
+            movement_disabled: true,
+            ..Default::default()
+        };
+        let locked_act = PlayerControlFlags {
+            activate_disabled: true,
+            ..Default::default()
+        };
+        let topic = DialogueChoice {
+            dial_id: 1,
+            info_idx: None,
+            info_form_id: None,
+            prompt: "Answer".into(),
+            skill_check: None,
+            is_goodbye: false,
+            is_barter_shortcut: false,
+            is_continue_followup: false,
+        };
+        let goodbye = DialogueChoice {
+            is_goodbye: true,
+            prompt: "[Goodbye]".into(),
+            ..topic.clone()
+        };
+
+        // Multi-page response cannot be aborted mid-line even with Goodbye & unlocked controls.
+        let multi = make_session(&["Page 1", "Page 2"], vec![goodbye.clone()]);
+        assert!(!crate::dialogue_allows_back_exit(&multi, unlocked));
+
+        // Single-page mandatory choice (no Goodbye, e.g. Rorschach / TCFU) cannot be aborted.
+        let mandatory = make_session(&["Dog."], vec![topic.clone()]);
+        assert!(!crate::dialogue_allows_back_exit(&mandatory, unlocked));
+
+        // Even with a Goodbye choice, control-locked scenes cannot be aborted via B/Esc.
+        let free = make_session(&["Howdy."], vec![topic, goodbye]);
+        assert!(!crate::dialogue_allows_back_exit(&free, locked_move));
+        assert!(!crate::dialogue_allows_back_exit(&free, locked_act));
+        assert!(crate::dialogue_allows_back_exit(&free, unlocked));
+
+        // Malformed empty-choice single-page dialogue still lets the player escape.
+        let empty = make_session(&["..."], vec![]);
+        assert!(crate::dialogue_allows_back_exit(&empty, locked_move));
+    }
 }

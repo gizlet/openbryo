@@ -3503,6 +3503,11 @@ fn format_choice_prompt_for_lang(
     lang: UiLang,
 ) -> String {
     if lang.is_zh() {
+        if choice.is_continue_followup && !has_non_ascii(&choice.prompt) {
+            if choice.prompt == "[Continue]" {
+                return "[继续]".to_string();
+            }
+        }
         if choice.is_goodbye && !has_non_ascii(&choice.prompt) {
             if choice.prompt == "[Goodbye]" {
                 return "[告别]".to_string();
@@ -3897,6 +3902,10 @@ fn build_hud_state(
                 None
             },
             has_more_pages: sess.has_more_pages(),
+            can_back_exit: dialogue_allows_back_exit(
+                sess,
+                openbryo_world::script::PlayerControlFlags::default(),
+            ),
             choices: sess
                 .choices
                 .iter()
@@ -5113,6 +5122,24 @@ fn resolve_voice_lip_track(
     clip_samples.map(|pcm| LipTrack::from_pcm_envelope_channels(pcm, OUTPUT_SAMPLE_RATE, 2))
 }
 
+/// Return `true` only when pressing `B`/`Esc` can close an interactive dialogue without
+/// aborting a multi-page response or a mandatory/control-locked conversation (such as a
+/// scripted scene where aborting leaves `DisablePlayerControls` stuck forever).
+pub(crate) fn dialogue_allows_back_exit(
+    sess: &DialogueSession,
+    controls: openbryo_world::script::PlayerControlFlags,
+) -> bool {
+    if sess.has_more_pages() {
+        return false;
+    }
+    if sess.choices.is_empty() {
+        return true;
+    }
+    !controls.movement_disabled
+        && !controls.activate_disabled
+        && sess.choices.iter().any(|c| c.is_goodbye)
+}
+
 fn play_dialogue_voice_line(
     sess: &DialogueSession,
     esm: &EsmIndex,
@@ -5174,6 +5201,12 @@ fn play_dialogue_voice_line(
             }
         }
     }
+    println!(
+        "[VOICE] miss dlg {}:{:08x}:{}",
+        vt.to_ascii_lowercase(),
+        info_id,
+        resp_num
+    );
     false
 }
 
@@ -5226,16 +5259,14 @@ fn play_ambient_bark_voice(
 }
 
 /// Play a multi-NPC `Say` / `SayTo` / `StartConversation` scene voice clip `.ogg` from
-/// `voices.obvox` or VFS BSAs.
+/// `voices.obvox` or VFS BSAs, returning the decoded clip duration in seconds when played.
 fn play_scene_speech_voice(
     ev: &SceneSpeechStartEvent,
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     audio: &mut AudioEngine,
-) -> bool {
-    let Some(vt) = ev.voice_type.as_deref() else {
-        return false;
-    };
+) -> Option<f32> {
+    let vt = ev.voice_type.as_deref()?;
     let hint = if !ev.quest_edid.is_empty() {
         Some(ev.quest_edid.as_str())
     } else {
@@ -5261,6 +5292,7 @@ fn play_scene_speech_voice(
     if let Some(bytes) = raw_bytes {
         if let Ok(clip) = decode_audio_auto(&bytes) {
             if !clip.samples.is_empty() {
+                let dur = clip.duration_secs();
                 let lip = resolve_voice_lip_track(
                     vt,
                     ev.info_form_id,
@@ -5272,11 +5304,35 @@ fn play_scene_speech_voice(
                 );
                 audio.play_voice_clip(clip, 0.90);
                 audio.set_voice_lip_track(lip);
-                return true;
+                return Some(dur);
             }
         }
     }
-    false
+    println!(
+        "[VOICE] miss scene {}:{:08x}:{}",
+        vt.to_ascii_lowercase(),
+        ev.info_form_id,
+        ev.response_num
+    );
+    None
+}
+
+fn dispatch_scene_speech(
+    sp: SceneSpeechStartEvent,
+    director: &mut ScriptDirector,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    audio: &mut AudioEngine,
+    ambient_subtitle: &mut Option<(String, String, f64)>,
+    now: f64,
+) {
+    let mut dur = sp.duration_secs;
+    if let Some(clip_dur) = play_scene_speech_voice(&sp, packed, vfs, audio) {
+        dur = director
+            .extend_current_speech_duration(sp.info_form_id, sp.response_num, clip_dur + 0.15)
+            .max(dur);
+    }
+    *ambient_subtitle = Some((sp.speaker_name, sp.text, now + dur as f64));
 }
 
 /// Find a clean floor-level standing spawn directly in front of an actor's face — strictly on
@@ -5467,6 +5523,109 @@ fn log_imad_transitions(prev: &mut Vec<u32>, current: &[u32], esm: &EsmIndex) {
     }
     prev.clear();
     prev.extend_from_slice(current);
+}
+
+#[derive(Default)]
+struct RuntimeDiagTracker {
+    prev_controls: openbryo_world::script::PlayerControlFlags,
+    prev_overlay: String,
+    prev_quest_stages: std::collections::HashMap<u32, i16>,
+    prev_seated: Option<u32>,
+    initialized: bool,
+}
+
+impl RuntimeDiagTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn overlay_tag(overlay: &AppOverlay) -> String {
+        match overlay {
+            AppOverlay::None => "None".to_string(),
+            AppOverlay::MainMenu(_) => "MainMenu".to_string(),
+            AppOverlay::IntroCinematic(_) => "IntroCinematic".to_string(),
+            AppOverlay::IntroVideo(_) => "IntroVideo".to_string(),
+            AppOverlay::Pause(_) => "Pause".to_string(),
+            AppOverlay::MessageBox(mb) => format!("MessageBox(btns={})", mb.buttons.len()),
+            AppOverlay::Dialogue(s) => format!(
+                "Dialogue(spk=0x{:08x},pages={},choices={})",
+                s.speaker_ref_id,
+                s.current_pages.len(),
+                s.choices.len()
+            ),
+            AppOverlay::CharGen(cg) => format!("CharGen(step={},hook={:?})", cg.step, cg.hook_mode),
+            AppOverlay::PipBoy(_) => "PipBoy".to_string(),
+            AppOverlay::LevelUp(_) => "LevelUp".to_string(),
+            AppOverlay::Barter { .. } => "Barter".to_string(),
+            AppOverlay::Pickpocket(_) => "Pickpocket".to_string(),
+            AppOverlay::Lockpick(_) => "Lockpick".to_string(),
+            AppOverlay::Terminal(_) => "Terminal".to_string(),
+            AppOverlay::Vats { .. } => "Vats".to_string(),
+            AppOverlay::SleepWait(_) => "SleepWait".to_string(),
+            AppOverlay::Craft(_) => "Craft".to_string(),
+            AppOverlay::SaveLoad(_) => "SaveLoad".to_string(),
+            AppOverlay::Settings(_) => "Settings".to_string(),
+            AppOverlay::Death(_) => "Death".to_string(),
+            AppOverlay::Cheats(_) => "Cheats".to_string(),
+            AppOverlay::Caravan(_) => "Caravan".to_string(),
+            AppOverlay::Casino { .. } => "Casino".to_string(),
+            _ => "Other".to_string(),
+        }
+    }
+
+    fn log_changes(
+        &mut self,
+        controls: openbryo_world::script::PlayerControlFlags,
+        overlay: &AppOverlay,
+        rpg: &RpgState,
+        seated_ref: Option<u32>,
+    ) {
+        if !self.initialized {
+            self.prev_controls = controls;
+            self.prev_overlay = Self::overlay_tag(overlay);
+            self.prev_seated = seated_ref;
+            self.prev_quest_stages = rpg.quests.iter().map(|q| (q.quest_id, q.stage)).collect();
+            self.initialized = true;
+            return;
+        }
+        if controls != self.prev_controls {
+            let names = [
+                ("move", controls.movement_disabled),
+                ("pipboy", controls.pipboy_disabled),
+                ("fight", controls.fighting_disabled),
+                ("pov", controls.pov_disabled),
+                ("look", controls.looking_disabled),
+                ("activate", controls.activate_disabled),
+                ("sneak", controls.sneaking_disabled),
+                ("journal", controls.journal_disabled),
+            ];
+            let active: Vec<&str> = names.iter().filter(|(_, v)| *v).map(|(k, _)| *k).collect();
+            println!("[CTRL] disabled=[{}]", active.join(","));
+            self.prev_controls = controls;
+        }
+        let ov_tag = Self::overlay_tag(overlay);
+        if ov_tag != self.prev_overlay {
+            println!("[UI] {} -> {}", self.prev_overlay, ov_tag);
+            self.prev_overlay = ov_tag;
+        }
+        if seated_ref != self.prev_seated {
+            match seated_ref {
+                Some(fid) => println!(
+                    "[SIT] enter furn=0x{fid:08x} move_dis={}",
+                    controls.movement_disabled
+                ),
+                None => println!("[SIT] stand move_dis={}", controls.movement_disabled),
+            }
+            self.prev_seated = seated_ref;
+        }
+        for q in &rpg.quests {
+            let prev = self.prev_quest_stages.insert(q.quest_id, q.stage);
+            if prev.is_some_and(|p| p != q.stage) || (prev.is_none() && q.stage > 0) {
+                let ed = if q.edid.is_empty() { "?" } else { q.edid.as_str() };
+                println!("[QUEST] {ed} (0x{:08x}) {:?} -> {}", q.quest_id, prev, q.stage);
+            }
+        }
+    }
 }
 
 /// Generically fast-forward a static opaque `IMAD` hold (such as the post-`PlayBink` 3s silent
@@ -9659,6 +9818,7 @@ fn main() {
     let mut active_world: Option<ActiveWorld> = None;
     let mut world_lod: Option<WorldLodManager> = None;
     let mut prev_imad_ids: Vec<u32> = Vec::new();
+    let mut diag_tracker = RuntimeDiagTracker::default();
     let mut overlay = if start_in_title_screen {
         if audio.current_music_path().is_none() {
             if let Some(p) = main_title_music_path.as_deref().or(ambient_music_path.as_deref()) {
@@ -10683,13 +10843,17 @@ fn main() {
                             &aw.director.imad_state.active_ids(),
                             &esm,
                         );
+                        diag_tracker.reset();
                         if let Some(sp) = start_out.speech_starts.into_iter().last() {
-                            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                            ambient_subtitle = Some((
-                                sp.speaker_name,
-                                sp.text,
-                                now + sp.duration_secs as f64,
-                            ));
+                            dispatch_scene_speech(
+                                sp,
+                                &mut aw.director,
+                                packed.as_ref(),
+                                &vfs,
+                                &mut audio,
+                                &mut ambient_subtitle,
+                                now,
+                            );
                         }
                         for sfx in start_out.sounds {
                             audio.play_vfs_wav(&vfs, &sfx, 0.78);
@@ -10840,12 +11004,15 @@ fn main() {
                                     hour,
                                 );
                                 for sp in dir_init.speech_starts {
-                                    play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                                    ambient_subtitle = Some((
-                                        sp.speaker_name,
-                                        sp.text,
-                                        now + sp.duration_secs as f64,
-                                    ));
+                                    dispatch_scene_speech(
+                                        sp,
+                                        &mut director,
+                                        packed.as_ref(),
+                                        &vfs,
+                                        &mut audio,
+                                        &mut ambient_subtitle,
+                                        now,
+                                    );
                                 }
                                 active_world = Some(ActiveWorld {
                                     scene: next_scene,
@@ -11041,6 +11208,7 @@ fn main() {
         prev_l2_pressed = l2_now;
 
         // Pressing B (`toggle_pipboy`) while seated stands back up cleanly first!
+        let raw_stand_attempt = toggle_pipboy || interact_pressed || jump_pressed || toggle_crouch;
         if matches!(overlay, AppOverlay::None) && player.is_seated && toggle_pipboy {
             if !director.player_controls.movement_disabled {
                 player.stand_up();
@@ -11049,6 +11217,21 @@ fn main() {
                 toast_msg = Some((lang.pick("Stood up", "已起身").to_string(), now + 1.5));
             }
             toggle_pipboy = false;
+        }
+        if matches!(overlay, AppOverlay::None)
+            && player.is_seated
+            && director.player_controls.movement_disabled
+            && raw_stand_attempt
+            && toast_msg.is_none()
+        {
+            toast_msg = Some((
+                lang.pick(
+                    "Please wait for the scene to begin...",
+                    "请稍候，等待对话开始...",
+                )
+                .to_string(),
+                now + 2.2,
+            ));
         }
 
         // Enforce authentic 7-flag `DisablePlayerControls` / `EnablePlayerControls` locks!
@@ -11353,7 +11536,7 @@ fn main() {
                         aim_fov += ((tgt.cam_fov_deg - focus_boost) - aim_fov) * (dt * 7.5).min(1.0);
                     }
                 }
-                if nav_back {
+                if nav_back && dialogue_allows_back_exit(sess, director.player_controls) {
                     audio.stop_voice();
                     let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
                     let end_out = director.ingest_external_report(
@@ -14524,8 +14707,15 @@ fn main() {
 
         // Apply any side effects emitted by dialogue/chargen scripts (`deferred_dir_out`).
         for sp in deferred_dir_out.speech_starts {
-            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-            ambient_subtitle = Some((sp.speaker_name, sp.text, now + sp.duration_secs as f64));
+            dispatch_scene_speech(
+                sp,
+                director,
+                packed.as_ref(),
+                &vfs,
+                &mut audio,
+                &mut ambient_subtitle,
+                now,
+            );
         }
         for sfx in deferred_dir_out.sounds {
             audio.play_vfs_wav(&vfs, &sfx, 0.78);
@@ -14768,6 +14958,7 @@ fn main() {
                     );
                     audio.stop_voice();
                     prev_imad_ids.clear();
+                    diag_tracker.reset();
                     corner_notifs.clear();
                     ambient_subtitle = None;
                     bark_speaker = None;
@@ -14780,8 +14971,15 @@ fn main() {
                     active_projectiles.clear();
                     active_explosions.clear();
                     for sp in dir_load.speech_starts {
-                        play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                        ambient_subtitle = Some((sp.speaker_name, sp.text, now + sp.duration_secs as f64));
+                        dispatch_scene_speech(
+                            sp,
+                            director,
+                            packed.as_ref(),
+                            &vfs,
+                            &mut audio,
+                            &mut ambient_subtitle,
+                            now,
+                        );
                     }
                     crouch_toggled = false;
                     intro_banner_timer = 0.0;
@@ -14873,6 +15071,7 @@ fn main() {
                 );
                 audio.stop_voice();
                 prev_imad_ids.clear();
+                diag_tracker.reset();
                 corner_notifs.clear();
                 ambient_subtitle = None;
                 bark_speaker = None;
@@ -15019,12 +15218,15 @@ fn main() {
                             hour,
                         );
                         for sp in dir_unlock.speech_starts {
-                            play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                            ambient_subtitle = Some((
-                                sp.speaker_name,
-                                sp.text,
-                                now + sp.duration_secs as f64,
-                            ));
+                            dispatch_scene_speech(
+                                sp,
+                                director,
+                                packed.as_ref(),
+                                &vfs,
+                                &mut audio,
+                                &mut ambient_subtitle,
+                                now,
+                            );
                         }
                         trigger_autosave = true;
                         scene_fade_timer = 0.35;
@@ -15313,12 +15515,15 @@ fn main() {
                         hour,
                     );
                     for sp in dir_ft.speech_starts {
-                        play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                        ambient_subtitle = Some((
-                            sp.speaker_name,
-                            sp.text,
-                            now + sp.duration_secs as f64,
-                        ));
+                        dispatch_scene_speech(
+                            sp,
+                            director,
+                            packed.as_ref(),
+                            &vfs,
+                            &mut audio,
+                            &mut ambient_subtitle,
+                            now,
+                        );
                     }
                     if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
                         toast_msg = Some((qt, now + 3.0));
@@ -15863,17 +16068,15 @@ fn main() {
                                             reputation_banner = Some((rb, now + 4.5));
                                         }
                                         for sp in dir_death.speech_starts {
-                                            play_scene_speech_voice(
-                                                &sp,
+                                            dispatch_scene_speech(
+                                                sp,
+                                                director,
                                                 packed.as_ref(),
                                                 &vfs,
                                                 &mut audio,
+                                                &mut ambient_subtitle,
+                                                now,
                                             );
-                                            ambient_subtitle = Some((
-                                                sp.speaker_name,
-                                                sp.text,
-                                                now + sp.duration_secs as f64,
-                                            ));
                                         }
                                     }
                                 }
@@ -16240,17 +16443,15 @@ fn main() {
                                             hour,
                                         );
                                         for sp in dir_door.speech_starts {
-                                            play_scene_speech_voice(
-                                                &sp,
+                                            dispatch_scene_speech(
+                                                sp,
+                                                director,
                                                 packed.as_ref(),
                                                 &vfs,
                                                 &mut audio,
+                                                &mut ambient_subtitle,
+                                                now,
                                             );
-                                            ambient_subtitle = Some((
-                                                sp.speaker_name,
-                                                sp.text,
-                                                now + sp.duration_secs as f64,
-                                            ));
                                         }
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         let had_gs = rpg.discovered_locations.contains("Goodsprings");
@@ -16515,12 +16716,15 @@ fn main() {
                                 reputation_banner = Some((rb, now + 4.5));
                             }
                             for sp in dir_act.speech_starts {
-                                play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                                ambient_subtitle = Some((
-                                    sp.speaker_name,
-                                    sp.text,
-                                    now + sp.duration_secs as f64,
-                                ));
+                                dispatch_scene_speech(
+                                    sp,
+                                    director,
+                                    packed.as_ref(),
+                                    &vfs,
+                                    &mut audio,
+                                    &mut ambient_subtitle,
+                                    now,
+                                );
                             }
                             for sfx in &dir_act.sounds {
                                 audio.play_vfs_wav(&vfs, sfx, 0.75);
@@ -17314,12 +17518,15 @@ fn main() {
                 }
             }
             for sp in dir_out.speech_starts {
-                play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
-                ambient_subtitle = Some((
-                    sp.speaker_name,
-                    sp.text,
-                    now + sp.duration_secs as f64,
-                ));
+                dispatch_scene_speech(
+                    sp,
+                    director,
+                    packed.as_ref(),
+                    &vfs,
+                    &mut audio,
+                    &mut ambient_subtitle,
+                    now,
+                );
             }
             for sfx in dir_out.sounds {
                 audio.play_vfs_wav(&vfs, &sfx, 0.78);
@@ -17582,6 +17789,7 @@ fn main() {
                                 && !runtimes[*i].hostile
                         })
                     {
+                        println!("[FG] open ref=0x{fg_ref:08x} ({})", actor.edid);
                         let (sess, greet_rep) = DialogueSession::start_interactive(
                             &esm,
                             &mut rpg,
@@ -17615,6 +17823,8 @@ fn main() {
                         mouse_captured = false;
                         window.set_relative_mouse(false);
                         overlay = AppOverlay::Dialogue(sess);
+                    } else {
+                        println!("[FG] skipped ref=0x{fg_ref:08x} (missing/inactive/hostile)");
                     }
                 }
                 }
@@ -18192,6 +18402,28 @@ fn main() {
                     ));
                 }
                 log_imad_transitions(&mut prev_imad_ids, &director.imad_state.active_ids(), &esm);
+                diag_tracker.log_changes(
+                    director.player_controls,
+                    &overlay,
+                    &rpg,
+                    if player.is_seated {
+                        rpg.player_furniture_ref_id
+                    } else {
+                        None
+                    },
+                );
+                if matches!(overlay, AppOverlay::None)
+                    && player.is_seated
+                    && director.player_controls.movement_disabled
+                {
+                    hs.prompt = Some(lang.pick("Waiting...", "请稍候...").to_string());
+                }
+                if let (AppOverlay::Dialogue(sess), UiOverlay::Dialogue(dlg_ui)) =
+                    (&overlay, &mut hs.overlay)
+                {
+                    dlg_ui.can_back_exit =
+                        dialogue_allows_back_exit(sess, director.player_controls);
+                }
                 if imad.active_count > 0 || imad.splatter_alpha > 0.0 {
                     hs.imad_fade_rgba = imad.fade_rgba;
                     hs.imad_tint_rgba = imad.tint_rgba;
@@ -18392,6 +18624,7 @@ fn main() {
         if return_to_main_menu {
             audio.stop_voice();
             prev_imad_ids.clear();
+            diag_tracker.reset();
             corner_notifs.clear();
             ambient_subtitle = None;
             reputation_banner = None;

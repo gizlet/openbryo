@@ -86,6 +86,9 @@ pub struct DialogueUiState {
     pub text: String,
     pub page_label: Option<String>,
     pub has_more_pages: bool,
+    /// Whether pressing `B` / `Esc` is allowed to abort/close this dialogue immediately
+    /// (false during multi-page lines, mandatory `TCFU`/linked chains without Goodbye, or locked controls).
+    pub can_back_exit: bool,
     pub choices: Vec<String>,
     /// Optional per-choice skill-check indicator (`Some(true)` = passable, `Some(false)` = below req).
     pub choice_skill_pass: Vec<Option<bool>>,
@@ -2524,11 +2527,20 @@ fn draw_dialogue_overlay(
 
     // Footer hint
     let hint = if dlg.has_more_pages {
-        lang.pick("[A/Enter/E] Continue   [B/Esc] Exit", "[A/Enter/E] 继续   [B/Esc] 退出")
-    } else {
+        if dlg.can_back_exit {
+            lang.pick("[A/Enter/E] Continue   [B/Esc] Exit", "[A/Enter/E] 继续   [B/Esc] 退出")
+        } else {
+            lang.pick("[A/Enter/E] Continue", "[A/Enter/E] 继续")
+        }
+    } else if dlg.can_back_exit {
         lang.pick(
             "[UP/DN] Select   [A/Enter/E] Choose   [B/Esc] Goodbye",
             "[上下] 选择对话   [A/Enter/E] 确认   [B/Esc] 告别",
+        )
+    } else {
+        lang.pick(
+            "[UP/DN] Select   [A/Enter/E] Choose",
+            "[上下] 选择对话   [A/Enter/E] 确认",
         )
     };
     let hclip = cv.truncate(hint, s, inner_w);

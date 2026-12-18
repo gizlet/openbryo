@@ -786,6 +786,27 @@ impl ScriptDirector {
         self.last_button_pressed.is_some()
     }
 
+    /// Extend the currently playing `Say`/`SayTo` scene line duration to at least `min_secs`
+    /// so decoded voice audio (especially with shorter CJK subtitles) is not cut off early by the
+    /// next queued line. Returns the effective duration for syncing subtitle display.
+    pub fn extend_current_speech_duration(
+        &mut self,
+        info_form_id: u32,
+        response_num: u8,
+        min_secs: f32,
+    ) -> f32 {
+        let clamped = min_secs.clamp(0.0, 25.0);
+        if let Some(line) = self.current_scene_line.as_mut() {
+            if line.info_form_id == info_form_id && line.response_num == response_num {
+                if clamped > line.duration_secs {
+                    line.duration_secs = clamped;
+                }
+                return line.duration_secs;
+            }
+        }
+        clamped
+    }
+
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
     pub fn pop_pending_mesg(&mut self) -> Option<u32> {
         self.pending_mesg_queue.pop_front()
@@ -1714,6 +1735,7 @@ impl ScriptDirector {
             let seconds_passed = self.tick_accum;
             self.tick_accum = 0.0;
             self.total_ticks += 1;
+            let btn_at_tick_start = self.last_button_pressed;
             self.refresh_active_quests(esm, rpg);
 
             // 2a. Tick active `QUST::SCRI` `Begin GameMode` scripts
@@ -1796,6 +1818,12 @@ impl ScriptDirector {
                 );
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
                 self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+            }
+            // Match GECK semantics: once every active quest and cell-ref `GameMode` script has had
+            // a chance to observe `GetButtonPressed`, drop any unread button (e.g. from a 1-button
+            // informational tutorial `ShowMessage`) so it cannot block future modals forever.
+            if btn_at_tick_start.is_some() && self.last_button_pressed == btn_at_tick_start {
+                self.last_button_pressed = None;
             }
         }
 
@@ -4432,5 +4460,123 @@ mod tests {
         st.remove(white_id);
         st.remove(black_id);
         assert!(!st.has_static_opaque_imad(&esm));
+    }
+
+    #[test]
+    fn unread_mesg_button_clears_after_one_gamemode_tick_and_speech_extends() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        let scene = Scene {
+            name: "Test".into(),
+            display_name: "Test".into(),
+            cell_form_id: Some(1),
+            cell_owner_id: None,
+            is_interior: true,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.5; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            water: None,
+            building_footprints: Vec::new(),
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut runtimes = Vec::new();
+        let mut dir = ScriptDirector::new();
+
+        dir.notify_mesg_button(0);
+        assert!(dir.has_unconsumed_button_press());
+        let _ = dir.step(
+            0.016,
+            12.0,
+            Vec3::ZERO,
+            &scene,
+            &esm,
+            &mut rpg,
+            &mut radiant,
+            &mut runtimes,
+        );
+        assert!(
+            !dir.has_unconsumed_button_press(),
+            "unread 1-button MessageBox press must expire after the primed GameMode tick"
+        );
+
+        dir.current_scene_line = Some(ActiveSceneLine {
+            kind: SayKind::SayTo,
+            speaker_ref_id: 0x104C0F,
+            speaker_base_id: 0x104C0C,
+            speaker_name: "Doc".into(),
+            target_ref_id: Some(PLAYER_REF_ID),
+            topic_id: 0x1,
+            info_form_id: 0x104BEE,
+            response_num: 1,
+            quest_edid: "VCG01".into(),
+            voice_type: Some("MaleUniqueDocMitchell".into()),
+            text: "醒了。".into(),
+            is_say_once: true,
+            begin_scripts: Vec::new(),
+            end_scripts: Vec::new(),
+            linked_topics: Vec::new(),
+            started: true,
+            elapsed_secs: 0.0,
+            duration_secs: 1.8,
+        });
+        assert!((dir.extend_current_speech_duration(0x104BEE, 1, 5.5) - 5.5).abs() < 1e-4);
+        assert!((dir.extend_current_speech_duration(0x104BEE, 1, 2.0) - 5.5).abs() < 1e-4);
+        assert!((dir.extend_current_speech_duration(0x999999, 1, 9.0) - 9.0).abs() < 1e-4);
+        assert!((dir.current_scene_line.as_ref().unwrap().duration_secs - 5.5).abs() < 1e-4);
     }
 }
