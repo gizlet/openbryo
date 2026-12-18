@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::Result;
@@ -31,9 +32,11 @@ pub struct PackedDataset {
     extra_data_dirs: Vec<PathBuf>,
     manifest: PackManifest,
     textures: Option<TexturePack>,
-    meshes: Option<MeshPack>,
+    meshes_path: Option<PathBuf>,
+    meshes: OnceLock<Option<MeshPack>>,
     statics: Option<StaticMeshPack>,
-    anims: Option<AnimPack>,
+    anims_path: Option<PathBuf>,
+    anims: OnceLock<Option<AnimPack>>,
     voices: Option<VoicePack>,
     lips: Option<LipPack>,
     world_lod: Option<LodPack>,
@@ -93,18 +96,12 @@ impl PackedDataset {
             Some(p) => Some(TexturePack::open(&p)?),
             None => None,
         };
-        let meshes = match locate("meshes.obmsh") {
-            Some(p) => Some(MeshPack::open(&p)?),
-            None => None,
-        };
+        let meshes_path = locate("meshes.obmsh");
         let statics = match locate("statics.obstm") {
             Some(p) => Some(StaticMeshPack::open(&p)?),
             None => None,
         };
-        let anims = match locate("anims.obanim") {
-            Some(p) => Some(AnimPack::open(&p)?),
-            None => None,
-        };
+        let anims_path = locate("anims.obanim");
         let voices = match locate("voices.obvox") {
             Some(p) => Some(VoicePack::open(&p)?),
             None => None,
@@ -125,13 +122,43 @@ impl PackedDataset {
             extra_data_dirs,
             manifest,
             textures,
-            meshes,
+            meshes_path,
+            meshes: OnceLock::new(),
             statics,
-            anims,
+            anims_path,
+            anims: OnceLock::new(),
             voices,
             lips,
             world_lod,
         }))
+    }
+
+    /// Lightweight helper that opens only `textures.obtex` (header + TOC) without loading
+    /// `pack.json`, `index.obidx`, or any companion archive, enabling instant splash artwork.
+    pub fn try_open_textures<P: AsRef<Path>>(data_dir: P) -> Option<TexturePack> {
+        let data_dir = data_dir.as_ref();
+        let primary = data_dir.join(PACK_DIR_NAME).join("textures.obtex");
+        if primary.is_file() {
+            if let Ok(tp) = TexturePack::open(&primary) {
+                return Some(tp);
+            }
+        }
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(data_dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let cand = sub.join(PACK_DIR_NAME).join("textures.obtex");
+            if cand.is_file() {
+                if let Ok(tp) = TexturePack::open(&cand) {
+                    return Some(tp);
+                }
+            }
+        }
+        None
     }
 
     /// Resolve a relative file path inside `.openbryo/` across the primary pack dir and any
@@ -191,7 +218,18 @@ impl PackedDataset {
     }
 
     pub fn meshes(&self) -> Option<&MeshPack> {
-        self.meshes.as_ref()
+        self.meshes
+            .get_or_init(|| {
+                let p = self.meshes_path.as_ref()?;
+                match MeshPack::open(p) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        eprintln!("warning: failed to load {}: {e}", p.display());
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     pub fn statics(&self) -> Option<&StaticMeshPack> {
@@ -199,7 +237,18 @@ impl PackedDataset {
     }
 
     pub fn anims(&self) -> Option<&AnimPack> {
-        self.anims.as_ref()
+        self.anims
+            .get_or_init(|| {
+                let p = self.anims_path.as_ref()?;
+                match AnimPack::open(p) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        eprintln!("warning: failed to load {}: {e}", p.display());
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     pub fn voices(&self) -> Option<&VoicePack> {
@@ -225,7 +274,7 @@ impl PackedDataset {
     }
 
     pub fn populate_anim_library(&self, lib: &mut AnimLibrary) {
-        if let Some(a) = &self.anims {
+        if let Some(a) = self.anims() {
             a.populate_library(lib);
         }
     }

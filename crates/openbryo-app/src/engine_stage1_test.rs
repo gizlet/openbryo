@@ -391,7 +391,7 @@ pub fn run_test_engine_stage1(
     let wh1 = *rpg.script_locals.get(&(0xAA02, 10)).unwrap_or(&0.0);
     let limb_gone = *rpg.script_locals.get(&(0xAA02, 11)).unwrap_or(&0.0);
     let wh2 = *rpg.script_locals.get(&(0xAA02, 12)).unwrap_or(&0.0);
-    if (wh1 - 0.55).abs() > 0.02 || (wh2 - 0.80).abs() > 0.02 || limb_gone < 0.5 {
+    if (wh1 - 55.0).abs() > 0.5 || (wh2 - 80.0).abs() > 0.5 || limb_gone < 0.5 {
         return Err(format!(
             "GetWeaponHealthPerc / IsLimbGone failed: wh1={wh1}, wh2={wh2}, limb_gone={limb_gone}"
         ));

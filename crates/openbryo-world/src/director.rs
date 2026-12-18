@@ -61,6 +61,8 @@ pub struct ImadComposite {
 pub struct ImageSpaceModifierState {
     /// Active `IMAD` FormID -> elapsed seconds since applied.
     pub active: HashMap<u32, f32>,
+    /// Deterministic oldest-to-newest application order of active `IMAD` FormIDs.
+    order: Vec<u32>,
     /// Persistent active `IMGS` ImageSpace FormID (`SetImageSpace`).
     pub active_image_space: Option<u32>,
     /// Baseline worldspace `WRLD::INAM` ImageSpace FormID (used when no script override is active).
@@ -78,19 +80,63 @@ impl ImageSpaceModifierState {
     pub fn apply(&mut self, imod_id: u32) {
         if imod_id != 0 {
             self.active.insert(imod_id, 0.0);
+            self.order.retain(|&id| id != imod_id);
+            self.order.push(imod_id);
         }
     }
 
     pub fn remove(&mut self, imod_id: u32) {
-        self.active.remove(&imod_id);
+        if self.active.remove(&imod_id).is_some() {
+            self.order.retain(|&id| id != imod_id);
+        }
     }
 
     pub fn is_active(&self, imod_id: u32) -> bool {
         self.active.contains_key(&imod_id)
     }
 
+    /// Active `IMAD` FormIDs in deterministic oldest-to-newest application order.
     pub fn active_ids(&self) -> Vec<u32> {
-        self.active.keys().copied().collect()
+        self.order.clone()
+    }
+
+    /// True if any currently active non-animatable `IMAD` (e.g. a scripted `is_blackout` or
+    /// static full-screen hold awaiting `rimod`) produces an opaque fade (`alpha >= 0.90`).
+    pub fn has_static_opaque_imad(&self, esm: &EsmIndex) -> bool {
+        self.order.iter().any(|id| {
+            let Some(rec) = esm.imads.get(id) else {
+                return false;
+            };
+            !rec.animatable && (rec.is_blackout || rec.sample_at(0.0).fade_rgba[3] >= 0.90)
+        })
+    }
+
+    /// True if any currently active animatable `IMAD` currently produces a fade with
+    /// `alpha >= min_alpha`.
+    pub fn has_animatable_fade(&self, esm: &EsmIndex, min_alpha: f32) -> bool {
+        self.order.iter().any(|id| {
+            let Some(&elapsed) = self.active.get(id) else {
+                return false;
+            };
+            let Some(rec) = esm.imads.get(id) else {
+                return false;
+            };
+            rec.animatable && rec.sample_at(elapsed).fade_rgba[3] >= min_alpha
+        })
+    }
+
+    /// Immediately clear all active animatable `IMAD` fade modifiers (e.g. when the player
+    /// skips an opening wake-up fade). Returns `true` if any modifier was removed.
+    pub fn skip_animatable_fades(&mut self, esm: &EsmIndex) -> bool {
+        let before = self.active.len();
+        self.active.retain(|id, &mut elapsed| {
+            let Some(rec) = esm.imads.get(id) else {
+                return false;
+            };
+            !(rec.animatable && rec.sample_at(elapsed).fade_rgba[3] > 0.01)
+        });
+        self.order.retain(|id| self.active.contains_key(id));
+        self.active.len() != before
     }
 
     pub fn set_image_space(&mut self, imgs_id: u32) {
@@ -163,6 +209,7 @@ impl ImageSpaceModifierState {
                 *elapsed < 2.5
             }
         });
+        self.order.retain(|id| self.active.contains_key(id));
         if self.splatter_alpha > 0.0 {
             let rate = if self.splatter_fade_rate > 0.0 {
                 self.splatter_fade_rate
@@ -223,23 +270,41 @@ impl ImageSpaceModifierState {
                 }
             }
         }
-        for (&id, &elapsed) in &self.active {
-            let sample: ImadSample = if let Some(rec) = esm.imads.get(&id) {
+        for id in &self.order {
+            let Some(&elapsed) = self.active.get(id) else {
+                continue;
+            };
+            let sample: ImadSample = if let Some(rec) = esm.imads.get(id) {
                 rec.sample_at(elapsed)
             } else {
                 ImadSample::default()
             };
-            if sample.fade_rgba[3] > out.fade_rgba[3] {
-                out.fade_rgba = sample.fade_rgba;
-            }
-            if sample.tint_rgba[3] > out.tint_rgba[3] {
-                out.tint_rgba = sample.tint_rgba;
-            }
+            composite_src_over(&mut out.fade_rgba, sample.fade_rgba);
+            composite_src_over(&mut out.tint_rgba, sample.tint_rgba);
             out.blur_strength = out.blur_strength.max(sample.blur_strength);
             out.wobble_strength = out.wobble_strength.max(sample.wobble_strength);
             out.vignette_strength = out.vignette_strength.max(sample.vignette_strength);
         }
         out
+    }
+}
+
+/// Deterministic Porter-Duff source-over blend so newer `IMAD` modifiers cleanly layer on top
+/// of older ones (e.g. a later `MQ08AllBlackedOutISFX` always covers an earlier `WhiteISFX`).
+#[inline]
+fn composite_src_over(dst: &mut [f32; 4], src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    if sa <= 0.001 {
+        return;
+    }
+    let da = dst[3].clamp(0.0, 1.0);
+    let out_a = sa + da * (1.0 - sa);
+    if out_a > 1e-5 {
+        for c in 0..3 {
+            dst[c] = (src[c].clamp(0.0, 1.0) * sa + dst[c].clamp(0.0, 1.0) * da * (1.0 - sa))
+                / out_a;
+        }
+        dst[3] = out_a;
     }
 }
 
@@ -736,6 +801,11 @@ impl ScriptDirector {
     /// Pop the next ForceGreet actor FormID emitted by `StartConversation Player` or `PACK_TYPE_DIALOGUE`.
     pub fn pop_force_greet(&mut self) -> Option<u32> {
         self.pending_force_greets.pop_front()
+    }
+
+    /// True if any modal script prompt (message box or CharGen hook) is queued and awaiting input.
+    pub fn has_pending_modal_prompt(&self) -> bool {
+        !self.pending_mesg_queue.is_empty() || !self.pending_chargen_hooks.is_empty()
     }
 
     /// Boot a fresh New Game strictly via real `FalloutNV.esm` quests:
@@ -4210,5 +4280,127 @@ mod tests {
                 "Expected block type 0x{bt:04x} to fire!"
             );
         }
+    }
+
+    #[test]
+    fn imad_compositing_is_deterministic_by_apply_order_and_skippable() {
+        use openbryo_formats::esm::{ImadColorKey, ImadRecord};
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let white_id = 0x000A_C03C;
+        let black_id = 0x0002_6370;
+        let fade_id = 0x0012_0E95;
+        esm.imads.insert(
+            white_id,
+            ImadRecord {
+                form_id: white_id,
+                edid: "WhiteISFX".into(),
+                animatable: false,
+                duration: 0.0,
+                fade_keys: vec![ImadColorKey {
+                    time: 0.0,
+                    rgba: [1.0, 1.0, 1.0, 1.0],
+                }],
+                tint_keys: Vec::new(),
+                blur_keys: Vec::new(),
+                wobble_keys: Vec::new(),
+                radial_keys: Vec::new(),
+                is_blackout: false,
+            },
+        );
+        esm.imads.insert(
+            black_id,
+            ImadRecord {
+                form_id: black_id,
+                edid: "MQ08AllBlackedOutISFX".into(),
+                animatable: false,
+                duration: 0.0,
+                fade_keys: Vec::new(),
+                tint_keys: Vec::new(),
+                blur_keys: Vec::new(),
+                wobble_keys: Vec::new(),
+                radial_keys: Vec::new(),
+                is_blackout: true,
+            },
+        );
+        esm.imads.insert(
+            fade_id,
+            ImadRecord {
+                form_id: fade_id,
+                edid: "VCG01FadeInFromBlackISFX".into(),
+                animatable: true,
+                duration: 7.0,
+                fade_keys: vec![
+                    ImadColorKey {
+                        time: 0.0,
+                        rgba: [1.0, 1.0, 1.0, 1.0],
+                    },
+                    ImadColorKey {
+                        time: 1.0,
+                        rgba: [1.0, 1.0, 1.0, 0.0],
+                    },
+                ],
+                tint_keys: Vec::new(),
+                blur_keys: Vec::new(),
+                wobble_keys: Vec::new(),
+                radial_keys: Vec::new(),
+                is_blackout: false,
+            },
+        );
+
+        let mut st = ImageSpaceModifierState::default();
+        st.apply(white_id);
+        st.apply(black_id);
+        assert_eq!(st.active_ids(), vec![white_id, black_id]);
+        assert!(st.has_static_opaque_imad(&esm));
+        let c = st.composite(&esm);
+        assert!(c.fade_rgba[0] < 0.01 && c.fade_rgba[3] > 0.99, "newer blackout must win over earlier white: {:?}", c.fade_rgba);
+
+        // Re-applying white brings it to the top deterministically.
+        st.apply(white_id);
+        assert_eq!(st.active_ids(), vec![black_id, white_id]);
+        let c2 = st.composite(&esm);
+        assert!(c2.fade_rgba[0] > 0.99 && c2.fade_rgba[3] > 0.99);
+
+        // Skipping animatable fades leaves static holds intact.
+        st.apply(fade_id);
+        assert!(st.has_animatable_fade(&esm, 0.5));
+        assert!(st.skip_animatable_fades(&esm));
+        assert!(!st.is_active(fade_id));
+        assert!(st.has_static_opaque_imad(&esm));
+
+        // Removing static holds clears has_static_opaque_imad.
+        st.remove(white_id);
+        st.remove(black_id);
+        assert!(!st.has_static_opaque_imad(&esm));
     }
 }

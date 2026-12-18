@@ -417,12 +417,19 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
+                    // Scan the entire contiguous unescaped span in O(len) instead of
+                    // re-validating `&self.bytes[start..]` on every single byte (O(N^2)).
+                    // `"` (0x22) and `\` (0x5c) never appear inside multi-byte UTF-8 sequences.
                     let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..])
+                    while self.pos < self.bytes.len()
+                        && self.bytes[self.pos] != b'"'
+                        && self.bytes[self.pos] != b'\\'
+                    {
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| "invalid UTF-8".to_string())?;
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    out.push_str(s);
                 }
             }
         }

@@ -238,6 +238,15 @@ pub struct Vfs {
 }
 
 impl Vfs {
+    /// Create an empty virtual filesystem (used for pre-index boot splash when loading only from a `TexturePack`).
+    pub fn empty() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            loose_files: HashMap::new(),
+            archives: Vec::new(),
+        }
+    }
+
     pub fn open<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
         if !data_dir.is_dir() {
@@ -563,6 +572,14 @@ fn index_loose_dir(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) 
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n == ".openbryo")
+                .unwrap_or(false)
+            {
+                continue;
+            }
             index_loose_dir(root, &path, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {

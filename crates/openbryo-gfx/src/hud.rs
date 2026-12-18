@@ -1022,6 +1022,8 @@ pub struct HudState {
     pub rad_stage_label: Option<String>,
     pub weather_badge: Option<String>,
     pub toast: Option<String>,
+    /// Optional subtle bottom-center prompt shown above an active wake-up / `IMAD` fade (e.g. `[A / Enter] 跳过`).
+    pub skip_fade_hint: Option<String>,
     pub overlay: UiOverlay,
 }
 
@@ -1068,6 +1070,7 @@ impl Default for HudState {
             rad_stage_label: None,
             weather_badge: None,
             toast: None,
+            skip_fade_hint: None,
             overlay: UiOverlay::None,
         }
     }
@@ -1259,6 +1262,11 @@ impl HudRenderer {
     }
 
     pub fn new_with_font(gpu: &mut GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
+        let font = FontAtlas::from_config(font_cfg);
+        Self::new_with_atlas(gpu, font)
+    }
+
+    pub fn new_with_atlas(gpu: &mut GfxDevice, font: FontAtlas) -> Result<Self, String> {
         let shader = gpu.create_shader(&shader::HUD)?;
         const ATTRS: [VertexAttr; 3] = [
             VertexAttr {
@@ -1293,7 +1301,6 @@ impl HudRenderer {
             ..Default::default()
         })?;
 
-        let font = FontAtlas::from_config(font_cfg);
         let (aw, ah) = font.atlas_dims();
         let atlas_rgba = font.initial_rgba();
         let atlas_tex = gpu.create_texture(&TextureDesc {
@@ -1332,6 +1339,28 @@ impl HudRenderer {
 
     pub fn is_ttf(&self) -> bool {
         self.font.is_ttf()
+    }
+
+    pub fn replace_font_atlas(&mut self, gpu: &mut GfxDevice, font: FontAtlas) -> Result<(), String> {
+        let (aw, ah) = font.atlas_dims();
+        let atlas_rgba = font.initial_rgba();
+        let new_tex = gpu.create_texture(&TextureDesc {
+            width: aw as u32,
+            height: ah as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::nearest_clamp(),
+            mips: &[TextureMip {
+                width: aw as u32,
+                height: ah as u32,
+                data: &atlas_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "hud_font_atlas",
+        })?;
+        gpu.destroy_texture(self.atlas_tex);
+        self.atlas_tex = new_tex;
+        self.font = font;
+        Ok(())
     }
 
     /// Build HUD vertices, flush dirty glyph atlas rows, and upload the vertex buffer.
@@ -1496,20 +1525,135 @@ impl HudRenderer {
                         }
                     }
                 }
-                if !modal_open && !state.corner_notifications.is_empty() {
+                // Compute top-left corner notification clearance now; actual draw runs above `IMAD`
+                // fades so quest / script notifications remain legible during wake-up fades.
+                let corner_notif_start_y = if !modal_open && !state.corner_notifications.is_empty() {
+                    let start_y = if ny < right_stack_bottom && (right_obj_left - 18.0 * s) < 220.0 * s {
+                        right_stack_bottom + 5.0 * s
+                    } else {
+                        ny
+                    };
+                    let th = cv.text_h(s);
+                    let count = state
+                        .corner_notifications
+                        .iter()
+                        .take(3)
+                        .filter(|n| !n.is_empty())
+                        .count();
+                    left_notif_bottom = start_y + (count as f32) * (th + 12.0 * s);
+                    Some(start_y)
+                } else {
+                    None
+                };
+
+                // 3. Active base in-game HUD elements (covered by full-screen `IMAD` / fade veils)
+                let top_clear_y = left_notif_bottom.max(right_stack_bottom);
+                let bottom_center_top = if !modal_open {
+                    draw_ingame_hud(&mut cv, w, h, s, state, top_clear_y)
+                } else {
+                    h - 14.0 * s
+                };
+
+                // 3b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
+                //     Rendered ABOVE the 3D scene & base HUD (crosshair/HP/AP/compass) and BELOW
+                //     subtitles, welcome card, notifications, and modal overlays (Dialogue/Pause/CharGen).
+                if state.imad_vignette_alpha > 0.005 {
+                    let va = state.imad_vignette_alpha.clamp(0.0, 1.0);
+                    let band_x = (w * 0.065 * va.sqrt()).max(1.0);
+                    let band_y = (h * 0.075 * va.sqrt()).max(1.0);
+                    let a1 = (va * 128.0).min(175.0) as u8;
+                    let a2 = (va * 72.0).min(110.0) as u8;
+                    let a3 = (va * 30.0).min(55.0) as u8;
+                    // Top & bottom feathered vignette
+                    cv.rect(0.0, 0.0, w, band_y, [10, 8, 5, a1]);
+                    cv.rect(0.0, band_y, w, band_y, [14, 11, 7, a2]);
+                    cv.rect(0.0, band_y * 2.0, w, band_y, [18, 14, 9, a3]);
+                    cv.rect(0.0, h - band_y, w, band_y, [10, 8, 5, a1]);
+                    cv.rect(0.0, h - band_y * 2.0, w, band_y, [14, 11, 7, a2]);
+                    cv.rect(0.0, h - band_y * 3.0, w, band_y, [18, 14, 9, a3]);
+                    // Left & right feathered vignette
+                    cv.rect(0.0, 0.0, band_x, h, [10, 8, 5, a1]);
+                    cv.rect(band_x, 0.0, band_x, h, [14, 11, 7, a2]);
+                    cv.rect(band_x * 2.0, 0.0, band_x, h, [18, 14, 9, a3]);
+                    cv.rect(w - band_x, 0.0, band_x, h, [10, 8, 5, a1]);
+                    cv.rect(w - band_x * 2.0, 0.0, band_x, h, [14, 11, 7, a2]);
+                    cv.rect(w - band_x * 3.0, 0.0, band_x, h, [18, 14, 9, a3]);
+                }
+                if state.imad_tint_rgba[3] > 0.005 {
+                    let tr = (state.imad_tint_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    let tg = (state.imad_tint_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    let tb = (state.imad_tint_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    let ta = (state.imad_tint_rgba[3].clamp(0.0, 0.72) * 255.0) as u8;
+                    cv.rect(0.0, 0.0, w, h, [tr, tg, tb, ta]);
+                }
+                if state.imad_fade_rgba[3] > 0.005 {
+                    let fr = (state.imad_fade_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fg = (state.imad_fade_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fb = (state.imad_fade_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    let fa = (state.imad_fade_rgba[3].clamp(0.0, 1.0) * 255.0) as u8;
+                    cv.rect(0.0, 0.0, w, h, [fr, fg, fb, fa]);
+                }
+                if state.imad_splatter_alpha > 0.005 {
+                    let sa = (state.imad_splatter_alpha.clamp(0.0, 0.85) * 145.0) as u8;
+                    let rim = (h * 0.07).max(6.0);
+                    cv.rect(0.0, 0.0, w, rim, [135, 16, 12, sa]);
+                    cv.rect(0.0, h - rim, w, rim, [135, 16, 12, sa]);
+                }
+
+                // 3c. Smooth scene transition / clinic wake-up fade overlay (same single HUD draw call!)
+                if state.scene_fade_alpha > 0.005 {
+                    let a = state.scene_fade_alpha.clamp(0.0, 1.0);
+                    if state.scene_fade_warm {
+                        // Authentic Doc Mitchell clinic bed wake-up warm sepia vignette + smooth feathered eyelids
+                        let veil_a = (a * 145.0) as u8;
+                        cv.rect(0.0, 0.0, w, h, [16, 11, 6, veil_a]);
+                        // Smooth 3-step feathered side-edge vignette (zero harsh vertical seam!)
+                        let side_band = (w * 0.055 * a.sqrt()).max(1.0);
+                        let s1 = (a * 110.0).min(140.0) as u8;
+                        let s2 = (a * 62.0).min(90.0) as u8;
+                        let s3 = (a * 26.0).min(48.0) as u8;
+                        cv.rect(0.0, 0.0, side_band, h, [6, 4, 2, s1]);
+                        cv.rect(side_band, 0.0, side_band, h, [8, 5, 3, s2]);
+                        cv.rect(side_band * 2.0, 0.0, side_band, h, [10, 7, 4, s3]);
+                        cv.rect(w - side_band, 0.0, side_band, h, [6, 4, 2, s1]);
+                        cv.rect(w - side_band * 2.0, 0.0, side_band, h, [8, 5, 3, s2]);
+                        cv.rect(w - side_band * 3.0, 0.0, side_band, h, [10, 7, 4, s3]);
+                        // Upper & lower eyelids with multi-band feathered inner rim
+                        let lid_h = (h * 0.44 * a).min(h * 0.49);
+                        if lid_h > 1.0 {
+                            let lid_a = (a.powf(0.45) * 255.0).min(255.0) as u8;
+                            cv.rect(0.0, 0.0, w, lid_h, [4, 3, 2, lid_a]);
+                            cv.rect(0.0, h - lid_h, w, lid_h, [4, 3, 2, lid_a]);
+                            let feather = (34.0 * s * a.sqrt()).min(h * 0.16);
+                            let step = feather / 3.0;
+                            let f1 = ((lid_a as f32) * 0.64) as u8;
+                            let f2 = ((lid_a as f32) * 0.36) as u8;
+                            let f3 = ((lid_a as f32) * 0.15) as u8;
+                            cv.rect(0.0, lid_h, w, step, [8, 5, 3, f1]);
+                            cv.rect(0.0, lid_h + step, w, step, [12, 8, 4, f2]);
+                            cv.rect(0.0, lid_h + step * 2.0, w, step, [14, 10, 5, f3]);
+                            cv.rect(0.0, h - lid_h - step, w, step, [8, 5, 3, f1]);
+                            cv.rect(0.0, h - lid_h - step * 2.0, w, step, [12, 8, 4, f2]);
+                            cv.rect(0.0, h - lid_h - step * 3.0, w, step, [14, 10, 5, f3]);
+                        }
+                    } else {
+                        let fade_a = (a * 255.0) as u8;
+                        cv.rect(0.0, 0.0, w, h, [0, 0, 0, fade_a]);
+                    }
+                }
+
+                // 3d. Legible overlays above `IMAD` / wake-up fade: corner notifications, ambient
+                //     NPC subtitles, opening welcome card, and optional skip-fade prompt.
+                if let Some(mut cny) = corner_notif_start_y {
                     let max_nw = (w * 0.48).min(300.0 * s);
                     let pad_x = 8.0 * s;
                     let pad_y = 4.0 * s;
                     let th = cv.text_h(s);
-                    // Avoid colliding with the top-right objective strip at narrow 640x480 widths
-                    if ny < right_stack_bottom && (right_obj_left - 18.0 * s) < 220.0 * s {
-                        ny = right_stack_bottom + 5.0 * s;
-                    }
                     for note in state.corner_notifications.iter().take(3) {
                         if note.is_empty() {
                             continue;
                         }
-                        let row_max_w = if ny < right_stack_bottom {
+                        let row_max_w = if cny < right_stack_bottom {
                             (right_obj_left - 18.0 * s).max(120.0 * s).min(max_nw)
                         } else {
                             max_nw
@@ -1519,18 +1663,37 @@ impl HudRenderer {
                         let bw = (tw + pad_x * 2.0 + 4.0 * s).min(row_max_w);
                         let bh = th + pad_y * 2.0;
                         let bx = 10.0 * s;
-                        cv.panel(bx, ny, bw, bh, 1.2 * s, COL_BG, COL_AMBER);
-                        cv.rect(bx, ny, (3.0 * s).max(2.0), bh, COL_AMBER_BRIGHT);
-                        cv.text_shadow(bx + pad_x + 3.0 * s, ny + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
-                        ny += bh + 4.0 * s;
+                        cv.panel(bx, cny, bw, bh, 1.2 * s, COL_BG, COL_AMBER);
+                        cv.rect(bx, cny, (3.0 * s).max(2.0), bh, COL_AMBER_BRIGHT);
+                        cv.text_shadow(bx + pad_x + 3.0 * s, cny + pad_y, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
+                        cny += bh + 4.0 * s;
                     }
-                    left_notif_bottom = ny;
                 }
-
-                // 3. Active in-game HUD elements
                 if !modal_open {
-                    let top_clear_y = left_notif_bottom.max(right_stack_bottom);
-                    draw_ingame_hud(&mut cv, w, h, s, state, top_clear_y);
+                    draw_ingame_subtitles_and_banner(
+                        &mut cv,
+                        w,
+                        h,
+                        s,
+                        state,
+                        top_clear_y,
+                        bottom_center_top,
+                    );
+                    if let Some(hint) = state.skip_fade_hint.as_deref() {
+                        if !hint.is_empty() {
+                            let pad_x = 10.0 * s;
+                            let pad_y = 4.0 * s;
+                            let th = cv.text_h(s);
+                            let txt = cv.truncate(hint, s, w - 32.0 * s);
+                            let tw = cv.measure(&txt, s);
+                            let bw = tw + pad_x * 2.0;
+                            let bh = th + pad_y * 2.0;
+                            let bx = ((w - bw) * 0.5).floor();
+                            let by = (h - bh - 14.0 * s).floor();
+                            cv.panel(bx, by, bw, bh, 1.2 * s, [12, 9, 5, 200], COL_AMBER_DIM);
+                            cv.text_shadow(bx + pad_x, by + pad_y, s, &txt, COL_AMBER, COL_SHADOW);
+                        }
+                    }
                 }
 
                 // 4. Notification toast (suppressed behind full-frame modals to keep framing clean)
@@ -1609,93 +1772,6 @@ impl HudRenderer {
                     UiOverlay::Casino(csn) => draw_casino_overlay(&mut cv, w, h, s, lang, csn),
                 }
 
-                // 5b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
-                //     Rendered in the same single 2D HUD batch with ZERO extra FBO passes on Mali-G31!
-                if state.imad_vignette_alpha > 0.005 {
-                    let va = state.imad_vignette_alpha.clamp(0.0, 1.0);
-                    let band_x = (w * 0.065 * va.sqrt()).max(1.0);
-                    let band_y = (h * 0.075 * va.sqrt()).max(1.0);
-                    let a1 = (va * 128.0).min(175.0) as u8;
-                    let a2 = (va * 72.0).min(110.0) as u8;
-                    let a3 = (va * 30.0).min(55.0) as u8;
-                    // Top & bottom feathered vignette
-                    cv.rect(0.0, 0.0, w, band_y, [10, 8, 5, a1]);
-                    cv.rect(0.0, band_y, w, band_y, [14, 11, 7, a2]);
-                    cv.rect(0.0, band_y * 2.0, w, band_y, [18, 14, 9, a3]);
-                    cv.rect(0.0, h - band_y, w, band_y, [10, 8, 5, a1]);
-                    cv.rect(0.0, h - band_y * 2.0, w, band_y, [14, 11, 7, a2]);
-                    cv.rect(0.0, h - band_y * 3.0, w, band_y, [18, 14, 9, a3]);
-                    // Left & right feathered vignette
-                    cv.rect(0.0, 0.0, band_x, h, [10, 8, 5, a1]);
-                    cv.rect(band_x, 0.0, band_x, h, [14, 11, 7, a2]);
-                    cv.rect(band_x * 2.0, 0.0, band_x, h, [18, 14, 9, a3]);
-                    cv.rect(w - band_x, 0.0, band_x, h, [10, 8, 5, a1]);
-                    cv.rect(w - band_x * 2.0, 0.0, band_x, h, [14, 11, 7, a2]);
-                    cv.rect(w - band_x * 3.0, 0.0, band_x, h, [18, 14, 9, a3]);
-                }
-                if state.imad_tint_rgba[3] > 0.005 {
-                    let tr = (state.imad_tint_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
-                    let tg = (state.imad_tint_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
-                    let tb = (state.imad_tint_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
-                    let ta = (state.imad_tint_rgba[3].clamp(0.0, 0.72) * 255.0) as u8;
-                    cv.rect(0.0, 0.0, w, h, [tr, tg, tb, ta]);
-                }
-                if state.imad_fade_rgba[3] > 0.005 {
-                    let fr = (state.imad_fade_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
-                    let fg = (state.imad_fade_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
-                    let fb = (state.imad_fade_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
-                    let fa = (state.imad_fade_rgba[3].clamp(0.0, 1.0) * 255.0) as u8;
-                    cv.rect(0.0, 0.0, w, h, [fr, fg, fb, fa]);
-                }
-                if state.imad_splatter_alpha > 0.005 {
-                    let sa = (state.imad_splatter_alpha.clamp(0.0, 0.85) * 145.0) as u8;
-                    let rim = (h * 0.07).max(6.0);
-                    cv.rect(0.0, 0.0, w, rim, [135, 16, 12, sa]);
-                    cv.rect(0.0, h - rim, w, rim, [135, 16, 12, sa]);
-                }
-
-                // 6. Smooth scene transition / clinic wake-up fade overlay (same single HUD draw call!)
-                if state.scene_fade_alpha > 0.005 {
-                    let a = state.scene_fade_alpha.clamp(0.0, 1.0);
-                    if state.scene_fade_warm {
-                        // Authentic Doc Mitchell clinic bed wake-up warm sepia vignette + smooth feathered eyelids
-                        let veil_a = (a * 145.0) as u8;
-                        cv.rect(0.0, 0.0, w, h, [16, 11, 6, veil_a]);
-                        // Smooth 3-step feathered side-edge vignette (zero harsh vertical seam!)
-                        let side_band = (w * 0.055 * a.sqrt()).max(1.0);
-                        let s1 = (a * 110.0).min(140.0) as u8;
-                        let s2 = (a * 62.0).min(90.0) as u8;
-                        let s3 = (a * 26.0).min(48.0) as u8;
-                        cv.rect(0.0, 0.0, side_band, h, [6, 4, 2, s1]);
-                        cv.rect(side_band, 0.0, side_band, h, [8, 5, 3, s2]);
-                        cv.rect(side_band * 2.0, 0.0, side_band, h, [10, 7, 4, s3]);
-                        cv.rect(w - side_band, 0.0, side_band, h, [6, 4, 2, s1]);
-                        cv.rect(w - side_band * 2.0, 0.0, side_band, h, [8, 5, 3, s2]);
-                        cv.rect(w - side_band * 3.0, 0.0, side_band, h, [10, 7, 4, s3]);
-                        // Upper & lower eyelids with multi-band feathered inner rim
-                        let lid_h = (h * 0.44 * a).min(h * 0.49);
-                        if lid_h > 1.0 {
-                            let lid_a = (a.powf(0.45) * 255.0).min(255.0) as u8;
-                            cv.rect(0.0, 0.0, w, lid_h, [4, 3, 2, lid_a]);
-                            cv.rect(0.0, h - lid_h, w, lid_h, [4, 3, 2, lid_a]);
-                            let feather = (34.0 * s * a.sqrt()).min(h * 0.16);
-                            let step = feather / 3.0;
-                            let f1 = ((lid_a as f32) * 0.64) as u8;
-                            let f2 = ((lid_a as f32) * 0.36) as u8;
-                            let f3 = ((lid_a as f32) * 0.15) as u8;
-                            cv.rect(0.0, lid_h, w, step, [8, 5, 3, f1]);
-                            cv.rect(0.0, lid_h + step, w, step, [12, 8, 4, f2]);
-                            cv.rect(0.0, lid_h + step * 2.0, w, step, [14, 10, 5, f3]);
-                            cv.rect(0.0, h - lid_h - step, w, step, [8, 5, 3, f1]);
-                            cv.rect(0.0, h - lid_h - step * 2.0, w, step, [12, 8, 4, f2]);
-                            cv.rect(0.0, h - lid_h - step * 3.0, w, step, [14, 10, 5, f3]);
-                        }
-                    } else {
-                        let fade_a = (a * 255.0) as u8;
-                        cv.rect(0.0, 0.0, w, h, [0, 0, 0, fade_a]);
-                    }
-                }
-
                 cv.verts
                 }
             }
@@ -1740,7 +1816,7 @@ fn draw_ingame_hud(
     s: f32,
     state: &HudState,
     telemetry_bottom: f32,
-) {
+) -> f32 {
     let lang = state.lang;
     let th = cv.text_h(s);
 
@@ -2128,6 +2204,19 @@ fn draw_ingame_hud(
         }
     }
 
+    bottom_center_top
+}
+
+fn draw_ingame_subtitles_and_banner(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    state: &HudState,
+    telemetry_bottom: f32,
+    bottom_center_top: f32,
+) {
+    let th = cv.text_h(s);
     // 7b. Non-intrusive bottom-center ambient NPC `HELLO` voice bark subtitle
     if let Some((speaker, line)) = &state.ambient_subtitle {
         if !line.is_empty() {
@@ -2166,12 +2255,14 @@ fn draw_ingame_hud(
         }
     }
 
-    // 8. Opening welcome card
+    // 8. Opening welcome card (drawn above `IMAD` / wake-up fade without a heavy darkening scrim)
     if let Some((title, subtitle, alpha)) = &state.intro_banner {
         let a = alpha.clamp(0.0, 1.0);
         if a > 0.01 {
-            let fade_scrim = (a * 140.0) as u8;
-            cv.rect(0.0, 0.0, w, h, [14, 10, 5, fade_scrim]);
+            if state.imad_fade_rgba[3] < 0.25 && state.scene_fade_alpha < 0.25 {
+                let fade_scrim = (a * 88.0) as u8;
+                cv.rect(0.0, 0.0, w, h, [14, 10, 5, fade_scrim]);
+            }
             let max_px = w - 64.0 * s;
             let t_txt = cv.truncate(title, s, max_px);
             let s_txt = cv.truncate(subtitle, s, max_px);
