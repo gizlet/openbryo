@@ -4190,83 +4190,11 @@ impl Renderer {
         params: &RenderParams<'_>,
         out_path: P,
     ) -> Result<FrameStats, String> {
-        let w = width.max(1);
-        let h = height.max(1);
-
-        let mut fbo = 0;
-        let mut color_rb = 0;
-        let mut depth_rb = 0;
-        let stats;
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-
-        unsafe {
-            (self.gl.GenFramebuffers)(1, &mut fbo);
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-
-            (self.gl.GenRenderbuffers)(1, &mut color_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, color_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_RGBA8, w, h);
-            (self.gl.FramebufferRenderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_RENDERBUFFER,
-                color_rb,
-            );
-
-            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-            (self.gl.FramebufferRenderbuffer)(
-                GL_FRAMEBUFFER,
-                GL_DEPTH_ATTACHMENT,
-                GL_RENDERBUFFER,
-                depth_rb,
-            );
-
-            let status = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-                (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-                (self.gl.DeleteRenderbuffers)(1, &color_rb);
-                (self.gl.DeleteFramebuffers)(1, &fbo);
-                return Err(format!("offscreen FBO incomplete: 0x{status:x}"));
-            }
-
-            stats = self.render_into_fbo(fbo, camera, w, h, params);
-
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-            (self.gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
-            (self.gl.ReadPixels)(
-                0,
-                0,
-                w,
-                h,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels.as_mut_ptr() as *mut c_void,
-            );
-
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-            (self.gl.DeleteRenderbuffers)(1, &color_rb);
-            (self.gl.DeleteFramebuffers)(1, &fbo);
-        }
-
-        // Write binary P6 PPM (flipping vertically from OpenGL bottom-left to image top-left).
-        let mut f = File::create(out_path.as_ref())
-            .map_err(|e| format!("failed to create PPM {}: {e}", out_path.as_ref().display()))?;
-        write!(f, "P6\n{w} {h}\n255\n").map_err(|e| format!("PPM header write failed: {e}"))?;
-        let mut row_rgb = vec![0u8; (w as usize) * 3];
-        for y in (0..h as usize).rev() {
-            let row_src = &pixels[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            for x in 0..w as usize {
-                row_rgb[x * 3] = row_src[x * 4];
-                row_rgb[x * 3 + 1] = row_src[x * 4 + 1];
-                row_rgb[x * 3 + 2] = row_src[x * 4 + 2];
-            }
-            f.write_all(&row_rgb)
-                .map_err(|e| format!("PPM write failed: {e}"))?;
-        }
+        let target = OffscreenTarget::create(&self.gl, width, height, GL_LINEAR)?;
+        let stats = self.render_into_fbo(target.fbo, camera, target.width, target.height, params);
+        let res = target.save_ppm(&self.gl, out_path);
+        target.destroy(&self.gl);
+        res?;
         Ok(stats)
     }
 }
