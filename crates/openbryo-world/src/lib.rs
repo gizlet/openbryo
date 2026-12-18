@@ -5,6 +5,7 @@ pub mod director;
 pub mod gameplay;
 pub mod identity;
 pub mod layer3;
+pub mod music;
 pub mod navmesh;
 pub mod physics;
 pub mod polish;

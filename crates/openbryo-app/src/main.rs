@@ -2,6 +2,7 @@ mod authentic_polish_test;
 mod ch1_complete_test;
 mod engine_stage1_test;
 mod engine_stage2_test;
+mod engine_stage3_test;
 mod frontend;
 mod frontend_test;
 mod living_world_test;
@@ -27,10 +28,11 @@ use std::time::Instant;
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::{discover_plugins_txt, EsmIndex, FurnitureKind};
+use openbryo_formats::lip::{parse_fnv_lip, periodic_eye_blink, LipPose, LipTrack};
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
-use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation};
+use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation, OUTPUT_SAMPLE_RATE};
 use openbryo_gfx::font::FontConfig;
 use openbryo_gfx::gl::Gl;
 use openbryo_gfx::hud::{
@@ -74,7 +76,7 @@ use openbryo_pack::obvid::ObvidAudioKind;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
-    reskin_actor_death_collapse, reskin_actor_with_kf_mode, reskin_actor_with_kf_speaking,
+    reskin_actor_death_collapse, reskin_actor_with_kf_lip_pose, reskin_actor_with_kf_mode,
     ActorAnimKind, AnimLibrary,
 };
 use openbryo_world::cheats;
@@ -84,9 +86,10 @@ use openbryo_world::director::{
     ScriptDirector,
 };
 use openbryo_world::gameplay::{
-    detonate_placed_explosives_for_owner, required_lockpick_skill, step_dynamite_projectiles,
-    step_placed_explosives, throw_dynamite, ActiveDynamite, BarterActionOutcome, BarterPane,
-    BarterSession, CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect,
+    detonate_active_explosives_for_owner, detonate_placed_explosives_for_owner,
+    required_lockpick_skill, step_explosives, step_placed_explosives, throw_dynamite,
+    throw_explosive_from_esm, ActiveDynamite, BarterActionOutcome, BarterPane, BarterSession,
+    CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect, ExplosiveKind,
     LockpickOutcome, LockpickSession, LockpickTargetKind, PlacedExplosive, TerminalGuessOutcome,
     TerminalHackSession, VatsBodyPart, VatsSession, DYNAMITE_FUSE_SECS,
 };
@@ -100,6 +103,7 @@ use openbryo_world::identity::{
     door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
     is_joe_cobb, is_stimpak_item, is_sunny_smiles, is_trudy, is_victor, utf8_preview,
 };
+use openbryo_world::music::{MusicContext, MusicDirector};
 use openbryo_world::physics::{
     raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
     PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
@@ -108,7 +112,8 @@ use openbryo_world::polish::{
     apply_sleep_or_wait, attempt_pickpocket_plant, attempt_pickpocket_steal, build_pickpocket_rows,
     commit_theft, ensure_npc_pickpocket_inventory, is_bed_owned, is_bed_owned_with_rpg,
     is_container_stealing_with_rpg, is_item_stealing, is_item_stealing_with_rpg,
-    is_world_radio_on, step_speaking_motion, toggle_world_radio, ClinicWakeupState, LocalMapData,
+    is_world_radio_on, speaking_offsets_from_lip, step_speaking_motion, toggle_world_radio,
+    ClinicWakeupState, LocalMapData,
     LocalMapNpcKind, PickpocketMode, PickpocketOutcome, SleepWaitState, TheftOutcome,
 };
 use openbryo_world::portal::{
@@ -213,6 +218,7 @@ struct CliArgs {
     test_route_a_phase4: bool,
     test_engine_stage1: bool,
     test_engine_stage2: bool,
+    test_engine_stage3: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -270,6 +276,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_route_a_phase4 = false;
     let mut test_engine_stage1 = false;
     let mut test_engine_stage2 = false;
+    let mut test_engine_stage3 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -399,6 +406,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-route-a-phase4" => test_route_a_phase4 = true,
             "--test-engine-stage1" => test_engine_stage1 = true,
             "--test-engine-stage2" => test_engine_stage2 = true,
+            "--test-engine-stage3" => test_engine_stage3 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -462,6 +470,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_route_a_phase4,
         test_engine_stage1,
         test_engine_stage2,
+        test_engine_stage3,
         bench_pack,
         cam_override,
     })
@@ -543,6 +552,8 @@ fn print_usage() {
           --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
           --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
           --test-engine-stage1    Run automated Generic Engine Stage 1 SCDA Opcodes, Light+Noise+Witness Stealth & Pickpocket tests\n\
+          --test-engine-stage2    Run automated Generic Engine Stage 2 Weapon Mods (IMOD), Special Ammo (AMEF), Disguises & Hardcore tests\n\
+          --test-engine-stage3    Run automated Generic Engine Stage 3 .lip Lip-Sync, MUSC Music Director & Explosive/Knockdown Physics tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -1991,6 +2002,8 @@ fn apply_kf_animations_prioritized(
         }
         let is_priority = dialogue_actor_idx == Some(i)
             || rt.speaking_level > 0.05
+            || rt.lip_pose.active
+            || rt.lip_pose.blink > 0.08
             || matches!(
                 rt.state,
                 ActorAiState::Walk
@@ -2053,21 +2066,43 @@ fn apply_kf_animations_prioritized(
         };
         if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
             let t = anim_time + actor.phase * 0.73;
-            let (bones, _) = if rt.speaking_level > 0.005 {
-                let p = rt.speaking_phase;
-                let tau = std::f32::consts::TAU;
-                let nod_wave =
-                    (p * 3.4 * tau * 0.5).sin() * 0.65 + (p * 4.9 * tau * 0.5).sin() * 0.35;
-                let yaw_wave = (p * 1.45 * tau * 0.5).sin();
-                let spine_wave = (p * 1.85 * tau * 0.5).sin();
-                reskin_actor_with_kf_speaking(
+            let (bones, _) = if rt.speaking_level > 0.005
+                || rt.lip_pose.active
+                || rt.lip_pose.blink > 0.05
+            {
+                let (hp, hy, hr, sp) = if rt.lip_pose.active {
+                    let off = speaking_offsets_from_lip(
+                        rt.lip_pose,
+                        rt.speaking_level,
+                        rt.speaking_phase,
+                    );
+                    (off.head_pitch_rad, off.head_yaw_rad, off.head_roll_rad, off.spine_pitch_rad)
+                } else if rt.speaking_level > 0.005 {
+                    let p = rt.speaking_phase;
+                    let tau = std::f32::consts::TAU;
+                    let nod_wave =
+                        (p * 3.4 * tau * 0.5).sin() * 0.65 + (p * 4.9 * tau * 0.5).sin() * 0.35;
+                    let yaw_wave = (p * 1.45 * tau * 0.5).sin();
+                    let spine_wave = (p * 1.85 * tau * 0.5).sin();
+                    (
+                        nod_wave * 6.5_f32.to_radians() * rt.speaking_level,
+                        yaw_wave * 4.2_f32.to_radians() * rt.speaking_level,
+                        0.0,
+                        spine_wave * 2.5_f32.to_radians() * rt.speaking_level,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                reskin_actor_with_kf_lip_pose(
                     actor,
                     clip,
                     t,
                     true,
-                    nod_wave * 6.5_f32.to_radians() * rt.speaking_level,
-                    yaw_wave * 4.2_f32.to_radians() * rt.speaking_level,
-                    spine_wave * 2.5_f32.to_radians() * rt.speaking_level,
+                    hp,
+                    hy,
+                    hr,
+                    sp,
+                    rt.lip_pose,
                     &mut skin_bufs[i],
                 )
             } else {
@@ -3705,6 +3740,16 @@ fn build_hud_state(
                 .collect(),
             selected: sess.selected,
             voice_playing,
+            active_lip_pose: scene
+                .actors
+                .iter()
+                .zip(runtimes.iter())
+                .find(|(a, _)| {
+                    (sess.speaker_ref_id != 0 && a.form_id == sess.speaker_ref_id)
+                        || a.base_id == sess.speaker_base_id
+                })
+                .map(|(_, r)| r.lip_pose)
+                .filter(|p| p.active),
         }),
         AppOverlay::CharGen(cg) => UiOverlay::CharGen(cg.to_ui(rpg)),
         AppOverlay::LevelUp(lu) => UiOverlay::LevelUp(lu.to_ui(rpg)),
@@ -4860,6 +4905,38 @@ fn apply_radio_station(
     }
 }
 
+fn resolve_voice_lip_track(
+    vt: &str,
+    info_id: u32,
+    resp_num: u8,
+    matched_ogg_path: Option<&str>,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    clip_samples: Option<&[i16]>,
+) -> Option<LipTrack> {
+    if let Some(lpack) = packed.and_then(PackedDataset::lips) {
+        if let Ok(Some(track)) = lpack.read_lip(vt, info_id, resp_num) {
+            return Some(track);
+        }
+    }
+    if let Some(ogg_p) = matched_ogg_path {
+        if let Some(lip_p) = vfs.find_paired_lip(ogg_p) {
+            if let Ok(raw) = vfs.read(&lip_p) {
+                if let Ok(track) = parse_fnv_lip(&raw) {
+                    return Some(track);
+                }
+            }
+        }
+    } else if let Some(lip_p) = vfs.find_voice_lip(vt, info_id, resp_num, None) {
+        if let Ok(raw) = vfs.read(&lip_p) {
+            if let Ok(track) = parse_fnv_lip(&raw) {
+                return Some(track);
+            }
+        }
+    }
+    clip_samples.map(|pcm| LipTrack::from_pcm_envelope_channels(pcm, OUTPUT_SAMPLE_RATE, 2))
+}
+
 fn play_dialogue_voice_line(
     sess: &DialogueSession,
     esm: &EsmIndex,
@@ -4874,6 +4951,7 @@ fn play_dialogue_voice_line(
     else {
         return false;
     };
+    let mut matched_ogg: Option<String> = None;
     let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
         vpack
             .read_voice(vt, info_id, resp_num)
@@ -4896,14 +4974,26 @@ fn play_dialogue_voice_line(
                 )
             })
         });
-        vfs.find_voice_ogg(vt, info_id, resp_num, hint.as_deref())
-            .and_then(|p| vfs.read(&p).ok())
+        let found = vfs.find_voice_ogg(vt, info_id, resp_num, hint.as_deref());
+        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
+        matched_ogg = found;
+        data
     });
 
     if let Some(bytes) = raw_bytes {
         if let Ok(clip) = decode_audio_auto(&bytes) {
             if !clip.samples.is_empty() {
+                let lip = resolve_voice_lip_track(
+                    vt,
+                    info_id,
+                    resp_num,
+                    matched_ogg.as_deref(),
+                    packed,
+                    vfs,
+                    Some(&clip.samples),
+                );
                 audio.play_voice_clip(clip, 1.0);
+                audio.set_voice_lip_track(lip);
                 return true;
             }
         }
@@ -4921,6 +5011,7 @@ fn play_ambient_bark_voice(
     let Some(vt) = bark.voice_type_edid.as_deref() else {
         return false;
     };
+    let mut matched_ogg: Option<String> = None;
     let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
         vpack
             .read_voice(vt, bark.info_id, bark.response_num)
@@ -4931,14 +5022,26 @@ fn play_ambient_bark_voice(
         None
     }
     .or_else(|| {
-        vfs.find_voice_ogg(vt, bark.info_id, bark.response_num, bark.voice_hint.as_deref())
-            .and_then(|p| vfs.read(&p).ok())
+        let found = vfs.find_voice_ogg(vt, bark.info_id, bark.response_num, bark.voice_hint.as_deref());
+        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
+        matched_ogg = found;
+        data
     });
 
     if let Some(bytes) = raw_bytes {
         if let Ok(clip) = decode_audio_auto(&bytes) {
             if !clip.samples.is_empty() {
+                let lip = resolve_voice_lip_track(
+                    vt,
+                    bark.info_id,
+                    bark.response_num,
+                    matched_ogg.as_deref(),
+                    packed,
+                    vfs,
+                    Some(&clip.samples),
+                );
                 audio.play_voice_clip(clip, 0.82);
+                audio.set_voice_lip_track(lip);
                 return true;
             }
         }
@@ -4962,6 +5065,7 @@ fn play_scene_speech_voice(
     } else {
         None
     };
+    let mut matched_ogg: Option<String> = None;
     let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
         vpack
             .read_voice(vt, ev.info_form_id, ev.response_num)
@@ -4972,14 +5076,26 @@ fn play_scene_speech_voice(
         None
     }
     .or_else(|| {
-        vfs.find_voice_ogg(vt, ev.info_form_id, ev.response_num, hint)
-            .and_then(|p| vfs.read(&p).ok())
+        let found = vfs.find_voice_ogg(vt, ev.info_form_id, ev.response_num, hint);
+        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
+        matched_ogg = found;
+        data
     });
 
     if let Some(bytes) = raw_bytes {
         if let Ok(clip) = decode_audio_auto(&bytes) {
             if !clip.samples.is_empty() {
+                let lip = resolve_voice_lip_track(
+                    vt,
+                    ev.info_form_id,
+                    ev.response_num,
+                    matched_ogg.as_deref(),
+                    packed,
+                    vfs,
+                    Some(&clip.samples),
+                );
                 audio.play_voice_clip(clip, 0.90);
+                audio.set_voice_lip_track(lip);
                 return true;
             }
         }
@@ -5557,6 +5673,20 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Generic Engine Stage 2 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_stage3 {
+        if let Err(e) = engine_stage3_test::run_test_engine_stage3(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.data_dir,
+            &args.world,
+        ) {
+            eprintln!("Generic Engine Stage 3 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7160,6 +7290,54 @@ fn main() {
                     )
                     .with_speaker_ref(a.form_id);
                     if is_closeup {
+                        // Load real `.lip` (or PCM envelope fallback) so the close-up captures live
+                        // syllable articulation, expressive head tilt, and the HUD cadence meter.
+                        let live_pose = sess
+                            .current_voice_line()
+                            .and_then(|(_, _, info_id, resp_num)| {
+                                let vt = esm.resolve_actor_voice_type(a.base_id, a.is_creature)?;
+                                let track = resolve_voice_lip_track(
+                                    vt,
+                                    info_id,
+                                    resp_num,
+                                    None,
+                                    packed.as_ref(),
+                                    &vfs,
+                                    None,
+                                )?;
+                                track
+                                    .samples
+                                    .iter()
+                                    .max_by(|x, y| x.jaw_open.total_cmp(&y.jaw_open))
+                                    .map(|f| track.sample(f.time_s))
+                            })
+                            .unwrap_or(LipPose {
+                                jaw_open: 0.68,
+                                lip_round: 0.34,
+                                lip_wide: 0.28,
+                                blink: 0.0,
+                                brow_raise: 0.42,
+                                head_pitch: 0.04,
+                                head_yaw: -0.05,
+                                head_roll: 0.03,
+                                dominant_viseme: 0,
+                                active: true,
+                            });
+                        runtimes[aidx].speaking_level = 1.0;
+                        runtimes[aidx].speaking_phase = 0.72;
+                        runtimes[aidx].lip_pose = live_pose;
+                        apply_kf_animations_prioritized(
+                            scene,
+                            runtimes,
+                            &mut anim_lib,
+                            &vfs,
+                            &renderer,
+                            &mut actor_skin_bufs,
+                            player.eye_pos(),
+                            kf_t,
+                            true,
+                            Some(aidx),
+                        );
                         while sess.has_more_pages() {
                             sess.advance_page();
                         }
@@ -7375,6 +7553,21 @@ fn main() {
                     .map(|(i, _)| runtimes[i].pos)
                     .unwrap_or(Vec3::new(-68660.0, 2040.0, 8360.0));
                 let blast_center = Vec3::new(joe_pos.x + 25.0, joe_pos.y + 45.0, joe_pos.z + 65.0);
+                // Apply real directional knockback/tumble to nearby hostile actors for physics framing.
+                for (ai, (actor, rt)) in scene.actors.iter().zip(runtimes.iter_mut()).enumerate() {
+                    if rt.is_alive_active() && (rt.hostile || actor.faction == openbryo_world::actors::FactionGroup::PowderGangers) {
+                        let away = rt.pos.sub(blast_center);
+                        if away.length() < 420.0 {
+                            rt.apply_knockback(away, 13.5);
+                            for _ in 0..8 {
+                                if rt.step_knockback(1.0 / 30.0, &scene.collider) {
+                                    rt.update_aabb_public(actor);
+                                }
+                            }
+                            let _ = ai;
+                        }
+                    }
+                }
                 if args.cam_override.is_none() {
                     let cam_foot = Vec3::new(-68615.0, 2710.0, joe_pos.z + 40.0);
                     let mut p = PlayerController::spawn_grounded(
@@ -7402,6 +7595,38 @@ fn main() {
                     true,
                 );
                 camera = camera_from_player(player, scene, 68.0);
+                // Simulate a secondary bounced dynamite stick arc + bounce dust puff + armed mine
+                let mut arc_dyn = throw_dynamite(
+                    player.eye_pos().add(Vec3::new(30.0, -40.0, -10.0)),
+                    blast_center.sub(player.eye_pos()).normalize_or_z(),
+                    rpg.skill(Skill::Explosives),
+                );
+                arc_dyn.pos = blast_center.add(Vec3::new(68.0, 96.0, 42.0));
+                arc_dyn.rot_euler = Vec3::new(0.85, 0.42, 1.35);
+                arc_dyn.fuse_remaining = 0.65;
+                shot_vfx.dynamites.push(DynamiteVfx {
+                    pos: arc_dyn.pos,
+                    fuse_frac: 0.36,
+                    rot_euler: arc_dyn.rot_euler,
+                    is_mine: false,
+                    armed: false,
+                    beep_flash: 0.0,
+                });
+                shot_vfx.dynamites.push(DynamiteVfx {
+                    pos: Vec3::new(joe_pos.x + 92.0, joe_pos.y + 150.0, joe_pos.z + 4.0),
+                    fuse_frac: 1.0,
+                    rot_euler: Vec3::ZERO,
+                    is_mine: true,
+                    armed: true,
+                    beep_flash: 0.95,
+                });
+                shot_vfx.impacts.push(ImpactVfx {
+                    pos: Vec3::new(joe_pos.x + 112.0, joe_pos.y + 178.0, joe_pos.z + 8.0),
+                    normal: Vec3::Z,
+                    kind: ImpactKind::Dust,
+                    progress: 0.32,
+                    alpha: 0.85,
+                });
                 shot_vfx.explosions.push(ExplosionVfx {
                     pos: blast_center,
                     radius: 210.0,
@@ -8788,6 +9013,23 @@ fn main() {
             "sound\\fx\\wpn\\dynamite\\",
         ],
     );
+    let explosive_bounce_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\phy\\grenade\\",
+            "sound\\fx\\phy\\impact\\metal\\",
+            "sound\\fx\\fx\\bullet\\impact\\metal\\",
+            "sound\\fx\\fst\\dirt\\walk\\left\\fst_dirt_walk_01.wav",
+        ],
+    );
+    let mine_beep_wav = resolve_sfx_fallback(
+        &vfs,
+        &[
+            "sound\\fx\\wpn\\mine\\",
+            "sound\\fx\\ui\\vats\\ui_vats_selecttarget.wav",
+            "sound\\fx\\ui\\pipboy\\ui_pipboy_highlight.wav",
+        ],
+    );
     let glass_shatter_wav = resolve_sfx_fallback(
         &vfs,
         &[
@@ -8904,6 +9146,7 @@ fn main() {
     let mut placed_explosives: Vec<PlacedExplosive> = Vec::new();
     let mut active_projectiles: Vec<ActiveProjectile> = Vec::new();
     let mut weather_engine = WeatherEngine::from_esm(&esm);
+    let mut music_director = MusicDirector::from_data_dir(&args.data_dir);
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
     let mut last_script_autosave = -60.0f64;
@@ -10168,7 +10411,8 @@ fn main() {
                         player.pitch_deg = (player.pitch_deg
                             + (tgt.cam_pitch_deg - player.pitch_deg) * (dt * 7.5).min(1.0))
                         .clamp(-45.0, 45.0);
-                        aim_fov += (tgt.cam_fov_deg - aim_fov) * (dt * 7.5).min(1.0);
+                        let focus_boost = (rt.lip_pose.jaw_open * 0.65).clamp(0.0, 0.8);
+                        aim_fov += ((tgt.cam_fov_deg - focus_boost) - aim_fov) * (dt * 7.5).min(1.0);
                     }
                 }
                 if nav_back {
@@ -14118,20 +14362,43 @@ fn main() {
                     let cam = camera_from_player(&player, &scene, aim_fov);
 
                     if is_explosive {
-                        let dyn_proj = throw_dynamite(
-                            cam.pos,
-                            cam.forward(),
-                            rpg.skill(Skill::Explosives),
-                        );
+                        let dyn_proj = if let Some(wid) = rpg.equipped_weapon {
+                            throw_explosive_from_esm(
+                                &esm,
+                                wid,
+                                openbryo_world::script::PLAYER_REF_ID,
+                                cam.pos,
+                                cam.forward(),
+                                rpg.skill(Skill::Explosives),
+                            )
+                        } else {
+                            throw_dynamite(
+                                cam.pos,
+                                cam.forward(),
+                                rpg.skill(Skill::Explosives),
+                            )
+                        };
+                        let toast_text = match dyn_proj.kind {
+                            ExplosiveKind::ProximityMine => lang
+                                .pick("Proximity Mine Tossed! (arms in 1.5s)", "已投掷感应地雷！(1.5秒后启动)")
+                                .to_string(),
+                            ExplosiveKind::RemoteCharge => lang
+                                .pick("Remote Charge Placed!", "已放置遥控炸药！")
+                                .to_string(),
+                            ExplosiveKind::TimedGrenade => {
+                                let fs = dyn_proj.fuse_remaining;
+                                if lang.is_zh() {
+                                    format!("已投掷炸药！({fs:.1}秒引信)")
+                                } else {
+                                    format!("Explosive Thrown! ({fs:.1}s fuse)")
+                                }
+                            }
+                        };
                         active_dynamites.push(dyn_proj);
                         if let Some(sfx) = dynamite_throw_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.88);
                         }
-                        toast_msg = Some((
-                            lang.pick("Dynamite Thrown! (1.8s fuse)", "已投掷炸药！(1.8秒引信)")
-                                .into(),
-                            now + 1.8,
-                        ));
+                        toast_msg = Some((toast_text, now + 1.8));
                         // Refresh viewmodel if last dynamite stick was thrown
                         renderer.set_viewmodel_weapon(
                             &vfs,
@@ -15634,9 +15901,11 @@ fn main() {
                 );
             }
             if let Some(track) = dir_out.music_changes.last() {
-                let p = args.data_dir.join(track.replace('\\', "/"));
-                if p.is_file() {
-                    audio.start_music_file(&p, 0.42);
+                if !music_director.push_script_music(track, Some(&esm), 0.0) {
+                    let p = args.data_dir.join(track.replace('\\', "/"));
+                    if p.is_file() {
+                        audio.play_music_track(&p, 0.36, 0.9, false);
+                    }
                 }
             }
             for sp in dir_out.speech_starts {
@@ -15728,7 +15997,7 @@ fn main() {
                 }
             }
             for owner_ref in dir_out.detonate_explosives {
-                for det in detonate_placed_explosives_for_owner(
+                let mut rem_dets = detonate_placed_explosives_for_owner(
                     owner_ref,
                     &mut placed_explosives,
                     &esm,
@@ -15736,7 +16005,16 @@ fn main() {
                     &scene.actors,
                     runtimes,
                     &mut rpg,
-                ) {
+                );
+                rem_dets.extend(detonate_active_explosives_for_owner(
+                    owner_ref,
+                    &mut active_dynamites,
+                    scene,
+                    &scene.actors,
+                    runtimes,
+                    &mut rpg,
+                ));
+                for det in rem_dets {
                     active_explosions.push(ExplosionEffect {
                         pos: det.pos,
                         max_radius: det.radius * 0.72,
@@ -16020,8 +16298,8 @@ fn main() {
                 }
             }
 
-            // Step flying Dynamite sticks, bounce physics & AOE fireball detonations!
-            let mut detonations = step_dynamite_projectiles(
+            // Step flying/bouncing explosives, proximity mines & AOE fireball detonations!
+            let exp_events = step_explosives(
                 dt,
                 &mut active_dynamites,
                 scene,
@@ -16029,6 +16307,21 @@ fn main() {
                 runtimes,
                 &mut rpg,
             );
+            for b in exp_events.bounces {
+                if live_impacts.len() < 48 {
+                    live_impacts.push((b.pos, b.normal, ImpactKind::Dust, 0.38, 0.38));
+                }
+                if let Some(sfx) = explosive_bounce_wav.as_deref() {
+                    let g = (b.speed / 360.0).clamp(0.18, 0.65);
+                    audio.play_vfs_wav(&vfs, sfx, g);
+                }
+            }
+            for _pos in exp_events.mine_armed.into_iter().chain(exp_events.mine_beeps) {
+                if let Some(sfx) = mine_beep_wav.as_deref() {
+                    audio.play_vfs_wav(&vfs, sfx, 0.42);
+                }
+            }
+            let mut detonations = exp_events.detonations;
             detonations.extend(step_placed_explosives(
                 dt,
                 &mut placed_explosives,
@@ -16165,6 +16458,25 @@ fn main() {
                 &mut rt.speaking_level,
                 &mut rt.speaking_phase,
             );
+            if is_speaking {
+                let mut pose = audio.sample_voice_lip_pose(rt.speaking_phase);
+                if !pose.active {
+                    let p = rt.speaking_phase;
+                    pose.jaw_open = ((p * 8.2).sin().abs() * 0.62 * rt.speaking_level).clamp(0.0, 1.0);
+                    pose.lip_round = ((p * 4.7).cos().abs() * 0.30 * rt.speaking_level).clamp(0.0, 1.0);
+                    pose.lip_wide = ((p * 6.3).sin().abs() * 0.30 * rt.speaking_level).clamp(0.0, 1.0);
+                    pose.active = rt.speaking_level > 0.05;
+                }
+                pose.blink = pose.blink.max(periodic_eye_blink(anim_clock, actor.phase));
+                rt.lip_pose = pose;
+            } else if rt.is_alive_active() && !actor.is_creature {
+                rt.lip_pose = LipPose {
+                    blink: periodic_eye_blink(anim_clock, actor.phase),
+                    ..LipPose::default()
+                };
+            } else {
+                rt.lip_pose = LipPose::default();
+            }
         }
 
         // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in modal overlays)
@@ -16199,6 +16511,64 @@ fn main() {
                     false,
                     talk_idx,
                 );
+            }
+        }
+
+        // Dynamic `MUSC` music director update (mutes cleanly when Pip-Boy Radio or Off is active).
+        if !music_director.catalog().is_empty() && radio_station != RadioStation::Off {
+            let mut hostile_count = 0usize;
+            let mut hostile_hp = 0.0f32;
+            let mut friendly_count = 0usize;
+            for rt in runtimes.iter() {
+                if !rt.is_alive_active() {
+                    continue;
+                }
+                if rt.hostile {
+                    hostile_count += 1;
+                    hostile_hp += rt.hp.max(0.0);
+                } else {
+                    friendly_count += 1;
+                }
+            }
+            let cell_musc = scene
+                .cell_form_id
+                .and_then(|cid| esm.cell_music_type_id(cid))
+                .or_else(|| esm.cell_music_type_by_edid(&scene.name));
+            let world_musc = if scene.is_interior {
+                None
+            } else {
+                esm.world_music_type_id(world_edid)
+            };
+            let mctx = MusicContext {
+                in_title: return_to_main_menu,
+                radio_active: radio_station == RadioStation::MojaveRadio,
+                any_hostile_in_combat: hostile_count > 0,
+                in_danger: hostile_count > 0,
+                hostile_count,
+                hostile_total_hp: hostile_hp,
+                voice_playing: audio.is_voice_playing()
+                    || dialogue_speaking_idx.is_some()
+                    || director_speaker_ref.is_some(),
+                is_interior: scene.is_interior,
+                cell_edid: scene.name.clone(),
+                cell_music_type_id: cell_musc,
+                world_music_type_id: world_musc,
+                is_settlement: !scene.is_interior && friendly_count >= 2,
+                is_urban: false,
+                game_hour: hour,
+                explore_intensity: 1,
+                track_finished: audio.is_music_finished(),
+            };
+            let mdec = music_director.update(dt, &mctx, Some(&esm));
+            if radio_station == RadioStation::Ambient {
+                audio.set_music_ducking(mdec.duck_multiplier);
+                if let Some(trk) = mdec.track {
+                    audio.play_music_track(&trk, mdec.gain, mdec.crossfade_secs, mdec.looping);
+                } else if mdec.mute_ambient || mdec.category == openbryo_world::music::MusicCategory::Silence {
+                    audio.fade_out_music(mdec.crossfade_secs);
+                }
+            } else {
+                audio.set_music_ducking(1.0);
             }
         }
 
@@ -16399,8 +16769,29 @@ fn main() {
                     .iter()
                     .map(|d| DynamiteVfx {
                         pos: d.pos,
-                        fuse_frac: (d.fuse_remaining / DYNAMITE_FUSE_SECS).clamp(0.0, 1.0),
+                        fuse_frac: if d.max_fuse.is_finite() && d.max_fuse > 0.01 {
+                            (d.fuse_remaining / d.max_fuse).clamp(0.0, 1.0)
+                        } else {
+                            (d.fuse_remaining / DYNAMITE_FUSE_SECS).clamp(0.0, 1.0)
+                        },
+                        rot_euler: d.rot_euler,
+                        is_mine: d.kind == ExplosiveKind::ProximityMine,
+                        armed: d.armed,
+                        beep_flash: d.beep_flash,
                     })
+                    .chain(
+                        placed_explosives
+                            .iter()
+                            .filter(|p| p.attached_actor_ref_id.is_none())
+                            .map(|p| DynamiteVfx {
+                                pos: p.pos,
+                                fuse_frac: 1.0,
+                                rot_euler: Vec3::ZERO,
+                                is_mine: true,
+                                armed: true,
+                                beep_flash: ((elapsed * 4.0).sin().max(0.0)),
+                            }),
+                    )
                     .collect(),
                 explosions: active_explosions
                     .iter()

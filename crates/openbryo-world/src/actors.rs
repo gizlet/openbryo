@@ -366,21 +366,62 @@ pub fn reskin_actor_with_kf_speaking(
     spine_pitch_rad: f32,
     out_batches: &mut Vec<Vec<Vertex>>,
 ) -> (usize, f32) {
-    let Some(rig) = actor.skin_rig.as_ref() else {
-        return (0, 0.0);
-    };
-    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf_speaking(
+    reskin_actor_with_kf_lip_pose(
+        actor,
         clip,
         time,
         looping,
         head_pitch_rad,
         head_yaw_rad,
+        0.0,
         spine_pitch_rad,
+        openbryo_formats::lip::LipPose::default(),
+        out_batches,
+    )
+}
+
+/// Re-skin all vertex batches of `actor` on CPU with `.kf` clip + live `.lip` facial/head pose
+/// (skeletal `Bip01 Head`/`Neck`/`Spine2`/`Jaw` rotation plus subtle lower-head jaw/lip and
+/// upper-eyelid vertex articulation on the head-bound submesh — zero shader changes!).
+#[allow(clippy::too_many_arguments)]
+pub fn reskin_actor_with_kf_lip_pose(
+    actor: &ActorInstance,
+    clip: &KfClip,
+    time: f32,
+    looping: bool,
+    head_pitch_rad: f32,
+    head_yaw_rad: f32,
+    head_roll_rad: f32,
+    spine_pitch_rad: f32,
+    lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return (0, 0.0);
+    };
+    let jaw_bone_rad = -lip.jaw_open.clamp(0.0, 1.0) * 18.0_f32.to_radians();
+    let (posed_bones, animated_bones) = rig.skeleton.evaluate_with_kf_lip(
+        clip,
+        time,
+        looping,
+        head_pitch_rad,
+        head_yaw_rad,
+        head_roll_rad,
+        spine_pitch_rad,
+        jaw_bone_rad,
     );
     if animated_bones == 0 {
         return (0, 0.0);
     }
     let disp = reskin_actor_with_bone_map(actor, rig, &posed_bones, out_batches);
+    if !actor.is_creature
+        && (lip.jaw_open > 0.015
+            || lip.lip_round > 0.015
+            || lip.lip_wide > 0.015
+            || lip.blink > 0.05)
+    {
+        apply_head_lip_vertex_deform(actor, rig, &posed_bones, lip, out_batches);
+    }
     (animated_bones, disp)
 }
 
@@ -487,6 +528,149 @@ fn reskin_actor_with_bone_map(
     }
 
     max_disp_sq.sqrt()
+}
+
+/// Apply subtle, shader-free CPU vertex articulation to lower-head jaw/mouth and eye-blink bands
+/// on humanoid vertices predominantly bound to `bip01 head` / `npc head` (skipped on hair/hat/body).
+fn apply_head_lip_vertex_deform(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_bones: &HashMap<String, Transform>,
+    lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut [Vec<Vertex>],
+) {
+    // Only apply to facial/head submeshes (skip if the skeleton already has an explicit jaw bone).
+    if rig
+        .skeleton
+        .bones
+        .keys()
+        .any(|k| k == "bip01 jaw" || k == "npc jaw")
+    {
+        return;
+    }
+    let Some(head_bind) = rig
+        .skeleton
+        .bones
+        .get("bip01 head")
+        .or_else(|| rig.skeleton.bones.get("npc head"))
+        .copied()
+    else {
+        return;
+    };
+    let head_posed = posed_bones
+        .get("bip01 head")
+        .or_else(|| posed_bones.get("npc head"))
+        .copied()
+        .unwrap_or(head_bind);
+    let head_inv = head_posed.inverse();
+    let head_rot_delta = head_posed.rotation.mul_mat3(&head_bind.rotation.transpose());
+    let down_dir = head_rot_delta.mul_vec3(Vec3::new(0.0, 0.0, -1.0)).normalize_or_z();
+    let fwd_dir = head_rot_delta.mul_vec3(Vec3::Y).normalize_or_z();
+    let right_dir = head_rot_delta.mul_vec3(Vec3::X).normalize_or_z();
+
+    let jaw = lip.jaw_open.clamp(0.0, 1.0);
+    let round = lip.lip_round.clamp(0.0, 1.0);
+    let wide = lip.lip_wide.clamp(0.0, 1.0);
+    let blink = lip.blink.clamp(0.0, 1.0);
+    let _ = head_inv;
+
+    for (bi, (batch, brig)) in actor.batches.iter().zip(rig.batch_rigs.iter()).enumerate() {
+        let Some(dst) = out_batches.get_mut(bi) else {
+            continue;
+        };
+        // Identify face/headskin batches when a texture path is present; skip hair/hats/eyewear.
+        if let Some(tex) = batch.texture_path.as_deref() {
+            let tl = tex.to_ascii_lowercase();
+            if tl.contains("hair")
+                || tl.contains("hat")
+                || tl.contains("helmet")
+                || tl.contains("glasses")
+                || tl.contains("beard")
+                || tl.contains("outfit")
+                || tl.contains("armor")
+                || tl.contains("upperbody")
+                || tl.contains("hand")
+            {
+                continue;
+            }
+            if !tl.contains("head") && !tl.contains("face") && !tl.contains("mouth") {
+                continue;
+            }
+        }
+        let head_slot = brig
+            .bones
+            .iter()
+            .position(|(n, _)| n == "bip01 head" || n == "npc head");
+        let Some(head_slot_u16) = head_slot.map(|s| s as u16) else {
+            continue;
+        };
+
+        for i in 0..dst.len().min(brig.src_positions.len()) {
+            let bw = brig.bone_weights[i];
+            let bi4 = brig.bone_indices[i];
+            let mut hw = 0u32;
+            let mut tw = 0u32;
+            for slot in 0..4 {
+                tw += bw[slot] as u32;
+                if bi4[slot] == head_slot_u16 {
+                    hw += bw[slot] as u32;
+                }
+            }
+            if tw == 0 || hw * 2 < tw {
+                continue;
+            }
+            let sp = Vec3::new(
+                brig.src_positions[i][0],
+                brig.src_positions[i][1],
+                brig.src_positions[i][2],
+            );
+            // Offset in actor-local bind space relative to `Bip01 Head` pivot (`+Y` face forward, `+Z` up).
+            let rel = sp.sub(head_bind.translation);
+            if rel.y < 1.8 {
+                continue;
+            }
+            let front_w = ((rel.y - 1.8) / 4.2).clamp(0.0, 1.0);
+            let center_w = (1.0 - (rel.x.abs() / 5.2)).clamp(0.0, 1.0);
+            let mut delta = Vec3::ZERO;
+
+            // Lower-face jaw / mouth articulation band (around chin/lower lip: z in [-4.5, +1.8]).
+            if (jaw > 0.015 || round > 0.015 || wide > 0.015) && rel.z >= -4.8 && rel.z <= 2.2 {
+                // Peak weight near the lower lip / chin (~z = -1.2), tapering cleanly to 0 at cheeks & nose.
+                let z_norm = ((2.2 - rel.z) / 5.2).clamp(0.0, 1.0);
+                let z_taper = if rel.z < -2.6 {
+                    ((rel.z + 4.8) / 2.2).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let w = front_w * center_w * z_norm * z_taper;
+                if w > 0.01 {
+                    let drop = jaw * 1.45 * w;
+                    let pucker = round * 0.50 * w;
+                    let side = (wide - round * 0.45) * 0.35 * w * (rel.x / 3.5).clamp(-1.0, 1.0);
+                    delta = delta
+                        .add(down_dir.scale(drop))
+                        .add(fwd_dir.scale(pucker))
+                        .add(right_dir.scale(side));
+                }
+            }
+
+            // Subtle upper-eyelid blink drop (around eye sockets: z in [3.8, 6.2], |x| in [1.0, 3.8]).
+            if blink > 0.05 && rel.z >= 3.8 && rel.z <= 6.2 && rel.x.abs() >= 0.9 && rel.x.abs() <= 3.9 {
+                let eye_x = (1.0 - ((rel.x.abs() - 2.3).abs() / 1.6)).clamp(0.0, 1.0);
+                let eye_z = (1.0 - ((rel.z - 5.1).abs() / 1.2)).clamp(0.0, 1.0);
+                let ew = front_w * eye_x * eye_z * blink;
+                if ew > 0.01 {
+                    delta = delta.add(down_dir.scale(0.55 * ew));
+                }
+            }
+
+            if delta.length_sq() > 1e-6 {
+                dst[i].pos[0] += delta.x;
+                dst[i].pos[1] += delta.y;
+                dst[i].pos[2] += delta.z;
+            }
+        }
+    }
 }
 
 struct SkeletonCache {

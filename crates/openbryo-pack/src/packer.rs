@@ -9,6 +9,7 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::{discover_plugins_txt, EsmIndex};
 use openbryo_formats::kf::{parse_kf, KfClip};
+use openbryo_formats::lip::parse_fnv_lip;
 use openbryo_formats::math::Aabb;
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
@@ -24,7 +25,7 @@ use crate::obidx::write_esm_index_file;
 use crate::obmsh::{write_mesh_pack, PackedMesh};
 use crate::obtex::write_texture_pack;
 use crate::obvid::try_transcode_intro_video;
-use crate::obvox::{make_voice_pack_key, write_voice_pack, VoiceFormat};
+use crate::obvox::{make_voice_pack_key, write_lip_pack, write_voice_pack, VoiceFormat};
 use crate::optimize::{optimize_scene, OptimizeConfig};
 use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
 
@@ -342,6 +343,37 @@ impl PackMode {
     }
 }
 
+/// Optional background `Data/Music/` inclusion mode for `openbryo pack --include-music`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MusicPackMode {
+    /// Default: keep existing lean pack size (only front-end `MainTitle` + ambient baseline).
+    #[default]
+    None,
+    /// Curated compact subset (`~4–5 MiB`) spanning explore, town, dungeon, and battle.
+    Compact,
+    /// Copy/hardlink all `.mp3`/`.ogg` tracks under `Data/Music/`.
+    All,
+}
+
+impl MusicPackMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "compact" | "curated" => Some(Self::Compact),
+            "all" | "full" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Compact => "compact",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PackConfig {
     pub input: PathBuf,
@@ -353,6 +385,8 @@ pub struct PackConfig {
     pub lod_ratio: f32,
     pub mode: PackMode,
     pub include_bsa: bool,
+    /// Optional `Data/Music/` bundling mode (`none` default, `compact`/`curated`, or `all`).
+    pub include_music: MusicPackMode,
     /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
     pub intro_video: Option<PathBuf>,
     /// Optional master `.esm` path overriding `<input>/FalloutNV.esm` while still loading all BSAs,
@@ -382,6 +416,7 @@ impl PackConfig {
             lod_ratio: 0.65,
             mode: PackMode::Hybrid,
             include_bsa: false,
+            include_music: MusicPackMode::None,
             intro_video: None,
             esm_override: None,
             plugins: Vec::new(),
@@ -552,14 +587,17 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             meshes_bytes: 0,
             anims_bytes: 0,
             voices_bytes: 0,
+            lips_bytes: 0,
             intro_video_bytes: 0,
             texture_count: 0,
             mesh_count: 0,
             anim_count: 0,
             voice_count: 0,
+            lip_count: 0,
             radio_count: 0,
             loading_screen_count: esm.loading_screens.len(),
             frontend_music_count: 0,
+            music_count: 0,
             raw_input_bytes,
             packed_output_bytes: 0,
             cells: Vec::new(),
@@ -861,11 +899,12 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     } else {
         34 * 1024 * 1024
     };
-    let (voice_count, voices_bytes) = pack_scene_voices(
+    let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
         &vfs,
         &esm,
         &packed_speakers,
         &pack_dir.join("voices.obvox"),
+        &pack_dir.join("voices.oblip"),
         voice_budget,
     )?;
 
@@ -983,6 +1022,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     // 5. Copy/hardlink runtime audio (ambient + front-end themes + Mojave Music Radio) and optional hybrid fallback files.
     copy_ambient_music(&cfg.input, &cfg.output)?;
     let frontend_music_count = copy_frontend_music(&cfg.input, &cfg.output)?;
+    let music_count = copy_music_tracks(&cfg.input, &cfg.output, cfg.include_music)?;
     let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output)?;
 
     let mut sfx_extracted = 0usize;
@@ -1136,14 +1176,17 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         meshes_bytes,
         anims_bytes,
         voices_bytes,
+        lips_bytes,
         intro_video_bytes,
         texture_count,
         mesh_count,
         anim_count,
         voice_count,
+        lip_count,
         radio_count,
         loading_screen_count: esm.loading_screens.len(),
         frontend_music_count,
+        music_count,
         raw_input_bytes,
         packed_output_bytes: 0,
         cells: packed_cells,
@@ -1418,6 +1461,73 @@ fn copy_frontend_music(input_dir: &Path, output_dir: &Path) -> Result<usize> {
     Ok(copied)
 }
 
+/// Copy optional dynamic `Data/Music/` tracks according to [`MusicPackMode`].
+fn copy_music_tracks(input_dir: &Path, output_dir: &Path, mode: MusicPackMode) -> Result<usize> {
+    match mode {
+        MusicPackMode::None => Ok(0),
+        MusicPackMode::Compact => {
+            // Curated compact subset (~3–6 MiB) covering battle, settlement, exploration, and dungeon.
+            const MAX_BYTES: u64 = 6 * 1024 * 1024;
+            let curated = [
+                "Music/BTTL/Good1/mus_BTTL_Lp_Good1_Rural_Perc.mp3",
+                "Music/BTTL/Good1/mus_BTTL_Lp_Good1_Rural_Full.mp3",
+                "Music/LOC/DesertSettlement/mus_LOC_DesSttl_Day_1Low.mp3",
+                "Music/LOC/DesertSettlement/mus_LOC_DesSttl_Night_1Low.mp3",
+                "Music/DNGN/Dungeon1/mus_DNGN_One_1Low.mp3",
+                "Music/LOC/DesertExploration/mus_LOC_DesExpl_Day_1Low.mp3",
+            ];
+            let mut copied = 0usize;
+            let mut total = 0u64;
+            for rel in curated {
+                if let Some(src) = find_case_insensitive_file(input_dir, rel) {
+                    let sz = src.metadata().map(|m| m.len()).unwrap_or(0);
+                    if total + sz > MAX_BYTES && copied > 0 {
+                        continue;
+                    }
+                    let dest = output_dir.join(rel);
+                    hardlink_or_copy(&src, &dest)?;
+                    total += sz;
+                    copied += 1;
+                }
+            }
+            Ok(copied)
+        }
+        MusicPackMode::All => {
+            let Some(music_root) = find_case_insensitive_dir(input_dir, "Music") else {
+                return Ok(0);
+            };
+            let mut copied = 0usize;
+            let mut stack = vec![(music_root, PathBuf::from("Music"))];
+            while let Some((dir, rel_dir)) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name();
+                    if p.is_dir() {
+                        stack.push((p, rel_dir.join(&name)));
+                    } else if p.is_file() {
+                        let is_audio = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                e.eq_ignore_ascii_case("mp3") || e.eq_ignore_ascii_case("ogg")
+                            })
+                            .unwrap_or(false);
+                        if is_audio {
+                            let dest = output_dir.join(&rel_dir).join(&name);
+                            hardlink_or_copy(&p, &dest)?;
+                            copied += 1;
+                        }
+                    }
+                }
+            }
+            Ok(copied)
+        }
+    }
+}
+
 /// Copy 3 iconic Mojave Music Radio `_mono.mp3` tracks (~6.8 MiB total) for Pip-Boy Radio playback.
 fn copy_mojave_radio_tracks(input_dir: &Path, output_dir: &Path) -> Result<usize> {
     let preferred = [
@@ -1527,8 +1637,9 @@ fn pack_scene_voices(
     esm: &EsmIndex,
     packed_speakers: &HashSet<(u32, bool)>,
     out_path: &Path,
+    lip_out_path: &Path,
     voice_budget_bytes: usize,
-) -> Result<(usize, u64)> {
+) -> Result<(usize, u64, usize, u64)> {
     let dialogue = esm.dialogue();
 
     // Resolve voice types for all packed speakers.
@@ -1543,14 +1654,14 @@ fn pack_scene_voices(
     }
     if vt_set.is_empty() {
         let bytes = write_voice_pack(out_path, Vec::new())? as u64;
-        return Ok((0, bytes));
+        return Ok((0, bytes, 0, 0));
     }
 
     // Build single-pass O(1) voice lookup map across Fallout - Voices*.bsa for active voice types.
     let voice_map = vfs.build_voice_lookup_map(&vt_set);
     if voice_map.is_empty() {
         let bytes = write_voice_pack(out_path, Vec::new())? as u64;
-        return Ok((0, bytes));
+        return Ok((0, bytes, 0, 0));
     }
 
     // Collect candidate `(priority, pack_key, vfs_path)` tuples.
@@ -1686,6 +1797,7 @@ fn pack_scene_voices(
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut entries: Vec<(String, VoiceFormat, Vec<u8>)> = Vec::new();
+    let mut lip_entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total_bytes = 0usize;
     for (_prio, key, vfs_path) in candidates {
         if let Ok(raw) = vfs.read(&vfs_path) {
@@ -1693,6 +1805,13 @@ fn pack_scene_voices(
                 continue;
             }
             total_bytes += raw.len();
+            if let Some(lip_path) = vfs.find_paired_lip(&vfs_path) {
+                if let Ok(lip_raw) = vfs.read(&lip_path) {
+                    if let Ok(track) = parse_fnv_lip(&lip_raw) {
+                        lip_entries.push((key.clone(), track.encode_compact()));
+                    }
+                }
+            }
             let fmt = VoiceFormat::from_path(&vfs_path);
             entries.push((key, fmt, raw));
         }
@@ -1700,7 +1819,13 @@ fn pack_scene_voices(
 
     let count = entries.len();
     let written = write_voice_pack(out_path, entries)? as u64;
-    Ok((count, written))
+    let lip_count = lip_entries.len();
+    let lips_bytes = if lip_count > 0 {
+        write_lip_pack(lip_out_path, lip_entries)? as u64
+    } else {
+        0
+    };
+    Ok((count, written, lip_count, lips_bytes))
 }
 
 fn hardlink_or_copy(src: &Path, dest: &Path) -> Result<()> {

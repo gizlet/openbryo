@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::process;
 
-use openbryo_pack::packer::{run_pack, PackConfig, PackMode, PackPreset, DEFAULT_PACK_CELLS};
+use openbryo_pack::packer::{
+    run_pack, MusicPackMode, PackConfig, PackMode, PackPreset, DEFAULT_PACK_CELLS,
+};
 
 pub fn run_pack_subcommand(args: &[String]) {
     let cfg = match parse_pack_args(args) {
@@ -79,12 +81,13 @@ pub fn run_pack_subcommand(args: &[String]) {
         raw_mib, packed_mib, size_saved_pct
     );
     println!(
-        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB | voices.obvox={:.2} MiB",
+        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB | voices.obvox={:.2} MiB | voices.oblip={:.2} MiB",
         mib(m.index_bytes),
         mib(m.textures_bytes),
         mib(m.meshes_bytes),
         mib(m.anims_bytes),
         mib(m.voices_bytes),
+        mib(m.lips_bytes),
     );
     println!();
     println!(
@@ -176,6 +179,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut lod_ratio = 0.65f32;
     let mut mode = PackMode::Hybrid;
     let mut include_bsa = false;
+    let mut include_music = MusicPackMode::None;
     let mut intro_video: Option<PathBuf> = None;
     let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
@@ -255,6 +259,17 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 };
             }
             "--include-bsa" => include_bsa = true,
+            "--include-music" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--include-music requires none|compact|curated|all")?;
+                include_music = MusicPackMode::parse(v).ok_or_else(|| {
+                    format!(
+                        "invalid --include-music '{v}' (expected none, compact/curated, or all)"
+                    )
+                })?;
+            }
             "--intro-video" => {
                 i += 1;
                 let v = args.get(i).ok_or("--intro-video requires a video file path")?;
@@ -291,6 +306,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         lod_ratio,
         mode,
         include_bsa,
+        include_music,
         intro_video,
         esm_override,
         plugins,
@@ -360,6 +376,7 @@ fn print_pack_usage() {
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\
            --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
            --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\
+           --include-music <MODE> Bundle Data/Music/: none (default), compact/curated (~5 MiB), or all\n\
            --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
            --esm <FILE.esm>       Override master ESM path while reading BSAs/Sound/Music from --input\n\
            --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"

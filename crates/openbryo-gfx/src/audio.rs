@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
 use openbryo_formats::bsa::Vfs;
+use openbryo_formats::lip::{LipPose, LipTrack};
 
 use crate::sdl::SdlWindow;
 
@@ -20,6 +22,20 @@ const MIX_FRAMES_PER_CHUNK: usize = 1024;
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub samples: Vec<i16>,
+}
+
+impl AudioClip {
+    /// Duration of this stereo 44.1 kHz clip in seconds.
+    pub fn duration_secs(&self) -> f32 {
+        (self.samples.len() / OUTPUT_CHANNELS) as f32 / (OUTPUT_SAMPLE_RATE as f32)
+    }
+}
+
+/// Equal-power cosine crossfade gains `(outgoing_gain, incoming_gain)` for normalized progress `t in [0, 1]`.
+pub fn compute_crossfade_gains(t: f32) -> (f32, f32) {
+    let u = t.clamp(0.0, 1.0);
+    let angle = u * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
 }
 
 /// Pure-Rust RIFF/WAVE PCM decoder (8/16/24-bit uncompressed PCM, 1 or 2 channels),
@@ -258,8 +274,14 @@ struct MusicStream {
     pending: Vec<i16>,
     pending_pos: usize,
     gain: f32,
+    /// Whether playback wraps/loops when reaching the end of the playlist (`false` for one-shot stingers).
+    looping: bool,
+    /// True once a non-looping stream has reached EOF.
+    finished: bool,
     /// Smooth fade-in progress (`0.0..=1.0`) to prevent abrupt pops on track transitions.
     fade_in: f32,
+    /// Fade-in duration in seconds.
+    fade_in_secs: f32,
 }
 
 impl MusicStream {
@@ -271,7 +293,7 @@ impl MusicStream {
         Some((reader, sample_rate, channels.clamp(1, 2)))
     }
 
-    fn open_playlist(tracks: Vec<PathBuf>, gain: f32) -> Option<Self> {
+    fn open_playlist_ex(tracks: Vec<PathBuf>, gain: f32, looping: bool, fade_in_secs: f32) -> Option<Self> {
         let tracks: Vec<PathBuf> = tracks.into_iter().filter(|p| p.is_file()).collect();
         if tracks.is_empty() {
             return None;
@@ -287,11 +309,18 @@ impl MusicStream {
                     pending: Vec::new(),
                     pending_pos: 0,
                     gain,
-                    fade_in: 0.0,
+                    looping,
+                    finished: false,
+                    fade_in: if fade_in_secs <= 0.001 { 1.0 } else { 0.0 },
+                    fade_in_secs: fade_in_secs.max(0.01),
                 });
             }
         }
         None
+    }
+
+    fn open_playlist(tracks: Vec<PathBuf>, gain: f32) -> Option<Self> {
+        Self::open_playlist_ex(tracks, gain, true, 0.55)
     }
 
     fn current_track_name(&self) -> Option<String> {
@@ -301,11 +330,19 @@ impl MusicStream {
     }
 
     fn advance_track(&mut self) -> bool {
+        if !self.looping && self.track_idx + 1 >= self.tracks.len() {
+            self.finished = true;
+            return false;
+        }
         if self.tracks.len() <= 1 {
             return self.reader.seek(0).is_ok();
         }
         for step in 1..=self.tracks.len() {
             let next_idx = (self.track_idx + step) % self.tracks.len();
+            if !self.looping && next_idx <= self.track_idx {
+                self.finished = true;
+                return false;
+            }
             if let Some((reader, sr, ch)) = Self::open_single(&self.tracks[next_idx]) {
                 self.track_idx = next_idx;
                 self.reader = reader;
@@ -314,13 +351,16 @@ impl MusicStream {
                 return true;
             }
         }
+        self.finished = true;
         false
     }
 
     fn mix_into(&mut self, accum: &mut [i32], extra_gain: f32) {
+        if self.finished {
+            return;
+        }
         let mut out_idx = 0usize;
-        // Smooth ~0.55 s fade-in at 44.1 kHz stereo (~48,500 samples)
-        let fade_step = 1.0 / (OUTPUT_SAMPLE_RATE as f32 * 0.55 * OUTPUT_CHANNELS as f32);
+        let fade_step = 1.0 / (OUTPUT_SAMPLE_RATE as f32 * self.fade_in_secs.max(0.01) * OUTPUT_CHANNELS as f32);
         while out_idx < accum.len() {
             if self.pending_pos >= self.pending.len() {
                 let mut raw = [0i16; 4096];
@@ -380,16 +420,31 @@ pub fn pretty_track_name(stem: &str) -> String {
     s.replace('_', " ")
 }
 
-/// Non-blocking SDL2 software mixer. Gracefully acts as a no-op if disabled or headless.
+/// Non-blocking SDL2 software mixer with smooth dual-stream music crossfading and incremental
+/// pure-Rust MP3 streaming (`nanomp3`). Gracefully acts as a no-op if disabled or headless.
 pub struct AudioEngine {
     device: Option<u32>,
     muted: bool,
     master_volume: f32,
     music_volume: f32,
+    /// Current smoothly slewed external music ducking multiplier (`0.0..=1.0`).
+    music_ducking: f32,
+    /// Target external music ducking multiplier (`0.0..=1.0`, set by `MusicDirector`).
+    music_target_ducking: f32,
+    /// Default crossfade duration in seconds for music transitions.
+    crossfade_secs: f32,
     clip_cache: HashMap<String, Option<AudioClip>>,
     voices: Vec<ActiveVoice>,
     dialogue_voice: Option<ActiveVoice>,
     music: Option<MusicStream>,
+    /// Outgoing music stream fading out smoothly during a crossfade.
+    fading_music: Option<(MusicStream, f32, f32)>,
+    /// Non-blocking background stream opener so starting a 4 MB MP3 never stalls the 60 FPS loop.
+    pending_music: Option<Receiver<Option<MusicStream>>>,
+    /// Requested active track path (set immediately for duplicate suppression & headless checks).
+    active_music_path: Option<PathBuf>,
+    /// Active lip-sync curve synchronized with the currently playing dialogue/bark/SayTo voice.
+    active_lip_track: Option<LipTrack>,
 }
 
 impl AudioEngine {
@@ -399,10 +454,17 @@ impl AudioEngine {
             muted: false,
             master_volume: 1.0,
             music_volume: 0.8,
+            music_ducking: 1.0,
+            music_target_ducking: 1.0,
+            crossfade_secs: 1.2,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
             dialogue_voice: None,
             music: None,
+            fading_music: None,
+            pending_music: None,
+            active_music_path: None,
+            active_lip_track: None,
         }
     }
 
@@ -413,10 +475,17 @@ impl AudioEngine {
             muted: false,
             master_volume: 1.0,
             music_volume: 0.8,
+            music_ducking: 1.0,
+            music_target_ducking: 1.0,
+            crossfade_secs: 1.2,
             clip_cache: HashMap::new(),
             voices: Vec::new(),
             dialogue_voice: None,
             music: None,
+            fading_music: None,
+            pending_music: None,
+            active_music_path: None,
+            active_lip_track: None,
         }
     }
 
@@ -436,6 +505,23 @@ impl AudioEngine {
         self.music_volume
     }
 
+    /// Set the target music ducking multiplier (`0.0..=1.0`), smoothly slewed inside the mixer.
+    pub fn set_music_ducking(&mut self, duck: f32) {
+        self.music_target_ducking = duck.clamp(0.0, 1.0);
+    }
+
+    pub fn music_ducking(&self) -> f32 {
+        self.music_ducking
+    }
+
+    pub fn set_crossfade_secs(&mut self, secs: f32) {
+        self.crossfade_secs = secs.clamp(0.0, 8.0);
+    }
+
+    pub fn crossfade_secs(&self) -> f32 {
+        self.crossfade_secs
+    }
+
     pub fn is_active(&self) -> bool {
         self.device.is_some()
     }
@@ -453,16 +539,69 @@ impl AudioEngine {
         }
     }
 
-    /// Start looping a loose MP3 music track from disk (e.g. `Data/Music/LOC/DesertExploration/...`).
-    pub fn start_music_file(&mut self, path: &Path, gain: f32) {
-        if self.device.is_none() {
+    /// Transition smoothly to a background music track on disk using a non-blocking background
+    /// file opener and equal-power crossfade (`crossfade_secs`). Skips reopen if `path` is already playing.
+    pub fn play_music_track(&mut self, path: &Path, gain: f32, crossfade_secs: f32, looping: bool) {
+        let gain = gain.clamp(0.0, 1.0);
+        let fade = crossfade_secs.clamp(0.0, 8.0);
+        if self.active_music_path.as_deref() == Some(path)
+            && (self.music.as_ref().map(|m| !m.finished).unwrap_or(false)
+                || self.pending_music.is_some())
+        {
+            if let Some(m) = &mut self.music {
+                m.gain = gain;
+                m.looping = looping;
+            }
             return;
         }
-        self.music = MusicStream::open_playlist(vec![path.to_path_buf()], gain.clamp(0.0, 1.0));
+        self.active_music_path = Some(path.to_path_buf());
+        self.pending_music = None;
+        if let Some(prev) = self.music.take() {
+            if fade > 0.02 && !prev.finished {
+                self.fading_music = Some((prev, 0.0, fade));
+            }
+        }
+        if self.device.is_none() || !path.is_file() {
+            return;
+        }
+        let owned = path.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        self.pending_music = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("openbryo-music-open".into())
+            .spawn(move || {
+                let stream = MusicStream::open_playlist_ex(vec![owned], gain, looping, fade.max(0.15));
+                let _ = tx.send(stream);
+            });
+    }
+
+    /// Smoothly fade out the currently playing music stream over `crossfade_secs`.
+    pub fn fade_out_music(&mut self, crossfade_secs: f32) {
+        self.active_music_path = None;
+        self.pending_music = None;
+        let fade = crossfade_secs.clamp(0.0, 8.0);
+        if let Some(prev) = self.music.take() {
+            if fade > 0.02 && !prev.finished {
+                self.fading_music = Some((prev, 0.0, fade));
+            }
+        }
+    }
+
+    /// Start looping a loose MP3 music track from disk (e.g. `Data/Music/LOC/DesertExploration/...`).
+    pub fn start_music_file(&mut self, path: &Path, gain: f32) {
+        let fade = self.crossfade_secs;
+        self.play_music_track(path, gain, fade, true);
     }
 
     /// Start looping a playlist of MP3 tracks (e.g. Mojave Music Radio).
     pub fn start_music_playlist(&mut self, paths: Vec<PathBuf>, gain: f32) {
+        self.active_music_path = None;
+        self.pending_music = None;
+        if let Some(prev) = self.music.take() {
+            if self.crossfade_secs > 0.02 && !prev.finished {
+                self.fading_music = Some((prev, 0.0, self.crossfade_secs.min(0.8)));
+            }
+        }
         if self.device.is_none() {
             return;
         }
@@ -471,6 +610,21 @@ impl AudioEngine {
 
     pub fn stop_music(&mut self) {
         self.music = None;
+        self.fading_music = None;
+        self.pending_music = None;
+        self.active_music_path = None;
+    }
+
+    pub fn current_music_path(&self) -> Option<&Path> {
+        self.active_music_path.as_deref()
+    }
+
+    /// Returns `true` when a non-looping music track (e.g. scripted stinger) finished playback.
+    pub fn is_music_finished(&self) -> bool {
+        if self.pending_music.is_some() {
+            return false;
+        }
+        self.music.as_ref().map(|m| m.finished).unwrap_or(false)
     }
 
     pub fn current_music_track(&self) -> Option<String> {
@@ -492,10 +646,43 @@ impl AudioEngine {
     /// Stop any active NPC dialogue voice line immediately (e.g. on page advance or dialogue exit).
     pub fn stop_voice(&mut self) {
         self.dialogue_voice = None;
+        self.active_lip_track = None;
+    }
+
+    /// Attach a decoded `.lip` (or PCM-envelope) track synchronized to the active voice line.
+    pub fn set_voice_lip_track(&mut self, track: Option<LipTrack>) {
+        self.active_lip_track = track;
+    }
+
+    /// Return the currently attached voice [`LipTrack`], if any.
+    pub fn active_lip_track(&self) -> Option<&LipTrack> {
+        self.active_lip_track.as_ref()
+    }
+
+    /// Sample the active voice's [`LipPose`] at live playback elapsed time (or `fallback_elapsed`
+    /// when running headless without an SDL2 audio device).
+    pub fn sample_voice_lip_pose(&self, fallback_elapsed: f32) -> LipPose {
+        let Some(track) = self.active_lip_track.as_ref() else {
+            return LipPose::default();
+        };
+        let t = self.voice_elapsed_secs().unwrap_or(fallback_elapsed);
+        track.sample(t)
     }
 
     pub fn is_voice_playing(&self) -> bool {
         self.dialogue_voice.is_some()
+    }
+
+    /// Elapsed playback time in seconds for the currently playing dialogue voice clip.
+    pub fn voice_elapsed_secs(&self) -> Option<f32> {
+        let dv = self.dialogue_voice.as_ref()?;
+        Some((dv.cursor / OUTPUT_CHANNELS) as f32 / (OUTPUT_SAMPLE_RATE as f32))
+    }
+
+    /// Total duration in seconds for the currently playing dialogue voice clip.
+    pub fn voice_duration_secs(&self) -> Option<f32> {
+        let dv = self.dialogue_voice.as_ref()?;
+        Some((dv.samples.len() / OUTPUT_CHANNELS) as f32 / (OUTPUT_SAMPLE_RATE as f32))
     }
 
     /// Play a one-shot `.wav` clip from the VFS (cached after first decode).
@@ -532,9 +719,14 @@ impl AudioEngine {
             return;
         }
 
+        self.poll_pending_music();
         // Fill up to ~160 ms of queued audio without blocking.
         while window.queued_audio_bytes(dev) < TARGET_QUEUED_BYTES {
-            if self.voices.is_empty() && self.dialogue_voice.is_none() && self.music.is_none() {
+            if self.voices.is_empty()
+                && self.dialogue_voice.is_none()
+                && self.music.is_none()
+                && self.fading_music.is_none()
+            {
                 break;
             }
             let buf = self.mix_chunk(MIX_FRAMES_PER_CHUNK);
@@ -545,13 +737,45 @@ impl AudioEngine {
         }
     }
 
+    fn poll_pending_music(&mut self) {
+        if let Some(rx) = &self.pending_music {
+            match rx.try_recv() {
+                Ok(stream) => {
+                    self.music = stream;
+                    self.pending_music = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_music = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn mix_chunk(&mut self, frames: usize) -> Vec<i16> {
         let total = frames * OUTPUT_CHANNELS;
         let mut accum = vec![0i32; total];
         let master = self.master_volume.clamp(0.0, 1.0);
+        let chunk_secs = (frames as f32) / (OUTPUT_SAMPLE_RATE as f32);
 
-        let duck = if self.dialogue_voice.is_some() { 0.35 } else { 1.0 };
-        let music_scale = master * self.music_volume.clamp(0.0, 1.0) * duck;
+        // Smoothly slew external music ducking (~0.25s attack/release) and combine with voice ducking.
+        let slew = (chunk_secs * 6.0).clamp(0.0, 1.0);
+        self.music_ducking += (self.music_target_ducking - self.music_ducking) * slew;
+        let voice_duck = if self.dialogue_voice.is_some() { 0.35 } else { 1.0 };
+        let eff_duck = self.music_ducking.clamp(0.0, 1.0).min(voice_duck);
+        let music_scale = master * self.music_volume.clamp(0.0, 1.0) * eff_duck;
+
+        if let Some((mut out_stream, mut elapsed, dur)) = self.fading_music.take() {
+            let t = (elapsed / dur.max(0.01)).clamp(0.0, 1.0);
+            let (out_gain, _) = compute_crossfade_gains(t);
+            if out_gain > 0.004 && !out_stream.finished {
+                out_stream.mix_into(&mut accum, music_scale * out_gain);
+                elapsed += chunk_secs;
+                if elapsed < dur && !out_stream.finished {
+                    self.fading_music = Some((out_stream, elapsed, dur));
+                }
+            }
+        }
         if let Some(music) = &mut self.music {
             music.mix_into(&mut accum, music_scale);
         }
@@ -565,6 +789,7 @@ impl AudioEngine {
             dv.cursor += avail;
             if dv.cursor >= dv.samples.len() {
                 self.dialogue_voice = None;
+                self.active_lip_track = None;
             }
         }
 
@@ -693,5 +918,31 @@ mod tests {
         });
         let silent = eng.mix_chunk(8);
         assert_eq!(silent[0], 0);
+    }
+
+    #[test]
+    fn crossfade_gains_voice_elapsed_and_ducking() {
+        let (o0, i0) = compute_crossfade_gains(0.0);
+        let (om, im) = compute_crossfade_gains(0.5);
+        let (o1, i1) = compute_crossfade_gains(1.0);
+        assert!((o0 - 1.0).abs() < 1e-4 && i0.abs() < 1e-4);
+        assert!((om * om + im * im - 1.0).abs() < 1e-4);
+        assert!(o1.abs() < 1e-4 && (i1 - 1.0).abs() < 1e-4);
+
+        let mut eng = AudioEngine::disabled();
+        eng.dialogue_voice = Some(ActiveVoice {
+            samples: vec![2000; OUTPUT_SAMPLE_RATE as usize * OUTPUT_CHANNELS],
+            cursor: 0,
+            gain: 1.0,
+        });
+        assert!((eng.voice_duration_secs().unwrap() - 1.0).abs() < 1e-3);
+        assert!((eng.voice_elapsed_secs().unwrap() - 0.0).abs() < 1e-4);
+        let _ = eng.mix_chunk(4410);
+        assert!((eng.voice_elapsed_secs().unwrap() - 0.1).abs() < 1e-3);
+        eng.set_music_ducking(0.35);
+        for _ in 0..20 {
+            let _ = eng.mix_chunk(1024);
+        }
+        assert!((eng.music_ducking() - 0.35).abs() < 0.05);
     }
 }

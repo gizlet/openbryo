@@ -152,6 +152,32 @@ impl NifSkeleton {
         head_yaw_rad: f32,
         spine_pitch_rad: f32,
     ) -> (HashMap<String, Transform>, usize) {
+        self.evaluate_with_kf_lip(
+            clip,
+            time,
+            looping,
+            head_pitch_rad,
+            head_yaw_rad,
+            0.0,
+            spine_pitch_rad,
+            0.0,
+        )
+    }
+
+    /// Evaluate `.kf` pose with full lip-sync facial/head offsets (`head_pitch`, `head_yaw`,
+    /// `head_roll`, `spine_pitch`, and optional `jaw_open_rad` on `Bip01 Jaw` / `NPC Jaw` bones).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_kf_lip(
+        &self,
+        clip: &KfClip,
+        time: f32,
+        looping: bool,
+        head_pitch_rad: f32,
+        head_yaw_rad: f32,
+        head_roll_rad: f32,
+        spine_pitch_rad: f32,
+        jaw_open_rad: f32,
+    ) -> (HashMap<String, Transform>, usize) {
         let Some(root) = self.root_idx else {
             return (self.bones.clone(), 0);
         };
@@ -179,7 +205,9 @@ impl NifSkeleton {
 
         let apply_speak = head_pitch_rad.abs() > 1e-4
             || head_yaw_rad.abs() > 1e-4
-            || spine_pitch_rad.abs() > 1e-4;
+            || head_roll_rad.abs() > 1e-4
+            || spine_pitch_rad.abs() > 1e-4
+            || jaw_open_rad.abs() > 1e-4;
 
         let mut local_xforms: Vec<Transform> = Vec::with_capacity(self.nodes.len());
         let mut animated_bones = 0usize;
@@ -217,16 +245,25 @@ impl NifSkeleton {
             }
 
             if apply_speak {
-                if node.name_lower == "bip01 head" {
+                if node.name_lower == "bip01 head" || node.name_lower == "npc head" {
                     let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad);
                     let turn = Mat3::from_axis_angle(Vec3::X, head_yaw_rad);
-                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn);
-                } else if node.name_lower == "bip01 neck" {
+                    let tilt = Mat3::from_axis_angle(Vec3::Y, head_roll_rad);
+                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn).mul_mat3(&tilt);
+                } else if node.name_lower == "bip01 neck" || node.name_lower == "npc neck" {
                     let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad * 0.40);
-                    xf.rotation = xf.rotation.mul_mat3(&nod);
+                    let tilt = Mat3::from_axis_angle(Vec3::Y, head_roll_rad * 0.30);
+                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&tilt);
                 } else if node.name_lower == "bip01 spine2" || node.name_lower == "bip01 spine1" {
                     let lean = Mat3::from_axis_angle(Vec3::Z, spine_pitch_rad * 0.55);
                     xf.rotation = xf.rotation.mul_mat3(&lean);
+                } else if jaw_open_rad.abs() > 1e-4
+                    && (node.name_lower == "bip01 jaw"
+                        || node.name_lower == "npc jaw"
+                        || node.name_lower.contains("jaw"))
+                {
+                    let jaw = Mat3::from_axis_angle(Vec3::Z, jaw_open_rad);
+                    xf.rotation = xf.rotation.mul_mat3(&jaw);
                 }
             }
             local_xforms.push(xf);

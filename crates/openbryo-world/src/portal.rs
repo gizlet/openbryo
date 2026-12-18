@@ -1215,6 +1215,7 @@ mod tests {
             child_grup: None,
             owner_id: None,
             owner_rank: None,
+            music_type_id: None,
         };
         let saloon_cell = CellMeta {
             form_id: 0x0010_6185,
@@ -1229,6 +1230,7 @@ mod tests {
             child_grup: None,
             owner_id: None,
             owner_rank: None,
+            music_type_id: None,
         };
         let gs_ext = CellMeta {
             form_id: 0x000D_A7E7,
@@ -1243,6 +1245,7 @@ mod tests {
             child_grup: None,
             owner_id: None,
             owner_rank: None,
+            music_type_id: None,
         };
         let mut grid_index = HashMap::new();
         grid_index.insert((-18, 0), 0);
@@ -1250,6 +1253,7 @@ mod tests {
             form_id: WASTELAND_NV_WORLD_ID,
             edid: "WastelandNV".into(),
             full_name: "Mojave Wasteland".into(),
+            music_type_id: None,
             persistent_grup: None,
             cells: vec![gs_ext],
             grid_index,
