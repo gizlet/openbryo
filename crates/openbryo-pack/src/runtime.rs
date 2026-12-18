@@ -9,10 +9,13 @@ use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
 
 use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::AnimPack;
-use crate::obcell::read_scene_file;
+use crate::obcell::{
+    inspect_scene_instances, read_scene_file_with_statics, SceneInstanceInspection,
+};
 use crate::obidx::read_esm_index_file;
 use crate::oblod::LodPack;
 use crate::obmsh::MeshPack;
+use crate::obstm::StaticMeshPack;
 use crate::obtex::TexturePack;
 use crate::obvox::{LipPack, VoicePack};
 use crate::PACK_DIR_NAME;
@@ -24,6 +27,7 @@ pub struct PackedDataset {
     manifest: PackManifest,
     textures: Option<TexturePack>,
     meshes: Option<MeshPack>,
+    statics: Option<StaticMeshPack>,
     anims: Option<AnimPack>,
     voices: Option<VoicePack>,
     lips: Option<LipPack>,
@@ -52,6 +56,13 @@ impl PackedDataset {
         let msh_path = pack_dir.join("meshes.obmsh");
         let meshes = if msh_path.is_file() {
             Some(MeshPack::open(&msh_path)?)
+        } else {
+            None
+        };
+
+        let stm_path = pack_dir.join("statics.obstm");
+        let statics = if stm_path.is_file() {
+            Some(StaticMeshPack::open(&stm_path)?)
         } else {
             None
         };
@@ -90,6 +101,7 @@ impl PackedDataset {
             manifest,
             textures,
             meshes,
+            statics,
             anims,
             voices,
             lips,
@@ -111,6 +123,10 @@ impl PackedDataset {
 
     pub fn meshes(&self) -> Option<&MeshPack> {
         self.meshes.as_ref()
+    }
+
+    pub fn statics(&self) -> Option<&StaticMeshPack> {
+        self.statics.as_ref()
     }
 
     pub fn anims(&self) -> Option<&AnimPack> {
@@ -275,13 +291,24 @@ impl PackedDataset {
         best.map(|(_, c)| c)
     }
 
-    /// Load a pre-baked `Scene` from `cells/<entry.key>.obcell`.
+    /// Load a pre-baked `Scene` from `cells/<entry.key>.obcell` (resolving Pack v17 static mesh
+    /// instances from `statics.obstm` when present, or decoding v13–v16 cells directly).
     pub fn load_scene_entry(&self, entry: &PackedCellEntry) -> Result<Scene> {
         let cell_path = self
             .pack_dir
             .join("cells")
             .join(format!("{}.obcell", entry.key));
-        read_scene_file(&cell_path)
+        read_scene_file_with_statics(&cell_path, self.statics.as_ref())
+    }
+
+    /// Inspect schema version & static mesh instance records of a packed cell without decoding geometry.
+    pub fn inspect_scene_instances(&self, entry: &PackedCellEntry) -> Result<SceneInstanceInspection> {
+        let cell_path = self
+            .pack_dir
+            .join("cells")
+            .join(format!("{}.obcell", entry.key));
+        let bytes = std::fs::read(&cell_path)?;
+        inspect_scene_instances(&bytes)
     }
 
     /// Try to load a pre-baked `Scene` for `target`, returning `Ok(None)` if not packed.

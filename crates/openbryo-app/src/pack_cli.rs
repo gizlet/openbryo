@@ -81,9 +81,12 @@ pub fn run_pack_subcommand(args: &[String]) {
         raw_mib, packed_mib, size_saved_pct
     );
     println!(
-        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB | voices.obvox={:.2} MiB | voices.oblip={:.2} MiB | world_lod.oblod={:.2} MiB ({} tiles)",
+        "Pack artifacts:     index.obidx={:.2} MiB | textures.obtex={:.2} MiB | statics.obstm={:.2} MiB ({} meshes, {} instances) | meshes.obmsh={:.2} MiB | anims.obanim={:.2} MiB | voices.obvox={:.2} MiB | voices.oblip={:.2} MiB | world_lod.oblod={:.2} MiB ({} tiles)",
         mib(m.index_bytes),
         mib(m.textures_bytes),
+        mib(m.statics_bytes),
+        m.static_mesh_count,
+        m.static_instance_count,
         mib(m.meshes_bytes),
         mib(m.anims_bytes),
         mib(m.voices_bytes),
@@ -189,6 +192,8 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut preset = PackPreset::Goodsprings;
     let mut custom_cells = false;
     let mut per_tile = false;
+    let mut populated_only: Option<bool> = None;
+    let mut bounds: Option<(i32, i32, i32, i32)> = None;
     let mut dry_run = false;
 
     let mut i = 0usize;
@@ -233,6 +238,30 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 })?;
             }
             "--per-tile" => per_tile = true,
+            "--populated-only" => populated_only = Some(true),
+            "--include-empty" => populated_only = Some(false),
+            "--bounds" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--bounds requires min_x,max_x,min_y,max_y")?;
+                let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+                if parts.len() != 4 {
+                    return Err(format!(
+                        "invalid --bounds '{v}' (expected min_x,max_x,min_y,max_y)"
+                    ));
+                }
+                let x0: i32 = parts[0].parse().map_err(|_| format!("invalid --bounds min_x: {}", parts[0]))?;
+                let x1: i32 = parts[1].parse().map_err(|_| format!("invalid --bounds max_x: {}", parts[1]))?;
+                let y0: i32 = parts[2].parse().map_err(|_| format!("invalid --bounds min_y: {}", parts[2]))?;
+                let y1: i32 = parts[3].parse().map_err(|_| format!("invalid --bounds max_y: {}", parts[3]))?;
+                if x0 > x1 || y0 > y1 {
+                    return Err(format!(
+                        "invalid --bounds '{v}' (expected min_x <= max_x and min_y <= max_y)"
+                    ));
+                }
+                bounds = Some((x0, x1, y0, y1));
+            }
             "--dry-run" => dry_run = true,
             "--radius" => {
                 i += 1;
@@ -326,6 +355,8 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         preset,
         custom_cells,
         per_tile,
+        populated_only,
+        bounds,
         dry_run,
     })
 }
@@ -382,6 +413,9 @@ fn print_pack_usage() {
            --world <EDID>         Worldspace EDID for exterior cells (default: WastelandNV)\n\
            --preset <PRESET>      Pack preset: goodsprings (default), mojave-route, mojave-all\n\
            --per-tile             Bake exterior cells as individual 1x1 streaming tiles\n\
+           --populated-only       Skip exterior tiles with zero REFR/ACHR/ACRE (default for mojave-all)\n\
+           --include-empty        Include empty exterior border tiles (default for goodsprings/mojave-route)\n\
+           --bounds <x0,x1,y0,y1> Clip exterior 1x1 tiles to inclusive grid bounds\n\
            --dry-run              Print resolved preset plan (interiors, tiles, hubs) without writing\n\
            --cells <LIST>         Comma-separated cell list (overrides preset)\n\
            --radius <N>           Exterior cell grid radius (default: 1)\n\

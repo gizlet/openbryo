@@ -5,7 +5,7 @@
 //! `ContainerInstance`s, `WaterPlane`, `TerrainHeightMap`, pre-built `SpatialCollider` grid,
 //! `CameraSpawn`, and `SceneStats`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +16,7 @@ use flate2::{Compression, Decompress, FlushDecompress};
 use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
 };
+use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
@@ -23,26 +24,59 @@ use openbryo_world::actors::{
 };
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
-    ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget, DoorInstance,
-    FurnitureInstance, PointLight, Scene, SceneMarker, SceneStats, TargetBottleInstance,
-    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
+    refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
+    DoorInstance, FurnitureInstance, PointLight, Scene, SceneMarker, SceneStats,
+    TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
+use crate::obstm::{StaticMeshInstance, StaticMeshPack, WorldItemMeshRef};
+use crate::optimize::{compute_rebatch_bucket, sort_rebatched, RebatchKey, UNIFIED_PROP_DRAW_DIST};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBCELL_MAGIC: &[u8; 8] = b"OBCEL01\0";
-/// On-disk zlib-compressed `.obcell` v9 envelope: `b"OBC9"` + `u32` uncompressed byte length + zlib stream.
+/// On-disk zlib-compressed `.obcell` v9+ envelope: `b"OBC9"` + `u32` uncompressed byte length + zlib stream.
 pub const OBCELL_ZLIB_MAGIC: &[u8; 4] = b"OBC9";
+/// First `.obcell` schema version storing quantized SoA batches, `statics.obstm` instances,
+/// and omitting redundant `SpatialCollider` spatial hash buckets on disk.
+pub const OBCELL_INSTANCED_VERSION: u32 = 17;
 
-/// Encode a full `Scene` into compact zlib-compressed `.obcell` v9 bytes (`OBC9` envelope).
+const POS_QUANT_MAX_SPAN: f32 = 16384.0;
+const UV_QUANT_MAX_SPAN: f32 = 128.0;
+const INSTANCE_RECORD_BYTES: usize = 37;
+
+/// Lightweight inspection result returned by [`inspect_scene_instances`].
+#[derive(Clone, Debug, Default)]
+pub struct SceneInstanceInspection {
+    pub version: u32,
+    pub unique_batches: usize,
+    pub instances: Vec<StaticMeshInstance>,
+    pub unique_mesh_ids: usize,
+}
+
+/// Encode a full `Scene` into compact zlib-compressed `.obcell` bytes (`OBC9` envelope),
+/// storing all `scene.batches` as quantized unique batches and all collider triangles inline.
 pub fn encode_scene(scene: &Scene) -> Vec<u8> {
-    let raw = encode_scene_raw(scene);
+    compress_obc9(&encode_scene_raw(scene))
+}
+
+/// Encode a `Scene` in Pack v17 instanced format referencing shared meshes in `statics.obstm`.
+pub fn encode_scene_with_statics(
+    scene: &Scene,
+    static_instances: &[StaticMeshInstance],
+    item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
+    extra_collider_tris: &[ColliderTri],
+) -> Vec<u8> {
+    let raw = encode_scene_raw_v17(scene, static_instances, item_mesh_refs, extra_collider_tris);
+    compress_obc9(&raw)
+}
+
+fn compress_obc9(raw: &[u8]) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::default());
-    let _ = enc.write_all(&raw);
-    let compressed = enc.finish().unwrap_or_else(|_| raw.clone());
+    let _ = enc.write_all(raw);
+    let compressed = enc.finish().unwrap_or_else(|_| raw.to_vec());
     let mut out = Vec::with_capacity(8 + compressed.len());
     out.extend_from_slice(OBCELL_ZLIB_MAGIC);
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
@@ -50,9 +84,19 @@ pub fn encode_scene(scene: &Scene) -> Vec<u8> {
     out
 }
 
-/// Encode a full `Scene` into uncompressed inner `.obcell` bytes (used internally & for size comparison).
+/// Encode a full `Scene` into uncompressed inner `.obcell` v17 bytes (used internally & for size comparison).
 pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
-    let mut w = BinWriter::with_capacity(4 * 1024 * 1024);
+    encode_scene_raw_v17(scene, &[], None, scene.collider.raw_triangles())
+}
+
+/// Encode a `Scene` into uncompressed inner `.obcell` v17 bytes with optional shared static & item instances.
+pub fn encode_scene_raw_v17(
+    scene: &Scene,
+    static_instances: &[StaticMeshInstance],
+    item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
+    extra_collider_tris: &[ColliderTri],
+) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(512 * 1024);
     w.write_bytes(OBCELL_MAGIC);
     w.write_u32(PACK_SCHEMA_VERSION);
 
@@ -89,8 +133,18 @@ pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
         None => w.write_u8(0),
     }
 
-    // Static batches
-    write_mesh_batches(&mut w, &scene.batches);
+    // Unique per-cell batches (quantized SoA in v17) + shared static mesh instances
+    write_mesh_batches_quantized(&mut w, &scene.batches);
+    w.write_u32(static_instances.len() as u32);
+    for inst in static_instances {
+        w.write_u32(inst.mesh_id);
+        w.write_u32(inst.refr_form_id);
+        w.write_f32x3(inst.pos);
+        w.write_f32x3(inst.rot);
+        w.write_f32(inst.scale);
+        let flags = u8::from(inst.collidable) | ((inst.lod_tier & 0x03) << 1);
+        w.write_u8(flags);
+    }
 
     // Point lights
     w.write_u32(scene.point_lights.len() as u32);
@@ -161,11 +215,11 @@ pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
         w.write_aabb(&a.aabb);
         w.write_u32(a.triangle_count as u32);
         w.write_f32(a.phase);
-        write_mesh_batches(&mut w, &a.batches);
-        write_opt_skin_rig(&mut w, a.skin_rig.as_ref());
+        write_mesh_batches_quantized(&mut w, &a.batches);
+        write_opt_skin_rig_v17(&mut w, a.skin_rig.as_ref());
     }
 
-    // Loose pickable world items
+    // Loose pickable world items (v17 references statics.obstm when available, else quantized inline batches)
     w.write_u32(scene.world_items.len() as u32);
     for it in &scene.world_items {
         w.write_u32(it.form_id);
@@ -174,7 +228,16 @@ pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
         w.write_vec3(it.pos);
         w.write_aabb(&it.aabb);
         w.write_opt_u32(it.owner_id);
-        write_mesh_batches(&mut w, &it.batches);
+        if let Some(mref) = item_mesh_refs.and_then(|m| m.get(&it.form_id)) {
+            w.write_u8(1);
+            w.write_u32(mref.mesh_id);
+            w.write_f32x3(mref.rot);
+            w.write_f32(mref.scale);
+            w.write_f32(mref.max_draw_dist);
+        } else {
+            w.write_u8(0);
+            write_mesh_batches_quantized(&mut w, &it.batches);
+        }
     }
 
     // Containers
@@ -243,7 +306,7 @@ pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
         w.write_str(&tb.name);
         w.write_vec3(tb.pos);
         w.write_aabb(&tb.aabb);
-        write_mesh_batches(&mut w, &tb.batches);
+        write_mesh_batches_quantized(&mut w, &tb.batches);
     }
 
     // NavMeshes (`NAVM`)
@@ -317,8 +380,8 @@ pub fn encode_scene_raw(scene: &Scene) -> Vec<u8> {
         w.write_f32(fp[3]);
     }
 
-    // SpatialCollider (terrain heightfield + solid triangles + pre-built 2D spatial grid)
-    write_collider(&mut w, &scene.collider);
+    // SpatialCollider v17: terrain heightfield + optional extra non-instanced triangles (grid rebuilt on load)
+    write_collider_v17(&mut w, scene.collider.terrain(), extra_collider_tris);
 
     // Stats
     write_stats(&mut w, &scene.stats);
@@ -335,9 +398,22 @@ pub fn write_scene_file<P: AsRef<Path>>(scene: &Scene, path: P) -> Result<usize>
     Ok(bytes.len())
 }
 
-/// Decode `.obcell` bytes (transparently inflating `OBC9` zlib-compressed v9 files with a
-/// single pre-sized allocation) back into a complete `Scene` ready for physics & GPU upload.
-pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
+pub fn write_scene_file_with_statics<P: AsRef<Path>>(
+    scene: &Scene,
+    static_instances: &[StaticMeshInstance],
+    item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
+    extra_collider_tris: &[ColliderTri],
+    path: P,
+) -> Result<usize> {
+    let bytes = encode_scene_with_statics(scene, static_instances, item_mesh_refs, extra_collider_tris);
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path.as_ref(), &bytes)?;
+    Ok(bytes.len())
+}
+
+fn inflate_obc9_if_needed<'a>(bytes: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
     if bytes.len() >= 8 && &bytes[0..4] == OBCELL_ZLIB_MAGIC {
         let uncomp_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
         if uncomp_len == 0 || uncomp_len > 256 * 1024 * 1024 {
@@ -349,12 +425,100 @@ pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
         let mut dec = Decompress::new(true);
         dec.decompress_vec(&bytes[8..], &mut raw, FlushDecompress::Finish)
             .map_err(|e| FormatError::InvalidData(format!("OBC9 zlib inflate failed: {e}")))?;
-        return decode_scene_raw(&raw);
+        return Ok(std::borrow::Cow::Owned(raw));
     }
-    decode_scene_raw(bytes)
+    Ok(std::borrow::Cow::Borrowed(bytes))
 }
 
-fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
+/// Decode `.obcell` bytes (transparently inflating `OBC9` zlib-compressed files) without a
+/// `StaticMeshPack` (valid for legacy v13–v16 cells and v17 cells with zero instanced references).
+pub fn decode_scene(bytes: &[u8]) -> Result<Scene> {
+    decode_scene_with_statics(bytes, None)
+}
+
+/// Decode `.obcell` bytes (v13–v17), resolving v17 shared `StaticMeshInstance` and pickable item
+/// references against `statics` (`statics.obstm`) and rebuilding the spatial collision grid on load.
+pub fn decode_scene_with_statics(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Scene> {
+    let raw = inflate_obc9_if_needed(bytes)?;
+    decode_scene_raw(&raw, statics)
+}
+
+/// Inspect the schema version and `StaticMeshInstance` table of an `.obcell` without decoding
+/// shared mesh geometry or building the full `Scene`.
+pub fn inspect_scene_instances(bytes: &[u8]) -> Result<SceneInstanceInspection> {
+    let raw = inflate_obc9_if_needed(bytes)?;
+    let mut r = BinReader::new(&raw);
+    let magic = r.read_array::<8>()?;
+    if &magic != OBCELL_MAGIC {
+        return Err(FormatError::InvalidData("bad .obcell magic".into()));
+    }
+    let version = r.read_u32()?;
+    if !is_supported_pack_schema_version(version) {
+        return Err(FormatError::Unsupported(format!(
+            "unsupported .obcell schema version {version}"
+        )));
+    }
+    let _ = r.read_str()?;
+    let _ = r.read_str()?;
+    let _ = r.read_opt_u32()?;
+    let _ = r.read_opt_u32()?;
+    let _ = r.read_bool()?;
+    let _ = r.read_slice(12 * 6 + 8 + 12 + 8)?;
+    if r.read_u8()? != 0 {
+        let _ = r.read_slice(20)?;
+    }
+    if version < OBCELL_INSTANCED_VERSION {
+        let unique_batches = r.read_u32()? as usize;
+        return Ok(SceneInstanceInspection {
+            version,
+            unique_batches,
+            instances: Vec::new(),
+            unique_mesh_ids: 0,
+        });
+    }
+    let unique = read_mesh_batches_quantized(&mut r)?;
+    let instances = read_static_instances(&mut r)?;
+    let mut uniq_ids: HashSet<u32> = HashSet::with_capacity(instances.len() / 2 + 1);
+    for inst in &instances {
+        uniq_ids.insert(inst.mesh_id);
+    }
+    Ok(SceneInstanceInspection {
+        version,
+        unique_batches: unique.len(),
+        instances,
+        unique_mesh_ids: uniq_ids.len(),
+    })
+}
+
+fn read_static_instances(r: &mut BinReader<'_>) -> Result<Vec<StaticMeshInstance>> {
+    let len = r.read_u32()? as usize;
+    let byte_len = len
+        .checked_mul(INSTANCE_RECORD_BYTES)
+        .ok_or_else(|| FormatError::InvalidData("static instance count overflow".into()))?;
+    let bytes = r.read_slice(byte_len)?;
+    let mut out = Vec::with_capacity(len);
+    for ch in bytes.chunks_exact(INSTANCE_RECORD_BYTES) {
+        let f = |off: usize| f32::from_le_bytes([ch[off], ch[off + 1], ch[off + 2], ch[off + 3]]);
+        let mesh_id = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let refr_form_id = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        let pos = [f(8), f(12), f(16)];
+        let rot = [f(20), f(24), f(28)];
+        let scale = f(32);
+        let flags = ch[36];
+        out.push(StaticMeshInstance {
+            mesh_id,
+            refr_form_id,
+            pos,
+            rot,
+            scale,
+            collidable: (flags & 0x01) != 0,
+            lod_tier: (flags >> 1) & 0x03,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_scene_raw(bytes: &[u8], statics: Option<&StaticMeshPack>) -> Result<Scene> {
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBCELL_MAGIC {
@@ -366,6 +530,7 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
             "unsupported .obcell schema version {version}"
         )));
     }
+    let is_v17 = version >= OBCELL_INSTANCED_VERSION;
 
     let name = r.read_str()?;
     let display_name = r.read_str()?;
@@ -399,7 +564,13 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
         None
     };
 
-    let batches = read_mesh_batches(&mut r)?;
+    let (unique_batches, static_instances) = if is_v17 {
+        let ub = read_mesh_batches_quantized(&mut r)?;
+        let inst = read_static_instances(&mut r)?;
+        (ub, inst)
+    } else {
+        (read_mesh_batches(&mut r)?, Vec::new())
+    };
 
     let pl_len = r.read_u32()? as usize;
     let mut point_lights = Vec::with_capacity(pl_len);
@@ -487,8 +658,11 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
         let aabb = r.read_aabb()?;
         let triangle_count = r.read_u32()? as usize;
         let phase = r.read_f32()?;
-        let abatches = read_mesh_batches(&mut r)?;
-        let skin_rig = read_opt_skin_rig(&mut r)?;
+        let (abatches, skin_rig) = if is_v17 {
+            (read_mesh_batches_quantized(&mut r)?, read_opt_skin_rig_v17(&mut r)?)
+        } else {
+            (read_mesh_batches(&mut r)?, read_opt_skin_rig(&mut r)?)
+        };
         actors.push(ActorInstance {
             form_id,
             base_id,
@@ -526,7 +700,53 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
         let pos = r.read_vec3()?;
         let aabb = r.read_aabb()?;
         let owner_id = r.read_opt_u32()?;
-        let ibatches = read_mesh_batches(&mut r)?;
+        let ibatches = if is_v17 {
+            if r.read_u8()? != 0 {
+                let mesh_id = r.read_u32()?;
+                let rot = r.read_f32x3()?;
+                let scale = r.read_f32()?;
+                let max_draw_dist = r.read_f32()?;
+                let sp = statics.ok_or_else(|| {
+                    FormatError::InvalidData(
+                        ".obcell v17 world item references statics.obstm, which is not loaded".into(),
+                    )
+                })?;
+                let local = sp.get(mesh_id)?;
+                let xf = refr_transform(pos.to_array(), rot, scale);
+                let mut out = Vec::with_capacity(local.batches.len());
+                for sb in &local.batches {
+                    let mut verts = Vec::with_capacity(sb.vertices.len());
+                    let mut sub_aabb = Aabb::EMPTY;
+                    for v in &sb.vertices {
+                        let wp = xf.transform_point(Vec3::from_array(v.pos));
+                        let wn = xf.transform_normal(Vec3::from_array(v.normal));
+                        sub_aabb.expand(wp);
+                        verts.push(Vertex {
+                            pos: wp.to_array(),
+                            normal: wn.to_array(),
+                            uv: v.uv,
+                            color: v.color,
+                        });
+                    }
+                    out.push(MeshBatch {
+                        vertices: verts,
+                        indices: sb.indices.clone(),
+                        texture_path: sb.texture_path.clone(),
+                        alpha_mode: sb.alpha_mode,
+                        double_sided: sb.double_sided,
+                        unlit: sb.unlit,
+                        layer: 0,
+                        aabb: sub_aabb,
+                        max_draw_dist,
+                    });
+                }
+                out
+            } else {
+                read_mesh_batches_quantized(&mut r)?
+            }
+        } else {
+            read_mesh_batches(&mut r)?
+        };
         world_items.push(WorldItemInstance {
             form_id,
             base_id,
@@ -630,7 +850,11 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
             name: r.read_str()?,
             pos: r.read_vec3()?,
             aabb: r.read_aabb()?,
-            batches: read_mesh_batches(&mut r)?,
+            batches: if is_v17 {
+                read_mesh_batches_quantized(&mut r)?
+            } else {
+                read_mesh_batches(&mut r)?
+            },
         });
     }
 
@@ -733,8 +957,210 @@ fn decode_scene_raw(bytes: &[u8]) -> Result<Scene> {
         building_footprints.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
     }
 
-    let collider = read_collider(&mut r)?;
-    let stats = read_stats(&mut r)?;
+    let (batches, collider) = if is_v17 {
+        let (terrain, mut collider_tris) = read_collider_v17(&mut r)?;
+        let batches = if static_instances.is_empty() {
+            unique_batches
+        } else {
+            let sp = statics.ok_or_else(|| {
+                FormatError::InvalidData(
+                    ".obcell v17 contains static mesh instances but statics.obstm is absent".into(),
+                )
+            })?;
+            let est_col_tris: usize = static_instances
+                .iter()
+                .filter(|inst| inst.collidable)
+                .filter_map(|inst| sp.meta(inst.mesh_id).map(|m| m.opaque_triangle_count as usize))
+                .sum();
+            collider_tris.reserve(est_col_tris);
+
+            let mut batch_map: HashMap<RebatchKey, MeshBatch> =
+                HashMap::with_capacity(unique_batches.len() + 64);
+            for mut b in unique_batches {
+                if b.indices.is_empty() || b.vertices.is_empty() {
+                    continue;
+                }
+                let is_prop_tier = !is_interior && b.max_draw_dist > 0.0;
+                if is_prop_tier {
+                    b.max_draw_dist = UNIFIED_PROP_DRAW_DIST;
+                }
+                let (bx, by) = compute_rebatch_bucket(
+                    b.aabb.center(),
+                    is_interior,
+                    is_prop_tier,
+                    b.alpha_mode,
+                    b.layer,
+                );
+                let key = RebatchKey {
+                    bucket_x: bx,
+                    bucket_y: by,
+                    is_prop_tier,
+                    texture: b.texture_path.clone(),
+                    alpha_mode: b.alpha_mode,
+                    double_sided: b.double_sided,
+                    unlit: b.unlit,
+                    layer: b.layer,
+                };
+                match batch_map.get_mut(&key) {
+                    Some(dst) => {
+                        let base = dst.vertices.len() as u32;
+                        dst.vertices.extend_from_slice(&b.vertices);
+                        dst.indices.reserve(b.indices.len());
+                        for &idx in &b.indices {
+                            dst.indices.push(base + idx);
+                        }
+                        dst.aabb.merge(b.aabb);
+                    }
+                    None => {
+                        batch_map.insert(key, b);
+                    }
+                }
+            }
+
+            for inst in &static_instances {
+                let mesh = sp.get(inst.mesh_id)?;
+                let xf = refr_transform(inst.pos, inst.rot, inst.scale);
+                let is_prop_tier = !is_interior && inst.lod_tier > 0;
+                let max_draw_dist = if is_prop_tier {
+                    UNIFIED_PROP_DRAW_DIST
+                } else {
+                    0.0
+                };
+                for sb in &mesh.batches {
+                    if sb.vertices.is_empty() || sb.indices.is_empty() {
+                        continue;
+                    }
+                    let (bx, by) = compute_rebatch_bucket(
+                        Vec3::from_array(inst.pos),
+                        is_interior,
+                        is_prop_tier,
+                        sb.alpha_mode,
+                        sb.layer,
+                    );
+                    let key = RebatchKey {
+                        bucket_x: bx,
+                        bucket_y: by,
+                        is_prop_tier,
+                        texture: sb.texture_path.clone(),
+                        alpha_mode: sb.alpha_mode,
+                        double_sided: sb.double_sided,
+                        unlit: sb.unlit,
+                        layer: sb.layer,
+                    };
+                    let dst = batch_map.entry(key).or_insert_with(|| MeshBatch {
+                        vertices: Vec::with_capacity(sb.vertices.len()),
+                        indices: Vec::with_capacity(sb.indices.len()),
+                        texture_path: sb.texture_path.clone(),
+                        alpha_mode: sb.alpha_mode,
+                        double_sided: sb.double_sided,
+                        unlit: sb.unlit,
+                        layer: sb.layer,
+                        aabb: Aabb::EMPTY,
+                        max_draw_dist,
+                    });
+                    let base = dst.vertices.len();
+                    let base_u32 = base as u32;
+                    dst.vertices.reserve(sb.vertices.len());
+                    for v in &sb.vertices {
+                        let wp = xf.transform_point(Vec3::from_array(v.pos));
+                        let wn = xf.transform_normal(Vec3::from_array(v.normal));
+                        dst.aabb.expand(wp);
+                        dst.vertices.push(Vertex {
+                            pos: wp.to_array(),
+                            normal: wn.to_array(),
+                            uv: v.uv,
+                            color: v.color,
+                        });
+                    }
+                    dst.indices.reserve(sb.indices.len());
+                    for &idx in &sb.indices {
+                        dst.indices.push(base_u32 + idx);
+                    }
+                    if inst.collidable && matches!(sb.alpha_mode, AlphaMode::Opaque) {
+                        for tri in sb.indices.chunks_exact(3) {
+                            let i0 = base + tri[0] as usize;
+                            let i1 = base + tri[1] as usize;
+                            let i2 = base + tri[2] as usize;
+                            if i0 < dst.vertices.len()
+                                && i1 < dst.vertices.len()
+                                && i2 < dst.vertices.len()
+                            {
+                                let v0 = Vec3::from_array(dst.vertices[i0].pos);
+                                let v1 = Vec3::from_array(dst.vertices[i1].pos);
+                                let v2 = Vec3::from_array(dst.vertices[i2].pos);
+                                let cross = v1.sub(v0).cross(v2.sub(v0));
+                                let area2 = cross.length();
+                                if area2.is_finite() && area2 >= 1e-2 {
+                                    collider_tris.push(ColliderTri {
+                                        v0,
+                                        v1,
+                                        v2,
+                                        normal: cross.scale(1.0 / area2),
+                                        min_x: v0.x.min(v1.x).min(v2.x),
+                                        max_x: v0.x.max(v1.x).max(v2.x),
+                                        min_y: v0.y.min(v1.y).min(v2.y),
+                                        max_y: v0.y.max(v1.y).max(v2.y),
+                                        min_z: v0.z.min(v1.z).min(v2.z),
+                                        max_z: v0.z.max(v1.z).max(v2.z),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<MeshBatch> = batch_map.into_values().collect();
+            sort_rebatched(&mut out);
+            out
+        };
+        let collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+        (batches, collider)
+    } else {
+        (unique_batches, read_collider(&mut r)?)
+    };
+    let mut stats = read_stats(&mut r)?;
+    if is_v17 && !static_instances.is_empty() {
+        let mut unique_tex: HashSet<&str> = HashSet::new();
+        let mut total_verts = 0usize;
+        let mut total_tris = 0usize;
+        let mut untextured = 0usize;
+        for b in &batches {
+            total_verts += b.vertices.len();
+            total_tris += b.indices.len() / 3;
+            match b.texture_path.as_deref() {
+                Some(p) => {
+                    unique_tex.insert(p);
+                }
+                None => untextured += 1,
+            }
+        }
+        for a in &actors {
+            total_tris += a.triangle_count;
+            for b in &a.batches {
+                total_verts += b.vertices.len();
+                if let Some(p) = b.texture_path.as_deref() {
+                    unique_tex.insert(p);
+                }
+            }
+        }
+        for it in &world_items {
+            for b in &it.batches {
+                total_verts += b.vertices.len();
+                total_tris += b.indices.len() / 3;
+                if let Some(p) = b.texture_path.as_deref() {
+                    unique_tex.insert(p);
+                }
+            }
+        }
+        stats.draw_calls = batches.len()
+            + actors.iter().map(|a| a.batches.len()).sum::<usize>()
+            + world_items.iter().map(|i| i.batches.len()).sum::<usize>();
+        stats.total_vertices = total_verts;
+        stats.total_triangles = total_tris;
+        stats.unique_textures = unique_tex.len();
+        stats.untextured_batches = untextured;
+        stats.collider_triangles = collider.triangle_count();
+    }
 
     Ok(Scene {
         name,
@@ -776,6 +1202,14 @@ pub fn read_scene_file<P: AsRef<Path>>(path: P) -> Result<Scene> {
     decode_scene(&bytes)
 }
 
+pub fn read_scene_file_with_statics<P: AsRef<Path>>(
+    path: P,
+    statics: Option<&StaticMeshPack>,
+) -> Result<Scene> {
+    let bytes = fs::read(path.as_ref())?;
+    decode_scene_with_statics(&bytes, statics)
+}
+
 fn write_opt_lock(w: &mut BinWriter, lock: Option<LockData>) {
     match lock {
         Some(l) => {
@@ -799,6 +1233,7 @@ fn read_opt_lock(r: &mut BinReader<'_>) -> Result<Option<LockData>> {
     }))
 }
 
+#[cfg(test)]
 fn write_opt_skin_rig(w: &mut BinWriter, rig: Option<&ActorSkinRig>) {
     let Some(rig) = rig else {
         w.write_u8(0);
@@ -904,6 +1339,271 @@ fn read_opt_skin_rig(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> {
             bone_indices.push(bi);
             bone_weights.push(bw);
         }
+        batch_rigs.push(SkinBatchRig {
+            bones,
+            src_positions,
+            src_normals,
+            bone_indices,
+            bone_weights,
+        });
+    }
+    Ok(Some(ActorSkinRig {
+        skeleton_path,
+        skeleton,
+        batch_rigs,
+    }))
+}
+
+#[inline]
+fn quantize_u16(val: f32, min: f32, span: f32) -> u16 {
+    if span <= 0.0 || !val.is_finite() {
+        0
+    } else {
+        (((val - min) / span) * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as u16
+    }
+}
+
+#[inline]
+fn dequantize_u16(q: u16, min: f32, max: f32, step: f32) -> f32 {
+    if q == 0 {
+        min
+    } else if q == u16::MAX {
+        max
+    } else {
+        min + (q as f32) * step
+    }
+}
+
+fn write_opt_skin_rig_v17(w: &mut BinWriter, rig: Option<&ActorSkinRig>) {
+    let Some(rig) = rig else {
+        w.write_u8(0);
+        return;
+    };
+    w.write_u8(1);
+    w.write_str(&rig.skeleton_path);
+    w.write_opt_u32(rig.skeleton.root_idx.map(|i| i as u32));
+    w.write_u32(rig.skeleton.nodes.len() as u32);
+    for node in &rig.skeleton.nodes {
+        w.write_str(&node.name_lower);
+        w.write_transform(&node.local_xform);
+        w.write_u32(node.children.len() as u32);
+        for &ch in &node.children {
+            w.write_u32(ch as u32);
+        }
+    }
+    w.write_u32(rig.batch_rigs.len() as u32);
+    for br in &rig.batch_rigs {
+        w.write_u32(br.bones.len() as u32);
+        for (bname, inv_bind) in &br.bones {
+            w.write_str(bname);
+            w.write_transform(inv_bind);
+        }
+        let vn = br.src_positions.len();
+        w.write_u32(vn as u32);
+        if vn == 0 {
+            continue;
+        }
+        let mut pmin = [f32::INFINITY; 3];
+        let mut pmax = [f32::NEG_INFINITY; 3];
+        let mut all_finite = true;
+        for p in &br.src_positions {
+            for c in 0..3 {
+                if !p[c].is_finite() {
+                    all_finite = false;
+                } else {
+                    pmin[c] = pmin[c].min(p[c]);
+                    pmax[c] = pmax[c].max(p[c]);
+                }
+            }
+        }
+        let pspan = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
+        let pos_u16 = all_finite
+            && pmin[0].is_finite()
+            && pspan[0].is_finite()
+            && pspan[1].is_finite()
+            && pspan[2].is_finite()
+            && pspan[0] <= POS_QUANT_MAX_SPAN
+            && pspan[1] <= POS_QUANT_MAX_SPAN
+            && pspan[2] <= POS_QUANT_MAX_SPAN;
+        let max_bone_idx = br
+            .bone_indices
+            .iter()
+            .flat_map(|bi| bi.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let bone_u8 = max_bone_idx <= u8::MAX as u16;
+        w.write_u8(u8::from(pos_u16) | (u8::from(bone_u8) << 1));
+
+        // SoA positions
+        if pos_u16 {
+            w.write_f32x3(pmin);
+            w.write_f32x3(pmax);
+            for p in &br.src_positions {
+                w.write_u16(quantize_u16(p[0], pmin[0], pspan[0]));
+                w.write_u16(quantize_u16(p[1], pmin[1], pspan[1]));
+                w.write_u16(quantize_u16(p[2], pmin[2], pspan[2]));
+            }
+        } else {
+            for p in &br.src_positions {
+                w.write_f32x3(*p);
+            }
+        }
+        // SoA normals
+        for n in &br.src_normals {
+            w.write_i8((n[0] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            w.write_i8((n[1] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            w.write_i8((n[2] * 127.0).round().clamp(-127.0, 127.0) as i8);
+        }
+        // SoA bone indices
+        if bone_u8 {
+            for bi in &br.bone_indices {
+                w.write_bytes(&[bi[0] as u8, bi[1] as u8, bi[2] as u8, bi[3] as u8]);
+            }
+        } else {
+            for bi in &br.bone_indices {
+                for &b in bi {
+                    w.write_u16(b);
+                }
+            }
+        }
+        // SoA bone weights
+        for bw in &br.bone_weights {
+            w.write_bytes(bw);
+        }
+    }
+}
+
+fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> {
+    if r.read_u8()? == 0 {
+        return Ok(None);
+    }
+    let skeleton_path = r.read_str()?;
+    let root_idx = r.read_opt_u32()?.map(|i| i as usize);
+    let nn = r.read_u32()? as usize;
+    let mut nodes = Vec::with_capacity(nn);
+    for _ in 0..nn {
+        let name_lower = r.read_str()?;
+        let local_xform = r.read_transform()?;
+        let cn = r.read_u32()? as usize;
+        let mut children = Vec::with_capacity(cn);
+        for _ in 0..cn {
+            children.push(r.read_u32()? as usize);
+        }
+        nodes.push(SkeletonNode {
+            name_lower,
+            local_xform,
+            children,
+        });
+    }
+    let skeleton = NifSkeleton::from_nodes(nodes, root_idx);
+
+    let bn = r.read_u32()? as usize;
+    let mut batch_rigs = Vec::with_capacity(bn);
+    for _ in 0..bn {
+        let bone_n = r.read_u32()? as usize;
+        let mut bones = Vec::with_capacity(bone_n);
+        for _ in 0..bone_n {
+            let bname = r.read_str()?;
+            let inv_bind = r.read_transform()?;
+            bones.push((bname, inv_bind));
+        }
+        let vn = r.read_u32()? as usize;
+        if vn == 0 {
+            batch_rigs.push(SkinBatchRig {
+                bones,
+                src_positions: Vec::new(),
+                src_normals: Vec::new(),
+                bone_indices: Vec::new(),
+                bone_weights: Vec::new(),
+            });
+            continue;
+        }
+        let flags = r.read_u8()?;
+        let pos_u16 = (flags & 0x01) != 0;
+        let bone_u8 = (flags & 0x02) != 0;
+
+        let mut src_positions = Vec::with_capacity(vn);
+        if pos_u16 {
+            let pmin = r.read_f32x3()?;
+            let pmax = r.read_f32x3()?;
+            let step = [
+                (pmax[0] - pmin[0]) / 65535.0,
+                (pmax[1] - pmin[1]) / 65535.0,
+                (pmax[2] - pmin[2]) / 65535.0,
+            ];
+            let pbytes = r.read_slice(
+                vn.checked_mul(6)
+                    .ok_or_else(|| FormatError::InvalidData("skin pos len overflow".into()))?,
+            )?;
+            for ch in pbytes.chunks_exact(6) {
+                src_positions.push([
+                    dequantize_u16(u16::from_le_bytes([ch[0], ch[1]]), pmin[0], pmax[0], step[0]),
+                    dequantize_u16(u16::from_le_bytes([ch[2], ch[3]]), pmin[1], pmax[1], step[1]),
+                    dequantize_u16(u16::from_le_bytes([ch[4], ch[5]]), pmin[2], pmax[2], step[2]),
+                ]);
+            }
+        } else {
+            let pbytes = r.read_slice(
+                vn.checked_mul(12)
+                    .ok_or_else(|| FormatError::InvalidData("skin pos len overflow".into()))?,
+            )?;
+            for ch in pbytes.chunks_exact(12) {
+                src_positions.push([
+                    f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]),
+                    f32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]),
+                    f32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]),
+                ]);
+            }
+        }
+
+        let nbytes = r.read_slice(
+            vn.checked_mul(3)
+                .ok_or_else(|| FormatError::InvalidData("skin normal len overflow".into()))?,
+        )?;
+        let mut src_normals = Vec::with_capacity(vn);
+        for ch in nbytes.chunks_exact(3) {
+            src_normals.push([
+                (ch[0] as i8) as f32 / 127.0,
+                (ch[1] as i8) as f32 / 127.0,
+                (ch[2] as i8) as f32 / 127.0,
+            ]);
+        }
+
+        let mut bone_indices = Vec::with_capacity(vn);
+        if bone_u8 {
+            let bbytes = r.read_slice(
+                vn.checked_mul(4)
+                    .ok_or_else(|| FormatError::InvalidData("skin bone len overflow".into()))?,
+            )?;
+            for ch in bbytes.chunks_exact(4) {
+                bone_indices.push([ch[0] as u16, ch[1] as u16, ch[2] as u16, ch[3] as u16]);
+            }
+        } else {
+            let bbytes = r.read_slice(
+                vn.checked_mul(8)
+                    .ok_or_else(|| FormatError::InvalidData("skin bone len overflow".into()))?,
+            )?;
+            for ch in bbytes.chunks_exact(8) {
+                bone_indices.push([
+                    u16::from_le_bytes([ch[0], ch[1]]),
+                    u16::from_le_bytes([ch[2], ch[3]]),
+                    u16::from_le_bytes([ch[4], ch[5]]),
+                    u16::from_le_bytes([ch[6], ch[7]]),
+                ]);
+            }
+        }
+
+        let wbytes = r.read_slice(
+            vn.checked_mul(4)
+                .ok_or_else(|| FormatError::InvalidData("skin weight len overflow".into()))?,
+        )?;
+        let mut bone_weights = Vec::with_capacity(vn);
+        for ch in wbytes.chunks_exact(4) {
+            bone_weights.push([ch[0], ch[1], ch[2], ch[3]]);
+        }
+
         batch_rigs.push(SkinBatchRig {
             bones,
             src_positions,
@@ -1056,6 +1756,321 @@ pub(crate) fn read_mesh_batches(r: &mut BinReader<'_>) -> Result<Vec<MeshBatch>>
     Ok(out)
 }
 
+/// Compact quantized SoA `MeshBatch` writer shared by `.obcell` v17 and `statics.obstm`.
+///
+/// Uses per-batch `f32` AABB + `u16` positions (auto-falling back to `f32` when span > `16384u`
+/// or non-finite), `snorm8×3` normals, per-batch `f32` UV bounds + `u16` UVs (auto-falling back
+/// to `f32` when span > `128.0` or non-finite), omitted colors when all `[255, 255, 255, 255]`,
+/// and `u16` indices whenever `vertices.len() <= 65535`.
+pub(crate) fn write_mesh_batches_quantized(w: &mut BinWriter, batches: &[MeshBatch]) {
+    w.write_u32(batches.len() as u32);
+    for b in batches {
+        w.write_opt_str(b.texture_path.as_deref());
+        match b.alpha_mode {
+            AlphaMode::Opaque => {
+                w.write_u8(0);
+                w.write_u8(0);
+            }
+            AlphaMode::TerrainSplat => {
+                w.write_u8(1);
+                w.write_u8(0);
+            }
+            AlphaMode::AlphaTest(t) => {
+                w.write_u8(2);
+                w.write_u8(t);
+            }
+            AlphaMode::AlphaBlend => {
+                w.write_u8(3);
+                w.write_u8(0);
+            }
+            AlphaMode::Additive => {
+                w.write_u8(4);
+                w.write_u8(0);
+            }
+        }
+
+        let mut pmin = [f32::INFINITY; 3];
+        let mut pmax = [f32::NEG_INFINITY; 3];
+        let mut umin = [f32::INFINITY; 2];
+        let mut umax = [f32::NEG_INFINITY; 2];
+        let mut pos_finite = true;
+        let mut uv_finite = true;
+        let mut all_white = true;
+        for v in &b.vertices {
+            for c in 0..3 {
+                if !v.pos[c].is_finite() {
+                    pos_finite = false;
+                } else {
+                    pmin[c] = pmin[c].min(v.pos[c]);
+                    pmax[c] = pmax[c].max(v.pos[c]);
+                }
+            }
+            for c in 0..2 {
+                if !v.uv[c].is_finite() {
+                    uv_finite = false;
+                } else {
+                    umin[c] = umin[c].min(v.uv[c]);
+                    umax[c] = umax[c].max(v.uv[c]);
+                }
+            }
+            if v.color != [255, 255, 255, 255] {
+                all_white = false;
+            }
+        }
+        let pspan = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
+        let uspan = [umax[0] - umin[0], umax[1] - umin[1]];
+        let pos_u16 = !b.vertices.is_empty()
+            && pos_finite
+            && pmin[0].is_finite()
+            && pspan.iter().all(|&s| s.is_finite() && s <= POS_QUANT_MAX_SPAN);
+        let uv_u16 = !b.vertices.is_empty()
+            && uv_finite
+            && umin[0].is_finite()
+            && uspan.iter().all(|&s| s.is_finite() && s <= UV_QUANT_MAX_SPAN);
+        let use_u16_idx = b.vertices.len() <= 65535;
+
+        let flags = u8::from(b.double_sided)
+            | (u8::from(b.unlit) << 1)
+            | (u8::from(pos_u16) << 2)
+            | (u8::from(uv_u16) << 3)
+            | (u8::from(use_u16_idx) << 4)
+            | (u8::from(all_white) << 5);
+        w.write_u8(flags);
+        w.write_i16(b.layer);
+        w.write_aabb(&b.aabb);
+        w.write_f32(b.max_draw_dist);
+
+        w.write_u32(b.vertices.len() as u32);
+        if !b.vertices.is_empty() {
+            if pos_u16 {
+                w.write_f32x3(pmin);
+                w.write_f32x3(pmax);
+                for v in &b.vertices {
+                    w.write_u16(quantize_u16(v.pos[0], pmin[0], pspan[0]));
+                    w.write_u16(quantize_u16(v.pos[1], pmin[1], pspan[1]));
+                    w.write_u16(quantize_u16(v.pos[2], pmin[2], pspan[2]));
+                }
+            } else {
+                for v in &b.vertices {
+                    w.write_f32x3(v.pos);
+                }
+            }
+
+            for v in &b.vertices {
+                w.write_i8((v.normal[0] * 127.0).round().clamp(-127.0, 127.0) as i8);
+                w.write_i8((v.normal[1] * 127.0).round().clamp(-127.0, 127.0) as i8);
+                w.write_i8((v.normal[2] * 127.0).round().clamp(-127.0, 127.0) as i8);
+            }
+
+            if uv_u16 {
+                w.write_f32(umin[0]);
+                w.write_f32(umin[1]);
+                w.write_f32(umax[0]);
+                w.write_f32(umax[1]);
+                for v in &b.vertices {
+                    w.write_u16(quantize_u16(v.uv[0], umin[0], uspan[0]));
+                    w.write_u16(quantize_u16(v.uv[1], umin[1], uspan[1]));
+                }
+            } else {
+                for v in &b.vertices {
+                    w.write_f32(v.uv[0]);
+                    w.write_f32(v.uv[1]);
+                }
+            }
+
+            if !all_white {
+                for v in &b.vertices {
+                    w.write_bytes(&v.color);
+                }
+            }
+        }
+
+        w.write_u32(b.indices.len() as u32);
+        if use_u16_idx {
+            for &idx in &b.indices {
+                w.write_u16(idx as u16);
+            }
+        } else {
+            for &idx in &b.indices {
+                w.write_u32(idx);
+            }
+        }
+    }
+}
+
+/// Decode compact quantized SoA `MeshBatch`es written by [`write_mesh_batches_quantized`].
+pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<MeshBatch>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let texture_path = r.read_opt_str()?;
+        let am_tag = r.read_u8()?;
+        let am_arg = r.read_u8()?;
+        let alpha_mode = match am_tag {
+            0 => AlphaMode::Opaque,
+            1 => AlphaMode::TerrainSplat,
+            2 => AlphaMode::AlphaTest(am_arg),
+            3 => AlphaMode::AlphaBlend,
+            4 => AlphaMode::Additive,
+            _ => {
+                return Err(FormatError::InvalidData(format!(
+                    "invalid AlphaMode tag {am_tag}"
+                )));
+            }
+        };
+        let flags = r.read_u8()?;
+        let double_sided = (flags & 0x01) != 0;
+        let unlit = (flags & 0x02) != 0;
+        let pos_u16 = (flags & 0x04) != 0;
+        let uv_u16 = (flags & 0x08) != 0;
+        let use_u16_idx = (flags & 0x10) != 0;
+        let all_white = (flags & 0x20) != 0;
+
+        let layer = r.read_i16()?;
+        let aabb = r.read_aabb()?;
+        let max_draw_dist = r.read_f32()?;
+
+        let vn = r.read_u32()? as usize;
+        let mut vertices = Vec::with_capacity(vn);
+        if vn > 0 {
+            let (pmin, pmax, pstep, pbytes) = if pos_u16 {
+                let pmin = r.read_f32x3()?;
+                let pmax = r.read_f32x3()?;
+                let pstep = [
+                    (pmax[0] - pmin[0]) / 65535.0,
+                    (pmax[1] - pmin[1]) / 65535.0,
+                    (pmax[2] - pmin[2]) / 65535.0,
+                ];
+                let pb = r.read_slice(
+                    vn.checked_mul(6)
+                        .ok_or_else(|| FormatError::InvalidData("batch pos len overflow".into()))?,
+                )?;
+                (pmin, pmax, pstep, pb)
+            } else {
+                let pb = r.read_slice(
+                    vn.checked_mul(12)
+                        .ok_or_else(|| FormatError::InvalidData("batch pos len overflow".into()))?,
+                )?;
+                ([0.0; 3], [0.0; 3], [0.0; 3], pb)
+            };
+
+            let nbytes = r.read_slice(
+                vn.checked_mul(3)
+                    .ok_or_else(|| FormatError::InvalidData("batch normal len overflow".into()))?,
+            )?;
+
+            let (umin, umax, ustep, ubytes) = if uv_u16 {
+                let umin = [r.read_f32()?, r.read_f32()?];
+                let umax = [r.read_f32()?, r.read_f32()?];
+                let ustep = [
+                    (umax[0] - umin[0]) / 65535.0,
+                    (umax[1] - umin[1]) / 65535.0,
+                ];
+                let ub = r.read_slice(
+                    vn.checked_mul(4)
+                        .ok_or_else(|| FormatError::InvalidData("batch uv len overflow".into()))?,
+                )?;
+                (umin, umax, ustep, ub)
+            } else {
+                let ub = r.read_slice(
+                    vn.checked_mul(8)
+                        .ok_or_else(|| FormatError::InvalidData("batch uv len overflow".into()))?,
+                )?;
+                ([0.0; 2], [0.0; 2], [0.0; 2], ub)
+            };
+
+            let cbytes = if all_white {
+                &[][..]
+            } else {
+                r.read_slice(
+                    vn.checked_mul(4)
+                        .ok_or_else(|| FormatError::InvalidData("batch color len overflow".into()))?,
+                )?
+            };
+
+            for i in 0..vn {
+                let pos = if pos_u16 {
+                    let o = i * 6;
+                    [
+                        dequantize_u16(u16::from_le_bytes([pbytes[o], pbytes[o + 1]]), pmin[0], pmax[0], pstep[0]),
+                        dequantize_u16(u16::from_le_bytes([pbytes[o + 2], pbytes[o + 3]]), pmin[1], pmax[1], pstep[1]),
+                        dequantize_u16(u16::from_le_bytes([pbytes[o + 4], pbytes[o + 5]]), pmin[2], pmax[2], pstep[2]),
+                    ]
+                } else {
+                    let o = i * 12;
+                    [
+                        f32::from_le_bytes([pbytes[o], pbytes[o + 1], pbytes[o + 2], pbytes[o + 3]]),
+                        f32::from_le_bytes([pbytes[o + 4], pbytes[o + 5], pbytes[o + 6], pbytes[o + 7]]),
+                        f32::from_le_bytes([pbytes[o + 8], pbytes[o + 9], pbytes[o + 10], pbytes[o + 11]]),
+                    ]
+                };
+                let no = i * 3;
+                let normal = [
+                    (nbytes[no] as i8) as f32 / 127.0,
+                    (nbytes[no + 1] as i8) as f32 / 127.0,
+                    (nbytes[no + 2] as i8) as f32 / 127.0,
+                ];
+                let uv = if uv_u16 {
+                    let o = i * 4;
+                    [
+                        dequantize_u16(u16::from_le_bytes([ubytes[o], ubytes[o + 1]]), umin[0], umax[0], ustep[0]),
+                        dequantize_u16(u16::from_le_bytes([ubytes[o + 2], ubytes[o + 3]]), umin[1], umax[1], ustep[1]),
+                    ]
+                } else {
+                    let o = i * 8;
+                    [
+                        f32::from_le_bytes([ubytes[o], ubytes[o + 1], ubytes[o + 2], ubytes[o + 3]]),
+                        f32::from_le_bytes([ubytes[o + 4], ubytes[o + 5], ubytes[o + 6], ubytes[o + 7]]),
+                    ]
+                };
+                let color = if all_white {
+                    [255, 255, 255, 255]
+                } else {
+                    let o = i * 4;
+                    [cbytes[o], cbytes[o + 1], cbytes[o + 2], cbytes[o + 3]]
+                };
+                vertices.push(Vertex { pos, normal, uv, color });
+            }
+        }
+
+        let in_len = r.read_u32()? as usize;
+        let mut indices = Vec::with_capacity(in_len);
+        if use_u16_idx {
+            let ibytes = r.read_slice(
+                in_len
+                    .checked_mul(2)
+                    .ok_or_else(|| FormatError::InvalidData("batch idx len overflow".into()))?,
+            )?;
+            for ch in ibytes.chunks_exact(2) {
+                indices.push(u16::from_le_bytes([ch[0], ch[1]]) as u32);
+            }
+        } else {
+            let ibytes = r.read_slice(
+                in_len
+                    .checked_mul(4)
+                    .ok_or_else(|| FormatError::InvalidData("batch idx len overflow".into()))?,
+            )?;
+            for ch in ibytes.chunks_exact(4) {
+                indices.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+        }
+
+        out.push(MeshBatch {
+            vertices,
+            indices,
+            texture_path,
+            alpha_mode,
+            double_sided,
+            unlit,
+            layer,
+            aabb,
+            max_draw_dist,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 fn write_collider(w: &mut BinWriter, col: &SpatialCollider) {
     // 1. Terrain heightmap cells
     let tcells = col.terrain().cells();
@@ -1139,6 +2154,133 @@ fn read_collider(r: &mut BinReader<'_>) -> Result<SpatialCollider> {
     }
 
     Ok(SpatialCollider::from_raw(triangles, grid, terrain))
+}
+
+fn write_collider_v17(w: &mut BinWriter, terrain: &TerrainHeightMap, extra_tris: &[ColliderTri]) {
+    let tcells = terrain.cells();
+    let mut tkeys: Vec<(i32, i32)> = tcells.keys().copied().collect();
+    tkeys.sort_unstable();
+    w.write_u32(tkeys.len() as u32);
+    for &(gx, gy) in &tkeys {
+        w.write_i32(gx);
+        w.write_i32(gy);
+        let heights = &tcells[&(gx, gy)];
+        w.write_u32(heights.len() as u32);
+        for &h in heights {
+            w.write_f32(h);
+        }
+    }
+
+    // Extra non-instanced solid triangles (empty when baked via statics.obstm).
+    // The 2D spatial hash grid is rebuilt on load with zero bytes stored on disk.
+    w.write_u32(extra_tris.len() as u32);
+    if extra_tris.is_empty() {
+        return;
+    }
+    let mut pmin = [f32::INFINITY; 3];
+    let mut pmax = [f32::NEG_INFINITY; 3];
+    let mut all_finite = true;
+    for t in extra_tris {
+        for v in [t.v0, t.v1, t.v2] {
+            let arr = v.to_array();
+            for c in 0..3 {
+                if !arr[c].is_finite() {
+                    all_finite = false;
+                } else {
+                    pmin[c] = pmin[c].min(arr[c]);
+                    pmax[c] = pmax[c].max(arr[c]);
+                }
+            }
+        }
+    }
+    let pspan = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
+    let pos_u16 = all_finite
+        && pmin[0].is_finite()
+        && pspan.iter().all(|&s| s.is_finite() && s <= POS_QUANT_MAX_SPAN);
+    w.write_bool(pos_u16);
+    if pos_u16 {
+        w.write_f32x3(pmin);
+        w.write_f32x3(pmax);
+        for t in extra_tris {
+            for v in [t.v0, t.v1, t.v2] {
+                let arr = v.to_array();
+                w.write_u16(quantize_u16(arr[0], pmin[0], pspan[0]));
+                w.write_u16(quantize_u16(arr[1], pmin[1], pspan[1]));
+                w.write_u16(quantize_u16(arr[2], pmin[2], pspan[2]));
+            }
+        }
+    } else {
+        for t in extra_tris {
+            w.write_vec3(t.v0);
+            w.write_vec3(t.v1);
+            w.write_vec3(t.v2);
+        }
+    }
+}
+
+fn read_collider_v17(r: &mut BinReader<'_>) -> Result<(TerrainHeightMap, Vec<ColliderTri>)> {
+    let tn = r.read_u32()? as usize;
+    let mut tcells = HashMap::with_capacity(tn);
+    for _ in 0..tn {
+        let gx = r.read_i32()?;
+        let gy = r.read_i32()?;
+        let hlen = r.read_u32()? as usize;
+        let hbytes = r.read_slice(
+            hlen.checked_mul(4)
+                .ok_or_else(|| FormatError::InvalidData("terrain height len overflow".into()))?,
+        )?;
+        let mut heights = Vec::with_capacity(hlen);
+        for ch in hbytes.chunks_exact(4) {
+            heights.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        }
+        tcells.insert((gx, gy), heights);
+    }
+    let terrain = TerrainHeightMap::from_cells(tcells);
+
+    let tri_len = r.read_u32()? as usize;
+    if tri_len == 0 {
+        return Ok((terrain, Vec::new()));
+    }
+    let pos_u16 = r.read_bool()?;
+    let mut triangles = Vec::with_capacity(tri_len);
+    if pos_u16 {
+        let pmin = r.read_f32x3()?;
+        let pmax = r.read_f32x3()?;
+        let pstep = [
+            (pmax[0] - pmin[0]) / 65535.0,
+            (pmax[1] - pmin[1]) / 65535.0,
+            (pmax[2] - pmin[2]) / 65535.0,
+        ];
+        let tbytes = r.read_slice(
+            tri_len
+                .checked_mul(18)
+                .ok_or_else(|| FormatError::InvalidData("collider tri len overflow".into()))?,
+        )?;
+        for ch in tbytes.chunks_exact(18) {
+            let v = |off: usize| {
+                Vec3::new(
+                    dequantize_u16(u16::from_le_bytes([ch[off], ch[off + 1]]), pmin[0], pmax[0], pstep[0]),
+                    dequantize_u16(u16::from_le_bytes([ch[off + 2], ch[off + 3]]), pmin[1], pmax[1], pstep[1]),
+                    dequantize_u16(u16::from_le_bytes([ch[off + 4], ch[off + 5]]), pmin[2], pmax[2], pstep[2]),
+                )
+            };
+            triangles.push(ColliderTri::from_vertices(v(0), v(6), v(12)));
+        }
+    } else {
+        let tbytes = r.read_slice(
+            tri_len
+                .checked_mul(36)
+                .ok_or_else(|| FormatError::InvalidData("collider tri len overflow".into()))?,
+        )?;
+        for ch in tbytes.chunks_exact(36) {
+            let f = |off: usize| f32::from_le_bytes([ch[off], ch[off + 1], ch[off + 2], ch[off + 3]]);
+            let v0 = Vec3::new(f(0), f(4), f(8));
+            let v1 = Vec3::new(f(12), f(16), f(20));
+            let v2 = Vec3::new(f(24), f(28), f(32));
+            triangles.push(ColliderTri::from_vertices(v0, v1, v2));
+        }
+    }
+    Ok((terrain, triangles))
 }
 
 fn write_stats(w: &mut BinWriter, s: &SceneStats) {
@@ -1524,5 +2666,378 @@ mod tests {
         let dec = decode_scene(&zbytes).unwrap();
         assert_eq!(dec.batches[0].vertices.len(), 4096);
         assert_eq!(dec.batches[0].indices.len(), 63 * 63 * 6);
+    }
+
+    /// Encode a `Scene` in the exact legacy v13–v16 wire layout for backward-compatibility tests.
+    fn encode_scene_legacy(scene: &Scene, version: u32) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(64 * 1024);
+        w.write_bytes(OBCELL_MAGIC);
+        w.write_u32(version);
+        w.write_str(&scene.name);
+        w.write_str(&scene.display_name);
+        w.write_opt_u32(scene.cell_form_id);
+        w.write_opt_u32(scene.cell_owner_id);
+        w.write_bool(scene.is_interior);
+        w.write_vec3(scene.sun_dir);
+        w.write_f32x3(scene.sun_color);
+        w.write_f32x3(scene.ambient_color);
+        w.write_f32x3(scene.sky_color);
+        w.write_f32x3(scene.ground_color);
+        w.write_f32x3(scene.fog_color);
+        w.write_f32(scene.fog_near);
+        w.write_f32(scene.fog_far);
+        w.write_vec3(scene.default_camera.pos);
+        w.write_f32(scene.default_camera.yaw_deg);
+        w.write_f32(scene.default_camera.pitch_deg);
+        match scene.water {
+            Some(wp) => {
+                w.write_u8(1);
+                w.write_f32(wp.height);
+                w.write_f32(wp.min_x);
+                w.write_f32(wp.max_x);
+                w.write_f32(wp.min_y);
+                w.write_f32(wp.max_y);
+            }
+            None => w.write_u8(0),
+        }
+        write_mesh_batches(&mut w, &scene.batches);
+        w.write_u32(0); // point_lights
+        w.write_u32(0); // doors
+        w.write_u32(scene.actors.len() as u32);
+        for a in &scene.actors {
+            w.write_u32(a.form_id);
+            w.write_u32(a.base_id);
+            w.write_opt_u32(a.race_id);
+            w.write_str(&a.name);
+            w.write_str(&a.edid);
+            w.write_bool(a.is_creature);
+            w.write_bool(a.is_female);
+            w.write_u32(a.services);
+            w.write_f32(a.max_hp);
+            w.write_f32(a.attack_damage);
+            w.write_f32(a.dt);
+            w.write_bool(a.hostile_by_default);
+            w.write_u8(a.faction.as_u8());
+            w.write_bool(a.has_ranged_weapon);
+            w.write_u8(a.raid_role.as_u8());
+            w.write_u32(0);
+            w.write_transform(&a.transform);
+            w.write_aabb(&a.local_aabb);
+            w.write_f32(a.local_height);
+            w.write_aabb(&a.aabb);
+            w.write_u32(a.triangle_count as u32);
+            w.write_f32(a.phase);
+            write_mesh_batches(&mut w, &a.batches);
+            write_opt_skin_rig(&mut w, a.skin_rig.as_ref());
+        }
+        w.write_u32(scene.world_items.len() as u32);
+        for it in &scene.world_items {
+            w.write_u32(it.form_id);
+            w.write_u32(it.base_id);
+            w.write_str(&it.name);
+            w.write_vec3(it.pos);
+            w.write_aabb(&it.aabb);
+            w.write_opt_u32(it.owner_id);
+            write_mesh_batches(&mut w, &it.batches);
+        }
+        w.write_u32(0); // containers
+        w.write_u32(0); // activators
+        w.write_u32(0); // terminals
+        w.write_u32(0); // furniture
+        w.write_u32(0); // target_bottles
+        w.write_u32(0); // navmeshes
+        w.write_u32(0); // markers
+        w.write_u32(0); // triggers
+        w.write_u32(0); // building_footprints
+        write_collider(&mut w, &scene.collider);
+        write_stats(&mut w, &scene.stats);
+        compress_obc9(w.as_bytes())
+    }
+
+    #[test]
+    fn obcell_v17_instanced_roundtrip_matches_legacy_v16_and_raycast() {
+        use crate::obstm::{write_static_mesh_pack, StaticMesh};
+
+        let local_verts = vec![
+            Vertex { pos: [-50.0, -50.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [-12.5, -4.0], color: [255, 255, 255, 255] },
+            Vertex { pos: [50.0, -50.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [24.75, -4.0], color: [255, 255, 255, 255] },
+            Vertex { pos: [50.0, 50.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [24.75, 12.25], color: [255, 255, 255, 255] },
+            Vertex { pos: [-50.0, 50.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [-12.5, 12.25], color: [255, 255, 255, 255] },
+        ];
+        let local_aabb = Aabb {
+            min: Vec3::new(-50.0, -50.0, 0.0),
+            max: Vec3::new(50.0, 50.0, 0.0),
+        };
+        let local_mesh = StaticMesh {
+            aabb: local_aabb,
+            batches: vec![MeshBatch {
+                vertices: local_verts.clone(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture_path: Some("textures\\test\\tile.dds".into()),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                unlit: false,
+                layer: 0,
+                aabb: local_aabb,
+                max_draw_dist: 0.0,
+            }],
+        };
+
+        let obstm_path = std::env::temp_dir().join(format!(
+            "openbryo_obcell_v17_rt_{}.obstm",
+            std::process::id()
+        ));
+        write_static_mesh_pack(
+            &obstm_path,
+            &[("meshes\\test\\tile.nif".into(), 0, local_mesh.clone())],
+        )
+        .unwrap();
+        let pack = StaticMeshPack::open(&obstm_path).unwrap();
+
+        let instances = vec![
+            StaticMeshInstance {
+                mesh_id: 0,
+                refr_form_id: 0x0010_0001,
+                pos: [100.0, 200.0, 50.0],
+                rot: [0.0, 0.0, 0.35],
+                scale: 1.0,
+                lod_tier: 0,
+                collidable: true,
+            },
+            StaticMeshInstance {
+                mesh_id: 0,
+                refr_form_id: 0x0010_0002,
+                pos: [320.0, 210.0, 80.0],
+                rot: [0.25, -0.15, 1.1],
+                scale: 1.5,
+                lod_tier: 0,
+                collidable: true,
+            },
+            StaticMeshInstance {
+                mesh_id: 0,
+                refr_form_id: 0x0010_0003,
+                pos: [100.0, 200.0, 90.0],
+                rot: [0.0, 0.0, 0.0],
+                scale: 0.8,
+                lod_tier: 0,
+                collidable: false, // non-collidable overhang must NOT intercept raycast!
+            },
+        ];
+
+        // Build direct v16-style scene by transforming vertices explicitly.
+        let mut direct_verts = Vec::new();
+        let mut direct_indices = Vec::new();
+        let mut direct_aabb = Aabb::EMPTY;
+        let mut direct_col = SpatialCollider::default();
+        for inst in &instances {
+            let xf = refr_transform(inst.pos, inst.rot, inst.scale);
+            let base = direct_verts.len() as u32;
+            for v in &local_verts {
+                let wp = xf.transform_point(Vec3::from_array(v.pos));
+                let wn = xf.transform_normal(Vec3::from_array(v.normal));
+                direct_aabb.expand(wp);
+                direct_verts.push(Vertex {
+                    pos: wp.to_array(),
+                    normal: wn.to_array(),
+                    uv: v.uv,
+                    color: v.color,
+                });
+            }
+            for &idx in &[0u32, 1, 2, 0, 2, 3] {
+                direct_indices.push(base + idx);
+            }
+            if inst.collidable {
+                for tri in [[0usize, 1, 2], [0, 2, 3]] {
+                    direct_col.add_triangle(
+                        Vec3::from_array(direct_verts[base as usize + tri[0]].pos),
+                        Vec3::from_array(direct_verts[base as usize + tri[1]].pos),
+                        Vec3::from_array(direct_verts[base as usize + tri[2]].pos),
+                    );
+                }
+            }
+        }
+
+        let item_pos = [500.0, 600.0, 40.0];
+        let item_rot = [0.0, 0.0, 0.75];
+        let item_xf = refr_transform(item_pos, item_rot, 0.5);
+        let item_verts: Vec<Vertex> = local_verts
+            .iter()
+            .map(|v| Vertex {
+                pos: item_xf.transform_point(Vec3::from_array(v.pos)).to_array(),
+                normal: item_xf.transform_normal(Vec3::from_array(v.normal)).to_array(),
+                uv: v.uv,
+                color: v.color,
+            })
+            .collect();
+        let item = WorldItemInstance {
+            form_id: 0x0020_0001,
+            base_id: 0x0001_0001,
+            name: "Tile Item".into(),
+            pos: Vec3::from_array(item_pos),
+            aabb: local_aabb,
+            batches: vec![MeshBatch {
+                vertices: item_verts.clone(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture_path: Some("textures\\test\\tile.dds".into()),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                unlit: false,
+                layer: 0,
+                aabb: local_aabb,
+                max_draw_dist: 0.0,
+            }],
+            owner_id: None,
+        };
+
+        let make_base = |batches: Vec<MeshBatch>, collider: SpatialCollider| Scene {
+            name: "InstTest".into(),
+            display_name: "Inst Test".into(),
+            cell_form_id: Some(0x999),
+            cell_owner_id: None,
+            is_interior: true,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.4; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.2; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches,
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: vec![item.clone()],
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            collider,
+            default_camera: CameraSpawn {
+                pos: Vec3::new(100.0, 200.0, 150.0),
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+
+        let v16_scene = make_base(
+            vec![MeshBatch {
+                vertices: direct_verts,
+                indices: direct_indices,
+                texture_path: Some("textures\\test\\tile.dds".into()),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                unlit: false,
+                layer: 0,
+                aabb: direct_aabb,
+                max_draw_dist: 0.0,
+            }],
+            direct_col,
+        );
+        let v17_scene = make_base(Vec::new(), SpatialCollider::default());
+        let mut item_refs = HashMap::new();
+        item_refs.insert(
+            0x0020_0001,
+            WorldItemMeshRef {
+                mesh_id: 0,
+                rot: item_rot,
+                scale: 0.5,
+                max_draw_dist: 0.0,
+            },
+        );
+
+        let v16_bytes = encode_scene_legacy(&v16_scene, 16);
+        let v13_bytes = encode_scene_legacy(&v16_scene, 13);
+        let v17_bytes = encode_scene_with_statics(&v17_scene, &instances, Some(&item_refs), &[]);
+
+        // Inspect v17 instances without loading statics.obstm.
+        let insp = inspect_scene_instances(&v17_bytes).unwrap();
+        assert_eq!(insp.version, 17);
+        assert_eq!(insp.unique_batches, 0);
+        assert_eq!(insp.instances.len(), 3);
+        assert_eq!(insp.unique_mesh_ids, 1);
+        assert_eq!(insp.instances[0].refr_form_id, 0x0010_0001);
+        assert_eq!(insp.instances[1].refr_form_id, 0x0010_0002);
+        assert_eq!(insp.instances[2].refr_form_id, 0x0010_0003);
+        assert!(insp.instances[0].collidable);
+        assert!(!insp.instances[2].collidable);
+
+        // Decode legacy v13 & v16 and instanced v17.
+        let dec13 = decode_scene(&v13_bytes).unwrap();
+        let dec16 = decode_scene(&v16_bytes).unwrap();
+        let dec17 = decode_scene_with_statics(&v17_bytes, Some(&pack)).unwrap();
+        assert_eq!(dec13.batches.len(), 1);
+        assert_eq!(dec16.batches.len(), 1);
+        assert_eq!(dec17.batches.len(), 1, "v17 must merge all 3 instances into 1 draw call");
+        assert_eq!(dec17.batches[0].vertices.len(), dec16.batches[0].vertices.len());
+        assert_eq!(dec17.batches[0].indices.len(), dec16.batches[0].indices.len());
+
+        for (v6, v7) in dec16.batches[0].vertices.iter().zip(dec17.batches[0].vertices.iter()) {
+            for c in 0..3 {
+                assert!(
+                    (v6.pos[c] - v7.pos[c]).abs() < 0.05,
+                    "pos mismatch axis {c}: v16={} v17={}",
+                    v6.pos[c],
+                    v7.pos[c]
+                );
+            }
+            for c in 0..2 {
+                assert!(
+                    (v6.uv[c] - v7.uv[c]).abs() < 0.002,
+                    "uv mismatch axis {c}: v16={} v17={}",
+                    v6.uv[c],
+                    v7.uv[c]
+                );
+            }
+        }
+
+        // Verify collider count & raycast parity (skipping non-collidable overhang at z=90).
+        assert_eq!(dec17.collider.triangle_count(), 4);
+        assert_eq!(dec16.collider.triangle_count(), 4);
+        let (_, n16, t16) = dec16
+            .collider
+            .raycast_hit(Vec3::new(100.0, 200.0, 200.0), Vec3::new(0.0, 0.0, -1.0), 500.0)
+            .unwrap();
+        let (_, n17, t17) = dec17
+            .collider
+            .raycast_hit(Vec3::new(100.0, 200.0, 200.0), Vec3::new(0.0, 0.0, -1.0), 500.0)
+            .unwrap();
+        assert!((t16 - t17).abs() < 0.05, "raycast dist mismatch: {t16} vs {t17}");
+        assert!(n16.dot(n17) > 0.999, "raycast normal mismatch: {n16:?} vs {n17:?}");
+
+        let (_, rn16, rt16) = dec16
+            .collider
+            .raycast_hit(Vec3::new(320.0, 210.0, 250.0), Vec3::new(0.0, 0.0, -1.0), 500.0)
+            .unwrap();
+        let (_, rn17, rt17) = dec17
+            .collider
+            .raycast_hit(Vec3::new(320.0, 210.0, 250.0), Vec3::new(0.0, 0.0, -1.0), 500.0)
+            .unwrap();
+        assert!((rt16 - rt17).abs() < 0.05, "tilted raycast mismatch: {rt16} vs {rt17}");
+        assert!(rn16.dot(rn17) > 0.999, "tilted normal mismatch: {rn16:?} vs {rn17:?}");
+
+        // Verify WorldItemInstance reconstructed via statics.obstm.
+        assert_eq!(dec17.world_items.len(), 1);
+        assert_eq!(dec17.world_items[0].batches.len(), 1);
+        for (iv_exp, iv_got) in item_verts
+            .iter()
+            .zip(dec17.world_items[0].batches[0].vertices.iter())
+        {
+            for c in 0..3 {
+                assert!((iv_exp.pos[c] - iv_got.pos[c]).abs() < 0.05);
+            }
+        }
+
+        // Missing statics.obstm on an instanced v17 cell must return a clean error.
+        assert!(decode_scene(&v17_bytes).is_err());
+
+        let _ = fs::remove_file(&obstm_path);
     }
 }

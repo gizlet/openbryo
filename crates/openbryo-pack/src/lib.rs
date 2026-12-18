@@ -9,6 +9,7 @@ pub mod obcell;
 pub mod obidx;
 pub mod oblod;
 pub mod obmsh;
+pub mod obstm;
 pub mod obtex;
 pub mod obvid;
 pub mod obvox;
@@ -16,7 +17,7 @@ pub mod optimize;
 pub mod packer;
 pub mod runtime;
 
-pub const PACK_SCHEMA_VERSION: u32 = 16;
+pub const PACK_SCHEMA_VERSION: u32 = 17;
 /// Minimum backward-compatible packed schema version still decoded cleanly by runtime loaders.
 pub const MIN_COMPAT_PACK_SCHEMA_VERSION: u32 = 13;
 pub const PACK_DIR_NAME: &str = ".openbryo";

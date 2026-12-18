@@ -10,7 +10,7 @@ use openbryo_formats::esm::{
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
-use openbryo_formats::{FormatError, Result};
+use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance, ActorRaidRole};
 use crate::physics::{SpatialCollider, PLAYER_STAND_EYE};
@@ -620,6 +620,181 @@ impl BatchBuilder {
     }
 }
 
+/// Recorded static NIF placement (`REFR`) captured during scene building for offline
+/// geometry deduplication/instancing (`.obcell` v17 + `statics.obstm`) and future
+/// per-reference visibility toggling (`Disable`/`Enable`/`XESP`).
+#[derive(Clone, Debug)]
+pub struct StaticMeshPlacement {
+    pub refr_form_id: u32,
+    pub model_path: String,
+    /// Resolved `MODS` alternate diffuse textures `(submesh_index, tex_path)` sorted by index.
+    pub alt_textures: Vec<(u16, String)>,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+    pub lod_tier: u8,
+    pub collidable: bool,
+}
+
+/// Recorded pickable `WorldItemInstance` NIF placement for offline instancing.
+#[derive(Clone, Debug)]
+pub struct WorldItemPlacement {
+    pub refr_form_id: u32,
+    pub model_path: String,
+    /// Resolved `MODS` alternate diffuse textures `(submesh_index, tex_path)` sorted by index.
+    pub alt_textures: Vec<(u16, String)>,
+    pub rot: [f32; 3],
+    pub scale: f32,
+    pub max_draw_dist: f32,
+}
+
+/// Output of [`load_scene_for_packing`]: `scene.batches` retains only unique per-cell geometry
+/// (such as exterior terrain heightmap batches), while reusable static `REFR`s are recorded in
+/// `static_placements` and pickable items in `item_placements`.
+#[derive(Clone, Debug)]
+pub struct SceneBuildOutput {
+    pub scene: Scene,
+    pub static_placements: Vec<StaticMeshPlacement>,
+    pub item_placements: Vec<WorldItemPlacement>,
+    /// Raw static NIF triangles across all `static_placements` before local-mesh optimization.
+    pub raw_static_triangles: usize,
+    /// Distinct raw `BatchKey` buckets `static_placements` would have emitted before optimization.
+    pub raw_static_draw_calls: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct StaticPlacementSink {
+    pub static_placements: Vec<StaticMeshPlacement>,
+    pub item_placements: Vec<WorldItemPlacement>,
+    pub raw_static_triangles: usize,
+    pub raw_batch_keys: HashSet<BatchKey>,
+}
+
+/// Build the exact Gamebryo `REFR` similarity transform (`p' = pos + scale * (R * p)`).
+/// Shared between `emit_refr` (raw scene loading) and `.obcell` v17 instanced reconstruction.
+#[inline]
+pub fn refr_transform(pos: [f32; 3], rot: [f32; 3], scale: f32) -> Transform {
+    Transform {
+        translation: Vec3::new(pos[0], pos[1], pos[2]),
+        rotation: Mat3::from_refr_euler(rot[0], rot[1], rot[2]),
+        scale,
+    }
+}
+
+/// Convert a parsed local-space `NifFile` (with optional resolved `(submesh_idx, tex_path)` `MODS`
+/// alternate diffuse textures) into local-space `MeshBatch`es merged by material attributes.
+pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) -> (Aabb, Vec<MeshBatch>) {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct LocalKey {
+        texture: Option<String>,
+        alpha_mode: AlphaMode,
+        double_sided: bool,
+        unlit: bool,
+    }
+
+    let mut grouped: HashMap<LocalKey, BatchBuilder> = HashMap::new();
+    let mut union_aabb = Aabb::EMPTY;
+
+    for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+        let tex_path = alt_textures
+            .iter()
+            .find(|(idx, _)| *idx as usize == mesh_idx)
+            .map(|(_, t)| t.clone())
+            .or_else(|| mesh.diffuse_texture.clone());
+
+        let alpha_mode = match mesh.alpha_mode {
+            NifAlphaMode::Opaque => AlphaMode::Opaque,
+            NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+            NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+            NifAlphaMode::Additive => AlphaMode::Additive,
+        };
+
+        let key = LocalKey {
+            texture: tex_path,
+            alpha_mode,
+            double_sided: mesh.double_sided,
+            unlit: mesh.unlit,
+        };
+        let b = grouped.entry(key).or_insert_with(BatchBuilder::new);
+        let base_vert = b.vertices.len() as u32;
+        b.vertices.reserve(mesh.positions.len());
+        for i in 0..mesh.positions.len() {
+            let p = mesh.positions[i];
+            let n = mesh.normals[i];
+            b.aabb.expand(p);
+            union_aabb.expand(p);
+            b.vertices.push(Vertex {
+                pos: p.to_array(),
+                normal: n.to_array(),
+                uv: mesh.uvs[i].to_array(),
+                color: mesh.colors[i],
+            });
+        }
+        b.indices.reserve(mesh.indices.len());
+        for &idx in &mesh.indices {
+            b.indices.push(base_vert + idx);
+        }
+    }
+
+    let mut out: Vec<MeshBatch> = grouped
+        .into_iter()
+        .filter(|(_, b)| !b.indices.is_empty() && !b.vertices.is_empty())
+        .map(|(k, b)| MeshBatch {
+            vertices: b.vertices,
+            indices: b.indices,
+            texture_path: k.texture,
+            alpha_mode: k.alpha_mode,
+            double_sided: k.double_sided,
+            unlit: k.unlit,
+            layer: 0,
+            aabb: b.aabb,
+            max_draw_dist: 0.0,
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let rank = |m: AlphaMode| match m {
+            AlphaMode::Opaque => 0u8,
+            AlphaMode::TerrainSplat => 1,
+            AlphaMode::AlphaTest(_) => 2,
+            AlphaMode::AlphaBlend => 3,
+            AlphaMode::Additive => 4,
+        };
+        rank(a.alpha_mode)
+            .cmp(&rank(b.alpha_mode))
+            .then_with(|| a.double_sided.cmp(&b.double_sided))
+            .then_with(|| a.unlit.cmp(&b.unlit))
+            .then_with(|| a.texture_path.cmp(&b.texture_path))
+    });
+
+    (union_aabb, out)
+}
+
+/// Build a `Scene` for offline Pack v17 instanced baking: static `REFR`s are captured in
+/// `SceneBuildOutput::static_placements` instead of baked into world-space `Scene.batches`,
+/// while collision, AABBs, camera spawns, doors, actors, and unique terrain batches remain exact.
+pub fn load_scene_for_packing(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+) -> Result<SceneBuildOutput> {
+    let mut sink = StaticPlacementSink::default();
+    let scene = load_scene_inner(vfs, esm, world_edid, target, radius, nif_cache, Some(&mut sink))?;
+    Ok(SceneBuildOutput {
+        scene,
+        static_placements: sink.static_placements,
+        item_placements: sink.item_placements,
+        raw_static_triangles: sink.raw_static_triangles,
+        raw_static_draw_calls: sink.raw_batch_keys.len(),
+    })
+}
+
 /// Build a renderable, collidable, interactive `Scene` using a fresh temporary NIF cache.
 pub fn load_scene(
     vfs: &Vfs,
@@ -642,10 +817,22 @@ pub fn load_scene_cached(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> Result<Scene> {
+    load_scene_inner(vfs, esm, world_edid, target, radius, nif_cache, None)
+}
+
+fn load_scene_inner(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+    sink: Option<&mut StaticPlacementSink>,
+) -> Result<Scene> {
     match target {
         CellTarget::Name(name) => {
             if let Some(cell) = esm.find_interior_cell(name) {
-                return load_interior_scene(vfs, esm, cell, nif_cache);
+                return load_interior_scene(vfs, esm, cell, nif_cache, sink);
             }
             if let Some((world, cell)) = esm.find_exterior_cell_by_edid(world_edid, name) {
                 let (cx, cy) = cell.grid.ok_or_else(|| {
@@ -667,6 +854,7 @@ pub fn load_scene_cached(
                     label,
                     radius,
                     nif_cache,
+                    sink,
                 );
             }
             Err(FormatError::NotFound(format!(
@@ -699,6 +887,7 @@ pub fn load_scene_cached(
                 &label,
                 radius,
                 nif_cache,
+                sink,
             )
         }
     }
@@ -748,6 +937,7 @@ fn load_interior_scene(
     esm: &EsmIndex,
     cell: &openbryo_formats::esm::CellMeta,
     nif_cache: &mut NifCache,
+    mut static_sink: Option<&mut StaticPlacementSink>,
 ) -> Result<Scene> {
     let contents = match cell.child_grup {
         Some(span) => esm.load_cell_contents(span)?,
@@ -804,6 +994,7 @@ fn load_interior_scene(
             &mut world_items,
             &mut collider,
             &mut world_aabb,
+            static_sink.as_deref_mut(),
         );
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
@@ -1019,6 +1210,7 @@ fn load_exterior_scene(
     label: &str,
     radius: i32,
     nif_cache: &mut NifCache,
+    mut static_sink: Option<&mut StaticPlacementSink>,
 ) -> Result<Scene> {
     let world = esm
         .find_world(world_edid)
@@ -1189,6 +1381,7 @@ fn load_exterior_scene(
             &mut world_items,
             &mut collider,
             &mut world_aabb,
+            static_sink.as_deref_mut(),
         );
         if let Some(aabb) = refr_aabb {
             stats.refrs_rendered += 1;
@@ -1261,6 +1454,7 @@ fn load_exterior_scene(
             &mut activators,
             &mut target_bottles,
             &mut actors,
+            static_sink.as_deref_mut(),
         );
     } else if world_edid.eq_ignore_ascii_case("WastelandNV") && cx == -16 && cy == -5 {
         populate_goodsprings_source_companions(vfs, esm, &height_map, &mut actors);
@@ -1824,6 +2018,7 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
     activators: &mut Vec<ActivatorInstance>,
     target_bottles: &mut Vec<TargetBottleInstance>,
     actors: &mut Vec<ActorInstance>,
+    mut static_sink: Option<&mut StaticPlacementSink>,
 ) {
     let sample_ground = |x: f32, y: f32, fallback: f32, col: &SpatialCollider| -> f32 {
         col.ground_height_below(x, y, fallback + 260.0, 900.0)
@@ -1960,6 +2155,7 @@ pub(crate) fn populate_goodsprings_phase_b_elements(
             world_items,
             collider,
             world_aabb,
+            static_sink.as_deref_mut(),
         ) {
             if let Some(acti) = try_build_activator(esm, &refr, aabb) {
                 activators.push(acti);
@@ -2256,6 +2452,7 @@ pub(crate) fn emit_refr(
     world_items: &mut Vec<WorldItemInstance>,
     collider: &mut SpatialCollider,
     world_aabb: &mut Aabb,
+    mut static_sink: Option<&mut StaticPlacementSink>,
 ) -> Option<Aabb> {
     if refr.is_map_marker {
         return None;
@@ -2271,16 +2468,18 @@ pub(crate) fn emit_refr(
         return None;
     }
 
-    let xform = Transform {
-        translation: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
-        rotation: Mat3::from_refr_euler(refr.rot[0], refr.rot[1], refr.rot[2]),
-        scale: refr.scale,
-    };
+    let xform = refr_transform(refr.pos, refr.rot, refr.scale);
 
     // Loose pickable items become individual WorldItemInstances so picking them up hides them immediately.
     if is_pickable_item_sig(&base.sig) {
         let mut item_batches = Vec::new();
         let mut item_aabb = Aabb::EMPTY;
+        let mut resolved_alts: Vec<(u16, String)> = Vec::new();
+        let item_draw_dist = if spatial_chunking {
+            SMALL_CLUTTER_DRAW_DIST
+        } else {
+            0.0
+        };
         for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
             if mesh.positions.is_empty() || mesh.indices.is_empty() {
                 continue;
@@ -2292,6 +2491,9 @@ pub(crate) fn emit_refr(
                         || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
                 }) {
                     if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                        if static_sink.is_some() && mesh_idx <= u16::MAX as usize {
+                            resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                        }
                         tex_path = Some(resolved);
                     }
                 }
@@ -2326,11 +2528,7 @@ pub(crate) fn emit_refr(
                 unlit: mesh.unlit,
                 layer: 0,
                 aabb: sub_aabb,
-                max_draw_dist: if spatial_chunking {
-                    SMALL_CLUTTER_DRAW_DIST
-                } else {
-                    0.0
-                },
+                max_draw_dist: item_draw_dist,
             });
         }
         if !item_batches.is_empty() && item_aabb.is_valid() {
@@ -2344,6 +2542,16 @@ pub(crate) fn emit_refr(
                 batches: item_batches,
                 owner_id: refr.owner_id.or(cell_owner_id),
             });
+            if let Some(sink) = static_sink.as_deref_mut() {
+                sink.item_placements.push(WorldItemPlacement {
+                    refr_form_id: refr.form_id,
+                    model_path: normalize_vfs_path(model_path),
+                    alt_textures: resolved_alts,
+                    rot: refr.rot,
+                    scale: refr.scale,
+                    max_draw_dist: item_draw_dist,
+                });
+            }
             return Some(item_aabb);
         }
         return None;
@@ -2388,6 +2596,9 @@ pub(crate) fn emit_refr(
     let add_to_collider = should_collide_base(&base.sig, model_path);
     let mut refr_aabb = Aabb::EMPTY;
     let mut emitted_any = false;
+    let capturing_instances = static_sink.is_some();
+    let mut resolved_alts: Vec<(u16, String)> = Vec::new();
+    let mut can_instance = capturing_instances && nif.meshes.len() <= u16::MAX as usize;
 
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -2401,6 +2612,9 @@ pub(crate) fn emit_refr(
                     || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
             }) {
                 if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                    if can_instance {
+                        resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                    }
                     tex_path = Some(resolved);
                 }
             }
@@ -2423,51 +2637,95 @@ pub(crate) fn emit_refr(
             unlit: mesh.unlit,
         };
 
-        let builder = builders.entry(key).or_insert_with(BatchBuilder::new);
-        let base_vert = builder.vertices.len() as u32;
-        builder.vertices.reserve(mesh.positions.len());
-
         let mesh_collidable = add_to_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
-        let mut transformed_pts = if mesh_collidable {
-            Vec::with_capacity(mesh.positions.len())
-        } else {
-            Vec::new()
-        };
 
-        for i in 0..mesh.positions.len() {
-            let wp = xform.transform_point(mesh.positions[i]);
-            let wn = xform.transform_normal(mesh.normals[i]);
-            builder.aabb.expand(wp);
-            world_aabb.expand(wp);
-            refr_aabb.expand(wp);
+        if can_instance {
+            if let Some(sink) = static_sink.as_deref_mut() {
+                sink.raw_static_triangles += mesh.indices.len() / 3;
+                sink.raw_batch_keys.insert(key);
+            }
             if mesh_collidable {
-                transformed_pts.push(wp);
+                let mut transformed_pts = Vec::with_capacity(mesh.positions.len());
+                for &lp in &mesh.positions {
+                    let wp = xform.transform_point(lp);
+                    world_aabb.expand(wp);
+                    refr_aabb.expand(wp);
+                    transformed_pts.push(wp);
+                }
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = transformed_pts[tri[0] as usize];
+                    let v1 = transformed_pts[tri[1] as usize];
+                    let v2 = transformed_pts[tri[2] as usize];
+                    collider.add_triangle(v0, v1, v2);
+                }
+            } else {
+                for &lp in &mesh.positions {
+                    let wp = xform.transform_point(lp);
+                    world_aabb.expand(wp);
+                    refr_aabb.expand(wp);
+                }
             }
-            builder.vertices.push(Vertex {
-                pos: wp.to_array(),
-                normal: wn.to_array(),
-                uv: mesh.uvs[i].to_array(),
-                color: mesh.colors[i],
-            });
-        }
-        builder.indices.reserve(mesh.indices.len());
-        for &idx in &mesh.indices {
-            builder.indices.push(base_vert + idx);
-        }
+        } else {
+            let builder = builders.entry(key).or_insert_with(BatchBuilder::new);
+            let base_vert = builder.vertices.len() as u32;
+            builder.vertices.reserve(mesh.positions.len());
 
-        if mesh_collidable {
-            for tri in mesh.indices.chunks_exact(3) {
-                let v0 = transformed_pts[tri[0] as usize];
-                let v1 = transformed_pts[tri[1] as usize];
-                let v2 = transformed_pts[tri[2] as usize];
-                collider.add_triangle(v0, v1, v2);
+            let mut transformed_pts = if mesh_collidable {
+                Vec::with_capacity(mesh.positions.len())
+            } else {
+                Vec::new()
+            };
+
+            for i in 0..mesh.positions.len() {
+                let wp = xform.transform_point(mesh.positions[i]);
+                let wn = xform.transform_normal(mesh.normals[i]);
+                builder.aabb.expand(wp);
+                world_aabb.expand(wp);
+                refr_aabb.expand(wp);
+                if mesh_collidable {
+                    transformed_pts.push(wp);
+                }
+                builder.vertices.push(Vertex {
+                    pos: wp.to_array(),
+                    normal: wn.to_array(),
+                    uv: mesh.uvs[i].to_array(),
+                    color: mesh.colors[i],
+                });
             }
+            builder.indices.reserve(mesh.indices.len());
+            for &idx in &mesh.indices {
+                builder.indices.push(base_vert + idx);
+            }
+
+            if mesh_collidable {
+                for tri in mesh.indices.chunks_exact(3) {
+                    let v0 = transformed_pts[tri[0] as usize];
+                    let v1 = transformed_pts[tri[1] as usize];
+                    let v2 = transformed_pts[tri[2] as usize];
+                    collider.add_triangle(v0, v1, v2);
+                }
+            }
+            can_instance = false;
         }
 
         emitted_any = true;
     }
 
     if emitted_any && refr_aabb.is_valid() {
+        if can_instance {
+            if let Some(sink) = static_sink.as_deref_mut() {
+                sink.static_placements.push(StaticMeshPlacement {
+                    refr_form_id: refr.form_id,
+                    model_path: normalize_vfs_path(model_path),
+                    alt_textures: resolved_alts,
+                    pos: refr.pos,
+                    rot: refr.rot,
+                    scale: refr.scale,
+                    lod_tier,
+                    collidable: add_to_collider,
+                });
+            }
+        }
         Some(refr_aabb)
     } else {
         None
