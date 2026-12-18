@@ -535,7 +535,7 @@ impl VatsSession {
                 rpg.dead_actors.insert(actor.form_id);
                 xp_awarded = 25;
                 level_up_toast = rpg.award_xp(xp_awarded);
-                quest_toast = rpg.on_actor_killed(&actor.name);
+                quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
             }
         }
 
@@ -763,12 +763,16 @@ pub fn ensure_merchant_initialized(
     let npc_edid = esm
         .npcs
         .get(&merchant_base_id)
-        .map(|n| n.edid.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map(|n| n.edid.as_str())
+        .unwrap_or("");
+    let is_chet = crate::identity::is_chet(npc_edid, merchant_base_id, merchant_name);
+    let is_trudy = crate::identity::is_trudy(npc_edid, merchant_base_id, merchant_name);
+    let is_doc = crate::identity::is_doc_mitchell(npc_edid, merchant_base_id, merchant_name);
+    let npc_edid_low = npc_edid.to_ascii_lowercase();
     let name_low = merchant_name.to_ascii_lowercase();
 
     // 1. Resolve matching vendor container (`VendorContainerChet`, `VendorContainerTrudy`,
-    //    `VendorContainerDocMitchell`, etc.) from `EsmIndex::containers`.
+    //    `VendorContainerDocMitchell`, etc.) from `EsmIndex::containers` using `npc.edid` FIRST.
     let mut stock: Vec<InventoryItem> = Vec::new();
     let push_item = |stock: &mut Vec<InventoryItem>, fid: u32, qty: u32| {
         if fid == 0x0000_000f || qty == 0 {
@@ -781,24 +785,29 @@ pub fn ensure_merchant_initialized(
         }
     };
 
+    let edid_tail = npc_edid_low
+        .strip_prefix("gs")
+        .or_else(|| npc_edid_low.strip_prefix("nv"))
+        .unwrap_or(&npc_edid_low);
     let vendor_cont = esm.containers.values().find(|c| {
         let ce = c.edid.to_ascii_lowercase();
         if !ce.contains("vendor") {
             return false;
         }
-        if (npc_edid.contains("chet") || name_low.contains("chet")) && ce.contains("chet") {
+        if is_chet && ce.contains("chet") {
             return true;
         }
-        if (npc_edid.contains("trudy") || name_low.contains("trudy")) && ce.contains("trudy") {
+        if is_trudy && ce.contains("trudy") {
             return true;
         }
-        if (npc_edid.contains("mitchell") || name_low.contains("mitchell"))
-            && ce.contains("mitchell")
-        {
+        if is_doc && ce.contains("mitchell") {
+            return true;
+        }
+        if edid_tail.len() >= 4 && ce.contains(edid_tail) {
             return true;
         }
         let short_name = name_low.split_whitespace().last().unwrap_or("");
-        !short_name.is_empty() && short_name.len() >= 4 && ce.contains(short_name)
+        !short_name.is_empty() && short_name.is_ascii() && short_name.len() >= 4 && ce.contains(short_name)
     });
 
     let mut initial_caps = 450u32;
@@ -815,7 +824,7 @@ pub fn ensure_merchant_initialized(
     }
 
     // 2. Supplement with concrete Mojave supplies so merchants always offer recognizable goods.
-    let curated: &[(&str, u32)] = if name_low.contains("mitchell") {
+    let curated: &[(&str, u32)] = if is_doc {
         initial_caps = initial_caps.max(350);
         &[
             ("Stimpak", 6),
@@ -824,7 +833,7 @@ pub fn ensure_merchant_initialized(
             ("WaterPurified", 4),
             ("DoctorBag", 2),
         ]
-    } else if name_low.contains("trudy") {
+    } else if is_trudy {
         initial_caps = initial_caps.max(450);
         &[
             ("SunsetSarsaparilla", 6),
@@ -1102,6 +1111,7 @@ pub enum TerminalGuessOutcome {
 pub struct TerminalHackSession {
     pub terminal_ref_id: u32,
     pub terminal_base_id: u32,
+    pub terminal_edid: String,
     pub terminal_name: String,
     pub difficulty: u8,
     pub required_science: u8,
@@ -1209,9 +1219,16 @@ impl TerminalHackSession {
             .map(|lid| rpg.unlocked_refs.contains(&lid))
             .unwrap_or(false);
 
+        let terminal_edid = if !term_inst.edid.is_empty() {
+            term_inst.edid.clone()
+        } else {
+            term_rec.map(|r| r.edid.clone()).unwrap_or_default()
+        };
+
         Self {
             terminal_ref_id: term_inst.form_id,
             terminal_base_id: term_inst.base_id,
+            terminal_edid,
             terminal_name: term_inst.name.clone(),
             difficulty,
             required_science,
@@ -1327,11 +1344,17 @@ impl TerminalHackSession {
         if !self.unlocked || self.entries.is_empty() {
             return None;
         }
-        let (label, body) = self.entries[self.selected_entry.min(self.entries.len() - 1)].clone();
+        let sel_idx = self.selected_entry.min(self.entries.len() - 1);
+        let (label, body) = self.entries[sel_idx].clone();
         self.active_entry_body = Some(body.clone());
-        let llow = label.to_ascii_lowercase();
-        if (llow.contains("unlock") || llow.contains("disengage") || llow.contains("safe"))
-            && self.linked_ref_id.is_some()
+        let is_unlock_term_edid = crate::identity::contains_ascii_ci(&self.terminal_edid, "unlock")
+            || crate::identity::contains_ascii_ci(&self.terminal_edid, "safe");
+        let is_unlock_text = crate::identity::contains_ascii_ci(&label, "unlock")
+            || crate::identity::contains_ascii_ci(&label, "disengage")
+            || crate::identity::contains_ascii_ci(&label, "safe")
+            || crate::identity::contains_ascii_ci(&body, "unlock");
+        if self.linked_ref_id.is_some()
+            && (is_unlock_term_edid || is_unlock_text || (self.entries.len() == 1 && sel_idx == 0))
         {
             if let Some(lid) = self.linked_ref_id {
                 rpg.unlocked_refs.insert(lid);
@@ -1740,7 +1763,7 @@ pub fn detonate_dynamite(
             if let Some(lu) = rpg.award_xp(25) {
                 level_up_toast = Some(lu);
             }
-            if let Some(qt) = rpg.on_actor_killed(&actor.name) {
+            if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
                 quest_toast = Some(qt);
             }
         }

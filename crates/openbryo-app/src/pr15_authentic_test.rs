@@ -170,10 +170,7 @@ pub fn run_test_pr15_authentic(
     let doc_idx = doc_scene
         .actors
         .iter()
-        .position(|a| {
-            a.edid.eq_ignore_ascii_case("DocMitchell")
-                || a.name.to_ascii_lowercase().contains("doc mitchell")
-        })
+        .position(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
     let doc_actor = &doc_scene.actors[doc_idx];
 
@@ -204,7 +201,7 @@ pub fn run_test_pr15_authentic(
     }
 
     // Closing bedside dialogue advances Doc to Stage 1 (ToVigorTester) WITHOUT granting Pip-Boy!
-    let close_msg = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
+    let close_msg = rpg.on_talked_to_actor(doc_actor.base_id, &doc_actor.edid, &doc_actor.name);
     if rpg.has_pipboy
         || rpg.guided_stage != GUIDED_STAGE_TALK_DOC
         || rpg.doc_clinic_stage != DOC_CLINIC_STAGE_TO_TESTER
@@ -393,10 +390,7 @@ pub fn run_test_pr15_authentic(
     let sunny = saloon_scene
         .actors
         .iter()
-        .find(|a| {
-            a.edid.eq_ignore_ascii_case("GSSunnySmiles")
-                || a.name.to_ascii_lowercase().contains("sunny")
-        })
+        .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
 
     let _ = rpg.on_entered_cell("Goodsprings");
@@ -407,7 +401,7 @@ pub fn run_test_pr15_authentic(
         ));
     }
     // Closing/canceling Sunny dialogue MUST NOT auto-follow or jump VCG02!
-    let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
+    let _ = rpg.on_talked_to_actor(sunny.base_id, &sunny.edid, &sunny.name);
     if rpg.sunny_following || rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
         return Err("Canceling Sunny Smiles dialogue must NOT set sunny_following or jump VCG02".into());
     }

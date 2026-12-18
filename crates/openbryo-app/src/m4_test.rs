@@ -231,7 +231,7 @@ pub fn run_test_m4(
     let doc_actor = doc_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
 
     let src_scene = load_scene_any(
@@ -246,7 +246,9 @@ pub fn run_test_m4(
     let gecko_idx = src_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("gecko") && a.hostile_by_default)
+        .position(|a| {
+            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default
+        })
         .ok_or("Young Gecko missing in GoodspringsSource (-16,-5)")?;
     let gecko_actor = &src_scene.actors[gecko_idx];
 
@@ -442,7 +444,7 @@ pub fn run_test_m4(
     let chet = store_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("chet"))
+        .find(|a| openbryo_world::identity::is_chet(&a.edid, a.base_id, &a.name))
         .ok_or("Chet actor missing in GSGeneralStore")?;
     if chet.services == 0 {
         return Err("Chet AIDT merchant services bitmask was 0".into());

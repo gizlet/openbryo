@@ -238,16 +238,13 @@ impl RadiantAiState {
             }
         }
 
-        let is_doc_clinic_scene = scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
-            || scene
-                .display_name
-                .to_ascii_lowercase()
-                .contains("mitchell");
+        let is_doc_clinic_scene =
+            crate::identity::is_doc_mitchell_house_cell(&scene.name, &scene.display_name);
 
-        let doc_actor_idx = scene.actors.iter().position(|a| {
-            let low = format!("{} {}", a.edid, a.name).to_ascii_lowercase();
-            low.contains("docmitchell") || low.contains("doc mitchell")
-        });
+        let doc_actor_idx = scene
+            .actors
+            .iter()
+            .position(|a| crate::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name));
 
         let actors = scene
             .actors
@@ -816,10 +813,9 @@ impl RadiantAiState {
                         .resolve_ref_position(target_ref_id, &actor_positions, scene)
                         .or_else(|| {
                             // Cheyenne accompanies Sunny Smiles if present in the same scene!
-                            let low = actor.edid.to_ascii_lowercase();
-                            if low.contains("cheyenne") {
+                            if crate::identity::is_cheyenne(&actor.edid, actor.base_id, &actor.name) {
                                 scene.actors.iter().enumerate().find_map(|(j, a)| {
-                                    if a.edid.to_ascii_lowercase().contains("sunny")
+                                    if crate::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
                                         && actor_positions[j].3
                                     {
                                         Some(actor_positions[j].2)
@@ -862,10 +858,7 @@ impl RadiantAiState {
                             scene
                                 .doors
                                 .iter()
-                                .find(|d| {
-                                    d.dest_cell_name.to_ascii_lowercase().contains("saloon")
-                                        || d.name.to_ascii_lowercase().contains("saloon")
-                                })
+                                .find(|d| crate::identity::door_targets_saloon(d))
                                 .or_else(|| scene.doors.first())
                                 .map(|d| d.aabb.center())
                         })
@@ -1473,9 +1466,16 @@ impl RadiantAiState {
                 continue;
             }
             let low = m.edid.to_ascii_lowercase();
-            let bonus = if prefer_bed && (low.contains("bed") || low.contains("mattress")) {
+            let bonus = if prefer_bed
+                && (m.furniture_kind.is_bed() || low.contains("bed") || low.contains("mattress"))
+            {
                 -200.0
-            } else if !prefer_bed && (low.contains("chair") || low.contains("stool") || low.contains("couch")) {
+            } else if !prefer_bed
+                && (m.furniture_kind.is_sittable()
+                    || low.contains("chair")
+                    || low.contains("stool")
+                    || low.contains("couch"))
+            {
                 -80.0
             } else {
                 0.0
@@ -1621,7 +1621,7 @@ impl RadiantAiState {
         }
         // Only talking humanoids and talking robot creatures like Victor emit `HELLO` voice barks.
         let is_talking_creature = actor.is_creature
-            && (actor.edid.to_ascii_lowercase().contains("victor")
+            && (crate::identity::is_victor(&actor.edid, actor.base_id, &actor.name)
                 || esm
                     .creatures
                     .get(&actor.base_id)

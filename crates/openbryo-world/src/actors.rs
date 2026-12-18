@@ -656,8 +656,8 @@ fn build_creature(
     let hostile_by_default = is_creature_hostile(&crea, &name);
     let faction = classify_creature_faction(&crea, &name, hostile_by_default);
     let mut loot_items = resolve_actor_loot(esm, &crea.inventory);
-    if loot_items.is_empty() || name.to_ascii_lowercase().contains("gecko") {
-        let fb = fallback_creature_loot(esm, &name);
+    if loot_items.is_empty() || crate::identity::is_gecko(&crea.edid, crea.form_id, &name) {
+        let fb = fallback_creature_loot(esm, &crea.edid, crea.form_id, &name);
         for (fid, qty) in fb {
             if !loot_items.iter().any(|&(id, _)| id == fid) {
                 loot_items.push((fid, qty));
@@ -769,8 +769,7 @@ fn build_npc(
             .iter()
             .any(|a| (a.biped_flags & BMDT_UPPER_BODY) != 0);
         if !has_dressed_upper {
-            let is_joe = npc.edid.to_ascii_lowercase().contains("joecobb")
-                || name.to_ascii_lowercase().contains("joe cobb");
+            let is_joe = crate::identity::is_joe_cobb(&npc.edid, npc.form_id, &name);
             let preferred_edids: &[&str] = if is_joe {
                 &["ArmorNVPGGuardArmor", "ArmorNVPGSoldier", "ArmorNVPGPlain"]
             } else {
@@ -1199,16 +1198,14 @@ fn is_creature_hostile(crea: &CreaRecord, name: &str) -> bool {
     let lower_edid = crea.edid.to_ascii_lowercase();
     let lower_name = name.to_ascii_lowercase();
     // Friendly named/town creatures stay non-hostile unless provoked
-    if lower_name.contains("victor")
-        || lower_name.contains("cheyenne")
-        || lower_name.contains("bighorner")
-        || lower_name.contains("brahmin")
-        || lower_name.contains("raven")
-        || lower_edid.contains("cheyenne")
-        || lower_edid.contains("victor")
+    if crate::identity::is_victor(&crea.edid, crea.form_id, name)
+        || crate::identity::is_cheyenne(&crea.edid, crea.form_id, name)
         || lower_edid.contains("bighorner")
         || lower_edid.contains("brahmin")
         || lower_edid.contains("raven")
+        || lower_name.contains("bighorner")
+        || lower_name.contains("brahmin")
+        || lower_name.contains("raven")
     {
         return false;
     }
@@ -1233,14 +1230,15 @@ fn is_creature_hostile(crea: &CreaRecord, name: &str) -> bool {
         ];
         return wild_hostiles
             .iter()
-            .any(|kw| lower_name.contains(kw) || lower_edid.contains(kw));
+            .any(|kw| lower_edid.contains(kw) || lower_name.contains(kw));
     }
     false
 }
 
 fn classify_creature_faction(crea: &CreaRecord, name: &str, hostile: bool) -> FactionGroup {
-    let low = format!("{} {}", crea.edid, name).to_ascii_lowercase();
-    if low.contains("cheyenne") || low.contains("victor") {
+    if crate::identity::is_cheyenne(&crea.edid, crea.form_id, name)
+        || crate::identity::is_victor(&crea.edid, crea.form_id, name)
+    {
         return FactionGroup::PlayerAllies;
     }
     if hostile {
@@ -1251,7 +1249,6 @@ fn classify_creature_faction(crea: &CreaRecord, name: &str, hostile: bool) -> Fa
 }
 
 fn classify_npc_faction(esm: &EsmIndex, npc: &NpcRecord, name: &str) -> FactionGroup {
-    let low = format!("{} {}", npc.edid, name).to_ascii_lowercase();
     for &(fid, _) in &npc.factions {
         if let Some(fedid) = esm.find_faction_edid(fid) {
             let fl = fedid.to_ascii_lowercase();
@@ -1266,22 +1263,15 @@ fn classify_npc_faction(esm: &EsmIndex, npc: &NpcRecord, name: &str) -> FactionG
             }
         }
     }
-    if low.contains("joecobb")
-        || low.contains("joe cobb")
-        || low.contains("powderganger")
-        || low.contains("powder ganger")
-        || low.starts_with("gspg")
-    {
+    if crate::identity::is_powder_ganger(&npc.edid, npc.form_id, name) {
         return FactionGroup::PowderGangers;
     }
-    if low.contains("sunny")
-        || low.contains("trudy")
-        || low.contains("easy pete")
-        || low.contains("easypete")
-        || low.contains("ringo")
-        || low.contains("doc mitchell")
-        || low.contains("docmitchell")
-        || low.contains("chet")
+    if crate::identity::is_sunny_smiles(&npc.edid, npc.form_id, name)
+        || crate::identity::is_trudy(&npc.edid, npc.form_id, name)
+        || crate::identity::is_easy_pete(&npc.edid, npc.form_id, name)
+        || crate::identity::is_ringo(&npc.edid, npc.form_id, name)
+        || crate::identity::is_doc_mitchell(&npc.edid, npc.form_id, name)
+        || crate::identity::is_chet(&npc.edid, npc.form_id, name)
     {
         return FactionGroup::PlayerAllies;
     }
@@ -1297,12 +1287,10 @@ fn npc_has_ranged_weapon(
     if faction == FactionGroup::PowderGangers {
         return true;
     }
-    let low = format!("{} {}", npc.edid, name).to_ascii_lowercase();
-    if low.contains("sunny")
-        || low.contains("trudy")
-        || low.contains("easy pete")
-        || low.contains("easypete")
-        || low.contains("ringo")
+    if crate::identity::is_sunny_smiles(&npc.edid, npc.form_id, name)
+        || crate::identity::is_trudy(&npc.edid, npc.form_id, name)
+        || crate::identity::is_easy_pete(&npc.edid, npc.form_id, name)
+        || crate::identity::is_ringo(&npc.edid, npc.form_id, name)
     {
         return true;
     }
@@ -1354,10 +1342,9 @@ fn resolve_actor_loot(esm: &EsmIndex, raw: &[(u32, i32)]) -> Vec<(u32, u32)> {
     out
 }
 
-fn fallback_creature_loot(esm: &EsmIndex, name: &str) -> Vec<(u32, u32)> {
+fn fallback_creature_loot(esm: &EsmIndex, edid: &str, base_id: u32, name: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("gecko") {
+    if crate::identity::is_gecko(edid, base_id, name) {
         if let Some(meat) = esm
             .find_alch_by_edid("NVGeckoMeat")
             .or_else(|| esm.find_alch_by_edid("GeckoMeat"))

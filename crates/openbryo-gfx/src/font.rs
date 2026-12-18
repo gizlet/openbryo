@@ -540,7 +540,11 @@ pub fn is_cjk_breakable(ch: char) -> bool {
     let u = ch as u32;
     matches!(
         u,
-        0x2E80..=0x2FFF
+        0x00B7
+            | 0x2014
+            | 0x2018..=0x201F
+            | 0x2026
+            | 0x2E80..=0x2FFF
             | 0x3000..=0x303F
             | 0x3040..=0x30FF
             | 0x3400..=0x4DBF

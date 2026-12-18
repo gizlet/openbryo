@@ -109,7 +109,7 @@ pub fn run_test_m5(
     let doc_idx = doc_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .position(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
     let doc_actor = &doc_scene.actors[doc_idx];
     let doc_rt = &doc_runtimes[doc_idx];
@@ -170,9 +170,13 @@ pub fn run_test_m5(
     )
     .with_speaker_ref(doc_actor.form_id);
     let intro_greeting = dlg.current_text().to_string();
-    if intro_greeting.is_empty() || intro_greeting.to_ascii_lowercase().contains("welcome back") {
+    if intro_greeting.is_empty()
+        || dlg.current_info_id == Some(0x0010_7220)
+        || intro_greeting.to_ascii_lowercase().contains("welcome back")
+    {
         return Err(format!(
-            "expected Doc Mitchell opening VCG01 greeting, got {intro_greeting:?}"
+            "expected Doc Mitchell opening VCG01 greeting, got {intro_greeting:?} (info={:?})",
+            dlg.current_info_id
         ));
     }
     // Advance through any multi-page VCG01 greeting pages before selecting player dialogue topics
@@ -188,7 +192,7 @@ pub fn run_test_m5(
         return Err("Bedside Doc Mitchell dialogue must NOT offer instant Vigor/StarterKit shortcuts".into());
     }
     // Close bedside greeting -> Doc Mitchell transitions to Stage 1 (leading to Vigor Tester), NOT Stage 20!
-    let _ = rpg.on_talked_to_npc(doc_actor.base_id, &doc_actor.name);
+    let _ = rpg.on_talked_to_actor(doc_actor.base_id, &doc_actor.edid, &doc_actor.name);
     if rpg.has_pipboy || rpg.guided_stage != GUIDED_STAGE_TALK_DOC || rpg.doc_clinic_stage != 1 {
         return Err(format!(
             "Closing bedside dialogue must enter Stage 1 (ToVigorTester) without Pip-Boy or jumping to Stage 20: has_pipboy={}, doc_stage={}, guided_stage={}",
@@ -270,7 +274,7 @@ pub fn run_test_m5(
     }
     println!(
         "[PASS] Stage 10->20 Doc Mitchell Intro: greeting={:?} | toast={:?} | {}",
-        &intro_greeting[..intro_greeting.len().min(54)],
+        openbryo_world::identity::utf8_preview(&intro_greeting, 36),
         kit_toast,
         wp20.format_banner()
     );
@@ -322,7 +326,7 @@ pub fn run_test_m5(
         &mut nif_cache,
     )?;
     let gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    let _exit_toast = rpg.on_entered_cell(&gs_scene.display_name);
+    let _exit_toast = rpg.on_entered_scene(&gs_scene.name, &gs_scene.display_name);
     if rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
         return Err(format!(
             "entering Goodsprings did not advance to Stage 30, got {}",
@@ -361,7 +365,7 @@ pub fn run_test_m5(
     let saloon_door = gs_scene
         .doors
         .iter()
-        .find(|d| d.dest_cell_name.to_ascii_lowercase().contains("prospector saloon"))
+        .find(|d| openbryo_world::identity::door_targets_saloon(d))
         .ok_or("Prospector Saloon door missing in Goodsprings")?
         .clone();
     let saloon_scene = load_door_any(
@@ -390,10 +394,10 @@ pub fn run_test_m5(
     let sunny = saloon_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("sunny smiles"))
+        .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
     // Authentic PR #15 check: canceling/closing Sunny dialogue must NOT auto-start tutorial!
-    let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
+    let _ = rpg.on_talked_to_actor(sunny.base_id, &sunny.edid, &sunny.name);
     if rpg.sunny_following || rpg.guided_stage != GUIDED_STAGE_MEET_SUNNY {
         return Err(format!(
             "canceling Sunny Smiles dialogue must not auto-start tutorial: follow={}, stage={}",
@@ -468,7 +472,9 @@ pub fn run_test_m5(
     let gecko_idx = src_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("gecko") && a.hostile_by_default)
+        .position(|a| {
+            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default
+        })
         .ok_or("hostile Young Gecko missing in Goodsprings Source (-16,-5)")?;
     let gpos = src_runtimes[gecko_idx].pos;
     let stand_pos = Vec3::new(gpos.x - 210.0, gpos.y, gpos.z);

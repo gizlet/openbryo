@@ -102,7 +102,7 @@ pub fn run_test_authentic_polish(
     let doc_idx = doc_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("doc mitchell"))
+        .position(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
         .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
     let mut stand_player = find_clean_actor_spawn(&doc_scene, &doc_runtimes, doc_idx, 138.0, false)
         .unwrap_or_else(|| {
@@ -211,7 +211,7 @@ pub fn run_test_authentic_polish(
     let chet_idx = store_scene
         .actors
         .iter()
-        .position(|a| a.name.to_ascii_lowercase().contains("chet"))
+        .position(|a| openbryo_world::identity::is_chet(&a.edid, a.base_id, &a.name))
         .ok_or("Chet missing in GSGeneralStore")?;
 
     let owned_item = store_scene
@@ -282,8 +282,14 @@ pub fn run_test_authentic_polish(
             turned_hostile,
             ..
         } => {
-            if !witness_name.to_ascii_lowercase().contains("chet") {
-                return Err(format!("Expected Chet as witness, got '{witness_name}'"));
+            let expected_chet = &store_scene.actors[chet_idx];
+            if witness_name != &expected_chet.name
+                && !openbryo_world::identity::is_chet("", 0, witness_name)
+            {
+                return Err(format!(
+                    "Expected Chet ('{}') as witness, got '{witness_name}'",
+                    expected_chet.name
+                ));
             }
             if *turned_hostile {
                 return Err("First witnessed theft should warn before turning hostile".into());

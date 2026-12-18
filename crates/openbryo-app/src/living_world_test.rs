@@ -232,7 +232,7 @@ pub fn run_test_living_world(
     let sunny_actor = saloon_scene
         .actors
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().contains("sunny"))
+        .find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name))
         .ok_or("Sunny Smiles missing from GSProspectorSaloonInterior")?;
     let _ = rpg.on_entered_cell("Goodsprings");
     let mut sunny_dlg = DialogueSession::start(

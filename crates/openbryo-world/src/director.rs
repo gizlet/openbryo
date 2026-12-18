@@ -61,6 +61,9 @@ pub fn faction_display_name(edid: &str, full_name: &str, is_zh: bool) -> String 
             edid.to_string()
         };
     }
+    if crate::identity::has_non_ascii(full_name) {
+        return full_name.to_string();
+    }
     let low = format!("{edid} {full_name}").to_ascii_lowercase();
     if low.contains("goodsprings") {
         "古德斯普林斯".to_string()
