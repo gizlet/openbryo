@@ -19,13 +19,13 @@ use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, collect_unique_nif_paths, compact_building_footprints,
-    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats,
-    populate_goodsprings_phase_b_elements, populate_goodsprings_source_companions,
-    try_build_activator, try_build_container, try_build_furniture, try_build_terminal,
-    try_extract_building_footprint, try_extract_point_light, try_extract_scene_marker,
-    try_extract_trigger_volume, ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance,
-    DoorInstance, FurnitureInstance, NifCache, PointLight, Scene, SceneMarker, SceneStats,
-    TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
+    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats, try_build_activator,
+    try_build_container, try_build_furniture, try_build_terminal, try_extract_building_footprint,
+    try_extract_point_light, try_extract_scene_marker, try_extract_trigger_volume,
+    try_promote_scripted_target_bottle, ActivatorInstance, BatchBuilder, BatchKey,
+    ContainerInstance, DoorInstance, FurnitureInstance, NifCache, PointLight, Scene, SceneMarker,
+    SceneStats, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
+    WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::{MeshBatch, Vertex};
@@ -318,6 +318,7 @@ pub struct StreamUpdate {
 /// with strict `< 256 MiB` memory budget enforcement.
 pub struct WorldStreamer {
     pub world_edid: String,
+    pub world_form_id: Option<u32>,
     pub world_label: String,
     pub center_grid: (i32, i32),
     pub radius: i32,
@@ -356,6 +357,7 @@ impl WorldStreamer {
 
         let mut streamer = Self {
             world_edid: world.edid.clone(),
+            world_form_id: Some(world.form_id),
             world_label,
             center_grid: (cx, cy),
             radius: radius.clamp(0, 4),
@@ -402,8 +404,9 @@ impl WorldStreamer {
     where
         F: FnMut(i32, i32) -> Result<Option<CellChunk>>,
     {
-        let world_label = esm
-            .find_world(world_edid)
+        let world_meta = esm.find_world(world_edid);
+        let world_form_id = world_meta.map(|w| w.form_id);
+        let world_label = world_meta
             .map(|w| {
                 if !w.full_name.is_empty() {
                     w.full_name.clone()
@@ -414,7 +417,10 @@ impl WorldStreamer {
             .unwrap_or_else(|| world_edid.to_string());
 
         let mut streamer = Self {
-            world_edid: world_edid.to_string(),
+            world_edid: world_meta
+                .map(|w| w.edid.clone())
+                .unwrap_or_else(|| world_edid.to_string()),
+            world_form_id,
             world_label,
             center_grid: (cx, cy),
             radius: radius.clamp(0, 4),
@@ -449,6 +455,124 @@ impl WorldStreamer {
         let scene = streamer.assemble_scene(nif_cache.len());
         streamer.enforce_memory_budget(nif_cache, scene.approx_bytes(), gpu_tex_bytes);
         Ok((streamer, scene))
+    }
+
+    /// Evict all cached tiles and persistent buckets belonging to the current worldspace,
+    /// preserving lifetime `peak_total_bytes` and `evicted_tiles` telemetry, then open a new
+    /// exterior `world_edid` centered at `(cx, cy)` (Raw ESM/BSA mode).
+    pub fn switch_world(
+        &mut self,
+        vfs: &Vfs,
+        esm: &EsmIndex,
+        world_edid: &str,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        nif_cache: &mut NifCache,
+    ) -> Result<Scene> {
+        let world = esm
+            .find_world(world_edid)
+            .ok_or_else(|| FormatError::NotFound(format!("worldspace '{world_edid}' not found")))?;
+        self.evict_all_for_world_switch();
+        self.world_edid = world.edid.clone();
+        self.world_form_id = Some(world.form_id);
+        self.world_label = if !world.full_name.is_empty() {
+            world.full_name.clone()
+        } else {
+            world.edid.clone()
+        };
+        self.center_grid = (cx, cy);
+        self.radius = radius.clamp(0, 4);
+        self.is_packed_mode = false;
+        self.lru_tick += 1;
+
+        self.load_persistent_buckets(esm)?;
+        let r = self.radius;
+        let cur_tick = self.lru_tick;
+        for gy in (cy - r)..=(cy + r) {
+            for gx in (cx - r)..=(cx + r) {
+                self.active_window.insert((gx, gy));
+                if let Some(mut chunk) = self.build_single_chunk(vfs, esm, gx, gy, nif_cache)? {
+                    chunk.last_used_tick = cur_tick;
+                    self.chunks.insert((gx, gy), chunk);
+                }
+            }
+        }
+        let scene = self.assemble_scene(nif_cache.len());
+        self.enforce_memory_budget(nif_cache, scene.approx_bytes(), self.last_gpu_tex_bytes);
+        Ok(scene)
+    }
+
+    /// Evict all cached tiles from the current worldspace and switch to `world_edid` centered at
+    /// `(cx, cy)` using a packed 1×1 tile loader (preserving lifetime budget peak telemetry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_world_with_loader<F>(
+        &mut self,
+        esm: &EsmIndex,
+        world_edid: &str,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        nif_cache: &mut NifCache,
+        gpu_tex_bytes: usize,
+        mut load_tile: F,
+    ) -> Result<Scene>
+    where
+        F: FnMut(i32, i32) -> Result<Option<CellChunk>>,
+    {
+        self.evict_all_for_world_switch();
+        let world_meta = esm.find_world(world_edid);
+        self.world_edid = world_meta
+            .map(|w| w.edid.clone())
+            .unwrap_or_else(|| world_edid.to_string());
+        self.world_form_id = world_meta.map(|w| w.form_id);
+        self.world_label = world_meta
+            .map(|w| {
+                if !w.full_name.is_empty() {
+                    w.full_name.clone()
+                } else {
+                    w.edid.clone()
+                }
+            })
+            .unwrap_or_else(|| world_edid.to_string());
+        self.center_grid = (cx, cy);
+        self.radius = radius.clamp(0, 4);
+        self.is_packed_mode = true;
+        self.persistent_loaded = true;
+        self.last_gpu_tex_bytes = gpu_tex_bytes;
+        self.lru_tick += 1;
+
+        let r = self.radius;
+        let cur_tick = self.lru_tick;
+        for gy in (cy - r)..=(cy + r) {
+            for gx in (cx - r)..=(cx + r) {
+                self.active_window.insert((gx, gy));
+                if let Some(mut chunk) = load_tile(gx, gy)? {
+                    chunk.last_used_tick = cur_tick;
+                    self.chunks.insert((gx, gy), chunk);
+                }
+            }
+        }
+        if self.chunks.is_empty() {
+            return Err(FormatError::NotFound(format!(
+                "no packed exterior tiles found around ({cx},{cy}) in '{world_edid}'"
+            )));
+        }
+        let scene = self.assemble_scene(nif_cache.len());
+        self.enforce_memory_budget(nif_cache, scene.approx_bytes(), gpu_tex_bytes);
+        Ok(scene)
+    }
+
+    fn evict_all_for_world_switch(&mut self) {
+        self.budget.stats.evicted_tiles += self.chunks.len();
+        self.chunks.clear();
+        self.active_window.clear();
+        self.persistent_refrs_by_cell.clear();
+        self.persistent_actors_by_cell.clear();
+        self.persistent_loaded = false;
+        self.budget.stats.active_tiles = 0;
+        self.budget.stats.cached_tiles = 0;
+        self.budget.stats.cached_tiles_bytes = 0;
     }
 
     /// Expose current `StreamingBudgetStats` telemetry.
@@ -853,6 +977,7 @@ impl WorldStreamer {
         let mut point_lights = Vec::new();
         let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
         let mut world_items = Vec::new();
+        let mut target_bottles = Vec::new();
         let mut containers = Vec::new();
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
@@ -887,6 +1012,13 @@ impl WorldStreamer {
             );
             if let Some(aabb) = refr_aabb {
                 refrs_rendered += 1;
+                try_promote_scripted_target_bottle(
+                    esm,
+                    refr,
+                    &mut world_items,
+                    &mut target_bottles,
+                    None,
+                );
                 if refr.xtel.is_some() {
                     door_refrs.push((refr, aabb));
                 }
@@ -916,26 +1048,7 @@ impl WorldStreamer {
         }
 
         let doors = build_door_instances(vfs, esm, &door_refrs, None);
-        let mut actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
-        let mut target_bottles = Vec::new();
-        if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -18 && gy == 0 {
-            populate_goodsprings_phase_b_elements(
-                vfs,
-                esm,
-                &height_map,
-                &mut chunk_collider,
-                nif_cache,
-                &mut builders,
-                &mut world_items,
-                &mut world_aabb,
-                &mut activators,
-                &mut target_bottles,
-                &mut actors,
-                None,
-            );
-        } else if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -16 && gy == -5 {
-            populate_goodsprings_source_companions(vfs, esm, &height_map, &mut actors);
-        }
+        let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
         let batches = finalize_batches(builders, terrain_batches);
         let collider_tris: Vec<[Vec3; 3]> = chunk_collider
             .raw_triangles()
@@ -997,11 +1110,11 @@ impl WorldStreamer {
         let mut doors = Vec::new();
         let mut actors = Vec::new();
         let mut world_items = Vec::new();
+        let mut target_bottles = Vec::new();
         let mut containers = Vec::new();
         let mut activators = Vec::new();
         let mut terminals = Vec::new();
         let mut furniture = Vec::new();
-        let mut target_bottles = Vec::new();
         let mut navmeshes = Vec::new();
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
@@ -1111,7 +1224,10 @@ impl WorldStreamer {
         let label = center_chunk
             .map(|c| c.label.clone())
             .unwrap_or_else(|| self.world_label.clone());
-        let cell_form_id = center_chunk.and_then(|c| c.cell_form_id);
+        let cell_form_id = center_chunk
+            .and_then(|c| c.cell_form_id)
+            .or_else(|| self.chunks.values().find_map(|c| c.cell_form_id))
+            .or(self.world_form_id);
 
         let dummy_cache = NifCache::new();
         finalize_stats(

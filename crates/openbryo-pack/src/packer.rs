@@ -81,6 +81,9 @@ pub enum PackPreset {
     MojaveRoute,
     /// Full-worldspace generic exterior tile + interior enumerator (use `--dry-run` to inspect plan).
     MojaveAll,
+    /// Multi-worldspace full enumerator: every playable non-test `WRLD` (populated exterior tiles)
+    /// plus all interior cells (use `--dry-run` to inspect plan).
+    AllWorlds,
 }
 
 impl PackPreset {
@@ -89,6 +92,7 @@ impl PackPreset {
             Self::Goodsprings => "goodsprings",
             Self::MojaveRoute => "mojave-route",
             Self::MojaveAll => "mojave-all",
+            Self::AllWorlds => "all-worlds",
         }
     }
 
@@ -97,6 +101,7 @@ impl PackPreset {
             "goodsprings" | "ch1" => Some(Self::Goodsprings),
             "mojave-route" | "mojave_route" | "route" => Some(Self::MojaveRoute),
             "mojave-all" | "mojave_all" | "all" => Some(Self::MojaveAll),
+            "all-worlds" | "all_worlds" | "allworlds" => Some(Self::AllWorlds),
             _ => None,
         }
     }
@@ -114,18 +119,35 @@ pub struct PackPlanOptions {
     pub bounds: Option<(i32, i32, i32, i32)>,
 }
 
+/// Per-worldspace exterior 1×1 tile plan entry inside a multi-world [`PackPlan`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldTilePlan {
+    pub world_edid: String,
+    pub exterior_tiles: Vec<(i32, i32)>,
+    pub total_candidates: usize,
+    pub populated_count: usize,
+    pub skipped_empty: usize,
+    pub skipped_out_of_bounds: usize,
+    pub is_primary: bool,
+}
+
 /// Deterministic cell & 1×1 exterior tile plan computed from an `EsmIndex` and `PackPreset`.
 #[derive(Clone, Debug, Default)]
 pub struct PackPlan {
     pub preset: String,
+    /// Ordered list of worldspace EDIDs targeted by this plan (primary world first).
+    pub worlds: Vec<String>,
+    /// Per-worldspace exterior 1×1 tile plans (one entry per planned worldspace).
+    pub world_plans: Vec<WorldTilePlan>,
     pub interior_cells: Vec<String>,
     /// Legacy radius-N exterior specs (used by `--preset goodsprings` when `--per-tile` is false).
     pub legacy_exterior_specs: Vec<String>,
-    /// Individual 1×1 exterior tiles (`tile_<world>_<gx>_<gy>.obcell`, `radius = 0`) for streaming.
+    /// Individual 1×1 exterior tiles of the primary worldspace (`tile_<world>_<gx>_<gy>.obcell`,
+    /// `radius = 0`) kept for backward compatibility with single-world callers.
     pub exterior_tiles: Vec<(i32, i32)>,
-    /// Resolved Mojave town hub coordinates along the route `(grid, marker_label)`.
+    /// Resolved town hub coordinates along the route `(grid, marker_label)`.
     pub hub_grids: Vec<((i32, i32), String)>,
-    /// Total candidate exterior tiles before `bounds` / `populated_only` filtering.
+    /// Total candidate exterior tiles before `bounds` / `populated_only` filtering (across all worlds).
     pub total_exterior_candidates: usize,
     /// Candidate exterior tiles that are populated (or have unknown ref count on legacy v13–v16 `obidx`).
     pub populated_exterior_count: usize,
@@ -137,6 +159,17 @@ pub struct PackPlan {
     pub populated_only: bool,
     /// Effective `--bounds` filter applied to this plan, if any.
     pub bounds: Option<(i32, i32, i32, i32)>,
+}
+
+impl PackPlan {
+    /// Total planned 1×1 exterior tiles across all worldspaces in this plan.
+    pub fn total_exterior_tiles(&self) -> usize {
+        if self.world_plans.is_empty() {
+            self.exterior_tiles.len()
+        } else {
+            self.world_plans.iter().map(|wp| wp.exterior_tiles.len()).sum()
+        }
+    }
 }
 
 /// Bresenham integer grid line connecting two exterior cell coordinates `(x0, y0) -> (x1, y1)`.
@@ -316,7 +349,7 @@ pub fn enumerate_preset_plan_with_options(
                 ..Default::default()
             }
         }
-        PackPreset::MojaveAll => {
+        PackPreset::MojaveAll | PackPreset::AllWorlds => {
             let mut interiors: Vec<String> = esm
                 .interior_cells
                 .iter()
@@ -355,7 +388,9 @@ pub fn enumerate_preset_plan_with_options(
         }
     };
 
-    let populated_only = opts.populated_only.unwrap_or(preset == PackPreset::MojaveAll);
+    let populated_only = opts
+        .populated_only
+        .unwrap_or(matches!(preset, PackPreset::MojaveAll | PackPreset::AllWorlds));
     let world = esm.find_world(world_edid);
     plan.total_exterior_candidates = plan.exterior_tiles.len();
     plan.populated_only = populated_only;
@@ -389,7 +424,150 @@ pub fn enumerate_preset_plan_with_options(
     plan.populated_exterior_count = populated_total;
     plan.skipped_out_of_bounds = skipped_bounds;
     plan.skipped_empty_exterior = skipped_empty;
+    let canonical_world = world
+        .map(|w| w.edid.clone())
+        .unwrap_or_else(|| world_edid.to_string());
+    if !canonical_world.is_empty() {
+        plan.worlds = vec![canonical_world.clone()];
+        plan.world_plans = vec![WorldTilePlan {
+            world_edid: canonical_world,
+            exterior_tiles: plan.exterior_tiles.clone(),
+            total_candidates: plan.total_exterior_candidates,
+            populated_count: plan.populated_exterior_count,
+            skipped_empty: plan.skipped_empty_exterior,
+            skipped_out_of_bounds: plan.skipped_out_of_bounds,
+            is_primary: true,
+        }];
+    }
     plan
+}
+
+/// Compute a deterministic multi-worldspace `PackPlan` across `worlds`.
+///
+/// - When `all_worlds` is `true` or `preset == PackPreset::AllWorlds`, automatically enumerates
+///   all playable non-test worldspaces from [`EsmIndex::playable_worlds`].
+/// - The primary worldspace (index 0) uses `preset` + `opts` (including `--bounds`).
+/// - Secondary/child worldspaces enumerate their own populated 1×1 exterior tiles (defaulting
+///   `populated_only = true`, omitting primary-world `--bounds` which are in the primary world's
+///   coordinate grid).
+pub fn enumerate_multi_world_plan(
+    esm: &EsmIndex,
+    worlds: &[String],
+    all_worlds: bool,
+    preset: PackPreset,
+    per_tile: bool,
+    opts: PackPlanOptions,
+) -> PackPlan {
+    let mut resolved_worlds: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let canonical = esm
+            .find_world(trimmed)
+            .map(|w| w.edid.clone())
+            .unwrap_or_else(|| trimmed.to_string());
+        if !list.iter().any(|w| w.eq_ignore_ascii_case(&canonical)) {
+            list.push(canonical);
+        }
+    };
+
+    if all_worlds || preset == PackPreset::AllWorlds {
+        for w in esm.playable_worlds() {
+            push_unique(&mut resolved_worlds, &w.edid);
+        }
+    } else {
+        for w in worlds {
+            push_unique(&mut resolved_worlds, w);
+        }
+    }
+    if resolved_worlds.is_empty() {
+        let def = esm.default_world_edid();
+        if !def.is_empty() {
+            resolved_worlds.push(def.to_string());
+        }
+    }
+
+    if resolved_worlds.is_empty() {
+        return enumerate_preset_plan_with_options(esm, "", preset, per_tile, opts);
+    }
+
+    let primary_edid = resolved_worlds[0].clone();
+    let primary_is_root = esm
+        .find_world(&primary_edid)
+        .map(|w| w.parent_world_id.is_none())
+        .unwrap_or(true);
+    let primary_preset = if preset == PackPreset::AllWorlds {
+        PackPreset::AllWorlds
+    } else if preset == PackPreset::MojaveRoute && !primary_is_root && resolved_worlds.len() == 1 {
+        PackPreset::MojaveAll
+    } else {
+        preset
+    };
+    let mut combined = enumerate_preset_plan_with_options(
+        esm,
+        &primary_edid,
+        primary_preset,
+        per_tile || resolved_worlds.len() > 1,
+        opts,
+    );
+    if resolved_worlds.len() <= 1 {
+        return combined;
+    }
+
+    combined.preset = if all_worlds && preset == PackPreset::MojaveAll {
+        "all-worlds".to_string()
+    } else {
+        preset.as_str().to_string()
+    };
+
+    let secondary_opts = PackPlanOptions {
+        populated_only: Some(opts.populated_only.unwrap_or(true)),
+        bounds: None,
+    };
+
+    for sec_edid in resolved_worlds.iter().skip(1) {
+        let Some(world) = esm.find_world(sec_edid) else {
+            continue;
+        };
+        let mut candidates: Vec<(i32, i32)> = world.grid_index.keys().copied().collect();
+        candidates.sort_unstable();
+        let total_candidates = candidates.len();
+        let pop_only = secondary_opts.populated_only.unwrap_or(true);
+        let mut populated_count = 0usize;
+        let mut skipped_empty = 0usize;
+        let mut kept = Vec::new();
+        for g in candidates {
+            let is_pop = world
+                .grid_index
+                .get(&g)
+                .map(|&i| world.cells[i].is_populated_or_unknown())
+                .unwrap_or(true);
+            if is_pop {
+                populated_count += 1;
+            }
+            if pop_only && !is_pop {
+                skipped_empty += 1;
+                continue;
+            }
+            kept.push(g);
+        }
+        combined.worlds.push(world.edid.clone());
+        combined.total_exterior_candidates += total_candidates;
+        combined.populated_exterior_count += populated_count;
+        combined.skipped_empty_exterior += skipped_empty;
+        combined.world_plans.push(WorldTilePlan {
+            world_edid: world.edid.clone(),
+            exterior_tiles: kept,
+            total_candidates,
+            populated_count,
+            skipped_empty,
+            skipped_out_of_bounds: 0,
+            is_primary: false,
+        });
+    }
+    combined
 }
 
 /// Original Fallout: New Vegas front-end, Main Title, Intro Slide, and Loading Screen textures
@@ -503,7 +681,13 @@ pub struct PackConfig {
     pub input: PathBuf,
     pub output: PathBuf,
     pub world: String,
+    /// Optional explicit multi-worldspace EDID list (`--worlds A,B,C`). Overrides `world` when non-empty.
+    pub worlds: Vec<String>,
+    /// Auto-discover and pack all playable non-test worldspaces (`--all-worlds` or `--preset all-worlds`).
+    pub all_worlds: bool,
     pub cells: Vec<String>,
+    /// Optional extra cells/interiors appended to the preset plan without disabling the preset (`--extra-cells`).
+    pub extra_cells: Vec<String>,
     pub radius: i32,
     pub max_tex: u32,
     pub lod_ratio: f32,
@@ -539,8 +723,11 @@ impl PackConfig {
         Self {
             input,
             output,
-            world: "WastelandNV".to_string(),
+            world: String::new(),
+            worlds: Vec::new(),
+            all_worlds: false,
             cells: DEFAULT_PACK_CELLS.iter().map(|s| s.to_string()).collect(),
+            extra_cells: Vec::new(),
             radius: 1,
             max_tex: 512,
             lod_ratio: 0.65,
@@ -672,37 +859,96 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
     let _ = esm.dialogue(); // populate full DIAL/INFO database before writing
 
-    // Resolve concrete cell/tile plan from preset (unless user supplied explicit `--cells`).
-    let plan = if cfg.custom_cells {
+    // Resolve target worldspaces & concrete cell/tile plan from preset (unless user supplied explicit `--cells`).
+    let requested_worlds: Vec<String> = if !cfg.worlds.is_empty() {
+        cfg.worlds.clone()
+    } else if !cfg.world.trim().is_empty() {
+        vec![cfg.world.trim().to_string()]
+    } else {
+        let def = esm.default_world_edid();
+        if def.is_empty() {
+            Vec::new()
+        } else {
+            vec![def.to_string()]
+        }
+    };
+    let primary_world = if cfg.all_worlds || cfg.preset == PackPreset::AllWorlds {
+        esm.playable_worlds()
+            .first()
+            .map(|w| w.edid.clone())
+            .unwrap_or_else(|| esm.default_world_edid().to_string())
+    } else {
+        requested_worlds
+            .first()
+            .and_then(|w| esm.find_world(w).map(|wm| wm.edid.clone()).or_else(|| Some(w.clone())))
+            .unwrap_or_else(|| esm.default_world_edid().to_string())
+    };
+    let is_multi_world =
+        cfg.all_worlds || cfg.preset == PackPreset::AllWorlds || requested_worlds.len() > 1;
+    let eff_per_tile = cfg.per_tile || is_multi_world;
+
+    let mut plan = if cfg.custom_cells && !is_multi_world {
         PackPlan {
             preset: "custom".to_string(),
+            worlds: if primary_world.is_empty() {
+                Vec::new()
+            } else {
+                vec![primary_world.clone()]
+            },
             legacy_exterior_specs: cfg.cells.clone(),
             populated_only: cfg.populated_only.unwrap_or(false),
             bounds: cfg.bounds,
             ..Default::default()
         }
-    } else if cfg.preset == PackPreset::Goodsprings && !cfg.per_tile {
+    } else if cfg.preset == PackPreset::Goodsprings && !eff_per_tile {
         PackPlan {
             preset: cfg.preset.as_str().to_string(),
+            worlds: if primary_world.is_empty() {
+                Vec::new()
+            } else {
+                vec![primary_world.clone()]
+            },
             legacy_exterior_specs: cfg.cells.clone(),
             populated_only: cfg.populated_only.unwrap_or(false),
             bounds: cfg.bounds,
             ..Default::default()
         }
     } else {
-        enumerate_preset_plan_with_options(
+        enumerate_multi_world_plan(
             &esm,
-            &cfg.world,
+            &requested_worlds,
+            cfg.all_worlds,
             cfg.preset,
-            cfg.per_tile,
+            eff_per_tile,
             PackPlanOptions {
                 populated_only: cfg.populated_only,
                 bounds: cfg.bounds,
             },
         )
     };
+    if cfg.custom_cells && is_multi_world {
+        for spec in &cfg.cells {
+            if !plan.interior_cells.iter().any(|c| c.eq_ignore_ascii_case(spec))
+                && !plan.legacy_exterior_specs.iter().any(|c| c.eq_ignore_ascii_case(spec))
+            {
+                plan.legacy_exterior_specs.push(spec.clone());
+            }
+        }
+    }
+    for spec in &cfg.extra_cells {
+        if !plan.interior_cells.iter().any(|c| c.eq_ignore_ascii_case(spec))
+            && !plan.legacy_exterior_specs.iter().any(|c| c.eq_ignore_ascii_case(spec))
+        {
+            if esm.find_interior_cell(spec).is_some() {
+                plan.interior_cells.push(spec.clone());
+            } else {
+                plan.legacy_exterior_specs.push(spec.clone());
+            }
+        }
+    }
 
     if cfg.dry_run {
+        let total_ext_tiles = plan.total_exterior_tiles();
         let skipped_pct = if plan.total_exterior_candidates > 0 {
             (plan.skipped_empty_exterior as f64 / plan.total_exterior_candidates as f64) * 100.0
         } else {
@@ -712,27 +958,52 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             Some((x0, x1, y0, y1)) => format!("x={x0}..={x1},y={y0}..={y1}"),
             None => "all".to_string(),
         };
+        let worlds_label = if plan.worlds.is_empty() {
+            primary_world.clone()
+        } else {
+            plan.worlds.join(",")
+        };
+        let marker_total: usize = if plan.worlds.is_empty() {
+            esm.map_markers_in_world(&primary_world).count()
+        } else {
+            plan.worlds
+                .iter()
+                .map(|w| esm.map_markers_in_world(w).count())
+                .sum()
+        };
         println!(
-            "Dry-run pack plan (preset='{}', world='{}', populated_only={}, bounds={}): {} interiors, {} 1x1 exterior tiles (total={} populated={} skipped_empty={} [{:.1}%] skipped_bounds={}), {} legacy cells, {} map markers",
+            "Dry-run pack plan (preset='{}', worlds='{}' [{}], populated_only={}, bounds={}): {} interiors, {} 1x1 exterior tiles (total={} populated={} skipped_empty={} [{:.1}%] skipped_bounds={}), {} legacy cells, {} map markers",
             plan.preset,
-            cfg.world,
+            worlds_label,
+            plan.worlds.len(),
             plan.populated_only,
             bounds_str,
             plan.interior_cells.len(),
-            plan.exterior_tiles.len(),
+            total_ext_tiles,
             plan.total_exterior_candidates,
             plan.populated_exterior_count,
             plan.skipped_empty_exterior,
             skipped_pct,
             plan.skipped_out_of_bounds,
             plan.legacy_exterior_specs.len(),
-            esm.map_markers_in_world(&cfg.world).count(),
+            marker_total,
         );
-        // Empirical Pack v17 estimates calibrated on mojave-route (median interior ~195 KiB / avg ~912 KiB
-        // incl. NPC-dense towns; median exterior ~78 KiB / avg ~244 KiB incl. highway hubs; statics ~15 MiB).
-        let cell_total = plan.interior_cells.len() + plan.exterior_tiles.len();
+        if plan.world_plans.len() > 1 {
+            for wp in &plan.world_plans {
+                println!(
+                    "  World {:<22}: {:>4} tiles planned (total={:>5}, populated={:>4}, skipped_empty={:>5})",
+                    wp.world_edid,
+                    wp.exterior_tiles.len(),
+                    wp.total_candidates,
+                    wp.populated_count,
+                    wp.skipped_empty,
+                );
+            }
+        }
+        // Empirical Pack v17/v18 estimates calibrated on mojave-route (shared statics.obstm + ETC2).
+        let cell_total = plan.interior_cells.len() + total_ext_tiles;
         let est_cells_mib = plan.interior_cells.len() as f64 * 0.50
-            + plan.exterior_tiles.len() as f64 * 0.085
+            + total_ext_tiles as f64 * 0.085
             + plan.legacy_exterior_specs.len() as f64 * 0.35;
         let est_statics_mib = if cell_total <= 120 {
             15.0
@@ -795,6 +1066,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             music_count: 0,
             raw_input_bytes,
             packed_output_bytes: 0,
+            worlds: plan.worlds.clone(),
             cells: Vec::new(),
         };
         return Ok(PackReport {
@@ -821,8 +1093,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     //    and write every requested cell `.obcell` v17 (both interiors / legacy radius-N specs
     //    AND individual 1×1 exterior streaming tiles).
     let t_cells = Instant::now();
-    let total_planned =
-        plan.interior_cells.len() + plan.legacy_exterior_specs.len() + plan.exterior_tiles.len();
+    let total_planned = plan.interior_cells.len()
+        + plan.legacy_exterior_specs.len()
+        + plan.total_exterior_tiles();
     let mut packed_cells = Vec::with_capacity(total_planned);
     let mut needed_textures: HashSet<String> = HashSet::new();
     let mut needed_sfx: HashSet<String> = HashSet::new();
@@ -840,15 +1113,22 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         .chain(plan.legacy_exterior_specs.iter())
     {
         let target = CellTarget::parse(spec);
-        let (cell_key, edid, is_interior, grid) = resolve_cell_identity(&esm, &cfg.world, &target)?;
+        let (cell_key, edid, is_interior, resolved_world, grid) =
+            resolve_cell_identity(&esm, &primary_world, &target)?;
         if !seen_cell_keys.insert(cell_key.clone()) {
             continue;
         }
 
         // Fresh NifCache per cell guarantees order-independent packing with zero mid-cell LRU eviction.
         let mut nif_cache = NifCache::new();
-        let built =
-            load_scene_for_packing(&vfs, &esm, &cfg.world, &target, cfg.radius, &mut nif_cache)?;
+        let built = load_scene_for_packing(
+            &vfs,
+            &esm,
+            &resolved_world,
+            &target,
+            cfg.radius,
+            &mut nif_cache,
+        )?;
         let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
         let baked = bake_and_write_instanced_cell(
             built,
@@ -874,7 +1154,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             world_edid: if is_interior {
                 String::new()
             } else {
-                cfg.world.clone()
+                resolved_world
             },
             grid,
             radius: if is_interior { 0 } else { cfg.radius },
@@ -887,18 +1167,22 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
 
     // 2b. Bake individual 1×1 exterior streaming tiles (`tile_<world>_<gx>_<gy>.obcell`, radius=0)
-    //     sharing a bounded NifCache across tiles so Mojave desert NIFs parse once!
-    if !plan.exterior_tiles.is_empty() {
-        let world_key = sanitize_key(&cfg.world);
-        let mut shared_nif_cache = NifCache::new();
-        for &(gx, gy) in &plan.exterior_tiles {
+    //     across ALL planned worldspaces, sharing one `static_registry` (`statics.obstm`), one
+    //     texture/mesh/voice/lip set, and a bounded `NifCache` so shared NIFs parse & deduplicate once!
+    let mut shared_nif_cache = NifCache::new();
+    for wp in &plan.world_plans {
+        if wp.exterior_tiles.is_empty() {
+            continue;
+        }
+        let world_key = sanitize_key(&wp.world_edid);
+        for &(gx, gy) in &wp.exterior_tiles {
             let cell_key = format!("tile_{}_{}_{}", world_key, gx, gy);
             if !seen_cell_keys.insert(cell_key.clone()) {
                 continue;
             }
             let target = CellTarget::Grid(gx, gy);
             let edid = esm
-                .find_exterior_cell_by_grid(&cfg.world, gx, gy)
+                .find_exterior_cell_by_grid(&wp.world_edid, gx, gy)
                 .map(|(_, c)| {
                     if !c.edid.is_empty() {
                         c.edid.clone()
@@ -908,8 +1192,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 })
                 .unwrap_or_else(|| format!("{gx},{gy}"));
 
-            let built =
-                load_scene_for_packing(&vfs, &esm, &cfg.world, &target, 0, &mut shared_nif_cache)?;
+            let built = load_scene_for_packing(
+                &vfs,
+                &esm,
+                &wp.world_edid,
+                &target,
+                0,
+                &mut shared_nif_cache,
+            )?;
             let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
             let baked = bake_and_write_instanced_cell(
                 built,
@@ -932,7 +1222,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 edid,
                 display_name: baked.display_name,
                 is_interior: false,
-                world_edid: cfg.world.clone(),
+                world_edid: wp.world_edid.clone(),
                 grid: Some((gx, gy)),
                 radius: 0,
                 draw_calls_before: baked.draw_calls_before,
@@ -1102,17 +1392,33 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         voice_budget,
     )?;
 
-    // 3c2. Optionally bake quantized exterior World LOD archive (`world_lod.oblod`).
-    let exterior_anchors: Vec<(i32, i32)> = packed_cells
-        .iter()
-        .filter(|c| !c.is_interior)
-        .filter_map(|c| c.grid)
-        .collect();
+    // 3c2. Optionally bake quantized multi-world exterior World LOD archive (`world_lod.oblod`).
+    let mut packed_world_names: Vec<String> = Vec::new();
+    let mut anchors_by_world: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+    for c in &packed_cells {
+        if !c.is_interior && !c.world_edid.trim().is_empty() {
+            let w_low = c.world_edid.trim().to_ascii_lowercase();
+            if !packed_world_names
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&c.world_edid))
+            {
+                packed_world_names.push(c.world_edid.clone());
+            }
+            if let Some(g) = c.grid {
+                anchors_by_world.entry(w_low).or_default().push(g);
+            }
+        }
+    }
+    if packed_world_names.is_empty() && !primary_world.is_empty() {
+        packed_world_names.push(primary_world.clone());
+    }
+    packed_world_names.sort_unstable();
     let (lod_tile_count, lod_bytes) = if cfg.include_lod != LodPackMode::None {
-        pack_world_lod(
+        pack_multi_world_lod(
             &vfs,
-            &cfg.world,
-            &exterior_anchors,
+            &esm,
+            &packed_world_names,
+            &anchors_by_world,
             cfg.include_lod,
             &pack_dir.join("world_lod.oblod"),
         )?
@@ -1406,6 +1712,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         music_count,
         raw_input_bytes,
         packed_output_bytes: 0,
+        worlds: packed_world_names,
         cells: packed_cells,
     };
     let manifest_path = pack_dir.join("pack.json");
@@ -1734,12 +2041,12 @@ fn resolve_cell_identity(
     esm: &EsmIndex,
     world_edid: &str,
     target: &CellTarget,
-) -> Result<(String, String, bool, Option<(i32, i32)>)> {
+) -> Result<(String, String, bool, String, Option<(i32, i32)>)> {
     match target {
         CellTarget::Name(name) => {
             if let Some(cell) = esm.find_interior_cell(name) {
                 let key = sanitize_key(&cell.edid);
-                return Ok((key, cell.edid.clone(), true, None));
+                return Ok((key, cell.edid.clone(), true, String::new(), None));
             }
             if let Some((world, cell)) = esm.find_exterior_cell_by_edid(world_edid, name) {
                 let (gx, gy) = cell.grid.ok_or_else(|| {
@@ -1751,7 +2058,7 @@ fn resolve_cell_identity(
                 } else {
                     name.clone()
                 };
-                return Ok((key, edid, false, Some((gx, gy))));
+                return Ok((key, edid, false, world.edid.clone(), Some((gx, gy))));
             }
             Err(FormatError::NotFound(format!(
                 "cell '{name}' not found in ESM"
@@ -1771,7 +2078,7 @@ fn resolve_cell_identity(
             } else {
                 format!("{gx},{gy}")
             };
-            Ok((key, edid, false, Some((*gx, *gy))))
+            Ok((key, edid, false, world.edid.clone(), Some((*gx, *gy))))
         }
     }
 }
@@ -2347,100 +2654,172 @@ fn pack_scene_voices(
     Ok((count, written, lip_count, lips_bytes))
 }
 
-fn pack_world_lod(
+fn pack_multi_world_lod(
     vfs: &Vfs,
-    world_edid: &str,
-    anchors: &[(i32, i32)],
+    esm: &EsmIndex,
+    world_edids: &[String],
+    anchors_by_world: &HashMap<String, Vec<(i32, i32)>>,
     mode: LodPackMode,
     out_path: &Path,
 ) -> Result<(usize, u64)> {
-    let catalog = WorldLodCatalog::discover_from_vfs(vfs, world_edid);
-    if catalog.is_empty() {
+    if mode == LodPackMode::None || world_edids.is_empty() {
         return Ok((0, 0));
     }
-    let eff_anchors: Vec<(i32, i32)> = if anchors.is_empty() {
-        vec![(-17, 0)]
-    } else {
-        anchors.to_vec()
-    };
-    let min_dist_to_tile = |gx: i32, gy: i32, level: u32| -> i32 {
-        let x0 = gx;
-        let y0 = gy;
-        let x1 = gx + (level as i32) - 1;
-        let y1 = gy + (level as i32) - 1;
-        eff_anchors
-            .iter()
-            .map(|&(ax, ay)| {
-                let dx = if ax < x0 {
-                    x0 - ax
-                } else if ax > x1 {
-                    ax - x1
-                } else {
-                    0
-                };
-                let dy = if ay < y0 {
-                    y0 - ay
-                } else if ay > y1 {
-                    ay - y1
-                } else {
-                    0
-                };
-                dx.max(dy)
-            })
-            .min()
-            .unwrap_or(i32::MAX)
+
+    // Collect every distinct LOD worldspace (including WNAM parent fallback when a child
+    // worldspace sets PNAM use-LOD or has no LOD NIFs of its own).
+    let mut lod_worlds: Vec<(String, Vec<(i32, i32)>, bool)> = Vec::new();
+    let mut seen_lod: HashMap<String, usize> = HashMap::new();
+    let mut add_lod_world = |w_edid: &str, anchors: Vec<(i32, i32)>, is_small: bool| {
+        let low = w_edid.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return;
+        }
+        if let Some(&idx) = seen_lod.get(&low) {
+            lod_worlds[idx].1.extend(anchors);
+            lod_worlds[idx].2 &= is_small;
+        } else {
+            let idx = lod_worlds.len();
+            seen_lod.insert(low.clone(), idx);
+            lod_worlds.push((low, anchors, is_small));
+        }
     };
 
-    let (l4_radius, block_radius, max_blocks, tex_dim_far, tex_dim_near) = match mode {
-        LodPackMode::None => return Ok((0, 0)),
-        LodPackMode::Standard => (20i32, 10i32, 16usize, 128u32, 64u32),
-        LodPackMode::High => (i32::MAX, 32i32, 64usize, 128u32, 128u32),
-    };
-
-    let mut chosen_entries: Vec<&openbryo_formats::lod::LodTileEntry> = Vec::new();
-    let mut block_candidates: Vec<(i32, &openbryo_formats::lod::LodTileEntry)> = Vec::new();
-    for entry in catalog.tiles.values() {
-        let k = entry.key;
-        let dist = min_dist_to_tile(k.gx, k.gy, k.level);
-        match k.kind {
-            LodTileKind::Terrain => {
-                if k.level >= 8 || dist <= l4_radius {
-                    chosen_entries.push(entry);
-                }
+    for w_edid in world_edids {
+        let low = w_edid.trim().to_ascii_lowercase();
+        let anchors = anchors_by_world.get(&low).cloned().unwrap_or_default();
+        let is_small = esm
+            .find_world(w_edid)
+            .map(|w| w.is_small_world() || w.parent_world_id.is_some())
+            .unwrap_or(false);
+        if let Some(wm) = esm.find_world(w_edid) {
+            let designated = esm.resolve_world_lod_source(wm);
+            if designated.form_id == wm.form_id && !WorldLodCatalog::discover_from_vfs(vfs, &wm.edid).is_empty() {
+                add_lod_world(&wm.edid, anchors, is_small);
+            } else if let Some(src) = esm.resolve_world_lod_source_with(wm, |cand| {
+                !WorldLodCatalog::discover_from_vfs(vfs, &cand.edid).is_empty()
+            }) {
+                let mapped: Vec<(i32, i32)> = anchors
+                    .into_iter()
+                    .filter_map(|(gx, gy)| {
+                        let xy = [gx as f32 * 4096.0, gy as f32 * 4096.0];
+                        esm.project_world_pos_to_ancestor(wm, src.form_id, xy)
+                            .map(|p| ((p[0] / 4096.0).floor() as i32, (p[1] / 4096.0).floor() as i32))
+                    })
+                    .collect();
+                add_lod_world(&src.edid, mapped, src.is_small_world() || src.parent_world_id.is_some());
             }
-            LodTileKind::Blocks => {
-                if k.level == 4 && dist <= block_radius {
-                    block_candidates.push((dist, entry));
-                }
-            }
+        } else if !WorldLodCatalog::discover_from_vfs(vfs, w_edid).is_empty() {
+            add_lod_world(w_edid, anchors, is_small);
         }
     }
-    block_candidates.sort_unstable_by_key(|(d, e)| (*d, e.key));
-    for (_, entry) in block_candidates.into_iter().take(max_blocks) {
-        chosen_entries.push(entry);
-    }
-    chosen_entries.sort_unstable_by_key(|e| e.key);
 
-    let mut meshes = Vec::with_capacity(chosen_entries.len());
+    let mut world_inputs: Vec<LodPackWorldInput> = Vec::new();
+    let mut meshes: Vec<(String, openbryo_formats::lod::LodMeshData)> = Vec::new();
     let mut tex_reqs: Vec<(String, u32)> = Vec::new();
-    for entry in &chosen_entries {
-        if let Ok(mesh) = load_lod_tile_from_vfs(vfs, entry) {
-            if let Some(dp) = &mesh.diffuse_path {
-                let dim = if entry.key.kind == LodTileKind::Blocks || entry.key.level >= 16 {
-                    tex_dim_far
-                } else {
-                    tex_dim_near
-                };
-                tex_reqs.push((normalize_vfs_path(dp), dim));
+
+    for (w_low, anchors, is_small) in lod_worlds {
+        let catalog = WorldLodCatalog::discover_from_vfs(vfs, &w_low);
+        if catalog.is_empty() {
+            continue;
+        }
+        let eff_anchors: Vec<(i32, i32)> = if anchors.is_empty() {
+            if is_small {
+                vec![(0, 0)]
+            } else {
+                vec![(-17, 0)]
             }
-            meshes.push((catalog.world_edid.clone(), mesh));
+        } else {
+            anchors
+        };
+        let min_dist_to_tile = |gx: i32, gy: i32, level: u32| -> i32 {
+            let x0 = gx;
+            let y0 = gy;
+            let x1 = gx + (level as i32) - 1;
+            let y1 = gy + (level as i32) - 1;
+            eff_anchors
+                .iter()
+                .map(|&(ax, ay)| {
+                    let dx = if ax < x0 {
+                        x0 - ax
+                    } else if ax > x1 {
+                        ax - x1
+                    } else {
+                        0
+                    };
+                    let dy = if ay < y0 {
+                        y0 - ay
+                    } else if ay > y1 {
+                        ay - y1
+                    } else {
+                        0
+                    };
+                    dx.max(dy)
+                })
+                .min()
+                .unwrap_or(i32::MAX)
+        };
+
+        let (l4_radius, block_radius, max_blocks, tex_dim_far, tex_dim_near) = match (mode, is_small) {
+            (LodPackMode::None, _) => continue,
+            (LodPackMode::Standard, false) => (20i32, 10i32, 16usize, 128u32, 64u32),
+            (LodPackMode::Standard, true) => (8i32, 6i32, 8usize, 64u32, 64u32),
+            (LodPackMode::High, false) => (i32::MAX, 32i32, 64usize, 128u32, 128u32),
+            (LodPackMode::High, true) => (i32::MAX, 16i32, 24usize, 128u32, 64u32),
+        };
+
+        let mut chosen_entries: Vec<&openbryo_formats::lod::LodTileEntry> = Vec::new();
+        let mut block_candidates: Vec<(i32, &openbryo_formats::lod::LodTileEntry)> = Vec::new();
+        for entry in catalog.tiles.values() {
+            let k = entry.key;
+            let dist = min_dist_to_tile(k.gx, k.gy, k.level);
+            match k.kind {
+                LodTileKind::Terrain => {
+                    if k.level >= 8 || dist <= l4_radius {
+                        chosen_entries.push(entry);
+                    }
+                }
+                LodTileKind::Blocks => {
+                    if k.level == 4 && dist <= block_radius {
+                        block_candidates.push((dist, entry));
+                    }
+                }
+            }
+        }
+        block_candidates.sort_unstable_by_key(|(d, e)| (*d, e.key));
+        for (_, entry) in block_candidates.into_iter().take(max_blocks) {
+            chosen_entries.push(entry);
+        }
+        chosen_entries.sort_unstable_by_key(|e| e.key);
+
+        let before_count = meshes.len();
+        for entry in &chosen_entries {
+            if let Ok(mesh) = load_lod_tile_from_vfs(vfs, entry) {
+                if let Some(dp) = &mesh.diffuse_path {
+                    let dim = if entry.key.kind == LodTileKind::Blocks || entry.key.level >= 16 {
+                        tex_dim_far
+                    } else {
+                        tex_dim_near
+                    };
+                    tex_reqs.push((normalize_vfs_path(dp), dim));
+                }
+                meshes.push((catalog.world_edid.clone(), mesh));
+            }
+        }
+        if meshes.len() > before_count {
+            world_inputs.push(LodPackWorldInput {
+                world_edid: catalog.world_edid.clone(),
+                settings: catalog.settings,
+                buildings_diffuse: catalog.buildings_diffuse.clone(),
+            });
         }
     }
+
     if meshes.is_empty() {
         return Ok((0, 0));
     }
 
-    // Deduplicate textures keeping the highest requested dimension.
+    // Deduplicate textures across ALL packed worldspaces keeping the highest requested dimension.
     tex_reqs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     tex_reqs.dedup_by(|a, b| a.0 == b.0);
 
@@ -2455,16 +2834,7 @@ fn pack_world_lod(
     }
 
     let tile_count = meshes.len();
-    let written = write_lod_pack(
-        out_path,
-        &[LodPackWorldInput {
-            world_edid: catalog.world_edid.clone(),
-            settings: catalog.settings,
-            buildings_diffuse: catalog.buildings_diffuse.clone(),
-        }],
-        &meshes,
-        &encoded_textures,
-    )? as u64;
+    let written = write_lod_pack(out_path, &world_inputs, &meshes, &encoded_textures)? as u64;
     Ok((tile_count, written))
 }
 
@@ -3062,6 +3432,48 @@ mod tests {
             PackPlanOptions::default(),
         );
         assert_eq!(plan_from_obidx.exterior_tiles, plan_pop.exterior_tiles);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_world_plan_all_worlds_excludes_test_and_empty_tiles() {
+        let root = std::env::temp_dir().join(format!("openbryo_mw_plan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let make_cell = |fid: u32, gx: i32, gy: i32, pop: bool| -> Vec<u8> {
+            let mut xclc = Vec::new();
+            xclc.extend_from_slice(&gx.to_le_bytes());
+            xclc.extend_from_slice(&gy.to_le_bytes());
+            xclc.extend_from_slice(&0u32.to_le_bytes());
+            let mut out = rec(b"CELL", fid, &sub(b"XCLC", &xclc));
+            if pop {
+                let r = rec(b"REFR", fid + 0x100, &sub(b"NAME", &1u32.to_le_bytes()));
+                out.extend_from_slice(&grup(&fid.to_le_bytes(), 6, &grup(&fid.to_le_bytes(), 9, &r)));
+            }
+            out
+        };
+        let mut esm = rec(b"TES4", 0, &[]);
+        let wrlds = [
+            rec(b"WRLD", 0x10, &sub(b"EDID", b"MainWorld\0")),
+            grup(&0x10u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &[make_cell(0x100, 0, 0, true), make_cell(0x101, 1, 0, true), make_cell(0x102, 2, 0, false)].concat())),
+            rec(b"WRLD", 0x20, &[sub(b"EDID", b"CityWorld\0"), sub(b"WNAM", &0x10u32.to_le_bytes()), sub(b"DATA", &[1])].concat()),
+            grup(&0x20u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &[make_cell(0x200, 0, 0, true), make_cell(0x201, 0, 1, false)].concat())),
+            rec(b"WRLD", 0x30, &sub(b"EDID", b"TestMap01\0")),
+            grup(&0x30u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &make_cell(0x300, 0, 0, true))),
+            rec(b"WRLD", 0x40, &sub(b"EDID", b"MainWorldmini\0")),
+            grup(&0x40u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &make_cell(0x400, 0, 0, true))),
+        ]
+        .concat();
+        esm.extend_from_slice(&grup(b"WRLD", 0, &wrlds));
+        let esm_path = root.join("mw.esm");
+        fs::write(&esm_path, &esm).unwrap();
+        let idx = EsmIndex::open_at_path(&esm_path).unwrap();
+
+        let plan = enumerate_multi_world_plan(&idx, &[], true, PackPreset::AllWorlds, true, PackPlanOptions::default());
+        assert_eq!(plan.worlds, vec!["MainWorld".to_string(), "CityWorld".to_string()]);
+        assert_eq!(plan.total_exterior_tiles(), 3); // 2 in MainWorld + 1 in CityWorld
+        assert_eq!(plan.skipped_empty_exterior, 2);
 
         let _ = fs::remove_dir_all(&root);
     }

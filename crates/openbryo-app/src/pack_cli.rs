@@ -76,6 +76,13 @@ pub fn run_pack_subcommand(args: &[String]) {
         "Mode / Config:      {} | max_tex={} | format={} | lod_ratio={:.2} | radius={}",
         m.mode, m.max_tex, m.tex_format, m.lod_ratio, m.radius
     );
+    if !m.worlds.is_empty() {
+        println!(
+            "Worldspaces ({}):   {}",
+            m.worlds.len(),
+            m.worlds.join(", ")
+        );
+    }
     println!(
         "Storage footprint:  {:.2} MiB raw -> {:.2} MiB packed ({:.1}% reduction)",
         raw_mib, packed_mib, size_saved_pct
@@ -177,8 +184,11 @@ pub fn run_pack_subcommand(args: &[String]) {
 fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
-    let mut world = "WastelandNV".to_string();
+    let mut world = String::new();
+    let mut worlds: Vec<String> = Vec::new();
+    let mut all_worlds = false;
     let mut cells: Vec<String> = DEFAULT_PACK_CELLS.iter().map(|s| s.to_string()).collect();
+    let mut extra_cells: Vec<String> = Vec::new();
     let mut radius = 1i32;
     let mut max_tex = 512u32;
     let mut lod_ratio = 0.65f32;
@@ -217,6 +227,23 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 i += 1;
                 world = args.get(i).ok_or("--world requires a worldspace EDID")?.clone();
             }
+            "--worlds" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--worlds requires a comma-separated list of worldspace EDIDs")?;
+                let parsed: Vec<String> = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if parsed.is_empty() {
+                    return Err("--worlds list cannot be empty".into());
+                }
+                worlds = parsed;
+            }
+            "--all-worlds" => all_worlds = true,
             "--cells" => {
                 i += 1;
                 let v = args.get(i).ok_or("--cells requires a comma-separated cell list")?;
@@ -226,14 +253,21 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 }
                 custom_cells = true;
             }
+            "--extra-cells" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--extra-cells requires a comma-separated cell list")?;
+                extra_cells.extend(split_cell_specs(v));
+            }
             "--preset" => {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or("--preset requires goodsprings|mojave-route|mojave-all")?;
+                    .ok_or("--preset requires goodsprings|mojave-route|mojave-all|all-worlds")?;
                 preset = PackPreset::parse(v).ok_or_else(|| {
                     format!(
-                        "invalid --preset '{v}' (expected goodsprings, mojave-route, or mojave-all)"
+                        "invalid --preset '{v}' (expected goodsprings, mojave-route, mojave-all, or all-worlds)"
                     )
                 })?;
             }
@@ -341,7 +375,10 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         input,
         output,
         world,
+        worlds,
+        all_worlds,
         cells,
+        extra_cells,
         radius,
         max_tex,
         lod_ratio,
@@ -410,14 +447,17 @@ fn print_pack_usage() {
          OPTIONS:\n\
            --input <DIR>          Raw Bethesda game Data/ directory (required)\n\
            --output <DIR>         Target packed handheld Data/ directory (required)\n\
-           --world <EDID>         Worldspace EDID for exterior cells (default: WastelandNV)\n\
-           --preset <PRESET>      Pack preset: goodsprings (default), mojave-route, mojave-all\n\
+           --world <EDID>         Worldspace EDID for exterior cells (default: primary ESM worldspace)\n\
+           --worlds <LIST>        Comma-separated worldspace EDIDs to bake with shared statics/textures/LOD\n\
+           --all-worlds           Auto-discover and bake all playable non-test worldspaces\n\
+           --preset <PRESET>      Pack preset: goodsprings (default), mojave-route, mojave-all, all-worlds\n\
            --per-tile             Bake exterior cells as individual 1x1 streaming tiles\n\
-           --populated-only       Skip exterior tiles with zero REFR/ACHR/ACRE (default for mojave-all)\n\
+           --populated-only       Skip exterior tiles with zero REFR/ACHR/ACRE (default for mojave-all/all-worlds)\n\
            --include-empty        Include empty exterior border tiles (default for goodsprings/mojave-route)\n\
-           --bounds <x0,x1,y0,y1> Clip exterior 1x1 tiles to inclusive grid bounds\n\
-           --dry-run              Print resolved preset plan (interiors, tiles, hubs) without writing\n\
+           --bounds <x0,x1,y0,y1> Clip primary-world exterior 1x1 tiles to inclusive grid bounds\n\
+           --dry-run              Print resolved preset plan (interiors, worlds, tiles, hubs) without writing\n\
            --cells <LIST>         Comma-separated cell list (overrides preset)\n\
+           --extra-cells <LIST>   Comma-separated extra cells/interiors appended to the preset plan\n\
            --radius <N>           Exterior cell grid radius (default: 1)\n\
            --max-tex <DIM>        Max texture dimension before ETC2 encode (default: 512)\n\
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\

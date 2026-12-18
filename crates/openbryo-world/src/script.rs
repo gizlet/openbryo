@@ -838,6 +838,8 @@ pub struct ScriptExecReport {
     pub disabled_refs: Vec<u32>,
     pub moved_refs: Vec<(u32, u32)>,
     pub fade_move_refs: Vec<(u32, u32)>,
+    /// Explicit `PositionCell` / `PositionWorld` commands `(target, pos, rot_z_deg, cell_or_world_id, is_world)`.
+    pub positioned_refs: Vec<(u32, [f32; 3], f32, Option<u32>, bool)>,
     pub set_positions: Vec<(u32, u8, f32)>,
     pub set_angles: Vec<(u32, u8, f32)>,
     pub set_scales: Vec<(u32, f32)>,
@@ -943,6 +945,7 @@ impl ScriptExecReport {
         self.disabled_refs.extend(other.disabled_refs);
         self.moved_refs.extend(other.moved_refs);
         self.fade_move_refs.extend(other.fade_move_refs);
+        self.positioned_refs.extend(other.positioned_refs);
         self.set_positions.extend(other.set_positions);
         self.set_angles.extend(other.set_angles);
         self.set_scales.extend(other.set_scales);
@@ -3408,9 +3411,18 @@ fn exec_builtin_call(
                 args.get(1).map(|a| a.as_f32()),
                 args.get(2).map(|a| a.as_f32()),
             ) {
+                let rot_z_deg = args.get(3).map(|a| a.as_f32()).unwrap_or(0.0);
+                let cell_or_world = args.get(4).map(|a| a.as_u32()).filter(|&id| id != 0);
                 report.set_positions.push((effective_target, b'X', x));
                 report.set_positions.push((effective_target, b'Y', y));
                 report.set_positions.push((effective_target, b'Z', z));
+                report.positioned_refs.push((
+                    effective_target,
+                    [x, y, z],
+                    rot_z_deg,
+                    cell_or_world,
+                    func_op == FN_POSITION_WORLD,
+                ));
             }
             0.0
         }
@@ -6559,6 +6571,11 @@ mod tests {
             v.extend_from_slice(&idx1.to_le_bytes());
             v
         };
+        let push_stmt = |buf: &mut Vec<u8>, op: u16, args: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            buf.extend_from_slice(args);
+        };
         let mut bc = Vec::new();
         // SetImageSpace(ref 2 = 0x000A0001)
         push_stmt(&mut bc, FN_SET_IMAGE_SPACE, &ref_arg(2));
@@ -6604,5 +6621,48 @@ mod tests {
         push_set_from(&mut q_bc, 1, FN_GET_CASINO_WINNINGS_LEVEL, &ref_arg(1));
         let _ = ScriptVm::execute(&q_bc, &refs, &esm, &mut rpg, &ctx);
         assert!((rpg.script_locals[&(0x0010_9910, 1)] - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn position_world_and_position_cell_record_target_id() {
+        let esm = empty_esm();
+        let mut rpg = RpgState::new_game(&esm);
+        let refs = vec![0x0013_B308u32, 0x0010_6185u32];
+        let push_stmt = |buf: &mut Vec<u8>, op: u16, args: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            buf.extend_from_slice(args);
+        };
+        let mut bc = Vec::new();
+        let mut a = Vec::new();
+        a.extend_from_slice(&5u16.to_le_bytes());
+        for v in [1004i32, 5120, 1024, 90] {
+            a.push(b'n');
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+        a.push(b'r');
+        a.extend_from_slice(&1u16.to_le_bytes());
+        push_stmt(&mut bc, FN_POSITION_WORLD, &a);
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&5u16.to_le_bytes());
+        for v in [100i32, 200, 300, 180] {
+            b.push(b'n');
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.push(b'r');
+        b.extend_from_slice(&2u16.to_le_bytes());
+        push_stmt(&mut bc, FN_POSITION_CELL, &b);
+
+        let ctx = ScriptContext {
+            self_ref_id: PLAYER_REF_ID,
+            ..ScriptContext::default()
+        };
+        let rep = ScriptVm::execute(&bc, &refs, &esm, &mut rpg, &ctx);
+        assert_eq!(rep.positioned_refs.len(), 2);
+        assert_eq!(rep.positioned_refs[0].3, Some(0x0013_B308));
+        assert!(rep.positioned_refs[0].4);
+        assert_eq!(rep.positioned_refs[1].3, Some(0x0010_6185));
+        assert!(!rep.positioned_refs[1].4);
     }
 }

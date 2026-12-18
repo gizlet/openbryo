@@ -2959,7 +2959,7 @@ mod tests {
 
         // Inspect v17 instances without loading statics.obstm.
         let insp = inspect_scene_instances(&v17_bytes).unwrap();
-        assert_eq!(insp.version, 17);
+        assert_eq!(insp.version, PACK_SCHEMA_VERSION);
         assert_eq!(insp.unique_batches, 0);
         assert_eq!(insp.instances.len(), 3);
         assert_eq!(insp.unique_mesh_ids, 1);

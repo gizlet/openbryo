@@ -35,7 +35,7 @@ use openbryo_world::rpg::{
     DialogueSession, ShotOutcome, Skill, StealthState, TownRecruitKind, FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
-use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
+use openbryo_world::scene::{CellTarget, NifCache, Scene};
 
 fn load_scene_any(
     packed: Option<&PackedDataset>,
@@ -46,16 +46,8 @@ fn load_scene_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_scene(world_edid, target)
-            .map_err(|e| format!("packed scene load error: {e}"))?
-        {
-            return Ok(sc);
-        }
-    }
-    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
-        .map_err(|e| format!("raw scene load error: {e}"))
+    crate::load_scene_any(packed, vfs, esm, world_edid, target, radius, nif_cache)
+        .map_err(|e| format!("scene load error: {e}"))
 }
 
 fn verify_npc_voice(
@@ -149,6 +141,7 @@ pub fn run_test_phase_b(
     let mut school_scene_opt = None;
     let mut saloon_scene_opt = None;
     let mut gs_scene_opt = None;
+    let mut source_scene_opt = None;
 
     for cell in required_cells {
         let target = CellTarget::parse(cell);
@@ -161,6 +154,7 @@ pub fn run_test_phase_b(
             "GSSchoolHouse" => school_scene_opt = Some(sc),
             "GSProspectorSaloonInterior" => saloon_scene_opt = Some(sc),
             "Goodsprings" => gs_scene_opt = Some(sc),
+            "GoodspringsSource" => source_scene_opt = Some(sc),
             _ => {}
         }
     }
@@ -176,7 +170,46 @@ pub fn run_test_phase_b(
     let gas_scene = gas_scene_opt.unwrap();
     let school_scene = school_scene_opt.unwrap();
     let saloon_scene = saloon_scene_opt.unwrap();
-    let gs_scene = gs_scene_opt.unwrap();
+    let mut gs_scene = gs_scene_opt.unwrap();
+    let source_scene = source_scene_opt.unwrap();
+
+    // Since PR #28 removed hardcoded `populate_goodsprings_*` spawners from runtime `scene.rs`,
+    // stage test-only raid/companion fixtures from real ESM/saloon/gas actors for this legacy combat test.
+    if !gs_scene.actors.iter().any(|a| a.raid_role == ActorRaidRole::RaidAttacker) {
+        let mut stage_from = |src: &openbryo_world::actors::ActorInstance, fid: u32, edid: &str, x: f32, y: f32, yaw: f32, role: ActorRaidRole, faction: FactionGroup, hostile: bool, hp: f32| {
+            let mut a = src.clone();
+            a.form_id = fid;
+            a.edid = edid.to_string();
+            if faction == FactionGroup::PowderGangers && edid != "GSJoeCobb" {
+                a.base_id = 0;
+                a.name = "Powder Ganger".to_string();
+            }
+            a.raid_role = role;
+            a.faction = faction;
+            a.hostile_by_default = hostile;
+            a.has_ranged_weapon = !a.is_creature;
+            a.max_hp = hp;
+            let gz = gs_scene.collider.terrain().sample(x, y).unwrap_or(8360.0);
+            openbryo_world::portal::reposition_actor_instance(&mut a, Vec3::new(x, y, gz), yaw);
+            gs_scene.actors.push(a);
+        };
+        if let Some(s) = saloon_scene.actors.iter().find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)) {
+            stage_from(s, 0x7E10_0001, "GSSunnySmiles", -68315.1, 5420.0, std::f32::consts::PI, ActorRaidRole::CompanionFollower, FactionGroup::PlayerAllies, false, 160.0);
+            stage_from(s, 0x7E10_0011, "GSSunnySmiles", -68850.0, 2540.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 180.0);
+        }
+        if let Some(t) = saloon_scene.actors.iter().find(|a| openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name)) {
+            stage_from(t, 0x7E10_0012, "GSTrudy", -68480.0, 2560.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 160.0);
+        }
+        if let Some(r) = gas_scene.actors.iter().find(|a| openbryo_world::identity::is_ringo(&a.edid, a.base_id, &a.name)) {
+            stage_from(r, 0x7E10_0013, "GSRingo", -68990.0, 2620.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 160.0);
+        }
+        if let Some(jc) = saloon_scene.actors.iter().find(|a| a.edid.to_ascii_lowercase().contains("joecobb")).or_else(|| saloon_scene.actors.first()) {
+            stage_from(jc, 0x7E10_0021, "GSJoeCobb", -68660.0, 2040.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 110.0);
+            stage_from(jc, 0x7E10_0022, "GoodspringsPowderGangerHM", -68380.0, 1920.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
+            stage_from(jc, 0x7E10_0023, "GoodspringsPowderGangerCM", -68940.0, 1940.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
+            stage_from(jc, 0x7E10_0024, "GoodspringsPowderGangerAAMTemplate", -68590.0, 1790.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
+        }
+    }
 
     let ringo = gas_scene
         .actors
@@ -353,16 +386,11 @@ pub fn run_test_phase_b(
         moved_dist
     );
 
-    // 5. Forageable Herbs & Campfire Crafting (`By a Campfire on the Trail` +50 XP)
-    let has_campfire = gs_scene.activators.iter().any(|a| a.is_campfire());
-    let has_broc = gs_scene
-        .activators
-        .iter()
-        .any(|a| a.forage_herb_alch_edid() == Some("BrocFlower"));
-    let has_xander = gs_scene
-        .activators
-        .iter()
-        .any(|a| a.forage_herb_alch_edid() == Some("XanderRoot"));
+    // 5. Forageable Herbs & Campfire Crafting (natively placed by FalloutNV.esm around GoodspringsSource)
+    let all_acts = || gs_scene.activators.iter().chain(source_scene.activators.iter());
+    let has_campfire = all_acts().any(|a| a.is_campfire());
+    let has_broc = all_acts().any(|a| a.forage_herb_alch_edid() == Some("BrocFlower"));
+    let has_xander = all_acts().any(|a| a.forage_herb_alch_edid() == Some("XanderRoot"));
     if !has_campfire || !has_broc || !has_xander {
         return Err(format!(
             "Goodsprings missing campfire/herbs: campfire={has_campfire}, broc={has_broc}, xander={has_xander}"

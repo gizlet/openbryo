@@ -1937,6 +1937,7 @@ pub struct WeatherEngine {
     pub active_weather_id: u32,
     pub previous_weather_id: Option<u32>,
     pub override_weather_id: Option<u32>,
+    pub active_climate_id: Option<u32>,
     pub blend: f32,
     pub transition_secs: f32,
     pub default_weather_id: u32,
@@ -1948,6 +1949,7 @@ impl Default for WeatherEngine {
             active_weather_id: 0x0012_37D7, // NVWastelandGS
             previous_weather_id: None,
             override_weather_id: None,
+            active_climate_id: None,
             blend: 1.0,
             transition_secs: 4.0,
             default_weather_id: 0x0012_37D7,
@@ -1975,9 +1977,43 @@ impl WeatherEngine {
             active_weather_id: default_id,
             previous_weather_id: None,
             override_weather_id: None,
+            active_climate_id: None,
             blend: 1.0,
             transition_secs: 4.0,
             default_weather_id: default_id,
+        }
+    }
+
+    /// Apply a worldspace's resolved `CNAM` climate (following `WNAM` / `PNAM & USE_CLIMATE`),
+    /// smoothly transitioning the default weather when no script override is active.
+    pub fn set_world_climate(
+        &mut self,
+        esm: &EsmIndex,
+        world: &openbryo_formats::esm::WorldMeta,
+        immediate: bool,
+    ) {
+        let cid = esm.resolve_world_climate(world);
+        if cid == self.active_climate_id {
+            return;
+        }
+        self.active_climate_id = cid;
+        let Some(clmt) = cid.and_then(|id| esm.climates.get(&id)) else {
+            return;
+        };
+        let picked = clmt
+            .weather_chances
+            .iter()
+            .filter(|(wid, _)| esm.weathers.contains_key(wid))
+            .max_by_key(|(_, chance)| *chance)
+            .map(|&(wid, _)| wid);
+        let Some(wid) = picked else {
+            return;
+        };
+        self.default_weather_id = wid;
+        if self.override_weather_id.is_none() && self.active_weather_id != wid {
+            self.previous_weather_id = Some(self.active_weather_id);
+            self.active_weather_id = wid;
+            self.blend = if immediate { 1.0 } else { 0.0 };
         }
     }
 

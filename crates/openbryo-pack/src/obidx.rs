@@ -449,6 +449,32 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&world.edid);
         w.write_str(&world.full_name);
         w.write_opt_u32(world.music_type_id);
+        // Pack v18+: full WRLD parent/climate/image-space/water/flags/bounds/ONAM metadata
+        w.write_opt_u32(world.parent_world_id);
+        w.write_u16(world.parent_use_flags);
+        w.write_opt_u32(world.climate_id);
+        w.write_opt_u32(world.image_space_id);
+        w.write_opt_u32(world.water_id);
+        w.write_u8(world.flags);
+        match world.object_bounds_min {
+            Some([x, y]) => {
+                w.write_u8(1);
+                w.write_f32(x);
+                w.write_f32(y);
+            }
+            None => w.write_u8(0),
+        }
+        match world.object_bounds_max {
+            Some([x, y]) => {
+                w.write_u8(1);
+                w.write_f32(x);
+                w.write_f32(y);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_f32(world.parent_map_scale);
+        w.write_f32(world.parent_map_offset[0]);
+        w.write_f32(world.parent_map_offset[1]);
         write_opt_span(&mut w, world.persistent_grup);
         w.write_u32(world.cells.len() as u32);
         for c in &world.cells {
@@ -1888,6 +1914,40 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             None
         };
+        let (
+            parent_world_id,
+            parent_use_flags,
+            climate_id,
+            image_space_id,
+            water_id,
+            flags,
+            object_bounds_min,
+            object_bounds_max,
+            parent_map_scale,
+            parent_map_offset,
+        ) = if version >= 18 {
+            let pw = r.read_opt_u32()?;
+            let pf = r.read_u16()?;
+            let cl = r.read_opt_u32()?;
+            let im = r.read_opt_u32()?;
+            let wa = r.read_opt_u32()?;
+            let fl = r.read_u8()?;
+            let bmin = if r.read_u8()? != 0 {
+                Some([r.read_f32()?, r.read_f32()?])
+            } else {
+                None
+            };
+            let bmax = if r.read_u8()? != 0 {
+                Some([r.read_f32()?, r.read_f32()?])
+            } else {
+                None
+            };
+            let pscale = r.read_f32()?;
+            let poff = [r.read_f32()?, r.read_f32()?];
+            (pw, pf, cl, im, wa, fl, bmin, bmax, pscale, poff)
+        } else {
+            (None, 0, None, None, None, 0, None, None, 1.0, [0.0, 0.0])
+        };
         let persistent_grup = read_opt_span(&mut r)?;
         let cn = r.read_u32()? as usize;
         let mut cells = Vec::with_capacity(cn);
@@ -1904,6 +1964,16 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             edid,
             full_name,
             music_type_id,
+            parent_world_id,
+            parent_use_flags,
+            climate_id,
+            image_space_id,
+            water_id,
+            flags,
+            object_bounds_min,
+            object_bounds_max,
+            parent_map_scale,
+            parent_map_offset,
             persistent_grup,
             cells,
             grid_index,
@@ -3716,6 +3786,7 @@ mod tests {
                     ref_count: 17,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
+                ..WorldMeta::default()
             }],
             door_owners,
             Some(ByteSpan { offset: 999, len: 2048 }),
@@ -4466,5 +4537,104 @@ mod tests {
         assert_eq!(dec.caravan_cards[&0x0016_6F60].value, 14);
         assert_eq!(dec.caravan_decks[&0x0015_D7A2].card_ids, vec![0x0016_6F60]);
         assert_eq!(dec.currencies[&0x0017_6AC9].cap_value, 40);
+    }
+
+    #[test]
+    fn obidx_v18_world_meta_roundtrip_and_legacy_v17_compat() {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            vec![WorldMeta {
+                form_id: 0x0013_B308,
+                edid: "TheStripWorldNew".into(),
+                full_name: "The Strip".into(),
+                music_type_id: Some(0x0011_9D2E),
+                parent_world_id: Some(0x000D_A726),
+                parent_use_flags: 0x0004,
+                climate_id: Some(0x0016_1242),
+                image_space_id: Some(0x0008_809D),
+                water_id: Some(0x0016_663E),
+                flags: 0x03,
+                object_bounds_min: Some([-131_072.0, -131_072.0]),
+                object_bounds_max: Some([131_072.0, 131_072.0]),
+                parent_map_scale: 0.7,
+                parent_map_offset: [-20_500.0, 88_000.0],
+                ..WorldMeta::default()
+            }],
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.worlds[0].cells.push(CellMeta {
+            form_id: 0x0013_B309,
+            edid: "StripLucky38".into(),
+            full_name: String::new(),
+            is_interior: false,
+            flags: 0,
+            water_height: None,
+            grid: Some((0, 1)),
+            lighting: None,
+            world_form_id: Some(0x0013_B308),
+            child_grup: None,
+            owner_id: None,
+            owner_rank: None,
+            music_type_id: None,
+            ref_count: 54,
+        });
+        esm.worlds[0].grid_index.insert((0, 1), 0);
+
+        let bytes = encode_esm_index(&esm);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), PACK_SCHEMA_VERSION);
+        let dec = decode_esm_index(&bytes, PathBuf::from("test.esm")).unwrap();
+        let w = &dec.worlds[0];
+        assert_eq!(w.parent_world_id, Some(0x000D_A726));
+        assert_eq!(w.parent_use_flags, 0x0004);
+        assert_eq!(w.climate_id, Some(0x0016_1242));
+        assert_eq!(w.image_space_id, Some(0x0008_809D));
+        assert_eq!(w.water_id, Some(0x0016_663E));
+        assert_eq!(w.flags, 0x03);
+        assert_eq!(w.object_bounds_min, Some([-131_072.0, -131_072.0]));
+        assert_eq!(w.object_bounds_max, Some([131_072.0, 131_072.0]));
+        assert!((w.parent_map_scale - 0.7).abs() < 1e-5);
+        assert_eq!(w.parent_map_offset, [-20_500.0, 88_000.0]);
+        assert!(dec.world_for_cell_id(0x0013_B309).is_some());
+
+        // Real legacy Pack v17 & v13 index.obidx backward compatibility check (when present locally).
+        for legacy in [
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr26-verify/PackedData-zh-mojave-v17/.openbryo/index.obidx",
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr20-verify/PackedData-zh-mojave/.openbryo/index.obidx",
+        ] {
+            let p = Path::new(legacy);
+            if p.is_file() {
+                let ldec = read_esm_index_file(p, PathBuf::new()).expect("decode legacy obidx");
+                assert!(!ldec.worlds.is_empty());
+                assert_eq!(ldec.default_world().unwrap().edid, "WastelandNV");
+                assert!((ldec.worlds[0].parent_map_scale - 1.0).abs() < 1e-5);
+                assert_eq!(ldec.worlds[0].parent_world_id, None);
+            }
+        }
     }
 }

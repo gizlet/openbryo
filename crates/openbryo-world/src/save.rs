@@ -1631,7 +1631,7 @@ impl SaveData {
             play_time_secs: get_u64("play_time_secs", 0),
             saved_at_unix: get_u64("saved_at_unix", 0),
             cell_spec,
-            world_edid: get_str("world_edid", "WastelandNV"),
+            world_edid: get_str("world_edid", ""),
             pos,
             yaw_deg: get_f32("yaw_deg", 0.0),
             pitch_deg: get_f32("pitch_deg", 0.0),
@@ -1732,7 +1732,7 @@ impl SaveData {
                                     edid: row[3].as_str().unwrap_or("").to_string(),
                                     cell_id: row[4].as_f64().unwrap_or(0.0) as u32,
                                     cell_name: row[5].as_str().unwrap_or("").to_string(),
-                                    world_edid: row[6].as_str().unwrap_or("WastelandNV").to_string(),
+                                    world_edid: row[6].as_str().unwrap_or("").to_string(),
                                     pos: p3,
                                     yaw_rad: row[8].as_f64().unwrap_or(0.0) as f32,
                                     active_pack_id,
@@ -1868,7 +1868,7 @@ impl SaveData {
                                     home_cell_name: row[6].as_str().unwrap_or("").to_string(),
                                     home_world_edid: row[7]
                                         .as_str()
-                                        .unwrap_or("WastelandNV")
+                                        .unwrap_or("")
                                         .to_string(),
                                     home_pos,
                                     stance_wait: row[9].as_bool().unwrap_or(false),

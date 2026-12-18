@@ -297,11 +297,12 @@ pub fn write_lod_pack<P: AsRef<Path>>(
     let mut cur_offset = HEADER_SIZE as u64;
 
     let mut tile_metas: Vec<LodTileMeta> = Vec::with_capacity(tiles.len());
-    let mut sorted_tiles: Vec<(&str, &LodMeshData)> = tiles
+    let mut sorted_tiles: Vec<(String, &LodMeshData)> = tiles
         .iter()
-        .map(|(w, m)| (w.as_str(), m))
+        .map(|(w, m)| (w.trim().to_ascii_lowercase(), m))
         .collect();
-    sorted_tiles.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    sorted_tiles.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    sorted_tiles.dedup_by(|a, b| a.0 == b.0 && a.1.key == b.1.key);
 
     for (world_edid, mesh) in sorted_tiles {
         let payload = encode_lod_mesh_chunk(mesh)?;
@@ -314,7 +315,7 @@ pub fn write_lod_pack<P: AsRef<Path>>(
         file.write_all(&payload)?;
         cur_offset += payload.len() as u64;
         tile_metas.push(LodTileMeta {
-            world_edid: world_edid.trim().to_ascii_lowercase(),
+            world_edid,
             key: mesh.key,
             diffuse_key: mesh.diffuse_path.as_deref().map(normalize_vfs_path),
             offset,
@@ -349,10 +350,17 @@ pub fn write_lod_pack<P: AsRef<Path>>(
         ));
     }
 
+    let mut sorted_worlds: Vec<(String, &LodPackWorldInput)> = worlds
+        .iter()
+        .map(|wi| (wi.world_edid.trim().to_ascii_lowercase(), wi))
+        .collect();
+    sorted_worlds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    sorted_worlds.dedup_by(|a, b| a.0 == b.0);
+
     let mut table = BinWriter::with_capacity(64 * 1024);
-    table.write_u32(worlds.len() as u32);
-    for wi in worlds {
-        table.write_str(&wi.world_edid.trim().to_ascii_lowercase());
+    table.write_u32(sorted_worlds.len() as u32);
+    for (w_lower, wi) in sorted_worlds {
+        table.write_str(&w_lower);
         match wi.settings {
             Some(s) => {
                 table.write_u8(1);
@@ -408,6 +416,7 @@ pub fn write_lod_pack<P: AsRef<Path>>(
 /// Random-access reader for `world_lod.oblod`.
 pub struct LodPack {
     path: PathBuf,
+    version: u32,
     file: File,
     worlds: HashMap<String, LodWorldMeta>,
     tiles: HashMap<(String, LodTileKey), LodTileMeta>,
@@ -511,6 +520,7 @@ impl LodPack {
 
         Ok(Self {
             path,
+            version,
             file,
             worlds,
             tiles,
@@ -520,6 +530,30 @@ impl LodPack {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[inline]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Return all lowercase worldspace EDIDs indexed in this `world_lod.oblod`, sorted.
+    pub fn world_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.worlds.keys().cloned().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Return `true` when `world_edid` has at least one packed LOD tile in this archive.
+    pub fn has_world(&self, world_edid: &str) -> bool {
+        let w = world_edid.trim().to_ascii_lowercase();
+        self.tiles.keys().any(|(tw, _)| tw == &w)
+    }
+
+    /// Count packed LOD tiles belonging to `world_edid`.
+    pub fn tile_count_for_world(&self, world_edid: &str) -> usize {
+        let w = world_edid.trim().to_ascii_lowercase();
+        self.tiles.keys().filter(|(tw, _)| tw == &w).count()
     }
 
     pub fn tile_count(&self) -> usize {
@@ -705,6 +739,65 @@ mod tests {
         let rtex = pack.read_texture(&tex_key).unwrap().unwrap();
         assert_eq!((rtex.width, rtex.height, rtex.mip_count, rtex.format), (8, 8, enc.mip_count, Etc2Format::Rgb8));
         assert_eq!(rtex.data, enc.data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oblod_multi_world_roundtrip_and_v16_compat() {
+        let dir = std::env::temp_dir().join(format!("openbryo_oblod_mw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out_path = dir.join("world_lod.oblod");
+
+        let make_mesh = |level: u32, gx: i32, gy: i32| -> LodMeshData {
+            let mut m = LodMeshData {
+                key: LodTileKey::new(LodTileKind::Terrain, level, gx, gy),
+                positions: vec![[0.0, 0.0, 100.0], [100.0, 0.0, 100.0], [0.0, 100.0, 200.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2],
+                diffuse_path: None,
+                bbox_min: [0.0; 3],
+                bbox_max: [0.0; 3],
+                min_surface_z: 100.0,
+                max_surface_z: 200.0,
+                stripped_degenerate_tris: 0,
+            };
+            m.recompute_bounds();
+            m
+        };
+
+        let m_a = make_mesh(8, 0, 0);
+        let m_b = make_mesh(4, -4, 0);
+        write_lod_pack(
+            &out_path,
+            &[
+                LodPackWorldInput { world_edid: "WorldB".into(), settings: None, buildings_diffuse: None },
+                LodPackWorldInput { world_edid: "WorldA".into(), settings: None, buildings_diffuse: None },
+            ],
+            &[("WorldB".into(), m_b.clone()), ("worlda".into(), m_a.clone())],
+            &[],
+        )
+        .unwrap();
+
+        let pack = LodPack::open(&out_path).unwrap();
+        assert_eq!(pack.version(), PACK_SCHEMA_VERSION);
+        assert_eq!(pack.world_names(), vec!["worlda".to_string(), "worldb".to_string()]);
+        assert!(pack.has_world("WorldA"));
+        assert!(pack.has_world("WORLDB"));
+        assert!(!pack.has_world("Missing"));
+        assert_eq!(pack.tile_count_for_world("worlda"), 1);
+        assert_eq!(pack.tile_count_for_world("worldb"), 1);
+        assert!(pack.read_tile_mesh("worldb", m_b.key).unwrap().is_some());
+
+        // Patch version header to v16 to verify legacy v16/v17 multi-world archive compatibility.
+        let mut raw = fs::read(&out_path).unwrap();
+        raw[8..12].copy_from_slice(&16u32.to_le_bytes());
+        let v16_path = dir.join("world_lod_v16.oblod");
+        fs::write(&v16_path, &raw).unwrap();
+        let pack16 = LodPack::open(&v16_path).unwrap();
+        assert_eq!(pack16.version(), 16);
+        assert_eq!(pack16.tile_count(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

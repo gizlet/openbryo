@@ -2238,6 +2238,23 @@ impl CellMeta {
     }
 }
 
+/// `WRLD::PNAM` bitflags controlling which properties a child worldspace inherits from `WNAM`.
+pub const WORLD_PNAM_USE_LAND: u16 = 0x01;
+pub const WORLD_PNAM_USE_LOD: u16 = 0x02;
+pub const WORLD_PNAM_USE_MAP: u16 = 0x04;
+pub const WORLD_PNAM_USE_WATER: u16 = 0x08;
+pub const WORLD_PNAM_USE_CLIMATE: u16 = 0x10;
+pub const WORLD_PNAM_USE_IMAGE_SPACE: u16 = 0x20;
+pub const WORLD_PNAM_USE_SKY_CELL: u16 = 0x40;
+
+/// `WRLD::DATA` worldspace behavior flags.
+pub const WORLD_DATA_SMALL_WORLD: u8 = 0x01;
+pub const WORLD_DATA_CANT_FAST_TRAVEL: u8 = 0x02;
+pub const WORLD_DATA_NO_LOD_WATER: u8 = 0x10;
+pub const WORLD_DATA_NO_LOD_NOISE: u8 = 0x20;
+pub const WORLD_DATA_NO_NPC_FALL_DAMAGE: u8 = 0x40;
+pub const WORLD_DATA_NEEDS_WATER_ADJUSTMENT: u8 = 0x80;
+
 #[derive(Clone, Debug)]
 pub struct WorldMeta {
     pub form_id: u32,
@@ -2245,9 +2262,118 @@ pub struct WorldMeta {
     pub full_name: String,
     /// Optional worldspace-level `ZNAM` Music Type (`MUSC` FormID).
     pub music_type_id: Option<u32>,
+    /// Optional `WNAM` parent worldspace FormID (e.g. `TheStripWorldNew` -> `WastelandNV`).
+    pub parent_world_id: Option<u32>,
+    /// `PNAM` inheritance bitmask (`WORLD_PNAM_USE_*`).
+    pub parent_use_flags: u16,
+    /// Optional `CNAM` Climate (`CLMT` FormID).
+    pub climate_id: Option<u32>,
+    /// Optional `INAM` ImageSpace (`IMGS` FormID).
+    pub image_space_id: Option<u32>,
+    /// Optional `NAM2` Water (`WATR` FormID).
+    pub water_id: Option<u32>,
+    /// `DATA` flags byte (`WORLD_DATA_*`).
+    pub flags: u8,
+    /// Optional `NAM0` playable/object world bounds minimum `[x, y]`.
+    pub object_bounds_min: Option<[f32; 2]>,
+    /// Optional `NAM9` playable/object world bounds maximum `[x, y]`.
+    pub object_bounds_max: Option<[f32; 2]>,
+    /// `ONAM` scale factor projecting child world-map coordinates into parent worldspace (default `1.0`).
+    pub parent_map_scale: f32,
+    /// `ONAM` `[offset_x, offset_y]` world-unit translation into parent worldspace.
+    pub parent_map_offset: [f32; 2],
     pub persistent_grup: Option<ByteSpan>,
     pub cells: Vec<CellMeta>,
     pub grid_index: HashMap<(i32, i32), usize>,
+}
+
+impl Default for WorldMeta {
+    fn default() -> Self {
+        Self {
+            form_id: 0,
+            edid: String::new(),
+            full_name: String::new(),
+            music_type_id: None,
+            parent_world_id: None,
+            parent_use_flags: 0,
+            climate_id: None,
+            image_space_id: None,
+            water_id: None,
+            flags: 0,
+            object_bounds_min: None,
+            object_bounds_max: None,
+            parent_map_scale: 1.0,
+            parent_map_offset: [0.0, 0.0],
+            persistent_grup: None,
+            cells: Vec::new(),
+            grid_index: HashMap::new(),
+        }
+    }
+}
+
+impl WorldMeta {
+    #[inline]
+    pub fn is_small_world(&self) -> bool {
+        (self.flags & WORLD_DATA_SMALL_WORLD) != 0
+    }
+
+    #[inline]
+    pub fn can_fast_travel(&self) -> bool {
+        (self.flags & WORLD_DATA_CANT_FAST_TRAVEL) == 0
+    }
+
+    #[inline]
+    pub fn use_parent_flag(&self, flag: u16) -> bool {
+        self.parent_world_id.is_some() && (self.parent_use_flags & flag) != 0
+    }
+
+    /// Project a 2D `[x, y]` position in this child worldspace into its `WNAM` parent worldspace
+    /// using the `ONAM` map scale & offset (`parent = offset + child * scale`).
+    #[inline]
+    pub fn project_to_parent_xy(&self, xy: [f32; 2]) -> [f32; 2] {
+        let scale = if self.parent_map_scale.is_finite() && self.parent_map_scale.abs() > 1e-4 {
+            self.parent_map_scale
+        } else {
+            1.0
+        };
+        [
+            self.parent_map_offset[0] + xy[0] * scale,
+            self.parent_map_offset[1] + xy[1] * scale,
+        ]
+    }
+
+    /// Count gridded exterior cells containing at least one reference (or unknown ref count on legacy v13–v16 `obidx`).
+    pub fn populated_cell_count(&self) -> usize {
+        self.cells
+            .iter()
+            .filter(|c| c.grid.is_some() && c.is_populated_or_unknown())
+            .count()
+    }
+
+    /// Generic check identifying playable non-test, non-staging, populated worldspaces across
+    /// Bethesda Gamebryo ESMs (FNV, FO3, Oblivion) without hardcoding specific worldspace names.
+    pub fn is_playable_worldspace(&self) -> bool {
+        let edid = self.edid.trim();
+        if edid.is_empty() {
+            return false;
+        }
+        let low = edid.to_ascii_lowercase();
+        if low.starts_with("test")
+            || low.starts_with("fx")
+            || low.starts_with("ffencounter")
+            || low.ends_with("mini")
+        {
+            return false;
+        }
+        if !self
+            .cells
+            .iter()
+            .any(|c| c.grid.is_some() && c.is_populated_or_unknown())
+        {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3472,6 +3598,12 @@ impl EsmIndex {
             .filter(move |m| m.world_edid.eq_ignore_ascii_case(world_edid))
     }
 
+    /// Return all parsed `MapMarkerRecord`s across every worldspace in this ESM.
+    #[inline]
+    pub fn all_map_markers(&self) -> &[MapMarkerRecord] {
+        &self.map_markers
+    }
+
     /// Look up a `MapMarkerRecord` by its reference FormID.
     pub fn find_map_marker_by_id(&self, form_id: u32) -> Option<&MapMarkerRecord> {
         self.map_markers.iter().find(|m| m.form_id == form_id)
@@ -3525,12 +3657,11 @@ impl EsmIndex {
         None
     }
 
-    /// Look up a worldspace's `ZNAM` Music Type FormID by world EDID (case-insensitive).
+    /// Look up a worldspace's resolved `ZNAM` Music Type FormID by world EDID (case-insensitive),
+    /// inheriting from `WNAM` parent worldspaces when unset.
     pub fn world_music_type_id(&self, world_edid: &str) -> Option<u32> {
-        self.worlds
-            .iter()
-            .find(|w| w.edid.eq_ignore_ascii_case(world_edid))
-            .and_then(|w| w.music_type_id)
+        let world = self.find_world(world_edid)?;
+        self.resolve_world_music(world)
     }
 
     pub fn find_idle_by_edid(&self, edid: &str) -> Option<&IdleRecord> {
@@ -4012,6 +4143,229 @@ impl EsmIndex {
         self.worlds
             .iter()
             .find(|w| w.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_world_by_id(&self, form_id: u32) -> Option<&WorldMeta> {
+        if form_id == 0 {
+            return None;
+        }
+        self.worlds.iter().find(|w| w.form_id == form_id)
+    }
+
+    /// Return the direct `WNAM` parent worldspace of `world`, if any (guarding against self-parenting).
+    pub fn parent_world(&self, world: &WorldMeta) -> Option<&WorldMeta> {
+        let pid = world.parent_world_id?;
+        if pid == 0 || pid == world.form_id {
+            return None;
+        }
+        self.find_world_by_id(pid)
+    }
+
+    /// Generically resolve the primary/default worldspace in this ESM: the largest populated
+    /// playable root worldspace (e.g. `WastelandNV` in FNV, `Tamriel` in Oblivion, `Wasteland` in FO3),
+    /// with zero hardcoded worldspace names.
+    pub fn default_world(&self) -> Option<&WorldMeta> {
+        let rank = |w: &WorldMeta| -> (bool, bool, usize, usize, std::cmp::Reverse<u32>) {
+            (
+                w.is_playable_worldspace(),
+                w.parent_world_id.is_none(),
+                w.populated_cell_count(),
+                w.cells.len(),
+                std::cmp::Reverse(w.form_id),
+            )
+        };
+        self.worlds.iter().max_by_key(|w| rank(w))
+    }
+
+    /// Return the canonical EDID of [`Self::default_world`], or `""` when the ESM has no worldspaces.
+    #[inline]
+    pub fn default_world_edid(&self) -> &str {
+        self.default_world().map(|w| w.edid.as_str()).unwrap_or("")
+    }
+
+    /// Return all playable non-test worldspaces sorted deterministically (primary root world first,
+    /// then descending populated cell count, then FormID).
+    pub fn playable_worlds(&self) -> Vec<&WorldMeta> {
+        let mut out: Vec<&WorldMeta> = self
+            .worlds
+            .iter()
+            .filter(|w| w.is_playable_worldspace())
+            .collect();
+        out.sort_by(|a, b| {
+            let ka = (
+                b.parent_world_id.is_none(),
+                b.populated_cell_count(),
+                b.cells.len(),
+                a.form_id,
+            );
+            let kb = (
+                a.parent_world_id.is_none(),
+                a.populated_cell_count(),
+                a.cells.len(),
+                b.form_id,
+            );
+            ka.cmp(&kb)
+        });
+        out
+    }
+
+    /// Resolve the owning `WorldMeta` for any exterior `CELL` FormID or `WRLD` FormID.
+    pub fn world_for_cell_id(&self, cell_or_world_id: u32) -> Option<&WorldMeta> {
+        if cell_or_world_id == 0 {
+            return None;
+        }
+        self.worlds.iter().find(|w| {
+            w.form_id == cell_or_world_id
+                || w.cells.iter().any(|c| c.form_id == cell_or_world_id)
+        })
+    }
+
+    /// Resolve effective `CLMT` climate FormID for `world`, following `WNAM` when `PNAM & USE_CLIMATE`
+    /// is set or when `climate_id` is absent.
+    pub fn resolve_world_climate(&self, world: &WorldMeta) -> Option<u32> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if !cur.use_parent_flag(WORLD_PNAM_USE_CLIMATE) {
+                if let Some(cid) = cur.climate_id {
+                    return Some(cid);
+                }
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return cur.climate_id,
+            }
+        }
+        cur.climate_id
+    }
+
+    /// Resolve effective `MUSC` music type FormID for `world`, falling back up `WNAM` when unset.
+    pub fn resolve_world_music(&self, world: &WorldMeta) -> Option<u32> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if let Some(mid) = cur.music_type_id {
+                return Some(mid);
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return None,
+            }
+        }
+        cur.music_type_id
+    }
+
+    /// Resolve effective `IMGS` image space FormID for `world`, following `WNAM` when
+    /// `PNAM & USE_IMAGE_SPACE` is set or when `image_space_id` is absent.
+    pub fn resolve_world_image_space(&self, world: &WorldMeta) -> Option<u32> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if !cur.use_parent_flag(WORLD_PNAM_USE_IMAGE_SPACE) {
+                if let Some(iid) = cur.image_space_id {
+                    return Some(iid);
+                }
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return cur.image_space_id,
+            }
+        }
+        cur.image_space_id
+    }
+
+    /// Resolve effective `WATR` water FormID for `world`, following `WNAM` when
+    /// `PNAM & USE_WATER` is set or when `water_id` is absent.
+    pub fn resolve_world_water(&self, world: &WorldMeta) -> Option<u32> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if !cur.use_parent_flag(WORLD_PNAM_USE_WATER) {
+                if let Some(wid) = cur.water_id {
+                    return Some(wid);
+                }
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return cur.water_id,
+            }
+        }
+        cur.water_id
+    }
+
+    /// Resolve the designated LOD source worldspace for `world` by walking `WNAM` while
+    /// `PNAM & WORLD_PNAM_USE_LOD` (`0x02`) is set.
+    pub fn resolve_world_lod_source<'a>(&'a self, world: &'a WorldMeta) -> &'a WorldMeta {
+        let mut cur = world;
+        for _ in 0..8 {
+            if cur.use_parent_flag(WORLD_PNAM_USE_LOD) {
+                if let Some(p) = self.parent_world(cur) {
+                    cur = p;
+                    continue;
+                }
+            }
+            break;
+        }
+        cur
+    }
+
+    /// Resolve the nearest worldspace along the `WNAM` chain (starting from
+    /// [`Self::resolve_world_lod_source`]) for which `has_lod` reports LOD data is present.
+    pub fn resolve_world_lod_source_with<'a, F>(
+        &'a self,
+        world: &'a WorldMeta,
+        mut has_lod: F,
+    ) -> Option<&'a WorldMeta>
+    where
+        F: FnMut(&WorldMeta) -> bool,
+    {
+        let mut cur = self.resolve_world_lod_source(world);
+        for _ in 0..8 {
+            if has_lod(cur) {
+                return Some(cur);
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// Walk `WNAM` parents while `PNAM & WORLD_PNAM_USE_MAP` (`0x04`) is set, applying each link's
+    /// `ONAM` projection to `xy`, returning `(target_map_world, projected_xy)`.
+    pub fn project_world_pos_to_map_parent<'a>(
+        &'a self,
+        world: &'a WorldMeta,
+        mut xy: [f32; 2],
+    ) -> (&'a WorldMeta, [f32; 2]) {
+        let mut cur = world;
+        for _ in 0..8 {
+            if cur.use_parent_flag(WORLD_PNAM_USE_MAP) {
+                if let Some(p) = self.parent_world(cur) {
+                    xy = cur.project_to_parent_xy(xy);
+                    cur = p;
+                    continue;
+                }
+            }
+            break;
+        }
+        (cur, xy)
+    }
+
+    /// Project `xy` from `world` up the `WNAM` chain until reaching `target_world_id` (inclusive).
+    pub fn project_world_pos_to_ancestor(
+        &self,
+        world: &WorldMeta,
+        target_world_id: u32,
+        mut xy: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if cur.form_id == target_world_id {
+                return Some(xy);
+            }
+            let p = self.parent_world(cur)?;
+            xy = cur.project_to_parent_xy(xy);
+            cur = p;
+        }
+        None
     }
 
     pub fn find_interior_cell(&self, edid: &str) -> Option<&CellMeta> {
@@ -7844,6 +8198,16 @@ fn index_wrld_group(
                 let mut edid = String::new();
                 let mut full_name = String::new();
                 let mut music_type_id = None;
+                let mut parent_world_id = None;
+                let mut parent_use_flags = 0u16;
+                let mut climate_id = None;
+                let mut image_space_id = None;
+                let mut water_id = None;
+                let mut wrld_flags = 0u8;
+                let mut object_bounds_min = None;
+                let mut object_bounds_max = None;
+                let mut parent_map_scale = 1.0f32;
+                let mut parent_map_offset = [0.0f32; 2];
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
                         b"EDID" => edid = read_cstr(sub_data),
@@ -7854,6 +8218,46 @@ fn index_wrld_group(
                                 music_type_id = Some(id);
                             }
                         }
+                        b"WNAM" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                parent_world_id = Some(id);
+                            }
+                        }
+                        b"PNAM" if sub_data.len() >= 2 => {
+                            parent_use_flags = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+                        }
+                        b"CNAM" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                climate_id = Some(id);
+                            }
+                        }
+                        b"INAM" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                image_space_id = Some(id);
+                            }
+                        }
+                        b"NAM2" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                water_id = Some(id);
+                            }
+                        }
+                        b"DATA" if !sub_data.is_empty() => {
+                            wrld_flags = sub_data[0];
+                        }
+                        b"NAM0" if sub_data.len() >= 8 => {
+                            object_bounds_min = Some([f32_le(&sub_data[0..4]), f32_le(&sub_data[4..8])]);
+                        }
+                        b"NAM9" if sub_data.len() >= 8 => {
+                            object_bounds_max = Some([f32_le(&sub_data[0..4]), f32_le(&sub_data[4..8])]);
+                        }
+                        b"ONAM" if sub_data.len() >= 12 => {
+                            parent_map_scale = f32_le(&sub_data[0..4]);
+                            parent_map_offset = [f32_le(&sub_data[4..8]), f32_le(&sub_data[8..12])];
+                        }
                         _ => {}
                     }
                 }
@@ -7862,6 +8266,16 @@ fn index_wrld_group(
                     edid,
                     full_name,
                     music_type_id,
+                    parent_world_id,
+                    parent_use_flags,
+                    climate_id,
+                    image_space_id,
+                    water_id,
+                    flags: wrld_flags,
+                    object_bounds_min,
+                    object_bounds_max,
+                    parent_map_scale,
+                    parent_map_offset,
                     persistent_grup: None,
                     cells: Vec::new(),
                     grid_index: HashMap::new(),
@@ -15508,6 +15922,144 @@ mod tests {
             assert_eq!(tops.max_winnings, 10_000);
             let ringo = idx.find_caravan_deck_by_edid("CaravanDeckRingo").expect("Ringo deck");
             assert_eq!(ringo.card_ids.len(), 30);
+        }
+    }
+
+    #[test]
+    fn wrld_metadata_subrecords_inheritance_and_onam_projection() {
+        let mut parent_body = Vec::new();
+        parent_body.extend_from_slice(&sub(b"EDID", b"Tamriel\0"));
+        parent_body.extend_from_slice(&sub(b"FULL", b"Tamriel\0"));
+        parent_body.extend_from_slice(&sub(b"CNAM", &0x0008_0001u32.to_le_bytes()));
+        parent_body.extend_from_slice(&sub(b"INAM", &0x0008_0002u32.to_le_bytes()));
+        parent_body.extend_from_slice(&sub(b"NAM2", &0x0008_0003u32.to_le_bytes()));
+        parent_body.extend_from_slice(&sub(b"ZNAM", &0x0008_0004u32.to_le_bytes()));
+        parent_body.extend_from_slice(&sub(b"DATA", &[WORLD_DATA_NEEDS_WATER_ADJUSTMENT]));
+        let mut nam0 = Vec::new();
+        nam0.extend_from_slice(&(-100_000.0f32).to_le_bytes());
+        nam0.extend_from_slice(&(-80_000.0f32).to_le_bytes());
+        parent_body.extend_from_slice(&sub(b"NAM0", &nam0));
+        let mut nam9 = Vec::new();
+        nam9.extend_from_slice(&100_000.0f32.to_le_bytes());
+        nam9.extend_from_slice(&120_000.0f32.to_le_bytes());
+        parent_body.extend_from_slice(&sub(b"NAM9", &nam9));
+
+        let make_ext_cell = |fid: u32, gx: i32, gy: i32, has_refr: bool| -> Vec<u8> {
+            let mut cb = Vec::new();
+            let mut xclc = Vec::new();
+            xclc.extend_from_slice(&gx.to_le_bytes());
+            xclc.extend_from_slice(&gy.to_le_bytes());
+            xclc.extend_from_slice(&0u32.to_le_bytes());
+            cb.extend_from_slice(&sub(b"XCLC", &xclc));
+            let mut out = rec(b"CELL", 0, fid, &cb);
+            if has_refr {
+                let r = rec(b"REFR", 0, fid + 0x1000, &sub(b"NAME", &0x0001u32.to_le_bytes()));
+                out.extend_from_slice(&grup(&fid.to_le_bytes(), 6, &grup(&fid.to_le_bytes(), 9, &r)));
+            }
+            out
+        };
+        let parent_children = grup(
+            &0x0001_0000u32.to_le_bytes(),
+            1,
+            &grup(
+                &[0, 0, 0, 0],
+                4,
+                &[make_ext_cell(0x0001_0100, 0, 0, true), make_ext_cell(0x0001_0101, 1, 0, true)].concat(),
+            ),
+        );
+
+        let mut child_body = Vec::new();
+        child_body.extend_from_slice(&sub(b"EDID", b"ImperialCity\0"));
+        child_body.extend_from_slice(&sub(b"FULL", b"Imperial City\0"));
+        child_body.extend_from_slice(&sub(b"WNAM", &0x0001_0000u32.to_le_bytes()));
+        let pnam = WORLD_PNAM_USE_LOD | WORLD_PNAM_USE_MAP | WORLD_PNAM_USE_CLIMATE | WORLD_PNAM_USE_IMAGE_SPACE;
+        child_body.extend_from_slice(&sub(b"PNAM", &pnam.to_le_bytes()));
+        child_body.extend_from_slice(&sub(b"CNAM", &0x0009_9999u32.to_le_bytes())); // overridden by PNAM
+        child_body.extend_from_slice(&sub(b"DATA", &[WORLD_DATA_SMALL_WORLD | WORLD_DATA_CANT_FAST_TRAVEL]));
+        let mut onam = Vec::new();
+        onam.extend_from_slice(&0.5f32.to_le_bytes());
+        onam.extend_from_slice(&(-16_000.0f32).to_le_bytes());
+        onam.extend_from_slice(&103_000.0f32.to_le_bytes());
+        child_body.extend_from_slice(&sub(b"ONAM", &onam));
+        let child_children = grup(
+            &0x0002_0000u32.to_le_bytes(),
+            1,
+            &grup(&[0, 0, 0, 0], 4, &make_ext_cell(0x0002_0100, 0, 0, true)),
+        );
+
+        let test_body = [sub(b"EDID", b"TestMap99\0"), sub(b"FULL", b"Test\0")].concat();
+        let test_children = grup(
+            &0x0003_0000u32.to_le_bytes(),
+            1,
+            &grup(&[0, 0, 0, 0], 4, &make_ext_cell(0x0003_0100, 0, 0, true)),
+        );
+        let empty_body = [sub(b"EDID", b"EmptyWorld\0"), sub(b"FULL", b"Empty\0")].concat();
+        let empty_children = grup(
+            &0x0004_0000u32.to_le_bytes(),
+            1,
+            &grup(&[0, 0, 0, 0], 4, &make_ext_cell(0x0004_0100, 0, 0, false)),
+        );
+
+        let mut esm = rec(b"TES4", 0, 0, &[]);
+        let wrld_contents = [
+            rec(b"WRLD", 0, 0x0001_0000, &parent_body),
+            parent_children,
+            rec(b"WRLD", 0, 0x0002_0000, &child_body),
+            child_children,
+            rec(b"WRLD", 0, 0x0003_0000, &test_body),
+            test_children,
+            rec(b"WRLD", 0, 0x0004_0000, &empty_body),
+            empty_children,
+        ]
+        .concat();
+        esm.extend_from_slice(&grup(b"WRLD", 0, &wrld_contents));
+
+        let path = std::env::temp_dir().join(format!("openbryo_wrld_meta_{}.esm", std::process::id()));
+        std::fs::write(&path, &esm).unwrap();
+        let idx = EsmIndex::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(idx.default_world().unwrap().edid, "Tamriel");
+        let playable: Vec<&str> = idx.playable_worlds().iter().map(|w| w.edid.as_str()).collect();
+        assert_eq!(playable, vec!["Tamriel", "ImperialCity"]);
+
+        let parent = idx.find_world("Tamriel").unwrap();
+        let child = idx.find_world("ImperialCity").unwrap();
+        assert_eq!(parent.object_bounds_min, Some([-100_000.0, -80_000.0]));
+        assert_eq!(parent.object_bounds_max, Some([100_000.0, 120_000.0]));
+        assert!(parent.can_fast_travel());
+        assert!(!child.can_fast_travel());
+        assert_eq!(child.parent_world_id, Some(parent.form_id));
+        assert_eq!(idx.resolve_world_climate(child), Some(0x0008_0001));
+        assert_eq!(idx.resolve_world_image_space(child), Some(0x0008_0002));
+        assert_eq!(idx.resolve_world_water(child), Some(0x0008_0003));
+        assert_eq!(idx.resolve_world_music(child), Some(0x0008_0004));
+        assert_eq!(idx.resolve_world_lod_source(child).form_id, parent.form_id);
+        assert_eq!(idx.world_for_cell_id(0x0002_0100).unwrap().form_id, child.form_id);
+        let (map_w, pxy) = idx.project_world_pos_to_map_parent(child, [400.0, -200.0]);
+        assert_eq!(map_w.form_id, parent.form_id);
+        assert!((pxy[0] - (-15_800.0)).abs() < 0.01);
+        assert!((pxy[1] - 102_900.0).abs() < 0.01);
+
+        let fnv_esm = std::path::Path::new(
+            "/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm",
+        );
+        if fnv_esm.is_file() {
+            let fnv = EsmIndex::open(fnv_esm).unwrap();
+            assert_eq!(fnv.worlds.len(), 14);
+            assert_eq!(fnv.default_world().unwrap().edid, "WastelandNV");
+            assert_eq!(fnv.playable_worlds().len(), 10);
+            let strip = fnv.find_world("TheStripWorldNew").unwrap();
+            assert_eq!(strip.parent_world_id, Some(0x000D_A726));
+            assert_eq!(strip.parent_use_flags, 0x0004);
+            assert!((strip.parent_map_scale - 1.0).abs() < 0.001);
+            assert!((strip.parent_map_offset[0] - (-20_500.0)).abs() < 0.5);
+            assert!(!fnv.find_world("GamorrahWorld").unwrap().can_fast_travel());
+            assert!(!fnv.find_world("TheFortWorld").unwrap().can_fast_travel());
+            assert!(!fnv.find_world("Lucky38World").unwrap().can_fast_travel());
+            assert!(fnv.find_world("BoulderCityWorld").unwrap().can_fast_travel());
+            assert!(!fnv.find_world("TestMap01").unwrap().is_playable_worldspace());
+            assert!(!fnv.find_world("WastelandNVmini").unwrap().is_playable_worldspace());
         }
     }
 }

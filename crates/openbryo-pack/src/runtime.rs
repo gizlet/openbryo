@@ -113,6 +113,21 @@ impl PackedDataset {
         &self.manifest
     }
 
+    /// Return all exterior worldspace EDIDs present in this packed dataset.
+    pub fn packed_worlds(&self) -> Vec<String> {
+        if !self.manifest.worlds.is_empty() {
+            return self.manifest.worlds.clone();
+        }
+        let mut out = Vec::new();
+        for c in &self.manifest.cells {
+            if !c.is_interior && !c.world_edid.is_empty() && !out.iter().any(|w: &String| w.eq_ignore_ascii_case(&c.world_edid)) {
+                out.push(c.world_edid.clone());
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     pub fn pack_dir(&self) -> &Path {
         &self.pack_dir
     }
@@ -183,13 +198,29 @@ impl PackedDataset {
                 } else {
                     name.as_str()
                 };
-                self.manifest.cells.iter().find(|c| {
+                let matches_name = |c: &&PackedCellEntry| {
                     c.edid.eq_ignore_ascii_case(name)
                         || c.edid.eq_ignore_ascii_case(alias)
                         || c.key.eq_ignore_ascii_case(name)
                         || c.key.eq_ignore_ascii_case(alias)
                         || c.display_name.eq_ignore_ascii_case(name)
-                })
+                };
+                self.manifest
+                    .cells
+                    .iter()
+                    .find(|c| c.is_interior && matches_name(c))
+                    .or_else(|| {
+                        if !world_edid.is_empty() {
+                            self.manifest.cells.iter().find(|c| {
+                                !c.is_interior
+                                    && c.world_edid.eq_ignore_ascii_case(world_edid)
+                                    && matches_name(c)
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| self.manifest.cells.iter().find(matches_name))
             }
             CellTarget::Grid(gx, gy) => self.find_exterior_cell(world_edid, *gx, *gy),
         }

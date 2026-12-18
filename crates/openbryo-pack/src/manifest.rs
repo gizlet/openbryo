@@ -56,6 +56,8 @@ pub struct PackManifest {
     pub music_count: usize,
     pub raw_input_bytes: u64,
     pub packed_output_bytes: u64,
+    /// Distinct exterior worldspace EDIDs packed in this dataset (Pack v18+; derived from `cells` on v13–v17).
+    pub worlds: Vec<String>,
     pub cells: Vec<PackedCellEntry>,
 }
 
@@ -66,7 +68,7 @@ impl PackManifest {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"version\": {},\n  \"source_plugin\": {},\n  \"mode\": {},\n  \"max_tex\": {},\n  \"tex_format\": {},\n  \"lod_ratio\": {:.3},\n  \"radius\": {},\n  \"index_bytes\": {},\n  \"textures_bytes\": {},\n  \"meshes_bytes\": {},\n  \"statics_bytes\": {},\n  \"anims_bytes\": {},\n  \"voices_bytes\": {},\n  \"lips_bytes\": {},\n  \"lod_bytes\": {},\n  \"intro_video_bytes\": {},\n  \"texture_count\": {},\n  \"mesh_count\": {},\n  \"static_mesh_count\": {},\n  \"static_instance_count\": {},\n  \"anim_count\": {},\n  \"voice_count\": {},\n  \"lip_count\": {},\n  \"lod_tile_count\": {},\n  \"radio_count\": {},\n  \"loading_screen_count\": {},\n  \"frontend_music_count\": {},\n  \"music_count\": {},\n  \"raw_input_bytes\": {},\n  \"packed_output_bytes\": {},\n  \"cells\": [",
+                "  \"version\": {},\n  \"source_plugin\": {},\n  \"mode\": {},\n  \"max_tex\": {},\n  \"tex_format\": {},\n  \"lod_ratio\": {:.3},\n  \"radius\": {},\n  \"index_bytes\": {},\n  \"textures_bytes\": {},\n  \"meshes_bytes\": {},\n  \"statics_bytes\": {},\n  \"anims_bytes\": {},\n  \"voices_bytes\": {},\n  \"lips_bytes\": {},\n  \"lod_bytes\": {},\n  \"intro_video_bytes\": {},\n  \"texture_count\": {},\n  \"mesh_count\": {},\n  \"static_mesh_count\": {},\n  \"static_instance_count\": {},\n  \"anim_count\": {},\n  \"voice_count\": {},\n  \"lip_count\": {},\n  \"lod_tile_count\": {},\n  \"radio_count\": {},\n  \"loading_screen_count\": {},\n  \"frontend_music_count\": {},\n  \"music_count\": {},\n  \"raw_input_bytes\": {},\n  \"packed_output_bytes\": {},\n  \"worlds\": [",
                 self.version,
                 json_str(&self.source_plugin),
                 json_str(&self.mode),
@@ -99,6 +101,13 @@ impl PackManifest {
                 self.packed_output_bytes,
             ),
         );
+        for (i, w) in self.worlds.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&json_str(w));
+        }
+        out.push_str("],\n  \"cells\": [");
         for (i, c) in self.cells.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -213,6 +222,27 @@ impl PackManifest {
             }
         }
 
+        let mut worlds: Vec<String> = Vec::new();
+        if let Some(JsonVal::Array(arr)) = map.get("worlds") {
+            for item in arr {
+                if let JsonVal::Str(s) = item {
+                    let t = s.trim();
+                    if !t.is_empty() && !worlds.iter().any(|w| w.eq_ignore_ascii_case(t)) {
+                        worlds.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if worlds.is_empty() {
+            for c in &cells {
+                let w = c.world_edid.trim();
+                if !c.is_interior && !w.is_empty() && !worlds.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+                    worlds.push(w.to_string());
+                }
+            }
+            worlds.sort_unstable();
+        }
+
         Ok(Self {
             version,
             source_plugin: get_str("source_plugin", "FalloutNV.esm"),
@@ -244,6 +274,7 @@ impl PackManifest {
             music_count: get_u64("music_count", 0) as usize,
             raw_input_bytes: get_u64("raw_input_bytes", 0),
             packed_output_bytes: get_u64("packed_output_bytes", 0),
+            worlds,
             cells,
         })
     }

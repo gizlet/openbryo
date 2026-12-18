@@ -2881,7 +2881,7 @@ mod tests {
             Vec3::new(-500.0, 500.0, 0.0),
         );
         let raider = ActorInstance {
-            form_id: 0x00F1_E002,
+            form_id: 0x7F00_0002,
             base_id: 0x0015_F312,
             race_id: None,
             name: "Powder Ganger".into(),

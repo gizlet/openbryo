@@ -27,6 +27,19 @@ const FORBIDDEN_GLUE_IDENTIFIERS: &[&str] = &[
     "begin_evil_raid",
     "sync_scripted_actors",
     "saloon_cobb_exit_walk",
+    "populate_goodsprings_",
+    "0x00F1_A001",
+    "0x00F1_A002",
+    "0x00F1_A011",
+    "0x00F1_A012",
+    "0x00F1_B001",
+    "0x00F1_B002",
+    "0x00F1_B003",
+    "0x00F1_C001",
+    "0x00F1_C002",
+    "0x00F1_C003",
+    "0x00F1_D001",
+    "0x00F1_E001",
 ];
 
 const RUNTIME_FILES_TO_AUDIT: &[&str] = &[
@@ -34,6 +47,11 @@ const RUNTIME_FILES_TO_AUDIT: &[&str] = &[
     "crates/openbryo-world/src/radiant.rs",
     "crates/openbryo-world/src/director.rs",
     "crates/openbryo-world/src/script.rs",
+    "crates/openbryo-world/src/scene.rs",
+    "crates/openbryo-world/src/streaming.rs",
+    "crates/openbryo-world/src/portal.rs",
+    "crates/openbryo-world/src/worldmap.rs",
+    "crates/openbryo-world/src/companion.rs",
     "crates/openbryo-app/src/main.rs",
 ];
 

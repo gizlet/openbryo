@@ -350,7 +350,13 @@ impl CompanionManager {
             home_cell_id,
             home_cell_name: home_cell_name.to_string(),
             home_world_edid: if home_world_edid.is_empty() {
-                "WastelandNV".to_string()
+                if home_cell_id != 0
+                    && esm.interior_cells.iter().any(|c| c.form_id == home_cell_id)
+                {
+                    String::new()
+                } else {
+                    esm.default_world_edid().to_string()
+                }
             } else {
                 home_world_edid.to_string()
             },
@@ -387,8 +393,8 @@ impl CompanionManager {
                 &format!("Companion_{ref_id:08x}"),
                 &format!("Companion 0x{ref_id:08x}"),
                 0,
-                "Goodsprings",
-                "WastelandNV",
+                "",
+                esm.default_world_edid(),
                 [0.0; 3],
                 140.0,
             );
