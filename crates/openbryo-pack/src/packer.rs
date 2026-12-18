@@ -1,6 +1,6 @@
 //! End-to-end offline handheld asset baking pipeline (`openbryo pack`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -11,24 +11,29 @@ use openbryo_formats::esm::{discover_plugins_txt, EsmIndex};
 use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::lip::parse_fnv_lip;
 use openbryo_formats::lod::{load_lod_tile_from_vfs, LodTileKind, WorldLodCatalog};
-use openbryo_formats::math::Aabb;
-use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
+use openbryo_formats::math::{Aabb, Vec3};
+use openbryo_formats::nif::{parse_nif, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
-use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
+use openbryo_world::scene::{
+    build_local_nif_batches, load_scene_for_packing, CellTarget, NifCache, Scene, SceneBuildOutput,
+};
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
 use crate::etc2::{encode_etc2_mipchain, EncodedEtc2Texture, Etc2Format};
 use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::write_anim_pack;
-use crate::obcell::write_scene_file;
+use crate::obcell::write_scene_file_with_statics;
 use crate::obidx::write_esm_index_file;
 use crate::oblod::{write_lod_pack, LodPackWorldInput};
 use crate::obmsh::{write_mesh_pack, PackedMesh};
+use crate::obstm::{StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef};
 use crate::obtex::write_texture_pack;
 use crate::obvid::try_transcode_intro_video;
 use crate::obvox::{make_voice_pack_key, write_lip_pack, write_voice_pack, VoiceFormat};
-use crate::optimize::{optimize_scene, OptimizeConfig};
+use crate::optimize::{
+    compute_rebatch_bucket, optimize_local_static_batch, optimize_scene, OptimizeConfig, RebatchKey,
+};
 use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
 
 pub const DEFAULT_PACK_CELLS: &[&str] = &[
@@ -97,6 +102,18 @@ impl PackPreset {
     }
 }
 
+/// Filtering options controlling exterior 1×1 tile selection in [`enumerate_preset_plan_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackPlanOptions {
+    /// When `Some(true)`, keep only exterior cells containing at least one `REFR`/`ACHR`/`ACRE`
+    /// (skipping empty outer-border terrain already rendered by `world_lod.oblod`).
+    /// When `Some(false)`, include all exterior cells in the worldspace/preset.
+    /// When `None`, defaults to `true` for `PackPreset::MojaveAll` and `false` otherwise.
+    pub populated_only: Option<bool>,
+    /// Optional inclusive exterior cell grid bounds `(min_x, max_x, min_y, max_y)`.
+    pub bounds: Option<(i32, i32, i32, i32)>,
+}
+
 /// Deterministic cell & 1×1 exterior tile plan computed from an `EsmIndex` and `PackPreset`.
 #[derive(Clone, Debug, Default)]
 pub struct PackPlan {
@@ -108,6 +125,18 @@ pub struct PackPlan {
     pub exterior_tiles: Vec<(i32, i32)>,
     /// Resolved Mojave town hub coordinates along the route `(grid, marker_label)`.
     pub hub_grids: Vec<((i32, i32), String)>,
+    /// Total candidate exterior tiles before `bounds` / `populated_only` filtering.
+    pub total_exterior_candidates: usize,
+    /// Candidate exterior tiles that are populated (or have unknown ref count on legacy v13–v16 `obidx`).
+    pub populated_exterior_count: usize,
+    /// Candidate exterior tiles skipped because they contained zero `REFR`/`ACHR`/`ACRE` records.
+    pub skipped_empty_exterior: usize,
+    /// Candidate exterior tiles skipped because they fell outside `--bounds`.
+    pub skipped_out_of_bounds: usize,
+    /// Effective `populated_only` filter setting applied to this plan.
+    pub populated_only: bool,
+    /// Effective `--bounds` filter applied to this plan, if any.
+    pub bounds: Option<(i32, i32, i32, i32)>,
 }
 
 /// Bresenham integer grid line connecting two exterior cell coordinates `(x0, y0) -> (x1, y1)`.
@@ -139,14 +168,39 @@ pub fn bresenham_grid_line(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
 }
 
 /// Compute the deterministic `PackPlan` (interiors + 1×1 exterior tiles) for a `PackPreset`
-/// directly from real ESM `MapMarkerRecord` positions and `WorldMeta::grid_index`.
+/// directly from real ESM `MapMarkerRecord` positions and `WorldMeta::grid_index` (including
+/// empty exterior cells for legacy compatibility; use [`enumerate_preset_plan_with_options`] for
+/// populated-only and `--bounds` filtering).
 pub fn enumerate_preset_plan(
     esm: &EsmIndex,
     world_edid: &str,
     preset: PackPreset,
     per_tile: bool,
 ) -> PackPlan {
-    match preset {
+    enumerate_preset_plan_with_options(
+        esm,
+        world_edid,
+        preset,
+        per_tile,
+        PackPlanOptions {
+            populated_only: Some(false),
+            bounds: None,
+        },
+    )
+}
+
+/// Compute the deterministic `PackPlan` with optional populated-only and `--bounds` exterior filtering.
+///
+/// With `PackPlanOptions::default()`, `PackPreset::MojaveAll` defaults to `populated_only = true`
+/// while curated presets (`Goodsprings`, `MojaveRoute`) default to `populated_only = false`.
+pub fn enumerate_preset_plan_with_options(
+    esm: &EsmIndex,
+    world_edid: &str,
+    preset: PackPreset,
+    per_tile: bool,
+    opts: PackPlanOptions,
+) -> PackPlan {
+    let mut plan = match preset {
         PackPreset::Goodsprings => {
             let mut interiors = Vec::new();
             let mut legacy_ext = Vec::new();
@@ -175,7 +229,7 @@ pub fn enumerate_preset_plan(
                 interior_cells: interiors,
                 legacy_exterior_specs: legacy_ext,
                 exterior_tiles: ext_tiles,
-                hub_grids: Vec::new(),
+                ..Default::default()
             }
         }
         PackPreset::MojaveRoute => {
@@ -257,9 +311,9 @@ pub fn enumerate_preset_plan(
             PackPlan {
                 preset: preset.as_str().to_string(),
                 interior_cells: interiors,
-                legacy_exterior_specs: Vec::new(),
                 exterior_tiles,
                 hub_grids,
+                ..Default::default()
             }
         }
         PackPreset::MojaveAll => {
@@ -294,12 +348,48 @@ pub fn enumerate_preset_plan(
             PackPlan {
                 preset: preset.as_str().to_string(),
                 interior_cells: interiors,
-                legacy_exterior_specs: Vec::new(),
                 exterior_tiles,
                 hub_grids,
+                ..Default::default()
             }
         }
+    };
+
+    let populated_only = opts.populated_only.unwrap_or(preset == PackPreset::MojaveAll);
+    let world = esm.find_world(world_edid);
+    plan.total_exterior_candidates = plan.exterior_tiles.len();
+    plan.populated_only = populated_only;
+    plan.bounds = opts.bounds;
+
+    let mut populated_total = 0usize;
+    let mut skipped_bounds = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut kept = Vec::with_capacity(plan.exterior_tiles.len());
+
+    for g in plan.exterior_tiles.drain(..) {
+        let is_pop = world
+            .and_then(|w| w.grid_index.get(&g).map(|&i| w.cells[i].is_populated_or_unknown()))
+            .unwrap_or(true);
+        if is_pop {
+            populated_total += 1;
+        }
+        if let Some((min_x, max_x, min_y, max_y)) = opts.bounds {
+            if g.0 < min_x || g.0 > max_x || g.1 < min_y || g.1 > max_y {
+                skipped_bounds += 1;
+                continue;
+            }
+        }
+        if populated_only && !is_pop {
+            skipped_empty += 1;
+            continue;
+        }
+        kept.push(g);
     }
+    plan.exterior_tiles = kept;
+    plan.populated_exterior_count = populated_total;
+    plan.skipped_out_of_bounds = skipped_bounds;
+    plan.skipped_empty_exterior = skipped_empty;
+    plan
 }
 
 /// Original Fallout: New Vegas front-end, Main Title, Intro Slide, and Loading Screen textures
@@ -436,6 +526,10 @@ pub struct PackConfig {
     pub custom_cells: bool,
     /// Bake exterior cells as individual 1×1 streaming tiles (`tile_<world>_<gx>_<gy>.obcell`).
     pub per_tile: bool,
+    /// Optional exterior populated-cell filter (`None` defaults to `true` for `mojave-all`, `false` otherwise).
+    pub populated_only: Option<bool>,
+    /// Optional inclusive exterior grid bounds `(min_x, max_x, min_y, max_y)`.
+    pub bounds: Option<(i32, i32, i32, i32)>,
     /// Enumerate preset plan and print counts without writing packed output files.
     pub dry_run: bool,
 }
@@ -460,6 +554,8 @@ impl PackConfig {
             preset: PackPreset::Goodsprings,
             custom_cells: false,
             per_tile: false,
+            populated_only: None,
+            bounds: None,
             dry_run: false,
         }
     }
@@ -534,7 +630,6 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
 
     let pack_dir = cfg.output.join(PACK_DIR_NAME);
     let cells_dir = pack_dir.join("cells");
-    fs::create_dir_all(&cells_dir)?;
 
     // 1. Index ESM + apply auto-discovered `plugins.txt` and explicit `--plugin` `.esp` overlays
     //    BEFORE serializing `index.obidx` and baking `.obcell` scenes so standalone handheld builds
@@ -581,35 +676,93 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let plan = if cfg.custom_cells {
         PackPlan {
             preset: "custom".to_string(),
-            interior_cells: Vec::new(),
             legacy_exterior_specs: cfg.cells.clone(),
-            exterior_tiles: Vec::new(),
-            hub_grids: Vec::new(),
+            populated_only: cfg.populated_only.unwrap_or(false),
+            bounds: cfg.bounds,
+            ..Default::default()
         }
     } else if cfg.preset == PackPreset::Goodsprings && !cfg.per_tile {
         PackPlan {
             preset: cfg.preset.as_str().to_string(),
-            interior_cells: Vec::new(),
             legacy_exterior_specs: cfg.cells.clone(),
-            exterior_tiles: Vec::new(),
-            hub_grids: Vec::new(),
+            populated_only: cfg.populated_only.unwrap_or(false),
+            bounds: cfg.bounds,
+            ..Default::default()
         }
     } else {
-        enumerate_preset_plan(&esm, &cfg.world, cfg.preset, cfg.per_tile)
+        enumerate_preset_plan_with_options(
+            &esm,
+            &cfg.world,
+            cfg.preset,
+            cfg.per_tile,
+            PackPlanOptions {
+                populated_only: cfg.populated_only,
+                bounds: cfg.bounds,
+            },
+        )
     };
 
     if cfg.dry_run {
+        let skipped_pct = if plan.total_exterior_candidates > 0 {
+            (plan.skipped_empty_exterior as f64 / plan.total_exterior_candidates as f64) * 100.0
+        } else {
+            0.0
+        };
+        let bounds_str = match plan.bounds {
+            Some((x0, x1, y0, y1)) => format!("x={x0}..={x1},y={y0}..={y1}"),
+            None => "all".to_string(),
+        };
         println!(
-            "Dry-run pack plan (preset='{}', world='{}'): {} interiors, {} 1x1 exterior tiles, {} legacy cells, {} map markers",
+            "Dry-run pack plan (preset='{}', world='{}', populated_only={}, bounds={}): {} interiors, {} 1x1 exterior tiles (total={} populated={} skipped_empty={} [{:.1}%] skipped_bounds={}), {} legacy cells, {} map markers",
             plan.preset,
             cfg.world,
+            plan.populated_only,
+            bounds_str,
             plan.interior_cells.len(),
             plan.exterior_tiles.len(),
+            plan.total_exterior_candidates,
+            plan.populated_exterior_count,
+            plan.skipped_empty_exterior,
+            skipped_pct,
+            plan.skipped_out_of_bounds,
             plan.legacy_exterior_specs.len(),
             esm.map_markers_in_world(&cfg.world).count(),
         );
-        for (g, lbl) in &plan.hub_grids {
+        // Empirical Pack v17 estimates calibrated on mojave-route (median interior ~195 KiB / avg ~912 KiB
+        // incl. NPC-dense towns; median exterior ~78 KiB / avg ~244 KiB incl. highway hubs; statics ~15 MiB).
+        let cell_total = plan.interior_cells.len() + plan.exterior_tiles.len();
+        let est_cells_mib = plan.interior_cells.len() as f64 * 0.50
+            + plan.exterior_tiles.len() as f64 * 0.085
+            + plan.legacy_exterior_specs.len() as f64 * 0.35;
+        let est_statics_mib = if cell_total <= 120 {
+            15.0
+        } else {
+            (15.0 + ((cell_total - 120) as f64).sqrt() * 2.2).min(160.0)
+        };
+        let est_tex_mib = if cell_total <= 120 {
+            15.0
+        } else {
+            (15.0 + ((cell_total - 120) as f64).sqrt() * 2.8).min(220.0)
+        };
+        let est_fixed_mib = 14.6 + 1.8 + 2.0 + 11.5 + 34.4; // index + meshes + anims + lod + voices/lips
+        println!(
+            "Estimated Pack v{} standalone footprint: ~{:.0} MiB total (cells ~{:.0} MiB + statics.obstm ~{:.0} MiB + textures ~{:.0} MiB + index/lod/audio ~{:.0} MiB)",
+            PACK_SCHEMA_VERSION,
+            est_cells_mib + est_statics_mib + est_tex_mib + est_fixed_mib,
+            est_cells_mib,
+            est_statics_mib,
+            est_tex_mib,
+            est_fixed_mib,
+        );
+        let max_hubs_print = 20usize;
+        for (g, lbl) in plan.hub_grids.iter().take(max_hubs_print) {
             println!("  Hub ({:>3},{:>3}): {}", g.0, g.1, lbl);
+        }
+        if plan.hub_grids.len() > max_hubs_print {
+            println!(
+                "  ... and {} more map markers",
+                plan.hub_grids.len() - max_hubs_print
+            );
         }
         let manifest = PackManifest {
             version: PACK_SCHEMA_VERSION,
@@ -622,6 +775,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             index_bytes: 0,
             textures_bytes: 0,
             meshes_bytes: 0,
+            statics_bytes: 0,
             anims_bytes: 0,
             voices_bytes: 0,
             lips_bytes: 0,
@@ -629,6 +783,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             intro_video_bytes: 0,
             texture_count: 0,
             mesh_count: 0,
+            static_mesh_count: 0,
+            static_instance_count: 0,
             anim_count: 0,
             voice_count: 0,
             lip_count: 0,
@@ -656,11 +812,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         });
     }
 
+    fs::create_dir_all(&cells_dir)?;
+
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
 
-    // 2. Build, aggressively re-batch, QEM-LOD simplify, and write every requested cell `.obcell`
-    //    (both interior cells / legacy radius-N specs AND individual 1×1 exterior streaming tiles).
+    // 2. Build, deduplicate shared static NIFs into `statics.obstm`, optimize unique batches,
+    //    and write every requested cell `.obcell` v17 (both interiors / legacy radius-N specs
+    //    AND individual 1×1 exterior streaming tiles).
     let t_cells = Instant::now();
     let total_planned =
         plan.interior_cells.len() + plan.legacy_exterior_specs.len() + plan.exterior_tiles.len();
@@ -671,6 +830,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut needed_kf_paths: HashSet<String> = HashSet::new();
     let mut packed_speakers: HashSet<(u32, bool)> = HashSet::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
+    let mut static_registry = StaticMeshRegistry::create(pack_dir.join("statics.obstm"))?;
+    let mut total_static_instances = 0usize;
 
     // 2a. Bake interior cells & legacy cell specs
     for spec in plan
@@ -686,32 +847,29 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
 
         // Fresh NifCache per cell guarantees order-independent packing with zero mid-cell LRU eviction.
         let mut nif_cache = NifCache::new();
-        let mut scene = load_scene_cached(&vfs, &esm, &cfg.world, &target, cfg.radius, &mut nif_cache)?;
-        let opt = optimize_scene(
-            &mut scene,
-            OptimizeConfig {
-                lod_ratio: cfg.lod_ratio,
-            },
-        );
-
-        collect_scene_assets(
-            &scene,
-            &esm,
+        let built =
+            load_scene_for_packing(&vfs, &esm, &cfg.world, &target, cfg.radius, &mut nif_cache)?;
+        let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
+        let baked = bake_and_write_instanced_cell(
+            built,
+            cfg.lod_ratio,
             &vfs,
+            &esm,
+            &mut nif_cache,
+            &mut static_registry,
             &mut needed_textures,
             &mut needed_sfx,
             &mut needed_weapon_ids,
             &mut needed_kf_paths,
             &mut packed_speakers,
-        );
-
-        let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
-        let byte_len = write_scene_file(&scene, &cell_file)? as u64;
+            &cell_file,
+        )?;
+        total_static_instances += baked.instance_count;
 
         packed_cells.push(PackedCellEntry {
             key: cell_key,
             edid,
-            display_name: scene.display_name,
+            display_name: baked.display_name,
             is_interior,
             world_edid: if is_interior {
                 String::new()
@@ -720,11 +878,11 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             },
             grid,
             radius: if is_interior { 0 } else { cfg.radius },
-            draw_calls_before: opt.draw_calls_before,
-            draw_calls_after: opt.draw_calls_after,
-            triangles_before: opt.triangles_before,
-            triangles_after: opt.triangles_after,
-            byte_len,
+            draw_calls_before: baked.draw_calls_before,
+            draw_calls_after: baked.draw_calls_after,
+            triangles_before: baked.triangles_before,
+            triangles_after: baked.triangles_after,
+            byte_len: baked.byte_len,
         });
     }
 
@@ -750,45 +908,42 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 })
                 .unwrap_or_else(|| format!("{gx},{gy}"));
 
-            let mut scene =
-                load_scene_cached(&vfs, &esm, &cfg.world, &target, 0, &mut shared_nif_cache)?;
-            let opt = optimize_scene(
-                &mut scene,
-                OptimizeConfig {
-                    lod_ratio: cfg.lod_ratio,
-                },
-            );
-
-            collect_scene_assets(
-                &scene,
-                &esm,
+            let built =
+                load_scene_for_packing(&vfs, &esm, &cfg.world, &target, 0, &mut shared_nif_cache)?;
+            let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
+            let baked = bake_and_write_instanced_cell(
+                built,
+                cfg.lod_ratio,
                 &vfs,
+                &esm,
+                &mut shared_nif_cache,
+                &mut static_registry,
                 &mut needed_textures,
                 &mut needed_sfx,
                 &mut needed_weapon_ids,
                 &mut needed_kf_paths,
                 &mut packed_speakers,
-            );
-
-            let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
-            let byte_len = write_scene_file(&scene, &cell_file)? as u64;
+                &cell_file,
+            )?;
+            total_static_instances += baked.instance_count;
 
             packed_cells.push(PackedCellEntry {
                 key: cell_key,
                 edid,
-                display_name: scene.display_name,
+                display_name: baked.display_name,
                 is_interior: false,
                 world_edid: cfg.world.clone(),
                 grid: Some((gx, gy)),
                 radius: 0,
-                draw_calls_before: opt.draw_calls_before,
-                draw_calls_after: opt.draw_calls_after,
-                triangles_before: opt.triangles_before,
-                triangles_after: opt.triangles_after,
-                byte_len,
+                draw_calls_before: baked.draw_calls_before,
+                draw_calls_after: baked.draw_calls_after,
+                triangles_before: baked.triangles_before,
+                triangles_after: baked.triangles_after,
+                byte_len: baked.byte_len,
             });
         }
     }
+    let (static_mesh_count, statics_bytes) = static_registry.finish()?;
     let cells_secs = t_cells.elapsed().as_secs_f64();
 
     // 3. Collect and bake starter + scene weapon viewmodel meshes into `meshes.obmsh`.
@@ -1231,6 +1386,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         index_bytes,
         textures_bytes,
         meshes_bytes,
+        statics_bytes,
         anims_bytes,
         voices_bytes,
         lips_bytes,
@@ -1238,6 +1394,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         intro_video_bytes,
         texture_count,
         mesh_count,
+        static_mesh_count,
+        static_instance_count: total_static_instances,
         anim_count,
         voice_count,
         lip_count,
@@ -1267,6 +1425,308 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         esm_index_secs,
         cells_secs,
         textures_secs,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StaticMeshKey {
+    model_path: String,
+    alt_textures: Vec<(u16, String)>,
+    lod_bucket: u8,
+}
+
+#[derive(Clone)]
+struct RegisteredBatchSpec {
+    texture: Option<String>,
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+    unlit: bool,
+    layer: i16,
+}
+
+#[derive(Clone)]
+struct RegisteredStaticMesh {
+    mesh_id: u32,
+    triangle_count: usize,
+    batch_specs: Vec<RegisteredBatchSpec>,
+}
+
+struct StaticMeshRegistry {
+    writer: StaticMeshWriter,
+    map: HashMap<StaticMeshKey, Option<RegisteredStaticMesh>>,
+}
+
+impl StaticMeshRegistry {
+    fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Ok(Self {
+            writer: StaticMeshWriter::create(path)?,
+            map: HashMap::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        vfs: &Vfs,
+        nif_cache: &mut NifCache,
+        model_path: &str,
+        alt_textures: &[(u16, String)],
+        lod_bucket: u8,
+        lod_ratio: f32,
+        needed_textures: &mut HashSet<String>,
+    ) -> Result<Option<&RegisteredStaticMesh>> {
+        let key = StaticMeshKey {
+            model_path: model_path.to_string(),
+            alt_textures: alt_textures.to_vec(),
+            lod_bucket,
+        };
+        if !self.map.contains_key(&key) {
+            let parsed_fallback;
+            let nif_opt = if let Some(cached) = nif_cache.get(model_path) {
+                cached.as_ref()
+            } else {
+                parsed_fallback = vfs
+                    .read(model_path)
+                    .ok()
+                    .and_then(|bytes| parse_nif(&bytes).ok());
+                parsed_fallback.as_ref()
+            };
+            let entry = if let Some(nif) = nif_opt {
+                let (orig_aabb, mut batches) = build_local_nif_batches(nif, alt_textures);
+                let local_diag = if orig_aabb.is_valid() {
+                    orig_aabb.max.sub(orig_aabb.min).length()
+                } else {
+                    0.0
+                };
+                for b in &mut batches {
+                    optimize_local_static_batch(b, lod_bucket, lod_ratio, local_diag);
+                }
+                batches.retain(|b| !b.vertices.is_empty() && !b.indices.is_empty());
+                if batches.is_empty() {
+                    None
+                } else {
+                    let mut union_aabb = Aabb::EMPTY;
+                    let mut specs = Vec::with_capacity(batches.len());
+                    let mut tri_count = 0usize;
+                    for b in &batches {
+                        union_aabb.merge(b.aabb);
+                        tri_count += b.indices.len() / 3;
+                        if let Some(tp) = &b.texture_path {
+                            needed_textures.insert(normalize_vfs_path(tp));
+                        }
+                        specs.push(RegisteredBatchSpec {
+                            texture: b.texture_path.clone(),
+                            alpha_mode: b.alpha_mode,
+                            double_sided: b.double_sided,
+                            unlit: b.unlit,
+                            layer: b.layer,
+                        });
+                    }
+                    let label = if alt_textures.is_empty() {
+                        model_path.to_string()
+                    } else {
+                        format!("{model_path}#alt={}", alt_textures.len())
+                    };
+                    let mesh_id = self.writer.push_mesh(
+                        label,
+                        lod_bucket,
+                        &StaticMesh {
+                            aabb: union_aabb,
+                            batches,
+                        },
+                    )?;
+                    Some(RegisteredStaticMesh {
+                        mesh_id,
+                        triangle_count: tri_count,
+                        batch_specs: specs,
+                    })
+                }
+            } else {
+                None
+            };
+            self.map.insert(key.clone(), entry);
+        }
+        Ok(self.map.get(&key).and_then(|o| o.as_ref()))
+    }
+
+    fn finish(self) -> Result<(usize, u64)> {
+        let count = self.writer.len();
+        let bytes = self.writer.finish()? as u64;
+        Ok((count, bytes))
+    }
+}
+
+struct BakedCellSummary {
+    display_name: String,
+    draw_calls_before: usize,
+    draw_calls_after: usize,
+    triangles_before: usize,
+    triangles_after: usize,
+    byte_len: u64,
+    instance_count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_and_write_instanced_cell(
+    mut built: SceneBuildOutput,
+    lod_ratio: f32,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    nif_cache: &mut NifCache,
+    registry: &mut StaticMeshRegistry,
+    needed_textures: &mut HashSet<String>,
+    needed_sfx: &mut HashSet<String>,
+    needed_weapon_ids: &mut HashSet<u32>,
+    needed_kf_paths: &mut HashSet<String>,
+    packed_speakers: &mut HashSet<(u32, bool)>,
+    cell_file: &Path,
+) -> Result<BakedCellSummary> {
+    let opt = optimize_scene(&mut built.scene, OptimizeConfig { lod_ratio });
+    let is_interior = built.scene.is_interior;
+
+    let mut rebatch_keys: HashSet<RebatchKey> = HashSet::with_capacity(built.scene.batches.len() + 64);
+    for b in &built.scene.batches {
+        if b.indices.is_empty() || b.vertices.is_empty() {
+            continue;
+        }
+        let is_prop_tier = !is_interior && b.max_draw_dist > 0.0;
+        let (bx, by) =
+            compute_rebatch_bucket(b.aabb.center(), is_interior, is_prop_tier, b.alpha_mode, b.layer);
+        rebatch_keys.insert(RebatchKey {
+            bucket_x: bx,
+            bucket_y: by,
+            is_prop_tier,
+            texture: b.texture_path.clone(),
+            alpha_mode: b.alpha_mode,
+            double_sided: b.double_sided,
+            unlit: b.unlit,
+            layer: b.layer,
+        });
+    }
+
+    let mut static_instances = Vec::with_capacity(built.static_placements.len());
+    let mut inst_tris_after = 0usize;
+    for p in &built.static_placements {
+        let lod_bucket = if is_interior {
+            0
+        } else if p.lod_tier > 0 {
+            2
+        } else {
+            1
+        };
+        let Some(reg) = registry.register(
+            vfs,
+            nif_cache,
+            &p.model_path,
+            &p.alt_textures,
+            lod_bucket,
+            lod_ratio,
+            needed_textures,
+        )? else {
+            continue;
+        };
+        let inst_anchor = Vec3::from_array(p.pos);
+        let is_prop_tier = !is_interior && p.lod_tier > 0;
+        for spec in &reg.batch_specs {
+            let (bx, by) = compute_rebatch_bucket(
+                inst_anchor,
+                is_interior,
+                is_prop_tier,
+                spec.alpha_mode,
+                spec.layer,
+            );
+            rebatch_keys.insert(RebatchKey {
+                bucket_x: bx,
+                bucket_y: by,
+                is_prop_tier,
+                texture: spec.texture.clone(),
+                alpha_mode: spec.alpha_mode,
+                double_sided: spec.double_sided,
+                unlit: spec.unlit,
+                layer: spec.layer,
+            });
+        }
+        inst_tris_after += reg.triangle_count;
+        static_instances.push(StaticMeshInstance {
+            mesh_id: reg.mesh_id,
+            refr_form_id: p.refr_form_id,
+            pos: p.pos,
+            rot: p.rot,
+            scale: p.scale,
+            lod_tier: p.lod_tier,
+            collidable: p.collidable,
+        });
+    }
+
+    let mut item_mesh_refs: HashMap<u32, WorldItemMeshRef> =
+        HashMap::with_capacity(built.item_placements.len());
+    let mut item_merged_dc: HashMap<u32, usize> =
+        HashMap::with_capacity(built.item_placements.len());
+    for ip in &built.item_placements {
+        if let Some(reg) = registry.register(
+            vfs,
+            nif_cache,
+            &ip.model_path,
+            &ip.alt_textures,
+            0,
+            lod_ratio,
+            needed_textures,
+        )? {
+            item_merged_dc.insert(ip.refr_form_id, reg.batch_specs.len());
+            item_mesh_refs.insert(
+                ip.refr_form_id,
+                WorldItemMeshRef {
+                    mesh_id: reg.mesh_id,
+                    rot: ip.rot,
+                    scale: ip.scale,
+                    max_draw_dist: ip.max_draw_dist,
+                },
+            );
+        }
+    }
+
+    collect_scene_assets(
+        &built.scene,
+        esm,
+        vfs,
+        needed_textures,
+        needed_sfx,
+        needed_weapon_ids,
+        needed_kf_paths,
+        packed_speakers,
+    );
+
+    let dynamic_dc: usize = built.scene.actors.iter().map(|a| a.batches.len()).sum::<usize>()
+        + built
+            .scene
+            .world_items
+            .iter()
+            .map(|i| item_merged_dc.get(&i.form_id).copied().unwrap_or(i.batches.len()))
+            .sum::<usize>();
+    let draw_calls_before = opt.draw_calls_before + built.raw_static_draw_calls;
+    let draw_calls_after = rebatch_keys.len() + dynamic_dc;
+    let triangles_before = opt.triangles_before + built.raw_static_triangles;
+    let triangles_after = opt.triangles_after + inst_tris_after;
+    built.scene.stats.draw_calls = draw_calls_after;
+    built.scene.stats.total_triangles = triangles_after;
+
+    // 100% of emit_refr collider triangles are reconstructed from `static_instances` on load.
+    let byte_len = write_scene_file_with_statics(
+        &built.scene,
+        &static_instances,
+        Some(&item_mesh_refs),
+        &[],
+        cell_file,
+    )? as u64;
+
+    Ok(BakedCellSummary {
+        display_name: built.scene.display_name,
+        draw_calls_before,
+        draw_calls_after,
+        triangles_before,
+        triangles_after,
+        byte_len,
+        instance_count: static_instances.len(),
     })
 }
 
@@ -2455,6 +2915,153 @@ mod tests {
         let loaded_esm = ds.load_esm_index().unwrap();
         assert_eq!(loaded_esm.map_markers.len(), 2);
         assert_eq!(loaded_esm.map_markers[1].full_name, "普里姆");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_plan_populated_only_and_bounds_filtering() {
+        let root = std::env::temp_dir().join(format!(
+            "openbryo_pack_plan_filter_test_{}",
+            std::process::id()
+        ));
+        let in_dir = root.join("raw");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let make_refr = |fid: u32, x: f32, y: f32| -> Vec<u8> {
+            let mut data = Vec::new();
+            for v in [x, y, 0.0f32, 0.0, 0.0, 0.0] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            rec(
+                b"REFR",
+                fid,
+                &[sub(b"NAME", &0x0001_0001u32.to_le_bytes()), sub(b"DATA", &data)].concat(),
+            )
+        };
+
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        esm.extend_from_slice(&grup(
+            b"STAT",
+            0,
+            &rec(b"STAT", 0x0001_0001, &sub(b"EDID", b"TestRock\0")),
+        ));
+
+        // 1 persistent REFR located inside grid (-16, 0)
+        let pers_refr = make_refr(0x0002_0001, -15.5 * 4096.0, 0.5 * 4096.0);
+        let p_cell = rec(b"CELL", 0x0005_0001, &[]);
+        let p_g6 = grup(
+            &0x0005_0001u32.to_le_bytes(),
+            6,
+            &grup(&0x0005_0001u32.to_le_bytes(), 8, &pers_refr),
+        );
+
+        // 4x4 exterior grid: x in -19..=-16, y in -2..=1 (16 cells total)
+        // Populate 3 cells via local temp REFRs: (-18,0), (-18,-1), (-17,-1)
+        let local_pop = [(-18, 0), (-18, -1), (-17, -1)];
+        let mut ext_cells = Vec::new();
+        let mut cid = 0x0006_0000u32;
+        let mut rfid = 0x0007_0000u32;
+        for gy in -2..=1i32 {
+            for gx in -19..=-16i32 {
+                let xclc = [gx.to_le_bytes(), gy.to_le_bytes()].concat();
+                let c_rec = rec(b"CELL", cid, &sub(b"XCLC", &xclc));
+                let temp_children = if local_pop.contains(&(gx, gy)) {
+                    rfid += 1;
+                    make_refr(rfid, (gx as f32 + 0.5) * 4096.0, (gy as f32 + 0.5) * 4096.0)
+                } else {
+                    // Empty border cell containing only a LAND record
+                    rec(b"LAND", cid + 0x1000, &[])
+                };
+                let c_g6 = grup(
+                    &cid.to_le_bytes(),
+                    6,
+                    &grup(&cid.to_le_bytes(), 9, &temp_children),
+                );
+                ext_cells.extend_from_slice(&c_rec);
+                ext_cells.extend_from_slice(&c_g6);
+                cid += 1;
+            }
+        }
+        let wrld = rec(b"WRLD", 0x000D_A726, &sub(b"EDID", b"WastelandNV\0"));
+        let wrld_ch = grup(
+            &0x000D_A726u32.to_le_bytes(),
+            1,
+            &[p_cell, p_g6, grup(&[0, 0, 0, 0], 4, &ext_cells)].concat(),
+        );
+        esm.extend_from_slice(&grup(b"WRLD", 0, &[wrld, wrld_ch].concat()));
+        let esm_path = in_dir.join("FalloutNV.esm");
+        fs::write(&esm_path, &esm).unwrap();
+
+        let idx = EsmIndex::open_at_path(&esm_path).unwrap();
+        let w = idx.find_world("WastelandNV").unwrap();
+        assert_eq!(w.cells.len(), 16);
+        assert_eq!(w.cells[w.grid_index[&(-18, 0)]].ref_count, 1);
+        assert_eq!(w.cells[w.grid_index[&(-16, 0)]].ref_count, 1);
+        assert_eq!(w.cells[w.grid_index[&(-19, -2)]].ref_count, 0);
+
+        // Default mojave-all enables populated-only (4 of 16 kept, 12 empty skipped).
+        let plan_pop = enumerate_preset_plan_with_options(
+            &idx,
+            "WastelandNV",
+            PackPreset::MojaveAll,
+            true,
+            PackPlanOptions::default(),
+        );
+        assert!(plan_pop.populated_only);
+        assert_eq!(plan_pop.total_exterior_candidates, 16);
+        assert_eq!(plan_pop.populated_exterior_count, 4);
+        assert_eq!(plan_pop.skipped_empty_exterior, 12);
+        assert_eq!(
+            plan_pop.exterior_tiles,
+            vec![(-18, -1), (-18, 0), (-17, -1), (-16, 0)]
+        );
+
+        // --include-empty restores all 16.
+        let plan_all = enumerate_preset_plan_with_options(
+            &idx,
+            "WastelandNV",
+            PackPreset::MojaveAll,
+            true,
+            PackPlanOptions {
+                populated_only: Some(false),
+                bounds: None,
+            },
+        );
+        assert_eq!(plan_all.exterior_tiles.len(), 16);
+        assert_eq!(plan_all.skipped_empty_exterior, 0);
+
+        // --bounds clips cleanly both with populated-only and with include-empty.
+        let plan_bounds_pop = enumerate_preset_plan_with_options(
+            &idx,
+            "WastelandNV",
+            PackPreset::MojaveAll,
+            true,
+            PackPlanOptions {
+                populated_only: None,
+                bounds: Some((-18, -17, -1, 0)),
+            },
+        );
+        assert_eq!(plan_bounds_pop.skipped_out_of_bounds, 12);
+        assert_eq!(plan_bounds_pop.skipped_empty_exterior, 1);
+        assert_eq!(
+            plan_bounds_pop.exterior_tiles,
+            vec![(-18, -1), (-18, 0), (-17, -1)]
+        );
+
+        // Verify obidx v17 persists ref_count faithfully.
+        let obidx_bytes = crate::obidx::encode_esm_index(&idx);
+        let dec_idx = crate::obidx::decode_esm_index(&obidx_bytes, esm_path).unwrap();
+        let plan_from_obidx = enumerate_preset_plan_with_options(
+            &dec_idx,
+            "WastelandNV",
+            PackPreset::MojaveAll,
+            true,
+            PackPlanOptions::default(),
+        );
+        assert_eq!(plan_from_obidx.exterior_tiles, plan_pop.exterior_tiles);
 
         let _ = fs::remove_dir_all(&root);
     }

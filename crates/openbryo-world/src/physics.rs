@@ -104,6 +104,42 @@ impl SpatialCollider {
         }
     }
 
+    /// Pre-reserve capacity for upcoming [`add_triangle`] calls (avoids reallocations on `.obcell` v17 load).
+    pub fn reserve_triangles(&mut self, additional: usize) {
+        self.triangles.reserve(additional);
+    }
+
+    /// Build a `SpatialCollider` directly from precomputed triangles and terrain by indexing the
+    /// 2D uniform spatial hash grid in one linear pass (used when decoding `.obcell` v17 without
+    /// storing redundant grid buckets on disk).
+    pub fn from_triangles_and_terrain(
+        triangles: Vec<ColliderTri>,
+        terrain: TerrainHeightMap,
+    ) -> Self {
+        let mut grid: HashMap<(i32, i32), Vec<u32>> =
+            HashMap::with_capacity((triangles.len() / 16).max(16));
+        for (i, tri) in triangles.iter().enumerate() {
+            let gx0 = (tri.min_x / GRID_CELL_SIZE).floor() as i32;
+            let gx1 = (tri.max_x / GRID_CELL_SIZE).floor() as i32;
+            let gy0 = (tri.min_y / GRID_CELL_SIZE).floor() as i32;
+            let gy1 = (tri.max_y / GRID_CELL_SIZE).floor() as i32;
+            if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+                continue;
+            }
+            let idx = i as u32;
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    grid.entry((gx, gy)).or_default().push(idx);
+                }
+            }
+        }
+        Self {
+            triangles,
+            grid,
+            terrain,
+        }
+    }
+
     pub fn add_triangle(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {
         let e1 = v1.sub(v0);
         let e2 = v2.sub(v0);

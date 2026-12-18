@@ -1,5 +1,6 @@
 mod authentic_polish_test;
 mod ch1_complete_test;
+mod engine_b1_test;
 mod engine_stage1_test;
 mod engine_stage2_test;
 mod engine_stage3_test;
@@ -229,6 +230,7 @@ struct CliArgs {
     test_engine_stage2: bool,
     test_engine_stage3: bool,
     test_engine_stage4: bool,
+    test_engine_b1: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -288,6 +290,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_stage2 = false;
     let mut test_engine_stage3 = false;
     let mut test_engine_stage4 = false;
+    let mut test_engine_b1 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -419,6 +422,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-stage2" => test_engine_stage2 = true,
             "--test-engine-stage3" => test_engine_stage3 = true,
             "--test-engine-stage4" => test_engine_stage4 = true,
+            "--test-engine-b1" => test_engine_b1 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -484,6 +488,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_stage2,
         test_engine_stage3,
         test_engine_stage4,
+        test_engine_b1,
         bench_pack,
         cam_override,
     })
@@ -568,6 +573,7 @@ fn print_usage() {
           --test-engine-stage2    Run automated Generic Engine Stage 2 Weapon Mods (IMOD), Special Ammo (AMEF), Disguises & Hardcore tests\n\
           --test-engine-stage3    Run automated Generic Engine Stage 3 .lip Lip-Sync, MUSC Music Director & Explosive/Knockdown Physics tests\n\
           --test-engine-stage4    Run automated Generic Engine Stage 4 World LOD, Caravan/Casino Minigames & SCDA Opcode tests\n\
+          --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -5725,6 +5731,20 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Generic Engine Stage 4 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_b1 {
+        if let Err(e) = engine_b1_test::run_test_engine_b1(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.data_dir,
+            &args.world,
+        ) {
+            eprintln!("Engine Phase B.1 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;

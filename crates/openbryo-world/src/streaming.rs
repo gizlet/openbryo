@@ -883,6 +883,7 @@ impl WorldStreamer {
                 &mut world_items,
                 &mut chunk_collider,
                 &mut world_aabb,
+                None,
             );
             if let Some(aabb) = refr_aabb {
                 refrs_rendered += 1;
@@ -930,6 +931,7 @@ impl WorldStreamer {
                 &mut activators,
                 &mut target_bottles,
                 &mut actors,
+                None,
             );
         } else if self.world_edid.eq_ignore_ascii_case("WastelandNV") && gx == -16 && gy == -5 {
             populate_goodsprings_source_companions(vfs, esm, &height_map, &mut actors);

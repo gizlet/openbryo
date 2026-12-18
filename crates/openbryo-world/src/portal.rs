@@ -1216,6 +1216,7 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            ref_count: 0,
         };
         let saloon_cell = CellMeta {
             form_id: 0x0010_6185,
@@ -1231,6 +1232,7 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            ref_count: 0,
         };
         let gs_ext = CellMeta {
             form_id: 0x000D_A7E7,
@@ -1246,6 +1248,7 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            ref_count: 0,
         };
         let mut grid_index = HashMap::new();
         grid_index.insert((-18, 0), 0);

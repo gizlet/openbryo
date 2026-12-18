@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 const FORBIDDEN_EXTENSIONS: &[&str] = &[
     "esm", "esp", "bsa", "nif", "kf", "dds", "exe", "fos", "bik", "sdp", "wav", "mp3", "ogg",
-    "lip", "ppm", "png", "obidx", "obtex", "obcell", "obmsh", "obanim", "obvox", "oblip", "obvid",
-    "oblod", "dlodsettings",
+    "lip", "ppm", "png", "obidx", "obtex", "obcell", "obmsh", "obstm", "obanim", "obvox", "oblip",
+    "obvid", "oblod", "dlodsettings",
 ];
 
 fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {

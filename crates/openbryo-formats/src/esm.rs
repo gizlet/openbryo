@@ -2186,6 +2186,9 @@ pub struct ByteSpan {
     pub len: u64,
 }
 
+/// Sentinel `CellMeta::ref_count` value for legacy `index.obidx` (v13–v16) lacking ref counts.
+pub const CELL_REF_COUNT_UNKNOWN: u32 = u32::MAX;
+
 #[derive(Clone, Debug)]
 pub struct CellMeta {
     pub form_id: u32,
@@ -2204,6 +2207,35 @@ pub struct CellMeta {
     pub owner_rank: Option<i32>,
     /// Optional cell-level `XCMO` Music Type (`MUSC` FormID).
     pub music_type_id: Option<u32>,
+    /// Non-deleted `REFR`/`ACHR`/`ACRE` count inside this cell's persistent/temporary children
+    /// (plus worldspace persistent refs landing in its 4096u grid for exterior cells).
+    /// Set to `CELL_REF_COUNT_UNKNOWN` when loaded from legacy `index.obidx` (v13–v16).
+    pub ref_count: u32,
+}
+
+impl CellMeta {
+    /// Returns `Some(count)` when `ref_count` was indexed (or loaded from `index.obidx` v17+),
+    /// or `None` for legacy v13–v16 packed indices.
+    #[inline]
+    pub fn known_ref_count(&self) -> Option<u32> {
+        if self.ref_count == CELL_REF_COUNT_UNKNOWN {
+            None
+        } else {
+            Some(self.ref_count)
+        }
+    }
+
+    /// Returns `true` when this cell is known to contain at least one `REFR`/`ACHR`/`ACRE`.
+    #[inline]
+    pub fn has_populated_refs(&self) -> bool {
+        self.ref_count > 0 && self.ref_count != CELL_REF_COUNT_UNKNOWN
+    }
+
+    /// Returns `true` unless this cell is definitively known to contain zero references.
+    #[inline]
+    pub fn is_populated_or_unknown(&self) -> bool {
+        self.ref_count > 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2791,6 +2823,7 @@ impl EsmIndex {
                         None,
                         false,
                         &mut interior_cells,
+                        None,
                         None,
                         &mut door_owners,
                         &mut door_portals,
@@ -7315,7 +7348,6 @@ fn read_span(file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn index_cell_group(
     reader: &mut BufferedCursor,
     mut pos: u64,
@@ -7326,6 +7358,7 @@ fn index_cell_group(
     is_world_root: bool,
     out_cells: &mut Vec<CellMeta>,
     mut persistent_out: Option<&mut Option<ByteSpan>>,
+    mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
     door_owners: &mut HashMap<u32, DoorOwner>,
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
@@ -7356,6 +7389,7 @@ fn index_cell_group(
                         false,
                         out_cells,
                         None,
+                        persistent_grid_counts.as_deref_mut(),
                         door_owners,
                         door_portals,
                         persistent_actors,
@@ -7373,12 +7407,13 @@ fn index_cell_group(
                             *slot = Some(span);
                         }
                         if let Some(wi) = world_idx {
-                            index_persistent_refrs_in_child_grup(
+                            let _ = index_persistent_refrs_in_child_grup(
                                 reader,
                                 span,
                                 DoorOwner::World { world_idx: wi },
                                 world_form_id,
                                 world_edid,
+                                persistent_grid_counts.as_deref_mut(),
                                 door_owners,
                                 door_portals,
                                 persistent_actors,
@@ -7386,15 +7421,17 @@ fn index_cell_group(
                                 map_markers,
                             )?;
                         }
-                    } else if let Some(last) = out_cells.last_mut() {
-                        last.child_grup = Some(span);
-                        // For interior cells, also index persistent REFR/ACHR/ACRE (gtype == 8) for O(1) XTEL & QSTA lookup.
+                    } else if !out_cells.is_empty() {
+                        let cell_idx = out_cells.len() - 1;
+                        out_cells[cell_idx].child_grup = Some(span);
+                        // For interior cells, also index persistent REFR/ACHR/ACRE (gtype == 8) for O(1) XTEL & QSTA lookup,
+                        // and count all non-deleted REFR/ACHR/ACRE headers across persistent & temporary children.
                         if world_idx.is_none() {
-                            let cell_idx = out_cells.len() - 1;
-                            index_persistent_refrs_in_child_grup(
+                            out_cells[cell_idx].ref_count = index_persistent_refrs_in_child_grup(
                                 reader,
                                 span,
                                 DoorOwner::Interior { cell_idx },
+                                None,
                                 None,
                                 None,
                                 door_owners,
@@ -7403,6 +7440,8 @@ fn index_cell_group(
                                 persistent_positions,
                                 map_markers,
                             )?;
+                        } else {
+                            out_cells[cell_idx].ref_count = count_refs_in_child_grup(reader, span)?;
                         }
                     }
                     last_cell_was_persistent = false;
@@ -7435,9 +7474,49 @@ fn index_cell_group(
     Ok(())
 }
 
-/// Index ONLY `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs, `XTEL` portals,
-/// actor metadata, map markers, and positions inside a cell child `GRUP` (`gtype == 6`), skipping `gtype == 9`
-/// (Temporary Children) without reading their bytes.
+/// Count non-deleted `REFR`/`ACHR`/`ACRE` records inside a cell child `GRUP` by scanning
+/// 24-byte record headers sequentially (no record payloads read).
+fn count_refs_in_child_grup(reader: &mut BufferedCursor, span: ByteSpan) -> Result<u32> {
+    let mut pos = span.offset;
+    let end = span.offset + span.len;
+    let mut hdr = [0u8; 24];
+    let mut count = 0u32;
+    while pos + 24 <= end {
+        reader.read_exact_at(pos, &mut hdr)?;
+        let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
+        let size = u32_le(&hdr[4..8]) as u64;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > end {
+                break;
+            }
+            count = count.saturating_add(count_refs_in_child_grup(
+                reader,
+                ByteSpan {
+                    offset: pos + 24,
+                    len: size - 24,
+                },
+            )?);
+            pos += size;
+        } else {
+            let flags = u32_le(&hdr[8..12]);
+            if (&sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE")
+                && (flags & REC_FLAG_DELETED) == 0
+            {
+                count = count.saturating_add(1);
+            }
+            let rec_end = pos + 24 + size;
+            if rec_end > end {
+                break;
+            }
+            pos = rec_end;
+        }
+    }
+    Ok(count)
+}
+
+/// Index `gtype == 8` (Persistent Children) `REFR`/`ACHR`/`ACRE` FormIDs, `XTEL` portals,
+/// actor metadata, map markers, and positions inside a cell child `GRUP` (`gtype == 6`), and
+/// count non-deleted `REFR`/`ACHR`/`ACRE` headers across child groups.
 #[allow(clippy::too_many_arguments)]
 fn index_persistent_refrs_in_child_grup(
     reader: &mut BufferedCursor,
@@ -7445,15 +7524,17 @@ fn index_persistent_refrs_in_child_grup(
     owner: DoorOwner,
     world_form_id: Option<u32>,
     world_edid: Option<&str>,
+    mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
     door_owners: &mut HashMap<u32, DoorOwner>,
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
-) -> Result<()> {
+) -> Result<u32> {
     let mut pos = span.offset;
     let end = span.offset + span.len;
     let mut hdr = [0u8; 24];
+    let mut total_refs = 0u32;
     while pos + 24 <= end {
         reader.read_exact_at(pos, &mut hdr)?;
         let sig: [u8; 4] = hdr[0..4].try_into().unwrap();
@@ -7465,23 +7546,36 @@ fn index_persistent_refrs_in_child_grup(
             let gtype = u32_le(&hdr[12..16]);
             if gtype == 8 {
                 let buf = reader.read_span(pos + 24, size - 24)?;
-                index_refr_headers_buf(
+                total_refs = total_refs.saturating_add(index_refr_headers_buf(
                     &buf,
                     owner,
                     world_form_id,
                     world_edid,
+                    persistent_grid_counts.as_deref_mut(),
                     door_owners,
                     door_portals,
                     persistent_actors,
                     persistent_positions,
                     map_markers,
-                );
+                ));
+            } else {
+                total_refs = total_refs.saturating_add(count_refs_in_child_grup(
+                    reader,
+                    ByteSpan {
+                        offset: pos + 24,
+                        len: size - 24,
+                    },
+                )?);
             }
             pos += size;
         } else {
+            let flags = u32_le(&hdr[8..12]);
             let form_id = u32_le(&hdr[12..16]);
             if &sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE" {
                 door_owners.insert(form_id, owner);
+                if (flags & REC_FLAG_DELETED) == 0 {
+                    total_refs = total_refs.saturating_add(1);
+                }
             }
             let rec_end = pos + 24 + size;
             if rec_end > end {
@@ -7490,7 +7584,7 @@ fn index_persistent_refrs_in_child_grup(
             pos = rec_end;
         }
     }
-    Ok(())
+    Ok(total_refs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7499,13 +7593,15 @@ fn index_refr_headers_buf(
     owner: DoorOwner,
     world_form_id: Option<u32>,
     world_edid: Option<&str>,
+    mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
     door_owners: &mut HashMap<u32, DoorOwner>,
     door_portals: &mut Vec<DoorPortalRecord>,
     persistent_actors: &mut HashMap<u32, PersistentActorMeta>,
     persistent_positions: &mut HashMap<u32, [f32; 3]>,
     map_markers: &mut Vec<MapMarkerRecord>,
-) {
+) -> u32 {
     let mut pos = 0usize;
+    let mut count = 0u32;
     while pos + 24 <= buf.len() {
         let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
         let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
@@ -7513,17 +7609,18 @@ fn index_refr_headers_buf(
             if size < 24 || pos + size > buf.len() {
                 break;
             }
-            index_refr_headers_buf(
+            count = count.saturating_add(index_refr_headers_buf(
                 &buf[pos + 24..pos + size],
                 owner,
                 world_form_id,
                 world_edid,
+                persistent_grid_counts.as_deref_mut(),
                 door_owners,
                 door_portals,
                 persistent_actors,
                 persistent_positions,
                 map_markers,
-            );
+            ));
             pos += size;
             continue;
         }
@@ -7535,6 +7632,7 @@ fn index_refr_headers_buf(
         if (&sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE")
             && (flags & REC_FLAG_DELETED) == 0
         {
+            count = count.saturating_add(1);
             door_owners.insert(form_id, owner);
             let is_actor = &sig == b"ACHR" || &sig == b"ACRE";
             let is_creature = &sig == b"ACRE";
@@ -7613,6 +7711,14 @@ fn index_refr_headers_buf(
                         _ => {}
                     }
                 }
+                if let (Some(counts), Some(sp)) = (persistent_grid_counts.as_deref_mut(), ref_pos) {
+                    let g = (
+                        (sp[0] / 4096.0).floor() as i32,
+                        (sp[1] / 4096.0).floor() as i32,
+                    );
+                    let entry = counts.entry(g).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
                 if let (Some(xt), Some(sp)) = (xtel, ref_pos) {
                     door_portals.push(DoorPortalRecord {
                         door_ref_id: form_id,
@@ -7661,6 +7767,7 @@ fn index_refr_headers_buf(
         }
         pos += 24 + size;
     }
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7691,6 +7798,7 @@ fn index_wrld_group(
                 if let Some(world) = out_worlds.last_mut() {
                     let wid = world.form_id;
                     let wedid = world.edid.clone();
+                    let mut persistent_grid_counts: HashMap<(i32, i32), u32> = HashMap::new();
                     index_cell_group(
                         reader,
                         pos + 24,
@@ -7701,6 +7809,7 @@ fn index_wrld_group(
                         true,
                         &mut world.cells,
                         Some(&mut world.persistent_grup),
+                        Some(&mut persistent_grid_counts),
                         door_owners,
                         door_portals,
                         persistent_actors,
@@ -7710,6 +7819,12 @@ fn index_wrld_group(
                     for (idx, cell) in world.cells.iter().enumerate() {
                         if let Some(g) = cell.grid {
                             world.grid_index.insert(g, idx);
+                        }
+                    }
+                    for (g, cnt) in persistent_grid_counts {
+                        if let Some(&idx) = world.grid_index.get(&g) {
+                            world.cells[idx].ref_count =
+                                world.cells[idx].ref_count.saturating_add(cnt);
                         }
                     }
                 }
@@ -7854,6 +7969,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         owner_id,
         owner_rank,
         music_type_id,
+        ref_count: 0,
     }
 }
 

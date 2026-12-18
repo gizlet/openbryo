@@ -9,13 +9,13 @@ use openbryo_world::scene::Scene;
 use openbryo_world::{AlphaMode, MeshBatch};
 
 /// Spatial bucket size for terrain base & splat layers (2×2 cells).
-const TERRAIN_BUCKET_SIZE: f32 = 8192.0;
+pub(crate) const TERRAIN_BUCKET_SIZE: f32 = 8192.0;
 /// Spatial bucket size for large architecture, rocks, and unlimited-draw-distance batches (1 cell).
-const LARGE_BUCKET_SIZE: f32 = 4096.0;
+pub(crate) const LARGE_BUCKET_SIZE: f32 = 4096.0;
 /// Spatial bucket size for distance-culled exterior props/clutter and transparent batches.
-const PROP_BUCKET_SIZE: f32 = 2048.0;
+pub(crate) const PROP_BUCKET_SIZE: f32 = 2048.0;
 /// Unified draw-distance cap when merging small & medium exterior props within a 2048u bucket.
-const UNIFIED_PROP_DRAW_DIST: f32 = 2600.0;
+pub(crate) const UNIFIED_PROP_DRAW_DIST: f32 = 2600.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OptimizeConfig {
@@ -135,15 +135,60 @@ pub fn optimize_scene(scene: &mut Scene, cfg: OptimizeConfig) -> OptimizeStats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct RebatchKey {
-    bucket_x: i32,
-    bucket_y: i32,
+pub(crate) struct RebatchKey {
+    pub(crate) bucket_x: i32,
+    pub(crate) bucket_y: i32,
+    pub(crate) is_prop_tier: bool,
+    pub(crate) texture: Option<String>,
+    pub(crate) alpha_mode: AlphaMode,
+    pub(crate) double_sided: bool,
+    pub(crate) unlit: bool,
+    pub(crate) layer: i16,
+}
+
+#[inline]
+pub(crate) fn compute_rebatch_bucket(
+    center: Vec3,
+    is_interior: bool,
     is_prop_tier: bool,
-    texture: Option<String>,
     alpha_mode: AlphaMode,
-    double_sided: bool,
-    unlit: bool,
     layer: i16,
+) -> (i32, i32) {
+    if is_interior {
+        (0, 0)
+    } else {
+        let bucket_sz = if is_prop_tier
+            || matches!(alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive)
+        {
+            PROP_BUCKET_SIZE
+        } else if layer == -1 || matches!(alpha_mode, AlphaMode::TerrainSplat) {
+            TERRAIN_BUCKET_SIZE
+        } else {
+            LARGE_BUCKET_SIZE
+        };
+        (
+            (center.x / bucket_sz).floor() as i32,
+            (center.y / bucket_sz).floor() as i32,
+        )
+    }
+}
+
+pub(crate) fn sort_rebatched(out: &mut [MeshBatch]) {
+    out.sort_by(|a, b| {
+        let rank = |m: AlphaMode| match m {
+            AlphaMode::Opaque => 0u8,
+            AlphaMode::TerrainSplat => 1,
+            AlphaMode::AlphaTest(_) => 2,
+            AlphaMode::AlphaBlend => 3,
+            AlphaMode::Additive => 4,
+        };
+        rank(a.alpha_mode)
+            .cmp(&rank(b.alpha_mode))
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then_with(|| a.texture_path.cmp(&b.texture_path))
+            .then_with(|| a.aabb.min.x.total_cmp(&b.aabb.min.x))
+            .then_with(|| a.aabb.min.y.total_cmp(&b.aabb.min.y))
+    });
 }
 
 fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> {
@@ -157,24 +202,8 @@ fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> 
         if is_prop_tier {
             b.max_draw_dist = UNIFIED_PROP_DRAW_DIST;
         }
-        let (bx, by) = if is_interior {
-            (0, 0)
-        } else {
-            let bucket_sz = if is_prop_tier
-                || matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive)
-            {
-                PROP_BUCKET_SIZE
-            } else if b.layer == -1 || matches!(b.alpha_mode, AlphaMode::TerrainSplat) {
-                TERRAIN_BUCKET_SIZE
-            } else {
-                LARGE_BUCKET_SIZE
-            };
-            let c = b.aabb.center();
-            (
-                (c.x / bucket_sz).floor() as i32,
-                (c.y / bucket_sz).floor() as i32,
-            )
-        };
+        let (bx, by) =
+            compute_rebatch_bucket(b.aabb.center(), is_interior, is_prop_tier, b.alpha_mode, b.layer);
         let key = RebatchKey {
             bucket_x: bx,
             bucket_y: by,
@@ -203,22 +232,57 @@ fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> 
     }
 
     let mut out: Vec<MeshBatch> = map.into_values().collect();
-    out.sort_by(|a, b| {
-        let rank = |m: AlphaMode| match m {
-            AlphaMode::Opaque => 0u8,
-            AlphaMode::TerrainSplat => 1,
-            AlphaMode::AlphaTest(_) => 2,
-            AlphaMode::AlphaBlend => 3,
-            AlphaMode::Additive => 4,
-        };
-        rank(a.alpha_mode)
-            .cmp(&rank(b.alpha_mode))
-            .then_with(|| a.layer.cmp(&b.layer))
-            .then_with(|| a.texture_path.cmp(&b.texture_path))
-            .then_with(|| a.aabb.min.x.total_cmp(&b.aabb.min.x))
-            .then_with(|| a.aabb.min.y.total_cmp(&b.aabb.min.y))
-    });
+    sort_rebatched(&mut out);
     out
+}
+
+/// Optimize a single NIF-local static mesh batch before inserting it into `statics.obstm`.
+///
+/// - `lod_bucket == 0`: interior / un-decimated (exact duplicate vertex weld only).
+/// - `lod_bucket == 1`: exterior large architecture/rocks (smooth weld + foliage-safe QEM).
+/// - `lod_bucket >= 2`: exterior distance-culled props/clutter (smooth weld + tighter QEM).
+///
+/// `local_diag` bounds the local-space QEM RMS error proportionally for small props so upscaled
+/// instances never collapse flat while preserving full simplification on large cliffs/buildings.
+pub fn optimize_local_static_batch(
+    batch: &mut MeshBatch,
+    lod_bucket: u8,
+    lod_ratio: f32,
+    local_diag: f32,
+) {
+    let lod_ratio = lod_ratio.clamp(0.15, 1.0);
+    let can_decimate = lod_bucket > 0
+        && lod_ratio < 0.995
+        && batch.layer == 0
+        && matches!(batch.alpha_mode, AlphaMode::Opaque);
+
+    if can_decimate {
+        weld_batch_vertices_smooth(batch);
+    } else {
+        weld_batch_vertices(batch);
+    }
+
+    if !can_decimate || batch.indices.len() / 3 < 24 {
+        return;
+    }
+
+    let is_prop = lod_bucket >= 2;
+    let eff_ratio = if is_prop {
+        (lod_ratio * 0.62).clamp(0.20, 0.95)
+    } else {
+        (lod_ratio * 0.78).clamp(0.25, 0.98)
+    };
+    let diag = if local_diag.is_finite() && local_diag > 0.0 {
+        local_diag as f64
+    } else {
+        256.0
+    };
+    let max_err_dist = if is_prop {
+        (diag * 0.05).clamp(1.0, 14.0)
+    } else {
+        (diag * 0.04).clamp(1.0, 10.5)
+    };
+    decimate_batch_qem(batch, eff_ratio, max_err_dist);
 }
 
 fn optimize_batch(batch: &mut MeshBatch, is_interior: bool, lod_ratio: f32) {

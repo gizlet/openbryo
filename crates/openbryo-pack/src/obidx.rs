@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use openbryo_formats::esm::{
     AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, BaseObject, BodyPartEntry,
     BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta, ClmtRecord, CmnyRecord,
+    CELL_REF_COUNT_UNKNOWN,
     CompiledScript, Condition, ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
     DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord,
     FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord,
@@ -3175,6 +3176,7 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
         None => w.write_u8(0),
     }
     w.write_opt_u32(c.music_type_id);
+    w.write_u32(c.ref_count);
 }
 
 fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
@@ -3213,6 +3215,11 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
     } else {
         None
     };
+    let ref_count = if version >= 17 {
+        r.read_u32()?
+    } else {
+        CELL_REF_COUNT_UNKNOWN
+    };
     Ok(CellMeta {
         form_id,
         edid,
@@ -3227,6 +3234,7 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         owner_id,
         owner_rank,
         music_type_id,
+        ref_count,
     })
 }
 
@@ -3683,6 +3691,7 @@ mod tests {
                 owner_id: Some(0x104C78),
                 owner_rank: Some(1),
                 music_type_id: Some(0x00090907),
+                ref_count: 42,
             }],
             vec![WorldMeta {
                 form_id: 0x000DA726,
@@ -3704,6 +3713,7 @@ mod tests {
                     owner_id: None,
                     owner_rank: None,
                     music_type_id: None,
+                    ref_count: 17,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
             }],
