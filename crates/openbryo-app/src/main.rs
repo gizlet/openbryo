@@ -1,6 +1,7 @@
 mod authentic_polish_test;
 mod ch1_complete_test;
 mod engine_b1_test;
+mod engine_b2_test;
 mod engine_stage1_test;
 mod engine_stage2_test;
 mod engine_stage3_test;
@@ -157,7 +158,7 @@ use openbryo_world::minigames::{
 use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
 use openbryo_world::worldmap::{
     check_map_marker_proximity_discovery, reveal_all_map_markers, reveal_map_marker,
-    validate_fast_travel, FastTravelDestination, WorldMapData,
+    validate_fast_travel_from_world, FastTravelDestination, WorldMapData,
 };
 use openbryo_world::Vertex;
 
@@ -231,6 +232,7 @@ struct CliArgs {
     test_engine_stage3: bool,
     test_engine_stage4: bool,
     test_engine_b1: bool,
+    test_engine_b2: bool,
     bench_pack: bool,
     cam_override: Option<(Vec3, f32, f32)>,
 }
@@ -238,7 +240,7 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut cell = "GSDocMitchellHouse".to_string();
-    let mut world = "WastelandNV".to_string();
+    let mut world = String::new();
     let mut radius = 1i32;
     let mut max_tex = 512u32;
     let mut compact_tex = true;
@@ -291,6 +293,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_stage3 = false;
     let mut test_engine_stage4 = false;
     let mut test_engine_b1 = false;
+    let mut test_engine_b2 = false;
     let mut bench_pack = false;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
@@ -423,6 +426,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-stage3" => test_engine_stage3 = true,
             "--test-engine-stage4" => test_engine_stage4 = true,
             "--test-engine-b1" => test_engine_b1 = true,
+            "--test-engine-b2" => test_engine_b2 = true,
             "--bench-pack" => bench_pack = true,
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
@@ -489,6 +493,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_stage3,
         test_engine_stage4,
         test_engine_b1,
+        test_engine_b2,
         bench_pack,
         cam_override,
     })
@@ -525,7 +530,7 @@ fn print_usage() {
          OPTIONS:\n\
            --data <DIR>            Path to raw or packed game Data/ directory (required)\n\
            --cell <NAME|X,Y>       Interior EDID or exterior cell/grid (default: GSDocMitchellHouse)\n\
-           --world <EDID>          Worldspace EDID (default: WastelandNV)\n\
+           --world <EDID>          Worldspace EDID (default: primary worldspace in ESM)\n\
            --radius <N>            Exterior cell grid radius (default: 1)\n\
            --hour <0.0..24.0>      Time of day in hours (default: 15.5 Mojave afternoon)\n\
            --draw-dist <MULT>      Prop distance-culling multiplier (default: 1.0, 0=off)\n\
@@ -574,6 +579,7 @@ fn print_usage() {
           --test-engine-stage3    Run automated Generic Engine Stage 3 .lip Lip-Sync, MUSC Music Director & Explosive/Knockdown Physics tests\n\
           --test-engine-stage4    Run automated Generic Engine Stage 4 World LOD, Caravan/Casino Minigames & SCDA Opcode tests\n\
           --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
+          --test-engine-b2        Run automated Engine Phase B.2 Multi-WRLD Worldspaces, Cross-World Portals, LOD & Pure Spawner tests\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -649,46 +655,55 @@ pub(crate) fn load_scene_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<Scene> {
+    let resolved_ext: Option<(&str, i32, i32)> = match target {
+        CellTarget::Grid(gx, gy) => {
+            let w = esm
+                .find_world(world_edid)
+                .map(|wm| wm.edid.as_str())
+                .unwrap_or(world_edid);
+            Some((w, *gx, *gy))
+        }
+        CellTarget::Name(name) if esm.find_interior_cell(name).is_none() => esm
+            .find_exterior_cell_by_edid(world_edid, name)
+            .and_then(|(w, c)| c.grid.map(|(gx, gy)| (w.edid.as_str(), gx, gy))),
+        _ => None,
+    };
+    let eff_world = resolved_ext.map(|(w, _, _)| w).unwrap_or(world_edid);
     if let Some(pack) = packed {
-        if radius > 0 && pack.has_individual_tiles(world_edid) {
-            let ext_grid = match target {
-                CellTarget::Grid(gx, gy) => Some((*gx, *gy)),
-                CellTarget::Name(name) if esm.find_interior_cell(name).is_none() => esm
-                    .find_exterior_cell_by_edid(world_edid, name)
-                    .and_then(|(_, c)| c.grid),
-                _ => None,
-            };
-            if let Some((gx, gy)) = ext_grid {
-                if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
-                    esm,
-                    world_edid,
-                    gx,
-                    gy,
-                    radius,
-                    nif_cache,
-                    0,
-                    |tx, ty| {
-                        Ok(pack
-                            .load_exterior_tile(world_edid, tx, ty)?
-                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                    },
-                ) {
-                    apply_esm_plugin_names_to_scene(&mut scene, esm);
-                    return Ok(scene);
+        if radius > 0 {
+            if let Some((w, gx, gy)) = resolved_ext {
+                if pack.has_individual_tiles(w) {
+                    if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
+                        esm,
+                        w,
+                        gx,
+                        gy,
+                        radius,
+                        nif_cache,
+                        0,
+                        |tx, ty| {
+                            Ok(pack
+                                .load_exterior_tile(w, tx, ty)?
+                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                        },
+                    ) {
+                        apply_esm_plugin_names_to_scene(&mut scene, esm);
+                        return Ok(scene);
+                    }
                 }
             }
         }
-        if let Some(mut scene) = pack.try_load_scene(world_edid, target)? {
+        if let Some(mut scene) = pack.try_load_scene(eff_world, target)? {
             apply_esm_plugin_names_to_scene(&mut scene, esm);
             return Ok(scene);
         }
     }
-    let mut scene = load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)?;
+    let mut scene = load_scene_cached(vfs, esm, eff_world, target, radius, nif_cache)?;
     apply_esm_plugin_names_to_scene(&mut scene, esm);
     Ok(scene)
 }
 
-fn load_door_destination_any(
+pub(crate) fn load_door_destination_any(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -2159,7 +2174,7 @@ fn slew_angle_rad(current: f32, target: f32, alpha: f32) -> f32 {
 /// AND Standalone `PackedData` v13 individual 1×1 `.obcell` tiles!) so walking across exterior
 /// cell borders streams new Mojave tiles seamlessly while holding RAM `< 256 MiB`.
 #[allow(clippy::too_many_arguments)]
-fn load_scene_and_streamer(
+pub(crate) fn load_scene_and_streamer(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -2168,23 +2183,30 @@ fn load_scene_and_streamer(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<(Scene, Option<WorldStreamer>)> {
-    let ext_grid = match target {
-        CellTarget::Grid(gx, gy) => Some((*gx, *gy)),
+    let resolved_ext: Option<(&str, i32, i32)> = match target {
+        CellTarget::Grid(gx, gy) => {
+            let w = esm
+                .find_world(world_edid)
+                .map(|wm| wm.edid.as_str())
+                .unwrap_or(world_edid);
+            Some((w, *gx, *gy))
+        }
         CellTarget::Name(name) => {
             if esm.find_interior_cell(name).is_none() {
                 esm.find_exterior_cell_by_edid(world_edid, name)
-                    .and_then(|(_, c)| c.grid)
+                    .and_then(|(w, c)| c.grid.map(|(gx, gy)| (w.edid.as_str(), gx, gy)))
             } else {
                 None
             }
         }
     };
+    let eff_world = resolved_ext.map(|(w, _, _)| w).unwrap_or(world_edid);
     if let Some(ds) = packed {
-        if let Some((gx, gy)) = ext_grid {
-            if ds.has_individual_tiles(world_edid) {
+        if let Some((w, gx, gy)) = resolved_ext {
+            if ds.has_individual_tiles(w) {
                 if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
                     esm,
-                    world_edid,
+                    w,
                     gx,
                     gy,
                     radius,
@@ -2192,7 +2214,7 @@ fn load_scene_and_streamer(
                     0,
                     |tx, ty| {
                         Ok(ds
-                            .load_exterior_tile(world_edid, tx, ty)?
+                            .load_exterior_tile(w, tx, ty)?
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
@@ -2202,17 +2224,17 @@ fn load_scene_and_streamer(
             }
         }
     } else if esm.path().is_file() {
-        if let Some((gx, gy)) = ext_grid {
+        if let Some((w, gx, gy)) = resolved_ext {
             let (streamer, scene) =
-                WorldStreamer::open(vfs, esm, world_edid, gx, gy, radius, nif_cache)?;
+                WorldStreamer::open(vfs, esm, w, gx, gy, radius, nif_cache)?;
             return Ok((scene, Some(streamer)));
         }
     }
-    let scene = load_scene_any(packed, vfs, esm, world_edid, target, radius, nif_cache)?;
+    let scene = load_scene_any(packed, vfs, esm, eff_world, target, radius, nif_cache)?;
     Ok((scene, None))
 }
 
-fn load_door_and_streamer(
+pub(crate) fn load_door_and_streamer(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -2496,9 +2518,11 @@ fn build_weapon_mod_ui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pipboy_ui(
     esm: &EsmIndex,
     scene: &Scene,
+    world_edid: &str,
     player: &PlayerController,
     rpg: &RpgState,
     runtimes: &[ActorRuntime],
@@ -2917,7 +2941,7 @@ fn build_pipboy_ui(
         map_mode: pb.map_mode,
         world_map: if pb.tab == PipBoyTab::Map && pb.map_mode == PipBoyMapMode::World {
             Some(build_world_map_ui(
-                esm, scene, player, rpg, runtimes, pb, hour, lang,
+                esm, scene, world_edid, player, rpg, runtimes, pb, hour, lang,
             ))
         } else {
             None
@@ -2942,9 +2966,11 @@ fn build_pipboy_ui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_world_map_ui(
     esm: &EsmIndex,
     scene: &Scene,
+    world_edid: &str,
     player: &PlayerController,
     rpg: &RpgState,
     runtimes: &[ActorRuntime],
@@ -2955,10 +2981,21 @@ fn build_world_map_ui(
     let enemies_nearby = runtimes
         .iter()
         .any(|rt| rt.is_alive_active() && rt.hostile && rt.pos.sub(player.foot_pos).length() < 1600.0);
+    let eff_world = if !world_edid.trim().is_empty() {
+        world_edid
+    } else if !scene.is_interior {
+        scene
+            .cell_form_id
+            .and_then(|cid| esm.world_for_cell_id(cid))
+            .map(|w| w.edid.as_str())
+            .unwrap_or_else(|| esm.default_world_edid())
+    } else {
+        esm.default_world_edid()
+    };
     let data = WorldMapData::build(
         esm,
         rpg,
-        "WastelandNV",
+        eff_world,
         player.foot_pos,
         player.yaw_deg,
         scene.is_interior,
@@ -3392,9 +3429,11 @@ fn format_choice_prompt_for_lang(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_hud_state(
     esm: &EsmIndex,
     scene: &Scene,
+    world_edid: &str,
     player: &PlayerController,
     rpg: &mut RpgState,
     runtimes: &[ActorRuntime],
@@ -3781,6 +3820,7 @@ fn build_hud_state(
         AppOverlay::PipBoy(pb) => UiOverlay::PipBoy(build_pipboy_ui(
             esm,
             scene,
+            world_edid,
             player,
             rpg,
             runtimes,
@@ -5292,7 +5332,7 @@ fn main() {
         return;
     }
 
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}\nRun with --help for usage.");
@@ -5432,6 +5472,11 @@ fn main() {
                 }
             }
         }
+    }
+    if args.world.trim().is_empty() {
+        args.world = esm.default_world_edid().to_string();
+    } else if let Some(wm) = esm.find_world(&args.world) {
+        args.world = wm.edid.clone();
     }
     let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     println!(
@@ -5745,6 +5790,20 @@ fn main() {
             &args.world,
         ) {
             eprintln!("Engine Phase B.1 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_engine_b2 {
+        if let Err(e) = engine_b2_test::run_test_engine_b2(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.data_dir,
+            &args.world,
+        ) {
+            eprintln!("Engine Phase B.2 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -6192,9 +6251,32 @@ fn main() {
                 args.hour,
             );
         }
+        let resolved_world_edid = if !scene.is_interior {
+            world_streamer
+                .as_ref()
+                .map(|st| st.world_edid.clone())
+                .or_else(|| {
+                    scene
+                        .cell_form_id
+                        .and_then(|cid| esm.world_for_cell_id(cid))
+                        .map(|w| w.edid.clone())
+                })
+                .filter(|w| !w.is_empty())
+                .unwrap_or_else(|| {
+                    if world_edid.is_empty() {
+                        esm.default_world_edid().to_string()
+                    } else {
+                        world_edid.to_string()
+                    }
+                })
+        } else if world_edid.is_empty() {
+            esm.default_world_edid().to_string()
+        } else {
+            world_edid.to_string()
+        };
         Ok(ActiveWorld {
             current_cell: cell_spec.to_string(),
-            world_edid: world_edid.to_string(),
+            world_edid: resolved_world_edid,
             scene,
             world_streamer,
             runtimes,
@@ -8824,10 +8906,20 @@ fn main() {
         } else {
             None
         };
+        let shot_world_edid = if !scene.is_interior {
+            scene
+                .cell_form_id
+                .and_then(|cid| esm.world_for_cell_id(cid))
+                .map(|w| w.edid.as_str())
+                .unwrap_or(args.world.as_str())
+        } else {
+            args.world.as_str()
+        };
         let mut hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
                 scene,
+                shot_world_edid,
                 player,
                 &mut rpg,
                 runtimes,
@@ -8908,8 +9000,9 @@ fn main() {
         sync_world_lod_for_scene(
             &mut shot_world_lod,
             &mut renderer,
+            &esm,
             scene,
-            &args.world,
+            shot_world_edid,
             camera.pos,
             &vfs,
             packed.as_ref().and_then(PackedDataset::world_lod),
@@ -9300,6 +9393,9 @@ fn main() {
     let mut placed_explosives: Vec<PlacedExplosive> = Vec::new();
     let mut active_projectiles: Vec<ActiveProjectile> = Vec::new();
     let mut weather_engine = WeatherEngine::from_esm(&esm);
+    if let Some(aw) = active_world.as_mut() {
+        apply_world_environment(&esm, &aw.scene, &aw.world_edid, &mut weather_engine, &mut aw.director, true);
+    }
     let mut music_director = MusicDirector::from_data_dir(&args.data_dir);
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
@@ -9981,6 +10077,7 @@ fn main() {
                         } else {
                             None
                         };
+                        apply_world_environment(&esm, &aw.scene, &aw.world_edid, &mut weather_engine, &mut aw.director, true);
                         active_world = Some(aw);
                         apply_radio_station(
                             radio_station,
@@ -10025,11 +10122,16 @@ fn main() {
                             tex_pack,
                         );
                         let target = CellTarget::parse(&sd.cell_spec);
+                        let menu_load_world = if sd.world_edid.trim().is_empty() {
+                            esm.default_world_edid().to_string()
+                        } else {
+                            sd.world_edid.clone()
+                        };
                         match load_scene_and_streamer(
                             packed.as_ref(),
                             &vfs,
                             &esm,
-                            &sd.world_edid,
+                            &menu_load_world,
                             &target,
                             args.radius,
                             &mut nif_cache,
@@ -10098,6 +10200,12 @@ fn main() {
                                     &mut radiant,
                                 );
                                 let mut director = ScriptDirector::new();
+                                let loaded_world = if sd.world_edid.trim().is_empty() {
+                                    esm.default_world_edid().to_string()
+                                } else {
+                                    sd.world_edid.clone()
+                                };
+                                apply_world_environment(&esm, &next_scene, &loaded_world, &mut weather_engine, &mut director, true);
                                 let dir_init = director.on_enter_cell(
                                     &next_scene,
                                     &esm,
@@ -10123,7 +10231,7 @@ fn main() {
                                     director,
                                     player,
                                     current_cell: sd.cell_spec,
-                                    world_edid: sd.world_edid,
+                                    world_edid: loaded_world,
                                 });
                                 apply_radio_station(
                                     radio_station,
@@ -11698,9 +11806,10 @@ fn main() {
                                 }
                                 if nav_accept {
                                     if let Some(mk) = wm.markers.get(pb.world_map_selected) {
-                                        match validate_fast_travel(
+                                        match validate_fast_travel_from_world(
                                             &esm,
                                             &rpg,
+                                            world_edid,
                                             mk.form_id,
                                             player.foot_pos,
                                             scene.is_interior,
@@ -13896,11 +14005,16 @@ fn main() {
                 tex_pack,
             );
             let next_target = CellTarget::parse(&sd.cell_spec);
+            let load_world = if sd.world_edid.trim().is_empty() {
+                esm.default_world_edid().to_string()
+            } else {
+                sd.world_edid.clone()
+            };
             match load_scene_and_streamer(
                 packed.as_ref(),
                 &vfs,
                 &esm,
-                &sd.world_edid,
+                &load_world,
                 &next_target,
                 args.radius,
                 &mut nif_cache,
@@ -13963,7 +14077,13 @@ fn main() {
                     hour = sd.hour;
                     play_time_secs = sd.play_time_secs as f64;
                     *current_cell = sd.cell_spec;
-                    *world_edid = sd.world_edid;
+                    *world_edid = if sd.world_edid.trim().is_empty() {
+                        esm.default_world_edid().to_string()
+                    } else {
+                        sd.world_edid
+                    };
+                    let _ = renderer.evict_unreferenced_textures(true);
+                    apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
                     let dir_load = director.on_enter_cell(
                         scene,
                         &esm,
@@ -14139,13 +14259,22 @@ fn main() {
                             },
                         );
                         *scene = next_scene;
-                        *world_streamer = next_streamer;
+                        let mut next_streamer = next_streamer;
+                        if let DoorCellTarget::Exterior { world_edid: dest_w, .. } = dest_target {
+                            *world_edid = dest_w.clone();
+                        }
                         *radiant = RadiantAiState::new_with_portal_graph(
                             scene,
                             Some(portal_graph.clone()),
                         );
                         actor_skin_bufs.clear();
                         renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        let _ = renderer.evict_unreferenced_textures(true);
+                        if let Some(st) = next_streamer.as_mut() {
+                            st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
+                        }
+                        *world_streamer = next_streamer;
+                        apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, false);
                         *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                         sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                         let keep_walk = player.walk_mode;
@@ -14297,6 +14426,7 @@ fn main() {
                     );
                     *current_cell = ft_dest.cell_spec;
                     *world_edid = ft_dest.world_edid;
+                    apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -14420,6 +14550,8 @@ fn main() {
                     );
                     *current_cell = dest_cell;
                     *world_edid = dest_world;
+                    let _ = renderer.evict_unreferenced_textures(true);
+                    apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -15271,7 +15403,10 @@ fn main() {
                                             },
                                         );
                                         *scene = next_scene;
-                                        *world_streamer = next_streamer;
+                                        let mut next_streamer = next_streamer;
+                                        if let DoorCellTarget::Exterior { world_edid: dest_w, .. } = dest_target {
+                                            *world_edid = dest_w.clone();
+                                        }
                                         *radiant = RadiantAiState::new_with_portal_graph(
                                             scene,
                                             Some(portal_graph.clone()),
@@ -15293,6 +15428,12 @@ fn main() {
                                             args.max_tex,
                                             args.compact_tex,
                                         );
+                                        let _ = renderer.evict_unreferenced_textures(true);
+                                        if let Some(st) = next_streamer.as_mut() {
+                                            st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
+                                        }
+                                        *world_streamer = next_streamer;
+                                        apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, false);
                                         *runtimes =
                                             ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                                         sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
@@ -16287,7 +16428,81 @@ fn main() {
                     args.compact_tex,
                 );
             }
-            if let Some(mpos) = dir_out.player_moved_to {
+            if let Some((tp_target, tp_pos, tp_yaw_deg, with_fade)) = dir_out.player_teleport {
+                if let Ok((mut next_scene, mut next_streamer)) = load_door_and_streamer(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    &tp_target,
+                    args.radius,
+                    &mut nif_cache,
+                ) {
+                    let yaw_deg = tp_yaw_deg.unwrap_or(player.yaw_deg);
+                    let _ = transfer_followers_through_portal(
+                        scene,
+                        runtimes,
+                        radiant,
+                        &next_scene,
+                        tp_pos,
+                        yaw_deg.to_radians(),
+                        &esm,
+                        &mut rpg,
+                        &mut actor_templates,
+                    );
+                    let _ = reconcile_scene_actors(
+                        &mut next_scene,
+                        &esm,
+                        &rpg,
+                        &mut actor_templates,
+                        if packed.is_none() { Some(&vfs) } else { None },
+                        |aid, bid| {
+                            packed
+                                .as_ref()
+                                .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                        },
+                    );
+                    *scene = next_scene;
+                    if let DoorCellTarget::Exterior { world_edid: dest_w, .. } = &tp_target {
+                        *world_edid = dest_w.clone();
+                    }
+                    *radiant =
+                        RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
+                    actor_skin_bufs.clear();
+                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    let _ = renderer.evict_unreferenced_textures(true);
+                    if let Some(st) = next_streamer.as_mut() {
+                        st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
+                    }
+                    *world_streamer = next_streamer;
+                    *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                    sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
+                    let keep_walk = player.walk_mode;
+                    *player = PlayerController::spawn_grounded(
+                        tp_pos,
+                        yaw_deg,
+                        0.0,
+                        true,
+                        keep_walk,
+                        &scene.collider,
+                    );
+                    *current_cell = scene.name.clone();
+                    apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
+                    let _ = director.on_enter_cell(
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
+                    if with_fade {
+                        scene_fade_timer = 0.35;
+                        scene_fade_duration = 0.35;
+                        scene_fade_warm = false;
+                    }
+                }
+            } else if let Some(mpos) = dir_out.player_moved_to {
                 let keep_walk = player.walk_mode;
                 *player = PlayerController::spawn_grounded(
                     mpos,
@@ -17024,6 +17239,7 @@ fn main() {
             sync_world_lod_for_scene(
                 &mut world_lod,
                 &mut renderer,
+                &esm,
                 scene,
                 world_edid,
                 player.foot_pos,
@@ -17090,6 +17306,7 @@ fn main() {
                 Some(build_hud_state(
                     &esm,
                     scene,
+                    world_edid,
                     player,
                     &mut rpg,
                     runtimes,
@@ -17350,15 +17567,41 @@ fn main() {
     audio.shutdown(&window);
 }
 
+/// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
+/// through `WNAM` / `PNAM` inheritance automatically).
+fn apply_world_environment(
+    esm: &EsmIndex,
+    scene: &Scene,
+    world_edid: &str,
+    weather_engine: &mut WeatherEngine,
+    director: &mut ScriptDirector,
+    immediate: bool,
+) {
+    if scene.is_interior {
+        return;
+    }
+    let world = scene
+        .cell_form_id
+        .and_then(|cid| esm.world_for_cell_id(cid))
+        .or_else(|| esm.find_world(world_edid));
+    if let Some(w) = world {
+        weather_engine.set_world_climate(esm, w, immediate);
+        director.set_world_image_space(esm.resolve_world_image_space(w));
+    }
+}
+
 /// Lazily synchronize the `WorldLodManager` & GPU 2-pass World LOD cache for the active scene.
-/// - Clears GPU LOD immediately when entering an interior cell.
+/// - Clears GPU LOD immediately when entering an interior cell or switching LOD source worldspaces.
+/// - Resolves `PNAM & WORLD_PNAM_USE_LOD` and falls back up the `WNAM` parent chain when a child
+///   worldspace has no LOD NIFs of its own (e.g. `TheFortWorld` -> `WastelandNV`).
 /// - On packed datasets without `world_lod.oblod` (Pack v13–v15), stays cleanly empty so the
-///   renderer keeps the existing procedural Mojave horizon skyline.
+///   renderer keeps the existing procedural horizon skyline.
 /// - O(1) no-op on subsequent frames until the player crosses into a new exterior cell.
 #[allow(clippy::too_many_arguments)]
 fn sync_world_lod_for_scene(
     world_lod: &mut Option<WorldLodManager>,
     renderer: &mut Renderer,
+    esm: &EsmIndex,
     scene: &Scene,
     world_edid: &str,
     ref_pos: Vec3,
@@ -17372,21 +17615,69 @@ fn sync_world_lod_for_scene(
         }
         return;
     }
-    let w_lower = world_edid.trim().to_ascii_lowercase();
+    let cur_world = scene
+        .cell_form_id
+        .and_then(|cid| esm.world_for_cell_id(cid))
+        .or_else(|| esm.find_world(world_edid));
+    let (lod_world_lower, query_pos, is_parent_fallback) = if let Some(cw) = cur_world {
+        let cw_low = cw.edid.trim().to_ascii_lowercase();
+        let fast_match = !cw.use_parent_flag(openbryo_formats::esm::WORLD_PNAM_USE_LOD)
+            && world_lod
+                .as_ref()
+                .map(|m| m.world_edid() == cw_low && m.has_catalog())
+                .unwrap_or(false);
+        if fast_match {
+            (cw_low, ref_pos, false)
+        } else {
+            let src = esm.resolve_world_lod_source_with(cw, |cand| {
+                if let Some(lp) = lod_pack {
+                    lp.has_world(&cand.edid)
+                } else if is_packed {
+                    false
+                } else {
+                    let cl = cand.edid.trim().to_ascii_lowercase();
+                    vfs.exists(&format!("lodsettings\\{cl}.dlodsettings"))
+                        || vfs
+                            .find_first_with_prefix(&format!("meshes\\landscape\\lod\\{cl}\\"), ".nif")
+                            .is_some()
+                }
+            });
+            if let Some(sw) = src {
+                let fallback = sw.form_id != cw.form_id;
+                let qpos = if fallback {
+                    let pxy = esm
+                        .project_world_pos_to_ancestor(cw, sw.form_id, [ref_pos.x, ref_pos.y])
+                        .unwrap_or([ref_pos.x, ref_pos.y]);
+                    Vec3::new(pxy[0], pxy[1], ref_pos.z)
+                } else {
+                    ref_pos
+                };
+                (sw.edid.trim().to_ascii_lowercase(), qpos, fallback)
+            } else {
+                (cw_low, ref_pos, false)
+            }
+        }
+    } else {
+        (world_edid.trim().to_ascii_lowercase(), ref_pos, false)
+    };
     let needs_init = match world_lod.as_ref() {
-        Some(mgr) => mgr.world_edid() != w_lower,
+        Some(mgr) => mgr.world_edid() != lod_world_lower,
         None => true,
     };
     if needs_init {
         renderer.clear_world_lod();
         let catalog = if let Some(lp) = lod_pack {
-            lp.to_catalog(&w_lower)
+            lp.to_catalog(&lod_world_lower)
         } else if is_packed {
-            WorldLodCatalog::new(&w_lower)
+            WorldLodCatalog::new(&lod_world_lower)
         } else {
-            WorldLodCatalog::discover_from_vfs(vfs, &w_lower)
+            WorldLodCatalog::discover_from_vfs(vfs, &lod_world_lower)
         };
-        *world_lod = Some(WorldLodManager::new(catalog));
+        if let Some(mgr) = world_lod.as_mut() {
+            mgr.switch_catalog(catalog);
+        } else {
+            *world_lod = Some(WorldLodManager::new(catalog));
+        }
     }
     let Some(mgr) = world_lod.as_mut() else {
         return;
@@ -17394,12 +17685,22 @@ fn sync_world_lod_for_scene(
     if !mgr.has_catalog() {
         return;
     }
-    let player_cell = world_pos_to_grid(ref_pos.x, ref_pos.y);
-    let active_cells: HashSet<(i32, i32)> = scene.collider.terrain().cells().keys().copied().collect();
+    let player_cell = world_pos_to_grid(query_pos.x, query_pos.y);
+    let active_cells: HashSet<(i32, i32)> = if is_parent_fallback {
+        HashSet::new()
+    } else {
+        scene
+            .collider
+            .terrain()
+            .cells()
+            .keys()
+            .copied()
+            .collect()
+    };
     let catalog_ref = mgr.catalog().clone();
     let delta = mgr.update_with_loader(player_cell, &active_cells, |key| {
         if let Some(lp) = lod_pack {
-            lp.read_tile_mesh(&w_lower, key).ok().flatten()
+            lp.read_tile_mesh(&lod_world_lower, key).ok().flatten()
         } else {
             catalog_ref
                 .tiles

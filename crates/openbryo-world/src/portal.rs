@@ -19,9 +19,6 @@ use crate::scene::Scene;
 use crate::script::PLAYER_REF_ID;
 use crate::terrain::TerrainHeightMap;
 
-/// Default exterior worldspace FormID (`WastelandNV`) fallback when an exterior scene has no world ID.
-pub const WASTELAND_NV_WORLD_ID: u32 = 0x000D_A726;
-
 /// Canonical graph node inside `CellPortalGraph`: either a specific interior `CELL`
 /// or a continuous exterior `WRLD` worldspace (whose grid cells are walkable on foot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,11 +78,9 @@ impl PortalNode {
                     return Some(node);
                 }
             }
-            if let Some(w) = esm.find_world("WastelandNV").or_else(|| esm.worlds.first()) {
-                Some(Self::Worldspace(w.form_id))
-            } else {
-                Some(Self::Worldspace(WASTELAND_NV_WORLD_ID))
-            }
+            esm.default_world()
+                .or_else(|| esm.worlds.first())
+                .map(|w| Self::Worldspace(w.form_id))
         }
     }
 }
@@ -179,6 +174,24 @@ impl CellPortalGraph {
 
     pub fn node_count(&self) -> usize {
         self.adjacency.len()
+    }
+
+    /// Return all distinct exterior `WRLD` FormIDs participating as portal nodes (sorted).
+    pub fn worldspace_nodes(&self) -> Vec<u32> {
+        let mut set: HashSet<u32> = HashSet::new();
+        for (&node, edges) in &self.adjacency {
+            if let PortalNode::Worldspace(wid) = node {
+                set.insert(wid);
+            }
+            for e in edges {
+                if let PortalNode::Worldspace(wid) = e.to_node {
+                    set.insert(wid);
+                }
+            }
+        }
+        let mut out: Vec<u32> = set.into_iter().collect();
+        out.sort_unstable();
+        out
     }
 
     /// Return all outgoing `XTEL` portal hops from `node`.
@@ -360,9 +373,9 @@ pub fn describe_owner_at_pos(
     match owner {
         DoorOwner::Interior { cell_idx } => {
             if let Some(cm) = esm.interior_cells.get(cell_idx) {
-                (cm.form_id, cm.edid.clone(), "WastelandNV".to_string())
+                (cm.form_id, cm.edid.clone(), String::new())
             } else {
-                (0, String::new(), "WastelandNV".to_string())
+                (0, String::new(), String::new())
             }
         }
         DoorOwner::World { world_idx } => {
@@ -379,8 +392,10 @@ pub fn describe_owner_at_pos(
                     return (cm.form_id, cname, wm.edid.clone());
                 }
                 (wm.form_id, format!("{gx},{gy}"), wm.edid.clone())
+            } else if let Some(def) = esm.default_world() {
+                (def.form_id, def.edid.clone(), def.edid.clone())
             } else {
-                (WASTELAND_NV_WORLD_ID, "Goodsprings".to_string(), "WastelandNV".to_string())
+                (0, String::new(), String::new())
             }
         }
     }
@@ -389,7 +404,7 @@ pub fn describe_owner_at_pos(
 /// Resolve `(cell_form_id, cell_edid, world_edid)` for any interior/exterior `CELL` or `WRLD` FormID.
 pub fn describe_cell_id(esm: &EsmIndex, cell_id: u32) -> (u32, String, String) {
     if let Some(cm) = esm.interior_cells.iter().find(|c| c.form_id == cell_id) {
-        return (cm.form_id, cm.edid.clone(), "WastelandNV".to_string());
+        return (cm.form_id, cm.edid.clone(), String::new());
     }
     for wm in &esm.worlds {
         if wm.form_id == cell_id {
@@ -406,7 +421,7 @@ pub fn describe_cell_id(esm: &EsmIndex, cell_id: u32) -> (u32, String, String) {
             return (cm.form_id, cname, wm.edid.clone());
         }
     }
-    (cell_id, format!("Cell_{cell_id:08x}"), "WastelandNV".to_string())
+    (cell_id, format!("Cell_{cell_id:08x}"), String::new())
 }
 
 /// Dynamic cross-cell runtime placement of one moved/transitioned actor, persisted in `SaveData`.
@@ -1166,16 +1181,19 @@ pub fn scene_cell_identity(scene: &Scene, esm: &EsmIndex) -> (u32, String, Strin
             if scene.is_interior {
                 esm.find_interior_cell(&scene.name).map(|c| c.form_id)
             } else {
-                esm.find_world("WastelandNV").map(|w| w.form_id)
+                esm.default_world().map(|w| w.form_id)
             }
         })
         .unwrap_or(0);
     let world_edid = if scene.is_interior {
-        "WastelandNV".to_string()
+        String::new()
     } else {
-        esm.find_world("WastelandNV")
+        scene
+            .cell_form_id
+            .and_then(|id| esm.world_for_cell_id(id))
+            .or_else(|| esm.default_world())
             .map(|w| w.edid.clone())
-            .unwrap_or_else(|| "WastelandNV".to_string())
+            .unwrap_or_default()
     };
     (cid, scene.name.clone(), world_edid)
 }
@@ -1199,6 +1217,8 @@ fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use openbryo_formats::esm::{CellMeta, DoorPortalRecord, WorldMeta};
+
+    const WASTELAND_NV_WORLD_ID: u32 = 0x000D_A726;
     use std::path::PathBuf;
 
     fn make_two_interior_esm() -> EsmIndex {
@@ -1260,6 +1280,7 @@ mod tests {
             persistent_grup: None,
             cells: vec![gs_ext],
             grid_index,
+            ..WorldMeta::default()
         };
 
         let mut door_owners = HashMap::new();
@@ -1381,5 +1402,54 @@ mod tests {
         });
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.get(0x0010_4C68).unwrap().cell_name, "Goodsprings");
+    }
+
+    #[test]
+    fn cell_portal_graph_multi_world_bfs() {
+        let mut graph = CellPortalGraph::new();
+        let w_main = PortalNode::Worldspace(0x0001_0000);
+        let w_fs_n = PortalNode::Worldspace(0x0002_0000);
+        let w_fs_s = PortalNode::Worldspace(0x0003_0000);
+        let w_strip = PortalNode::Worldspace(0x0004_0000);
+        let i_l38 = PortalNode::InteriorCell(0x0005_0000);
+        let w_l38 = PortalNode::Worldspace(0x0006_0000);
+        let link = |g: &mut CellPortalGraph, id: u32, a: PortalNode, b: PortalNode, wname: &str| {
+            g.add_edge(PortalHop {
+                door_ref_id: id,
+                door_pos: Vec3::ZERO,
+                from_node: a,
+                to_node: b,
+                dest_door_ref_id: id + 1,
+                dest_cell_id: id + 2,
+                dest_cell_name: wname.into(),
+                dest_world_edid: wname.into(),
+                dest_pos: Vec3::ZERO,
+                dest_yaw_rad: 0.0,
+            });
+            g.add_edge(PortalHop {
+                door_ref_id: id + 1,
+                door_pos: Vec3::ZERO,
+                from_node: b,
+                to_node: a,
+                dest_door_ref_id: id,
+                dest_cell_id: id + 3,
+                dest_cell_name: "Back".into(),
+                dest_world_edid: "Back".into(),
+                dest_pos: Vec3::ZERO,
+                dest_yaw_rad: 0.0,
+            });
+        };
+        link(&mut graph, 0x100, w_main, w_fs_n, "FreesideNorthWorld");
+        link(&mut graph, 0x200, w_fs_n, w_fs_s, "FreesideWorld");
+        link(&mut graph, 0x300, w_fs_s, w_strip, "TheStripWorldNew");
+        link(&mut graph, 0x400, w_strip, i_l38, "");
+        link(&mut graph, 0x500, i_l38, w_l38, "Lucky38World");
+
+        assert_eq!(graph.worldspace_nodes().len(), 5);
+        let path = graph
+            .find_portal_path_nodes(w_main, w_l38, None, None)
+            .expect("multi-world path must resolve in 5 hops");
+        assert_eq!(path.len(), 5);
+        assert_eq!(path.last().unwrap().to_node, w_l38);
     }
 }

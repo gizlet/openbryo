@@ -370,29 +370,32 @@ pub fn stage_follower_crosscell_portal(
     rpg: &mut RpgState,
     nif_cache: &mut NifCache,
 ) -> Result<FollowerPortalStage, String> {
-    let gs_scene = load_scene_any(
+    // Sunny Smiles & Cheyenne live natively inside `GSProspectorSaloonInterior` in `FalloutNV.esm`
+    // (PR #28 removed the legacy synthetic exterior spawner). Recruit them there and escort them
+    // through two real XTEL doors: Saloon -> Goodsprings exterior -> Goodsprings General Store!
+    let saloon_scene = load_scene_any(
         packed,
         vfs,
         esm,
         world,
-        &CellTarget::Name("Goodsprings".into()),
+        &CellTarget::Name("GSProspectorSaloonInterior".into()),
         1,
         nif_cache,
     )
-    .map_err(|e| format!("Failed loading Goodsprings: {e}"))?;
-    templates.absorb_scene(&gs_scene);
+    .map_err(|e| format!("Failed loading GSProspectorSaloonInterior: {e}"))?;
+    templates.absorb_scene(&saloon_scene);
 
-    let sunny_idx_gs = gs_scene
+    let sunny_idx_saloon = saloon_scene
         .actors
         .iter()
         .position(|a| is_sunny_smiles(&a.edid, a.base_id, &a.name))
-        .ok_or("Sunny Smiles missing in Goodsprings exterior")?;
-    let sunny_ref_id = gs_scene.actors[sunny_idx_gs].form_id;
+        .ok_or("Sunny Smiles missing in GSProspectorSaloonInterior")?;
+    let sunny_ref_id = saloon_scene.actors[sunny_idx_saloon].form_id;
 
     // Activate follower/teammate state BEFORE building runtimes (same flag `SetPlayerTeammate 1` / `VCG02` Follow sets).
     rpg.sunny_following = true;
     rpg.player_teammates.insert(sunny_ref_id);
-    if let Some(ch) = gs_scene
+    if let Some(ch) = saloon_scene
         .actors
         .iter()
         .find(|a| is_cheyenne(&a.edid, a.base_id, &a.name))
@@ -400,8 +403,53 @@ pub fn stage_follower_crosscell_portal(
         rpg.player_teammates.insert(ch.form_id);
     }
 
+    let mut saloon_runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, rpg);
+    let saloon_radiant =
+        RadiantAiState::new_with_portal_graph(&saloon_scene, Some(portal_graph.clone()));
+    saloon_runtimes[sunny_idx_saloon].following_player = true;
+
+    let saloon_exit = saloon_scene
+        .doors
+        .iter()
+        .find(|d| matches!(d.dest_target, Some(DoorCellTarget::Exterior { .. })))
+        .ok_or("No exterior XTEL door found in GSProspectorSaloonInterior")?;
+    let exit_target = saloon_exit
+        .dest_target
+        .as_ref()
+        .ok_or("Saloon exit door missing dest_target")?;
+    let mut gs_scene = load_door_destination_any(packed, vfs, esm, exit_target, 1, nif_cache)
+        .map_err(|e| format!("Failed loading Goodsprings via Saloon exit door: {e}"))?;
+    templates.absorb_scene(&gs_scene);
+
+    let _ = transfer_followers_through_portal(
+        &saloon_scene,
+        &saloon_runtimes,
+        &saloon_radiant,
+        &gs_scene,
+        saloon_exit.dest_pos,
+        saloon_exit.dest_rot[2],
+        esm,
+        rpg,
+        templates,
+    );
+    let _ = reconcile_scene_actors(
+        &mut gs_scene,
+        esm,
+        rpg,
+        templates,
+        if packed.is_none() { Some(vfs) } else { None },
+        |aid, bid| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, aid, bid)),
+    );
+    let sunny_idx_gs = gs_scene
+        .actors
+        .iter()
+        .position(|a| a.form_id == sunny_ref_id)
+        .ok_or("Sunny Smiles missing in Goodsprings exterior after Saloon exit")?;
+
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, rpg);
-    let gs_radiant = RadiantAiState::new_with_portal_graph(&gs_scene, Some(portal_graph.clone()));
+    let mut gs_radiant =
+        RadiantAiState::new_with_portal_graph(&gs_scene, Some(portal_graph.clone()));
+    sync_reconciled_runtimes(&gs_scene, rpg, &mut gs_runtimes, &mut gs_radiant);
     gs_runtimes[sunny_idx_gs].following_player = true;
 
     // Find the real Goodsprings General Store (`GSGeneralStore`) exterior `XTEL` door — a cell

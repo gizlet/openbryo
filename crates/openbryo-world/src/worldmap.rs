@@ -160,6 +160,7 @@ pub struct FastTravelDestination {
 pub enum FastTravelBlockReason {
     DisabledByScript,
     Indoors,
+    BlockedByWorldspace,
     EnemiesNearby,
     Undiscovered,
     MarkerNotFound,
@@ -170,6 +171,7 @@ impl FastTravelBlockReason {
         match self {
             Self::DisabledByScript => "Fast travel is currently unavailable.",
             Self::Indoors => "You cannot fast travel from this location (indoors).",
+            Self::BlockedByWorldspace => "You cannot fast travel from this location.",
             Self::EnemiesNearby => "You cannot fast travel when enemies are nearby.",
             Self::Undiscovered => "You have not discovered this location yet.",
             Self::MarkerNotFound => "Selected map marker is unavailable.",
@@ -180,6 +182,7 @@ impl FastTravelBlockReason {
         match self {
             Self::DisabledByScript => "当前无法快速旅行。",
             Self::Indoors => "室内无法使用快速旅行。",
+            Self::BlockedByWorldspace => "当前区域无法使用快速旅行。",
             Self::EnemiesNearby => "附近有敌人，无法快速旅行！",
             Self::Undiscovered => "尚未发现该地点，无法快速旅行。",
             Self::MarkerNotFound => "目标地图标记不可用。",
@@ -199,10 +202,74 @@ impl WorldMapData {
         is_interior: bool,
         enemies_nearby: bool,
     ) -> Self {
-        let mut all_world_markers: Vec<&MapMarkerRecord> =
-            esm.map_markers_in_world(world_edid).collect();
-        if all_world_markers.is_empty() && !world_edid.eq_ignore_ascii_case("WastelandNV") {
-            all_world_markers = esm.map_markers_in_world("WastelandNV").collect();
+        let cur_world = esm
+            .find_world(world_edid)
+            .or_else(|| esm.default_world());
+        let world_allows_fast_travel = is_interior
+            || cur_world.map(|w| w.can_fast_travel()).unwrap_or(true);
+        let eff_fast_travel_enabled = rpg.fast_travel_enabled && world_allows_fast_travel;
+
+        // Resolve displayed worldspace & projected player XY:
+        // - If the current child worldspace sets `PNAM & WORLD_PNAM_USE_MAP`, project the player
+        //   up into its `WNAM` parent map via `ONAM` (matching vanilla FNV Strip/Freeside behavior).
+        // - Otherwise display the current worldspace's own markers if present; if none exist,
+        //   project into the nearest `WNAM` parent / primary worldspace that carries markers.
+        let mut display_world_edid = world_edid.to_string();
+        let mut eff_player_xy = [player_pos.x, player_pos.y];
+        let mut all_world_markers: Vec<&MapMarkerRecord> = Vec::new();
+        if let Some(cw) = cur_world {
+            if cw.use_parent_flag(openbryo_formats::esm::WORLD_PNAM_USE_MAP) {
+                let (map_w, proj_xy) = esm.project_world_pos_to_map_parent(cw, eff_player_xy);
+                let parent_markers: Vec<&MapMarkerRecord> =
+                    esm.map_markers_in_world(&map_w.edid).collect();
+                if !parent_markers.is_empty() {
+                    display_world_edid = map_w.edid.clone();
+                    eff_player_xy = proj_xy;
+                    all_world_markers = parent_markers;
+                }
+            }
+            if all_world_markers.is_empty() {
+                let own: Vec<&MapMarkerRecord> = esm.map_markers_in_world(&cw.edid).collect();
+                if !own.is_empty() {
+                    display_world_edid = cw.edid.clone();
+                    all_world_markers = own;
+                } else {
+                    let mut walker = cw;
+                    let mut xy = eff_player_xy;
+                    for _ in 0..8 {
+                        let Some(pw) = esm.parent_world(walker) else {
+                            break;
+                        };
+                        xy = walker.project_to_parent_xy(xy);
+                        walker = pw;
+                        let pm: Vec<&MapMarkerRecord> =
+                            esm.map_markers_in_world(&walker.edid).collect();
+                        if !pm.is_empty() {
+                            display_world_edid = walker.edid.clone();
+                            eff_player_xy = xy;
+                            all_world_markers = pm;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if all_world_markers.is_empty() {
+            let direct: Vec<&MapMarkerRecord> = esm.map_markers_in_world(world_edid).collect();
+            if !direct.is_empty() {
+                all_world_markers = direct;
+            } else {
+                let def = esm.default_world_edid();
+                if !def.is_empty() && !def.eq_ignore_ascii_case(world_edid) {
+                    display_world_edid = def.to_string();
+                    all_world_markers = esm.map_markers_in_world(def).collect();
+                } else if !esm.map_markers.is_empty() {
+                    display_world_edid = esm.map_markers[0].world_edid.clone();
+                    all_world_markers = esm
+                        .map_markers_in_world(&display_world_edid)
+                        .collect();
+                }
+            }
         }
         let total_world_markers = all_world_markers.len();
 
@@ -272,8 +339,8 @@ impl WorldMapData {
                 continue;
             }
 
-            let dx = m.pos[0] - player_pos.x;
-            let dy = m.pos[1] - player_pos.y;
+            let dx = m.pos[0] - eff_player_xy[0];
+            let dy = m.pos[1] - eff_player_xy[1];
             let dist_u = dx.hypot(dy);
             let is_quest_target = quest_target_pos
                 .map(|qxy| (m.pos[0] - qxy[0]).hypot(m.pos[1] - qxy[1]) <= 6500.0)
@@ -284,7 +351,7 @@ impl WorldMapData {
                 edid: m.edid.clone(),
                 name: display_name,
                 world_edid: if m.world_edid.is_empty() {
-                    "WastelandNV".to_string()
+                    esm.default_world_edid().to_string()
                 } else {
                     m.world_edid.clone()
                 },
@@ -295,7 +362,10 @@ impl WorldMapData {
                 marker_type: m.marker_type,
                 visible,
                 discovered,
-                can_travel: discovered && rpg.fast_travel_enabled && !is_interior && !enemies_nearby,
+                can_travel: discovered
+                    && eff_fast_travel_enabled
+                    && !is_interior
+                    && !enemies_nearby,
                 is_quest_target,
                 distance_meters: dist_u / UNITS_PER_METER,
             });
@@ -310,16 +380,16 @@ impl WorldMapData {
         });
 
         Self {
-            world_edid: world_edid.to_string(),
+            world_edid: display_world_edid,
             bounds_min: [min_x, min_y],
             bounds_max: [max_x, max_y],
-            player_pos: [player_pos.x, player_pos.y],
+            player_pos: eff_player_xy,
             player_yaw_deg,
             markers,
             total_world_markers,
             discovered_count,
             quest_target_pos,
-            fast_travel_enabled: rpg.fast_travel_enabled,
+            fast_travel_enabled: eff_fast_travel_enabled,
             in_interior: is_interior,
             enemies_nearby,
         }
@@ -469,11 +539,44 @@ pub fn validate_fast_travel(
     is_interior: bool,
     enemies_nearby: bool,
 ) -> std::result::Result<FastTravelDestination, FastTravelBlockReason> {
+    validate_fast_travel_from_world(
+        esm,
+        rpg,
+        "",
+        marker_id,
+        player_pos,
+        is_interior,
+        enemies_nearby,
+    )
+}
+
+/// Validate a World Map Fast Travel request from `current_world_edid` to `marker_id`, also
+/// enforcing `WRLD::DATA` `WORLD_DATA_CANT_FAST_TRAVEL` (`0x02`) and projecting cross-world
+/// travel distance via `ONAM` when traveling between a child worldspace and its `WNAM` parent.
+pub fn validate_fast_travel_from_world(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    current_world_edid: &str,
+    marker_id: u32,
+    player_pos: Vec3,
+    is_interior: bool,
+    enemies_nearby: bool,
+) -> std::result::Result<FastTravelDestination, FastTravelBlockReason> {
     if !rpg.fast_travel_enabled {
         return Err(FastTravelBlockReason::DisabledByScript);
     }
     if is_interior {
         return Err(FastTravelBlockReason::Indoors);
+    }
+    let cur_world = if !current_world_edid.trim().is_empty() {
+        esm.find_world(current_world_edid)
+    } else {
+        None
+    };
+    if let Some(cw) = cur_world {
+        if !cw.can_fast_travel() {
+            return Err(FastTravelBlockReason::BlockedByWorldspace);
+        }
     }
     if enemies_nearby {
         return Err(FastTravelBlockReason::EnemiesNearby);
@@ -494,7 +597,9 @@ pub fn validate_fast_travel(
         marker.edid.clone()
     };
     let world_edid = if marker.world_edid.is_empty() {
-        "WastelandNV".to_string()
+        esm.find_world_by_id(marker.world_id)
+            .map(|w| w.edid.clone())
+            .unwrap_or_else(|| esm.default_world_edid().to_string())
     } else {
         marker.world_edid.clone()
     };
@@ -502,7 +607,25 @@ pub fn validate_fast_travel(
         (marker.pos[0] / CELL_SIZE).floor() as i32,
         (marker.pos[1] / CELL_SIZE).floor() as i32,
     );
-    let dist_u = (marker.pos[0] - player_pos.x).hypot(marker.pos[1] - player_pos.y);
+    let mut from_xy = [player_pos.x, player_pos.y];
+    let mut to_xy = [marker.pos[0], marker.pos[1]];
+    if let (Some(cw), Some(dw)) = (cur_world, esm.find_world(&world_edid)) {
+        if cw.form_id != dw.form_id {
+            if let Some(p) = esm.project_world_pos_to_ancestor(cw, dw.form_id, from_xy) {
+                from_xy = p;
+            } else if let Some(p) = esm.project_world_pos_to_ancestor(dw, cw.form_id, to_xy) {
+                to_xy = p;
+            } else {
+                let (croot, cxy) = esm.project_world_pos_to_map_parent(cw, from_xy);
+                let (droot, dxy) = esm.project_world_pos_to_map_parent(dw, to_xy);
+                if croot.form_id == droot.form_id {
+                    from_xy = cxy;
+                    to_xy = dxy;
+                }
+            }
+        }
+    }
+    let dist_u = (to_xy[0] - from_xy[0]).hypot(to_xy[1] - from_xy[1]);
     // Authentic FNV travel duration (~1 in-game hour per ~35,000 units = ~500 m wasteland walk)
     let travel_hours = (dist_u / 35_000.0).clamp(0.5, 12.0);
 
@@ -717,5 +840,66 @@ mod tests {
         assert_eq!(wm.markers[nearest].form_id, 0x000C_DF51);
         let east = wm.navigate_direction(nearest, 1.0, 0.0);
         assert_ne!(east, nearest);
+    }
+
+    #[test]
+    fn world_map_projects_child_world_via_onam_and_blocks_cant_fast_travel() {
+        let mut parent = openbryo_formats::esm::WorldMeta {
+            form_id: 0x0001_0000,
+            edid: "MainWorld".into(),
+            full_name: "Main".into(),
+            ..Default::default()
+        };
+        let mut child_ok = openbryo_formats::esm::WorldMeta {
+            form_id: 0x0002_0000,
+            edid: "Strip".into(),
+            full_name: "Strip".into(),
+            parent_world_id: Some(0x0001_0000),
+            parent_use_flags: openbryo_formats::esm::WORLD_PNAM_USE_MAP,
+            parent_map_scale: 1.0,
+            parent_map_offset: [-20_500.0, 88_000.0],
+            flags: openbryo_formats::esm::WORLD_DATA_SMALL_WORLD,
+            ..Default::default()
+        };
+        let child_blocked = openbryo_formats::esm::WorldMeta {
+            form_id: 0x0003_0000,
+            edid: "Fort".into(),
+            full_name: "Fort".into(),
+            parent_world_id: Some(0x0001_0000),
+            parent_use_flags: openbryo_formats::esm::WORLD_PNAM_USE_MAP,
+            flags: openbryo_formats::esm::WORLD_DATA_SMALL_WORLD
+                | openbryo_formats::esm::WORLD_DATA_CANT_FAST_TRAVEL,
+            ..Default::default()
+        };
+        parent.grid_index.insert((0, 0), 0);
+        child_ok.grid_index.insert((0, 0), 0);
+        let mut esm = sample_esm();
+        esm.worlds = vec![parent, child_ok, child_blocked];
+        esm.map_markers[0].world_id = 0x0001_0000;
+        esm.map_markers[0].world_edid = "MainWorld".into();
+        let mut rpg = RpgState::new_game(&esm);
+        reveal_map_marker(&esm, &mut rpg, esm.map_markers[0].form_id, true);
+
+        let wm = WorldMapData::build(&esm, &rpg, "Strip", Vec3::new(1000.0, 8000.0, 0.0), 0.0, false, false);
+        assert_eq!(wm.world_edid, "MainWorld");
+        assert!((wm.player_pos[0] - (-19_500.0)).abs() < 0.5);
+        assert!((wm.player_pos[1] - 96_000.0).abs() < 0.5);
+        assert!(wm.fast_travel_enabled);
+
+        assert_eq!(
+            validate_fast_travel_from_world(&esm, &rpg, "Fort", esm.map_markers[0].form_id, Vec3::ZERO, false, false),
+            Err(FastTravelBlockReason::BlockedByWorldspace)
+        );
+        let dest = validate_fast_travel_from_world(
+            &esm,
+            &rpg,
+            "Strip",
+            esm.map_markers[0].form_id,
+            Vec3::new(1000.0, 8000.0, 0.0),
+            false,
+            false,
+        )
+        .expect("cross-world fast travel from Strip to MainWorld allowed");
+        assert_eq!(dest.world_edid, "MainWorld");
     }
 }

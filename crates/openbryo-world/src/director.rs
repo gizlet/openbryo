@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use openbryo_formats::esm::{eval_conditions, CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::math::Vec3;
 
-use crate::portal::ActorWorldPlacement;
+use crate::portal::{describe_cell_id, describe_owner_at_pos, ActorWorldPlacement, PortalNode};
 use crate::radiant::{
     actor_facing_yaw_rad, slerp_yaw_rad, PackageLifecycleKind, PortalTransitionEvent,
     RadiantAiState, RadiantTickEvents,
 };
 use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, RpgState};
-use crate::scene::Scene;
+use crate::scene::{DoorCellTarget, Scene};
 use crate::script::{
     reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand, PlayBinkRequest,
     PlayerControlFlags, ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext,
@@ -63,6 +63,8 @@ pub struct ImageSpaceModifierState {
     pub active: HashMap<u32, f32>,
     /// Persistent active `IMGS` ImageSpace FormID (`SetImageSpace`).
     pub active_image_space: Option<u32>,
+    /// Baseline worldspace `WRLD::INAM` ImageSpace FormID (used when no script override is active).
+    pub world_image_space: Option<u32>,
     /// Screen splatter intensity `[0.0..=1.0]` & remaining fade duration.
     pub splatter_alpha: f32,
     pub splatter_fade_rate: f32,
@@ -93,6 +95,14 @@ impl ImageSpaceModifierState {
 
     pub fn set_image_space(&mut self, imgs_id: u32) {
         self.active_image_space = (imgs_id != 0).then_some(imgs_id);
+    }
+
+    pub fn set_world_image_space(&mut self, imgs_id: Option<u32>) {
+        let prev = self.world_image_space;
+        self.world_image_space = imgs_id.filter(|&id| id != 0);
+        if self.active_image_space.is_none() || self.active_image_space == prev {
+            self.active_image_space = self.world_image_space;
+        }
     }
 
     pub fn trigger_hit_shader(&mut self, intensity: f32) {
@@ -547,6 +557,9 @@ pub struct DirectorTickOutput {
     pub swap_textures: Vec<SwapTextureEvent>,
     pub play_idles: Vec<(u32, String, Option<String>)>,
     pub player_moved_to: Option<Vec3>,
+    /// Cross-cell or cross-worldspace player teleport issued by `MoveTo` / `MoveToMarkerWithFade`
+    /// / `PositionCell` / `PositionWorld`.
+    pub player_teleport: Option<(DoorCellTarget, Vec3, Option<f32>, bool)>,
     pub portal_transitions: Vec<PortalTransitionEvent>,
     pub open_teammate_container: Option<u32>,
     pub open_caravan_menu: Option<(u32, i32, f32)>,
@@ -580,6 +593,9 @@ impl DirectorTickOutput {
         self.play_idles.extend(other.play_idles);
         if other.player_moved_to.is_some() {
             self.player_moved_to = other.player_moved_to;
+        }
+        if other.player_teleport.is_some() {
+            self.player_teleport = other.player_teleport;
         }
         self.portal_transitions.extend(other.portal_transitions);
         if other.open_teammate_container.is_some() {
@@ -648,6 +664,8 @@ pub struct ScriptDirector {
     pub current_music_track: Option<String>,
     /// Active `SwapTexture` overrides keyed by target `REFR` FormID (`(node_name, texture_path)`).
     pub active_swap_textures: HashMap<u32, (String, String)>,
+    /// Active `WRLD` FormID of the currently loaded exterior scene (`None` indoors).
+    current_worldspace_id: Option<u32>,
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
     /// Actors currently tracked as in-combat to detect `OnStartCombat` / `OnCombatEnd` transitions.
@@ -677,6 +695,17 @@ impl ScriptDirector {
     /// Sample the active `IMAD` ImageSpace Modifier stack for the current frame.
     pub fn sample_imad(&self, esm: &EsmIndex) -> ImadComposite {
         self.imad_state.composite(esm)
+    }
+
+    /// Update the baseline worldspace `INAM` ImageSpace (preserves explicit script `SetImageSpace` overrides).
+    pub fn set_world_image_space(&mut self, imgs_id: Option<u32>) {
+        self.imad_state.set_world_image_space(imgs_id);
+    }
+
+    /// Currently active exterior `WRLD` FormID (updated on `on_enter_cell`), or `None` indoors.
+    #[inline]
+    pub fn current_worldspace_id(&self) -> Option<u32> {
+        self.current_worldspace_id
     }
 
     /// Feed the clicked button index from a `MESG` modal back to `GetButtonPressed`.
@@ -1474,6 +1503,15 @@ impl ScriptDirector {
         self.in_combat_actors.clear();
         self.current_scene_line = None;
         self.scene_queue.clear();
+        self.current_worldspace_id = if scene.is_interior {
+            None
+        } else {
+            scene
+                .cell_form_id
+                .and_then(|cid| esm.world_for_cell_id(cid))
+                .map(|w| w.form_id)
+                .or_else(|| esm.default_world().map(|w| w.form_id))
+        };
 
         self.refresh_active_quests(esm, rpg);
 
@@ -2505,7 +2543,11 @@ impl ScriptDirector {
             self_ref_id,
             self_base_id,
             current_cell_id: scene.cell_form_id,
-            current_worldspace_id: if scene.is_interior { None } else { Some(0x000D_A726) },
+            current_worldspace_id: if scene.is_interior {
+                None
+            } else {
+                self.current_worldspace_id
+            },
             current_hour: hour,
             block_filter,
             event_param_id,
@@ -2678,13 +2720,123 @@ impl ScriptDirector {
                 }
             }
         }
+        let cur_node = PortalNode::from_scene(scene, esm);
         for (actor_ref, dest_ref) in rep.moved_refs {
+            let with_fade = rep
+                .fade_move_refs
+                .iter()
+                .any(|&(a, d)| a == actor_ref && d == dest_ref);
+            let owner_opt = esm.door_owners.get(&dest_ref).copied();
+            let dest_node = owner_opt.and_then(|o| PortalNode::from_owner(esm, o));
+            let is_cross_node = match (cur_node, dest_node) {
+                (Some(c), Some(d)) => c != d,
+                _ => false,
+            };
+            if is_cross_node {
+                if let (Some(owner), Some(&p)) =
+                    (owner_opt, esm.persistent_positions.get(&dest_ref))
+                {
+                    let (cid, cname, wedid) = describe_owner_at_pos(esm, owner, p);
+                    if actor_ref == PLAYER_REF_ID {
+                        let target = if wedid.is_empty() {
+                            DoorCellTarget::Interior { edid: cname }
+                        } else {
+                            let gx = (p[0] / crate::terrain::CELL_SIZE).floor() as i32;
+                            let gy = (p[1] / crate::terrain::CELL_SIZE).floor() as i32;
+                            DoorCellTarget::Exterior {
+                                world_edid: wedid,
+                                gx,
+                                gy,
+                            }
+                        };
+                        out.player_teleport =
+                            Some((target, Vec3::from_array(p), None, with_fade));
+                        continue;
+                    } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                        let a = &scene.actors[idx];
+                        let rt = &runtimes[idx];
+                        rpg.world_actors.record(ActorWorldPlacement {
+                            actor_ref_id: a.form_id,
+                            base_id: a.base_id,
+                            is_creature: a.is_creature,
+                            edid: a.edid.clone(),
+                            cell_id: cid,
+                            cell_name: cname,
+                            world_edid: wedid,
+                            pos: p,
+                            yaw_rad: rt.yaw_rad,
+                            active_pack_id: None,
+                            is_following_player: rt.following_player,
+                            is_dead: rt.state == ActorAiState::Dead,
+                            hp: rt.hp,
+                        });
+                        continue;
+                    }
+                }
+            }
             if let Some(dest_pos) = self.find_ref_pos(dest_ref, scene, runtimes) {
                 if actor_ref == PLAYER_REF_ID {
                     out.player_moved_to = Some(dest_pos);
                 } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                     runtimes[idx].pos = dest_pos;
                     runtimes[idx].update_aabb_public(&scene.actors[idx]);
+                }
+            }
+        }
+        for (actor_ref, pos, rot_z_deg, cell_or_world_id, is_world) in rep.positioned_refs {
+            let Some(cid_or_wid) = cell_or_world_id else {
+                continue;
+            };
+            let dest_node = if is_world {
+                esm.find_world_by_id(cid_or_wid)
+                    .map(|w| PortalNode::Worldspace(w.form_id))
+            } else {
+                PortalNode::from_cell_id(esm, cid_or_wid)
+            };
+            let is_cross_node = match (cur_node, dest_node) {
+                (Some(c), Some(d)) => c != d,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let (dest_cid, dest_cname, dest_wedid) = if is_world {
+                esm.find_world_by_id(cid_or_wid)
+                    .map(|w| (w.form_id, w.edid.clone(), w.edid.clone()))
+                    .unwrap_or_else(|| describe_cell_id(esm, cid_or_wid))
+            } else {
+                describe_cell_id(esm, cid_or_wid)
+            };
+            if is_cross_node && actor_ref == PLAYER_REF_ID && (!dest_cname.is_empty() || !dest_wedid.is_empty()) {
+                let target = if dest_wedid.is_empty() {
+                    DoorCellTarget::Interior { edid: dest_cname }
+                } else {
+                    let gx = (pos[0] / crate::terrain::CELL_SIZE).floor() as i32;
+                    let gy = (pos[1] / crate::terrain::CELL_SIZE).floor() as i32;
+                    DoorCellTarget::Exterior {
+                        world_edid: dest_wedid,
+                        gx,
+                        gy,
+                    }
+                };
+                out.player_teleport = Some((target, Vec3::from_array(pos), Some(rot_z_deg), true));
+            } else if is_cross_node && actor_ref != PLAYER_REF_ID {
+                if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                    let a = &scene.actors[idx];
+                    let rt = &runtimes[idx];
+                    rpg.world_actors.record(ActorWorldPlacement {
+                        actor_ref_id: a.form_id,
+                        base_id: a.base_id,
+                        is_creature: a.is_creature,
+                        edid: a.edid.clone(),
+                        cell_id: dest_cid,
+                        cell_name: dest_cname,
+                        world_edid: dest_wedid,
+                        pos,
+                        yaw_rad: rot_z_deg.to_radians(),
+                        active_pack_id: None,
+                        is_following_player: rt.following_player,
+                        is_dead: rt.state == ActorAiState::Dead,
+                        hp: rt.hp,
+                    });
                 }
             }
         }

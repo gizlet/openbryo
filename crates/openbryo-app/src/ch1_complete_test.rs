@@ -44,7 +44,7 @@ use openbryo_world::rpg::{
 };
 use openbryo_world::save::{now_unix_secs, resolve_save_dir, SaveData, SaveManager, SaveSlotId};
 use openbryo_world::scene::{
-    load_door_destination_cached, load_scene_cached, CellTarget, NifCache, Scene,
+    load_door_destination_cached, CellTarget, NifCache, Scene,
 };
 
 use crate::frontend::{
@@ -61,16 +61,8 @@ fn load_scene_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_scene(world_edid, target)
-            .map_err(|e| format!("packed scene load error: {e}"))?
-        {
-            return Ok(sc);
-        }
-    }
-    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
-        .map_err(|e| format!("raw scene load error: {e}"))
+    crate::load_scene_any(packed, vfs, esm, world_edid, target, radius, nif_cache)
+        .map_err(|e| format!("scene load error: {e}"))
 }
 
 fn verify_doc_voice(
@@ -292,7 +284,7 @@ pub fn run_test_ch1_complete(
         .find(|d| d.dest_target.is_some())
         .ok_or("GSDocMitchellHouse has no XTEL exit door")?;
     let dest_target = front_door.dest_target.as_ref().unwrap();
-    let gs_scene = if let Some(pack) = packed {
+    let mut gs_scene = if let Some(pack) = packed {
         let target = match dest_target {
             openbryo_world::scene::DoorCellTarget::Interior { edid } => {
                 CellTarget::Name(edid.clone())
@@ -564,6 +556,49 @@ pub fn run_test_ch1_complete(
     // STEP 7: Ghost Town Gunfight Climax Combat & Animation Verification:
     // -------------------------------------------------------------------------
     rpg.gunfight_started = true;
+    // Stage test-only raid attackers from real saloon actors when fewer than 4 are present
+    // (PR #28 removed hardcoded spawners; FalloutNV.esm natively places 3 Powder Gangers outside).
+    let existing_attackers = gs_scene
+        .actors
+        .iter()
+        .filter(|a| {
+            a.faction == FactionGroup::PowderGangers || a.raid_role == ActorRaidRole::RaidAttacker
+        })
+        .count();
+    if existing_attackers < 4 {
+        let jc_tmpl = saloon_scene
+            .actors
+            .iter()
+            .find(|a| a.edid.to_ascii_lowercase().contains("joecobb") && a.has_dressed_armor_mesh())
+            .or_else(|| saloon_scene.actors.iter().find(|a| a.has_dressed_armor_mesh()))
+            .cloned();
+        if let Some(jc) = jc_tmpl {
+            let need = 4 - existing_attackers;
+            let specs = [
+                ("GSJoeCobb", -68660.0_f32, 2040.0_f32, 110.0_f32),
+                ("GoodspringsPowderGangerHM", -68540.0, 2010.0, 75.0),
+                ("GoodspringsPowderGangerCM", -68780.0, 2010.0, 75.0),
+                ("GoodspringsPowderGangerAAMTemplate", -68620.0, 1930.0, 75.0),
+            ];
+            for (k, (edid, x, y, hp)) in specs.into_iter().take(need).enumerate() {
+                let mut a = jc.clone();
+                a.form_id = 0x7E11_0001 + k as u32;
+                a.edid = edid.to_string();
+                if edid != "GSJoeCobb" {
+                    a.base_id = 0;
+                    a.name = "Powder Ganger".to_string();
+                }
+                a.raid_role = ActorRaidRole::RaidAttacker;
+                a.faction = FactionGroup::PowderGangers;
+                a.hostile_by_default = true;
+                a.has_ranged_weapon = true;
+                a.max_hp = hp;
+                let gz = gs_scene.collider.terrain().sample(x, y).unwrap_or(8360.0);
+                openbryo_world::portal::reposition_actor_instance(&mut a, Vec3::new(x, y, gz), 0.0);
+                gs_scene.actors.push(a);
+            }
+        }
+    }
     let mut raid_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
     cheats::sync_test_raid_actors(&gs_scene.actors, &mut raid_runtimes, &rpg);
 

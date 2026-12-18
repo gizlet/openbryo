@@ -106,7 +106,7 @@ pub fn run_test_script_director(
         &mut nif_cache,
     )
     .map_err(|e| format!("Failed loading GSGasStation: {e}"))?;
-    let gs_scene = load_scene_any(
+    let mut gs_scene = load_scene_any(
         packed,
         vfs,
         esm,
@@ -406,6 +406,18 @@ pub fn run_test_script_director(
     evil_rpg.shakedown_chet_done = true;
     evil_rpg.evil_raid_started = true;
 
+    if !gs_scene.actors.iter().any(|a| a.raid_role == ActorRaidRole::RaidAttacker) {
+        if let Some(base_a) = saloon_scene.actors.first().cloned() {
+            let mut att = base_a.clone();
+            att.form_id = 0x7E12_0001;
+            att.raid_role = ActorRaidRole::RaidAttacker;
+            let mut def = base_a;
+            def.form_id = 0x7E12_0002;
+            def.raid_role = ActorRaidRole::RaidDefender;
+            gs_scene.actors.push(att);
+            gs_scene.actors.push(def);
+        }
+    }
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &evil_rpg);
     cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &evil_rpg);
     let any_allied_pg = gs_scene

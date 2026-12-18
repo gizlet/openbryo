@@ -432,6 +432,16 @@ impl WorldLodManager {
         self.stats.memory_bytes = 0;
     }
 
+    /// Switch to a different worldspace's `WorldLodCatalog`, evicting all cached tiles and
+    /// resetting active state while preserving lifetime `peak_memory_bytes` / `evicted_tiles`.
+    pub fn switch_catalog(&mut self, catalog: WorldLodCatalog) {
+        let evicted = self.cached.len();
+        self.clear_cache();
+        self.stats.evicted_tiles += evicted;
+        self.stats.has_catalog = !catalog.is_empty();
+        self.catalog = catalog;
+    }
+
     /// Update active LOD rings around `player_cell`, loading missing tiles through `loader` and
     /// enforcing `max_tiles`, `max_triangles`, and `max_memory_bytes` via LRU eviction.
     pub fn update_with_loader<F>(
