@@ -13,7 +13,7 @@ use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use openbryo_world::actors::AnimLibrary;
 
 use crate::binio::{BinReader, BinWriter};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBANIM_MAGIC: &[u8; 8] = b"OBANM01\0";
 
@@ -94,7 +94,7 @@ pub fn decode_anim_pack(bytes: &[u8]) -> Result<AnimPack> {
         return Err(FormatError::InvalidData("bad .obanim magic".into()));
     }
     let version = r.read_u32()?;
-    if version != PACK_SCHEMA_VERSION {
+    if !is_supported_pack_schema_version(version) {
         return Err(FormatError::Unsupported(format!(
             "unsupported .obanim schema version {version}"
         )));

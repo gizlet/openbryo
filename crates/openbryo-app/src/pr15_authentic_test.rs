@@ -442,7 +442,7 @@ pub fn run_test_pr15_authentic(
 
     if let Some(pack) = packed {
         // Verify active PackedData is Schema v9 with OBC9 zlib-compressed .obcell files on disk!
-        if pack.manifest().version != PACK_SCHEMA_VERSION {
+        if !openbryo_pack::is_supported_pack_schema_version(pack.manifest().version) {
             let _ = std::fs::remove_dir_all(&tmp_base);
             return Err(format!(
                 "expected PackedData version={}, got {}",

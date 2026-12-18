@@ -315,6 +315,12 @@ pub struct PipBoyUiState {
     pub limb_conditions: [f32; 6],
     pub active_effects: Vec<(String, f32)>,
     pub esm_perk_names: Vec<String>,
+    /// Engine Stage 2: Native Hardcore Mode (`H2O`/`FOD`/`SLP`) & Faction Armor Disguise tag.
+    pub is_hardcore: bool,
+    pub dehydration_h2o: f32,
+    pub starvation_fod: f32,
+    pub sleep_deprivation_slp: f32,
+    pub disguise_label: Option<(String, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -601,16 +607,18 @@ pub enum SettingsRow {
     MusicVolume,
     LookSensitivity,
     RenderScale,
+    HardcoreMode,
     ControlsGuide,
 }
 
 impl SettingsRow {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Language,
         Self::MasterVolume,
         Self::MusicVolume,
         Self::LookSensitivity,
         Self::RenderScale,
+        Self::HardcoreMode,
         Self::ControlsGuide,
     ];
 }
@@ -622,6 +630,7 @@ pub struct SettingsUiState {
     pub music_volume: u8,
     pub look_sensitivity: f32,
     pub render_scale: f32,
+    pub hardcore_mode: bool,
     pub show_controls: bool,
     pub status_line: String,
 }
@@ -791,6 +800,43 @@ pub struct PickpocketUiState {
     pub status_line: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct WeaponModSlotUi {
+    pub slot_num: u8,
+    pub imod_name: String,
+    pub desc: String,
+    pub effect_summary: String,
+    pub installed: bool,
+    pub owned_count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WeaponModUiState {
+    pub weapon_name: String,
+    pub condition_pct: f32,
+    pub installed_count: usize,
+    pub total_slots: usize,
+    pub slots: Vec<WeaponModSlotUi>,
+    pub selected: usize,
+    pub cur_damage: f32,
+    pub cur_clip: u32,
+    pub cur_spread: f32,
+    pub cur_fire_rate: f32,
+    pub cur_weight: f32,
+    pub cur_max_cond: f32,
+    pub cur_silenced: bool,
+    pub cur_scoped: bool,
+    pub preview_damage: Option<f32>,
+    pub preview_clip: Option<u32>,
+    pub preview_spread: Option<f32>,
+    pub preview_fire_rate: Option<f32>,
+    pub preview_weight: Option<f32>,
+    pub preview_max_cond: Option<f32>,
+    pub preview_silenced: Option<bool>,
+    pub preview_scoped: Option<bool>,
+    pub status_line: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UiOverlay {
     #[default]
@@ -802,6 +848,7 @@ pub enum UiOverlay {
     CharGen(CharGenUiState),
     LevelUp(LevelUpUiState),
     PipBoy(PipBoyUiState),
+    WeaponMod(WeaponModUiState),
     Loot(LootUiState),
     Pickpocket(PickpocketUiState),
     Vats(VatsUiState),
@@ -836,6 +883,14 @@ pub struct HudState {
     pub stealth: Option<StealthHudState>,
     pub ammo_clip: Option<u32>,
     pub ammo_reserve: Option<u32>,
+    /// Engine Stage 2: Active special ammo short label (e.g. `"5.56mm AP"`, `"9mm +P"`).
+    pub ammo_label: Option<String>,
+    /// Engine Stage 2: True when equipped weapon has a Silencer `IMOD` installed.
+    pub weapon_silenced: bool,
+    /// Engine Stage 2: Compact Hardcore survival badge `(label, severity: 0=OK, 1=Warn, 2=Crit)`.
+    pub hardcore_badge: Option<(String, u8)>,
+    /// Engine Stage 2: Active faction armor disguise badge `(label, cover_blown)`.
+    pub disguise_badge: Option<(String, bool)>,
     pub compass: CompassState,
     pub objective_banner: Option<String>,
     pub control_hint: Option<String>,
@@ -888,6 +943,10 @@ impl Default for HudState {
             stealth: None,
             ammo_clip: None,
             ammo_reserve: None,
+            ammo_label: None,
+            weapon_silenced: false,
+            hardcore_badge: None,
+            disguise_badge: None,
             compass: CompassState::default(),
             objective_banner: None,
             control_hint: None,
@@ -1212,6 +1271,7 @@ impl HudRenderer {
                     && !matches!(
                         state.overlay,
                         UiOverlay::PipBoy(_)
+                            | UiOverlay::WeaponMod(_)
                             | UiOverlay::Barter(_)
                             | UiOverlay::Pause(_)
                             | UiOverlay::Cheats(_)
@@ -1412,6 +1472,7 @@ impl HudRenderer {
                     UiOverlay::CharGen(cg) => draw_chargen_overlay(&mut cv, w, h, s, lang, cg),
                     UiOverlay::LevelUp(lu) => draw_levelup_overlay(&mut cv, w, h, s, lang, lu),
                     UiOverlay::PipBoy(pb) => draw_pipboy_overlay(&mut cv, w, h, s, lang, pb),
+                    UiOverlay::WeaponMod(wm) => draw_weapon_mod_overlay(&mut cv, w, h, s, lang, wm),
                     UiOverlay::Loot(loot) => draw_loot_overlay(&mut cv, w, h, s, lang, loot),
                     UiOverlay::Pickpocket(pp) => draw_pickpocket_overlay(&mut cv, w, h, s, lang, pp),
                     UiOverlay::Vats(vats) => draw_vats_overlay(&mut cv, w, h, s, lang, vats, telemetry_bottom),
@@ -1713,6 +1774,34 @@ fn draw_ingame_hud(
 
     // Route A Phase 3: Compact Fallout `RAD` / Weather badge neatly above bottom-left HP bar
     let mut badge_y = bl_y - 4.0 * s;
+    // Engine Stage 2: Compact Hardcore survival (`H2O`/`FOD`/`SLP`) badge stacked neatly above HP bar
+    if let Some((hc_txt, sev)) = state.hardcore_badge.as_ref() {
+        if !hc_txt.is_empty() {
+            let hc_h = th + 8.0 * s;
+            badge_y -= hc_h;
+            let hc_col = match sev {
+                2 => COL_RED_BRIGHT,
+                1 => COL_AMBER_BRIGHT,
+                _ => COL_GREEN_TEXT,
+            };
+            let hc_edge = match sev {
+                2 => COL_RED,
+                1 => COL_AMBER,
+                _ => COL_GREEN,
+            };
+            let hw = (cv.measure(hc_txt, s) + 16.0 * s).min(bl_w + 34.0 * s);
+            cv.panel(bl_x, badge_y, hw, hc_h, 1.2 * s, COL_BG, hc_edge);
+            cv.text_shadow(
+                bl_x + 8.0 * s,
+                badge_y + 4.0 * s,
+                s,
+                &cv.truncate(hc_txt, s, hw - 12.0 * s),
+                hc_col,
+                COL_SHADOW,
+            );
+            badge_y -= 4.0 * s;
+        }
+    }
     if state.rads > 0.5 {
         let rad_h = th + 8.0 * s;
         badge_y -= rad_h;
@@ -1795,6 +1884,59 @@ fn draw_ingame_hud(
     let br_h = (th * 2.0 + 25.0 * s).max(48.0 * s);
     let br_x = (w - br_w - 10.0 * s).floor();
     let br_y = (h - br_h - 10.0 * s).floor();
+
+    // Engine Stage 2: Compact Active Ammo / Silencer & Faction Disguise badges stacked cleanly above bottom-right panel
+    let mut br_badge_y = br_y - 4.0 * s;
+    let ammo_strip = match (state.ammo_label.as_deref(), state.weapon_silenced) {
+        (Some(al), true) if !al.is_empty() => Some(format!(
+            "{}  {}",
+            al,
+            lang.pick("[SIL]", "[消音]")
+        )),
+        (Some(al), false) if !al.is_empty() => Some(al.to_string()),
+        (None, true) => Some(lang.pick("[SILENCED]", "[已消音]").to_string()),
+        _ => None,
+    };
+    if let Some(strip) = ammo_strip.as_deref() {
+        let ah = th + 7.0 * s;
+        br_badge_y -= ah;
+        let aw = (cv.measure(strip, s) + 16.0 * s).min(br_w);
+        let ax = (br_x + br_w - aw).floor();
+        let edge = if state.weapon_silenced { COL_GREEN } else { COL_AMBER };
+        let col = if state.weapon_silenced { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+        cv.panel(ax, br_badge_y, aw, ah, 1.1 * s, COL_BG, edge);
+        cv.text_shadow(
+            ax + 8.0 * s,
+            br_badge_y + 3.5 * s,
+            s,
+            &cv.truncate(strip, s, aw - 12.0 * s),
+            col,
+            COL_SHADOW,
+        );
+        br_badge_y -= 4.0 * s;
+    }
+    if let Some((disg_txt, blown)) = state.disguise_badge.as_ref() {
+        if !disg_txt.is_empty() {
+            let dh = th + 7.0 * s;
+            br_badge_y -= dh;
+            let dw = (cv.measure(disg_txt, s) + 16.0 * s).min(br_w + 26.0 * s);
+            let dx = (br_x + br_w - dw).floor();
+            let (edge, col) = if *blown {
+                (COL_RED, COL_RED_BRIGHT)
+            } else {
+                (COL_GREEN, COL_GREEN_TEXT)
+            };
+            cv.panel(dx, br_badge_y, dw, dh, 1.1 * s, COL_BG, edge);
+            cv.text_shadow(
+                dx + 8.0 * s,
+                br_badge_y + 3.5 * s,
+                s,
+                &cv.truncate(disg_txt, s, dw - 12.0 * s),
+                col,
+                COL_SHADOW,
+            );
+        }
+    }
     let ap_frac = (state.ap / state.max_ap.max(1.0)).clamp(0.0, 1.0);
     cv.panel(br_x, br_y, br_w, br_h, 1.5 * s, COL_BG, COL_AMBER);
     let ap_txt = format!(
@@ -2947,14 +3089,50 @@ fn draw_pipboy_overlay(
             cv.rect(px + pad_x, y + 1.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
             y += 5.0 * s;
 
-            let rows = [
+            let mut rows = vec![
                 format!("{}: {}   {}: {}/{}", lang.pick("LV", "等级"), pb.level, lang.pick("XP", "经验"), pb.xp, pb.xp_next),
                 format!("{}: {:.1}   {}: {}", lang.pick("DT", "护甲"), pb.dt, lang.pick("CAPS", "瓶盖"), pb.caps),
                 format!("{}: {:.1} / {:.0}", lang.pick("WEIGHT", "负重"), pb.weight.max(0.0), pb.max_weight),
             ];
+            if pb.is_hardcore {
+                rows.push(format!(
+                    "{}: H2O {:.0} · FOD {:.0} · SLP {:.0}",
+                    lang.pick("HC", "硬核"),
+                    pb.dehydration_h2o,
+                    pb.starvation_fod,
+                    pb.sleep_deprivation_slp
+                ));
+            }
             for r in &rows {
                 if y + th < footer_y - 8.0 * s {
-                    cv.text_shadow(px + pad_x, y, s, &cv.truncate(r, s, left_w), COL_AMBER, COL_SHADOW);
+                    let col = if pb.is_hardcore && r.contains("H2O") {
+                        let worst = pb
+                            .dehydration_h2o
+                            .max(pb.starvation_fod)
+                            .max(pb.sleep_deprivation_slp);
+                        if worst >= 600.0 {
+                            COL_RED_BRIGHT
+                        } else if worst >= 200.0 {
+                            COL_AMBER_BRIGHT
+                        } else {
+                            COL_GREEN_TEXT
+                        }
+                    } else {
+                        COL_AMBER
+                    };
+                    cv.text_shadow(px + pad_x, y, s, &cv.truncate(r, s, left_w), col, COL_SHADOW);
+                    y += line_h;
+                }
+            }
+            if let Some((disg, blown)) = pb.disguise_label.as_ref() {
+                if !disg.is_empty() && y + th < footer_y - 6.0 * s {
+                    let dline = if *blown {
+                        format!("{} ({})", disg, lang.pick("BLOWN", "已识破"))
+                    } else {
+                        disg.clone()
+                    };
+                    let dcol = if *blown { COL_RED_BRIGHT } else { COL_GREEN_TEXT };
+                    cv.text_shadow(px + pad_x, y, s, &cv.truncate(&dline, s, left_w), dcol, COL_SHADOW);
                     y += line_h;
                 }
             }
@@ -4867,6 +5045,308 @@ fn draw_loot_overlay(
         "[A/Enter/E] 拿取   [X/R] 全部拿取   [B/Esc] 关闭",
     );
     cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(hint, s, inner_w), COL_AMBER_DIM, COL_SHADOW);
+}
+
+/// Engine Stage 2: Generic Bethesda Weapon Mod Installation Overlay (`UiOverlay::WeaponMod`).
+/// Displays all 3 ESM `WMI1..3` modification slots, installed vs owned status, `IMOD::DESC`,
+/// and live stat delta preview (Damage / Clip / Spread / Fire Rate / Weight / Cond / Acoustic / Optics).
+fn draw_weapon_mod_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    wm: &WeaponModUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, COL_DIM);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+
+    let pw = (w - 20.0 * s).min(584.0 * s);
+    let ph = (h - 24.0 * s).min(368.0 * s);
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, COL_BG_MODAL, COL_AMBER);
+
+    let pad_x = 12.0 * s;
+    let inner_w = pw - pad_x * 2.0;
+
+    // Header row
+    let badge = match lang {
+        UiLang::En => format!("MODS {}/{}  CND {:.0}%", wm.installed_count, wm.total_slots, wm.condition_pct),
+        UiLang::Zh => format!("改装 {}/{}  耐久 {:.0}%", wm.installed_count, wm.total_slots, wm.condition_pct),
+    };
+    let badge_w = cv.measure(&badge, s);
+    let hdr_raw = match lang {
+        UiLang::En => format!("WEAPON MODS · {}", wm.weapon_name),
+        UiLang::Zh => format!("武器改装 · {}", wm.weapon_name),
+    };
+    let hdr = cv.truncate(&hdr_raw, s, (inner_w - badge_w - 10.0 * s).max(80.0 * s));
+    cv.text_shadow(px + pad_x, py + 8.0 * s, s, &hdr, COL_AMBER_BRIGHT, COL_SHADOW);
+    cv.text_shadow(px + pw - pad_x - badge_w, py + 8.0 * s, s, &badge, COL_GREEN_TEXT, COL_SHADOW);
+
+    let content_top = py + th + 16.0 * s;
+    let footer_y = py + ph - th - 8.0 * s;
+    let has_status = !wm.status_line.is_empty();
+    let status_y = if has_status {
+        footer_y - th - 7.0 * s
+    } else {
+        footer_y
+    };
+    cv.rect(px + 8.0 * s, content_top - 4.0 * s, pw - 16.0 * s, (1.5 * s).max(1.0), COL_AMBER);
+    cv.rect(px + 8.0 * s, status_y - 4.0 * s, pw - 16.0 * s, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    // 2-column layout: Left = 3 WMI1..3 Mod Slots + Description; Right = Live Stat Preview
+    let left_w = ((inner_w - 14.0 * s) * 0.56).floor();
+    let right_x = px + pad_x + left_w + 14.0 * s;
+    let right_w = (px + pw - pad_x) - right_x;
+    cv.rect(
+        right_x - 7.0 * s,
+        content_top,
+        (1.0 * s).max(1.0),
+        status_y - content_top - 6.0 * s,
+        COL_AMBER_DIM,
+    );
+
+    // Left column: Mod Slots
+    let mut ly = content_top + 4.0 * s;
+    cv.text_shadow(
+        px + pad_x,
+        ly,
+        s,
+        lang.pick("COMPATIBLE MOD SLOTS (WMI1-3)", "可用改装槽位 (ESM WMI1-3)"),
+        COL_GREEN_TEXT,
+        COL_SHADOW,
+    );
+    ly += line_h + 3.0 * s;
+
+    if wm.slots.is_empty() {
+        cv.text_shadow(
+            px + pad_x,
+            ly + 8.0 * s,
+            s,
+            lang.pick("(This weapon has no mod slots)", "(该武器不支持改装件)"),
+            COL_AMBER_DIM,
+            COL_SHADOW,
+        );
+    } else {
+        let card_h = (th * 2.0 + 14.0 * s).round();
+        for (idx, sl) in wm.slots.iter().enumerate() {
+            let is_sel = idx == wm.selected;
+            let (st_lbl, st_col) = if sl.installed {
+                (lang.pick("[INSTALLED]", "[已安装]"), COL_GREEN_TEXT)
+            } else if sl.owned_count > 0 {
+                (
+                    if lang.is_zh() { "[可安装]" } else { "[READY]" },
+                    COL_AMBER_BRIGHT,
+                )
+            } else {
+                (lang.pick("[MISSING]", "[未持有]"), COL_AMBER_DIM)
+            };
+            let bg = if is_sel {
+                COL_AMBER
+            } else if sl.installed {
+                [14, 34, 18, 195]
+            } else {
+                [24, 18, 10, 175]
+            };
+            let edge = if is_sel {
+                COL_AMBER_BRIGHT
+            } else if sl.installed {
+                COL_GREEN
+            } else {
+                COL_AMBER_DIM
+            };
+            cv.panel(px + pad_x, ly, left_w, card_h, 1.1 * s, bg, edge);
+
+            let st_w = cv.measure(st_lbl, s);
+            let title_raw = format!("{}. {}", sl.slot_num, sl.imod_name);
+            let title_trunc = cv.truncate(&title_raw, s, (left_w - st_w - 16.0 * s).max(40.0 * s));
+            if is_sel {
+                cv.text(px + pad_x + 6.0 * s, ly + 4.0 * s, s, &title_trunc, COL_DARK_TEXT);
+                cv.text(px + pad_x + left_w - 6.0 * s - st_w, ly + 4.0 * s, s, st_lbl, COL_DARK_TEXT);
+                let eff_t = cv.truncate(&sl.effect_summary, s, left_w - 12.0 * s);
+                cv.text(px + pad_x + 6.0 * s, ly + th + 7.0 * s, s, &eff_t, [44, 30, 8, 255]);
+            } else {
+                let ncol = if sl.installed {
+                    COL_GREEN_TEXT
+                } else if sl.owned_count > 0 {
+                    COL_AMBER_BRIGHT
+                } else {
+                    COL_AMBER_DIM
+                };
+                cv.text_shadow(px + pad_x + 6.0 * s, ly + 4.0 * s, s, &title_trunc, ncol, COL_SHADOW);
+                cv.text_shadow(px + pad_x + left_w - 6.0 * s - st_w, ly + 4.0 * s, s, st_lbl, st_col, COL_SHADOW);
+                let eff_t = cv.truncate(&sl.effect_summary, s, left_w - 12.0 * s);
+                cv.text_shadow(px + pad_x + 6.0 * s, ly + th + 7.0 * s, s, &eff_t, COL_AMBER, COL_SHADOW);
+            }
+            ly += card_h + 5.0 * s;
+        }
+
+        // Selected mod ESM `IMOD::DESC` details below cards
+        if let Some(sel) = wm.slots.get(wm.selected) {
+            if ly + line_h < status_y - 6.0 * s {
+                cv.rect(px + pad_x, ly + 1.0 * s, left_w, (1.0 * s).max(1.0), COL_AMBER_DIM);
+                ly += 5.0 * s;
+                let desc_txt = if !sel.desc.trim().is_empty() {
+                    sel.desc.as_str()
+                } else {
+                    sel.effect_summary.as_str()
+                };
+                for line in cv.wrap(desc_txt, s, left_w).into_iter().take(2) {
+                    if ly + th < status_y - 4.0 * s {
+                        cv.text_shadow(px + pad_x, ly, s, &line, COL_AMBER, COL_SHADOW);
+                        ly += line_h;
+                    }
+                }
+            }
+        }
+    }
+
+    // Right column: Live Stat Preview (Current -> After Mod)
+    let mut ry = content_top + 4.0 * s;
+    cv.text_shadow(
+        right_x,
+        ry,
+        s,
+        lang.pick("LIVE STAT DELTA", "实时属性预览"),
+        COL_GREEN_TEXT,
+        COL_SHADOW,
+    );
+    ry += line_h + 4.0 * s;
+
+    let draw_stat = |cv: &mut HudCanvas<'_>,
+                     ry: &mut f32,
+                     lbl: &str,
+                     cur_str: String,
+                     next_opt: Option<String>,
+                     improved: bool| {
+        if *ry + th >= status_y - 6.0 * s {
+            return;
+        }
+        cv.text_shadow(right_x, *ry, s, lbl, COL_AMBER, COL_SHADOW);
+        let val_str = match next_opt {
+            Some(nxt) if nxt != cur_str => format!("{cur_str} -> {nxt}"),
+            _ => cur_str,
+        };
+        let vw = cv.measure(&val_str, s);
+        let vcol = if improved { COL_GREEN_TEXT } else { COL_AMBER_BRIGHT };
+        cv.text_shadow(
+            (right_x + right_w - vw).floor(),
+            *ry,
+            s,
+            &val_str,
+            vcol,
+            COL_SHADOW,
+        );
+        *ry += line_h + 3.0 * s;
+    };
+
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("DAMAGE", "伤害"),
+        format!("{:.0}", wm.cur_damage),
+        wm.preview_damage.map(|v| format!("{:.0}", v)),
+        wm.preview_damage.map(|v| v > wm.cur_damage + 0.05).unwrap_or(false),
+    );
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("CLIP", "弹匣"),
+        format!("{}", wm.cur_clip),
+        wm.preview_clip.map(|v| format!("{}", v)),
+        wm.preview_clip.map(|v| v > wm.cur_clip).unwrap_or(false),
+    );
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("SPREAD", "散布"),
+        format!("{:.2}", wm.cur_spread),
+        wm.preview_spread.map(|v| format!("{:.2}", v)),
+        wm.preview_spread.map(|v| v < wm.cur_spread - 0.01).unwrap_or(false),
+    );
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("FIRE RATE", "射速"),
+        format!("{:.2}x", wm.cur_fire_rate),
+        wm.preview_fire_rate.map(|v| format!("{:.2}x", v)),
+        wm.preview_fire_rate.map(|v| v > wm.cur_fire_rate + 0.01).unwrap_or(false),
+    );
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("WEIGHT", "重量"),
+        format!("{:.1}", wm.cur_weight),
+        wm.preview_weight.map(|v| format!("{:.1}", v)),
+        wm.preview_weight.map(|v| v < wm.cur_weight - 0.05).unwrap_or(false),
+    );
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("MAX COND", "最大耐久"),
+        format!("{:.0}", wm.cur_max_cond),
+        wm.preview_max_cond.map(|v| format!("{:.0}", v)),
+        wm.preview_max_cond.map(|v| v > wm.cur_max_cond + 0.5).unwrap_or(false),
+    );
+    let ac_cur = if wm.cur_silenced {
+        lang.pick("SILENCED", "已消音")
+    } else {
+        lang.pick("LOUD", "标准")
+    };
+    let ac_nxt = wm.preview_silenced.map(|sil| {
+        if sil {
+            lang.pick("SILENCED", "已消音").to_string()
+        } else {
+            lang.pick("LOUD", "标准").to_string()
+        }
+    });
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("ACOUSTIC", "声学"),
+        ac_cur.to_string(),
+        ac_nxt,
+        wm.preview_silenced.unwrap_or(false) && !wm.cur_silenced,
+    );
+    let op_cur = if wm.cur_scoped {
+        lang.pick("SCOPED", "瞄准镜")
+    } else {
+        lang.pick("IRON", "机械瞄具")
+    };
+    let op_nxt = wm.preview_scoped.map(|sc| {
+        if sc {
+            lang.pick("SCOPED", "瞄准镜").to_string()
+        } else {
+            lang.pick("IRON", "机械瞄具").to_string()
+        }
+    });
+    draw_stat(
+        cv,
+        &mut ry,
+        lang.pick("OPTICS", "瞄具"),
+        op_cur.to_string(),
+        op_nxt,
+        wm.preview_scoped.unwrap_or(false) && !wm.cur_scoped,
+    );
+
+    if has_status {
+        cv.text_shadow(
+            px + pad_x,
+            status_y,
+            s,
+            &cv.truncate(&wm.status_line, s, inner_w),
+            COL_GREEN_TEXT,
+            COL_SHADOW,
+        );
+    }
+
+    let foot = lang.pick(
+        "[Up/Down] Select Slot   [A/E/Enter] Install Mod   [B/Esc] Back",
+        "[方向键] 选择槽位   [A/E/Enter] 安装改装件   [B/Esc] 返回",
+    );
+    cv.text_shadow(px + pad_x, footer_y, s, &cv.truncate(foot, s, inner_w), COL_AMBER_DIM, COL_SHADOW);
 }
 
 fn draw_pickpocket_overlay(
@@ -6875,6 +7355,11 @@ fn draw_settings_overlay(
     } else {
         lang.pick("75% (Performance)", "75% (性能)")
     };
+    let hc_val = if st.hardcore_mode {
+        lang.pick("ON", "开启")
+    } else {
+        lang.pick("OFF", "关闭")
+    };
     let ctrl_val = if st.show_controls {
         lang.pick("SHOWN", "已展开")
     } else {
@@ -6890,6 +7375,7 @@ fn draw_settings_overlay(
             SettingsRow::MusicVolume => lang.pick("Music & Radio", "音乐与电台音量"),
             SettingsRow::LookSensitivity => lang.pick("Look Sensitivity", "视角灵敏度"),
             SettingsRow::RenderScale => lang.pick("3D Render Scale", "3D 渲染分辨率"),
+            SettingsRow::HardcoreMode => lang.pick("Hardcore Mode", "硬核生存模式"),
             SettingsRow::ControlsGuide => lang.pick("Controls Guide", "按键操作说明"),
         };
 
@@ -6899,6 +7385,7 @@ fn draw_settings_overlay(
             SettingsRow::MusicVolume => format!("{}%", st.music_volume),
             SettingsRow::LookSensitivity => format!("{:.2}x", st.look_sensitivity),
             SettingsRow::RenderScale => format!("< {scale_val} >"),
+            SettingsRow::HardcoreMode => format!("< {hc_val} >"),
             SettingsRow::ControlsGuide => format!("[ {ctrl_val} ]"),
         };
 
@@ -6982,6 +7469,10 @@ fn draw_settings_overlay(
             SettingsRow::RenderScale => lang.pick(
                 "Internal 3D resolution (2D HUD & text always stay razor-sharp native).",
                 "调节 3D 场景内部渲染比例（文字与 HUD 始终保持原生高清）。",
+            ),
+            SettingsRow::HardcoreMode => lang.pick(
+                "Enables Dehydration/Starvation/Sleep needs, ammo weight, and gradual Stimpaks.",
+                "开启脱水/饥饿/失眠生存指标、弹药负重、治疗针缓慢恢复及同伴永久死亡。",
             ),
             SettingsRow::ControlsGuide => lang.pick(
                 "Press [A/Enter] to toggle the handheld & keyboard controls reference.",
@@ -7345,6 +7836,7 @@ mod tests {
                 music_volume: 70,
                 look_sensitivity: 1.25,
                 render_scale: 0.85,
+                hardcore_mode: true,
                 show_controls: false,
                 status_line: String::new(),
             },
@@ -7554,6 +8046,11 @@ mod tests {
             limb_conditions: [100.0, 88.0, 100.0, 72.0, 0.0, 100.0],
             active_effects: vec![("猛犸之力 +2 力量".into(), 180.0)],
             esm_perk_names: vec!["坚韧 (Toughness)".into()],
+            is_hardcore: true,
+            dehydration_h2o: 245.0,
+            starvation_fod: 210.0,
+            sleep_deprivation_slp: 110.0,
+            disguise_label: Some(("伪装: 火药帮".into(), false)),
         };
         draw_pipboy_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &pb);
         assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
@@ -7736,5 +8233,78 @@ mod tests {
         let mut cv_en = HudCanvas::new(&mut font);
         draw_pickpocket_overlay(&mut cv_en, 640.0, 480.0, 1.0, UiLang::En, &pp_plant);
         assert!(!cv_en.verts.is_empty() && cv_en.verts.len() % 3 == 0);
+    }
+
+    #[test]
+    fn stage2_weapon_mod_overlay_and_hardcore_ammo_disguise_hud_render() {
+        let mut font = FontAtlas::bitmap_only();
+        let wm = WeaponModUiState {
+            weapon_name: "害兽步枪".into(),
+            condition_pct: 94.0,
+            installed_count: 1,
+            total_slots: 3,
+            slots: vec![
+                WeaponModSlotUi {
+                    slot_num: 1,
+                    imod_name: "Varmint Rifle Extended Mags".into(),
+                    desc: "Increases ammunition capacity (+3).".into(),
+                    effect_summary: "弹匣容量 +3".into(),
+                    installed: true,
+                    owned_count: 0,
+                },
+                WeaponModSlotUi {
+                    slot_num: 2,
+                    imod_name: "Varmint Rifle Night Scope".into(),
+                    desc: "Adds long-range night scope.".into(),
+                    effect_summary: "瞄准镜缩放 (15° FOV)".into(),
+                    installed: false,
+                    owned_count: 0,
+                },
+                WeaponModSlotUi {
+                    slot_num: 3,
+                    imod_name: "Varmint Rifle Silencer".into(),
+                    desc: "Silences the weapon.".into(),
+                    effect_summary: "消音 (大幅降低潜行枪声)".into(),
+                    installed: false,
+                    owned_count: 1,
+                },
+            ],
+            selected: 2,
+            cur_damage: 18.0,
+            cur_clip: 8,
+            cur_spread: 0.80,
+            cur_fire_rate: 1.0,
+            cur_weight: 5.5,
+            cur_max_cond: 200.0,
+            cur_silenced: false,
+            cur_scoped: false,
+            preview_damage: Some(18.0),
+            preview_clip: Some(8),
+            preview_spread: Some(0.80),
+            preview_fire_rate: Some(1.0),
+            preview_weight: Some(5.5),
+            preview_max_cond: Some(200.0),
+            preview_silenced: Some(true),
+            preview_scoped: Some(false),
+            status_line: "已准备安装消音器".into(),
+        };
+        let mut cv = HudCanvas::new(&mut font);
+        draw_weapon_mod_overlay(&mut cv, 640.0, 480.0, 1.0, UiLang::Zh, &wm);
+        assert!(!cv.verts.is_empty() && cv.verts.len() % 3 == 0);
+
+        let mut cv_hud = HudCanvas::new(&mut font);
+        let hud = HudState {
+            lang: UiLang::Zh,
+            weapon_name: "害兽步枪".into(),
+            ammo_clip: Some(8),
+            ammo_reserve: Some(40),
+            ammo_label: Some("5.56mm AP".into()),
+            weapon_silenced: true,
+            hardcore_badge: Some(("硬核  H2O 260 · FOD 215 · SLP 120".into(), 1)),
+            disguise_badge: Some(("伪装: 火药帮".into(), false)),
+            ..HudState::default()
+        };
+        draw_ingame_hud(&mut cv_hud, 640.0, 480.0, 1.0, &hud, 20.0);
+        assert!(!cv_hud.verts.is_empty() && cv_hud.verts.len() % 3 == 0);
     }
 }

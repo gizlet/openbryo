@@ -6,7 +6,7 @@ use std::path::Path;
 
 use openbryo_formats::{FormatError, Result};
 
-use crate::PACK_SCHEMA_VERSION;
+use crate::is_supported_pack_schema_version;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedCellEntry {
@@ -146,7 +146,7 @@ impl PackManifest {
         };
 
         let version = get_u64("version", 0) as u32;
-        if version != PACK_SCHEMA_VERSION {
+        if !is_supported_pack_schema_version(version) {
             return Err(FormatError::Unsupported(format!(
                 "unsupported pack.json schema version {version}"
             )));

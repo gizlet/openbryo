@@ -584,13 +584,14 @@ impl SettingsOverlayState {
             .unwrap_or(SettingsRow::Language)
     }
 
-    pub fn to_ui(&self, settings: &UserSettings) -> SettingsUiState {
+    pub fn to_ui(&self, settings: &UserSettings, hardcore_mode: bool) -> SettingsUiState {
         SettingsUiState {
             selected: self.selected,
             master_volume: settings.master_volume,
             music_volume: settings.music_volume,
             look_sensitivity: settings.look_sensitivity,
             render_scale: settings.render_scale,
+            hardcore_mode,
             show_controls: self.show_controls,
             status_line: self.status.clone(),
         }

@@ -8,25 +8,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    AlchRecord, AltTexture, AmmoRecord, ArmorRecord, BaseObject, BodyPartEntry, BptdRecord,
-    ByteSpan, CellLighting, CellMeta, ClmtRecord, CompiledScript, Condition, ContRecord,
-    CreaRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
-    DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FormListRecord, GlobalRecord,
-    GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord, ImadColorKey, ImadFloatKey,
-    ImadRecord, ImgsRecord, ImodRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
-    LeveledNpcEntry, LeveledNpcRecord, LightRecord, LoadingScreenRecord, MagicEffectRecord,
-    MapMarkerRecord, MessageRecord, MiscRecord, MuscRecord, NpcRecord, PackageLocation,
-    PackageRecord,
-    PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
-    PersistentActorMeta, ProjRecord, QuestObjective, QuestRecord, QuestStage, RaceGenderParts,
-    RaceRecord, RcctRecord, RcpeRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord,
-    SpellEffectEntry, SpellRecord, TerminalMenuItem, TerminalRecord, TextureSet, WeaponRecord,
-    WorldMeta, WthrColorSlots, WthrRecord,
+    AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, BaseObject, BodyPartEntry,
+    BptdRecord, ByteSpan, CellLighting, CellMeta, ClmtRecord, CompiledScript, Condition,
+    ContRecord, CreaRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
+    DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord,
+    FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord,
+    ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, LandTexture,
+    LeveledCreatureRecord, LeveledItemRecord, LeveledNpcEntry, LeveledNpcRecord, LightRecord,
+    LoadingScreenRecord, MagicEffectRecord, MapMarkerRecord, MessageRecord, MiscRecord, MuscRecord,
+    NpcRecord, PackageLocation, PackageRecord, PackageSchedule, PackageTarget, PerkEffectEntry,
+    PerkEntryKind, PerkRecord, PersistentActorMeta, ProjRecord, QuestObjective, QuestRecord,
+    QuestStage, RaceGenderParts, RaceRecord, RcctRecord, RcpeRecord, ReputationRecord,
+    ScriptRecord, ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TerminalMenuItem,
+    TerminalRecord, TextureSet, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
 };
 use openbryo_formats::{FormatError, Result};
 
 use crate::binio::{BinReader, BinWriter};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBIDX_MAGIC: &[u8; 8] = b"OBIDX01\0";
 
@@ -184,6 +183,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_f32(r.dt);
         w.write_opt_u32(r.enchantment_id);
         w.write_opt_u32(r.repair_list_id);
+        w.write_opt_u32(r.script_id);
     }
 
     // 8. Weapons
@@ -214,6 +214,11 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.repair_list_id);
         w.write_i16(r.crit_damage);
         w.write_f32(r.crit_mult);
+        for i in 0..3 {
+            w.write_opt_u32(r.mod_ids[i]);
+            w.write_u32(r.mod_effects[i].0);
+            w.write_f32(r.mod_effects[i].1);
+        }
     }
 
     // 9. Alchs
@@ -249,6 +254,10 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u8(r.flags);
         w.write_i32(r.value);
         w.write_u8(r.clip_rounds);
+        w.write_str(&r.abbr);
+        w.write_f32(r.weight);
+        w.write_u32(r.proj_per_shot);
+        write_u32_vec(&mut w, &r.ammo_effect_ids);
     }
 
     // 11. Miscs
@@ -1028,6 +1037,36 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u16(mm.marker_type);
     }
 
+    // 57. Engine Stage 2 (Pack v14): `AMEF` Ammo Effects
+    let keys = sorted_keys(&esm.ammo_effects);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let ae = &esm.ammo_effects[&k];
+        w.write_u32(ae.form_id);
+        w.write_str(&ae.edid);
+        w.write_str(&ae.full_name);
+        w.write_u32(ae.type_code);
+        w.write_u32(ae.operation);
+        w.write_f32(ae.value);
+    }
+
+    // 58. Engine Stage 2 (Pack v14): Full `FACT` records (`FULL` + flags + `XNAM` reactions)
+    let keys = sorted_keys(&esm.faction_records);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let f = &esm.faction_records[&k];
+        w.write_u32(f.form_id);
+        w.write_str(&f.edid);
+        w.write_str(&f.full_name);
+        w.write_u32(f.flags);
+        w.write_u32(f.reactions.len() as u32);
+        for rx in &f.reactions {
+            w.write_u32(rx.faction_id);
+            w.write_i32(rx.modifier);
+            w.write_u32(rx.group_combat_reaction);
+        }
+    }
+
     w.into_bytes()
 }
 
@@ -1049,7 +1088,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         return Err(FormatError::InvalidData("bad .obidx magic".into()));
     }
     let version = r.read_u32()?;
-    if version != PACK_SCHEMA_VERSION {
+    if !is_supported_pack_schema_version(version) {
         return Err(FormatError::Unsupported(format!(
             "unsupported .obidx schema version {version}"
         )));
@@ -1292,6 +1331,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let dt = r.read_f32()?;
         let enchantment_id = r.read_opt_u32()?;
         let repair_list_id = r.read_opt_u32()?;
+        let script_id = if version >= 14 {
+            r.read_opt_u32()?
+        } else {
+            base_objects.get(&form_id).and_then(|b| b.script_id)
+        };
         armors.insert(
             form_id,
             ArmorRecord {
@@ -1311,6 +1355,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 dt,
                 enchantment_id,
                 repair_list_id,
+                script_id,
             },
         );
     }
@@ -1342,6 +1387,16 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let repair_list_id = r.read_opt_u32()?;
         let crit_damage = r.read_i16()?;
         let crit_mult = r.read_f32()?;
+        let mut mod_ids = [None; 3];
+        let mut mod_effects = [(0u32, 0.0f32); 3];
+        if version >= 14 {
+            for i in 0..3 {
+                mod_ids[i] = r.read_opt_u32()?;
+                let code = r.read_u32()?;
+                let val = r.read_f32()?;
+                mod_effects[i] = (code, val);
+            }
+        }
         weapons.insert(
             form_id,
             WeaponRecord {
@@ -1368,6 +1423,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 repair_list_id,
                 crit_damage,
                 crit_mult,
+                mod_ids,
+                mod_effects,
             },
         );
     }
@@ -1420,6 +1477,16 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let flags = r.read_u8()?;
         let value = r.read_i32()?;
         let clip_rounds = r.read_u8()?;
+        let (abbr, weight, proj_per_shot, ammo_effect_ids) = if version >= 14 {
+            (
+                r.read_str()?,
+                r.read_f32()?,
+                r.read_u32()?,
+                read_u32_vec(&mut r)?,
+            )
+        } else {
+            (String::new(), 0.0, 0, Vec::new())
+        };
         ammos.insert(
             form_id,
             AmmoRecord {
@@ -1427,11 +1494,15 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 edid,
                 full_name,
                 short_name,
+                abbr,
                 model,
                 speed,
                 flags,
                 value,
                 clip_rounds,
+                weight,
+                proj_per_shot,
+                ammo_effect_ids,
             },
         );
     }
@@ -2658,6 +2729,57 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         });
     }
 
+    // 57. Engine Stage 2 (Pack v14): `AMEF` Ammo Effects
+    let mut ammo_effects = HashMap::new();
+    let mut faction_records = HashMap::new();
+    if version >= 14 {
+        let amef_n = r.read_u32()? as usize;
+        ammo_effects.reserve(amef_n);
+        for _ in 0..amef_n {
+            let form_id = r.read_u32()?;
+            ammo_effects.insert(
+                form_id,
+                AmmoEffectRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    type_code: r.read_u32()?,
+                    operation: r.read_u32()?,
+                    value: r.read_f32()?,
+                },
+            );
+        }
+
+        // 58. Engine Stage 2 (Pack v14): Full `FACT` records
+        let fac_n = r.read_u32()? as usize;
+        faction_records.reserve(fac_n);
+        for _ in 0..fac_n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let flags = r.read_u32()?;
+            let rn = r.read_u32()? as usize;
+            let mut reactions = Vec::with_capacity(rn);
+            for _ in 0..rn {
+                reactions.push(FactionReaction {
+                    faction_id: r.read_u32()?,
+                    modifier: r.read_i32()?,
+                    group_combat_reaction: r.read_u32()?,
+                });
+            }
+            faction_records.insert(
+                form_id,
+                FactionRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    flags,
+                    reactions,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -2713,6 +2835,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_recipe_categories(recipe_categories)
     .with_recipes(recipes)
     .with_item_mods(item_mods)
+    .with_ammo_effects(ammo_effects)
+    .with_faction_records(faction_records)
     .with_weathers(weathers)
     .with_climates(climates)
     .with_leveled_npcs(leveled_npcs)
@@ -3226,6 +3350,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 16,
                 crit_mult: 1.0,
+                mod_ids: [Some(0x6001), None, None],
+                mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)],
             },
         );
         let mut door_owners = HashMap::new();
@@ -3892,5 +4018,164 @@ mod tests {
         assert_eq!(dec.map_markers[1].full_name, "诺瓦克");
         assert_eq!(dec.map_markers[1].grid(), (5, -8));
         let _ = &mut esm;
+    }
+
+    #[test]
+    fn stage2_obidx_v14_roundtrip_and_v13_compat() {
+        let mut weapons = HashMap::new();
+        weapons.insert(
+            0x7001,
+            WeaponRecord {
+                form_id: 0x7001,
+                edid: "WeapNVVarmintRifle".into(),
+                full_name: "害兽步枪".into(),
+                model: None,
+                ammo_id: Some(0x7300),
+                value: 75,
+                health: 200,
+                weight: 5.5,
+                base_damage: 18,
+                clip_size: 5,
+                anim_type: 5,
+                anim_mult: 1.0,
+                reach: 1.0,
+                min_spread: 0.3,
+                spread: 0.8,
+                fire_sound_id: None,
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+                projectile_id: None,
+                enchantment_id: None,
+                repair_list_id: None,
+                crit_damage: 18,
+                crit_mult: 1.0,
+                mod_ids: [Some(0x7101), Some(0x7102), Some(0x7103)],
+                mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)],
+            },
+        );
+        let mut ammos = HashMap::new();
+        ammos.insert(
+            0x7301,
+            AmmoRecord {
+                form_id: 0x7301,
+                edid: "Ammo556mmArmorPiercing".into(),
+                full_name: "5.56mm, AP".into(),
+                short_name: "5.56mm AP".into(),
+                abbr: "AP".into(),
+                model: None,
+                speed: 1.0,
+                flags: 0,
+                value: 4,
+                clip_rounds: 24,
+                weight: 0.026,
+                proj_per_shot: 1,
+                ammo_effect_ids: vec![0x7201],
+            },
+        );
+        let mut armors = HashMap::new();
+        armors.insert(
+            0x7401,
+            ArmorRecord {
+                form_id: 0x7401,
+                edid: "ArmorNVPGGuardArmor".into(),
+                full_name: "火药帮守卫护甲".into(),
+                biped_flags: 4,
+                male_model: None,
+                female_model: None,
+                world_model: None,
+                male_alt_textures: Vec::new(),
+                female_alt_textures: Vec::new(),
+                value: 85,
+                health: 100,
+                weight: 10.0,
+                ar: 6,
+                dt: 6.0,
+                enchantment_id: None,
+                repair_list_id: None,
+                script_id: Some(0x7501),
+            },
+        );
+        let esm = EsmIndex::from_parts(
+            PathBuf::from("FalloutNV.esm"),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            armors,
+            weapons,
+            HashMap::new(),
+            ammos,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            Some(DialogueDatabase::default()),
+        )
+        .with_ammo_effects(HashMap::from([(
+            0x7201,
+            AmmoEffectRecord {
+                form_id: 0x7201,
+                edid: "AmmoEffect556APDTReduction".into(),
+                full_name: "DT Reduction".into(),
+                type_code: 2,
+                operation: 2,
+                value: 15.0,
+            },
+        )]))
+        .with_faction_records(HashMap::from([(
+            0x7601,
+            FactionRecord {
+                form_id: 0x7601,
+                edid: "PowderGangerFactionNV".into(),
+                full_name: "Powder Gangers".into(),
+                flags: 0x0101,
+                reactions: vec![FactionReaction {
+                    faction_id: 0x7602,
+                    modifier: -50,
+                    group_combat_reaction: 1,
+                }],
+            },
+        )]));
+
+        let bytes = encode_esm_index(&esm);
+        let dec = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
+        assert_eq!(dec.weapons[&0x7001].mod_ids, [Some(0x7101), Some(0x7102), Some(0x7103)]);
+        assert_eq!(dec.weapons[&0x7001].mod_effects[2], (11, 0.0));
+        assert_eq!(dec.ammos[&0x7301].abbr, "AP");
+        assert!((dec.ammos[&0x7301].weight - 0.026).abs() < 1e-5);
+        assert_eq!(dec.ammos[&0x7301].ammo_effect_ids, vec![0x7201]);
+        assert_eq!(dec.armors[&0x7401].script_id, Some(0x7501));
+        assert_eq!(dec.ammo_effects[&0x7201].value, 15.0);
+        assert_eq!(dec.faction_records[&0x7601].reactions[0].group_combat_reaction, 1);
+
+        // Verify live Pack v13 (`PackedData-zh-mojave`) backward compatibility if present locally!
+        let v13_pack = Path::new(
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr20-verify/PackedData-zh-mojave",
+        );
+        if v13_pack.join(".openbryo/pack.json").is_file() {
+            let ds = crate::runtime::PackedDataset::try_open(v13_pack).unwrap().unwrap();
+            assert_eq!(ds.manifest().version, 13);
+            let idx = ds.load_esm_index().unwrap();
+            assert!(idx.weapons.len() > 100);
+            assert!(idx.item_mods.len() >= 40);
+            // Pack v13 backfills ArmorRecord.script_id cleanly from base_objects!
+            let pg = idx.find_armor_by_edid("ArmorNVPGGuardArmor").unwrap();
+            assert!(pg.script_id.is_some(), "Pack v13 should backfill ARMO script_id from base_objects");
+        }
     }
 }

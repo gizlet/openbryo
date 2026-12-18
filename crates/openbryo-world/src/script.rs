@@ -1930,6 +1930,7 @@ fn exec_builtin_call(
                 rpg.inventory.clear();
                 rpg.equipped_weapon = None;
                 rpg.equipped_armor = None;
+                let _ = rpg.sync_armor_disguise(esm);
             }
             0.0
         }
@@ -1970,6 +1971,7 @@ fn exec_builtin_call(
                     }
                     if rpg.equipped_armor == Some(fid) {
                         rpg.equipped_armor = None;
+                        let _ = rpg.sync_armor_disguise(esm);
                     }
                     if fid != 0 {
                         report.unequipped_items.push((PLAYER_REF_ID, fid));
@@ -4242,6 +4244,7 @@ fn exec_builtin_call(
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.is_hardcore = v != 0;
             rpg.script_locals.insert((PLAYER_REF_ID, 0xFF21), v as f32);
+            rpg.refresh_modifiers(esm);
             0.0
         }
         FN_SET_GLOBAL_TIME_MULTIPLIER => {
@@ -4817,6 +4820,7 @@ fn grant_player_script_item(
         && rpg.equipped_armor.is_none()
     {
         rpg.equipped_armor = Some(item_id);
+        let _ = rpg.sync_armor_disguise(esm);
     }
     let caps_diff = rpg.caps as i32 - caps_before as i32;
     report.caps_delta += caps_diff;

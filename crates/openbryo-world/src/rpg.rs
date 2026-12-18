@@ -19,6 +19,11 @@ use crate::physics::SpatialCollider;
 use crate::portal::WorldActorRegistry;
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
+use crate::stage2::{
+    ammo_short_badge, compute_ammo_combat_modifiers, compute_damage_with_ammo,
+    compute_effective_weapon_stats, resolve_armor_disguise, AmmoCombatModifiers, AmmoSwapOutcome,
+    DisguiseChangeEvent,
+};
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
@@ -896,6 +901,28 @@ pub struct RpgState {
     pub pickpocket_caught_refs: HashSet<u32>,
     /// Lifetime count of items stolen or pickpocketed.
     pub stolen_items_count: u32,
+    // ---- Engine Stage 2: Weapon Mods, Special Ammo, Faction Disguise & Hardcore Survival ----
+    /// Installed `IMOD` FormIDs per weapon FormID (max 3 slots matching `WMI1..3`, persisted in SaveData v9).
+    pub installed_weapon_mods: HashMap<u32, Vec<u32>>,
+    /// Active selected `AMMO` FormID per weapon FormID (persisted in SaveData v9).
+    pub selected_ammo_by_weapon: HashMap<u32, u32>,
+    /// Shot counter for `WEAP_MOD_REGENERATE_AMMO` (refunds 1 round every 4 shots).
+    pub ammo_recycle_counter: u32,
+    /// Active faction disguise canonical `FACT` FormID derived from equipped armor (`ARMO::SCRI` / `FLST`).
+    pub active_disguise_faction_id: Option<u32>,
+    pub active_disguise_name_en: String,
+    pub active_disguise_name_zh: String,
+    /// True once a close-range guard / officer / sniffer saw through the current disguise.
+    pub disguise_blown: bool,
+    /// Transient pending disguise enter/exit notification emitted on equip/unequip.
+    pub pending_disguise_event: Option<DisguiseChangeEvent>,
+    /// Transient sets of scene actor refs whose hostility was flipped solely by active disguise.
+    pub disguise_pacified_refs: HashSet<u32>,
+    pub disguise_provoked_refs: HashSet<u32>,
+    /// Hardcore Mode survival meters (`0.0..=1000.0`, thresholds at `200/400/600/800/1000=Fatal`).
+    pub dehydration_h2o: f32,
+    pub starvation_fod: f32,
+    pub sleep_deprivation_slp: f32,
 }
 
 impl Default for RpgState {
@@ -1030,6 +1057,19 @@ impl Default for RpgState {
             active_noise_events: Vec::new(),
             pickpocket_caught_refs: HashSet::new(),
             stolen_items_count: 0,
+            installed_weapon_mods: HashMap::new(),
+            selected_ammo_by_weapon: HashMap::new(),
+            ammo_recycle_counter: 0,
+            active_disguise_faction_id: None,
+            active_disguise_name_en: String::new(),
+            active_disguise_name_zh: String::new(),
+            disguise_blown: false,
+            pending_disguise_event: None,
+            disguise_pacified_refs: HashSet::new(),
+            disguise_provoked_refs: HashSet::new(),
+            dehydration_h2o: 0.0,
+            starvation_fod: 0.0,
+            sleep_deprivation_slp: 0.0,
         }
     }
 }
@@ -1051,10 +1091,15 @@ pub enum UseItemOutcome {
     Healed {
         name: String,
         amount: f32,
+        hot_heal_total: f32,
         rads_delta: f32,
+        h2o_delta: f32,
+        fod_delta: f32,
+        slp_delta: f32,
         buffs: Vec<String>,
         limbs_healed: bool,
     },
+    SwappedAmmo(AmmoSwapOutcome),
     NoOp(String),
 }
 
@@ -1110,7 +1155,13 @@ impl RpgState {
         if self.head_cripple_blur_timer > 0.0 {
             self.head_cripple_blur_timer = (self.head_cripple_blur_timer - dt).max(0.0);
         }
-        if self.rads >= 1000.0 && !self.god_mode {
+        if (self.rads >= 1000.0
+            || (self.is_hardcore
+                && (self.dehydration_h2o >= 1000.0
+                    || self.starvation_fod >= 1000.0
+                    || self.sleep_deprivation_slp >= 1000.0)))
+            && !self.god_mode
+        {
             self.hp = 0.0;
         }
         if self.active_effects.is_empty() {
@@ -1579,7 +1630,16 @@ impl RpgState {
     pub fn carry_weight(&self, esm: &EsmIndex) -> f32 {
         self.inventory
             .iter()
-            .map(|it| esm.item_weight(it.form_id) * it.count as f32)
+            .map(|it| {
+                let unit_w = if esm.weapons.contains_key(&it.form_id) {
+                    compute_effective_weapon_stats(esm, self, it.form_id)
+                        .map(|s| s.weight)
+                        .unwrap_or_else(|| esm.item_weight_for_mode(it.form_id, self.is_hardcore))
+                } else {
+                    esm.item_weight_for_mode(it.form_id, self.is_hardcore)
+                };
+                unit_w * it.count as f32
+            })
             .sum()
     }
 
@@ -1861,7 +1921,191 @@ impl RpgState {
         }
     }
 
-    /// Equip weapon/armor or consume an Aid item.
+    /// Effective magazine capacity for `weapon_id` including installed `WEAP_MOD_INCREASE_CLIP` mods.
+    pub fn effective_weapon_clip_size(&self, esm: &EsmIndex, weapon_id: u32) -> u32 {
+        compute_effective_weapon_stats(esm, self, weapon_id)
+            .map(|s| s.clip_size.max(1))
+            .unwrap_or_else(|| {
+                esm.weapons
+                    .get(&weapon_id)
+                    .map(|w| (w.clip_size as u32).max(1))
+                    .unwrap_or(1)
+            })
+    }
+
+    /// Resolve the active `AMMO` FormID currently loaded/selected for `weapon_id`.
+    pub fn active_weapon_ammo_id(&self, esm: &EsmIndex, weapon_id: u32) -> Option<u32> {
+        let weap = esm.weapons.get(&weapon_id)?;
+        let variants = esm.resolve_weapon_ammo_variants(weap);
+        if variants.is_empty() {
+            return esm.resolve_weapon_ammo(weap);
+        }
+        if let Some(&sel) = self.selected_ammo_by_weapon.get(&weapon_id) {
+            if variants.contains(&sel) {
+                let in_clip = self.ammo_in_clip.get(&weapon_id).copied().unwrap_or(0);
+                if in_clip > 0 || self.item_count(sel) > 0 || !variants.iter().any(|&v| self.item_count(v) > 0) {
+                    return Some(sel);
+                }
+            }
+        }
+        variants
+            .iter()
+            .copied()
+            .find(|&v| self.item_count(v) > 0)
+            .or_else(|| variants.first().copied())
+    }
+
+    /// Return all compatible `AMMO` variants for `weapon_id` that the player owns (or has chambered).
+    pub fn compatible_owned_ammo_variants(&self, esm: &EsmIndex, weapon_id: u32) -> Vec<u32> {
+        let Some(weap) = esm.weapons.get(&weapon_id) else {
+            return Vec::new();
+        };
+        let cur_active = self.active_weapon_ammo_id(esm, weapon_id);
+        let cur_clip = self.ammo_in_clip.get(&weapon_id).copied().unwrap_or(0);
+        esm.resolve_weapon_ammo_variants(weap)
+            .into_iter()
+            .filter(|&aid| self.item_count(aid) > 0 || (cur_clip > 0 && cur_active == Some(aid)))
+            .collect()
+    }
+
+    /// Active `AMEF` combat modifiers for `weapon_id`'s currently selected ammo variant.
+    pub fn active_weapon_ammo_modifiers(&self, esm: &EsmIndex, weapon_id: u32) -> AmmoCombatModifiers {
+        self.active_weapon_ammo_id(esm, weapon_id)
+            .map(|aid| compute_ammo_combat_modifiers(esm, aid))
+            .unwrap_or_default()
+    }
+
+    /// Short HUD label for the currently equipped weapon's active ammo (e.g. `"5.56mm AP"`, `"9mm +P"`).
+    pub fn active_weapon_ammo_badge(&self, esm: &EsmIndex) -> Option<String> {
+        let wid = self.equipped_weapon?;
+        let weap = esm.weapons.get(&wid)?;
+        if weap.is_melee() || weap.is_explosive() {
+            return None;
+        }
+        let aid = self.active_weapon_ammo_id(esm, wid)?;
+        esm.ammos.get(&aid).map(ammo_short_badge)
+    }
+
+    /// Select a specific compatible ammo variant `target_ammo_id` for the currently equipped weapon,
+    /// returning previously chambered rounds to inventory and chambering the new variant.
+    pub fn select_weapon_ammo(&mut self, esm: &EsmIndex, target_ammo_id: u32) -> Option<AmmoSwapOutcome> {
+        let wid = self.equipped_weapon?;
+        let weap = esm.weapons.get(&wid)?;
+        if weap.is_melee() || weap.is_explosive() {
+            return None;
+        }
+        let variants = esm.resolve_weapon_ammo_variants(weap);
+        if !variants.contains(&target_ammo_id) {
+            return None;
+        }
+        let prev_ammo = self.active_weapon_ammo_id(esm, wid);
+        if prev_ammo == Some(target_ammo_id) {
+            let loaded_in_clip = self.ammo_in_clip.get(&wid).copied().unwrap_or(0);
+            let ammo = esm.ammos.get(&target_ammo_id)?;
+            return Some(AmmoSwapOutcome {
+                weapon_id: wid,
+                ammo_id: target_ammo_id,
+                full_name: esm.item_display_name(target_ammo_id),
+                short_name: ammo_short_badge(ammo),
+                abbr: ammo.abbr.clone(),
+                loaded_in_clip,
+                reserve: self.item_count(target_ammo_id),
+                modifiers: compute_ammo_combat_modifiers(esm, target_ammo_id),
+            });
+        }
+        if self.item_count(target_ammo_id) == 0 {
+            return None;
+        }
+        // Return old chambered rounds back to reserve inventory under the old ammo FormID
+        let prev_clip = self.ammo_in_clip.get(&wid).copied().unwrap_or(0);
+        if prev_clip > 0 {
+            if let Some(old_aid) = prev_ammo {
+                self.add_item(esm, old_aid, prev_clip);
+            }
+        }
+        let clip_cap = self.effective_weapon_clip_size(esm, wid);
+        let load = self.item_count(target_ammo_id).min(clip_cap);
+        if load > 0 {
+            self.remove_item(target_ammo_id, load);
+        }
+        self.selected_ammo_by_weapon.insert(wid, target_ammo_id);
+        self.ammo_in_clip.insert(wid, load);
+        let ammo = esm.ammos.get(&target_ammo_id)?;
+        Some(AmmoSwapOutcome {
+            weapon_id: wid,
+            ammo_id: target_ammo_id,
+            full_name: esm.item_display_name(target_ammo_id),
+            short_name: ammo_short_badge(ammo),
+            abbr: ammo.abbr.clone(),
+            loaded_in_clip: load,
+            reserve: self.item_count(target_ammo_id),
+            modifiers: compute_ammo_combat_modifiers(esm, target_ammo_id),
+        })
+    }
+
+    /// Cycle live between owned compatible ammo variants for the equipped ranged weapon (D-Pad Down / `2`).
+    pub fn cycle_weapon_ammo(&mut self, esm: &EsmIndex) -> Option<AmmoSwapOutcome> {
+        let wid = self.equipped_weapon?;
+        let owned = self.compatible_owned_ammo_variants(esm, wid);
+        if owned.len() < 2 {
+            return None;
+        }
+        let cur = self.active_weapon_ammo_id(esm, wid);
+        let idx = cur
+            .and_then(|c| owned.iter().position(|&v| v == c))
+            .unwrap_or(0);
+        let next_aid = owned[(idx + 1) % owned.len()];
+        self.select_weapon_ammo(esm, next_aid)
+    }
+
+    /// Synchronize active faction disguise metadata with `self.equipped_armor`, returning any
+    /// Entered/Exited notification event (and queuing it in `self.pending_disguise_event`).
+    pub fn sync_armor_disguise(&mut self, esm: &EsmIndex) -> Option<DisguiseChangeEvent> {
+        let prev_fid = self.active_disguise_faction_id;
+        let prev_en = self.active_disguise_name_en.clone();
+        let prev_zh = self.active_disguise_name_zh.clone();
+
+        let next_info = self
+            .equipped_armor
+            .and_then(|aid| resolve_armor_disguise(esm, aid));
+        let next_fid = next_info.as_ref().map(|d| d.faction_id);
+
+        if prev_fid == next_fid {
+            return None;
+        }
+
+        self.disguise_blown = false;
+        let ev = match next_info {
+            Some(info) => {
+                self.active_disguise_faction_id = Some(info.faction_id);
+                self.active_disguise_name_en = info.faction_name_en.clone();
+                self.active_disguise_name_zh = info.faction_name_zh.clone();
+                DisguiseChangeEvent::Entered {
+                    faction_id: info.faction_id,
+                    name_en: info.faction_name_en,
+                    name_zh: info.faction_name_zh,
+                }
+            }
+            None => {
+                self.active_disguise_faction_id = None;
+                self.active_disguise_name_en.clear();
+                self.active_disguise_name_zh.clear();
+                DisguiseChangeEvent::Exited {
+                    faction_id: prev_fid.unwrap_or(0),
+                    name_en: prev_en,
+                    name_zh: prev_zh,
+                }
+            }
+        };
+        self.pending_disguise_event = Some(ev.clone());
+        Some(ev)
+    }
+
+    pub fn take_disguise_event(&mut self) -> Option<DisguiseChangeEvent> {
+        self.pending_disguise_event.take()
+    }
+
+    /// Equip weapon/armor, swap ammo variant, or consume an Aid item.
     pub fn equip_or_use(&mut self, esm: &EsmIndex, form_id: u32) -> UseItemOutcome {
         let name = esm.item_display_name(form_id);
         if let Some(weap) = esm.weapons.get(&form_id) {
@@ -1873,10 +2117,11 @@ impl RpgState {
             }
             self.equipped_weapon = Some(form_id);
             self.weapon_holstered = false;
-            let clip_cap = (weap.clip_size as u32).max(1);
+            let clip_cap = self.effective_weapon_clip_size(esm, form_id);
             if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&form_id) {
-                // Auto-chamber from reserve ammo if available
-                let loaded = if let Some(ammo_id) = esm.resolve_weapon_ammo(weap) {
+                // Auto-chamber from active/reserve ammo variant if available
+                let loaded = if let Some(ammo_id) = self.active_weapon_ammo_id(esm, form_id) {
+                    self.selected_ammo_by_weapon.entry(form_id).or_insert(ammo_id);
                     let avail = self.item_count(ammo_id);
                     let take = avail.min(clip_cap);
                     if take > 0 {
@@ -1894,19 +2139,31 @@ impl RpgState {
         if esm.armors.contains_key(&form_id) {
             if self.equipped_armor == Some(form_id) {
                 self.equipped_armor = None;
+                let _ = self.sync_armor_disguise(esm);
                 self.refresh_modifiers(esm);
                 return UseItemOutcome::UnequippedArmor(name);
             }
             self.equipped_armor = Some(form_id);
+            let _ = self.sync_armor_disguise(esm);
             self.refresh_modifiers(esm);
             return UseItemOutcome::EquippedArmor(name);
+        }
+        if esm.ammos.contains_key(&form_id) {
+            if let Some(swap) = self.select_weapon_ammo(esm, form_id) {
+                return UseItemOutcome::SwappedAmmo(swap);
+            }
+            return UseItemOutcome::NoOp(name);
         }
         if esm.alchs.contains_key(&form_id) && self.remove_item(form_id, 1) {
             let outcome = apply_alch_effects(esm, form_id, self);
             return UseItemOutcome::Healed {
                 name,
                 amount: outcome.hp_restored,
+                hot_heal_total: outcome.hot_heal_total,
                 rads_delta: outcome.rads_delta,
+                h2o_delta: outcome.h2o_delta,
+                fod_delta: outcome.fod_delta,
+                slp_delta: outcome.slp_delta,
                 buffs: outcome.added_buffs,
                 limbs_healed: outcome.limbs_healed,
             };
@@ -1930,8 +2187,8 @@ impl RpgState {
             return Some((name, 0, 0, true));
         }
         let in_clip = *self.ammo_in_clip.get(&wid).unwrap_or(&0);
-        let reserve = esm
-            .resolve_weapon_ammo(weap)
+        let reserve = self
+            .active_weapon_ammo_id(esm, wid)
             .map(|aid| self.item_count(aid))
             .unwrap_or(0);
         Some((name, in_clip, reserve, false))
@@ -1939,6 +2196,7 @@ impl RpgState {
 
     /// Consume 1 round from equipped weapon (returns `true` if allowed to fire).
     /// When `god_mode` (`--cheats` TGM) is active, ammo is infinite and always succeeds.
+    /// Honors `WEAP_MOD_REGENERATE_AMMO` (refunds 1 round every 4th shot).
     pub fn consume_equipped_shot(&mut self, esm: &EsmIndex) -> bool {
         if self.god_mode {
             return true;
@@ -1955,16 +2213,27 @@ impl RpgState {
         if weap.is_melee() {
             return true;
         }
+        let recycles = compute_effective_weapon_stats(esm, self, wid)
+            .map(|s| s.regenerates_ammo)
+            .unwrap_or(false);
         let entry = self.ammo_in_clip.entry(wid).or_insert(0);
         if *entry > 0 {
             *entry -= 1;
+            if recycles {
+                self.ammo_recycle_counter = self.ammo_recycle_counter.wrapping_add(1);
+                if self.ammo_recycle_counter % 4 == 0 {
+                    if let Some(aid) = self.active_weapon_ammo_id(esm, wid) {
+                        self.add_item(esm, aid, 1);
+                    }
+                }
+            }
             true
         } else {
             false
         }
     }
 
-    /// Reload equipped weapon from matching reserve ammo. Returns rounds loaded (`0` if already full or empty reserve).
+    /// Reload equipped weapon from active matching reserve ammo (honoring Clip Capacity `IMOD`s!).
     pub fn reload_equipped(&mut self, esm: &EsmIndex) -> u32 {
         let Some(wid) = self.equipped_weapon else {
             return 0;
@@ -1975,19 +2244,20 @@ impl RpgState {
         if weap.is_melee() || weap.is_explosive() {
             return 0;
         }
-        let clip_cap = (weap.clip_size as u32).max(1);
+        let clip_cap = self.effective_weapon_clip_size(esm, wid);
         let cur = *self.ammo_in_clip.get(&wid).unwrap_or(&0);
         if cur >= clip_cap {
             return 0;
         }
         let need = clip_cap - cur;
-        let Some(ammo_id) = esm.resolve_weapon_ammo(weap) else {
+        let Some(ammo_id) = self.active_weapon_ammo_id(esm, wid) else {
             return 0;
         };
         let avail = self.item_count(ammo_id);
         let load = need.min(avail);
         if load > 0 {
             self.remove_item(ammo_id, load);
+            self.selected_ammo_by_weapon.insert(wid, ammo_id);
             self.ammo_in_clip.insert(wid, cur + load);
         }
         load
@@ -2054,9 +2324,10 @@ impl RpgState {
         self.weapon_holstered = false;
         if let Some(wid) = next {
             if let Some(weap) = esm.weapons.get(&wid) {
-                let clip_cap = (weap.clip_size as u32).max(1);
+                let clip_cap = self.effective_weapon_clip_size(esm, wid);
                 if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&wid) {
-                    let loaded = if let Some(ammo_id) = esm.resolve_weapon_ammo(weap) {
+                    let loaded = if let Some(ammo_id) = self.active_weapon_ammo_id(esm, wid) {
+                        self.selected_ammo_by_weapon.entry(wid).or_insert(ammo_id);
                         let take = self.item_count(ammo_id).min(clip_cap);
                         if take > 0 {
                             self.remove_item(ammo_id, take);
@@ -2093,8 +2364,12 @@ impl RpgState {
             return StimpakOutcome::AlreadyFull;
         }
         match self.equip_or_use(esm, fid) {
-            UseItemOutcome::Healed { amount, .. } => StimpakOutcome::Healed {
+            UseItemOutcome::Healed {
                 amount,
+                hot_heal_total,
+                ..
+            } => StimpakOutcome::Healed {
+                amount: if amount > 0.01 { amount } else { hot_heal_total },
                 remaining: self.item_count(fid),
             },
             _ => StimpakOutcome::NoneLeft,
@@ -5128,7 +5403,11 @@ pub fn fire_hitscan_shot_with_esm(
         }
     };
 
-    let base_body = compute_damage(eff_base_dmg, actor.dt, false);
+    let ammo_mods = match (esm, rpg.equipped_weapon) {
+        (Some(e), Some(wid)) => rpg.active_weapon_ammo_modifiers(e, wid),
+        _ => AmmoCombatModifiers::default(),
+    };
+    let base_body = compute_damage_with_ammo(eff_base_dmg, actor.dt, false, &ammo_mods);
     let part_mult = if headshot {
         rpg.adjust_crit_multiplier(bptd_mult)
     } else {
@@ -5155,15 +5434,36 @@ pub fn fire_hitscan_shot_with_esm(
     let mut quest_toast = None;
 
     if rt.hp <= 0.0 {
-        rt.state = ActorAiState::Dead;
-        rt.hostile = false;
-        rt.death_anim_time = 0.0;
-        killed = true;
-        rpg.dead_actors.insert(actor.form_id);
-        rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
-        xp_awarded = 25;
-        level_up_toast = rpg.award_xp(xp_awarded);
-        quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+        if rpg.companions.is_companion(actor.form_id) {
+            let knocked_out = rpg
+                .companions
+                .apply_damage(actor.form_id, dmg.max(rt.max_hp), rpg.is_hardcore);
+            if knocked_out {
+                rt.hp = 1.0;
+                rt.state = ActorAiState::Idle;
+                rt.hostile = false;
+                rt.following_player = false;
+            } else {
+                rt.state = ActorAiState::Dead;
+                rt.hostile = false;
+                rt.following_player = false;
+                rt.death_anim_time = 0.0;
+                killed = true;
+                rpg.companions.dismiss(actor.form_id);
+                rpg.dead_actors.insert(actor.form_id);
+                rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+            }
+        } else {
+            rt.state = ActorAiState::Dead;
+            rt.hostile = false;
+            rt.death_anim_time = 0.0;
+            killed = true;
+            rpg.dead_actors.insert(actor.form_id);
+            rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+            xp_awarded = 25;
+            level_up_toast = rpg.award_xp(xp_awarded);
+            quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+        }
     }
 
     ShotOutcome::Actor(ShotHit {
@@ -5487,6 +5787,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 0,
                 crit_mult: 1.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
             },
         );
         weapons.insert(
@@ -5515,6 +5817,8 @@ mod tests {
                 repair_list_id: None,
                 crit_damage: 0,
                 crit_mult: 1.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
             },
         );
         let mut alchs = HashMap::new();

@@ -396,7 +396,26 @@ pub struct ArmorRecord {
     pub enchantment_id: Option<u32>,
     /// `REPL` attached `FLST` repair item list FormID.
     pub repair_list_id: Option<u32>,
+    /// `SCRI` attached object script FormID (used by FNV faction disguise armors).
+    pub script_id: Option<u32>,
 }
+
+/// Bethesda Fallout: New Vegas `WEAP::DNAM` weapon mod effect codes (`DNAM[140..152]`).
+pub const WEAP_MOD_NONE: u32 = 0;
+pub const WEAP_MOD_INCREASE_DAMAGE: u32 = 1;
+pub const WEAP_MOD_INCREASE_CLIP: u32 = 2;
+pub const WEAP_MOD_DECREASE_SPREAD: u32 = 3;
+pub const WEAP_MOD_DECREASE_WEIGHT: u32 = 4;
+pub const WEAP_MOD_REGENERATE_AMMO: u32 = 5;
+pub const WEAP_MOD_REGENERATE_AMMO_ALT: u32 = 6;
+pub const WEAP_MOD_DECREASE_EQUIP_TIME: u32 = 7;
+pub const WEAP_MOD_INCREASE_FIRE_RATE: u32 = 8;
+pub const WEAP_MOD_INCREASE_PROJ_SPEED: u32 = 9;
+pub const WEAP_MOD_INCREASE_MAX_COND: u32 = 10;
+pub const WEAP_MOD_SILENCE: u32 = 11;
+pub const WEAP_MOD_SPLIT_BEAM: u32 = 12;
+pub const WEAP_MOD_VATS_BONUS: u32 = 13;
+pub const WEAP_MOD_INCREASE_ZOOM: u32 = 14;
 
 #[derive(Clone, Debug)]
 pub struct WeaponRecord {
@@ -428,6 +447,10 @@ pub struct WeaponRecord {
     pub crit_damage: i16,
     /// `CRDT[4..8]` critical hit chance multiplier.
     pub crit_mult: f32,
+    /// `WMI1`/`WMI2`/`WMI3` attachable `IMOD` weapon modification FormIDs (slots 0..=2).
+    pub mod_ids: [Option<u32>; 3],
+    /// `DNAM[140..152]` effect codes + `DNAM[152..164]` effect values for slots 0..=2.
+    pub mod_effects: [(u32, f32); 3],
 }
 
 impl WeaponRecord {
@@ -816,17 +839,57 @@ pub struct LeveledNpcRecord {
     pub entries: Vec<LeveledNpcEntry>,
 }
 
+/// Bethesda `AMEF` Ammo Effect record (`EDID`, `FULL`, `DATA`: type_code, operation, value).
+/// - `type_code`: `0=DamageMod`, `1=DRMod`, `2=DTMod`, `3=SpreadMod`, `4=ConditionMod`, `5=FatigueMod`.
+/// - `operation`: `0=Add`, `1=Multiply`, `2=Subtract`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmmoEffectRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub type_code: u32,
+    pub operation: u32,
+    pub value: f32,
+}
+
+/// Single `FACT::XNAM` inter-faction reaction entry.
+/// - `group_combat_reaction`: `0=Neutral`, `1=Enemy`, `2=Ally`, `3=Friend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FactionReaction {
+    pub faction_id: u32,
+    pub modifier: i32,
+    pub group_combat_reaction: u32,
+}
+
+/// Full Bethesda `FACT` record (`EDID`, `FULL`, `DATA` flags, `XNAM` reaction table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactionRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub flags: u32,
+    pub reactions: Vec<FactionReaction>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AmmoRecord {
     pub form_id: u32,
     pub edid: String,
     pub full_name: String,
     pub short_name: String,
+    /// `QNAM` short variant abbreviation (e.g. `"AP"`, `"HP"`, `"+P"`, `"Sur"`).
+    pub abbr: String,
     pub model: Option<String>,
     pub speed: f32,
     pub flags: u8,
     pub value: i32,
     pub clip_rounds: u8,
+    /// `DAT2[8..12]` per-round weight in pounds (enforced in Hardcore Mode).
+    pub weight: f32,
+    /// `DAT2[0..4]` projectiles per shot (`0` or `1` = single projectile; shotgun buckshot > 1).
+    pub proj_per_shot: u32,
+    /// Repeating `RCIL` attached `AMEF` Ammo Effect FormIDs.
+    pub ammo_effect_ids: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2237,6 +2300,9 @@ pub struct EsmIndex {
     pub recipe_categories: HashMap<u32, RcctRecord>,
     pub recipes: HashMap<u32, RcpeRecord>,
     pub item_mods: HashMap<u32, ImodRecord>,
+    /// Engine Stage 2: `AMEF` Ammo Effect records & full `FACT` records (`FULL` + `XNAM` reactions).
+    pub ammo_effects: HashMap<u32, AmmoEffectRecord>,
+    pub faction_records: HashMap<u32, FactionRecord>,
     pub weathers: HashMap<u32, WthrRecord>,
     pub climates: HashMap<u32, ClmtRecord>,
     pub leveled_npcs: HashMap<u32, LeveledNpcRecord>,
@@ -2383,6 +2449,8 @@ impl EsmIndex {
         let mut recipe_categories = HashMap::new();
         let mut recipes = HashMap::new();
         let mut item_mods = HashMap::new();
+        let mut ammo_effects = HashMap::new();
+        let mut faction_records = HashMap::new();
         let mut weathers = HashMap::new();
         let mut climates = HashMap::new();
         let mut leveled_npcs = HashMap::new();
@@ -2428,7 +2496,10 @@ impl EsmIndex {
                     }
                 } else if &label == b"FACT" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_factions_buf(&data, &mut factions)?;
+                    parse_factions_buf(&data, &mut factions, &mut faction_records)?;
+                } else if &label == b"AMEF" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_amefs_buf(&data, &mut ammo_effects)?;
                 } else if &label == b"ARMA" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_armors_buf(&data, &mut armors)?;
@@ -2698,6 +2769,8 @@ impl EsmIndex {
             recipe_categories,
             recipes,
             item_mods,
+            ammo_effects,
+            faction_records,
             weathers,
             climates,
             leveled_npcs,
@@ -2814,6 +2887,8 @@ impl EsmIndex {
             recipe_categories: HashMap::new(),
             recipes: HashMap::new(),
             item_mods: HashMap::new(),
+            ammo_effects: HashMap::new(),
+            faction_records: HashMap::new(),
             weathers: HashMap::new(),
             climates: HashMap::new(),
             leveled_npcs: HashMap::new(),
@@ -2921,6 +2996,16 @@ impl EsmIndex {
 
     pub fn with_item_mods(mut self, item_mods: HashMap<u32, ImodRecord>) -> Self {
         self.item_mods = item_mods;
+        self
+    }
+
+    pub fn with_ammo_effects(mut self, ammo_effects: HashMap<u32, AmmoEffectRecord>) -> Self {
+        self.ammo_effects = ammo_effects;
+        self
+    }
+
+    pub fn with_faction_records(mut self, faction_records: HashMap<u32, FactionRecord>) -> Self {
+        self.faction_records = faction_records;
         self
     }
 
@@ -3385,6 +3470,44 @@ impl EsmIndex {
         None
     }
 
+    /// Resolve ALL compatible concrete `AMMO` variant FormIDs accepted by `weap`'s `NAM0` (`AMMO` or `FLST`).
+    pub fn resolve_weapon_ammo_variants(&self, weap: &WeaponRecord) -> Vec<u32> {
+        let Some(id) = weap.ammo_id else {
+            return Vec::new();
+        };
+        if self.ammos.contains_key(&id) {
+            return vec![id];
+        }
+        let mut out = Vec::new();
+        if let Some(flst) = self.form_lists.get(&id) {
+            for &entry in &flst.entries {
+                if self.ammos.contains_key(&entry) && !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn find_imod_by_edid(&self, edid: &str) -> Option<&ImodRecord> {
+        self.item_mods
+            .values()
+            .find(|m| m.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_amef_by_edid(&self, edid: &str) -> Option<&AmmoEffectRecord> {
+        self.ammo_effects
+            .values()
+            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+    }
+
+    pub fn find_faction_by_edid(&self, edid: &str) -> Option<u32> {
+        self.factions
+            .iter()
+            .find(|(_, e)| e.eq_ignore_ascii_case(edid))
+            .map(|(&fid, _)| fid)
+    }
+
     /// Resolve a possibly leveled item (`LVLI`) FormID to a concrete inventory item FormID.
     pub fn resolve_leveled_item(&self, item_id: u32, depth: u8) -> Option<u32> {
         if self.weapons.contains_key(&item_id)
@@ -3520,6 +3643,13 @@ impl EsmIndex {
                 m.edid.clone()
             };
         }
+        if let Some(im) = self.item_mods.get(&form_id) {
+            return if !im.full_name.is_empty() {
+                im.full_name.clone()
+            } else {
+                im.edid.clone()
+            };
+        }
         if let Some(b) = self.base_objects.get(&form_id) {
             return if !b.full_name.is_empty() {
                 b.full_name.clone()
@@ -3531,6 +3661,11 @@ impl EsmIndex {
     }
 
     pub fn item_weight(&self, form_id: u32) -> f32 {
+        self.item_weight_for_mode(form_id, false)
+    }
+
+    /// Item carry weight in pounds; in Hardcore Mode (`is_hardcore == true`), `AMMO` carries its real `DAT2.weight`.
+    pub fn item_weight_for_mode(&self, form_id: u32, is_hardcore: bool) -> f32 {
         if let Some(w) = self.weapons.get(&form_id) {
             return w.weight;
         }
@@ -3542,6 +3677,14 @@ impl EsmIndex {
         }
         if let Some(m) = self.miscs.get(&form_id) {
             return m.weight;
+        }
+        if let Some(im) = self.item_mods.get(&form_id) {
+            return im.weight;
+        }
+        if is_hardcore {
+            if let Some(am) = self.ammos.get(&form_id) {
+                return am.weight.max(0.0);
+            }
         }
         0.0
     }
@@ -3561,6 +3704,9 @@ impl EsmIndex {
         }
         if let Some(m) = self.miscs.get(&form_id) {
             return m.value;
+        }
+        if let Some(im) = self.item_mods.get(&form_id) {
+            return im.value;
         }
         0
     }
@@ -3804,7 +3950,16 @@ impl EsmIndex {
                         &mut report,
                     )?;
                 } else if &label == b"FACT" {
-                    apply_factions_plugin(data, &remapper, &mut self.factions, &mut report)?;
+                    apply_factions_plugin(
+                        data,
+                        &remapper,
+                        &mut self.factions,
+                        &mut self.faction_records,
+                        &mut report,
+                    )?;
+                } else if &label == b"AMEF" {
+                    parse_amefs_buf(data, &mut self.ammo_effects)?;
+                    report.records_applied += 1;
                 } else if &label == b"REPU" {
                     apply_reputations_plugin(data, &remapper, &mut self.reputations, &mut report)?;
                 } else if &label == b"GLOB" {
@@ -4074,7 +4229,7 @@ fn apply_base_objects_plugin(
             b"ARMO" => merge_armor_record(form_id, &body, remapper, &mut esm.armors),
             b"WEAP" => merge_weapon_record(form_id, &body, remapper, &mut esm.weapons),
             b"ALCH" => merge_alch_record(form_id, &body, remapper, &mut esm.alchs),
-            b"AMMO" => merge_ammo_record(form_id, &body, &mut esm.ammos),
+            b"AMMO" => merge_ammo_record(form_id, &body, remapper, &mut esm.ammos),
             b"MISC" => merge_misc_record(form_id, &body, &mut esm.miscs),
             b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
             b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
@@ -4191,11 +4346,15 @@ fn merge_armor_record(
     let mut dnam_stats: Option<(i16, Option<f32>)> = None;
     let mut enchantment_id = None;
     let mut repair_list_id = None;
+    let mut script_id = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
             b"EDID" => edid = read_cstr(sub_data),
             b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"SCRI" if sub_data.len() >= 4 => {
+                script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
             b"EITM" if sub_data.len() >= 4 => {
                 enchantment_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
             }
@@ -4300,6 +4459,9 @@ fn merge_armor_record(
         if let Some(r) = repair_list_id {
             existing.repair_list_id = Some(r);
         }
+        if let Some(sc) = script_id {
+            existing.script_id = Some(sc);
+        }
     } else {
         let (value, health, weight) = data_stats.unwrap_or((0, 100, 0.0));
         let (ar, dt_opt) = dnam_stats.unwrap_or((0, None));
@@ -4322,6 +4484,7 @@ fn merge_armor_record(
                 dt: dt_opt.unwrap_or(0.0),
                 enchantment_id,
                 repair_list_id,
+                script_id,
             },
         );
     }
@@ -4347,11 +4510,22 @@ fn merge_weapon_record(
     let mut enchantment_id = None;
     let mut repair_list_id = None;
     let mut crit_stats: Option<(i16, f32)> = None;
+    let mut mod_ids: [Option<u32>; 3] = [None; 3];
+    let mut mod_effects: Option<[(u32, f32); 3]> = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
             b"EDID" => edid = read_cstr(sub_data),
             b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"WMI1" if sub_data.len() >= 4 => {
+                mod_ids[0] = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"WMI2" if sub_data.len() >= 4 => {
+                mod_ids[1] = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"WMI3" if sub_data.len() >= 4 => {
+                mod_ids[2] = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
             b"EITM" if sub_data.len() >= 4 => {
                 enchantment_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
             }
@@ -4394,6 +4568,15 @@ fn merge_weapon_record(
                 dnam_stats = Some((anim_type, anim_mult, reach, min_spread, spread));
                 if sub_data.len() >= 40 {
                     projectile_id = remapper.remap_nz(u32_le(&sub_data[36..40]));
+                }
+                if sub_data.len() >= 164 {
+                    let mut effs = [(0u32, 0.0f32); 3];
+                    for i in 0..3 {
+                        let code = u32_le(&sub_data[140 + i * 4..144 + i * 4]);
+                        let val = f32_le(&sub_data[152 + i * 4..156 + i * 4]);
+                        effs[i] = (code, if val.is_finite() { val } else { 0.0 });
+                    }
+                    mod_effects = Some(effs);
                 }
             }
             b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
@@ -4462,6 +4645,14 @@ fn merge_weapon_record(
             existing.crit_damage = cd;
             existing.crit_mult = cm;
         }
+        for i in 0..3 {
+            if mod_ids[i].is_some() {
+                existing.mod_ids[i] = mod_ids[i];
+            }
+        }
+        if let Some(me) = mod_effects {
+            existing.mod_effects = me;
+        }
     } else {
         let (value, health, weight, base_damage, clip_size) =
             data_stats.unwrap_or((0, 100, 0.0, 10, 0));
@@ -4494,6 +4685,8 @@ fn merge_weapon_record(
                 repair_list_id,
                 crit_damage,
                 crit_mult,
+                mod_ids,
+                mod_effects: mod_effects.unwrap_or([(0, 0.0); 3]),
             },
         );
     }
@@ -4600,18 +4793,27 @@ fn merge_alch_record(
     }
 }
 
-fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecord>) {
+fn merge_ammo_record(
+    form_id: u32,
+    body: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AmmoRecord>,
+) {
     let mut edid = String::new();
     let mut full_name = String::new();
     let mut short_name = String::new();
+    let mut abbr = String::new();
     let mut model = None;
     let mut data_stats: Option<(f32, u8, i32, u8)> = None;
+    let mut dat2_stats: Option<(u32, f32)> = None;
+    let mut ammo_effect_ids: Vec<u32> = Vec::new();
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
             b"EDID" => edid = read_cstr(sub_data),
             b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
             b"ONAM" if short_name.is_empty() => short_name = read_cstr(sub_data),
+            b"QNAM" if abbr.is_empty() => abbr = read_cstr(sub_data),
             b"MODL" if model.is_none() => {
                 let s = read_cstr(sub_data);
                 if !s.is_empty() {
@@ -4625,6 +4827,18 @@ fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecor
                     i32_le(&sub_data[8..12]),
                     sub_data[12],
                 ));
+            }
+            b"DAT2" if sub_data.len() >= 12 => {
+                let pps = u32_le(&sub_data[0..4]);
+                let w = f32_le(&sub_data[8..12]);
+                dat2_stats = Some((pps, if w.is_finite() && w >= 0.0 { w } else { 0.0 }));
+            }
+            b"RCIL" if sub_data.len() >= 4 => {
+                if let Some(eid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                    if !ammo_effect_ids.contains(&eid) {
+                        ammo_effect_ids.push(eid);
+                    }
+                }
             }
             _ => {}
         }
@@ -4640,6 +4854,9 @@ fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecor
         if !short_name.is_empty() {
             existing.short_name = short_name;
         }
+        if !abbr.is_empty() {
+            existing.abbr = abbr;
+        }
         if let Some(m) = model {
             existing.model = Some(m);
         }
@@ -4649,8 +4866,16 @@ fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecor
             existing.value = value;
             existing.clip_rounds = clip_rounds;
         }
+        if let Some((pps, w)) = dat2_stats {
+            existing.proj_per_shot = pps;
+            existing.weight = w;
+        }
+        if !ammo_effect_ids.is_empty() {
+            existing.ammo_effect_ids = ammo_effect_ids;
+        }
     } else {
         let (speed, flags, value, clip_rounds) = data_stats.unwrap_or((1.0, 0, 1, 1));
+        let (proj_per_shot, weight) = dat2_stats.unwrap_or((0, 0.0));
         out.insert(
             form_id,
             AmmoRecord {
@@ -4658,11 +4883,15 @@ fn merge_ammo_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, AmmoRecor
                 edid,
                 full_name,
                 short_name,
+                abbr,
                 model,
                 speed,
                 flags,
                 value,
                 clip_rounds,
+                weight,
+                proj_per_shot,
+                ammo_effect_ids,
             },
         );
     }
@@ -6029,6 +6258,7 @@ fn apply_factions_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
     out: &mut HashMap<u32, String>,
+    out_records: &mut HashMap<u32, FactionRecord>,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -6038,20 +6268,54 @@ fn apply_factions_plugin(
         let form_id = remapper.remap(raw_id);
         if (flags & REC_FLAG_DELETED) != 0 {
             out.remove(&form_id);
+            out_records.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut fflags = 0u32;
+        let mut reactions = Vec::new();
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            if &sub_sig == b"EDID" {
-                edid = read_cstr(sub_data);
-                break;
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if !sub_data.is_empty() => {
+                    fflags = if sub_data.len() >= 4 {
+                        u32_le(&sub_data[0..4])
+                    } else {
+                        sub_data[0] as u32
+                    };
+                }
+                b"XNAM" if sub_data.len() >= 12 => {
+                    let target = remapper.remap(u32_le(&sub_data[0..4]));
+                    let modifier = i32_le(&sub_data[4..8]);
+                    let gcr = u32_le(&sub_data[8..12]);
+                    if target != 0 {
+                        reactions.push(FactionReaction {
+                            faction_id: target,
+                            modifier,
+                            group_combat_reaction: gcr,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         if !edid.is_empty() {
-            out.insert(form_id, edid);
+            out.insert(form_id, edid.clone());
         }
+        out_records.insert(
+            form_id,
+            FactionRecord {
+                form_id,
+                edid,
+                full_name,
+                flags: fflags,
+                reactions,
+            },
+        );
         report.records_applied += 1;
         Ok(())
     })
@@ -7924,11 +8188,18 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
         let mut dt = 0.0f32;
         let mut enchantment_id = None;
         let mut repair_list_id = None;
+        let mut script_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"SCRI" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        script_id = Some(id);
+                    }
+                }
                 b"EITM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
@@ -8001,6 +8272,7 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
                 dt,
                 enchantment_id,
                 repair_list_id,
+                script_id,
             },
         );
         Ok(())
@@ -8036,11 +8308,31 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
         let mut repair_list_id = None;
         let mut crit_damage = 0i16;
         let mut crit_mult = 1.0f32;
+        let mut mod_ids: [Option<u32>; 3] = [None; 3];
+        let mut mod_effects: [(u32, f32); 3] = [(0, 0.0); 3];
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"WMI1" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        mod_ids[0] = Some(id);
+                    }
+                }
+                b"WMI2" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        mod_ids[1] = Some(id);
+                    }
+                }
+                b"WMI3" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        mod_ids[2] = Some(id);
+                    }
+                }
                 b"EITM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
@@ -8106,6 +8398,13 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                             projectile_id = Some(pid);
                         }
                     }
+                    if sub_data.len() >= 164 {
+                        for i in 0..3 {
+                            let code = u32_le(&sub_data[140 + i * 4..144 + i * 4]);
+                            let val = f32_le(&sub_data[152 + i * 4..156 + i * 4]);
+                            mod_effects[i] = (code, if val.is_finite() { val } else { 0.0 });
+                        }
+                    }
                 }
                 b"XNAM" if sub_data.len() >= 4 && xnam_sound.is_none() => {
                     let id = u32_le(&sub_data[0..4]);
@@ -8160,6 +8459,8 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                 repair_list_id,
                 crit_damage,
                 crit_mult,
+                mod_ids,
+                mod_effects,
             },
         );
         Ok(())
@@ -9325,6 +9626,47 @@ fn parse_leveled_npcs_buf(buf: &[u8], out: &mut HashMap<u32, LeveledNpcRecord>) 
     })
 }
 
+fn parse_amefs_buf(buf: &[u8], out: &mut HashMap<u32, AmmoEffectRecord>) -> Result<()> {
+    walk_records(buf, |sig, flags, form_id, raw| {
+        if &sig != b"AMEF" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut type_code = 0u32;
+        let mut operation = 0u32;
+        let mut value = 0.0f32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 12 => {
+                    type_code = u32_le(&sub_data[0..4]);
+                    operation = u32_le(&sub_data[4..8]);
+                    let v = f32_le(&sub_data[8..12]);
+                    if v.is_finite() {
+                        value = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            AmmoEffectRecord {
+                form_id,
+                edid,
+                full_name,
+                type_code,
+                operation,
+                value,
+            },
+        );
+        Ok(())
+    })
+}
+
 fn parse_ammos_buf(buf: &[u8], out: &mut HashMap<u32, AmmoRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"AMMO" || (flags & REC_FLAG_DELETED) != 0 {
@@ -9334,17 +9676,22 @@ fn parse_ammos_buf(buf: &[u8], out: &mut HashMap<u32, AmmoRecord>) -> Result<()>
         let mut edid = String::new();
         let mut full_name = String::new();
         let mut short_name = String::new();
+        let mut abbr = String::new();
         let mut model = None;
         let mut speed = 1.0f32;
         let mut aflags = 0u8;
         let mut value = 1i32;
         let mut clip_rounds = 1u8;
+        let mut weight = 0.0f32;
+        let mut proj_per_shot = 0u32;
+        let mut ammo_effect_ids: Vec<u32> = Vec::new();
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
                 b"ONAM" if short_name.is_empty() => short_name = read_cstr(sub_data),
+                b"QNAM" if abbr.is_empty() => abbr = read_cstr(sub_data),
                 b"MODL" if model.is_none() => {
                     let s = read_cstr(sub_data);
                     if !s.is_empty() {
@@ -9357,6 +9704,19 @@ fn parse_ammos_buf(buf: &[u8], out: &mut HashMap<u32, AmmoRecord>) -> Result<()>
                     value = i32_le(&sub_data[8..12]);
                     clip_rounds = sub_data[12];
                 }
+                b"DAT2" if sub_data.len() >= 12 => {
+                    proj_per_shot = u32_le(&sub_data[0..4]);
+                    let w = f32_le(&sub_data[8..12]);
+                    if w.is_finite() && w >= 0.0 {
+                        weight = w;
+                    }
+                }
+                b"RCIL" if sub_data.len() >= 4 => {
+                    let eid = u32_le(&sub_data[0..4]);
+                    if eid != 0 && !ammo_effect_ids.contains(&eid) {
+                        ammo_effect_ids.push(eid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -9367,11 +9727,15 @@ fn parse_ammos_buf(buf: &[u8], out: &mut HashMap<u32, AmmoRecord>) -> Result<()>
                 edid,
                 full_name,
                 short_name,
+                abbr,
                 model,
                 speed,
                 flags: aflags,
                 value,
                 clip_rounds,
+                weight,
+                proj_per_shot,
+                ammo_effect_ids,
             },
         );
         Ok(())
@@ -10011,21 +10375,59 @@ fn parse_voice_types_buf(buf: &[u8], out: &mut HashMap<u32, String>) -> Result<(
     })
 }
 
-fn parse_factions_buf(buf: &[u8], out: &mut HashMap<u32, String>) -> Result<()> {
+fn parse_factions_buf(
+    buf: &[u8],
+    out: &mut HashMap<u32, String>,
+    out_records: &mut HashMap<u32, FactionRecord>,
+) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"FACT" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut full_name = String::new();
+        let mut fflags = 0u32;
+        let mut reactions = Vec::new();
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            if &sub_sig == b"EDID" {
-                let edid = read_cstr(sub_data);
-                if !edid.is_empty() {
-                    out.insert(form_id, edid);
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+                b"DATA" if !sub_data.is_empty() => {
+                    fflags = if sub_data.len() >= 4 {
+                        u32_le(&sub_data[0..4])
+                    } else {
+                        sub_data[0] as u32
+                    };
                 }
-                break;
+                b"XNAM" if sub_data.len() >= 12 => {
+                    let target = u32_le(&sub_data[0..4]);
+                    let modifier = i32_le(&sub_data[4..8]);
+                    let gcr = u32_le(&sub_data[8..12]);
+                    if target != 0 {
+                        reactions.push(FactionReaction {
+                            faction_id: target,
+                            modifier,
+                            group_combat_reaction: gcr,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
+        if !edid.is_empty() {
+            out.insert(form_id, edid.clone());
+        }
+        out_records.insert(
+            form_id,
+            FactionRecord {
+                form_id,
+                edid,
+                full_name,
+                flags: fflags,
+                reactions,
+            },
+        );
         Ok(())
     })
 }
@@ -14191,6 +14593,212 @@ mod tests {
             assert!(!primm.full_name.is_ascii(), "Expected localized ZH name for Primm, got '{}'", primm.full_name);
             let novac = esm_zh.find_map_marker_by_edid_or_name("NovacMapMarker").unwrap();
             assert!(!novac.full_name.is_ascii(), "Expected localized ZH name for Novac, got '{}'", novac.full_name);
+        }
+    }
+
+    #[test]
+    fn stage2_weapon_mods_amef_ammo_armor_scri_and_fact_xnam_parse() {
+        let dir = std::env::temp_dir().join("openbryo_stage2_esm_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = |sig: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(6 + data.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let rec = |sig: &[u8; 4], fid: u32, body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(sig);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&fid.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+
+        let mut dnam = vec![0u8; 204];
+        dnam[0..4].copy_from_slice(&5u32.to_le_bytes());
+        dnam[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        dnam[140..144].copy_from_slice(&WEAP_MOD_INCREASE_CLIP.to_le_bytes());
+        dnam[144..148].copy_from_slice(&WEAP_MOD_INCREASE_ZOOM.to_le_bytes());
+        dnam[148..152].copy_from_slice(&WEAP_MOD_SILENCE.to_le_bytes());
+        dnam[152..156].copy_from_slice(&3.0f32.to_le_bytes());
+        dnam[156..160].copy_from_slice(&15.0f32.to_le_bytes());
+        dnam[160..164].copy_from_slice(&0.0f32.to_le_bytes());
+
+        let mut weap_data = [0u8; 15];
+        weap_data[12..14].copy_from_slice(&18u16.to_le_bytes());
+        weap_data[14] = 5;
+
+        let weap = rec(
+            b"WEAP",
+            0x7001,
+            &[
+                sub(b"EDID", b"WeapTestRifle\0"),
+                sub(b"FULL", b"Test Varmint Rifle\0"),
+                sub(b"DATA", &weap_data),
+                sub(b"DNAM", &dnam),
+                sub(b"WMI1", &0x7101u32.to_le_bytes()),
+                sub(b"WMI2", &0x7102u32.to_le_bytes()),
+                sub(b"WMI3", &0x7103u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+
+        let mut amef_data = [0u8; 12];
+        amef_data[0..4].copy_from_slice(&2u32.to_le_bytes()); // DTMod
+        amef_data[4..8].copy_from_slice(&2u32.to_le_bytes()); // Subtract
+        amef_data[8..12].copy_from_slice(&15.0f32.to_le_bytes());
+        let amef = rec(
+            b"AMEF",
+            0x7201,
+            &[
+                sub(b"EDID", b"AmmoEffectTestAP\0"),
+                sub(b"FULL", b"DT Reduction\0"),
+                sub(b"DATA", &amef_data),
+            ]
+            .concat(),
+        );
+
+        let mut ammo_data = [0u8; 13];
+        ammo_data[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        ammo_data[8..12].copy_from_slice(&4i32.to_le_bytes());
+        ammo_data[12] = 24;
+        let mut ammo_dat2 = [0u8; 20];
+        ammo_dat2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ammo_dat2[8..12].copy_from_slice(&0.026f32.to_le_bytes());
+        let ammo = rec(
+            b"AMMO",
+            0x7301,
+            &[
+                sub(b"EDID", b"Ammo556APTest\0"),
+                sub(b"FULL", b"5.56mm, AP\0"),
+                sub(b"ONAM", b"5.56mm AP\0"),
+                sub(b"QNAM", b"AP\0"),
+                sub(b"DATA", &ammo_data),
+                sub(b"DAT2", &ammo_dat2),
+                sub(b"RCIL", &0x7201u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+
+        let armo = rec(
+            b"ARMO",
+            0x7401,
+            &[
+                sub(b"EDID", b"ArmorPowderTest\0"),
+                sub(b"FULL", b"Powder Guard Armor\0"),
+                sub(b"SCRI", &0x7501u32.to_le_bytes()),
+            ]
+            .concat(),
+        );
+
+        let mut xnam = [0u8; 12];
+        xnam[0..4].copy_from_slice(&0x7602u32.to_le_bytes());
+        xnam[4..8].copy_from_slice(&(-50i32).to_le_bytes());
+        xnam[8..12].copy_from_slice(&1u32.to_le_bytes()); // Enemy
+        let fact = rec(
+            b"FACT",
+            0x7601,
+            &[
+                sub(b"EDID", b"PowderTestFaction\0"),
+                sub(b"FULL", b"Powder Gangers\0"),
+                sub(b"DATA", &0x0101u32.to_le_bytes()),
+                sub(b"XNAM", &xnam),
+            ]
+            .concat(),
+        );
+
+        let mut esm = Vec::new();
+        esm.extend_from_slice(&rec(b"TES4", 0, &[]));
+        esm.extend_from_slice(&grup(b"WEAP", &weap));
+        esm.extend_from_slice(&grup(b"AMEF", &amef));
+        esm.extend_from_slice(&grup(b"AMMO", &ammo));
+        esm.extend_from_slice(&grup(b"ARMO", &armo));
+        esm.extend_from_slice(&grup(b"FACT", &fact));
+
+        let path = dir.join("stage2_synth.esm");
+        std::fs::write(&path, &esm).unwrap();
+        let idx = EsmIndex::open_at_path(&path).unwrap();
+
+        let w = &idx.weapons[&0x7001];
+        assert_eq!(w.mod_ids, [Some(0x7101), Some(0x7102), Some(0x7103)]);
+        assert_eq!(w.mod_effects[0], (WEAP_MOD_INCREASE_CLIP, 3.0));
+        assert_eq!(w.mod_effects[1], (WEAP_MOD_INCREASE_ZOOM, 15.0));
+        assert_eq!(w.mod_effects[2], (WEAP_MOD_SILENCE, 0.0));
+
+        let ae = &idx.ammo_effects[&0x7201];
+        assert_eq!(ae.type_code, 2);
+        assert_eq!(ae.operation, 2);
+        assert!((ae.value - 15.0).abs() < 1e-4);
+
+        let am = &idx.ammos[&0x7301];
+        assert_eq!(am.short_name, "5.56mm AP");
+        assert_eq!(am.abbr, "AP");
+        assert!((am.weight - 0.026).abs() < 1e-5);
+        assert_eq!(am.ammo_effect_ids, vec![0x7201]);
+        assert!((idx.item_weight(0x7301) - 0.0).abs() < 1e-6);
+        assert!((idx.item_weight_for_mode(0x7301, true) - 0.026).abs() < 1e-5);
+
+        assert_eq!(idx.armors[&0x7401].script_id, Some(0x7501));
+        let fr = &idx.faction_records[&0x7601];
+        assert_eq!(fr.full_name, "Powder Gangers");
+        assert_eq!(fr.reactions.len(), 1);
+        assert_eq!(fr.reactions[0].faction_id, 0x7602);
+        assert_eq!(fr.reactions[0].group_combat_reaction, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify exact binary offsets on real FalloutNV.esm if installed locally
+        let real_en = std::path::Path::new(
+            "/Users/idy/Downloads/辐射-新维加斯-Gizlet/fnv-rk3562/game/Data/FalloutNV.esm",
+        );
+        if real_en.is_file() {
+            let esm_en = EsmIndex::open_at_path(real_en).unwrap();
+            let pistol = esm_en.find_weapon_by_edid("WeapNV9mmPistol").unwrap();
+            assert!(pistol.mod_ids[0].is_some());
+            assert_eq!(pistol.mod_effects[0].0, WEAP_MOD_INCREASE_CLIP);
+            assert!((pistol.mod_effects[0].1 - 7.0).abs() < 1e-3);
+
+            let varmint = esm_en.find_weapon_by_edid("WeapNVVarmintRifle").unwrap();
+            assert!(varmint.mod_ids[0].is_some() && varmint.mod_ids[1].is_some() && varmint.mod_ids[2].is_some());
+            assert_eq!(varmint.mod_effects[0], (WEAP_MOD_INCREASE_CLIP, 3.0));
+            assert_eq!(varmint.mod_effects[1], (WEAP_MOD_INCREASE_ZOOM, 15.0));
+            assert_eq!(varmint.mod_effects[2].0, WEAP_MOD_SILENCE);
+
+            assert!(esm_en.ammo_effects.len() >= 45);
+            let ap = esm_en.find_ammo_by_edid("Ammo556mmArmorPiercing").unwrap();
+            assert_eq!(ap.abbr, "AP");
+            assert!(ap.weight > 0.01);
+            assert!(ap.ammo_effect_ids.len() >= 2);
+
+            let pg_armor = esm_en.find_armor_by_edid("ArmorNVPGGuardArmor").unwrap();
+            assert!(pg_armor.script_id.is_some());
+
+            let ncr_fid = esm_en.find_faction_by_edid("NCRFactionNV").unwrap();
+            let pg_fid = esm_en.find_faction_by_edid("PowderGangerFactionNV").unwrap();
+            let pg_rec = &esm_en.faction_records[&pg_fid];
+            assert!(
+                pg_rec
+                    .reactions
+                    .iter()
+                    .any(|r| r.faction_id == ncr_fid && r.group_combat_reaction == 1),
+                "Expected PowderGangerFactionNV XNAM Enemy reaction toward NCRFactionNV"
+            );
         }
     }
 }

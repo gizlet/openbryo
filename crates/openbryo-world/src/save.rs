@@ -12,7 +12,7 @@ use crate::layer3::{ActiveEffect, ActorStatModifiers, GmstRules, PerkModifiers};
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 8;
+pub const SAVE_FORMAT_VERSION: u32 = 9;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -129,6 +129,15 @@ pub struct SaveData {
     pub map_all_visible: bool,
     pub map_all_reachable: bool,
     pub stolen_items_count: u32,
+    /// Engine Stage 2 (`SaveData` v9): installed weapon mods, active ammo per weapon,
+    /// Hardcore survival meters (`H2O`/`FOD`/`SLP`), and faction disguise state.
+    pub installed_weapon_mods: Vec<(u32, Vec<u32>)>,
+    pub selected_ammo_by_weapon: Vec<(u32, u32)>,
+    pub dehydration_h2o: f32,
+    pub starvation_fod: f32,
+    pub sleep_deprivation_slp: f32,
+    pub active_disguise_faction_id: Option<u32>,
+    pub disguise_blown: bool,
 }
 
 impl SaveData {
@@ -326,6 +335,21 @@ impl SaveData {
             .collect();
         actor_full_names.sort_unstable_by_key(|(k, _)| *k);
 
+        let mut installed_weapon_mods: Vec<(u32, Vec<u32>)> = rpg
+            .installed_weapon_mods
+            .iter()
+            .filter(|(_, mods)| !mods.is_empty())
+            .map(|(&wid, mods)| (wid, mods.clone()))
+            .collect();
+        installed_weapon_mods.sort_unstable_by_key(|(wid, _)| *wid);
+
+        let mut selected_ammo_by_weapon: Vec<(u32, u32)> = rpg
+            .selected_ammo_by_weapon
+            .iter()
+            .map(|(&wid, &aid)| (wid, aid))
+            .collect();
+        selected_ammo_by_weapon.sort_unstable_by_key(|(wid, _)| *wid);
+
         let quest_title = rpg
             .quests
             .first()
@@ -454,6 +478,13 @@ impl SaveData {
             map_all_visible: rpg.map_all_visible,
             map_all_reachable: rpg.map_all_reachable,
             stolen_items_count: rpg.stolen_items_count,
+            installed_weapon_mods,
+            selected_ammo_by_weapon,
+            dehydration_h2o: rpg.dehydration_h2o,
+            starvation_fod: rpg.starvation_fod,
+            sleep_deprivation_slp: rpg.sleep_deprivation_slp,
+            active_disguise_faction_id: rpg.active_disguise_faction_id,
+            disguise_blown: rpg.disguise_blown,
         }
     }
 
@@ -703,7 +734,31 @@ impl SaveData {
             active_noise_events: Vec::new(),
             pickpocket_caught_refs: self.pickpocket_caught_refs.iter().copied().collect(),
             stolen_items_count: self.stolen_items_count,
+            installed_weapon_mods: self
+                .installed_weapon_mods
+                .iter()
+                .map(|(wid, mods)| (*wid, mods.clone()))
+                .collect(),
+            selected_ammo_by_weapon: self.selected_ammo_by_weapon.iter().copied().collect(),
+            ammo_recycle_counter: 0,
+            active_disguise_faction_id: self.active_disguise_faction_id,
+            active_disguise_name_en: String::new(),
+            active_disguise_name_zh: String::new(),
+            disguise_blown: self.disguise_blown,
+            pending_disguise_event: None,
+            disguise_pacified_refs: HashSet::new(),
+            disguise_provoked_refs: HashSet::new(),
+            dehydration_h2o: self.dehydration_h2o.clamp(0.0, 1000.0),
+            starvation_fod: self.starvation_fod.clamp(0.0, 1000.0),
+            sleep_deprivation_slp: self.sleep_deprivation_slp.clamp(0.0, 1000.0),
         };
+        if let Some(aid) = state.equipped_armor {
+            if let Some(info) = crate::stage2::resolve_armor_disguise(esm, aid) {
+                state.active_disguise_faction_id = Some(info.faction_id);
+                state.active_disguise_name_en = info.faction_name_en;
+                state.active_disguise_name_zh = info.faction_name_zh;
+            }
+        }
         let saved_hp = state.hp;
         let saved_ap = state.ap;
         state.refresh_modifiers(esm);
@@ -1203,8 +1258,37 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "],\n  \"map_all_visible\": {},\n  \"map_all_reachable\": {},\n  \"stolen_items_count\": {}\n}}\n",
+                "],\n  \"map_all_visible\": {},\n  \"map_all_reachable\": {},\n  \"stolen_items_count\": {},\n  \"installed_weapon_mods\": [",
                 self.map_all_visible, self.map_all_reachable, self.stolen_items_count
+            ),
+        );
+        for (i, (wid, mods)) in self.installed_weapon_mods.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{wid}, ["));
+            for (j, &mid) in mods.iter().enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{mid}"));
+            }
+            out.push_str("]]");
+        }
+        out.push_str("],\n");
+        write_pair_list(&mut out, "selected_ammo_by_weapon", &self.selected_ammo_by_weapon);
+        let disg_str = match self.active_disguise_faction_id {
+            Some(fid) => fid.to_string(),
+            None => "null".to_string(),
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\n  \"dehydration_h2o\": {:.2},\n  \"starvation_fod\": {:.2},\n  \"sleep_deprivation_slp\": {:.2},\n  \"active_disguise_faction_id\": {disg_str},\n  \"disguise_blown\": {}\n}}\n",
+                self.dehydration_h2o,
+                self.starvation_fod,
+                self.sleep_deprivation_slp,
+                self.disguise_blown
             ),
         );
         out
@@ -1891,6 +1975,36 @@ impl SaveData {
             map_all_visible: get_bool("map_all_visible", false),
             map_all_reachable: get_bool("map_all_reachable", false),
             stolen_items_count: get_u32("stolen_items_count", 0),
+            installed_weapon_mods: {
+                let mut out = Vec::new();
+                if let Some(JsonVal::Array(arr)) = map.get("installed_weapon_mods") {
+                    for entry in arr {
+                        if let JsonVal::Array(pair) = entry {
+                            if pair.len() >= 2 {
+                                if let (Some(wid), JsonVal::Array(mlist)) =
+                                    (pair[0].as_f64(), &pair[1])
+                                {
+                                    let mods: Vec<u32> = mlist
+                                        .iter()
+                                        .filter_map(|v| v.as_f64().map(|n| n as u32))
+                                        .take(3)
+                                        .collect();
+                                    if !mods.is_empty() {
+                                        out.push((wid as u32, mods));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            selected_ammo_by_weapon: parse_pairs("selected_ammo_by_weapon"),
+            dehydration_h2o: get_f32("dehydration_h2o", 0.0).clamp(0.0, 1000.0),
+            starvation_fod: get_f32("starvation_fod", 0.0).clamp(0.0, 1000.0),
+            sleep_deprivation_slp: get_f32("sleep_deprivation_slp", 0.0).clamp(0.0, 1000.0),
+            active_disguise_faction_id: get_opt_u32("active_disguise_faction_id"),
+            disguise_blown: get_bool("disguise_blown", false),
         })
     }
 
@@ -3195,9 +3309,9 @@ mod tests {
             13.5,
             &rpg,
         );
-        assert_eq!(sd.version, 8);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
         let json = sd.to_json();
-        let parsed = SaveData::from_json(&json).expect("v8 JSON parse");
+        let parsed = SaveData::from_json(&json).expect("v9 JSON parse");
         let restored = parsed.into_rpg_state(&esm);
 
         assert_eq!(
@@ -3219,5 +3333,79 @@ mod tests {
         assert!(restored.map_all_visible);
         assert!(restored.map_all_reachable);
         assert_eq!(restored.stolen_items_count, 3);
+    }
+
+    #[test]
+    fn stage2_save_v9_mods_ammo_disguise_hardcore_roundtrip() {
+        let esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut rpg = RpgState::default();
+        rpg.is_hardcore = true;
+        rpg.dehydration_h2o = 315.5;
+        rpg.starvation_fod = 240.0;
+        rpg.sleep_deprivation_slp = 420.25;
+        rpg.installed_weapon_mods
+            .insert(0x0007_EA24, vec![0x000E_EED8, 0x000E_EED7]);
+        rpg.selected_ammo_by_weapon.insert(0x0007_EA24, 0x0014_0A9F);
+        rpg.active_disguise_faction_id = Some(0x0010_1F42);
+        rpg.disguise_blown = true;
+
+        let sd = SaveData::from_runtime(
+            "Goodsprings",
+            "WastelandNV",
+            [0.0; 3],
+            0.0,
+            0.0,
+            true,
+            14.0,
+            &rpg,
+        );
+        assert_eq!(sd.version, 9);
+        let json = sd.to_json();
+        let parsed = SaveData::from_json(&json).expect("v9 parse");
+        let restored = parsed.into_rpg_state(&esm);
+        assert!(restored.is_hardcore);
+        assert!((restored.dehydration_h2o - 315.5).abs() < 0.05);
+        assert!((restored.starvation_fod - 240.0).abs() < 0.05);
+        assert!((restored.sleep_deprivation_slp - 420.25).abs() < 0.05);
+        assert_eq!(
+            restored.installed_weapon_mods.get(&0x0007_EA24),
+            Some(&vec![0x000E_EED8, 0x000E_EED7])
+        );
+        assert_eq!(
+            restored.selected_ammo_by_weapon.get(&0x0007_EA24),
+            Some(&0x0014_0A9F)
+        );
+        assert_eq!(restored.active_disguise_faction_id, Some(0x0010_1F42));
+        assert!(restored.disguise_blown);
     }
 }

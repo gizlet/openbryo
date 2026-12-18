@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use openbryo_formats::{FormatError, Result};
 
 use crate::binio::{BinReader, BinWriter};
-use crate::PACK_SCHEMA_VERSION;
+use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBVOX_MAGIC: &[u8; 8] = b"OBVOX01\0";
 const HEADER_SIZE: usize = 24;
@@ -150,7 +150,7 @@ impl VoicePack {
             return Err(FormatError::InvalidData("bad .obvox magic".into()));
         }
         let version = hr.read_u32()?;
-        if version != PACK_SCHEMA_VERSION {
+        if !is_supported_pack_schema_version(version) {
             return Err(FormatError::Unsupported(format!(
                 "unsupported .obvox schema version {version}"
             )));
