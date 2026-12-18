@@ -760,6 +760,15 @@ pub struct RpgState {
     pub script_locals: HashMap<(u32, u16), f32>,
     /// Completed quest stages `(quest_id, stage)`.
     pub completed_stages: HashSet<(u32, i16)>,
+    /// Quests explicitly stopped via `StopQuest` (or failed via `FailQuest`).
+    /// Tracked independently from `QuestProgress::completed` per GECK semantics so
+    /// `CompleteQuest` keeps a quest script running until `StopQuest`, and `StopQuest`
+    /// does not mark an unfinished quest completed.
+    pub stopped_quests: HashSet<u32>,
+    /// Quests marked failed via `FailQuest` or `QSDT & 0x02` (distinct from `completed`).
+    pub failed_quests: HashSet<u32>,
+    /// Idempotent map of dead actor reference FormID -> base FormID for `GetDeadCount`.
+    pub dead_ref_bases: HashMap<u32, u32>,
     /// Displayed & completed quest objectives `(quest_id, obj_index)`.
     pub displayed_objectives: HashSet<(u32, i32)>,
     pub completed_objectives: HashSet<(u32, i32)>,
@@ -1001,6 +1010,9 @@ impl Default for RpgState {
             known_topics: HashSet::new(),
             script_locals: HashMap::new(),
             completed_stages: HashSet::new(),
+            stopped_quests: HashSet::new(),
+            failed_quests: HashSet::new(),
+            dead_ref_bases: HashMap::new(),
             displayed_objectives: HashSet::new(),
             completed_objectives: HashSet::new(),
             notes: HashSet::new(),
@@ -1346,10 +1358,66 @@ impl RpgState {
     pub fn record_actor_killer(&mut self, victim_ref: u32, victim_base: u32, killer_ref: u32) {
         if victim_ref != 0 {
             self.actor_killers.insert(victim_ref, killer_ref);
+            if victim_base != 0 {
+                self.dead_ref_bases.insert(victim_ref, victim_base);
+            }
         }
         if victim_base != 0 {
             self.actor_killers.insert(victim_base, killer_ref);
         }
+    }
+
+    /// Count dead actors sharing `base_id` (`GetDeadCount`), combining `dead_ref_bases`
+    /// with any persistent actor or direct base entry present in `dead_actors`.
+    pub fn dead_count_for_base(&self, esm: &EsmIndex, base_id: u32) -> u32 {
+        if base_id == 0 {
+            return 0;
+        }
+        let mut count = 0u32;
+        let mut seen_refs = HashSet::new();
+        for (&r, &b) in &self.dead_ref_bases {
+            if b == base_id && self.dead_actors.contains(&r) {
+                seen_refs.insert(r);
+                count += 1;
+            }
+        }
+        for &r in &self.dead_actors {
+            if seen_refs.contains(&r) {
+                continue;
+            }
+            if let Some(meta) = esm.persistent_actors.get(&r) {
+                if meta.base_id == base_id {
+                    count += 1;
+                }
+            } else if r == base_id && (esm.npcs.contains_key(&r) || esm.creatures.contains_key(&r))
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Aggregate `base_id -> dead_count` across all dead actors for `ConditionContext`.
+    pub fn compute_dead_base_counts(&self, esm: &EsmIndex) -> HashMap<u32, u32> {
+        let mut out: HashMap<u32, u32> = HashMap::new();
+        let mut seen_refs = HashSet::new();
+        for (&r, &b) in &self.dead_ref_bases {
+            if b != 0 && self.dead_actors.contains(&r) {
+                seen_refs.insert(r);
+                *out.entry(b).or_insert(0) += 1;
+            }
+        }
+        for &r in &self.dead_actors {
+            if seen_refs.contains(&r) {
+                continue;
+            }
+            if let Some(meta) = esm.persistent_actors.get(&r) {
+                *out.entry(meta.base_id).or_insert(0) += 1;
+            } else if esm.npcs.contains_key(&r) || esm.creatures.contains_key(&r) {
+                *out.entry(r).or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     pub fn push_noise_event(
@@ -1559,6 +1627,29 @@ impl RpgState {
         } else {
             self.inventory.push(InventoryItem::new(form_id, count));
         }
+    }
+
+    /// Remove up to `count` copies of `form_id`, returning the actual number removed
+    /// (matches GECK `RemoveItem`, which clamps to owned count instead of removing 0).
+    pub fn remove_item_up_to(&mut self, form_id: u32, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let Some(pos) = self.inventory.iter().position(|it| it.form_id == form_id) else {
+            return 0;
+        };
+        let take = self.inventory[pos].count.min(count);
+        self.inventory[pos].count -= take;
+        if self.inventory[pos].count == 0 {
+            self.inventory.remove(pos);
+            if self.equipped_weapon == Some(form_id) {
+                self.equipped_weapon = None;
+            }
+            if self.equipped_armor == Some(form_id) {
+                self.equipped_armor = None;
+            }
+        }
+        take
     }
 
     pub fn remove_item(&mut self, form_id: u32, count: u32) -> bool {
@@ -3103,7 +3194,9 @@ impl RpgState {
             quest_stages.insert(q.quest_id, q.stage);
             if q.completed {
                 completed_quests.insert(q.quest_id);
-            } else {
+            }
+            if !self.stopped_quests.contains(&q.quest_id) && !self.failed_quests.contains(&q.quest_id)
+            {
                 running_quests.insert(q.quest_id);
             }
             if q.stage > 0 {
@@ -3116,8 +3209,18 @@ impl RpgState {
             item_counts.insert(it.form_id, it.count);
         }
         let mut actor_values = HashMap::new();
+        actor_values.insert(12, self.ap); // ActionPoints
         actor_values.insert(16, self.hp); // Health
+        actor_values.insert(
+            23,
+            *self.script_locals.get(&(0x0000_0014, 0xFF20)).unwrap_or(&0.0),
+        ); // Karma
         actor_values.insert(54, self.rads); // Radiation
+        for av in 62..=71u32 {
+            if let Some(&v) = self.script_locals.get(&(0x0000_0014, 0x8000 | av as u16)) {
+                actor_values.insert(av, v);
+            }
+        }
         for limb in Limb::ALL {
             actor_values.insert(limb.actor_value() as u32, self.limb_conditions[limb.index()]);
         }
@@ -3133,8 +3236,20 @@ impl RpgState {
             .filter(|&(_, &r)| r > 0)
             .map(|(&id, _)| id)
             .collect();
+        let mut equipped_items = HashSet::new();
+        if let Some(w) = self.equipped_weapon {
+            equipped_items.insert(w);
+        }
+        if let Some(a) = self.equipped_armor {
+            equipped_items.insert(a);
+        }
+        let speaker_ref_id = if speaker_base_id == 0x0000_0007 {
+            0x0000_0014
+        } else {
+            speaker_base_id
+        };
         ConditionContext {
-            speaker_ref_id: speaker_base_id,
+            speaker_ref_id,
             speaker_base_id,
             speaker_race_id,
             speaker_is_creature,
@@ -3169,6 +3284,18 @@ impl RpgState {
             talking_refs: HashSet::new(),
             distance_to_player: None,
             player_level: self.level,
+            pc_enemy_factions: self.pc_enemy_factions.clone(),
+            unlocked_refs: self.unlocked_refs.clone(),
+            destroyed_refs: self.destroyed_refs.clone(),
+            talked_to_npcs: self.talked_to_npcs.clone(),
+            equipped_items,
+            combat_refs: HashSet::new(),
+            in_scene_refs: HashSet::new(),
+            current_hour: None,
+            weapon_out: self.equipped_weapon.is_some() && !self.weapon_holstered,
+            player_sitting: if self.player_furniture_ref_id.is_some() { 3 } else { 0 },
+            player_hp_pct: (self.hp / self.max_hp.max(1.0)).clamp(0.0, 1.0),
+            random_percent: None,
         }
     }
 
@@ -3197,6 +3324,15 @@ impl RpgState {
             ctx.speaker_is_female = n.is_female;
             ctx.speaker_voice_type_id = n.voice_type_id;
             ctx.speaker_factions = n.factions.iter().map(|&(fid, _)| fid).collect();
+        }
+        ctx.dead_base_counts = self.compute_dead_base_counts(esm);
+        if let Some(cid) = current_cell_id {
+            if let Some(w) = esm.world_for_cell_id(cid) {
+                ctx.current_worldspace_id = Some(w.form_id);
+                ctx.is_interior = false;
+            } else {
+                ctx.is_interior = true;
+            }
         }
         ctx
     }

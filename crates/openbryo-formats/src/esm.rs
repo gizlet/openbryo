@@ -1050,10 +1050,17 @@ pub struct LeveledCreatureRecord {
     pub entries: Vec<u32>,
 }
 
+/// `QSDT[0]` flag bit: reaching this quest stage marks the quest completed.
+pub const QUEST_STAGE_COMPLETE: u8 = 0x01;
+/// `QSDT[0]` flag bit: reaching this quest stage marks the quest failed.
+pub const QUEST_STAGE_FAIL: u8 = 0x02;
+
 #[derive(Clone, Debug)]
 pub struct QuestStage {
     pub index: i16,
     pub log_entry: String,
+    /// `QSDT[0]` stage flags (`0x01` = Complete Quest, `0x02` = Fail Quest).
+    pub flags: u8,
     /// Stage result scripts (`SCDA` + `SCRO`) executed when `SetStage` transitions to this stage.
     pub result_scripts: Vec<CompiledScript>,
 }
@@ -1388,14 +1395,17 @@ pub struct PrimitiveBounds {
 /// FNV `CTDA` dialogue/quest condition subrecord.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Condition {
-    /// Raw operator byte: bits 5..7 = comparison (`0:==, 1:!=, 2:>, 3:>=, 4:<, 5:<=`), bit 0 = OR with next.
+    /// Raw operator byte: bits 5..7 = comparison (`0:==, 1:!=, 2:>, 3:>=, 4:<, 5:<=`),
+    /// bit 0 = OR with next, bit 1 = run on target, bit 2 = use `GLOB` FormID in `comp_val` bytes.
     pub operator: u8,
     pub comp_val: f32,
     pub func_id: u16,
     pub param1: u32,
     pub param2: u32,
-    /// `CTDA[20..24]` run-on target (`0 = Subject`, `1 = Target/Player`, `2 = Reference`).
+    /// `CTDA[20..24]` run-on target (`0 = Subject`, `1 = Target/Player`, `2 = Reference`, `3 = Combat Target`, `4 = Linked Ref`).
     pub run_on: u32,
+    /// `CTDA[24..28]` explicit reference FormID when `run_on == 2` (`0` otherwise / legacy Pack v13–v19).
+    pub reference: u32,
 }
 
 impl Condition {
@@ -1403,12 +1413,19 @@ impl Condition {
         (self.operator & 0x01) != 0
     }
 
+    pub fn use_global(&self) -> bool {
+        (self.operator & 0x04) != 0
+    }
+
     pub fn cmp_op(&self) -> u8 {
         (self.operator >> 5) & 0x07
     }
 
     pub fn compare(&self, lhs: f32) -> bool {
-        let rhs = self.comp_val;
+        self.compare_rhs(lhs, self.comp_val)
+    }
+
+    pub fn compare_rhs(&self, lhs: f32, rhs: f32) -> bool {
         match self.cmp_op() {
             0 => (lhs - rhs).abs() < 1e-3,
             1 => (lhs - rhs).abs() >= 1e-3,
@@ -1418,6 +1435,56 @@ impl Condition {
             5 => lhs <= rhs + 1e-3,
             _ => true,
         }
+    }
+}
+
+/// Quantize a single FNV reputation tally (fame or infamy) into `0..=3` against `REPU::DATA`.
+#[inline]
+pub fn reputation_axis_tier(score: f32, threshold_scale: f32) -> u8 {
+    let scale = threshold_scale.max(5.0);
+    let pct = (score / scale) * 100.0;
+    if pct >= 75.0 {
+        3
+    } else if pct >= 40.0 {
+        2
+    } else if pct >= 10.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Canonical Fallout: New Vegas `GetReputationThreshold(rep, axis)` (`0 = Mixed`, `1 = Good`, `2 = Bad`).
+/// Returns `0..=6` following the 4×4 fame/infamy matrix (`1` = Neutral across all axes when `(0, 0)`).
+pub fn reputation_threshold_value(
+    fame: f32,
+    infamy: f32,
+    pos_scale: f32,
+    neg_scale: f32,
+    axis: i32,
+) -> u8 {
+    let f = reputation_axis_tier(fame, pos_scale);
+    let i = reputation_axis_tier(infamy, neg_scale);
+    match (f, i) {
+        (0, 0) => if matches!(axis, 0 | 1 | 2) { 1 } else { 0 }, // Neutral
+        // Good axis (1)
+        (1, 0) => if axis == 1 { 4 } else { 0 }, // Accepted
+        (2, 0) => if axis == 1 { 5 } else { 0 }, // Liked
+        (3, 0) => if axis == 1 { 6 } else { 0 }, // Idolized
+        (2, 1) => if axis == 1 { 2 } else { 0 }, // Smiling Troublemaker
+        (3, 1) => if axis == 1 { 3 } else { 0 }, // Good-Natured Rascal
+        // Bad axis (2)
+        (0, 1) => if axis == 2 { 4 } else { 0 }, // Shunned
+        (0, 2) => if axis == 2 { 5 } else { 0 }, // Hated
+        (0, 3) => if axis == 2 { 6 } else { 0 }, // Vilified
+        (1, 2) => if axis == 2 { 2 } else { 0 }, // Sneering Punk
+        (1, 3) => if axis == 2 { 3 } else { 0 }, // Merciful Thug
+        // Mixed axis (0)
+        (3, 2) | (2, 3) => if axis == 0 { 2 } else { 0 }, // Dark Hero / Soft-Hearted Devil
+        (1, 1) => if axis == 0 { 3 } else { 0 },          // Mixed
+        (2, 2) => if axis == 0 { 4 } else { 0 },          // Unpredictable
+        (3, 3) => if axis == 0 { 5 } else { 0 },          // Wild Child
+        _ => 0,
     }
 }
 
@@ -1643,14 +1710,41 @@ pub struct ConditionContext {
     pub distance_to_player: Option<f32>,
     /// Player character level (`GetLevel` `CTDA 80`, defaults to `1` when `0`).
     pub player_level: u32,
+    /// Factions currently hostile to the player (`GetPCEnemyOfFaction` / `GetActorFactionPlayerEnemy`).
+    pub pc_enemy_factions: std::collections::HashSet<u32>,
+    /// Refs explicitly unlocked via `Unlock` or lockpicking.
+    pub unlocked_refs: std::collections::HashSet<u32>,
+    /// Refs marked destroyed via `SetDestroyed` / destruction stage.
+    pub destroyed_refs: std::collections::HashSet<u32>,
+    /// Actor refs/base IDs the player has already spoken to (`GetTalkedToPC`).
+    pub talked_to_npcs: std::collections::HashSet<u32>,
+    /// Player currently equipped weapon/armor FormIDs (`GetEquipped`).
+    pub equipped_items: std::collections::HashSet<u32>,
+    /// Active combat actor reference FormIDs (`IsInCombat`).
+    pub combat_refs: std::collections::HashSet<u32>,
+    /// Reference FormIDs loaded in the current active cell/scene (`GetInSameCell`).
+    pub in_scene_refs: std::collections::HashSet<u32>,
+    /// Current in-game hour `0.0..24.0` (`GetCurrentTime`).
+    pub current_hour: Option<f32>,
+    /// Player weapon drawn state (`IsWeaponOut`).
+    pub weapon_out: bool,
+    /// Player sitting state (`0` = not sitting, `3` = sitting).
+    pub player_sitting: u8,
+    /// Player health ratio `0.0..=1.0` (`GetHealthPercentage`).
+    pub player_hp_pct: f32,
+    /// Optional deterministic/rolled `GetRandomPercent` (`0..=99`); `None` keeps `None` (`unknown_default`).
+    pub random_percent: Option<f32>,
 }
 
 /// Key FNV CTDA function IDs.
 pub const CTDA_GET_DISTANCE: u16 = 1;
+pub const CTDA_GET_LOCKED: u16 = 5;
 pub const CTDA_GET_ACTOR_VALUE: u16 = 14;
+pub const CTDA_GET_CURRENT_TIME: u16 = 18;
 pub const CTDA_GET_DISABLED: u16 = 35;
 pub const CTDA_GET_DEAD: u16 = 46;
 pub const CTDA_GET_ITEM_COUNT: u16 = 47;
+pub const CTDA_GET_TALKED_TO_PC: u16 = 50;
 pub const CTDA_GET_SCRIPT_VARIABLE: u16 = 53;
 pub const CTDA_GET_QUEST_RUNNING: u16 = 56;
 pub const CTDA_GET_STAGE: u16 = 58;
@@ -1661,19 +1755,31 @@ pub const CTDA_GET_IS_RACE: u16 = 69;
 pub const CTDA_GET_IS_SEX: u16 = 70;
 pub const CTDA_GET_IN_FACTION: u16 = 71;
 pub const CTDA_GET_IS_ID: u16 = 72;
+pub const CTDA_GET_FACTION_RANK: u16 = 73;
 pub const CTDA_GET_GLOBAL_VALUE: u16 = 74;
+pub const CTDA_GET_RANDOM_PERCENT: u16 = 77;
 pub const CTDA_GET_QUEST_VARIABLE: u16 = 79;
 pub const CTDA_GET_LEVEL: u16 = 80;
 pub const CTDA_GET_DEAD_COUNT: u16 = 84;
+pub const CTDA_IS_WEAPON_OUT: u16 = 101;
+pub const CTDA_GET_PC_IS_SEX: u16 = 131;
 pub const CTDA_GET_IS_REFERENCE: u16 = 136;
 pub const CTDA_IS_TALKING: u16 = 141;
+pub const CTDA_GET_SITTING: u16 = 159;
+pub const CTDA_GET_EQUIPPED: u16 = 182;
 pub const CTDA_GET_UNCONSCIOUS: u16 = 242;
 pub const CTDA_GET_BASE_ACTOR_VALUE: u16 = 277;
-pub const CTDA_IS_IN_INTERIOR_ALT: u16 = 300;
-pub const CTDA_IS_IN_INTERIOR: u16 = 309;
+pub const CTDA_IS_IN_COMBAT: u16 = 289;
+/// `0x112C` (`IsInInterior`).
+pub const CTDA_IS_IN_INTERIOR: u16 = 300;
+/// `0x1135` (`IsXBox`, kept distinct from `IsInInterior`).
+pub const CTDA_IS_XBOX: u16 = 309;
 pub const CTDA_GET_IN_SAME_CELL: u16 = 32;
 pub const CTDA_GET_PC_ENEMY_OF_FACTION: u16 = 197;
+pub const CTDA_IS_IN_LIST: u16 = 372;
+pub const CTDA_GET_HEALTH_PERCENTAGE: u16 = 431;
 pub const CTDA_GET_PLAYER_TEAMMATE: u16 = 454;
+pub const CTDA_GET_ACTOR_FACTION_PLAYER_ENEMY: u16 = 460;
 pub const CTDA_GET_DESTRUCTION_STAGE: u16 = 471;
 pub const CTDA_GET_PERMANENT_ACTOR_VALUE: u16 = 495;
 pub const CTDA_GET_IN_WORLDSPACE: u16 = 310;
@@ -1798,67 +1904,267 @@ pub fn eval_condition_with_esm(
     eval_condition_inner(cond, ctx, Some(esm))
 }
 
+/// Deterministic `script_locals` slot for runtime faction membership (`0xC000..=0xFEFF`),
+/// disjoint from the `0xFF00..=0xFFFF` synthetic actor-flag range.
+/// Value `>= 1.0` encodes `(rank + 1.0)` for `rank >= 0`; `-1.0` is an explicit removal tombstone.
+#[inline]
+pub fn faction_local_slot(fac_id: u32) -> u16 {
+    0xC000 | ((fac_id as u16) % 0x3F00)
+}
+
+/// Synthetic `script_locals` flag set to `1.0` when `RemoveFromAllFactions` was called on a ref.
+pub const FACTION_CLEARED_SLOT: u16 = 0xFF05;
+
+/// Effective faction rank for `ref_id` (`-1` when not a member), combining runtime
+/// `script_locals` overrides/tombstones with static ESM `base_factions`.
+pub fn effective_faction_rank(
+    ref_id: u32,
+    fac_id: u32,
+    script_locals: &HashMap<(u32, u16), f32>,
+    base_factions: Option<&[(u32, i8)]>,
+) -> i8 {
+    if fac_id == 0 {
+        return -1;
+    }
+    if let Some(&v) = script_locals.get(&(ref_id, faction_local_slot(fac_id))) {
+        return if v >= 1.0 {
+            ((v - 1.0).round().clamp(0.0, 127.0)) as i8
+        } else {
+            -1
+        };
+    }
+    if script_locals
+        .get(&(ref_id, FACTION_CLEARED_SLOT))
+        .copied()
+        .unwrap_or(0.0)
+        > 0.5
+    {
+        return -1;
+    }
+    base_factions
+        .and_then(|fs| fs.iter().find(|&&(f, _)| f == fac_id).map(|&(_, r)| r))
+        .unwrap_or(-1)
+}
+
 fn eval_condition_inner(
     cond: &Condition,
     ctx: &ConditionContext,
     esm: Option<&EsmIndex>,
 ) -> Option<bool> {
-    let val = match cond.func_id {
-        CTDA_GET_DISTANCE => ctx.distance_to_player.unwrap_or(200.0),
-        CTDA_GET_IS_ID => {
-            let subj = if cond.run_on == 1 {
-                if ctx.target_base_id != 0 {
-                    ctx.target_base_id
-                } else {
-                    0x0000_0007
-                }
+    const PLAYER_REF: u32 = 0x0000_0014;
+    const PLAYER_BASE: u32 = 0x0000_0007;
+
+    let target_ref = if ctx.target_ref_id != 0 {
+        ctx.target_ref_id
+    } else {
+        PLAYER_REF
+    };
+    let target_base = if ctx.target_base_id != 0 {
+        ctx.target_base_id
+    } else {
+        PLAYER_BASE
+    };
+    // Resolve CTDA subject reference/base respecting `run_on` (`0=Subject`, `1=Target`, `2=Reference`)
+    // and `operator & 0x02` (`Run On Target`).
+    let eff_run_on = if (cond.operator & 0x02) != 0 && cond.run_on == 0 {
+        1
+    } else {
+        cond.run_on
+    };
+    let (subj_ref, subj_base, subj_is_player) = match eff_run_on {
+        1 => (
+            target_ref,
+            target_base,
+            target_ref == PLAYER_REF || target_base == PLAYER_BASE,
+        ),
+        2 if cond.reference != 0 => {
+            let r = cond.reference;
+            let is_p = r == PLAYER_REF || r == PLAYER_BASE;
+            let b = if is_p {
+                PLAYER_BASE
             } else {
-                ctx.speaker_base_id
+                esm.and_then(|e| e.persistent_actors.get(&r).map(|m| m.base_id))
+                    .unwrap_or(r)
             };
-            if subj == cond.param1 { 1.0 } else { 0.0 }
+            (r, b, is_p)
+        }
+        _ => {
+            let is_p = ctx.speaker_ref_id == PLAYER_REF
+                || ctx.speaker_base_id == PLAYER_BASE
+                || ctx.speaker_base_id == 0;
+            (ctx.speaker_ref_id, ctx.speaker_base_id, is_p)
+        }
+    };
+
+    let resolve_global = |gid: u32| -> f32 {
+        ctx.globals
+            .get(&gid)
+            .copied()
+            .or_else(|| esm.and_then(|e| e.globals.get(&gid).map(|g| g.value)))
+            .unwrap_or(0.0)
+    };
+
+    let val = match cond.func_id {
+        CTDA_GET_DISTANCE => {
+            if cond.param1 == 0 || cond.param1 == PLAYER_REF || eff_run_on == 1 {
+                ctx.distance_to_player.unwrap_or(1_000_000.0)
+            } else {
+                return None;
+            }
+        }
+        CTDA_GET_LOCKED => {
+            let r = if cond.run_on == 2 && cond.reference != 0 {
+                cond.reference
+            } else if cond.param1 != 0 {
+                cond.param1
+            } else {
+                subj_ref
+            };
+            if ctx.unlocked_refs.contains(&r) {
+                0.0
+            } else if ctx
+                .script_locals
+                .get(&(r, 0xFF04))
+                .copied()
+                .unwrap_or(0.0)
+                >= 1.0
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_CURRENT_TIME => match ctx.current_hour {
+            Some(h) => h.rem_euclid(24.0),
+            None => return None,
+        },
+        CTDA_GET_IN_SAME_CELL => {
+            let other = if cond.param1 != 0 {
+                cond.param1
+            } else {
+                PLAYER_REF
+            };
+            let a_in = subj_is_player || ctx.in_scene_refs.contains(&subj_ref);
+            let b_in = other == PLAYER_REF || ctx.in_scene_refs.contains(&other);
+            if ctx.in_scene_refs.is_empty() && !subj_is_player && other != PLAYER_REF {
+                return None;
+            }
+            if a_in && b_in {
+                1.0
+            } else if let Some(idx) = esm {
+                let oa = idx
+                    .persistent_actors
+                    .get(&subj_ref)
+                    .map(|m| m.home_owner)
+                    .or_else(|| idx.door_owners.get(&subj_ref).copied());
+                let ob = idx
+                    .persistent_actors
+                    .get(&other)
+                    .map(|m| m.home_owner)
+                    .or_else(|| idx.door_owners.get(&other).copied());
+                if oa.is_some() && oa == ob { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_IS_ID => {
+            if subj_base == cond.param1 { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_REFERENCE => {
-            let subj = if cond.run_on == 1 {
-                if ctx.target_ref_id != 0 {
-                    ctx.target_ref_id
-                } else {
-                    0x0000_0014
-                }
-            } else {
-                ctx.speaker_ref_id
-            };
-            if subj == cond.param1 { 1.0 } else { 0.0 }
+            if subj_ref == cond.param1 { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_CREATURE => {
-            if cond.run_on != 1 && ctx.speaker_is_creature {
-                1.0
+            let is_c = if subj_is_player {
+                false
+            } else if subj_ref == ctx.speaker_ref_id {
+                ctx.speaker_is_creature
             } else {
-                0.0
-            }
+                esm.and_then(|e| {
+                    e.persistent_actors
+                        .get(&subj_ref)
+                        .map(|m| m.is_creature)
+                        .or_else(|| Some(e.creatures.contains_key(&subj_base)))
+                })
+                .unwrap_or(false)
+            };
+            if is_c { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_RACE => {
-            if ctx.speaker_race_id == Some(cond.param1) {
-                1.0
+            let race = if subj_ref == ctx.speaker_ref_id {
+                ctx.speaker_race_id
             } else {
-                0.0
-            }
+                esm.and_then(|e| e.npcs.get(&subj_base).and_then(|n| n.race_id))
+            };
+            if race == Some(cond.param1) { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_SEX => {
-            // param1: 0 = Male, 1 = Female; run_on == 1 checks Target/Player (`GetPCIsSex` / target `GetIsSex`)
-            let is_fem = if cond.run_on == 1 {
+            let is_fem = if subj_is_player {
                 ctx.player_is_female
-            } else {
+            } else if subj_ref == ctx.speaker_ref_id {
                 ctx.speaker_is_female
+            } else {
+                esm.and_then(|e| e.npcs.get(&subj_base).map(|n| n.is_female))
+                    .unwrap_or(false)
             };
-            let matches = (cond.param1 == 1) == is_fem;
-            if matches { 1.0 } else { 0.0 }
+            if (cond.param1 == 1) == is_fem { 1.0 } else { 0.0 }
         }
-        CTDA_GET_IN_FACTION => {
-            if ctx.speaker_factions.contains(&cond.param1) {
+        CTDA_GET_PC_IS_SEX => {
+            if (cond.param1 == 1) == ctx.player_is_female { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IN_FACTION | CTDA_GET_FACTION_RANK => {
+            let base_fs = if subj_is_player {
+                None
+            } else {
+                esm.and_then(|e| {
+                    e.npcs
+                        .get(&subj_base)
+                        .map(|n| n.factions.as_slice())
+                        .or_else(|| e.creatures.get(&subj_base).map(|c| c.factions.as_slice()))
+                })
+            };
+            let mut rank =
+                effective_faction_rank(subj_ref, cond.param1, &ctx.script_locals, base_fs);
+            // Fall back to pre-populated `ctx.speaker_factions` when `esm` is `None` in unit tests.
+            if rank < 0
+                && base_fs.is_none()
+                && !subj_is_player
+                && subj_ref == ctx.speaker_ref_id
+                && !ctx.script_locals.contains_key(&(subj_ref, faction_local_slot(cond.param1)))
+                && ctx.script_locals.get(&(subj_ref, FACTION_CLEARED_SLOT)).copied().unwrap_or(0.0) <= 0.5
+                && ctx.speaker_factions.contains(&cond.param1)
+            {
+                rank = 0;
+            }
+            if cond.func_id == CTDA_GET_FACTION_RANK {
+                rank as f32
+            } else if rank >= 0 {
                 1.0
             } else {
                 0.0
             }
+        }
+        CTDA_GET_PC_ENEMY_OF_FACTION => {
+            if ctx.pc_enemy_factions.contains(&cond.param1) { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_ACTOR_FACTION_PLAYER_ENEMY => {
+            let enemy = if subj_is_player {
+                false
+            } else if let Some(idx) = esm {
+                idx.npcs
+                    .get(&subj_base)
+                    .map(|n| {
+                        n.factions.iter().any(|&(f, _)| {
+                            ctx.pc_enemy_factions.contains(&f)
+                                && effective_faction_rank(subj_ref, f, &ctx.script_locals, Some(&n.factions)) >= 0
+                        })
+                    })
+                    .unwrap_or(false)
+            } else {
+                ctx.speaker_factions
+                    .iter()
+                    .any(|f| ctx.pc_enemy_factions.contains(f))
+            };
+            if enemy { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_VOICE_TYPE => {
             if ctx.speaker_voice_type_id == Some(cond.param1) {
@@ -1868,54 +2174,72 @@ fn eval_condition_inner(
             }
         }
         CTDA_GET_IN_CELL => {
-            if ctx.current_cell_id == Some(cond.param1) {
-                1.0
+            let cell_id = if subj_is_player || subj_ref == ctx.speaker_ref_id {
+                ctx.current_cell_id
             } else {
-                0.0
-            }
+                esm.and_then(|e| e.persistent_actors.get(&subj_ref))
+                    .and_then(|m| match m.home_owner {
+                        DoorOwner::Interior { cell_idx } => {
+                            esm.and_then(|e| e.interior_cells.get(cell_idx).map(|c| c.form_id))
+                        }
+                        DoorOwner::World { .. } => None,
+                    })
+            };
+            if cell_id == Some(cond.param1) { 1.0 } else { 0.0 }
         }
-        CTDA_IS_IN_INTERIOR | CTDA_IS_IN_INTERIOR_ALT => {
+        CTDA_IS_IN_INTERIOR => {
             if ctx.is_interior { 1.0 } else { 0.0 }
         }
+        CTDA_IS_XBOX => 0.0,
         CTDA_GET_IN_WORLDSPACE => {
-            if ctx.current_worldspace_id == Some(cond.param1) {
-                1.0
+            let world_id = if subj_is_player || subj_ref == ctx.speaker_ref_id {
+                ctx.current_worldspace_id
             } else {
-                0.0
-            }
+                esm.and_then(|e| e.persistent_actors.get(&subj_ref))
+                    .and_then(|m| match m.home_owner {
+                        DoorOwner::World { world_idx } => {
+                            esm.and_then(|e| e.worlds.get(world_idx).map(|w| w.form_id))
+                        }
+                        DoorOwner::Interior { .. } => None,
+                    })
+            };
+            if world_id == Some(cond.param1) { 1.0 } else { 0.0 }
         }
         CTDA_GET_DISABLED => {
-            let target = if cond.param1 != 0 {
+            let target = if cond.run_on == 2 && cond.reference != 0 {
+                cond.reference
+            } else if cond.param1 != 0 {
                 cond.param1
             } else {
-                ctx.speaker_ref_id
+                subj_ref
             };
             let disabled = if let Some(idx) = esm {
                 !idx.is_ref_enabled_with_overrides(target, &ctx.enabled_refs, &ctx.disabled_refs)
             } else {
                 ctx.disabled_refs.contains(&target) && !ctx.enabled_refs.contains(&target)
             };
-            if disabled {
-                1.0
-            } else {
-                0.0
-            }
+            if disabled { 1.0 } else { 0.0 }
         }
         CTDA_GET_DEAD => {
-            let target = if cond.param1 != 0 {
+            let target = if cond.run_on == 2 && cond.reference != 0 {
+                cond.reference
+            } else if cond.param1 != 0 {
                 cond.param1
             } else {
-                ctx.speaker_ref_id
+                subj_ref
             };
-            if ctx.dead_actors.contains(&target)
-                || ctx.dead_actors.contains(&ctx.speaker_base_id)
-            {
-                1.0
-            } else {
-                0.0
-            }
+            let is_dead = ctx.dead_actors.contains(&target)
+                || (target == ctx.speaker_ref_id
+                    && ctx.speaker_base_id != 0
+                    && ctx.dead_actors.contains(&ctx.speaker_base_id));
+            if is_dead { 1.0 } else { 0.0 }
         }
         CTDA_GET_DEAD_COUNT => *ctx.dead_base_counts.get(&cond.param1).unwrap_or(&0) as f32,
+        CTDA_GET_TALKED_TO_PC => {
+            let talked = ctx.talked_to_npcs.contains(&subj_ref)
+                || (subj_base != 0 && ctx.talked_to_npcs.contains(&subj_base));
+            if talked { 1.0 } else { 0.0 }
+        }
         CTDA_GET_SCRIPT_VARIABLE => {
             *ctx.script_locals
                 .get(&(cond.param1, cond.param2 as u16))
@@ -1968,20 +2292,142 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_GLOBAL_VALUE => *ctx.globals.get(&cond.param1).unwrap_or(&0.0),
-        CTDA_GET_LEVEL => ctx.player_level.max(1) as f32,
-        CTDA_GET_ACTOR_VALUE | CTDA_GET_BASE_ACTOR_VALUE | CTDA_GET_PERMANENT_ACTOR_VALUE => {
-            *ctx.actor_values.get(&cond.param1).unwrap_or(&50.0)
+        CTDA_GET_GLOBAL_VALUE => resolve_global(cond.param1),
+        CTDA_GET_RANDOM_PERCENT => match ctx.random_percent {
+            Some(r) => r,
+            None => return None,
+        },
+        CTDA_GET_LEVEL => {
+            if subj_is_player {
+                ctx.player_level.max(1) as f32
+            } else {
+                esm.and_then(|e| {
+                    e.npcs
+                        .get(&subj_base)
+                        .map(|n| n.level.max(1) as f32)
+                        .or_else(|| e.creatures.get(&subj_base).map(|c| c.level.max(1) as f32))
+                })
+                .unwrap_or(1.0)
+            }
         }
-        CTDA_GET_ITEM_COUNT => *ctx.item_counts.get(&cond.param1).unwrap_or(&0) as f32,
-        CTDA_IS_TALKING => {
-            if ctx.talking_refs.contains(&ctx.speaker_ref_id) {
+        CTDA_GET_ACTOR_VALUE | CTDA_GET_BASE_ACTOR_VALUE | CTDA_GET_PERMANENT_ACTOR_VALUE => {
+            if subj_is_player {
+                *ctx.actor_values.get(&cond.param1).unwrap_or(&0.0)
+            } else {
+                let slot = 0x8000 | (cond.param1 as u16 & 0x7FFF);
+                *ctx.script_locals.get(&(subj_ref, slot)).unwrap_or(&0.0)
+            }
+        }
+        CTDA_GET_HEALTH_PERCENTAGE => {
+            if subj_is_player {
+                ctx.player_hp_pct.clamp(0.0, 1.0)
+            } else if ctx.dead_actors.contains(&subj_ref) {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        CTDA_GET_ITEM_COUNT => {
+            if subj_is_player {
+                if let Some(&cnt) = ctx.item_counts.get(&cond.param1) {
+                    cnt as f32
+                } else if let Some(fl) = esm.and_then(|e| e.form_lists.get(&cond.param1)) {
+                    fl.entries
+                        .iter()
+                        .map(|id| *ctx.item_counts.get(id).unwrap_or(&0))
+                        .sum::<u32>() as f32
+                } else {
+                    0.0
+                }
+            } else {
+                return None;
+            }
+        }
+        CTDA_GET_EQUIPPED => {
+            if subj_is_player {
+                let eq = ctx.equipped_items.contains(&cond.param1)
+                    || esm
+                        .and_then(|e| e.form_lists.get(&cond.param1))
+                        .map(|fl| fl.entries.iter().any(|id| ctx.equipped_items.contains(id)))
+                        .unwrap_or(false);
+                if eq { 1.0 } else { 0.0 }
+            } else {
+                return None;
+            }
+        }
+        CTDA_IS_WEAPON_OUT => {
+            if subj_is_player {
+                if ctx.weapon_out { 1.0 } else { 0.0 }
+            } else if ctx.combat_refs.contains(&subj_ref) {
                 1.0
             } else {
                 0.0
             }
         }
-        CTDA_GET_UNCONSCIOUS => 0.0,
+        CTDA_IS_IN_COMBAT => {
+            if ctx.combat_refs.contains(&subj_ref)
+                || (subj_is_player && !ctx.combat_refs.is_empty())
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_SITTING => {
+            if subj_is_player {
+                ctx.player_sitting as f32
+            } else {
+                return None;
+            }
+        }
+        CTDA_GET_PLAYER_TEAMMATE => {
+            if ctx
+                .script_locals
+                .get(&(subj_ref, 0xFF17))
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_DESTRUCTION_STAGE => {
+            let r = if cond.run_on == 2 && cond.reference != 0 {
+                cond.reference
+            } else {
+                subj_ref
+            };
+            if ctx.destroyed_refs.contains(&r) { 1.0 } else { 0.0 }
+        }
+        CTDA_IS_IN_LIST => {
+            let in_list = esm
+                .and_then(|e| e.form_lists.get(&cond.param1))
+                .map(|fl| fl.entries.contains(&subj_base) || fl.entries.contains(&subj_ref))
+                .unwrap_or(false);
+            if in_list { 1.0 } else { 0.0 }
+        }
+        CTDA_IS_TALKING => {
+            if ctx.talking_refs.contains(&subj_ref) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_UNCONSCIOUS => {
+            if ctx
+                .script_locals
+                .get(&(subj_ref, 0xFF15))
+                .copied()
+                .unwrap_or(0.0)
+                > 0.5
+            {
+                1.0
+            } else {
+                0.0
+            }
+        }
         CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR => 0.0,
         CTDA_GET_HAS_NOTE => {
             if ctx.player_notes.contains(&cond.param1) {
@@ -1991,10 +2437,19 @@ fn eval_condition_inner(
             }
         }
         CTDA_HAS_PERK => {
-            if ctx.player_perks.contains(&cond.param1) {
-                1.0
+            if subj_is_player {
+                if ctx.player_perks.contains(&cond.param1) {
+                    1.0
+                } else {
+                    0.0
+                }
             } else {
-                0.0
+                let slot = 0xB000 | (cond.param1 as u16 & 0x0FFF);
+                if ctx.script_locals.get(&(subj_ref, slot)).copied().unwrap_or(0.0) > 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
             }
         }
         CTDA_IS_PLAYER_TAG_SKILL => {
@@ -2026,23 +2481,23 @@ fn eval_condition_inner(
         }
         CTDA_GET_REPUTATION_THRESHOLD => {
             let (fame, infamy) = ctx.reputations.get(&cond.param1).copied().unwrap_or((0.0, 0.0));
-            let score = if cond.param2 != 0 { fame } else { infamy };
-            if score >= 15.0 {
-                3.0
-            } else if score >= 8.0 {
-                2.0
-            } else if score >= 2.0 {
-                1.0
-            } else {
-                0.0
-            }
+            let (pos_scale, neg_scale) = esm
+                .and_then(|e| e.reputations.get(&cond.param1))
+                .map(|r| (r.positive_threshold, r.negative_threshold))
+                .unwrap_or((30.0, 30.0));
+            reputation_threshold_value(fame, infamy, pos_scale, neg_scale, cond.param2 as i32) as f32
         }
         CTDA_IS_HARDCORE => {
             if ctx.is_hardcore { 1.0 } else { 0.0 }
         }
         _ => return None,
     };
-    Some(cond.compare(val))
+    let rhs = if cond.use_global() {
+        resolve_global(cond.comp_val.to_bits())
+    } else {
+        cond.comp_val
+    };
+    Some(cond.compare_rhs(val, rhs))
 }
 
 /// Evaluate a full `CTDA` condition list respecting Bethesda OR-chaining (`operator & 0x01`).
@@ -4998,22 +5453,50 @@ impl FormIdRemapper {
 
     fn remap_condition(&self, mut c: Condition) -> Condition {
         match c.func_id {
-            CTDA_GET_IS_ID
-            | CTDA_GET_IS_RACE
-            | CTDA_GET_IN_FACTION
-            | CTDA_GET_IS_VOICE_TYPE
-            | CTDA_GET_IN_CELL
+            CTDA_GET_DISTANCE
+            | CTDA_GET_IN_SAME_CELL
+            | CTDA_GET_DISABLED
             | CTDA_GET_DEAD
+            | CTDA_GET_ITEM_COUNT
+            | CTDA_GET_SCRIPT_VARIABLE
             | CTDA_GET_QUEST_RUNNING
             | CTDA_GET_STAGE
             | CTDA_GET_STAGE_DONE
+            | CTDA_GET_IN_CELL
+            | CTDA_GET_IS_RACE
+            | CTDA_GET_IN_FACTION
+            | CTDA_GET_IS_ID
+            | CTDA_GET_FACTION_RANK
             | CTDA_GET_GLOBAL_VALUE
-            | CTDA_GET_ITEM_COUNT => {
+            | CTDA_GET_QUEST_VARIABLE
+            | CTDA_GET_DEAD_COUNT
+            | CTDA_GET_IS_REFERENCE
+            | CTDA_GET_EQUIPPED
+            | CTDA_GET_PC_ENEMY_OF_FACTION
+            | CTDA_GET_IN_WORLDSPACE
+            | CTDA_IS_IN_LIST
+            | CTDA_GET_HAS_NOTE
+            | CTDA_GET_OBJECTIVE_COMPLETED
+            | CTDA_GET_OBJECTIVE_DISPLAYED
+            | CTDA_GET_IS_VOICE_TYPE
+            | CTDA_HAS_PERK
+            | CTDA_GET_QUEST_COMPLETED
+            | CTDA_GET_REPUTATION
+            | CTDA_GET_REPUTATION_THRESHOLD => {
                 if c.param1 != 0 {
                     c.param1 = self.remap(c.param1);
                 }
             }
             _ => {}
+        }
+        if c.reference != 0 {
+            c.reference = self.remap(c.reference);
+        }
+        if c.use_global() {
+            let gid = c.comp_val.to_bits();
+            if gid != 0 {
+                c.comp_val = f32::from_bits(self.remap(gid));
+            }
         }
         c
     }
@@ -6491,6 +6974,7 @@ fn apply_quests_plugin(
                         stages.push(QuestStage {
                             index: idx,
                             log_entry: String::new(),
+                            flags: 0,
                             result_scripts: Vec::new(),
                         });
                         cur_stage_idx = Some(stages.len() - 1);
@@ -6504,7 +6988,13 @@ fn apply_quests_plugin(
                         }
                     }
                 }
-                b"QSDT" | b"SCHR" | b"NEXT" => {
+                b"QSDT" => {
+                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+                    if let (Some(si), Some(&fl)) = (cur_stage_idx, sub_data.first()) {
+                        stages[si].flags |= fl;
+                    }
+                }
+                b"SCHR" | b"NEXT" => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                 }
                 b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
@@ -6551,18 +7041,10 @@ fn apply_quests_plugin(
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
                     if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
-                        let cond = remapper.remap_condition(Condition {
-                            operator: sub_data[0],
-                            comp_val: f32_le(&sub_data[4..8]),
-                            func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
-                            param1: u32_le(&sub_data[12..16]),
-                            param2: u32_le(&sub_data[16..20]),
-                            run_on: if sub_data.len() >= 24 {
-                                u32_le(&sub_data[20..24])
-                            } else {
-                                0
-                            },
-                        });
+                        let Some(raw_cond) = parse_ctda_subrecord(sub_data) else {
+                            continue;
+                        };
+                        let cond = remapper.remap_condition(raw_cond);
                         if let Some((_, list)) = objectives[oi]
                             .target_conditions
                             .iter_mut()
@@ -6917,24 +7399,10 @@ fn apply_topic_info_children_plugin(
                     cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
-                    let operator = sub_data[0];
-                    let comp_val = f32_le(&sub_data[4..8]);
-                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
-                    let param1 = u32_le(&sub_data[12..16]);
-                    let param2 = u32_le(&sub_data[16..20]);
-                    let run_on = if sub_data.len() >= 24 {
-                        u32_le(&sub_data[20..24])
-                    } else {
-                        0
+                    let Some(raw_cond) = parse_ctda_subrecord(sub_data) else {
+                        continue;
                     };
-                    let cond = remapper.remap_condition(Condition {
-                        operator,
-                        comp_val,
-                        func_id,
-                        param1,
-                        param2,
-                        run_on,
-                    });
+                    let cond = remapper.remap_condition(raw_cond);
                     if cond.func_id == CTDA_GET_IS_ID
                         && cond.run_on == 0
                         && cond.cmp_op() == 0
@@ -7478,19 +7946,9 @@ fn apply_packages_plugin(
                     });
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
-                    let cond = remapper.remap_condition(Condition {
-                        operator: sub_data[0],
-                        comp_val: f32_le(&sub_data[4..8]),
-                        func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
-                        param1: u32_le(&sub_data[12..16]),
-                        param2: u32_le(&sub_data[16..20]),
-                        run_on: if sub_data.len() >= 24 {
-                            u32_le(&sub_data[20..24])
-                        } else {
-                            0
-                        },
-                    });
-                    conditions.push(cond);
+                    if let Some(raw_cond) = parse_ctda_subrecord(sub_data) {
+                        conditions.push(remapper.remap_condition(raw_cond));
+                    }
                 }
                 _ => {}
             }
@@ -9894,6 +10352,11 @@ fn parse_ctda_subrecord(sub_data: &[u8]) -> Option<Condition> {
         } else {
             0
         },
+        reference: if sub_data.len() >= 28 {
+            u32_le(&sub_data[24..28])
+        } else {
+            0
+        },
     })
 }
 
@@ -11357,6 +11820,7 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                         stages.push(QuestStage {
                             index: idx,
                             log_entry: String::new(),
+                            flags: 0,
                             result_scripts: Vec::new(),
                         });
                         cur_stage_idx = Some(stages.len() - 1);
@@ -11370,7 +11834,13 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                         }
                     }
                 }
-                b"QSDT" | b"SCHR" | b"NEXT" => {
+                b"QSDT" => {
+                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
+                    if let (Some(si), Some(&fl)) = (cur_stage_idx, sub_data.first()) {
+                        stages[si].flags |= fl;
+                    }
+                }
+                b"SCHR" | b"NEXT" => {
                     flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
                 }
                 b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
@@ -11418,17 +11888,8 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
                     if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
-                        let cond = Condition {
-                            operator: sub_data[0],
-                            comp_val: f32_le(&sub_data[4..8]),
-                            func_id: u16::from_le_bytes([sub_data[8], sub_data[9]]),
-                            param1: u32_le(&sub_data[12..16]),
-                            param2: u32_le(&sub_data[16..20]),
-                            run_on: if sub_data.len() >= 24 {
-                                u32_le(&sub_data[20..24])
-                            } else {
-                                0
-                            },
+                        let Some(cond) = parse_ctda_subrecord(sub_data) else {
+                            continue;
                         };
                         if let Some((_, list)) = objectives[oi]
                             .target_conditions
@@ -11667,24 +12128,13 @@ fn parse_topic_info_children(
                     cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
-                    let operator = sub_data[0];
-                    let comp_val = f32_le(&sub_data[4..8]);
-                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
-                    let param1 = u32_le(&sub_data[12..16]);
-                    let param2 = u32_le(&sub_data[16..20]);
-                    let run_on = if sub_data.len() >= 24 {
-                        u32_le(&sub_data[20..24])
-                    } else {
-                        0
+                    let Some(cond) = parse_ctda_subrecord(sub_data) else {
+                        continue;
                     };
-                    let cond = Condition {
-                        operator,
-                        comp_val,
-                        func_id,
-                        param1,
-                        param2,
-                        run_on,
-                    };
+                    let func_id = cond.func_id;
+                    let run_on = cond.run_on;
+                    let comp_val = cond.comp_val;
+                    let param1 = cond.param1;
                     if func_id == CTDA_GET_IS_ID
                         && run_on == 0
                         && cond.cmp_op() == 0
@@ -12116,24 +12566,9 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
                     });
                 }
                 b"CTDA" if sub_data.len() >= 20 => {
-                    let operator = sub_data[0];
-                    let comp_val = f32_le(&sub_data[4..8]);
-                    let func_id = u16::from_le_bytes([sub_data[8], sub_data[9]]);
-                    let param1 = u32_le(&sub_data[12..16]);
-                    let param2 = u32_le(&sub_data[16..20]);
-                    let run_on = if sub_data.len() >= 24 {
-                        u32_le(&sub_data[20..24])
-                    } else {
-                        0
-                    };
-                    conditions.push(Condition {
-                        operator,
-                        comp_val,
-                        func_id,
-                        param1,
-                        param2,
-                        run_on,
-                    });
+                    if let Some(cond) = parse_ctda_subrecord(sub_data) {
+                        conditions.push(cond);
+                    }
                 }
                 b"POBA" => {
                     flush_po_script(
@@ -14382,6 +14817,7 @@ mod tests {
             param1: 43, // Speech
             param2: 0,
             run_on: 1,
+            reference: 0,
         };
         let c_med_fail = Condition {
             operator: 4 << 5, // <
@@ -14390,6 +14826,7 @@ mod tests {
             param1: 37, // Medicine
             param2: 0,
             run_on: 1,
+            reference: 0,
         };
         let sc = extract_skill_check(&[c_med_fail, c_speech_pass]).unwrap();
         assert_eq!(sc.av_index, 43);

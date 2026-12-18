@@ -365,6 +365,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         for st in &r.stages {
             w.write_i16(st.index);
             w.write_str(&st.log_entry);
+            w.write_u8(st.flags);
             w.write_u32(st.result_scripts.len() as u32);
             for rs in &st.result_scripts {
                 w.write_u32(rs.bytecode.len() as u32);
@@ -1781,6 +1782,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         for _ in 0..sn {
             let index = r.read_i16()?;
             let log_entry = r.read_str()?;
+            let flags = if version >= 20 { r.read_u8()? } else { 0 };
             let rsn = r.read_u32()? as usize;
             let mut result_scripts = Vec::with_capacity(rsn);
             for _ in 0..rsn {
@@ -1792,6 +1794,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             stages.push(QuestStage {
                 index,
                 log_entry,
+                flags,
                 result_scripts,
             });
         }
@@ -1805,7 +1808,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let mut target_conditions = Vec::with_capacity(tcn);
             for _ in 0..tcn {
                 let tref = r.read_u32()?;
-                let conds = read_conditions(&mut r)?;
+                let conds = read_conditions(&mut r, version)?;
                 target_conditions.push((tref, conds));
             }
             objectives.push(QuestObjective {
@@ -2028,7 +2031,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     }
 
     // 25. DialogueDatabase
-    let dialogue = read_dialogue_db(&mut r)?;
+    let dialogue = read_dialogue_db(&mut r, version)?;
 
     // 26. VoiceTypes (`VTYP`)
     let vn = r.read_u32()? as usize;
@@ -2126,7 +2129,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             None
         };
-        let conditions = read_conditions(&mut r)?;
+        let conditions = read_conditions(&mut r, version)?;
         let on_begin_script = read_opt_compiled_script(&mut r)?;
         let on_end_script = read_opt_compiled_script(&mut r)?;
         let on_change_script = read_opt_compiled_script(&mut r)?;
@@ -2475,7 +2478,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let num_ranks = r.read_u8()?;
         let is_playable = r.read_bool()?;
         let is_hidden = r.read_bool()?;
-        let conditions = read_conditions(&mut r)?;
+        let conditions = read_conditions(&mut r, version)?;
         let en = r.read_u32()? as usize;
         let mut entries = Vec::with_capacity(en);
         for _ in 0..en {
@@ -2495,7 +2498,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                     value: r.read_f32()?,
                 },
             };
-            let econds = read_conditions(&mut r)?;
+            let econds = read_conditions(&mut r, version)?;
             entries.push(PerkEffectEntry {
                 rank,
                 priority,
@@ -2714,7 +2717,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let skill_level = r.read_u32()?;
         let category_id = r.read_u32()?;
         let subcategory_id = r.read_u32()?;
-        let conditions = read_conditions(&mut r)?;
+        let conditions = read_conditions(&mut r, version)?;
         let in_n = r.read_u32()? as usize;
         let mut inputs = Vec::with_capacity(in_n);
         for _ in 0..in_n {
@@ -3410,7 +3413,7 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
     }
 }
 
-fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
+fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatabase> {
     let tn = r.read_u32()? as usize;
     let mut topics = HashMap::with_capacity(tn);
     for _ in 0..tn {
@@ -3448,7 +3451,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>) -> Result<DialogueDatabase> {
         }
         let rnum_len = r.read_u32()? as usize;
         let response_numbers = r.read_slice(rnum_len)?.to_vec();
-        let conditions = read_conditions(r)?;
+        let conditions = read_conditions(r, version)?;
         let linked_topics = read_u32_vec(r)?;
         let follow_up_infos = read_u32_vec(r)?;
         let add_topics = read_u32_vec(r)?;
@@ -3518,10 +3521,11 @@ fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
         w.write_u32(c.param1);
         w.write_u32(c.param2);
         w.write_u32(c.run_on);
+        w.write_u32(c.reference);
     }
 }
 
-fn read_conditions(r: &mut BinReader<'_>) -> Result<Vec<Condition>> {
+fn read_conditions(r: &mut BinReader<'_>, version: u32) -> Result<Vec<Condition>> {
     let n = r.read_u32()? as usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -3532,6 +3536,7 @@ fn read_conditions(r: &mut BinReader<'_>) -> Result<Vec<Condition>> {
             param1: r.read_u32()?,
             param2: r.read_u32()?,
             run_on: r.read_u32()?,
+            reference: if version >= 20 { r.read_u32()? } else { 0 },
         });
     }
     Ok(out)
@@ -3692,6 +3697,7 @@ mod tests {
                 param1: 0x104C0C,
                 param2: 0,
                 run_on: 0,
+                reference: 0,
             }],
             linked_topics: vec![0xD002],
             follow_up_infos: vec![0x1F02],
@@ -4794,7 +4800,7 @@ mod tests {
         esm.initially_disabled_refs.insert(9);
 
         let bytes = encode_esm_index(&esm);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 19);
+        assert!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()) >= 19);
         let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
         assert!(dec.npcs[&1].respawns() && dec.npcs[&1].is_female);
         assert!(dec.creatures[&2].respawns());
@@ -4802,5 +4808,73 @@ mod tests {
         assert_eq!(dec.enable_parents.get(&10), Some(&(9, false)));
         assert_eq!(dec.enable_parents.get(&11), Some(&(9, true)));
         assert!(dec.initially_disabled_refs.contains(&9));
+    }
+
+    #[test]
+    fn obidx_v20_roundtrip_ctda_reference_and_qsdt_flags() {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.quests.insert(0x0010_5555, openbryo_formats::esm::QuestRecord { form_id: 0x0010_5555, edid: "Q20".into(), full_name: "Q20".into(), flags: 0, priority: 50, script_id: None, stages: vec![openbryo_formats::esm::QuestStage { index: 10, log_entry: String::new(), flags: 0x03, result_scripts: Vec::new() }], objectives: vec![openbryo_formats::esm::QuestObjective { index: 1, text: String::new(), target_refs: Vec::new(), target_conditions: Vec::new() }] });
+        if let Some(q) = esm.quests.values_mut().next() {
+            if let Some(st) = q.stages.first_mut() {
+                st.flags = 0x03; // Complete + Fail bits
+            }
+            if let Some(obj) = q.objectives.first_mut() {
+                obj.target_conditions.push((
+                    0x0010_0001,
+                    vec![Condition {
+                        operator: 0x04,
+                        comp_val: f32::from_bits(0x0000_003B),
+                        func_id: 46,
+                        param1: 0,
+                        param2: 0,
+                        run_on: 2,
+                        reference: 0x0010_4C68,
+                    }],
+                ));
+            }
+        }
+        let bytes = encode_esm_index(&esm);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 20);
+        let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
+        let q = dec.quests.values().next().unwrap();
+        if let Some(st) = q.stages.first() {
+            assert_eq!(st.flags, 0x03);
+        }
+        if let Some(obj) = q.objectives.first() {
+            let last_c = obj.target_conditions.last().unwrap().1.last().unwrap();
+            assert_eq!(last_c.run_on, 2);
+            assert_eq!(last_c.reference, 0x0010_4C68);
+            assert!(last_c.use_global());
+        }
     }
 }

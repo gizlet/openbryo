@@ -476,33 +476,27 @@ impl PlayerControlFlags {
         }
     }
 
-    /// Apply `DisablePlayerControls` arguments. With 0 args, disables `[Movement, Pipboy, Fighting, POV]`
-    /// (authentic FNV defaults). With `>= 1` args, disables every index `i` where `args[i] != 0`.
+    /// Apply `DisablePlayerControls` arguments using FNV defaults `[1, 1, 1, 1, 0, 1, 1]`
+    /// for omitted trailing indices (`Movement, Pipboy, Fighting, POV, Looking, Activate, Sneaking`).
     pub fn apply_disable(&mut self, args: &[i32]) {
-        if args.is_empty() {
-            self.movement_disabled = true;
-            self.pipboy_disabled = true;
-            self.fighting_disabled = true;
-            self.pov_disabled = true;
-        } else {
-            for (i, &v) in args.iter().enumerate() {
-                if v != 0 {
-                    self.set_flag(i, true);
-                }
+        const DEFAULTS: [i32; 7] = [1, 1, 1, 1, 0, 1, 1];
+        for (i, &def) in DEFAULTS.iter().enumerate() {
+            let v = args.get(i).copied().unwrap_or(def);
+            if v != 0 {
+                self.set_flag(i, true);
             }
+        }
+        if args.get(7).copied().unwrap_or(0) != 0 {
+            self.set_flag(7, true);
         }
     }
 
-    /// Apply `EnablePlayerControls` arguments. With 0 args, re-enables ALL control flags.
-    /// With `>= 1` args, re-enables every index `i` where `args[i] != 0`.
+    /// Apply `EnablePlayerControls` arguments using FNV defaults (all `1`) for omitted trailing flags.
     pub fn apply_enable(&mut self, args: &[i32]) {
-        if args.is_empty() {
-            *self = Self::default();
-        } else {
-            for (i, &v) in args.iter().enumerate() {
-                if v != 0 {
-                    self.set_flag(i, false);
-                }
+        for i in 0..8 {
+            let v = args.get(i).copied().unwrap_or(1);
+            if v != 0 {
+                self.set_flag(i, false);
             }
         }
     }
@@ -621,17 +615,7 @@ pub struct ReputationDelta {
 /// Compute authentic Fallout: New Vegas 0..=3 reputation tier for a fame or infamy score
 /// against a `REPU` record's scale value (`DATA`, e.g. `15.0` for Goodsprings, `30.0` for Powder Gangers).
 pub fn reputation_tier_for_score(score: f32, threshold_scale: f32) -> u8 {
-    let scale = threshold_scale.max(5.0);
-    let pct = (score / scale) * 100.0;
-    if pct >= 75.0 {
-        3
-    } else if pct >= 40.0 {
-        2
-    } else if pct >= 10.0 {
-        1
-    } else {
-        0
-    }
+    openbryo_formats::esm::reputation_axis_tier(score, threshold_scale)
 }
 
 /// Convert Fallout: New Vegas `AddReputation` / `RemoveReputation` scale argument (`1..=5`) into points,
@@ -772,7 +756,7 @@ impl Default for ScriptContext {
             container_ref_id: None,
             linked_ref_id: None,
             parent_ref_id: None,
-            last_hit_location: 0,
+            last_hit_location: -1,
             seconds_passed: 0.25,
             last_button_pressed: None,
             self_pos: [0.0; 3],
@@ -1150,14 +1134,22 @@ impl ScriptVm {
         let mut if_stack: Vec<BranchState> = Vec::new();
         let mut pending_ref: Option<u32> = None;
         let mut rng_state = ctx.rng_seed.wrapping_add(0x9E37_79B9);
-        const MAX_INSTRUCTIONS: usize = 2048;
+        const MAX_INSTRUCTIONS: usize = 4096;
+        const MAX_SCANNED: usize = 16384;
+        let mut scanned = 0usize;
 
-        while pc + 2 <= len && report.instructions_executed < MAX_INSTRUCTIONS {
+        while pc + 2 <= len
+            && report.instructions_executed < MAX_INSTRUCTIONS
+            && scanned < MAX_SCANNED
+        {
             let op = u16_le(bytecode, pc);
             pc += 2;
-            report.instructions_executed += 1;
+            scanned += 1;
 
             let is_executing = if_stack.iter().all(|&b| b == BranchState::Active);
+            if is_executing {
+                report.instructions_executed += 1;
+            }
 
             match op {
                 OP_SCRIPT_NAME => {
@@ -1450,16 +1442,18 @@ fn exec_set_stmt(
         return;
     }
     enum LhsTarget {
-        Local { owner: u32, idx: u16 },
+        Local { owner: u32, idx: u16, is_int: bool },
         Global(u32),
     }
     let target = match payload[pos] {
         b's' | b'f' if pos + 3 <= payload.len() => {
+            let is_int = payload[pos] == b's';
             let idx = u16_le(payload, pos + 1);
             pos += 3;
             LhsTarget::Local {
                 owner: explicit_ref.unwrap_or(ctx.owner_id),
                 idx,
+                is_int,
             }
         }
         b'G' if pos + 3 <= payload.len() => {
@@ -1480,7 +1474,11 @@ fn exec_set_stmt(
             }
             let idx = u16_le(payload, pos + 1);
             pos += 3;
-            LhsTarget::Local { owner, idx }
+            LhsTarget::Local {
+                owner,
+                idx,
+                is_int: vtag == b's',
+            }
         }
         _ => return,
     };
@@ -1502,8 +1500,9 @@ fn exec_set_stmt(
     ) as f32;
 
     match target {
-        LhsTarget::Local { owner, idx } => {
-            rpg.script_locals.insert((owner, idx), val);
+        LhsTarget::Local { owner, idx, is_int } => {
+            let stored = if is_int { val.trunc() } else { val };
+            rpg.script_locals.insert((owner, idx), stored);
         }
         LhsTarget::Global(gid) => {
             rpg.globals.insert(gid, val);
@@ -1635,12 +1634,12 @@ fn eval_rpn(
             b'<' => {
                 pos += 1;
                 let (b, a) = pop2(&mut stack);
-                stack.push(if a < b - 1e-6 { 1.0 } else { 0.0 });
+                stack.push(if a < b - 1e-4 { 1.0 } else { 0.0 });
             }
             b'>' => {
                 pos += 1;
                 let (b, a) = pop2(&mut stack);
-                stack.push(if a > b + 1e-6 { 1.0 } else { 0.0 });
+                stack.push(if a > b + 1e-4 { 1.0 } else { 0.0 });
             }
             b'&' if pos + 1 < n && expr[pos + 1] == b'&' => {
                 pos += 2;
@@ -1695,13 +1694,18 @@ fn eval_rpn(
             }
             b'0'..=b'9' | b'.' => {
                 let start = pos;
-                while pos < n
-                    && (expr[pos].is_ascii_digit()
-                        || expr[pos] == b'.'
-                        || expr[pos] == b'e'
-                        || expr[pos] == b'E')
-                {
-                    pos += 1;
+                while pos < n {
+                    let c = expr[pos];
+                    if c.is_ascii_digit() || c == b'.' {
+                        pos += 1;
+                    } else if (c == b'e' || c == b'E') && pos > start {
+                        pos += 1;
+                        if pos < n && (expr[pos] == b'+' || expr[pos] == b'-') {
+                            pos += 1;
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 let num = std::str::from_utf8(&expr[start..pos])
                     .ok()
@@ -1763,7 +1767,8 @@ fn takes_string_first_arg(func_op: u16) -> bool {
 fn takes_u16_first_arg(func_op: u16) -> bool {
     matches!(
         func_op,
-        FN_PLAY_GROUP
+        FN_GET_SCRIPT_VARIABLE
+            | FN_PLAY_GROUP
             | FN_GET_IS_SEX
             | FN_GET_PC_IS_SEX
             | FN_GET_PC_MISC_STAT
@@ -1789,10 +1794,38 @@ fn parse_call_args(
         return Vec::new();
     }
     let num_args = u16_le(params, 0) as usize;
-    let mut out = Vec::with_capacity(num_args.min(8));
+    let capped_args = num_args.min(16);
+    let mut out = Vec::with_capacity(capped_args);
     let mut pos = 2usize;
 
-    for arg_i in 0..num_args.min(8) {
+    fn can_split_tagged_args(params: &[u8], pos: usize, rem: usize) -> bool {
+        if rem == 0 {
+            return pos == params.len();
+        }
+        if pos >= params.len() {
+            return false;
+        }
+        match params[pos] {
+            b'r' if pos + 3 <= params.len() => {
+                if pos + 6 <= params.len()
+                    && matches!(params[pos + 3], b's' | b'f')
+                    && can_split_tagged_args(params, pos + 6, rem - 1)
+                {
+                    return true;
+                }
+                can_split_tagged_args(params, pos + 3, rem - 1)
+            }
+            b'n' if pos + 5 <= params.len() => can_split_tagged_args(params, pos + 5, rem - 1),
+            b'z' if pos + 9 <= params.len() => can_split_tagged_args(params, pos + 9, rem - 1),
+            b's' | b'f' | b'G' if pos + 3 <= params.len() => {
+                can_split_tagged_args(params, pos + 3, rem - 1)
+            }
+            _ if pos + 2 <= params.len() => can_split_tagged_args(params, pos + 2, rem - 1),
+            _ => false,
+        }
+    }
+
+    for arg_i in 0..capped_args {
         if pos >= params.len() {
             break;
         }
@@ -1842,8 +1875,24 @@ fn parse_call_args(
         match params[pos] {
             b'r' if pos + 3 <= params.len() => {
                 let scro_idx = u16_le(params, pos + 1);
-                pos += 3;
-                out.push(ArgVal::Form(resolve_scro(refs, scro_idx).unwrap_or(0)));
+                let rem_after = num_args.saturating_sub(arg_i + 1);
+                // Detect 6-byte remote variable argument `r <scro:u16> s|f <var:u16>`
+                // (e.g. `Player.AddItem Caps001 VMS38.iReward`) when exact byte-length requires it.
+                if pos + 6 <= params.len()
+                    && matches!(params[pos + 3], b's' | b'f')
+                    && can_split_tagged_args(params, pos + 6, rem_after)
+                    && !can_split_tagged_args(params, pos + 3, rem_after)
+                {
+                    let var_idx = u16_le(params, pos + 4);
+                    pos += 6;
+                    let v = resolve_scro(refs, scro_idx)
+                        .and_then(|owner| rpg.script_locals.get(&(owner, var_idx)).copied())
+                        .unwrap_or(0.0) as f64;
+                    out.push(ArgVal::Num(v));
+                } else {
+                    pos += 3;
+                    out.push(ArgVal::Form(resolve_scro(refs, scro_idx).unwrap_or(0)));
+                }
             }
             b'n' if pos + 5 <= params.len() => {
                 let v = i32_le(params, pos + 1);
@@ -1914,6 +1963,26 @@ fn exec_builtin_call(
     let is_player = target_ref == Some(PLAYER_REF_ID)
         || (target_ref.is_none() && ctx.self_ref_id == PLAYER_REF_ID);
 
+    let target_base_id = if target_ref.is_none() || effective_target == ctx.self_ref_id {
+        if ctx.self_base_id != 0 {
+            ctx.self_base_id
+        } else if effective_target == PLAYER_REF_ID {
+            0x0000_0007
+        } else {
+            esm.persistent_actors
+                .get(&effective_target)
+                .map(|m| m.base_id)
+                .unwrap_or(0)
+        }
+    } else if effective_target == PLAYER_REF_ID {
+        0x0000_0007
+    } else {
+        esm.persistent_actors
+            .get(&effective_target)
+            .map(|m| m.base_id)
+            .unwrap_or(0)
+    };
+
     match func_op {
         // ---- Inventory & Items ----
         FN_ADD_ITEM | FN_ADD_ITEM_HEALTH_PERCENT => {
@@ -1944,37 +2013,81 @@ fn exec_builtin_call(
                         if spent > 0 {
                             report.messages.push(format!("Removed {spent} Caps"));
                         }
-                    } else if rpg.remove_item(item_id, count) {
-                        let name = esm.item_display_name(item_id);
-                        report.messages.push(format!("Removed {name} ({count})"));
+                    } else if let Some(fl) = esm.form_lists.get(&item_id) {
+                        let mut remaining = count;
+                        for &eid in &fl.entries {
+                            if remaining == 0 {
+                                break;
+                            }
+                            remaining -= rpg.remove_item_up_to(eid, remaining);
+                        }
+                        let removed = count - remaining;
+                        if removed > 0 {
+                            let name = esm.item_display_name(item_id);
+                            report.messages.push(format!("Removed {name} ({removed})"));
+                        }
+                    } else {
+                        let removed = rpg.remove_item_up_to(item_id, count);
+                        if removed > 0 {
+                            let name = esm.item_display_name(item_id);
+                            report.messages.push(format!("Removed {name} ({removed})"));
+                        }
                     }
                 }
             }
             0.0
         }
         FN_REMOVE_ALL_ITEMS => {
+            let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if is_player {
-                rpg.inventory.clear();
+                let mut moved = Vec::new();
+                let mut kept = Vec::new();
+                for it in std::mem::take(&mut rpg.inventory) {
+                    if it.form_id == PIPBOY_FORM_ID || it.form_id == PIPBOY_GLOVE_FORM_ID {
+                        kept.push(it);
+                    } else {
+                        moved.push(it);
+                    }
+                }
+                rpg.inventory = kept;
                 rpg.equipped_weapon = None;
                 rpg.equipped_armor = None;
                 let _ = rpg.sync_armor_disguise(esm);
+                if dest_cont != 0 && !moved.is_empty() {
+                    rpg.container_contents
+                        .entry(dest_cont)
+                        .or_default()
+                        .extend(moved);
+                }
             }
             0.0
         }
         FN_GET_ITEM_COUNT => {
             let item_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if is_player {
-                rpg.item_count(item_id) as f64
+                let direct = rpg.item_count(item_id);
+                if direct > 0 {
+                    direct as f64
+                } else if let Some(fl) = esm.form_lists.get(&item_id) {
+                    fl.entries.iter().map(|&eid| rpg.item_count(eid)).sum::<u32>() as f64
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             }
         }
         FN_GET_EQUIPPED => {
             let item_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if is_player
-                && (rpg.equipped_weapon == Some(item_id) || rpg.equipped_armor == Some(item_id))
-            {
-                1.0
+            if is_player {
+                let eq = |id: u32| rpg.equipped_weapon == Some(id) || rpg.equipped_armor == Some(id);
+                let matched = eq(item_id)
+                    || esm
+                        .form_lists
+                        .get(&item_id)
+                        .map(|fl| fl.entries.iter().any(|&id| eq(id)))
+                        .unwrap_or(false);
+                if matched { 1.0 } else { 0.0 }
             } else {
                 0.0
             }
@@ -1982,7 +2095,18 @@ fn exec_builtin_call(
         FN_EQUIP_ITEM => {
             if is_player {
                 if let Some(fid) = args.first().map(|a| a.as_u32()) {
-                    let _ = rpg.equip_or_use(esm, fid);
+                    if fid == PIPBOY_FORM_ID || fid == PIPBOY_GLOVE_FORM_ID {
+                        if fid == PIPBOY_FORM_ID {
+                            rpg.has_pipboy = true;
+                        }
+                    } else {
+                        // GECK `EquipItem` is idempotent — never toggle OFF if already equipped.
+                        let already =
+                            rpg.equipped_weapon == Some(fid) || rpg.equipped_armor == Some(fid);
+                        if !already {
+                            let _ = rpg.equip_or_use(esm, fid);
+                        }
+                    }
                     if fid != 0 {
                         report.equipped_items.push((PLAYER_REF_ID, fid));
                     }
@@ -2042,16 +2166,17 @@ fn exec_builtin_call(
             0.0
         }
         FN_REMOVE_ALL_TYPED_ITEMS => {
-            // `RemoveAllTypedItems [destContainer] [retainOwnership] [allowQuest] [formType]`
-            // Common FNV form types: 24=ARMO, 31=MISC, 40=WEAP, 41=AMMO, 47=ALCH
+            // `RemoveAllTypedItems [destContainer] [retainOwnership] [allowQuest] [formType] [exceptionFormList]`
+            // Common FNV form types: 24=ARMO, 26=CLOT, 31=MISC, 40=WEAP, 41=AMMO, 47=ALCH
             let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let form_type = args.get(3).map(|a| a.as_i32()).unwrap_or(0);
+            let exc_flst = args.get(4).map(|a| a.as_u32()).unwrap_or(0);
             if is_player {
                 let mut moved = Vec::new();
                 let mut kept = Vec::new();
                 for it in std::mem::take(&mut rpg.inventory) {
                     let matches_type = match form_type {
-                        24 => esm.armors.contains_key(&it.form_id),
+                        24 | 26 => esm.armors.contains_key(&it.form_id),
                         31 => esm.miscs.contains_key(&it.form_id),
                         40 => esm.weapons.contains_key(&it.form_id),
                         41 => esm.ammos.contains_key(&it.form_id),
@@ -2059,7 +2184,22 @@ fn exec_builtin_call(
                         0 => true,
                         _ => false,
                     };
-                    if matches_type && it.form_id != PIPBOY_FORM_ID && it.form_id != PIPBOY_GLOVE_FORM_ID {
+                    let is_exempt = exc_flst != 0
+                        && (esm
+                            .form_lists
+                            .get(&exc_flst)
+                            .map(|fl| fl.entries.contains(&it.form_id))
+                            .unwrap_or(false)
+                            || rpg
+                                .dynamic_form_lists
+                                .get(&exc_flst)
+                                .map(|v| v.contains(&it.form_id))
+                                .unwrap_or(false));
+                    if matches_type
+                        && !is_exempt
+                        && it.form_id != PIPBOY_FORM_ID
+                        && it.form_id != PIPBOY_GLOVE_FORM_ID
+                    {
                         if rpg.equipped_weapon == Some(it.form_id) {
                             rpg.equipped_weapon = None;
                         }
@@ -2359,12 +2499,22 @@ fn exec_builtin_call(
                 .unwrap_or(0);
             if pkg_id != 0 && active == pkg_id { 1.0 } else { 0.0 }
         }
-        FN_GET_CURRENT_AI_PACKAGE => rpg
-            .script_locals
-            .get(&(effective_target, 0xFF10))
-            .copied()
-            .unwrap_or(0.0) as f64,
-        FN_GET_CURRENT_AI_PROCEDURE => 0.0,
+        FN_GET_CURRENT_AI_PACKAGE => {
+            let pkg_id = rpg
+                .script_locals
+                .get(&(effective_target, 0xFF10))
+                .map(|&v| v as u32)
+                .unwrap_or(0);
+            if pkg_id == 0 {
+                -1.0
+            } else {
+                esm.packages
+                    .get(&pkg_id)
+                    .map(|p| p.package_type as f64)
+                    .unwrap_or(-1.0)
+            }
+        }
+        FN_GET_CURRENT_AI_PROCEDURE => -1.0,
         FN_PLAY_IDLE => {
             if let Some(arg) = args.first() {
                 let idle = arg.as_text();
@@ -2671,8 +2821,14 @@ fn exec_builtin_call(
             }
         }
         FN_REMOVE_FROM_ALL_FACTIONS => {
-            rpg.script_locals
-                .retain(|&(owner, slot), _| !(owner == effective_target && (slot & 0xC000) == 0xC000));
+            // Only clear faction range `0xC000..=0xFEFF`; never touch `0xFF00..=0xFFFF` synthetic flags.
+            rpg.script_locals.retain(|&(owner, slot), _| {
+                !(owner == effective_target && (0xC000..=0xFEFF).contains(&slot))
+            });
+            rpg.script_locals.insert(
+                (effective_target, openbryo_formats::esm::FACTION_CLEARED_SLOT),
+                1.0,
+            );
             0.0
         }
         FN_SET_IGNORE_FRIENDLY_HITS => {
@@ -2695,19 +2851,28 @@ fn exec_builtin_call(
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
             if fac_id != 0 {
-                rpg.script_locals
-                    .insert((effective_target, 0xC000 | (fac_id as u16 & 0x3FFF)), (rank as f32) + 1.0);
-                report
-                    .faction_memberships
-                    .push((effective_target, fac_id, Some(rank)));
+                let slot = openbryo_formats::esm::faction_local_slot(fac_id);
+                if rank < 0 {
+                    rpg.script_locals.insert((effective_target, slot), -1.0);
+                    report
+                        .faction_memberships
+                        .push((effective_target, fac_id, None));
+                } else {
+                    rpg.script_locals
+                        .insert((effective_target, slot), (rank as f32) + 1.0);
+                    report
+                        .faction_memberships
+                        .push((effective_target, fac_id, Some(rank)));
+                }
             }
             0.0
         }
         FN_REMOVE_FROM_FACTION => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if fac_id != 0 {
-                rpg.script_locals
-                    .remove(&(effective_target, 0xC000 | (fac_id as u16 & 0x3FFF)));
+                // Store `-1.0` tombstone so static ESM base factions are also hidden.
+                let slot = openbryo_formats::esm::faction_local_slot(fac_id);
+                rpg.script_locals.insert((effective_target, slot), -1.0);
                 report
                     .faction_memberships
                     .push((effective_target, fac_id, None));
@@ -2716,32 +2881,35 @@ fn exec_builtin_call(
         }
         FN_GET_IN_FACTION => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if fac_id == 0 {
-                return 0.0;
-            }
-            let in_runtime = rpg
-                .script_locals
-                .contains_key(&(effective_target, 0xC000 | (fac_id as u16 & 0x3FFF)));
-            let in_base = esm
-                .npcs
-                .get(&ctx.self_base_id)
-                .map(|n| n.factions.iter().any(|&(f, _)| f == fac_id))
-                .unwrap_or(false);
-            if in_runtime || in_base { 1.0 } else { 0.0 }
+            let base_fs = if is_player {
+                None
+            } else {
+                esm.npcs
+                    .get(&target_base_id)
+                    .map(|n| n.factions.as_slice())
+                    .or_else(|| esm.creatures.get(&target_base_id).map(|c| c.factions.as_slice()))
+            };
+            let rank = openbryo_formats::esm::effective_faction_rank(
+                effective_target,
+                fac_id,
+                &rpg.script_locals,
+                base_fs,
+            );
+            if rank >= 0 { 1.0 } else { 0.0 }
         }
         FN_SET_FACTION_RANK => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
             if fac_id != 0 {
+                let slot = openbryo_formats::esm::faction_local_slot(fac_id);
                 if rank < 0 {
-                    rpg.script_locals
-                        .remove(&(effective_target, 0xC000 | (fac_id as u16 & 0x3FFF)));
+                    rpg.script_locals.insert((effective_target, slot), -1.0);
                     report
                         .faction_memberships
                         .push((effective_target, fac_id, None));
                 } else {
                     rpg.script_locals
-                        .insert((effective_target, 0xC000 | (fac_id as u16 & 0x3FFF)), (rank as f32) + 1.0);
+                        .insert((effective_target, slot), (rank as f32) + 1.0);
                     report
                         .faction_memberships
                         .push((effective_target, fac_id, Some(rank)));
@@ -2857,27 +3025,24 @@ fn exec_builtin_call(
         }
         FN_GET_REPUTATION => {
             let rep_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let is_fame = args.get(1).map(|a| a.as_i32()).unwrap_or(0) == 0;
+            // GECK spec: `0` = Infamy, `1` = Fame.
+            let is_fame = args.get(1).map(|a| a.as_i32()).unwrap_or(0) != 0;
             let (fame, infamy) = rpg.reputations.get(&rep_id).copied().unwrap_or((0.0, 0.0));
             if is_fame { fame as f64 } else { infamy as f64 }
         }
         FN_GET_REPUTATION_THRESHOLD => {
             let rep_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let is_fame = args.get(1).map(|a| a.as_i32()).unwrap_or(0) == 0;
+            // GECK spec: `0` = Mixed, `1` = Good (Fame), `2` = Bad (Infamy); returns `0..=6`.
+            let axis = args.get(1).map(|a| a.as_i32()).unwrap_or(0);
             let (fame, infamy) = rpg.reputations.get(&rep_id).copied().unwrap_or((0.0, 0.0));
-            let score = if is_fame { fame } else { infamy };
-            let scale = esm
+            let (pos_scale, neg_scale) = esm
                 .reputations
                 .get(&rep_id)
-                .map(|r| {
-                    if is_fame {
-                        r.positive_threshold
-                    } else {
-                        r.negative_threshold
-                    }
-                })
-                .unwrap_or(30.0);
-            reputation_tier_for_score(score, scale) as f64
+                .map(|r| (r.positive_threshold, r.negative_threshold))
+                .unwrap_or((30.0, 30.0));
+            openbryo_formats::esm::reputation_threshold_value(
+                fame, infamy, pos_scale, neg_scale, axis,
+            ) as f64
         }
         FN_REWARD_KARMA => {
             let delta = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
@@ -2933,15 +3098,17 @@ fn exec_builtin_call(
         }
         FN_START_QUEST => {
             if let Some(qid) = args.first().map(|a| a.as_u32()) {
-                let q = ensure_quest_entry(esm, rpg, qid);
-                q.completed = false;
+                let _ = ensure_quest_entry(esm, rpg, qid);
+                rpg.stopped_quests.remove(&qid);
+                rpg.failed_quests.remove(&qid);
             }
             0.0
         }
         FN_STOP_QUEST => {
             if let Some(qid) = args.first().map(|a| a.as_u32()) {
-                if let Some(q) = rpg.quests.iter_mut().find(|q| q.quest_id == qid) {
-                    q.completed = true;
+                if qid != 0 {
+                    let _ = ensure_quest_entry(esm, rpg, qid);
+                    rpg.stopped_quests.insert(qid);
                 }
             }
             0.0
@@ -2959,9 +3126,10 @@ fn exec_builtin_call(
         FN_FAIL_QUEST => {
             if let Some(qid) = args.first().map(|a| a.as_u32()) {
                 let q = ensure_quest_entry(esm, rpg, qid);
-                if !q.completed {
-                    q.completed = true;
-                    report.messages.push(format!("Quest Failed: {}", q.title));
+                let title = q.title.clone();
+                rpg.stopped_quests.insert(qid);
+                if rpg.failed_quests.insert(qid) {
+                    report.messages.push(format!("Quest Failed: {}", title));
                 }
             }
             0.0
@@ -2972,6 +3140,8 @@ fn exec_builtin_call(
                     q.stage = 0;
                     q.completed = false;
                 }
+                rpg.stopped_quests.remove(&qid);
+                rpg.failed_quests.remove(&qid);
                 rpg.completed_stages.retain(|&(q, _)| q != qid);
                 rpg.displayed_objectives.retain(|&(q, _)| q != qid);
                 rpg.completed_objectives.retain(|&(q, _)| q != qid);
@@ -2991,7 +3161,14 @@ fn exec_builtin_call(
         }
         FN_GET_QUEST_RUNNING => {
             let qid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if rpg.quests.iter().any(|q| q.quest_id == qid && !q.completed) {
+            let stopped = rpg.stopped_quests.contains(&qid) || rpg.failed_quests.contains(&qid);
+            let tracked = rpg.quests.iter().any(|q| q.quest_id == qid);
+            let start_enabled = esm
+                .quests
+                .get(&qid)
+                .map(|q| (q.flags & 0x01) != 0)
+                .unwrap_or(false);
+            if !stopped && (tracked || start_enabled) {
                 1.0
             } else {
                 0.0
@@ -3013,18 +3190,19 @@ fn exec_builtin_call(
                 let already_done = rpg.completed_stages.contains(&(qid, stage));
                 let q = ensure_quest_entry(esm, rpg, qid);
                 q.stage = stage;
-                let stage_scripts: Vec<CompiledScript> =
+                let (stage_scripts, stage_flags, allow_repeat): (Vec<CompiledScript>, u8, bool) =
                     if let Some(qrec) = esm.quests.get(&qid) {
+                        let repeat = (qrec.flags & 0x10) != 0;
                         if let Some(st) = qrec.stages.iter().find(|s| s.index == stage) {
                             if !st.log_entry.is_empty() {
                                 q.objective = st.log_entry.clone();
                             }
-                            st.result_scripts.clone()
+                            (st.result_scripts.clone(), st.flags, repeat)
                         } else {
-                            Vec::new()
+                            (Vec::new(), 0, repeat)
                         }
                     } else {
-                        Vec::new()
+                        (Vec::new(), 0, false)
                     };
                 let has_display_title = esm
                     .quests
@@ -3032,9 +3210,21 @@ fn exec_builtin_call(
                     .map(|qr| !qr.full_name.trim().is_empty())
                     .unwrap_or(false);
                 let title = q.title.clone();
+                if (stage_flags & openbryo_formats::esm::QUEST_STAGE_COMPLETE) != 0 {
+                    if !q.completed {
+                        q.completed = true;
+                        report.messages.push(format!("Quest Completed: {title}"));
+                    }
+                }
+                if (stage_flags & openbryo_formats::esm::QUEST_STAGE_FAIL) != 0 {
+                    rpg.stopped_quests.insert(qid);
+                    if rpg.failed_quests.insert(qid) {
+                        report.messages.push(format!("Quest Failed: {title}"));
+                    }
+                }
                 rpg.completed_stages.insert((qid, stage));
-                if !already_done {
-                    if has_display_title && stage > 0 {
+                if !already_done || allow_repeat {
+                    if !already_done && has_display_title && stage > 0 {
                         report.messages.push(format!("Quest Updated: {title}"));
                     }
                     // Execute authentic `QUST` stage result `SCDA` scripts!
@@ -3043,8 +3233,14 @@ fn exec_builtin_call(
                         sub_ctx.owner_id = qid;
                         sub_ctx.block_filter = None;
                         sub_ctx.stage_recursion_depth = ctx.stage_recursion_depth + 1;
+                        if report.consumed_button_press {
+                            sub_ctx.last_button_pressed = None;
+                        }
                         for rs in &stage_scripts {
                             let sub_rep = ScriptVm::execute_compiled(rs, esm, rpg, &sub_ctx);
+                            if sub_rep.consumed_button_press {
+                                sub_ctx.last_button_pressed = None;
+                            }
                             report.merge(sub_rep);
                         }
                     }
@@ -3063,9 +3259,7 @@ fn exec_builtin_call(
         FN_GET_STAGE_DONE => {
             let qid = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let st = args.get(1).map(|a| a.as_i32() as i16).unwrap_or(0);
-            let done = rpg.completed_stages.contains(&(qid, st))
-                || rpg.quests.iter().any(|q| q.quest_id == qid && q.stage >= st);
-            if done { 1.0 } else { 0.0 }
+            if rpg.completed_stages.contains(&(qid, st)) { 1.0 } else { 0.0 }
         }
         FN_SET_OBJECTIVE_DISPLAYED => {
             if let (Some(qid), Some(oidx), Some(val)) = (
@@ -3119,10 +3313,14 @@ fn exec_builtin_call(
         }
         FN_COMPLETE_ALL_OBJECTIVES => {
             if let Some(qid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
-                if let Some(qrec) = esm.quests.get(&qid) {
-                    for obj in &qrec.objectives {
-                        rpg.completed_objectives.insert((qid, obj.index));
-                    }
+                let to_complete: Vec<i32> = rpg
+                    .displayed_objectives
+                    .iter()
+                    .filter(|&&(q, _)| q == qid)
+                    .map(|&(_, idx)| idx)
+                    .collect();
+                for oidx in to_complete {
+                    rpg.completed_objectives.insert((qid, oidx));
                 }
             }
             0.0
@@ -3210,26 +3408,42 @@ fn exec_builtin_call(
         FN_RESTORE_ACTOR_VALUE => {
             let av = args.first().map(|a| a.as_i32()).unwrap_or(0);
             let amt = args.get(1).map(|a| a.as_f32()).unwrap_or(0.0).max(0.0);
-            if av == 16 && is_player {
-                let before = rpg.hp;
-                rpg.hp = (rpg.hp + amt).min(rpg.max_hp);
-                let healed = (rpg.hp - before).max(0.0);
-                report.healed_hp += healed;
-                if healed > 0.0 {
-                    report.messages.push(format!("Restored +{:.0} HP", healed));
+            if is_player {
+                match av {
+                    12 => rpg.ap = (rpg.ap + amt).min(rpg.max_ap),
+                    16 => {
+                        let before = rpg.hp;
+                        rpg.hp = (rpg.hp + amt).min(rpg.max_hp);
+                        let healed = (rpg.hp - before).max(0.0);
+                        report.healed_hp += healed;
+                        if healed > 0.0 {
+                            report.messages.push(format!("Restored +{:.0} HP", healed));
+                        }
+                    }
+                    25..=30 => {
+                        let i = (av - 25) as usize;
+                        rpg.limb_conditions[i] = (rpg.limb_conditions[i] + amt).min(100.0);
+                    }
+                    54 => rpg.rads = (rpg.rads - amt).max(0.0),
+                    _ => {}
                 }
-            } else if av == 17 && is_player {
-                rpg.ap = (rpg.ap + amt).min(rpg.max_ap);
             }
             0.0
         }
         FN_DAMAGE_ACTOR_VALUE => {
             let av = args.first().map(|a| a.as_i32()).unwrap_or(0);
             let amt = args.get(1).map(|a| a.as_f32()).unwrap_or(0.0).max(0.0);
-            if av == 16 && is_player {
-                rpg.hp = (rpg.hp - amt).max(1.0);
-            } else if av == 17 && is_player {
-                rpg.ap = (rpg.ap - amt).max(0.0);
+            if is_player {
+                match av {
+                    12 => rpg.ap = (rpg.ap - amt).max(0.0),
+                    16 => rpg.hp = (rpg.hp - amt).max(0.0),
+                    25..=30 => {
+                        let i = (av - 25) as usize;
+                        rpg.limb_conditions[i] = (rpg.limb_conditions[i] - amt).max(0.0);
+                    }
+                    54 => rpg.rads = (rpg.rads + amt).min(1000.0),
+                    _ => {}
+                }
             }
             0.0
         }
@@ -3272,17 +3486,6 @@ fn exec_builtin_call(
             } else {
                 rpg.script_locals
                     .insert((effective_target, 0x8000 | (av as u16 & 0x7FFF)), val);
-                if av == 62 && (val - 1.0).abs() < 0.01 {
-                    let before = rpg.hp;
-                    rpg.hp = rpg.max_hp;
-                    let healed = (rpg.hp - before).max(0.0);
-                    report.healed_hp += healed;
-                    report.messages.push(if healed > 0.0 {
-                        format!("Patched up! Restored +{:.0} HP", healed)
-                    } else {
-                        "Patched up to full health!".to_string()
-                    });
-                }
             }
             0.0
         }
@@ -3367,9 +3570,13 @@ fn exec_builtin_call(
             0.0
         }
         FN_MARK_FOR_DELETE => {
-            let _ = rpg.set_ref_enabled(esm, effective_target, false);
-            rpg.disabled_refs.insert(effective_target);
-            report.disabled_refs.push(effective_target);
+            rpg.enabled_refs.remove(&effective_target);
+            if rpg.set_ref_enabled(esm, effective_target, false) {
+                report.disabled_refs.push(effective_target);
+            } else {
+                rpg.disabled_refs.insert(effective_target);
+                report.disabled_refs.push(effective_target);
+            }
             0.0
         }
         FN_GET_DISABLED => {
@@ -3377,25 +3584,55 @@ fn exec_builtin_call(
         }
         FN_UNLOCK => {
             rpg.unlocked_refs.insert(effective_target);
+            rpg.script_locals.remove(&(effective_target, 0xFF04));
             report.unlocked_refs.push(effective_target);
             report.messages.push("Unlocked!".to_string());
             0.0
         }
         FN_LOCK => {
-            let lvl = args.first().map(|a| a.as_i32().clamp(1, 255) as u8).unwrap_or(50);
+            let prior = rpg
+                .script_locals
+                .get(&(effective_target, 0xFF04))
+                .map(|&v| (v - 1.0).clamp(0.0, 255.0) as u8)
+                .filter(|&v| v > 0)
+                .unwrap_or(100);
+            let lvl = args
+                .first()
+                .map(|a| a.as_i32().clamp(0, 255) as u8)
+                .unwrap_or(prior);
             rpg.unlocked_refs.remove(&effective_target);
+            // Store `lvl + 1.0` so `Lock 0` (Very Easy) is distinct from absent (`0.0` unlocked).
+            rpg.script_locals
+                .insert((effective_target, 0xFF04), (lvl as f32) + 1.0);
             report.locked_refs.push((effective_target, lvl));
             0.0
         }
         FN_GET_LOCKED => {
-            if rpg.unlocked_refs.contains(&effective_target) { 0.0 } else { 1.0 }
+            if rpg.unlocked_refs.contains(&effective_target) {
+                0.0
+            } else if rpg
+                .script_locals
+                .get(&(effective_target, 0xFF04))
+                .copied()
+                .unwrap_or(0.0)
+                >= 1.0
+            {
+                1.0
+            } else {
+                0.0
+            }
         }
         FN_SET_OPEN_STATE => {
             let open = args.first().map(|a| a.as_i32()).unwrap_or(0);
-            rpg.script_locals.insert((effective_target, 0xFF01), open as f32);
+            // GECK `GetOpenState`: `1` = open, `3` = closed.
+            rpg.script_locals
+                .insert((effective_target, 0xFF01), if open != 0 { 1.0 } else { 3.0 });
             0.0
         }
-        FN_GET_OPEN_STATE => *rpg.script_locals.get(&(effective_target, 0xFF01)).unwrap_or(&0.0) as f64,
+        FN_GET_OPEN_STATE => *rpg
+            .script_locals
+            .get(&(effective_target, 0xFF01))
+            .unwrap_or(&3.0) as f64,
         FN_MOVE_TO => {
             if let Some(dest) = args.first().map(|a| a.as_u32()) {
                 if dest != 0 {
@@ -3578,7 +3815,7 @@ fn exec_builtin_call(
                 let dz = a[2] - b[2];
                 ((dx * dx + dy * dy + dz * dz) as f64).sqrt()
             } else {
-                256.0
+                1_000_000.0
             }
         }
         FN_GET_ACTION_REF => ctx.action_ref_id as f64,
@@ -3607,15 +3844,19 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_IS_IN_INTERIOR | FN_IS_IN_INTERIOR_REAL => {
+        FN_IS_IN_INTERIOR_REAL => {
             if ctx.is_interior { 1.0 } else { 0.0 }
+        }
+        FN_IS_IN_INTERIOR => {
+            // `0x1135` (`CTDA 309`) is `IsXBox`, distinct from `0x112C` (`IsInInterior`).
+            0.0
         }
         FN_IS_PLAYER_IN_REGION => {
             if !ctx.is_interior { 1.0 } else { 0.0 }
         }
         FN_GET_DETECTED | FN_GET_LOS => {
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
-            if other == PLAYER_REF_ID && ctx.player_sneaking {
+            if func_op == FN_GET_DETECTED && other == PLAYER_REF_ID && ctx.player_sneaking {
                 return 0.0;
             }
             if let (Some(a), Some(b)) = (
@@ -3630,7 +3871,7 @@ fn exec_builtin_call(
         }
         FN_GET_TALKED_TO_PC => {
             if rpg.talked_to_npcs.contains(&effective_target)
-                || rpg.talked_to_npcs.contains(&ctx.self_base_id)
+                || (target_base_id != 0 && rpg.talked_to_npcs.contains(&target_base_id))
             {
                 1.0
             } else {
@@ -3650,14 +3891,23 @@ fn exec_builtin_call(
             if rpg.unlocked_refs.contains(&effective_target) {
                 0.0
             } else {
-                *rpg.script_locals.get(&(effective_target, 0xFF04)).unwrap_or(&25.0) as f64
+                let stored = rpg
+                    .script_locals
+                    .get(&(effective_target, 0xFF04))
+                    .copied()
+                    .unwrap_or(0.0);
+                if stored >= 1.0 {
+                    (stored - 1.0) as f64
+                } else {
+                    0.0
+                }
             }
         }
         FN_GET_ARMOR_RATING => {
             if is_player {
                 rpg.equipped_armor
                     .and_then(|aid| esm.armors.get(&aid))
-                    .map(|a| (a.ar as f64).max(a.dt as f64))
+                    .map(|a| a.ar as f64)
                     .unwrap_or(0.0)
             } else {
                 0.0
@@ -3668,15 +3918,32 @@ fn exec_builtin_call(
             if rpg.player_is_female == want_female { 1.0 } else { 0.0 }
         }
         FN_GET_GAME_SETTING => {
-            let key = args.first().map(|a| a.as_text()).unwrap_or("");
-            match key.to_ascii_lowercase().as_str() {
-                "ilocklevelmaxveryeasy" => 25.0,
-                "ilocklevelmaxeasy" => 50.0,
-                "ilocklevelmaxaverage" => 75.0,
-                "ilocklevelmaxhard" => 100.0,
-                "ifriendhitcombatallowed" => 3.0,
-                "ifriendhitnoncombatallowed" => 3.0,
-                _ => 0.0,
+            let key = args
+                .first()
+                .map(|a| a.as_text())
+                .unwrap_or("")
+                .trim_matches('"');
+            let key_low = key.to_ascii_lowercase();
+            if let Some(g) = esm
+                .gmsts
+                .values()
+                .find(|g| g.edid.eq_ignore_ascii_case(&key_low))
+            {
+                match g.value {
+                    openbryo_formats::esm::GmstValue::Float(v) => v as f64,
+                    openbryo_formats::esm::GmstValue::Int(v) => v as f64,
+                    openbryo_formats::esm::GmstValue::Str(_) => 0.0,
+                }
+            } else {
+                match key_low.as_str() {
+                    "ilocklevelmaxveryeasy" => 25.0,
+                    "ilocklevelmaxeasy" => 50.0,
+                    "ilocklevelmaxaverage" => 75.0,
+                    "ilocklevelmaxhard" => 100.0,
+                    "ifriendhitcombatallowed" => 3.0,
+                    "ifriendhitnoncombatallowed" => 3.0,
+                    _ => 0.0,
+                }
             }
         }
         FN_GET_DAY_OF_WEEK => {
@@ -3694,8 +3961,8 @@ fn exec_builtin_call(
         FN_IS_ACTOR => {
             if effective_target == PLAYER_REF_ID
                 || esm.persistent_actors.contains_key(&effective_target)
-                || esm.npcs.contains_key(&ctx.self_base_id)
-                || esm.creatures.contains_key(&ctx.self_base_id)
+                || esm.npcs.contains_key(&target_base_id)
+                || esm.creatures.contains_key(&target_base_id)
             {
                 1.0
             } else {
@@ -3718,8 +3985,8 @@ fn exec_builtin_call(
         FN_GET_HIT_LOCATION => ctx.last_hit_location as f64,
         FN_IS_IN_LIST => {
             let flst_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let target_base = if ctx.self_base_id != 0 {
-                ctx.self_base_id
+            let target_base = if target_base_id != 0 {
+                target_base_id
             } else {
                 effective_target
             };
@@ -4024,8 +4291,13 @@ fn exec_builtin_call(
             rpg.script_locals.remove(&(PLAYER_REF_ID, 0xFF2C));
             0.0
         }
-        FN_GET_SLEEPING | FN_IS_PC_SLEEPING => {
-            *rpg.script_locals.get(&(effective_target, 0xFF2D)).unwrap_or(&0.0) as f64
+        FN_GET_SLEEPING => {
+            let hrs = *rpg.script_locals.get(&(effective_target, 0xFF2D)).unwrap_or(&0.0);
+            if hrs > 0.0 { 3.0 } else { 0.0 }
+        }
+        FN_IS_PC_SLEEPING => {
+            let hrs = *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2D)).unwrap_or(&0.0);
+            if hrs > 0.0 { 1.0 } else { 0.0 }
         }
         FN_SET_PC_SLEEP_HOURS => {
             let hrs = args.first().map(|a| a.as_f32()).unwrap_or(0.0);
@@ -4050,7 +4322,7 @@ fn exec_builtin_call(
         }
         FN_GET_IS_ID => {
             let id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if id != 0 && (id == ctx.self_base_id || id == effective_target) {
+            if id != 0 && id == target_base_id {
                 1.0
             } else {
                 0.0
@@ -4099,7 +4371,7 @@ fn exec_builtin_call(
         }
         FN_GET_DEAD_COUNT => {
             let base_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if rpg.dead_actors.contains(&base_id) { 1.0 } else { 0.0 }
+            rpg.dead_count_for_base(esm, base_id) as f64
         }
         FN_KILL => {
             let arg0 = args.first().map(|a| a.as_u32()).filter(|&id| id != 0);
@@ -4115,13 +4387,22 @@ fn exec_builtin_call(
                 (effective_target, PLAYER_REF_ID)
             };
             if victim != PLAYER_REF_ID {
+                let victim_base = if victim == effective_target && target_base_id != 0 {
+                    target_base_id
+                } else {
+                    esm.persistent_actors
+                        .get(&victim)
+                        .map(|m| m.base_id)
+                        .unwrap_or(0)
+                };
                 rpg.dead_actors.insert(victim);
-                rpg.record_actor_killer(victim, ctx.self_base_id, killer);
+                rpg.record_actor_killer(victim, victim_base, killer);
             }
             0.0
         }
         FN_RESURRECT => {
             rpg.dead_actors.remove(&effective_target);
+            rpg.dead_ref_bases.remove(&effective_target);
             rpg.actor_killers.remove(&effective_target);
             rpg.ash_piles.remove(&effective_target);
             0.0
@@ -4130,7 +4411,17 @@ fn exec_builtin_call(
             *rng_state = rng_state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((*rng_state >> 16) % 100) as f64
         }
-        FN_GET_LEVEL => rpg.level as f64,
+        FN_GET_LEVEL => {
+            if is_player {
+                rpg.level as f64
+            } else {
+                esm.npcs
+                    .get(&target_base_id)
+                    .map(|n| n.level.max(1) as f64)
+                    .or_else(|| esm.creatures.get(&target_base_id).map(|c| c.level.max(1) as f64))
+                    .unwrap_or(1.0)
+            }
+        }
         FN_SET_LEVEL => {
             if let Some(lvl) = args.first().map(|a| a.as_i32().max(1) as u32) {
                 if is_player {
@@ -4150,7 +4441,7 @@ fn exec_builtin_call(
                 rpg.player_is_female
             } else {
                 esm.npcs
-                    .get(&ctx.self_base_id)
+                    .get(&target_base_id)
                     .map(|n| n.is_female)
                     .unwrap_or(false)
             };
@@ -4253,13 +4544,13 @@ fn exec_builtin_call(
                 .map(|&(_, g)| g)
                 .or_else(|| rpg.actor_anim_groups.get(&effective_target).copied());
             match active {
-                None => 0.0,
+                None => -1.0,
                 Some(g) => match g {
+                    12..=13 | 0 => 0.0,  // EquipWeapon
+                    14..=15 => 1.0,      // UnequipWeapon
                     2 | 26..=50 => 2.0,  // Attack
-                    5 | 67..=76 => 5.0,  // Reload
-                    9 | 14..=17 => 9.0,  // Stagger / Hit
-                    12..=25 => 1.0,      // Equip / Unequip
-                    other => (other as f64).clamp(1.0, 15.0),
+                    5 | 67..=76 => 9.0,  // Reload (GECK anim action 9)
+                    other => (other as f64).clamp(0.0, 15.0),
                 },
             }
         }
@@ -5618,21 +5909,37 @@ fn player_actor_value(rpg: &RpgState, av: i32) -> f32 {
         }
     }
     match av {
+        12 => rpg.ap,
         16 => rpg.hp,
-        17 | 12 => rpg.ap,
+        23 => *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF20)).unwrap_or(&0.0),
         25..=30 => rpg.limb_conditions[(av - 25) as usize],
         54 => rpg.rads,
+        62..=71 => *rpg
+            .script_locals
+            .get(&(PLAYER_REF_ID, 0x8000 | (av as u16 & 0x7FFF)))
+            .unwrap_or(&0.0),
         _ => 0.0,
     }
 }
 
 fn set_player_actor_value(rpg: &mut RpgState, av: i32, val: f32) {
     match av {
-        5..=11 => rpg.special[(av - 5) as usize] = val.round().clamp(1.0, 10.0) as u8,
-        16 => rpg.hp = val.clamp(1.0, rpg.max_hp),
-        17 | 12 => rpg.ap = val.clamp(0.0, rpg.max_ap),
+        5..=11 => {
+            rpg.special[(av - 5) as usize] = val.round().clamp(1.0, 10.0) as u8;
+            rpg.recompute_derived_vitals();
+        }
+        12 => rpg.ap = val.clamp(0.0, rpg.max_ap),
+        16 => rpg.hp = val.clamp(0.0, rpg.max_hp),
+        23 => {
+            rpg.script_locals
+                .insert((PLAYER_REF_ID, 0xFF20), val.clamp(-1000.0, 1000.0));
+        }
         25..=30 => rpg.limb_conditions[(av - 25) as usize] = val.clamp(0.0, 100.0),
         54 => rpg.rads = val.clamp(0.0, 1000.0),
+        62..=71 => {
+            rpg.script_locals
+                .insert((PLAYER_REF_ID, 0x8000 | (av as u16 & 0x7FFF)), val);
+        }
         _ => {}
     }
 }
@@ -5952,6 +6259,7 @@ mod tests {
                 stages: vec![QuestStage {
                     index: 100,
                     log_entry: "Defended Goodsprings!".into(),
+                    flags: 0,
                     result_scripts: vec![CompiledScript {
                         bytecode: stage100_scda,
                         refs: vec![0x0010_4C22, 0x0010_4C68, 0x0016_ADDC],
@@ -6337,6 +6645,9 @@ mod tests {
         );
 
         let mut rpg = RpgState::new_game(&esm);
+        // GECK `CompleteAllObjectives` only completes currently displayed objectives.
+        rpg.displayed_objectives.insert((0x0010_5000, 10));
+        rpg.displayed_objectives.insert((0x0010_5000, 20));
         let ctx = ScriptContext {
             owner_id: 0x0010_5000,
             self_ref_id: 0x0010_5010,
@@ -6410,7 +6721,7 @@ mod tests {
             expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
             expr.extend_from_slice(params);
             let mut pl = Vec::new();
-            pl.push(b's');
+            pl.push(b'f');
             pl.extend_from_slice(&var_idx.to_le_bytes());
             pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
             pl.extend_from_slice(&expr);
@@ -6555,7 +6866,7 @@ mod tests {
             expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
             expr.extend_from_slice(params);
             let mut pl = Vec::new();
-            pl.push(b's');
+            pl.push(b'f');
             pl.extend_from_slice(&var_idx.to_le_bytes());
             pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
             pl.extend_from_slice(&expr);
@@ -6679,5 +6990,205 @@ mod tests {
         assert!(rep.positioned_refs[0].4);
         assert_eq!(rep.positioned_refs[1].3, Some(0x0010_6185));
         assert!(!rep.positioned_refs[1].4);
+    }
+
+    #[test]
+    fn m6_geck_semantic_fixes() {
+        use openbryo_formats::esm::{
+            eval_condition_with_esm, Condition, ConditionContext, GlobalRecord, ReputationRecord,
+            CTDA_GET_DEAD, CTDA_GET_GLOBAL_VALUE, CTDA_GET_REPUTATION_THRESHOLD,
+        };
+        let mut esm = empty_esm();
+        esm.reputations.insert(
+            0x000F_43DD,
+            ReputationRecord {
+                form_id: 0x000F_43DD,
+                edid: "RepNVGoodsprings".into(),
+                full_name: "Goodsprings".into(),
+                icon: String::new(),
+                positive_threshold: 20.0,
+                negative_threshold: 20.0,
+            },
+        );
+        esm.globals.insert(
+            0x0000_003A,
+            GlobalRecord {
+                form_id: 0x0000_003A,
+                edid: "TimeScale".into(),
+                value_type: b'f',
+                value: 30.0,
+            },
+        );
+        esm.globals.insert(
+            0x0000_003B,
+            GlobalRecord {
+                form_id: 0x0000_003B,
+                edid: "ThreshGlob".into(),
+                value_type: b'f',
+                value: 30.0,
+            },
+        );
+        let mut rpg = RpgState::new_game(&esm);
+        rpg.reputations.insert(0x000F_43DD, (18.0, 0.0)); // 90% fame -> Idolized (Good axis 6)
+        rpg.dead_actors.insert(0x0010_0001);
+        rpg.dead_ref_bases.insert(0x0010_0001, 0x0010_B001);
+        rpg.dead_actors.insert(0x0010_0002);
+        rpg.dead_ref_bases.insert(0x0010_0002, 0x0010_B001);
+        assert_eq!(rpg.dead_count_for_base(&esm, 0x0010_B001), 2);
+
+        // CTDA run_on == 2 `reference`, `USE_GLOBAL` (0x04), and ESM default global fallback
+        let ctx = rpg.build_condition_context_for_actor(&esm, 0x0010_C001, None, false, None);
+        let c_dead_other = Condition {
+            operator: 0,
+            comp_val: 1.0,
+            func_id: CTDA_GET_DEAD,
+            param1: 0,
+            param2: 0,
+            run_on: 2,
+            reference: 0x0010_0001,
+        };
+        let c_alive_other = Condition {
+            reference: 0x0010_9999,
+            ..c_dead_other
+        };
+        assert_eq!(eval_condition_with_esm(&c_dead_other, &ctx, &esm), Some(true));
+        assert_eq!(eval_condition_with_esm(&c_alive_other, &ctx, &esm), Some(false));
+        let c_glob = Condition {
+            operator: 0x04, // == with USE_GLOBAL
+            comp_val: f32::from_bits(0x0000_003B),
+            func_id: CTDA_GET_GLOBAL_VALUE,
+            param1: 0x0000_003A,
+            param2: 0,
+            run_on: 0,
+            reference: 0,
+        };
+        assert_eq!(eval_condition_with_esm(&c_glob, &ctx, &esm), Some(true));
+        let c_rep_good = Condition {
+            operator: 0,
+            comp_val: 6.0,
+            func_id: CTDA_GET_REPUTATION_THRESHOLD,
+            param1: 0x000F_43DD,
+            param2: 1, // Good axis
+            run_on: 0,
+            reference: 0,
+        };
+        let c_rep_bad = Condition { param2: 2, comp_val: 0.0, ..c_rep_good };
+        assert_eq!(eval_condition_with_esm(&c_rep_good, &ctx, &esm), Some(true));
+        assert_eq!(eval_condition_with_esm(&c_rep_bad, &ctx, &esm), Some(true));
+
+        // PlayerControlFlags partial EnablePlayerControls defaults trailing omitted flags to 1
+        let mut pcf = PlayerControlFlags::default();
+        pcf.apply_disable(&[]);
+        assert!(pcf.movement_disabled && pcf.activate_disabled && !pcf.looking_disabled);
+        pcf.apply_enable(&[1, 1, 1, 1]);
+        assert!(!pcf.any_disabled());
+
+        // Neutral reputation returns 1 on all 3 axes
+        let ctx_neu = ConditionContext::default();
+        for axis in 0..=2 {
+            let cn = Condition {
+                operator: 0,
+                comp_val: 1.0,
+                func_id: CTDA_GET_REPUTATION_THRESHOLD,
+                param1: 0x000F_43DD,
+                param2: axis,
+                run_on: 0,
+                reference: 0,
+            };
+            assert_eq!(eval_condition_with_esm(&cn, &ctx_neu, &esm), Some(true));
+        }
+
+        // RemoveFromAllFactions preserves 0xFFxx synthetic flags; SetOpenState uses 1/3; Lock 0 works;
+        // `b's'` truncates integer division while `b'f'` preserves float; scientific notation parses;
+        // remote-var 6-byte call arg `r s` parses without splitting; GetReputation 0=infamy, 1=fame.
+        let npc_ref = 0x0010_7777;
+        rpg.script_locals.insert((npc_ref, 0xFF17), 1.0); // teammate
+        rpg.script_locals.insert(
+            (npc_ref, openbryo_formats::esm::faction_local_slot(0x000A_0001)),
+            1.0,
+        );
+        rpg.script_locals.insert((0x0010_A000, 5), 42.0); // remote quest var
+        let mut bc = Vec::new();
+        let emit = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(payload);
+        };
+        emit(&mut bc, FN_REMOVE_FROM_ALL_FACTIONS, &[0, 0]);
+        emit(&mut bc, FN_SET_OPEN_STATE, &[1, 0, b'n', 1, 0, 0, 0]);
+        emit(&mut bc, FN_LOCK, &[1, 0, b'n', 0, 0, 0, 0]);
+        // set short[1] to 3 2 /  -> 1.0
+        let mut ps = vec![b's', 1, 0];
+        let es = b" 3 2 /";
+        ps.extend_from_slice(&(es.len() as u16).to_le_bytes());
+        ps.extend_from_slice(es);
+        emit(&mut bc, OP_SET, &ps);
+        // set float[2] to 3 2 / -> 1.5
+        let mut pf = vec![b'f', 2, 0];
+        pf.extend_from_slice(&(es.len() as u16).to_le_bytes());
+        pf.extend_from_slice(es);
+        emit(&mut bc, OP_SET, &pf);
+        // set float[3] to 1.5e-2 -> 0.015
+        let mut pe = vec![b'f', 3, 0];
+        let ee = b" 1.5e-2";
+        pe.extend_from_slice(&(ee.len() as u16).to_le_bytes());
+        pe.extend_from_slice(ee);
+        emit(&mut bc, OP_SET, &pe);
+        // Player.AddItem Caps001 remote_quest.var[5] (6-byte r+s arg)
+        bc.extend_from_slice(&OP_REF.to_le_bytes());
+        bc.extend_from_slice(&1u16.to_le_bytes());
+        emit(&mut bc, FN_ADD_ITEM, &[2, 0, b'r', 2, 0, b'r', 3, 0, b's', 5, 0]);
+        // GetReputation 1 (fame=18)
+        let mut pr = vec![b'f', 4, 0];
+        let er: &[u8] = &[b' ', b'X', 0x3D, 0x12, 10, 0, 2, 0, b'r', 4, 0, b'n', 1, 0, 0, 0];
+        pr.extend_from_slice(&(er.len() as u16).to_le_bytes());
+        pr.extend_from_slice(er);
+        emit(&mut bc, OP_SET, &pr);
+
+        let sctx = ScriptContext {
+            owner_id: npc_ref,
+            self_ref_id: npc_ref,
+            ..ScriptContext::default()
+        };
+        let _ = ScriptVm::execute(
+            &bc,
+            &[PLAYER_REF_ID, CAPS_FORM_ID, 0x0010_A000, 0x000F_43DD],
+            &esm,
+            &mut rpg,
+            &sctx,
+        );
+        assert_eq!(rpg.script_locals.get(&(npc_ref, 0xFF17)), Some(&1.0));
+        assert_eq!(rpg.script_locals.get(&(npc_ref, 0xFF01)), Some(&1.0));
+        assert_eq!(rpg.script_locals.get(&(npc_ref, 0xFF04)), Some(&1.0));
+        assert_eq!(rpg.script_locals.get(&(npc_ref, 1)), Some(&1.0));
+        assert!((rpg.script_locals[&(npc_ref, 2)] - 1.5).abs() < 1e-5);
+        assert!((rpg.script_locals[&(npc_ref, 3)] - 0.015).abs() < 1e-5);
+        assert_eq!(rpg.caps, 42);
+        assert!((rpg.script_locals[&(npc_ref, 4)] - 18.0).abs() < 1e-5);
+
+        // StopQuest / CompleteQuest / FailQuest independence
+        let mut qbc = Vec::new();
+        emit(&mut qbc, FN_START_QUEST, &[1, 0, b'r', 1, 0]);
+        emit(&mut qbc, FN_COMPLETE_QUEST, &[1, 0, b'r', 1, 0]);
+        let _ = ScriptVm::execute(&qbc, &[0x0010_B001], &esm, &mut rpg, &sctx);
+        assert!(!rpg.stopped_quests.contains(&0x0010_B001));
+        assert!(rpg.quests.iter().any(|q| q.quest_id == 0x0010_B001 && q.completed));
+        let mut qbc2 = Vec::new();
+        emit(&mut qbc2, FN_STOP_QUEST, &[1, 0, b'r', 2, 0]);
+        let _ = ScriptVm::execute(&qbc2, &[0x0010_B001, 0x0010_B002], &esm, &mut rpg, &sctx);
+        assert!(rpg.stopped_quests.contains(&0x0010_B002));
+        assert!(!rpg.quests.iter().any(|q| q.quest_id == 0x0010_B002 && q.completed));
+
+        // RemoveAllItems transfers to destination container and keeps Pip-Boy
+        rpg.add_item(&esm, PIPBOY_FORM_ID, 1);
+        rpg.add_item(&esm, 0x0000_433F, 1);
+        let mut ibc = Vec::new();
+        ibc.extend_from_slice(&OP_REF.to_le_bytes());
+        ibc.extend_from_slice(&1u16.to_le_bytes());
+        emit(&mut ibc, FN_REMOVE_ALL_ITEMS, &[1, 0, b'r', 2, 0]);
+        let _ = ScriptVm::execute(&ibc, &[PLAYER_REF_ID, 0x0010_C099], &esm, &mut rpg, &sctx);
+        assert_eq!(rpg.item_count(PIPBOY_FORM_ID), 1);
+        assert_eq!(rpg.item_count(0x0000_433F), 0);
+        assert_eq!(rpg.container_contents[&0x0010_C099].len(), 1);
     }
 }

@@ -148,7 +148,8 @@ impl ScdaBuilder {
     }
 
     fn set_local_from_call(&mut self, var_idx: u16, func_op: u16, fn_params: &[u8]) -> &mut Self {
-        // `Set <s var_idx> = <expr>` where expr is `0x20 0x58 <func_op:u16> <param_len:u16> <params>`
+        // `Set <f var_idx> = <expr>` where expr is `0x20 0x58 <func_op:u16> <param_len:u16> <params>`
+        // (Use float tag `'f'` so fractional getters like `GetScale` `1.45` are not truncated by `'s'`.)
         let mut expr = Vec::new();
         expr.push(b' ');
         expr.push(b'X');
@@ -157,7 +158,7 @@ impl ScdaBuilder {
         expr.extend_from_slice(fn_params);
 
         let mut payload = Vec::new();
-        payload.push(b's');
+        payload.push(b'f');
         payload.extend_from_slice(&var_idx.to_le_bytes());
         payload.extend_from_slice(&(expr.len() as u16).to_le_bytes());
         payload.extend_from_slice(&expr);

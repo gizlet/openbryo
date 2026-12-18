@@ -15,6 +15,7 @@ mod m5_test;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
+mod playthrough_test;
 mod pr15_authentic_test;
 mod route_a_phase1_test;
 mod route_a_phase2_test;
@@ -236,6 +237,7 @@ struct CliArgs {
     test_engine_b1: bool,
     test_engine_b2: bool,
     test_engine_b3: bool,
+    test_playthrough: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -271,6 +273,7 @@ impl CliArgs {
             || self.test_engine_b1
             || self.test_engine_b2
             || self.test_engine_b3
+            || self.test_playthrough
     }
 }
 
@@ -332,6 +335,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_b1 = false;
     let mut test_engine_b2 = false;
     let mut test_engine_b3 = false;
+    let mut test_playthrough = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -468,6 +472,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-b1" => test_engine_b1 = true,
             "--test-engine-b2" => test_engine_b2 = true,
             "--test-engine-b3" => test_engine_b3 = true,
+            "--test-playthrough" => test_playthrough = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -538,6 +543,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_b1,
         test_engine_b2,
         test_engine_b3,
+        test_playthrough,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -627,6 +633,7 @@ fn print_usage() {
           --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
           --test-engine-b2        Run automated Engine Phase B.2 Multi-WRLD Worldspaces, Cross-World Portals, LOD & Pure Spawner tests\n\
           --test-engine-b3        Run automated Engine Phase B.3 XESP, Cell Respawn, Strip Fixes & .gzla Split-Pack tests\n\
+          --test-playthrough      Run automated M6 GECK Semantic Audit, Chapter 1 & 4-Faction Main-Story Playthrough tests\n\
           --audit-esm             Audit all WRLDs, CELLs, QUSTs, SCDA opcodes, XTEL doors, XESP chains, respawn flags & MAP markers\n\
           --audit-nifs            (With --audit-esm) parallel-parse every .nif in the VFS and verify 0 panics\n\
           split-assets            Subcommand: split packed Data/ into Gizlet OS Schema 4 .gzla archives + assets-manifest.json\n\
@@ -3468,14 +3475,27 @@ fn localized_objective_banner(
         default_banner
     };
     if !show_compact_hint {
-        return base;
+        return if base.trim() == "OBJ:" {
+            String::new()
+        } else {
+            base
+        };
     }
-    let suffix = if rpg.has_pipboy {
-        lang.pick(" | [B] Pip-Boy", " | [B] 哔哔小子")
+    let clean_base = if base.trim() == "OBJ:" {
+        ""
     } else {
-        lang.pick(" | [A] Talk", " | [A] 对话")
+        base.trim()
     };
-    format!("{base}{suffix}")
+    let hint = if rpg.has_pipboy {
+        lang.pick("[B] Pip-Boy", "[B] 哔哔小子")
+    } else {
+        lang.pick("[A] Talk", "[A] 对话")
+    };
+    if clean_base.is_empty() {
+        hint.to_string()
+    } else {
+        format!("{clean_base} | {hint}")
+    }
 }
 
 fn format_choice_prompt_for_lang(
@@ -5499,23 +5519,17 @@ fn fast_forward_static_blackout(
             &mut aw.radiant,
             &mut aw.runtimes,
         );
+        if let Some(mp) = step_out.player_moved_to.or(rad_out.player_moved_to) {
+            aw.player.foot_pos = mp;
+        }
         // Drain any duplicate intro PlayBink queued while still inside the post-bink blackout.
-        let _ = aw.director.pop_bink_request();
+        while aw.director.pop_bink_request().is_some() {}
         out.merge(rad_out);
         out.merge(step_out);
         ticks += 1;
-        if aw.director.has_pending_modal_prompt() {
-            // Only stop early for actual blocking modal `MESG` (`DNAM & 0x01`) or CharGen hooks.
-            let has_blocking_mesg = aw.director.pending_mesg_queue.iter().any(|mid| {
-                esm.messages
-                    .get(mid)
-                    .map(|m| m.is_message_box())
-                    .unwrap_or(true)
-            });
-            if has_blocking_mesg || !aw.director.pending_chargen_hooks.is_empty() {
-                stop_reason = "modal-prompt";
-                break;
-            }
+        if aw.director.has_blocking_modal_prompt(esm) {
+            stop_reason = "modal-prompt";
+            break;
         }
     }
     if ticks >= MAX_STEPS && aw.director.imad_state.has_static_opaque_imad(esm) {
@@ -6342,6 +6356,19 @@ fn main() {
         if let Err(e) = engine_b3_test::run_test_engine_b3(packed.as_ref(), &vfs, &esm, &args.data_dir)
         {
             eprintln!("Engine Phase B.3 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_playthrough {
+        if let Err(e) = playthrough_test::run_test_playthrough(
+            packed.as_ref(),
+            &vfs,
+            &esm,
+            &args.world,
+        ) {
+            eprintln!("M6 Playthrough verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -9676,6 +9703,9 @@ fn main() {
                         aw.player.foot_pos,
                         hour,
                     );
+                    if let Some(mp) = start_out.player_moved_to {
+                        aw.player.foot_pos = mp;
+                    }
                     if aw.director.pop_bink_request().is_some() {
                         fast_forward_static_blackout(
                             &mut aw,
@@ -10605,9 +10635,8 @@ fn main() {
                     &vfs,
                     tex_pack,
                 );
-                let keep_hardcore = rpg.is_hardcore || args.hardcore;
                 rpg = RpgState::new_game(&esm);
-                rpg.is_hardcore = keep_hardcore;
+                rpg.is_hardcore = args.hardcore;
                 rpg.refresh_modifiers(&esm);
                 apply_weapon_override(&mut rpg);
                 play_time_secs = 0.0;
@@ -10636,6 +10665,9 @@ fn main() {
                         // Drain any PlayBink from the opening quest when we already played/skipped
                         // the front-end intro, and fast-forward its static post-bink blackout hold
                         // so the player enters directly into the wake-up fade instead of dead black.
+                        if let Some(mp) = start_out.player_moved_to {
+                            aw.player.foot_pos = mp;
+                        }
                         if aw.director.pop_bink_request().is_some() {
                             fast_forward_static_blackout(
                                 &mut aw,
@@ -10651,7 +10683,7 @@ fn main() {
                             &aw.director.imad_state.active_ids(),
                             &esm,
                         );
-                        for sp in start_out.speech_starts {
+                        if let Some(sp) = start_out.speech_starts.into_iter().last() {
                             play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
                             ambient_subtitle = Some((
                                 sp.speaker_name,
@@ -11100,7 +11132,12 @@ fn main() {
                         window.set_relative_mouse(true);
                     }
                 }
-                AppOverlay::Death(_) | AppOverlay::SaveLoad(_) | AppOverlay::Settings(_) => {}
+                AppOverlay::Death(_)
+                | AppOverlay::SaveLoad(_)
+                | AppOverlay::Settings(_)
+                | AppOverlay::MessageBox(_)
+                | AppOverlay::CharGen(_)
+                | AppOverlay::Dialogue(_) => {}
                 _ => {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -11121,7 +11158,12 @@ fn main() {
                         window.set_relative_mouse(true);
                     }
                 }
-                AppOverlay::Death(_) | AppOverlay::SaveLoad(_) | AppOverlay::Settings(_) => {}
+                AppOverlay::Death(_)
+                | AppOverlay::SaveLoad(_)
+                | AppOverlay::Settings(_)
+                | AppOverlay::MessageBox(_)
+                | AppOverlay::CharGen(_)
+                | AppOverlay::Dialogue(_) => {}
                 _ => {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -11184,6 +11226,8 @@ fn main() {
                 | AppOverlay::SaveLoad(_)
                 | AppOverlay::Settings(_)
                 | AppOverlay::MessageBox(_)
+                | AppOverlay::CharGen(_)
+                | AppOverlay::Dialogue(_)
                 | AppOverlay::SleepWait(_) => {}
                 _ => {
                     if !rpg.has_pipboy {
@@ -11280,7 +11324,7 @@ fn main() {
                     if let Some(sfx) = pipboy_tab_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.45);
                     }
-                } else if nav_accept || nav_back {
+                } else if nav_accept || (nav_back && n == 1) {
                     if let Some(sfx) = ui_ok_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.68);
                     }
@@ -14542,6 +14586,9 @@ fn main() {
                 cashier_selected: 0,
             });
         }
+                    if let Some(mp) = deferred_dir_out.player_moved_to {
+            player.foot_pos = mp;
+        }
         if deferred_dir_out.request_exit_game {
             running = false;
         }
@@ -14708,6 +14755,7 @@ fn main() {
                         sd.world_edid
                     };
                     let _ = renderer.evict_unreferenced_textures(true);
+                    *director = ScriptDirector::new();
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
                     let dir_load = director.on_enter_cell(
                         scene,
@@ -14718,6 +14766,19 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    audio.stop_voice();
+                    prev_imad_ids.clear();
+                    corner_notifs.clear();
+                    ambient_subtitle = None;
+                    bark_speaker = None;
+                    reputation_banner = None;
+                    clinic_wakeup = None;
+                    damage_flash = 0.0;
+                    live_tracers.clear();
+                    active_dynamites.clear();
+                    placed_explosives.clear();
+                    active_projectiles.clear();
+                    active_explosions.clear();
                     for sp in dir_load.speech_starts {
                         play_scene_speech_voice(&sp, packed.as_ref(), &vfs, &mut audio);
                         ambient_subtitle = Some((sp.speaker_name, sp.text, now + sp.duration_secs as f64));
@@ -14799,6 +14860,8 @@ fn main() {
                     anim_clock,
                     true,
                 );
+                *director = ScriptDirector::new();
+                apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
                 let _ = director.on_enter_cell(
                     scene,
                     &esm,
@@ -14808,6 +14871,20 @@ fn main() {
                     player.foot_pos,
                     hour,
                 );
+                audio.stop_voice();
+                prev_imad_ids.clear();
+                corner_notifs.clear();
+                ambient_subtitle = None;
+                bark_speaker = None;
+                reputation_banner = None;
+                clinic_wakeup = None;
+                intro_banner_timer = 0.0;
+                damage_flash = 0.0;
+                live_tracers.clear();
+                active_dynamites.clear();
+                placed_explosives.clear();
+                active_projectiles.clear();
+                active_explosions.clear();
                 overlay = AppOverlay::None;
                 crouch_toggled = false;
                 dialogue_cam = None;
@@ -15066,6 +15143,15 @@ fn main() {
                     *current_cell = ft_dest.cell_spec;
                     *world_edid = ft_dest.world_edid;
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
+                    let _ = director.on_enter_cell(
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -15197,6 +15283,15 @@ fn main() {
                     *world_edid = dest_world;
                     let _ = renderer.evict_unreferenced_textures(true);
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
+                    let _ = director.on_enter_cell(
+                        scene,
+                        &esm,
+                        &mut rpg,
+                        radiant,
+                        runtimes,
+                        player.foot_pos,
+                        hour,
+                    );
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -15243,6 +15338,21 @@ fn main() {
                 }
                 Err(e) => toast_msg = Some((format!("Travel Failed: {e}"), now + 3.0)),
             }
+        }
+
+        // Keep animatable IMAD fades/blurs/wobble ticking during interactive overlays (Dialogue/CharGen/MessageBox)
+        // while still pausing them during Pause/MainMenu/SaveLoad/Settings/Intro.
+        if !matches!(
+            overlay,
+            AppOverlay::None
+                | AppOverlay::Pause(_)
+                | AppOverlay::MainMenu(_)
+                | AppOverlay::SaveLoad(_)
+                | AppOverlay::Settings(_)
+                | AppOverlay::IntroCinematic(_)
+                | AppOverlay::IntroVideo(_)
+        ) {
+            director.imad_state.step(dt.clamp(0.0, 0.25), &esm);
         }
 
         // World gameplay update (only when no modal overlay is open)
@@ -17397,9 +17507,18 @@ fn main() {
             }
             if matches!(overlay, AppOverlay::None) {
                 let blackout_hold = director.imad_state.has_static_opaque_imad(&esm);
+                let awaiting_btn_consume = director.has_unconsumed_button_press();
                 if let Some(_bink) = director.pop_bink_request() {
                     // Drain any runtime `PlayBink` request cleanly; front-end already plays `intro.obvid`.
-                } else if !blackout_hold {
+                } else if !awaiting_btn_consume {
+                // `hud.rs` draws modal overlays above `imad_fade_rgba`, so allow blocking prompts
+                // (CharGen, MessageBox, ForceGreet) to pop even during a static opaque `IMAD` to
+                // avoid deadlocking modal-gated `rimod` scripts.
+                let next_mesg_is_modal = director
+                    .pending_mesg_queue
+                    .front()
+                    .and_then(|mid| esm.messages.get(mid).map(|m| m.is_message_box()))
+                    .unwrap_or(true);
                 if let Some(hook) = director.pop_chargen_hook() {
                     if matches!(hook, CharGenHookRequest::Race) {
                         let _ = director.dispatch_menu_mode(
@@ -17426,7 +17545,10 @@ fn main() {
                         &rpg,
                         CraftStationKind::Campfire,
                     ));
-                } else if let Some(mesg_id) = director.pop_pending_mesg() {
+                } else if (!blackout_hold || next_mesg_is_modal)
+                    && !director.pending_mesg_queue.is_empty()
+                {
+                    let mesg_id = director.pop_pending_mesg().unwrap();
                     let is_modal = esm
                         .messages
                         .get(&mesg_id)
@@ -17454,7 +17576,11 @@ fn main() {
                         .actors
                         .iter()
                         .enumerate()
-                        .find(|(_, a)| a.form_id == fg_ref)
+                        .find(|(i, a)| {
+                            a.form_id == fg_ref
+                                && runtimes[*i].is_alive_active()
+                                && !runtimes[*i].hostile
+                        })
                     {
                         let (sess, greet_rep) = DialogueSession::start_interactive(
                             &esm,
@@ -18016,7 +18142,7 @@ fn main() {
             } else {
                 None
             };
-            let mut hud_state = if show_hud {
+            let mut hud_state = if show_hud || !matches!(overlay, AppOverlay::None) {
                 Some(build_hud_state(
                     &esm,
                     scene,
@@ -18265,6 +18391,16 @@ fn main() {
 
         if return_to_main_menu {
             audio.stop_voice();
+            prev_imad_ids.clear();
+            corner_notifs.clear();
+            ambient_subtitle = None;
+            reputation_banner = None;
+            toast_msg = None;
+            intro_banner_timer = 0.0;
+            scene_fade_timer = 0.0;
+            damage_flash = 0.0;
+            active_projectiles.clear();
+            pipboy_light_on = false;
             live_tracers.clear();
             live_impacts.clear();
             active_dynamites.clear();
@@ -18301,6 +18437,7 @@ fn apply_world_environment(
     immediate: bool,
 ) {
     if scene.is_interior {
+        director.set_world_image_space(None);
         return;
     }
     let world = scene
