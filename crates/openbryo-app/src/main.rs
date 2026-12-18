@@ -591,6 +591,34 @@ pub(crate) fn load_scene_any(
     nif_cache: &mut NifCache,
 ) -> FormatResult<Scene> {
     if let Some(pack) = packed {
+        if radius > 0 && pack.has_individual_tiles(world_edid) {
+            let ext_grid = match target {
+                CellTarget::Grid(gx, gy) => Some((*gx, *gy)),
+                CellTarget::Name(name) if esm.find_interior_cell(name).is_none() => esm
+                    .find_exterior_cell_by_edid(world_edid, name)
+                    .and_then(|(_, c)| c.grid),
+                _ => None,
+            };
+            if let Some((gx, gy)) = ext_grid {
+                if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    esm,
+                    world_edid,
+                    gx,
+                    gy,
+                    radius,
+                    nif_cache,
+                    0,
+                    |tx, ty| {
+                        Ok(pack
+                            .load_exterior_tile(world_edid, tx, ty)?
+                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                    },
+                ) {
+                    apply_esm_plugin_names_to_scene(&mut scene, esm);
+                    return Ok(scene);
+                }
+            }
+        }
         if let Some(mut scene) = pack.try_load_scene(world_edid, target)? {
             apply_esm_plugin_names_to_scene(&mut scene, esm);
             return Ok(scene);
@@ -610,6 +638,29 @@ fn load_door_destination_any(
     nif_cache: &mut NifCache,
 ) -> FormatResult<Scene> {
     if let Some(pack) = packed {
+        if radius > 0 {
+            if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
+                if pack.has_individual_tiles(world_edid) {
+                    if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
+                        esm,
+                        world_edid,
+                        *gx,
+                        *gy,
+                        radius,
+                        nif_cache,
+                        0,
+                        |tx, ty| {
+                            Ok(pack
+                                .load_exterior_tile(world_edid, tx, ty)?
+                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                        },
+                    ) {
+                        apply_esm_plugin_names_to_scene(&mut scene, esm);
+                        return Ok(scene);
+                    }
+                }
+            }
+        }
         if let Some(mut scene) = pack.try_load_door_destination(target)? {
             apply_esm_plugin_names_to_scene(&mut scene, esm);
             return Ok(scene);
@@ -2024,7 +2075,7 @@ fn load_scene_and_streamer(
     if let Some(ds) = packed {
         if let Some((gx, gy)) = ext_grid {
             if ds.has_individual_tiles(world_edid) {
-                if let Ok((streamer, scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
                     esm,
                     world_edid,
                     gx,
@@ -2038,6 +2089,7 @@ fn load_scene_and_streamer(
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
+                    apply_esm_plugin_names_to_scene(&mut scene, esm);
                     return Ok((scene, Some(streamer)));
                 }
             }
@@ -2064,7 +2116,7 @@ fn load_door_and_streamer(
     if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
         if let Some(ds) = packed {
             if ds.has_individual_tiles(world_edid) {
-                if let Ok((streamer, scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
                     esm,
                     world_edid,
                     *gx,
@@ -2078,6 +2130,7 @@ fn load_door_and_streamer(
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
+                    apply_esm_plugin_names_to_scene(&mut scene, esm);
                     return Ok((scene, Some(streamer)));
                 }
             }
