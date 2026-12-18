@@ -1687,7 +1687,7 @@ impl HudRenderer {
             }
         };
 
-        self.font.upload_dirty(gl, self.atlas_tex);
+        crate::gl::upload_font_atlas_dirty(gl, &mut self.font, self.atlas_tex);
         self.flush(gl, w, h, &verts);
     }
 

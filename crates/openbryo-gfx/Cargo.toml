@@ -6,12 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-fontdue.workspace = true
-lewton.workspace = true
-nanomp3.workspace = true
+game-kit-host.workspace = true
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
 openbryo-pack.workspace = true
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-libc.workspace = true

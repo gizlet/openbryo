@@ -44,6 +44,17 @@ impl From<std::io::Error> for FormatError {
     }
 }
 
+impl From<game_kit_pack::PackError> for FormatError {
+    fn from(e: game_kit_pack::PackError) -> Self {
+        match e {
+            game_kit_pack::PackError::Io(io) => Self::Io(io),
+            game_kit_pack::PackError::InvalidData(msg) => Self::InvalidData(msg),
+            game_kit_pack::PackError::NotFound(msg) => Self::NotFound(msg),
+            game_kit_pack::PackError::Unsupported(msg) => Self::Unsupported(msg),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, FormatError>;
 
 /// Normalize a Gamebryo VFS path: lowercase, backslashes, strip leading slashes or `data\`.

@@ -9518,7 +9518,7 @@ fn main() {
                         }
                     }
                 }
-                SdlEvent::MouseButtonDown { button: 1 } if !modal_open => {
+                SdlEvent::MouseButtonDown { button: 1, .. } if !modal_open => {
                     if !mouse_captured {
                         mouse_captured = true;
                         window.set_relative_mouse(true);
@@ -9526,13 +9526,15 @@ fn main() {
                         fire_pressed = true;
                     }
                 }
-                SdlEvent::MouseButtonDown { button: 3 } if !modal_open => {
+                SdlEvent::MouseButtonDown { button: 3, .. } if !modal_open => {
                     mouse_rmb_held = true;
                 }
-                SdlEvent::MouseButtonUp { button: 3 } => {
+                SdlEvent::MouseButtonUp { button: 3, .. } => {
                     mouse_rmb_held = false;
                 }
-                SdlEvent::MouseMotion { xrel, yrel, state } if !modal_open => {
+                SdlEvent::MouseMotion {
+                    xrel, yrel, state, ..
+                } if !modal_open => {
                     if clinic_wakeup.is_none() {
                         if let Some(aw) = active_world.as_mut() {
                             if !aw.director.player_controls.looking_disabled
@@ -9553,6 +9555,9 @@ fn main() {
                 }
                 SdlEvent::ControllerAdded { index } => {
                     window.open_controller(index);
+                }
+                SdlEvent::ControllerRemoved { .. } => {
+                    window.prune_detached_controllers();
                 }
                 SdlEvent::ControllerButtonDown { button } => {
                     let b = button as i32;
