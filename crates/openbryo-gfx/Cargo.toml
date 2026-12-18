@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+game-kit-gfx.workspace = true
 game-kit-host.workspace = true
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
