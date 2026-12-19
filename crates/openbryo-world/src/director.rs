@@ -16,7 +16,7 @@ use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseE
 use crate::scene::{DoorCellTarget, Scene};
 use crate::script::{
     inspect_scda_blocks, reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand,
-    PlayBinkRequest,
+    PlayBinkRequest, SoundPlayRequest,
     PlayerControlFlags, ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext,
     ScriptExecReport, ScriptVm, ScriptWeaponFire, SwapTextureEvent, BLOCK_GAME_MODE,
     BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
@@ -609,6 +609,48 @@ pub struct SceneSpeechStartEvent {
     pub duration_secs: f32,
 }
 
+/// Resolve a 3D world position for an emitter reference ID (actor, door, activator, container,
+/// marker, player, or persistent ESM position) used by `PlaySound3D`.
+fn resolve_ref_world_pos(
+    ref_id: u32,
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    esm: &EsmIndex,
+    player_pos: Vec3,
+) -> Option<[f32; 3]> {
+    if ref_id == 0x14 {
+        return Some([player_pos.x, player_pos.y, player_pos.z]);
+    }
+    for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
+        if a.form_id == ref_id {
+            return Some([rt.pos.x, rt.pos.y, rt.pos.z + (a.local_height * 0.5).max(40.0)]);
+        }
+    }
+    if let Some(d) = scene.doors.iter().find(|d| d.form_id == ref_id) {
+        let c = d.aabb.center();
+        return Some([c.x, c.y, c.z]);
+    }
+    if let Some(sd) = scene.swing_doors.iter().find(|d| d.refr_form_id == ref_id) {
+        let c = sd.aabb.center();
+        return Some([c.x, c.y, c.z]);
+    }
+    if let Some(ac) = scene.activators.iter().find(|a| a.form_id == ref_id) {
+        let c = ac.aabb.center();
+        return Some([c.x, c.y, c.z]);
+    }
+    if let Some(c) = scene.containers.iter().find(|c| c.form_id == ref_id) {
+        let p = c.aabb.center();
+        return Some([p.x, p.y, p.z]);
+    }
+    if let Some(m) = scene.markers.iter().find(|m| m.form_id == ref_id) {
+        return Some([m.pos.x, m.pos.y, m.pos.z]);
+    }
+    if let Some(em) = scene.sound_emitters.iter().find(|e| e.refr_form_id == ref_id) {
+        return Some(em.pos);
+    }
+    esm.persistent_positions.get(&ref_id).copied()
+}
+
 /// Aggregated events emitted by one `ScriptDirector` tick or event dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct DirectorTickOutput {
@@ -639,7 +681,7 @@ pub struct DirectorTickOutput {
     pub detection_events: Vec<DetectionNoiseEvent>,
     pub player_force_sneak: Option<bool>,
     pub toasts: Vec<String>,
-    pub sounds: Vec<String>,
+    pub sounds: Vec<SoundPlayRequest>,
     pub blocks_executed: usize,
     pub triggers_fired: usize,
     pub unknown_opcodes: Vec<u16>,
@@ -1174,9 +1216,15 @@ impl ScriptDirector {
                 hp: tr.hp,
             });
             let d_player = tr.door_pos.sub(player_pos).length();
-            if d_player <= 680.0 {
+            if d_player <= 1200.0 {
                 if let Some(snd) = &tr.door_sound_path {
-                    out.sounds.push(snd.clone());
+                    out.sounds.push(SoundPlayRequest {
+                        sound_id: 0,
+                        filename: snd.clone(),
+                        emitter_ref_id: Some(tr.door_ref_id),
+                        pos: Some([tr.door_pos.x, tr.door_pos.y, tr.door_pos.z]),
+                        is_3d: true,
+                    });
                 }
             }
             out.portal_transitions.push(tr.clone());
@@ -3221,7 +3269,14 @@ impl ScriptDirector {
             let banner = build_reputation_banner(esm, &delta);
             out.reputation_banners.push(banner);
         }
-        out.sounds.extend(rep.sounds);
+        for mut req in rep.sounds {
+            if req.is_3d && req.pos.is_none() {
+                if let Some(rid) = req.emitter_ref_id {
+                    req.pos = resolve_ref_world_pos(rid, scene, runtimes, esm, player_pos);
+                }
+            }
+            out.sounds.push(req);
+        }
         out.toasts.extend(rep.messages);
 
         // Dispatch script-triggered `Activate`, `EnterTrigger`, item lifecycle (`OnAdd`/`OnEquip`/
@@ -3666,6 +3721,7 @@ mod tests {
             prompt_override: None,
             responses: vec!["Look Trudy, hand over Ringo and nobody gets hurt.".into()],
             response_numbers: vec![1],
+            response_sound_id: None,
             conditions: Vec::new(),
             linked_topics: vec![DIAL_TRUDY_TO_JOE],
             follow_up_infos: Vec::new(),
@@ -3683,6 +3739,7 @@ mod tests {
             prompt_override: None,
             responses: vec!["Get out of my saloon, Joe Cobb!".into()],
             response_numbers: vec![1],
+            response_sound_id: None,
             conditions: Vec::new(),
             linked_topics: Vec::new(),
             follow_up_infos: Vec::new(),
@@ -3798,6 +3855,7 @@ mod tests {
                 half_extents: [143.5, 598.2, 110.0],
                 prim_type: 1,
             }],
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3999,6 +4057,7 @@ mod tests {
                 half_extents: [60.0, 60.0, 60.0],
                 prim_type: 1,
             }],
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -4164,6 +4223,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -4375,6 +4435,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -4624,6 +4685,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             building_footprints: Vec::new(),

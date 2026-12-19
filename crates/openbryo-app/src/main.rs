@@ -13,8 +13,10 @@ mod living_world_test;
 mod m4_test;
 mod m5_test;
 mod m7_test;
+mod m8a_test;
 mod m9a_test;
 mod m9b_test;
+mod media_audio;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
@@ -44,14 +46,18 @@ use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
-use openbryo_gfx::audio::{decode_audio_auto, AudioEngine, RadioStation, OUTPUT_SAMPLE_RATE};
+use openbryo_gfx::audio::{
+    compute_spatial_gains, decode_audio_bytes_auto, AudioBus, AudioEngine,
+    RadioStation, OUTPUT_SAMPLE_RATE,
+};
 use openbryo_gfx::font::{FontAtlas, FontConfig};
 use openbryo_gfx::gfx::{BackendPreference, GfxDevice};
 use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CaravanStackUi, CaravanTrackUi, CaravanUiState, CasinoUiState,
     CharGenUiState, CheatsUiState, CompanionTransferItemRow,
     CompanionTransferUiState, CompanionWheelUiState, CompassState, CraftIngredientRow,
-    CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EnemyBarState,
+    CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EndingAction,
+    EnemyBarState,
     HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LoadingUiState, LocalMapNpcKindUi, LockpickUiState,
     LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
     PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyItemRow, PipBoyLocalMapDoorUi,
@@ -88,7 +94,6 @@ use openbryo_gfx::sdl::{
 };
 use openbryo_pack::etc2::Etc2Format;
 use openbryo_pack::oblod::LodPack;
-use openbryo_pack::obvid::ObvidAudioKind;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
@@ -122,7 +127,10 @@ use openbryo_world::identity::{
     door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
     is_joe_cobb, is_stimpak_item, is_sunny_smiles, is_trudy, is_victor, utf8_preview,
 };
-use openbryo_world::music::{MusicContext, MusicDirector};
+use openbryo_world::music::{
+    compute_explore_intensity, is_urban_context, MusicCategory, MusicContext, MusicDirector,
+    RadioManager,
+};
 use openbryo_world::physics::{
     actor_capsule_dims, compute_fall_damage, raycast_aabbs, separate_circles_xy, MoveInput,
     PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
@@ -179,9 +187,15 @@ use openbryo_world::worldmap::{
 use openbryo_world::Vertex;
 
 use crate::frontend::{
-    find_special_music_mp3, resolve_main_backdrop_path, DeathOverlayState, IntroCinematicState,
-    IntroVideoState, LoadingScreenPicker, MainMenuState, OverlayOrigin, SaveLoadOverlayState,
-    SettingsOverlayState,
+    find_special_music_mp3, resolve_main_backdrop_path, DeathOverlayState, EndingOverlayState,
+    IntroCinematicState, IntroVideoState, LoadingScreenPicker, MainMenuState, OverlayOrigin,
+    SaveLoadOverlayState, SettingsOverlayState,
+};
+use crate::media_audio::{
+    apply_settings_volumes, build_ending_state, build_scene_speech_hint,
+    count_active_combat_hostiles, footstep_sfx_for_state, is_intro_bink_filename,
+    play_soun_or_path, play_sound_request, read_voice_multi_plugin, resolve_cutscene_video_path,
+    start_obvid_audio, tick_active_radio_station, AudioListener, WorldAmbienceState,
 };
 
 const DOOR_INTERACT_REACH: f32 = 185.0;
@@ -223,6 +237,7 @@ struct CliArgs {
     save_dir: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     screenshot_ui: Option<String>,
+    video_path: Option<PathBuf>,
     anim_time: Option<f32>,
     aim_actor: Option<String>,
     weapon_override: Option<String>,
@@ -252,6 +267,7 @@ struct CliArgs {
     test_engine_b3: bool,
     test_playthrough: bool,
     test_m7: bool,
+    test_m8a: bool,
     test_m9a: bool,
     test_m9b: bool,
     audit_esm: bool,
@@ -291,6 +307,7 @@ impl CliArgs {
             || self.test_engine_b3
             || self.test_playthrough
             || self.test_m7
+            || self.test_m8a
             || self.test_m9a
             || self.test_m9b
     }
@@ -327,6 +344,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut save_dir: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut screenshot_ui: Option<String> = None;
+    let mut video_path: Option<PathBuf> = None;
     let mut anim_time: Option<f32> = None;
     let mut aim_actor: Option<String> = None;
     let mut weapon_override: Option<String> = None;
@@ -356,6 +374,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_b3 = false;
     let mut test_playthrough = false;
     let mut test_m7 = false;
+    let mut test_m8a = false;
     let mut test_m9a = false;
     let mut test_m9b = false;
     let mut audit_esm = false;
@@ -458,6 +477,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or("--screenshot-ui requires hud|intro|pause|pause-controls|dialogue|pipboy-items|pipboy-stats|pipboy-data|vats|barter|lockpick|kf-pose")?;
                 screenshot_ui = Some(v);
             }
+            "--video" => {
+                let v = args.next().ok_or("--video requires an .obvid file path")?;
+                video_path = Some(PathBuf::from(v));
+            }
             "--anim-time" => {
                 let v = args.next().ok_or("--anim-time requires a float (seconds)")?;
                 anim_time = Some(v.parse().map_err(|_| format!("invalid --anim-time: {v}"))?);
@@ -496,6 +519,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-b3" => test_engine_b3 = true,
             "--test-playthrough" => test_playthrough = true,
             "--test-m7" => test_m7 = true,
+            "--test-m8a" => test_m8a = true,
             "--test-m9a" => test_m9a = true,
             "--test-m9b" => test_m9b = true,
             "--audit-esm" => audit_esm = true,
@@ -541,6 +565,7 @@ fn parse_args() -> Result<CliArgs, String> {
         save_dir,
         screenshot,
         screenshot_ui,
+        video_path,
         anim_time,
         aim_actor,
         weapon_override,
@@ -570,6 +595,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_b3,
         test_playthrough,
         test_m7,
+        test_m8a,
         test_m9a,
         test_m9b,
         audit_esm,
@@ -1574,6 +1600,7 @@ enum AppOverlay {
     SaveLoad(SaveLoadOverlayState),
     Settings(SettingsOverlayState),
     Death(DeathOverlayState),
+    Ending(EndingOverlayState),
     CompanionWheel(CompanionWheelOverlayState),
     CompanionTransfer(CompanionTransferOverlayState),
     Caravan(CaravanSession),
@@ -1600,7 +1627,8 @@ impl AppOverlay {
             | Self::Cheats(_)
             | Self::SaveLoad(_)
             | Self::Settings(_)
-            | Self::Death(_) => Some(1013),
+            | Self::Death(_)
+            | Self::Ending(_) => Some(1013),
             Self::Lockpick(_) => Some(1014),
             Self::LevelUp(_) => Some(1027),
             Self::WeaponMod(_) => Some(1034),
@@ -1703,6 +1731,7 @@ struct ActiveWorld {
     player_skin_bufs: Vec<Vec<Vertex>>,
     player_last_pos: Vec3,
     player_last_pos_valid: bool,
+    active_radio_station_id: Option<u32>,
 }
 
 fn build_frontend_hud_state(
@@ -1719,6 +1748,7 @@ fn build_frontend_hud_state(
         AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
         AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings, hardcore_mode)),
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
+        AppOverlay::Ending(e) => UiOverlay::Ending(e.to_ui()),
         _ => UiOverlay::None,
     };
     HudState {
@@ -2179,39 +2209,6 @@ fn sync_collider_disabled_refs(scene: &mut Scene, rpg: &RpgState) {
     }
 }
 
-/// Pick a material-appropriate footstep WAV path from `HavokMaterial` byte (with dry/interior fallback).
-fn footstep_sfx_for_material(vfs: &Vfs, mat: u8, is_interior: bool, submerged_depth: f32) -> String {
-    use openbryo_formats::esm::{
-        IMPACT_MAT_DIRT, IMPACT_MAT_GRASS, IMPACT_MAT_HOLLOW_METAL, IMPACT_MAT_METAL,
-        IMPACT_MAT_STONE, IMPACT_MAT_WATER, IMPACT_MAT_WOOD,
-    };
-    let prefixes: &[&str] = if submerged_depth > 8.0 {
-        &["sound\\fx\\fst\\water\\"]
-    } else {
-        match openbryo_formats::nif::havok_material_to_impact(mat) {
-            IMPACT_MAT_WOOD => &["sound\\fx\\fst\\wood\\walk\\", "sound\\fx\\fst\\wood\\"],
-            IMPACT_MAT_METAL | IMPACT_MAT_HOLLOW_METAL => {
-                &["sound\\fx\\fst\\metal\\walk\\", "sound\\fx\\fst\\metal\\"]
-            }
-            IMPACT_MAT_STONE => &["sound\\fx\\fst\\stone\\walk\\", "sound\\fx\\fst\\stone\\"],
-            IMPACT_MAT_GRASS => &["sound\\fx\\fst\\grass\\walk\\", "sound\\fx\\fst\\dirt\\walk\\"],
-            IMPACT_MAT_WATER => &["sound\\fx\\fst\\water\\"],
-            IMPACT_MAT_DIRT => &["sound\\fx\\fst\\dirt\\walk\\", "sound\\fx\\fst\\sand\\walk\\"],
-            _ => &[],
-        }
-    };
-    if !prefixes.is_empty() {
-        if let Some(found) = resolve_sfx_fallback(vfs, prefixes) {
-            return found;
-        }
-    }
-    if is_interior {
-        "sound\\fx\\fst\\wood\\run\\left\\fst_wood_run_01.wav".to_string()
-    } else {
-        "sound\\fx\\fst\\dirt\\walk\\left\\fst_dirt_walk_01.wav".to_string()
-    }
-}
-
 fn stealth_to_hud(st: StealthState) -> Option<StealthHudState> {
     match st {
         StealthState::Standing => None,
@@ -2317,7 +2314,8 @@ fn apply_kf_animations_full(
     force_all: bool,
     dialogue_actor_idx: Option<usize>,
     rr_cursor: &mut usize,
-) {
+) -> Vec<(u32, [f32; 3], bool, bool)> {
+    let mut footstep_events: Vec<(u32, [f32; 3], bool, bool)> = Vec::new();
     if skin_bufs.len() != scene.actors.len() {
         skin_bufs.clear();
         skin_bufs.resize_with(scene.actors.len(), Vec::new);
@@ -2651,7 +2649,17 @@ fn apply_kf_animations_full(
             }
         }
 
-        let _text_events = rt.anim.advance(actor_dt, anim_lib);
+        let text_events = rt.anim.advance(actor_dt, anim_lib);
+        for tev in &text_events {
+            let low = tev.to_ascii_lowercase();
+            let is_left = low.contains("footleft") || low.contains("foot_left") || low == "left";
+            let is_right =
+                !is_left && (low.contains("footright") || low.contains("foot_right") || low == "right");
+            if is_left || is_right {
+                let is_run = matches!(rt.state, openbryo_world::rpg::ActorAiState::Chase);
+                footstep_events.push((actor.form_id, rt.pos.to_array(), is_left, is_run));
+            }
+        }
 
         let has_gaze = rt.head_yaw_rad.abs() > 1e-3 || rt.head_pitch_rad.abs() > 1e-3;
         let gaze = if rt.speaking_level > 0.005
@@ -2705,6 +2713,7 @@ fn apply_kf_animations_full(
             renderer.update_actor_vertices(i, &skin_bufs[i]);
         }
     }
+    footstep_events
 }
 
 /// Smoothly slew `current` yaw/pitch angle toward `target` (handling 360-degree wraparound).
@@ -4457,6 +4466,7 @@ fn build_hud_state(
         AppOverlay::SaveLoad(sl) => UiOverlay::SaveLoad(sl.to_ui(lang)),
         AppOverlay::Settings(st) => UiOverlay::Settings(st.to_ui(settings, rpg.is_hardcore)),
         AppOverlay::Death(d) => UiOverlay::Death(d.to_ui(lang)),
+        AppOverlay::Ending(e) => UiOverlay::Ending(e.to_ui()),
         AppOverlay::CompanionWheel(cw) => {
             UiOverlay::CompanionWheel(build_companion_wheel_ui(esm, rpg, cw, lang))
         }
@@ -5571,12 +5581,28 @@ pub(crate) fn find_mojave_radio_mp3s(data_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+#[inline]
+fn make_audio_listener(player: &PlayerController, hour: f32) -> AudioListener {
+    AudioListener {
+        pos: player.eye_pos().to_array(),
+        yaw_rad: player.yaw_deg.to_radians(),
+        hour,
+        submerged: player.is_underwater,
+    }
+}
+
 fn apply_radio_station(
     station: RadioStation,
+    active_station_id: Option<u32>,
+    radio_mgr: &mut RadioManager,
     ambient: Option<&Path>,
     radio_tracks: &[PathBuf],
     audio: &mut AudioEngine,
 ) {
+    audio.set_radio_mode(station == RadioStation::MojaveRadio);
+    if station != RadioStation::MojaveRadio {
+        audio.stop_ambient_voices_on_bus(AudioBus::Radio);
+    }
     match station {
         RadioStation::Off => audio.stop_music(),
         RadioStation::Ambient => {
@@ -5587,9 +5613,13 @@ fn apply_radio_station(
             }
         }
         RadioStation::MojaveRadio => {
-            if !radio_tracks.is_empty() {
+            let st_track = active_station_id.and_then(|sid| radio_mgr.next_track_for_station(sid));
+            if let Some(trk) = st_track {
+                audio.play_music_track(&trk, 0.30, 0.45, false);
+            } else if !radio_tracks.is_empty() {
                 audio.start_music_playlist(radio_tracks.to_vec(), 0.28);
             } else if let Some(p) = ambient {
+                audio.set_radio_mode(false);
                 audio.start_music_file(p, 0.22);
             } else {
                 audio.stop_music();
@@ -5599,6 +5629,7 @@ fn apply_radio_station(
 }
 
 fn resolve_voice_lip_track(
+    esm: &EsmIndex,
     vt: &str,
     info_id: u32,
     resp_num: u8,
@@ -5620,7 +5651,9 @@ fn resolve_voice_lip_track(
                 }
             }
         }
-    } else if let Some(lip_p) = vfs.find_voice_lip(vt, info_id, resp_num, None) {
+    } else if let Some(lip_p) =
+        vfs.find_voice_lip_in_plugins(&esm.loaded_plugins, vt, info_id, resp_num, None)
+    {
         if let Ok(raw) = vfs.read(&lip_p) {
             if let Ok(track) = parse_fnv_lip(&raw) {
                 return Some(track);
@@ -5662,39 +5695,25 @@ fn play_dialogue_voice_line(
     else {
         return false;
     };
-    let mut matched_ogg: Option<String> = None;
-    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
-        vpack
-            .read_voice(vt, info_id, resp_num)
-            .ok()
-            .flatten()
-            .map(|(_, b)| b)
-    } else {
-        None
-    }
-    .or_else(|| {
-        let hint = esm.quests.get(&quest_id).and_then(|q| {
-            esm.dialogue().topics.get(&dial_id).map(|t| {
-                openbryo_formats::esm::fnv_voice_rel_path(
-                    "falloutnv.esm",
-                    vt,
-                    &q.edid,
-                    &t.edid,
-                    info_id,
-                    resp_num,
-                )
-            })
-        });
-        let found = vfs.find_voice_ogg(vt, info_id, resp_num, hint.as_deref());
-        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
-        matched_ogg = found;
-        data
-    });
+    let q_edid = esm.quests.get(&quest_id).map(|q| q.edid.as_str());
+    let t_edid = esm.dialogue().topics.get(&dial_id).map(|t| t.edid.as_str());
+    let resolved = read_voice_multi_plugin(
+        esm,
+        packed,
+        vfs,
+        vt,
+        info_id,
+        resp_num,
+        q_edid,
+        t_edid,
+        None,
+    );
 
-    if let Some(bytes) = raw_bytes {
-        if let Ok(clip) = decode_audio_auto(&bytes) {
+    if let Some((bytes, matched_ogg)) = resolved {
+        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
             if !clip.samples.is_empty() {
                 let lip = resolve_voice_lip_track(
+                    esm,
                     vt,
                     info_id,
                     resp_num,
@@ -5718,47 +5737,43 @@ fn play_dialogue_voice_line(
     false
 }
 
-/// Play a friendly NPC's ambient `HELLO` voice bark `.ogg` from `voices.obvox` or VFS BSAs.
+/// Play a friendly NPC's ambient `HELLO` voice bark on the concurrent 3D ambient voice channel
+/// (so distant barks never cut off primary dialogue).
 fn play_ambient_bark_voice(
     bark: &AmbientBarkEvent,
+    esm: &EsmIndex,
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     audio: &mut AudioEngine,
+    listener: AudioListener,
+    emitter_pos: Option<[f32; 3]>,
 ) -> bool {
     let Some(vt) = bark.voice_type_edid.as_deref() else {
         return false;
     };
-    let mut matched_ogg: Option<String> = None;
-    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
-        vpack
-            .read_voice(vt, bark.info_id, bark.response_num)
-            .ok()
-            .flatten()
-            .map(|(_, b)| b)
-    } else {
-        None
-    }
-    .or_else(|| {
-        let found = vfs.find_voice_ogg(vt, bark.info_id, bark.response_num, bark.voice_hint.as_deref());
-        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
-        matched_ogg = found;
-        data
-    });
+    let resolved = read_voice_multi_plugin(
+        esm,
+        packed,
+        vfs,
+        vt,
+        bark.info_id,
+        bark.response_num,
+        None,
+        None,
+        bark.voice_hint.as_deref(),
+    );
 
-    if let Some(bytes) = raw_bytes {
-        if let Ok(clip) = decode_audio_auto(&bytes) {
+    if let Some((bytes, _matched_ogg)) = resolved {
+        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
             if !clip.samples.is_empty() {
-                let lip = resolve_voice_lip_track(
-                    vt,
-                    bark.info_id,
-                    bark.response_num,
-                    matched_ogg.as_deref(),
-                    packed,
-                    vfs,
-                    Some(&clip.samples),
-                );
-                audio.play_voice_clip(clip, 0.82);
-                audio.set_voice_lip_track(lip);
+                let (gl, gr) = if let Some(ep) = emitter_pos {
+                    compute_spatial_gains(listener.pos, listener.yaw_rad, ep, 160.0, 1400.0, 0.82)
+                } else {
+                    (0.82, 0.82)
+                };
+                if gl > 0.004 || gr > 0.004 {
+                    audio.play_ambient_voice_clip(clip, gl, gr, AudioBus::Voice);
+                }
                 return true;
             }
         }
@@ -5766,42 +5781,46 @@ fn play_ambient_bark_voice(
     false
 }
 
-/// Play a multi-NPC `Say` / `SayTo` / `StartConversation` scene voice clip `.ogg` from
-/// `voices.obvox` or VFS BSAs, returning the decoded clip duration in seconds when played.
+/// Play a multi-NPC `Say` / `SayTo` / `StartConversation` scene voice clip from
+/// `voices.obvox` or VFS BSAs across all loaded plugins, returning clip duration when played.
 fn play_scene_speech_voice(
     ev: &SceneSpeechStartEvent,
+    esm: &EsmIndex,
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     audio: &mut AudioEngine,
 ) -> Option<f32> {
     let vt = ev.voice_type.as_deref()?;
-    let hint = if !ev.quest_edid.is_empty() {
+    let topic_edid = esm
+        .dialogue()
+        .topics
+        .get(&ev.topic_id)
+        .map(|t| t.edid.as_str())
+        .filter(|s| !s.is_empty());
+    let quest_edid = if ev.quest_edid.is_empty() {
+        None
+    } else {
         Some(ev.quest_edid.as_str())
-    } else {
-        None
     };
-    let mut matched_ogg: Option<String> = None;
-    let raw_bytes = if let Some(vpack) = packed.and_then(PackedDataset::voices) {
-        vpack
-            .read_voice(vt, ev.info_form_id, ev.response_num)
-            .ok()
-            .flatten()
-            .map(|(_, b)| b)
-    } else {
-        None
-    }
-    .or_else(|| {
-        let found = vfs.find_voice_ogg(vt, ev.info_form_id, ev.response_num, hint);
-        let data = found.as_deref().and_then(|p| vfs.read(p).ok());
-        matched_ogg = found;
-        data
-    });
+    let hint = build_scene_speech_hint(esm, ev);
+    let resolved = read_voice_multi_plugin(
+        esm,
+        packed,
+        vfs,
+        vt,
+        ev.info_form_id,
+        ev.response_num,
+        quest_edid,
+        topic_edid,
+        hint.as_deref(),
+    );
 
-    if let Some(bytes) = raw_bytes {
-        if let Ok(clip) = decode_audio_auto(&bytes) {
+    if let Some((bytes, matched_ogg)) = resolved {
+        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
             if !clip.samples.is_empty() {
                 let dur = clip.duration_secs();
                 let lip = resolve_voice_lip_track(
+                    esm,
                     vt,
                     ev.info_form_id,
                     ev.response_num,
@@ -5825,8 +5844,10 @@ fn play_scene_speech_voice(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_scene_speech(
     sp: SceneSpeechStartEvent,
+    esm: &EsmIndex,
     director: &mut ScriptDirector,
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -5835,7 +5856,7 @@ fn dispatch_scene_speech(
     now: f64,
 ) {
     let mut dur = sp.duration_secs;
-    if let Some(clip_dur) = play_scene_speech_voice(&sp, packed, vfs, audio) {
+    if let Some(clip_dur) = play_scene_speech_voice(&sp, esm, packed, vfs, audio) {
         dur = director
             .extend_current_speech_duration(sp.info_form_id, sp.response_num, clip_dur + 0.15)
             .max(dur);
@@ -6074,6 +6095,7 @@ impl RuntimeDiagTracker {
             AppOverlay::SaveLoad(_) => "SaveLoad".to_string(),
             AppOverlay::Settings(_) => "Settings".to_string(),
             AppOverlay::Death(_) => "Death".to_string(),
+            AppOverlay::Ending(_) => "Ending".to_string(),
             AppOverlay::Cheats(_) => "Cheats".to_string(),
             AppOverlay::Caravan(_) => "Caravan".to_string(),
             AppOverlay::Casino { .. } => "Casino".to_string(),
@@ -6528,8 +6550,7 @@ fn main() {
         let t_audio = Instant::now();
         let mut audio = if args.enable_audio {
             let mut eng = AudioEngine::try_open(&window);
-            eng.set_master_volume(settings.master_volume as f32 / 100.0);
-            eng.set_music_volume(settings.music_volume as f32 / 100.0);
+            apply_settings_volumes(&mut eng, &settings);
             if start_in_title_screen {
                 if let Some(p) = main_title_music_path.as_deref() {
                     eng.start_music_file(p, 0.42);
@@ -7036,6 +7057,14 @@ fn main() {
         return;
     }
 
+    if args.test_m8a {
+        if let Err(e) = m8a_test::run_test_m8a(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M8a E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_m9a {
         if let Err(e) = m9a_test::run_test_m9a(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M9a E2E verification FAILED: {e}");
@@ -7193,7 +7222,104 @@ fn main() {
                 | "load-menu"
                 | "save-menu"
                 | "settings"
+                | "ending"
         );
+        if ui_mode == "intro-video" {
+            let vid_cand = args
+                .video_path
+                .clone()
+                .or_else(|| packed.as_ref().and_then(|p| p.intro_video_path()))
+                .or_else(|| {
+                    let p = args.data_dir.join(".openbryo/intro.obvid");
+                    p.is_file().then_some(p)
+                });
+            let (rgba, vw, vh, ui_ov) = if let Some(vp) = vid_cand
+                .as_deref()
+                .and_then(|p| IntroVideoState::try_open_with_lang(p, lang.is_zh()))
+            {
+                let mut vp = vp;
+                let mid = (vp.duration_secs() * 0.4).min(0.45);
+                vp.advance_with_audio_clock(mid, Some(mid));
+                if vp.subtitles.is_empty() {
+                    vp.subtitles.push((
+                        0.0,
+                        10.0,
+                        lang.pick(
+                            "War. War never changes.",
+                            "战争。战争从未改变。",
+                        )
+                        .to_string(),
+                    ));
+                }
+                let ui = vp.to_ui();
+                if let Some((buf, w, h)) = vp.current_frame_rgba() {
+                    (buf.to_vec(), w, h, UiOverlay::IntroCinematic(ui))
+                } else {
+                    (vec![24u8; 320 * 240 * 4], 320, 240, UiOverlay::IntroCinematic(ui))
+                }
+            } else {
+                let (w, h) = (320u32, 240u32);
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    let ty = y as f32 / (h - 1) as f32;
+                    for x in 0..w {
+                        let tx = x as f32 / (w - 1) as f32;
+                        let i = ((y * w + x) * 4) as usize;
+                        buf[i] = (42.0 + tx * 95.0 + (1.0 - ty) * 65.0).min(255.0) as u8;
+                        buf[i + 1] = (28.0 + (1.0 - ty) * 48.0).min(255.0) as u8;
+                        buf[i + 2] = (14.0 + ty * 20.0).min(255.0) as u8;
+                        buf[i + 3] = 255;
+                    }
+                }
+                let ui = openbryo_gfx::hud::IntroCinematicUiState {
+                    slide_idx: 0,
+                    slide_count: 1,
+                    title: String::new(),
+                    body: String::new(),
+                    slide_progress: 0.4,
+                    fade_alpha: 1.0,
+                    is_video_mode: true,
+                    interruptible: true,
+                    title_label: lang.pick("CUTSCENE PREVIEW", "过场视频预览").to_string(),
+                    skip_label_override: None,
+                    subtitle: Some(
+                        lang.pick("War. War never changes.", "战争。战争从未改变。")
+                            .to_string(),
+                    ),
+                };
+                (buf, w, h, UiOverlay::IntroCinematic(ui))
+            };
+            let hud_state = HudState {
+                lang,
+                overlay: ui_ov,
+                ..Default::default()
+            };
+            match renderer.render_rgba_frame_and_hud_to_ppm(
+                vw,
+                vh,
+                &rgba,
+                args.width,
+                args.height,
+                &hud_state,
+                shot_path,
+            ) {
+                Ok(()) => {
+                    println!(
+                        "Saved front-end video screenshot {} ({}x{}, frame={}x{})",
+                        shot_path.display(),
+                        args.width,
+                        args.height,
+                        vw,
+                        vh,
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("error saving intro-video screenshot: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         if is_frontend_shot {
             let main_bd = resolve_main_backdrop_path(&vfs, tex_pack);
             let (bd_path, darken, hud_state) = match ui_mode {
@@ -7273,6 +7399,29 @@ fn main() {
                     (
                         main_bd.to_string(),
                         0.26f32,
+                        build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
+                    )
+                }
+                "ending" => {
+                    let mut end = EndingOverlayState::open(
+                        lang.pick("Courier Six", "六号信使"),
+                        30,
+                        145_230,
+                        42,
+                        Some(
+                            lang.pick("All or Nothing", "孤注一掷 (All or Nothing)")
+                                .to_string(),
+                        ),
+                    );
+                    let roots: Vec<&Path> = packed
+                        .as_ref()
+                        .map(PackedDataset::data_roots)
+                        .unwrap_or_else(|| vec![args.data_dir.as_path()]);
+                    end.load_credits_if_needed(&roots);
+                    let ov = AppOverlay::Ending(end);
+                    (
+                        main_bd.to_string(),
+                        0.52f32,
                         build_frontend_hud_state(&ov, &settings, args.hardcore, lang, None),
                     )
                 }
@@ -7557,6 +7706,7 @@ fn main() {
             player_skin_bufs: Vec::new(),
             player_last_pos: Vec3::ZERO,
             player_last_pos_valid: false,
+            active_radio_station_id: None,
         })
     };
 
@@ -8716,6 +8866,7 @@ fn main() {
                             .and_then(|(_, _, info_id, resp_num)| {
                                 let vt = esm.resolve_actor_voice_type(a.base_id, a.is_creature)?;
                                 let track = resolve_voice_lip_track(
+                                    &esm,
                                     vt,
                                     info_id,
                                     resp_num,
@@ -10454,6 +10605,12 @@ fn main() {
     let intro_music_path = find_special_music_mp3(&args.data_dir, "mus_endgameslideshow.mp3");
     let ambient_music_path = find_ambient_music_mp3(&args.data_dir);
     let mojave_radio_tracks = find_mojave_radio_mp3s(&args.data_dir);
+    let mut radio_mgr = RadioManager::from_esm(&esm, &mojave_radio_tracks);
+    let default_radio_station_id = radio_mgr.all_stations().first().map(|s| s.base_id);
+    let mut radio_waiting_for_dj = false;
+    let mut world_ambience = WorldAmbienceState::new();
+    let mut logged_missing_binks: HashSet<String> = HashSet::new();
+    let mut frontend_intro_played = false;
     let mut radio_station = if ambient_music_path.is_some() {
         RadioStation::Ambient
     } else if !mojave_radio_tracks.is_empty() {
@@ -10461,28 +10618,30 @@ fn main() {
     } else {
         RadioStation::Off
     };
-    let mut audio = if let Some(eng) = preboot_audio {
+    let mut audio = if let Some(mut eng) = preboot_audio {
+        apply_settings_volumes(&mut eng, &settings);
         if eng.is_active() {
             println!(
-                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks",
+                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks ({} stations)",
                 main_title_music_path.is_some(),
                 intro_music_path.is_some(),
                 mojave_radio_tracks.len(),
+                radio_mgr.all_stations().len(),
             );
         }
         eng
     } else if args.enable_audio {
         let t_audio = Instant::now();
         let mut eng = AudioEngine::try_open(&window);
-        eng.set_master_volume(settings.master_volume as f32 / 100.0);
-        eng.set_music_volume(settings.music_volume as f32 / 100.0);
+        apply_settings_volumes(&mut eng, &settings);
         audio_ms = t_audio.elapsed().as_secs_f64() * 1000.0;
         if eng.is_active() {
             println!(
-                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks",
+                "Audio active (SDL2 44.1kHz stereo) | title={} | intro={} | radio={} tracks ({} stations)",
                 main_title_music_path.is_some(),
                 intro_music_path.is_some(),
                 mojave_radio_tracks.len(),
+                radio_mgr.all_stations().len(),
             );
         }
         eng
@@ -10545,21 +10704,29 @@ fn main() {
                     if let Some(mp) = start_out.player_moved_to {
                         aw.player.foot_pos = mp;
                     }
-                    if aw.director.pop_bink_request().is_some() {
-                        fast_forward_static_blackout(
-                            &mut aw,
-                            &esm,
-                            &mut rpg,
-                            hour,
-                            &mut start_out,
-                            "quick-start post-bink",
-                        );
+                    if let Some(req) = aw.director.pop_bink_request() {
+                        if is_intro_bink_filename(&req.filename) {
+                            frontend_intro_played = true;
+                            fast_forward_static_blackout(
+                                &mut aw,
+                                &esm,
+                                &mut rpg,
+                                hour,
+                                &mut start_out,
+                                "quick-start post-bink",
+                            );
+                        } else {
+                            aw.director.pending_binks.push_front(req);
+                        }
                     }
                     log_imad_transitions(&mut prev_imad_ids, &aw.director.imad_state.active_ids(), &esm);
                 }
+                aw.active_radio_station_id = default_radio_station_id;
                 active_world = Some(aw);
                 apply_radio_station(
                     radio_station,
+                    default_radio_station_id,
+                    &mut radio_mgr,
                     ambient_music_path.as_deref(),
                     &mojave_radio_tracks,
                     &mut audio,
@@ -10929,6 +11096,7 @@ fn main() {
                 | AppOverlay::SaveLoad(_)
                 | AppOverlay::Settings(_)
                 | AppOverlay::Death(_)
+                | AppOverlay::Ending(_)
         );
 
         while let Some(ev) = window.poll_event() {
@@ -11255,45 +11423,26 @@ fn main() {
                                 } else {
                                     let vid_path = packed
                                         .as_ref()
-                                        .and_then(|p| p.intro_video_path())
+                                        .and_then(|p| p.video_path("FNVIntro.bik"))
                                         .or_else(|| {
                                             let p = args.data_dir.join(".openbryo/intro.obvid");
                                             p.is_file().then_some(p)
                                         });
-                                    if let Some(mut vid) =
-                                        vid_path.as_deref().and_then(IntroVideoState::try_open)
+                                    if let Some(mut vid) = vid_path
+                                        .as_deref()
+                                        .and_then(|p| IntroVideoState::try_open_with_lang(p, lang.is_zh()))
                                     {
-                                        match vid.audio_kind() {
-                                            ObvidAudioKind::EmbeddedOgg
-                                            | ObvidAudioKind::EmbeddedWav => {
-                                                audio.stop_music();
-                                                if let Some(bytes) = vid.read_embedded_audio() {
-                                                    if let Ok(clip) = decode_audio_auto(&bytes) {
-                                                        audio.play_voice_clip(clip, 0.85);
-                                                    }
-                                                }
-                                            }
-                                            ObvidAudioKind::ExternalPath => {
-                                                let rel = vid.audio_path().replace('\\', "/");
-                                                let cand = args.data_dir.join(&rel);
-                                                if cand.is_file() {
-                                                    audio.start_music_file(&cand, 0.45);
-                                                } else if let Some(p) = intro_music_path
-                                                    .as_deref()
-                                                    .or(ambient_music_path.as_deref())
-                                                {
-                                                    audio.start_music_file(p, 0.42);
-                                                }
-                                            }
-                                            ObvidAudioKind::None => {
-                                                if let Some(p) = intro_music_path
-                                                    .as_deref()
-                                                    .or(ambient_music_path.as_deref())
-                                                {
-                                                    audio.start_music_file(p, 0.42);
-                                                }
-                                            }
+                                        let mut roots: Vec<&Path> = vec![args.data_dir.as_path()];
+                                        if let Some(ds) = packed.as_ref() {
+                                            roots.extend(ds.data_roots());
                                         }
+                                        start_obvid_audio(
+                                            &mut vid,
+                                            &roots,
+                                            intro_music_path.as_deref().or(ambient_music_path.as_deref()),
+                                            &mut audio,
+                                        );
+                                        frontend_intro_played = true;
                                         next_fe_overlay = Some(AppOverlay::IntroVideo(vid));
                                     } else {
                                         if let Some(p) = intro_music_path
@@ -11302,6 +11451,7 @@ fn main() {
                                         {
                                             audio.start_music_file(p, 0.42);
                                         }
+                                        frontend_intro_played = true;
                                         next_fe_overlay = Some(AppOverlay::IntroCinematic(
                                             IntroCinematicState::new(),
                                         ));
@@ -11343,9 +11493,10 @@ fn main() {
                 }
                 AppOverlay::IntroVideo(vid) => {
                     if nav_back || nav_accept {
-                        vid.skip();
-                    } else {
-                        vid.tick(dt);
+                        let _ = vid.try_skip();
+                    }
+                    if !vid.finished {
+                        vid.advance_with_audio_clock(dt, audio.voice_elapsed_secs());
                     }
                     if vid.finished {
                         audio.stop_voice();
@@ -11421,12 +11572,27 @@ fn main() {
                             }
                             SettingsRow::MasterVolume if delta != 0 => {
                                 settings.step_master_volume(delta);
-                                audio.set_master_volume(settings.master_volume as f32 / 100.0);
+                                apply_settings_volumes(&mut audio, &settings);
                                 changed = true;
                             }
                             SettingsRow::MusicVolume if delta != 0 => {
                                 settings.step_music_volume(delta);
-                                audio.set_music_volume(settings.music_volume as f32 / 100.0);
+                                apply_settings_volumes(&mut audio, &settings);
+                                changed = true;
+                            }
+                            SettingsRow::SfxVolume if delta != 0 => {
+                                settings.step_sfx_volume(delta);
+                                apply_settings_volumes(&mut audio, &settings);
+                                changed = true;
+                            }
+                            SettingsRow::VoiceVolume if delta != 0 => {
+                                settings.step_voice_volume(delta);
+                                apply_settings_volumes(&mut audio, &settings);
+                                changed = true;
+                            }
+                            SettingsRow::RadioVolume if delta != 0 => {
+                                settings.step_radio_volume(delta);
+                                apply_settings_volumes(&mut audio, &settings);
                                 changed = true;
                             }
                             SettingsRow::LookSensitivity if delta != 0 => {
@@ -11523,15 +11689,19 @@ fn main() {
                         if let Some(mp) = start_out.player_moved_to {
                             aw.player.foot_pos = mp;
                         }
-                        if aw.director.pop_bink_request().is_some() {
-                            fast_forward_static_blackout(
-                                &mut aw,
-                                &esm,
-                                &mut rpg,
-                                hour,
-                                &mut start_out,
-                                "new-game post-bink",
-                            );
+                        if let Some(req) = aw.director.pop_bink_request() {
+                            if is_intro_bink_filename(&req.filename) && (frontend_intro_played || args.no_intro) {
+                                fast_forward_static_blackout(
+                                    &mut aw,
+                                    &esm,
+                                    &mut rpg,
+                                    hour,
+                                    &mut start_out,
+                                    "new-game post-bink",
+                                );
+                            } else {
+                                aw.director.pending_binks.push_front(req);
+                            }
                         }
                         log_imad_transitions(
                             &mut prev_imad_ids,
@@ -11542,6 +11712,7 @@ fn main() {
                         if let Some(sp) = start_out.speech_starts.into_iter().last() {
                             dispatch_scene_speech(
                                 sp,
+                                &esm,
                                 &mut aw.director,
                                 packed.as_ref(),
                                 &vfs,
@@ -11550,8 +11721,14 @@ fn main() {
                                 now,
                             );
                         }
-                        for sfx in start_out.sounds {
-                            audio.play_vfs_wav(&vfs, &sfx, 0.78);
+                        let start_listener = AudioListener {
+                            pos: aw.player.eye_pos().to_array(),
+                            yaw_rad: aw.player.yaw_deg.to_radians(),
+                            hour,
+                            submerged: aw.player.is_underwater,
+                        };
+                        for sfx in &start_out.sounds {
+                            play_sound_request(&mut audio, &vfs, &esm, sfx, start_listener);
                         }
                         clinic_wakeup = if !args.no_intro {
                             let w = ClinicWakeupState::for_clinic_scene(&aw.scene, &aw.player);
@@ -11561,9 +11738,14 @@ fn main() {
                             None
                         };
                         apply_world_environment(&esm, &aw.scene, &aw.world_edid, &mut weather_engine, &mut aw.director, true);
+                        aw.active_radio_station_id = default_radio_station_id;
                         active_world = Some(aw);
+                        world_ambience.reset_for_cell(&mut audio);
+                        radio_waiting_for_dj = false;
                         apply_radio_station(
                             radio_station,
+                            default_radio_station_id,
+                            &mut radio_mgr,
                             ambient_music_path.as_deref(),
                             &mojave_radio_tracks,
                             &mut audio,
@@ -11701,6 +11883,7 @@ fn main() {
                                 for sp in dir_init.speech_starts {
                                     dispatch_scene_speech(
                                         sp,
+                                        &esm,
                                         &mut director,
                                         packed.as_ref(),
                                         &vfs,
@@ -11726,9 +11909,14 @@ fn main() {
                                     player_skin_bufs: Vec::new(),
                                     player_last_pos: Vec3::ZERO,
                                     player_last_pos_valid: false,
+                                    active_radio_station_id: default_radio_station_id,
                                 });
+                                world_ambience.reset_for_cell(&mut audio);
+                                radio_waiting_for_dj = false;
                                 apply_radio_station(
                                     radio_station,
+                                    default_radio_station_id,
+                                    &mut radio_mgr,
                                     ambient_music_path.as_deref(),
                                     &mojave_radio_tracks,
                                     &mut audio,
@@ -11845,6 +12033,7 @@ fn main() {
                 player_skin_bufs,
                 player_last_pos,
                 player_last_pos_valid,
+                active_radio_station_id,
             } = active_world.as_mut().unwrap();
 
         // Smooth scene cross-fade countdown
@@ -12031,7 +12220,9 @@ fn main() {
                 | AppOverlay::Settings(_)
                 | AppOverlay::MessageBox(_)
                 | AppOverlay::CharGen(_)
-                | AppOverlay::Dialogue(_) => {}
+                | AppOverlay::Dialogue(_)
+                | AppOverlay::Ending(_)
+                | AppOverlay::IntroVideo(_) => {}
                 _ => {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -12057,7 +12248,9 @@ fn main() {
                 | AppOverlay::Settings(_)
                 | AppOverlay::MessageBox(_)
                 | AppOverlay::CharGen(_)
-                | AppOverlay::Dialogue(_) => {}
+                | AppOverlay::Dialogue(_)
+                | AppOverlay::Ending(_)
+                | AppOverlay::IntroVideo(_) => {}
                 _ => {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -12122,7 +12315,9 @@ fn main() {
                 | AppOverlay::MessageBox(_)
                 | AppOverlay::CharGen(_)
                 | AppOverlay::Dialogue(_)
-                | AppOverlay::SleepWait(_) => {}
+                | AppOverlay::SleepWait(_)
+                | AppOverlay::Ending(_)
+                | AppOverlay::IntroVideo(_) => {}
                 _ => {
                     if !rpg.has_pipboy {
                         let msg = lang
@@ -12909,6 +13104,19 @@ fn main() {
                                                 args.max_tex,
                                                 args.compact_tex,
                                             );
+                                            let eq_sid = esm.weapons.get(&fid).and_then(|w| w.equip_sound_id);
+                                            play_soun_or_path(
+                                                &mut audio,
+                                                &vfs,
+                                                &esm,
+                                                eq_sid,
+                                                None,
+                                                None,
+                                                false,
+                                                0.72,
+                                                AudioBus::Sfx,
+                                                make_audio_listener(player, hour),
+                                            );
                                             toast_msg =
                                                 Some((format!("Equipped {name}"), now + 2.0));
                                         }
@@ -13001,9 +13209,22 @@ fn main() {
                                                 &esm,
                                                 &mut rpg,
                                             );
-                                            if let Some(sfx) = heal_wav.as_deref() {
-                                                audio.play_vfs_wav(&vfs, sfx, 0.7);
-                                            }
+                                            let alch_sid = esm
+                                                .alchs
+                                                .get(&fid)
+                                                .and_then(|a| a.withdrawal_effect_id);
+                                            play_soun_or_path(
+                                                &mut audio,
+                                                &vfs,
+                                                &esm,
+                                                alch_sid,
+                                                heal_wav.as_deref(),
+                                                None,
+                                                false,
+                                                0.70,
+                                                AudioBus::Sfx,
+                                                make_audio_listener(player, hour),
+                                            );
                                             let mut parts: Vec<String> = Vec::new();
                                             if amount > 0.5 {
                                                 parts.push(format!("+{:.0} HP", amount));
@@ -13205,18 +13426,81 @@ fn main() {
                                 } else {
                                     let act_idx = pb.data_selected - q_count;
                                     if act_idx == 0 {
-                                        // Cycle Pip-Boy Radio: OFF -> Ambient Explore -> Mojave Music Radio
-                                        radio_station = radio_station.next();
+                                        // Cycle Pip-Boy Radio: OFF -> Ambient -> each receivable ESM station -> OFF
+                                        let cur_wc = if scene.is_interior {
+                                            scene.cell_form_id
+                                        } else {
+                                            scene
+                                                .cell_form_id
+                                                .and_then(|cid| esm.world_for_cell_id(cid))
+                                                .or_else(|| esm.find_world(world_edid))
+                                                .map(|w| w.form_id)
+                                        };
+                                        let avail_ids: Vec<u32> = radio_mgr
+                                            .available_stations(
+                                                &esm,
+                                                &rpg,
+                                                cur_wc,
+                                                player.foot_pos.to_array(),
+                                            )
+                                            .into_iter()
+                                            .map(|s| s.base_id)
+                                            .collect();
+                                        let station_ids: Vec<u32> = if avail_ids.is_empty() {
+                                            radio_mgr.all_stations().iter().map(|s| s.base_id).collect()
+                                        } else {
+                                            avail_ids
+                                        };
+                                        match radio_station {
+                                            RadioStation::Off => {
+                                                radio_station = RadioStation::Ambient;
+                                            }
+                                            RadioStation::Ambient => {
+                                                if let Some(&first_id) = station_ids.first() {
+                                                    *active_radio_station_id = Some(first_id);
+                                                    radio_station = RadioStation::MojaveRadio;
+                                                } else if !mojave_radio_tracks.is_empty() {
+                                                    radio_station = RadioStation::MojaveRadio;
+                                                } else {
+                                                    radio_station = RadioStation::Off;
+                                                }
+                                            }
+                                            RadioStation::MojaveRadio => {
+                                                let cur_pos = active_radio_station_id
+                                                    .and_then(|cid| station_ids.iter().position(|&id| id == cid));
+                                                if let Some(pos) = cur_pos {
+                                                    if let Some(&next_id) = station_ids.get(pos + 1) {
+                                                        *active_radio_station_id = Some(next_id);
+                                                    } else {
+                                                        radio_station = RadioStation::Off;
+                                                    }
+                                                } else {
+                                                    radio_station = RadioStation::Off;
+                                                }
+                                            }
+                                        }
+                                        radio_waiting_for_dj = false;
                                         if let Some(sfx) = radio_click_wav.as_deref() {
                                             audio.play_vfs_wav(&vfs, sfx, 0.62);
                                         }
                                         apply_radio_station(
                                             radio_station,
+                                            *active_radio_station_id,
+                                            &mut radio_mgr,
                                             ambient_music_path.as_deref(),
                                             &mojave_radio_tracks,
                                             &mut audio,
                                         );
-                                        let st_name = lang.radio_station_name(radio_station.as_u8());
+                                        let st_name = if radio_station == RadioStation::MojaveRadio {
+                                            active_radio_station_id
+                                                .and_then(|sid| radio_mgr.station(sid))
+                                                .map(|s| s.name.clone())
+                                                .unwrap_or_else(|| {
+                                                    lang.radio_station_name(radio_station.as_u8()).to_string()
+                                                })
+                                        } else {
+                                            lang.radio_station_name(radio_station.as_u8()).to_string()
+                                        };
                                         toast_msg = Some((
                                             format!(
                                                 "{}: {st_name}",
@@ -14776,6 +15060,13 @@ fn main() {
                                 DeathOverlayState::open(&save_dir, &scene.display_name),
                             ));
                         }
+                        OverlayOrigin::Ending => {
+                            next_overlay_override = Some(AppOverlay::Ending(build_ending_state(
+                                &esm,
+                                &rpg,
+                                play_time_secs as u64,
+                            )));
+                        }
                         OverlayOrigin::Pause | OverlayOrigin::MainMenu => {
                             next_overlay_override =
                                 Some(AppOverlay::Pause(PauseMenuState::with_cheats(args.cheats)));
@@ -14881,6 +15172,13 @@ fn main() {
                                 DeathOverlayState::open(&save_dir, &scene.display_name),
                             ));
                         }
+                        OverlayOrigin::Ending => {
+                            next_overlay_override = Some(AppOverlay::Ending(build_ending_state(
+                                &esm,
+                                &rpg,
+                                play_time_secs as u64,
+                            )));
+                        }
                         OverlayOrigin::Pause => {
                             next_overlay_override =
                                 Some(AppOverlay::Pause(PauseMenuState::with_cheats(args.cheats)));
@@ -14909,12 +15207,27 @@ fn main() {
                         }
                         SettingsRow::MasterVolume if delta != 0 => {
                             settings.step_master_volume(delta);
-                            audio.set_master_volume(settings.master_volume as f32 / 100.0);
+                            apply_settings_volumes(&mut audio, &settings);
                             changed = true;
                         }
                         SettingsRow::MusicVolume if delta != 0 => {
                             settings.step_music_volume(delta);
-                            audio.set_music_volume(settings.music_volume as f32 / 100.0);
+                            apply_settings_volumes(&mut audio, &settings);
+                            changed = true;
+                        }
+                        SettingsRow::SfxVolume if delta != 0 => {
+                            settings.step_sfx_volume(delta);
+                            apply_settings_volumes(&mut audio, &settings);
+                            changed = true;
+                        }
+                        SettingsRow::VoiceVolume if delta != 0 => {
+                            settings.step_voice_volume(delta);
+                            apply_settings_volumes(&mut audio, &settings);
+                            changed = true;
+                        }
+                        SettingsRow::RadioVolume if delta != 0 => {
+                            settings.step_radio_volume(delta);
+                            apply_settings_volumes(&mut audio, &settings);
                             changed = true;
                         }
                         SettingsRow::LookSensitivity if delta != 0 => {
@@ -14994,6 +15307,52 @@ fn main() {
                         }
                         DeathAction::MainMenu => {
                             return_to_main_menu = true;
+                        }
+                    }
+                }
+            }
+            AppOverlay::Ending(end) => {
+                if end.show_credits {
+                    end.tick_credits(dt);
+                    if nav_up {
+                        end.scroll_credits(-3);
+                    }
+                    if nav_down {
+                        end.scroll_credits(3);
+                    }
+                    if nav_back || nav_accept {
+                        end.show_credits = false;
+                    }
+                } else {
+                    if nav_up {
+                        end.move_selection(-1);
+                    }
+                    if nav_down {
+                        end.move_selection(1);
+                    }
+                    if nav_accept {
+                        match end.current_action() {
+                            EndingAction::ReturnToMainMenu => {
+                                return_to_main_menu = true;
+                            }
+                            EndingAction::LoadSave => {
+                                next_overlay_override = Some(AppOverlay::SaveLoad(
+                                    SaveLoadOverlayState::open(
+                                        SaveLoadMode::Load,
+                                        OverlayOrigin::Ending,
+                                        &save_dir,
+                                    ),
+                                ));
+                            }
+                            EndingAction::Credits => {
+                                let mut roots: Vec<&Path> = vec![args.data_dir.as_path()];
+                                if let Some(ds) = packed.as_ref() {
+                                    roots.extend(ds.data_roots());
+                                }
+                                end.load_credits_if_needed(&roots);
+                                end.credits_scroll = 0;
+                                end.show_credits = true;
+                            }
                         }
                     }
                 }
@@ -15427,7 +15786,28 @@ fn main() {
                     }
                 }
             }
-            AppOverlay::MainMenu(_) | AppOverlay::IntroCinematic(_) | AppOverlay::IntroVideo(_) => {}
+            AppOverlay::IntroVideo(vid) => {
+                if nav_back || nav_accept {
+                    let _ = vid.try_skip();
+                }
+                if !vid.finished {
+                    vid.advance_with_audio_clock(dt, audio.voice_elapsed_secs());
+                }
+                if vid.finished {
+                    audio.stop_voice();
+                    radio_waiting_for_dj = false;
+                    apply_radio_station(
+                        radio_station,
+                        *active_radio_station_id,
+                        &mut radio_mgr,
+                        ambient_music_path.as_deref(),
+                        &mojave_radio_tracks,
+                        &mut audio,
+                    );
+                    close_overlay = true;
+                }
+            }
+            AppOverlay::MainMenu(_) | AppOverlay::IntroCinematic(_) => {}
             AppOverlay::None => {}
         }
 
@@ -15451,6 +15831,7 @@ fn main() {
         for sp in deferred_dir_out.speech_starts {
             dispatch_scene_speech(
                 sp,
+                &esm,
                 director,
                 packed.as_ref(),
                 &vfs,
@@ -15459,8 +15840,9 @@ fn main() {
                 now,
             );
         }
-        for sfx in deferred_dir_out.sounds {
-            audio.play_vfs_wav(&vfs, &sfx, 0.78);
+        let deferred_listener = make_audio_listener(player, hour);
+        for sfx in &deferred_dir_out.sounds {
+            play_sound_request(&mut audio, &vfs, &esm, sfx, deferred_listener);
         }
         for rb in deferred_dir_out.reputation_banners {
             reputation_banner = Some((rb, now + 4.8));
@@ -15472,9 +15854,11 @@ fn main() {
             }
         }
         if let Some(track) = deferred_dir_out.music_changes.last() {
-            let p = args.data_dir.join(track.replace('\\', "/"));
-            if p.is_file() {
-                audio.start_music_file(&p, 0.42);
+            if !music_director.push_script_music(track, Some(&esm), 0.0) {
+                let p = args.data_dir.join(track.replace('\\', "/"));
+                if p.is_file() {
+                    audio.start_music_file(&p, 0.42);
+                }
             }
         }
         if let Some((deck_id, _flags, mult)) = deferred_dir_out.open_caravan_menu {
@@ -15522,7 +15906,17 @@ fn main() {
             player.foot_pos = mp;
         }
         if deferred_dir_out.request_exit_game {
-            running = false;
+            mouse_captured = false;
+            window.set_relative_mouse(false);
+            if let Some(p) = find_special_music_mp3(&args.data_dir, "EndCredits.mp3") {
+                audio.set_radio_mode(false);
+                audio.start_music_file(&p, 0.42);
+            }
+            next_overlay_override = Some(AppOverlay::Ending(build_ending_state(
+                &esm,
+                &rpg,
+                play_time_secs as u64,
+            )));
         }
         if rpg.equipped_weapon != prev_equipped_weapon {
             renderer.set_viewmodel_weapon(
@@ -15542,6 +15936,30 @@ fn main() {
                 audio.stop_voice();
                 if let Some(dc) = &mut dialogue_cam {
                     dc.restoring = true;
+                }
+            } else if let AppOverlay::Loot(ref loot_st) = overlay {
+                if let LootSource::Container(cidx) = loot_st.source {
+                    if let Some(cont) = scene.containers.get(cidx) {
+                        let close_cand = cont.open_sound_path.as_deref().and_then(|p| {
+                            let swapped = p.replace("open", "close").replace("OPEN", "CLOSE");
+                            if swapped != p && vfs.exists(&swapped) {
+                                Some(swapped)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(sfx) = close_cand.as_deref().or(cont.open_sound_path.as_deref()) {
+                            let (gl, gr) = compute_spatial_gains(
+                                player.eye_pos().to_array(),
+                                player.yaw_deg.to_radians(),
+                                cont.aabb.center().to_array(),
+                                80.0,
+                                900.0,
+                                0.50,
+                            );
+                            audio.play_vfs_sound_random(&vfs, sfx, gl, gr, 0.92, AudioBus::Sfx);
+                        }
+                    }
                 }
             }
             overlay = AppOverlay::None;
@@ -15699,6 +16117,7 @@ fn main() {
                         hour,
                     );
                     audio.stop_voice();
+                    world_ambience.reset_for_cell(&mut audio);
                     prev_imad_ids.clear();
                     diag_tracker.reset();
                     corner_notifs.clear();
@@ -15715,6 +16134,7 @@ fn main() {
                     for sp in dir_load.speech_starts {
                         dispatch_scene_speech(
                             sp,
+                            &esm,
                             director,
                             packed.as_ref(),
                             &vfs,
@@ -15963,6 +16383,7 @@ fn main() {
                         for sp in dir_unlock.speech_starts {
                             dispatch_scene_speech(
                                 sp,
+                                &esm,
                                 director,
                                 packed.as_ref(),
                                 &vfs,
@@ -16108,6 +16529,7 @@ fn main() {
                         anim_clock,
                         true,
                     );
+                    world_ambience.reset_for_cell(&mut audio);
                     toast_msg = Some((
                         if lang.is_zh() {
                             format!("快速旅行抵达：{} (+{:.1} 小时)", ft_dest.name, ft_dest.travel_hours)
@@ -16257,9 +16679,11 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    world_ambience.reset_for_cell(&mut audio);
                     for sp in dir_ft.speech_starts {
                         dispatch_scene_speech(
                             sp,
+                            &esm,
                             director,
                             packed.as_ref(),
                             &vfs,
@@ -16299,6 +16723,7 @@ fn main() {
                 | AppOverlay::Settings(_)
                 | AppOverlay::IntroCinematic(_)
                 | AppOverlay::IntroVideo(_)
+                | AppOverlay::Ending(_)
         ) {
             director.imad_state.step(dt.clamp(0.0, 0.25), &esm);
         }
@@ -16744,8 +17169,23 @@ fn main() {
                         if !is_melee {
                             vm_anim.muzzle_flash = 1.0;
                         }
+                        let shot_sid = rpg
+                            .equipped_weapon
+                            .and_then(|wid| esm.weapons.get(&wid))
+                            .and_then(|w| w.fire_sound_id);
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
-                        audio.play_vfs_wav(&vfs, &shot_wav, 0.85);
+                        play_soun_or_path(
+                            &mut audio,
+                            &vfs,
+                            &esm,
+                            shot_sid,
+                            Some(&shot_wav),
+                            None,
+                            false,
+                            0.85,
+                            AudioBus::Sfx,
+                            make_audio_listener(player, hour),
+                        );
 
                         let stealth_now = compute_stealth_state_full(
                             player.walk_mode && player.crouching,
@@ -16833,7 +17273,18 @@ fn main() {
                                 if let Some(sfx) =
                                     resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_ORGANIC)
                                 {
-                                    audio.play_vfs_wav(&vfs, &sfx, 0.72);
+                                    play_soun_or_path(
+                                        &mut audio,
+                                        &vfs,
+                                        &esm,
+                                        None,
+                                        Some(&sfx),
+                                        Some(hit.hit_point.to_array()),
+                                        true,
+                                        0.72,
+                                        AudioBus::Sfx,
+                                        make_audio_listener(player, hour),
+                                    );
                                 }
                                 let crip_tag = if hit.crippled_limb {
                                     if lang.is_zh() {
@@ -16917,6 +17368,7 @@ fn main() {
                                         for sp in dir_death.speech_starts {
                                             dispatch_scene_speech(
                                                 sp,
+                                                &esm,
                                                 director,
                                                 packed.as_ref(),
                                                 &vfs,
@@ -16993,7 +17445,18 @@ fn main() {
                                 let bottle_sfx =
                                     resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_GLASS);
                                 if let Some(sfx) = bottle_sfx.as_deref().or(glass_shatter_wav.as_deref()) {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.88);
+                                    play_soun_or_path(
+                                        &mut audio,
+                                        &vfs,
+                                        &esm,
+                                        None,
+                                        Some(sfx),
+                                        Some(hit_point.to_array()),
+                                        true,
+                                        0.88,
+                                        AudioBus::Sfx,
+                                        make_audio_listener(player, hour),
+                                    );
                                 }
                                 if all_shattered {
                                     if let Some(sfx) = quest_done_wav.as_deref() {
@@ -17038,13 +17501,29 @@ fn main() {
                                             0.24,
                                             0.24,
                                         ));
+                                        let impact_mat = scene
+                                            .collider
+                                            .raycast_hit_with_mat(cam.pos, aim_dir, max_range)
+                                            .map(|(_, _, _, m)| openbryo_formats::nif::havok_material_to_impact(m))
+                                            .unwrap_or(IMPACT_MAT_STONE);
                                         if let Some(sfx) = resolve_weapon_impact_wav(
                                             &vfs,
                                             &esm,
                                             &rpg,
-                                            IMPACT_MAT_STONE,
+                                            impact_mat,
                                         ) {
-                                            audio.play_vfs_wav(&vfs, &sfx, 0.55);
+                                            play_soun_or_path(
+                                                &mut audio,
+                                                &vfs,
+                                                &esm,
+                                                None,
+                                                Some(&sfx),
+                                                Some(end_point.to_array()),
+                                                true,
+                                                0.55,
+                                                AudioBus::Sfx,
+                                                make_audio_listener(player, hour),
+                                            );
                                         }
                                     }
                                 }
@@ -17063,6 +17542,22 @@ fn main() {
                         }
                         toast_msg = Some((format!("Reloaded +{loaded}"), now + 1.5));
                     } else {
+                        let dry_sid = rpg
+                            .equipped_weapon
+                            .and_then(|wid| esm.weapons.get(&wid))
+                            .and_then(|w| w.dry_fire_sound_id);
+                        play_soun_or_path(
+                            &mut audio,
+                            &vfs,
+                            &esm,
+                            dry_sid,
+                            Some("sound\\fx\\wpn\\pistol_10mm\\wpn_pistol10mm_firedry.wav"),
+                            None,
+                            false,
+                            0.65,
+                            AudioBus::Sfx,
+                            make_audio_listener(player, hour),
+                        );
                         toast_msg = Some(("Out of Ammo!".into(), now + 1.5));
                     }
                 }
@@ -17158,7 +17653,18 @@ fn main() {
                                 .as_deref()
                                 .or(Some("sound\\fx\\drs\\drs_woodlight_01_open.wav"))
                             {
-                                audio.play_vfs_wav(&vfs, sfx, 0.78);
+                                play_soun_or_path(
+                                    &mut audio,
+                                    &vfs,
+                                    &esm,
+                                    None,
+                                    Some(sfx),
+                                    Some(door.aabb.center().to_array()),
+                                    true,
+                                    0.78,
+                                    AudioBus::Sfx,
+                                    make_audio_listener(player, hour),
+                                );
                             }
                             if let Some(dest_target) = &door.dest_target {
                                 // Authentic Fallout Loading Screen artwork BEFORE blocking on scene load!
@@ -17300,9 +17806,11 @@ fn main() {
                                             player.foot_pos,
                                             hour,
                                         );
+                                        world_ambience.reset_for_cell(&mut audio);
                                         for sp in dir_door.speech_starts {
                                             dispatch_scene_speech(
                                                 sp,
+                                                &esm,
                                                 director,
                                                 packed.as_ref(),
                                                 &vfs,
@@ -17416,7 +17924,18 @@ fn main() {
                                 sd.close_sound_path.as_deref().or(sd.open_sound_path.as_deref())
                             };
                             if let Some(sfx) = sfx_opt {
-                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                play_soun_or_path(
+                                    &mut audio,
+                                    &vfs,
+                                    &esm,
+                                    None,
+                                    Some(sfx),
+                                    Some(sd.aabb.center().to_array()),
+                                    true,
+                                    0.72,
+                                    AudioBus::Sfx,
+                                    make_audio_listener(player, hour),
+                                );
                             }
                             toast_msg = Some((
                                 if new_open {
@@ -17544,13 +18063,19 @@ fn main() {
                             }
                         }
                         if !blocked_by_lock {
-                            if let Some(sfx) = cont
-                                .open_sound_path
-                                .as_deref()
-                                .or(pickup_wav.as_deref())
-                            {
-                                audio.play_vfs_wav(&vfs, sfx, 0.7);
-                            }
+                            let cont_sid = esm.containers.get(&cont.base_id).and_then(|c| c.open_sound_id);
+                            play_soun_or_path(
+                                &mut audio,
+                                &vfs,
+                                &esm,
+                                cont_sid,
+                                cont.open_sound_path.as_deref().or(pickup_wav.as_deref()),
+                                Some(cont.aabb.center().to_array()),
+                                true,
+                                0.70,
+                                AudioBus::Sfx,
+                                make_audio_listener(player, hour),
+                            );
                             saved_capture_before_modal = mouse_captured;
                             mouse_captured = false;
                             window.set_relative_mouse(false);
@@ -17570,29 +18095,21 @@ fn main() {
                                 radio_off_wav.as_deref().or(radio_click_wav.as_deref())
                             };
                             if let Some(s) = sfx {
-                                audio.play_vfs_wav(&vfs, s, 0.72);
-                            }
-                            if now_on && !mojave_radio_tracks.is_empty() {
-                                radio_station = RadioStation::MojaveRadio;
-                                apply_radio_station(
-                                    radio_station,
-                                    ambient_music_path.as_deref(),
-                                    &mojave_radio_tracks,
+                                play_soun_or_path(
                                     &mut audio,
-                                );
-                            } else if !now_on && radio_station == RadioStation::MojaveRadio {
-                                radio_station = if ambient_music_path.is_some() {
-                                    RadioStation::Ambient
-                                } else {
-                                    RadioStation::Off
-                                };
-                                apply_radio_station(
-                                    radio_station,
-                                    ambient_music_path.as_deref(),
-                                    &mojave_radio_tracks,
-                                    &mut audio,
+                                    &vfs,
+                                    &esm,
+                                    None,
+                                    Some(s),
+                                    Some(act.aabb.center().to_array()),
+                                    true,
+                                    0.72,
+                                    AudioBus::Sfx,
+                                    make_audio_listener(player, hour),
                                 );
                             }
+                            // Tabletop world radios act as 3D proximity looping emitters (via WorldAmbienceState)
+                            // without hijacking the player's global Pip-Boy radio station.
                             toast_msg = Some((
                                 if now_on {
                                     lang.pick("Radio Turned On", "已开启收音机").to_string()
@@ -17648,6 +18165,7 @@ fn main() {
                             for sp in dir_act.speech_starts {
                                 dispatch_scene_speech(
                                     sp,
+                                    &esm,
                                     director,
                                     packed.as_ref(),
                                     &vfs,
@@ -17656,8 +18174,9 @@ fn main() {
                                     now,
                                 );
                             }
+                            let act_listener = make_audio_listener(player, hour);
                             for sfx in &dir_act.sounds {
-                                audio.play_vfs_wav(&vfs, sfx, 0.75);
+                                play_sound_request(&mut audio, &vfs, &esm, sfx, act_listener);
                             }
                             if let Some(hook) = director.pop_chargen_hook() {
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
@@ -18077,6 +18596,7 @@ fn main() {
             } else {
                 1.0
             };
+            let was_grounded = player.grounded;
             let step_sfx = if wakeup_active || player.is_seated {
                 false
             } else {
@@ -18094,14 +18614,65 @@ fn main() {
                     &scene.collider,
                 )
             };
+            world_ambience.player_was_grounded = was_grounded;
             if step_sfx {
-                let fst = footstep_sfx_for_material(
+                let mode = if player.crouching {
+                    "sneak"
+                } else if sprinting_active {
+                    "run"
+                } else {
+                    "walk"
+                };
+                let is_left = world_ambience.player_left_foot;
+                world_ambience.player_left_foot = !is_left;
+                let fst = footstep_sfx_for_state(
                     &vfs,
                     player.ground_material,
+                    mode,
+                    is_left,
                     scene.is_interior,
                     player.submerged_depth,
                 );
-                audio.play_vfs_wav(&vfs, &fst, 0.25);
+                let gain = if player.crouching {
+                    0.12
+                } else if sprinting_active {
+                    0.30
+                } else {
+                    0.22
+                };
+                let rate = audio.random_pitch_jitter(0.05);
+                audio.play_vfs_sound_random(&vfs, &fst, gain, gain, rate, AudioBus::Sfx);
+            } else if was_grounded
+                && !player.grounded
+                && player.vel.z > 40.0
+                && !player.is_swimming
+                && !wakeup_active
+            {
+                let fst = footstep_sfx_for_state(
+                    &vfs,
+                    player.ground_material,
+                    "jump",
+                    true,
+                    scene.is_interior,
+                    player.submerged_depth,
+                );
+                audio.play_vfs_sound_random(&vfs, &fst, 0.24, 0.24, 1.0, AudioBus::Sfx);
+            }
+            if !player.is_swimming
+                && player.landed_impact_speed > 180.0
+                && !wakeup_active
+                && matches!(overlay, AppOverlay::None)
+            {
+                let fst = footstep_sfx_for_state(
+                    &vfs,
+                    player.ground_material,
+                    "land",
+                    false,
+                    scene.is_interior,
+                    player.submerged_depth,
+                );
+                let gain = (player.landed_impact_speed / 500.0).clamp(0.22, 0.55);
+                audio.play_vfs_sound_random(&vfs, &fst, gain, gain, 1.0, AudioBus::Sfx);
             }
 
             // Fall damage on landing outside chargen/godmode/swimming.
@@ -18478,9 +19049,19 @@ fn main() {
                 &rpg,
                 runtimes,
             );
+            let bark_listener = make_audio_listener(player, hour);
             for bark in &radiant_events.barks {
                 if director.active_subtitle().is_none() {
-                    play_ambient_bark_voice(bark, packed.as_ref(), &vfs, &mut audio);
+                    let ep = runtimes.get(bark.actor_idx).map(|rt| rt.pos.to_array());
+                    play_ambient_bark_voice(
+                        bark,
+                        &esm,
+                        packed.as_ref(),
+                        &vfs,
+                        &mut audio,
+                        bark_listener,
+                        ep,
+                    );
                     bark_speaker = Some((bark.actor_idx, now + 3.6));
                     ambient_subtitle = Some((bark.speaker_name.clone(), bark.text.clone(), now + 3.8));
                 }
@@ -18631,6 +19212,7 @@ fn main() {
             for sp in dir_out.speech_starts {
                 dispatch_scene_speech(
                     sp,
+                    &esm,
                     director,
                     packed.as_ref(),
                     &vfs,
@@ -18667,8 +19249,9 @@ fn main() {
                     }
                 }
             }
-            for sfx in dir_out.sounds {
-                audio.play_vfs_wav(&vfs, &sfx, 0.78);
+            let dir_listener = make_audio_listener(player, hour);
+            for sfx in &dir_out.sounds {
+                play_sound_request(&mut audio, &vfs, &esm, sfx, dir_listener);
             }
             for rb in dir_out.reputation_banners {
                 reputation_banner = Some((rb, now + 4.8));
@@ -18691,8 +19274,18 @@ fn main() {
             }
             if let Some(rcmd) = dir_out.pipboy_radio_cmd {
                 match rcmd {
-                    PipBoyRadioCommand::Tune { .. } => {
-                        radio_station = if !mojave_radio_tracks.is_empty() {
+                    PipBoyRadioCommand::Tune {
+                        station,
+                        station_ref_id,
+                    } => {
+                        if let Some(sid) = radio_mgr.resolve_station_id(station_ref_id, &station) {
+                            *active_radio_station_id = Some(sid);
+                        } else if active_radio_station_id.is_none() {
+                            *active_radio_station_id = default_radio_station_id;
+                        }
+                        radio_station = if !mojave_radio_tracks.is_empty()
+                            || active_radio_station_id.is_some()
+                        {
                             RadioStation::MojaveRadio
                         } else if ambient_music_path.is_some() {
                             RadioStation::Ambient
@@ -18704,8 +19297,11 @@ fn main() {
                         radio_station = RadioStation::Off;
                     }
                 }
+                radio_waiting_for_dj = false;
                 apply_radio_station(
                     radio_station,
+                    *active_radio_station_id,
+                    &mut radio_mgr,
                     ambient_music_path.as_deref(),
                     &mojave_radio_tracks,
                     &mut audio,
@@ -18743,7 +19339,18 @@ fn main() {
                 live_tracers.push((shooter_pos, target_pos, [1.0, 0.85, 0.35], 0.14, 0.14));
                 if now - last_npc_gun_sfx > 0.12 {
                     let sfx = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
-                    audio.play_vfs_wav(&vfs, &sfx, 0.65);
+                    play_soun_or_path(
+                        &mut audio,
+                        &vfs,
+                        &esm,
+                        None,
+                        Some(&sfx),
+                        Some(shooter_pos.to_array()),
+                        true,
+                        0.68,
+                        AudioBus::Sfx,
+                        make_audio_listener(player, hour),
+                    );
                     last_npc_gun_sfx = now;
                 }
             }
@@ -18773,7 +19380,18 @@ fn main() {
                         duration: 0.65,
                     });
                     if let Some(sfx) = explosion_wav.as_deref() {
-                        audio.play_vfs_wav(&vfs, sfx, 0.95);
+                        play_soun_or_path(
+                            &mut audio,
+                            &vfs,
+                            &esm,
+                            None,
+                            Some(sfx),
+                            Some(det.pos.to_array()),
+                            true,
+                            0.95,
+                            AudioBus::Sfx,
+                            make_audio_listener(player, hour),
+                        );
                     }
                 }
             }
@@ -18849,13 +19467,57 @@ fn main() {
                 }
             }
             if dir_out.request_exit_game {
-                running = false;
+                mouse_captured = false;
+                window.set_relative_mouse(false);
+                if let Some(p) = find_special_music_mp3(&args.data_dir, "EndCredits.mp3") {
+                    audio.set_radio_mode(false);
+                    audio.start_music_file(&p, 0.42);
+                }
+                overlay = AppOverlay::Ending(build_ending_state(
+                    &esm,
+                    &rpg,
+                    play_time_secs as u64,
+                ));
             }
             if matches!(overlay, AppOverlay::None) {
                 let blackout_hold = director.imad_state.has_static_opaque_imad(&esm);
                 let awaiting_btn_consume = director.has_unconsumed_button_press();
-                if let Some(_bink) = director.pop_bink_request() {
-                    // Drain any runtime `PlayBink` request cleanly; front-end already plays `intro.obvid`.
+                if let Some(bink) = director.pop_bink_request() {
+                    let skip_dup_intro =
+                        is_intro_bink_filename(&bink.filename) && (frontend_intro_played || args.no_intro);
+                    if !skip_dup_intro {
+                        if let Some(vpath) = resolve_cutscene_video_path(
+                            &bink.filename,
+                            packed.as_ref(),
+                            &args.data_dir,
+                            &mut logged_missing_binks,
+                        ) {
+                            if let Some(mut vid) =
+                                IntroVideoState::try_open_with_lang(&vpath, lang.is_zh())
+                            {
+                                vid.interruptible = bink.interruptible;
+                                vid.mute_audio = bink.mute_audio;
+                                vid.pause_audio = bink.pause_audio;
+                                vid.is_ingame = true;
+                                vid.skip_label_override = Some(
+                                    lang.pick("[A/Start] Skip Cutscene", "[A/Start] 跳过过场视频")
+                                        .to_string(),
+                                );
+                                let mut roots: Vec<&Path> = vec![args.data_dir.as_path()];
+                                if let Some(ds) = packed.as_ref() {
+                                    roots.extend(ds.data_roots());
+                                }
+                                start_obvid_audio(&mut vid, &roots, None, &mut audio);
+                                if is_intro_bink_filename(&bink.filename) {
+                                    frontend_intro_played = true;
+                                }
+                                saved_capture_before_modal = mouse_captured;
+                                mouse_captured = false;
+                                window.set_relative_mouse(false);
+                                overlay = AppOverlay::IntroVideo(vid);
+                            }
+                        }
+                    }
                 } else if !awaiting_btn_consume {
                 // `hud.rs` draws modal overlays above `imad_fade_rgba`, so allow blocking prompts
                 // (CharGen, MessageBox, ForceGreet) to pop even during a static opaque `IMAD` to
@@ -19335,6 +19997,7 @@ fn main() {
             AppOverlay::Vats { .. } => 0.05,
             _ => 0.0,
         };
+        let mut npc_foot_events: Vec<(u32, [f32; 3], bool, bool)> = Vec::new();
         if anim_rate > 0.0 && !return_to_main_menu {
             anim_clock += dt * anim_rate;
             anim_accum += dt;
@@ -19348,7 +20011,7 @@ fn main() {
                     .as_ref()
                     .filter(|dc| !dc.restoring)
                     .map(|dc| dc.actor_idx);
-                apply_kf_animations_full(
+                npc_foot_events = apply_kf_animations_full(
                     scene,
                     Some(&esm),
                     runtimes,
@@ -19366,18 +20029,67 @@ fn main() {
             }
         }
 
-        // Dynamic `MUSC` music director update (mutes cleanly when Pip-Boy Radio or Off is active).
-        if !music_director.catalog().is_empty() && radio_station != RadioStation::Off {
-            let mut hostile_count = 0usize;
-            let mut hostile_hp = 0.0f32;
+        // Resolve current world/regions + tick 3D NPC footsteps, placed `SOUN` emitters, `REGN::RDSD`
+        // ambience, and proximity tabletop radios (~5 Hz).
+        let frame_listener = make_audio_listener(player, hour);
+        let cur_world_id = if scene.is_interior {
+            0
+        } else {
+            scene
+                .cell_form_id
+                .and_then(|cid| esm.world_for_cell_id(cid))
+                .or_else(|| esm.find_world(world_edid))
+                .map(|w| w.form_id)
+                .unwrap_or(0)
+        };
+        let cur_region_ids: &[u32] = if scene.is_interior {
+            scene
+                .cell_form_id
+                .and_then(|cid| esm.interior_cells.iter().find(|c| c.form_id == cid))
+                .map(|c| c.region_ids.as_slice())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        if !return_to_main_menu && !matches!(overlay, AppOverlay::IntroVideo(_)) {
+            world_ambience.emit_npc_footsteps(
+                scene,
+                runtimes,
+                &npc_foot_events,
+                &vfs,
+                &mut audio,
+                frame_listener,
+            );
+            world_ambience.tick(
+                dt,
+                scene,
+                &esm,
+                &rpg,
+                &vfs,
+                &mut audio,
+                frame_listener,
+                cur_region_ids,
+                cur_world_id,
+                radio_station == RadioStation::MojaveRadio,
+                mojave_radio_tracks.first().map(PathBuf::as_path),
+            );
+        }
+
+        // Dynamic `MUSC` music director update (always ticked so script `PlayMusic` overrides pop even when Off).
+        let voice_or_dialogue_active = audio.is_voice_playing()
+            || dialogue_speaking_idx.is_some()
+            || director_speaker_ref.is_some()
+            || matches!(overlay, AppOverlay::Dialogue(_));
+        if !music_director.catalog().is_empty() && !matches!(overlay, AppOverlay::IntroVideo(_)) {
+            let (combat_hostiles, combat_hp) = count_active_combat_hostiles(runtimes);
+            let mut passive_hostiles = 0usize;
             let mut friendly_count = 0usize;
             for rt in runtimes.iter() {
                 if !rt.is_alive_active() {
                     continue;
                 }
                 if rt.hostile {
-                    hostile_count += 1;
-                    hostile_hp += rt.hp.max(0.0);
+                    passive_hostiles += 1;
                 } else {
                     friendly_count += 1;
                 }
@@ -19391,24 +20103,35 @@ fn main() {
             } else {
                 esm.world_music_type_id(world_edid)
             };
+            let regns = if cur_world_id != 0 && cur_region_ids.is_empty() {
+                esm.regions_at_world_pos(cur_world_id, player.foot_pos.x, player.foot_pos.y)
+            } else {
+                esm.regions_at(cur_world_id, cur_region_ids, player.foot_pos.x, player.foot_pos.y)
+            };
+            let regn_edids: Vec<&str> = regns.iter().map(|r| r.edid.as_str()).collect();
+            let is_urban = is_urban_context(&scene.name, world_edid, &regn_edids);
+            let explore_intensity = compute_explore_intensity(
+                scene.is_interior,
+                &scene.name,
+                &regn_edids,
+                passive_hostiles,
+            );
             let mctx = MusicContext {
                 in_title: return_to_main_menu,
                 radio_active: radio_station == RadioStation::MojaveRadio,
-                any_hostile_in_combat: hostile_count > 0,
-                in_danger: hostile_count > 0,
-                hostile_count,
-                hostile_total_hp: hostile_hp,
-                voice_playing: audio.is_voice_playing()
-                    || dialogue_speaking_idx.is_some()
-                    || director_speaker_ref.is_some(),
+                any_hostile_in_combat: combat_hostiles > 0,
+                in_danger: combat_hostiles > 0,
+                hostile_count: combat_hostiles,
+                hostile_total_hp: combat_hp,
+                voice_playing: voice_or_dialogue_active,
                 is_interior: scene.is_interior,
                 cell_edid: scene.name.clone(),
                 cell_music_type_id: cell_musc,
                 world_music_type_id: world_musc,
                 is_settlement: !scene.is_interior && friendly_count >= 2,
-                is_urban: false,
+                is_urban,
                 game_hour: hour,
-                explore_intensity: 1,
+                explore_intensity,
                 track_finished: audio.is_music_finished(),
             };
             let mdec = music_director.update(dt, &mctx, Some(&esm));
@@ -19416,17 +20139,77 @@ fn main() {
                 audio.set_music_ducking(mdec.duck_multiplier);
                 if let Some(trk) = mdec.track {
                     audio.play_music_track(&trk, mdec.gain, mdec.crossfade_secs, mdec.looping);
-                } else if mdec.mute_ambient || mdec.category == openbryo_world::music::MusicCategory::Silence {
+                } else if mdec.mute_ambient || mdec.category == MusicCategory::Silence {
                     audio.fade_out_music(mdec.crossfade_secs);
                 }
+            } else if radio_station == RadioStation::Off {
+                audio.set_music_ducking(if voice_or_dialogue_active { 0.35 } else { 1.0 });
+                if mdec.category == MusicCategory::ScriptOverride {
+                    if let Some(trk) = mdec.track {
+                        audio.play_music_track(&trk, mdec.gain, mdec.crossfade_secs, mdec.looping);
+                    }
+                }
             } else {
-                audio.set_music_ducking(1.0);
+                // Duck Pip-Boy radio during dialogue / active voice / DJ.
+                let radio_duck = if voice_or_dialogue_active {
+                    0.28
+                } else if radio_waiting_for_dj {
+                    0.30
+                } else {
+                    1.0
+                };
+                audio.set_music_ducking(radio_duck);
+            }
+        } else {
+            audio.set_music_ducking(if voice_or_dialogue_active { 0.30 } else { 1.0 });
+        }
+
+        // Advance active Pip-Boy radio station (next track + quest-reactive DJ commentary).
+        if radio_station == RadioStation::MojaveRadio
+            && !return_to_main_menu
+            && !matches!(overlay, AppOverlay::IntroVideo(_) | AppOverlay::Ending(_))
+        {
+            if let Some(sid) = (*active_radio_station_id).or(default_radio_station_id) {
+                tick_active_radio_station(
+                    sid,
+                    &mut radio_mgr,
+                    &esm,
+                    &rpg,
+                    packed.as_ref(),
+                    &vfs,
+                    &mut audio,
+                    scene.cell_form_id,
+                    &mut radio_waiting_for_dj,
+                    &mut ambient_subtitle,
+                    now,
+                );
             }
         }
 
         audio.pump(&window);
 
+        let mut rendered_ingame_video = false;
         if !return_to_main_menu {
+            if let AppOverlay::IntroVideo(vid) = &mut overlay {
+                let (dw, dh) = window.drawable_size();
+                let active_toast = toast_msg
+                    .as_ref()
+                    .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+                let vid_hud = HudState {
+                    lang,
+                    toast: active_toast.map(ToString::to_string),
+                    overlay: UiOverlay::IntroCinematic(vid.to_ui()),
+                    ..Default::default()
+                };
+                if let Some((rgba, vw, vh)) = vid.current_frame_rgba() {
+                    renderer.render_rgba_frame_and_hud(rgba, vw, vh, &vid_hud, dw, dh);
+                    window.swap();
+                    rendered_ingame_video = true;
+                }
+            }
+        }
+
+        if !return_to_main_menu && !rendered_ingame_video {
             sync_world_lod_for_scene(
                 &mut world_lod,
                 &mut renderer,
@@ -19915,6 +20698,10 @@ fn main() {
 
         if return_to_main_menu {
             audio.stop_voice();
+            world_ambience.reset_for_cell(&mut audio);
+            audio.set_radio_mode(false);
+            audio.stop_ambient_voices_on_bus(AudioBus::Radio);
+            radio_waiting_for_dj = false;
             prev_imad_ids.clear();
             diag_tracker.reset();
             corner_notifs.clear();

@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_gfx::hud::{
-    DeathAction, DeathUiState, IntroCinematicUiState, LoadingUiState, MainMenuAction,
-    MainMenuUiState, SaveLoadMode, SaveLoadUiState, SaveSlotUiRow, SettingsRow, SettingsUiState,
+    DeathAction, DeathUiState, EndingAction, EndingUiState, IntroCinematicUiState, LoadingUiState,
+    MainMenuAction, MainMenuUiState, SaveLoadMode, SaveLoadUiState, SaveSlotUiRow, SettingsRow,
+    SettingsUiState,
 };
 use openbryo_gfx::i18n::UiLang;
 use openbryo_pack::obtex::TexturePack;
@@ -103,6 +104,7 @@ pub enum OverlayOrigin {
     MainMenu,
     Pause,
     Death,
+    Ending,
 }
 
 pub fn has_texture_available(path: &str, vfs: &Vfs, tex_pack: Option<&TexturePack>) -> bool {
@@ -395,17 +397,68 @@ impl IntroCinematicState {
             slide_progress: (self.slide_elapsed / Self::SLIDE_DURATION_SECS).clamp(0.0, 1.0),
             fade_alpha: self.fade_alpha(),
             is_video_mode: false,
+            interruptible: true,
+            title_label: String::new(),
+            skip_label_override: None,
+            subtitle: None,
         }
     }
 }
 
-/// Streaming pure-Rust `.obvid` intro video playback state for optional `intro.obvid`.
+/// Parse a SubRip (`.srt`) subtitle file into `(start_secs, end_secs, text)` tuples.
+pub fn parse_srt(text: &str) -> Vec<(f32, f32, String)> {
+    fn parse_ts(raw: &str) -> Option<f32> {
+        let s = raw.trim().replace(',', ".");
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let h: f32 = parts[0].trim().parse().ok()?;
+        let m: f32 = parts[1].trim().parse().ok()?;
+        let sec: f32 = parts[2].trim().parse().ok()?;
+        Some(h * 3600.0 + m * 60.0 + sec)
+    }
+
+    let mut out = Vec::new();
+    let cleaned = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    for block in cleaned.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let mut ts_parts = lines[ts_idx].split("-->");
+        let (Some(a), Some(b)) = (ts_parts.next(), ts_parts.next()) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (parse_ts(a), parse_ts(b.split_whitespace().next().unwrap_or(b))) else {
+            continue;
+        };
+        if end <= start || ts_idx + 1 >= lines.len() {
+            continue;
+        }
+        let body = lines[ts_idx + 1..].join(" ");
+        if !body.is_empty() {
+            out.push((start, end, body));
+        }
+    }
+    out
+}
+
+/// Streaming pure-Rust `.obvid` cutscene/intro video playback state.
 pub struct IntroVideoState {
+    path: PathBuf,
     reader: ObvidReader<BufReader<File>>,
     pub elapsed: f32,
     last_frame_idx: Option<usize>,
     rgba_buf: Vec<u8>,
     pub finished: bool,
+    pub interruptible: bool,
+    pub title_label: String,
+    pub skip_label_override: Option<String>,
+    pub subtitles: Vec<(f32, f32, String)>,
+    pub mute_audio: bool,
+    pub pause_audio: bool,
+    pub is_ingame: bool,
 }
 
 impl IntroVideoState {
@@ -414,13 +467,32 @@ impl IntroVideoState {
         if reader.frame_count() == 0 {
             return None;
         }
+        let subtitles = load_sidecar_srt(path, true);
         Some(Self {
+            path: path.to_path_buf(),
             reader,
             elapsed: 0.0,
             last_frame_idx: None,
             rgba_buf: Vec::new(),
             finished: false,
+            interruptible: true,
+            title_label: String::new(),
+            skip_label_override: None,
+            subtitles,
+            mute_audio: false,
+            pause_audio: true,
+            is_ingame: false,
         })
+    }
+
+    pub fn try_open_with_lang(path: &Path, prefer_zh: bool) -> Option<Self> {
+        let mut s = Self::try_open(path)?;
+        s.subtitles = load_sidecar_srt(path, prefer_zh);
+        Some(s)
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.path
     }
 
     pub fn audio_kind(&self) -> ObvidAudioKind {
@@ -431,23 +503,62 @@ impl IntroVideoState {
         &self.reader.header().audio_path
     }
 
+    pub fn frame_count(&self) -> usize {
+        self.reader.frame_count()
+    }
+
+    pub fn duration_secs(&self) -> f32 {
+        self.reader.duration_secs()
+    }
+
+    pub fn current_frame_index(&self) -> usize {
+        let total = self.reader.frame_count();
+        if total == 0 {
+            return 0;
+        }
+        ((self.elapsed.max(0.0) * self.reader.fps()).floor() as usize).min(total - 1)
+    }
+
     pub fn read_embedded_audio(&mut self) -> Option<Vec<u8>> {
         self.reader.read_embedded_audio().ok().flatten()
     }
 
-    pub fn skip(&mut self) {
+    /// Request skipping playback; returns `false` when `interruptible == false`.
+    pub fn try_skip(&mut self) -> bool {
+        if !self.interruptible {
+            return false;
+        }
         self.finished = true;
+        true
     }
 
-    pub fn tick(&mut self, dt: f32) -> bool {
+    /// Advance playback tracking the streaming audio clock when available (preventing A/V drift
+    /// on slow CPUs), falling back to wall-clock `dt` when `audio_elapsed` is `None`.
+    pub fn advance_with_audio_clock(&mut self, dt: f32, audio_elapsed: Option<f32>) -> bool {
         if self.finished {
             return true;
         }
-        self.elapsed += dt.max(0.0);
+        if let Some(ae) = audio_elapsed {
+            if ae.is_finite() && ae >= 0.0 {
+                self.elapsed = self.elapsed.max(ae);
+            } else {
+                self.elapsed += dt.max(0.0);
+            }
+        } else {
+            self.elapsed += dt.max(0.0);
+        }
         if self.elapsed >= self.reader.duration_secs() {
             self.finished = true;
         }
         self.finished
+    }
+
+    pub fn active_subtitle(&self) -> Option<&str> {
+        let t = self.elapsed;
+        self.subtitles
+            .iter()
+            .find(|(s, e, _)| t >= *s && t <= *e)
+            .map(|(_, _, txt)| txt.as_str())
     }
 
     pub fn current_frame_rgba(&mut self) -> Option<(&[u8], u32, u32)> {
@@ -455,7 +566,7 @@ impl IntroVideoState {
         if total == 0 {
             return None;
         }
-        let idx = ((self.elapsed * self.reader.fps()).floor() as usize).min(total - 1);
+        let idx = self.current_frame_index();
         if self.last_frame_idx != Some(idx) {
             if self.reader.decode_frame_rgba(idx, &mut self.rgba_buf).is_ok() {
                 self.last_frame_idx = Some(idx);
@@ -477,8 +588,38 @@ impl IntroVideoState {
             slide_progress: (self.elapsed / dur).clamp(0.0, 1.0),
             fade_alpha: 0.0,
             is_video_mode: true,
+            interruptible: self.interruptible,
+            title_label: self.title_label.clone(),
+            skip_label_override: self.skip_label_override.clone(),
+            subtitle: self.active_subtitle().map(ToString::to_string),
         }
     }
+}
+
+fn load_sidecar_srt(video_path: &Path, prefer_zh: bool) -> Vec<(f32, f32, String)> {
+    let Some(parent) = video_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let candidates = if prefer_zh {
+        vec![format!("{stem}.zh.srt"), format!("{stem}.srt")]
+    } else {
+        vec![format!("{stem}.en.srt"), format!("{stem}.srt")]
+    };
+    for cand in candidates {
+        if let Some(found) = openbryo_pack::runtime::find_file_case_insensitive(&[parent], &cand) {
+            if let Ok(raw) = std::fs::read(&found) {
+                let text = openbryo_formats::esm::decode_esm_text(&raw);
+                let parsed = parse_srt(&text);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[derive(Clone, Debug)]
@@ -589,6 +730,9 @@ impl SettingsOverlayState {
             selected: self.selected,
             master_volume: settings.master_volume,
             music_volume: settings.music_volume,
+            sfx_volume: settings.sfx_volume,
+            voice_volume: settings.voice_volume,
+            radio_volume: settings.radio_volume,
             look_sensitivity: settings.look_sensitivity,
             render_scale: settings.render_scale,
             hardcore_mode,
@@ -641,6 +785,111 @@ impl DeathOverlayState {
             has_any_save: self.latest_save.is_some(),
             latest_save_hint: hint,
             location: localized_location_name(&self.location, lang),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EndingOverlayState {
+    pub selected: usize,
+    pub courier_name: String,
+    pub level: u32,
+    pub play_time_secs: u64,
+    pub completed_quests: usize,
+    pub ending_quest_title: Option<String>,
+    pub show_credits: bool,
+    pub credits_loaded: bool,
+    pub credits_lines: Vec<String>,
+    pub credits_scroll: usize,
+    pub credits_scroll_accum: f32,
+}
+
+impl EndingOverlayState {
+    pub fn open(
+        courier_name: impl Into<String>,
+        level: u32,
+        play_time_secs: u64,
+        completed_quests: usize,
+        ending_quest_title: Option<String>,
+    ) -> Self {
+        Self {
+            selected: 0,
+            courier_name: courier_name.into(),
+            level,
+            play_time_secs,
+            completed_quests,
+            ending_quest_title,
+            show_credits: false,
+            credits_loaded: false,
+            credits_lines: Vec::new(),
+            credits_scroll: 0,
+            credits_scroll_accum: 0.0,
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        let n = EndingAction::ALL.len() as i32;
+        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn current_action(&self) -> EndingAction {
+        EndingAction::ALL
+            .get(self.selected)
+            .copied()
+            .unwrap_or(EndingAction::ReturnToMainMenu)
+    }
+
+    pub fn scroll_credits(&mut self, delta: i32) {
+        if self.credits_lines.is_empty() {
+            return;
+        }
+        let max_s = self.credits_lines.len().saturating_sub(1) as i32;
+        self.credits_scroll = (self.credits_scroll as i32 + delta).clamp(0, max_s) as usize;
+        self.credits_scroll_accum = 0.0;
+    }
+
+    pub fn tick_credits(&mut self, dt: f32) {
+        if !self.show_credits || self.credits_lines.is_empty() {
+            return;
+        }
+        self.credits_scroll_accum += dt.max(0.0);
+        if self.credits_scroll_accum >= 0.45 {
+            self.credits_scroll_accum -= 0.45;
+            if self.credits_scroll + 1 < self.credits_lines.len() {
+                self.credits_scroll += 1;
+            }
+        }
+    }
+
+    pub fn load_credits_if_needed(&mut self, roots: &[&Path]) {
+        if self.credits_loaded {
+            return;
+        }
+        self.credits_loaded = true;
+        if let Some(path) = openbryo_pack::runtime::find_file_case_insensitive(roots, "Credits.txt")
+        {
+            if let Ok(raw) = std::fs::read(&path) {
+                let text = openbryo_formats::esm::decode_esm_text(&raw);
+                self.credits_lines = text.lines().map(|l| l.replace('\t', "  ")).collect();
+            }
+        }
+    }
+
+    pub fn to_ui(&self) -> EndingUiState {
+        EndingUiState {
+            selected: self.selected,
+            courier_name: self.courier_name.clone(),
+            level: self.level,
+            play_time_str: format_play_time(self.play_time_secs),
+            completed_quests: self.completed_quests,
+            ending_quest_title: self.ending_quest_title.clone(),
+            show_credits: self.show_credits,
+            credits_lines: if self.show_credits {
+                self.credits_lines.clone()
+            } else {
+                Vec::new()
+            },
+            credits_scroll: self.credits_scroll,
         }
     }
 }

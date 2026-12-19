@@ -21,9 +21,10 @@ use openbryo_formats::esm::{
     NaviConnInfo, NaviMeshInfo, NaviRecord, NpcRecord, PackageLocation, PackageRecord,
     PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
     PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord, QuestStage,
-    RaceGenderParts, RaceRecord, RcctRecord, RcpeRecord, RegionArea, RegionSoundEntry,
-    RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord, ScriptVar, SoundRecord,
-    SpellEffectEntry, SpellRecord, TerminalMenuItem, TerminalRecord, TextureSet, WatrRecord,
+    RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
+    RegionSoundEntry, RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord,
+    ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TactRecord, TerminalMenuItem,
+    TerminalRecord, TextureSet, WatrRecord,
     WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord, CELL_REF_COUNT_UNKNOWN,
 };
 use openbryo_formats::{FormatError, Result};
@@ -68,6 +69,14 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.form_id);
         w.write_str(&r.edid);
         w.write_str(&r.filename);
+        // Pack v24+: SNDD/SNDX 12-byte metadata
+        w.write_u8(r.min_atten_dist);
+        w.write_u8(r.max_atten_dist);
+        w.write_u8(r.freq_adj as u8);
+        w.write_u16(r.flags);
+        w.write_u16(r.static_atten_cb as u16);
+        w.write_u8(r.stop_time);
+        w.write_u8(r.start_time);
     }
 
     // 3. Lights
@@ -1499,6 +1508,34 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         write_u32_vec(&mut w, &im.idle_ids);
     }
 
+    // 78. `TACT` Talking Activators & persistent `XRDO` radio transmitters (Pack v24+)
+    let keys = sorted_keys(&esm.talking_activators);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let t = &esm.talking_activators[&k];
+        w.write_u32(t.form_id);
+        w.write_str(&t.edid);
+        w.write_str(&t.name);
+        w.write_opt_str(t.model.as_deref());
+        w.write_opt_u32(t.voice_type_id);
+        w.write_opt_u32(t.loop_sound_id);
+        w.write_opt_u32(t.radio_template_id);
+        w.write_opt_u32(t.script_id);
+    }
+    w.write_u32(esm.radio_transmitters.len() as u32);
+    for rt in &esm.radio_transmitters {
+        w.write_u32(rt.refr_id);
+        w.write_u32(rt.base_id);
+        w.write_u32(rt.world_or_cell_id);
+        w.write_f32x3(rt.pos);
+        w.write_f32(rt.radius);
+        w.write_u8(rt.broadcast_type);
+        w.write_f32(rt.static_pct);
+        w.write_str(&rt.name);
+        w.write_opt_u32(rt.voice_type_id);
+        w.write_bool(rt.initially_disabled);
+    }
+
     w.into_bytes()
 }
 
@@ -1567,12 +1604,33 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let filename = r.read_str()?;
+        let (min_atten_dist, max_atten_dist, freq_adj, flags, static_atten_cb, stop_time, start_time) =
+            if version >= 24 {
+                (
+                    r.read_u8()?,
+                    r.read_u8()?,
+                    r.read_u8()? as i8,
+                    r.read_u16()?,
+                    r.read_u16()? as i16,
+                    r.read_u8()?,
+                    r.read_u8()?,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
         sounds.insert(
             form_id,
             SoundRecord {
                 form_id,
                 edid,
                 filename,
+                min_atten_dist,
+                max_atten_dist,
+                freq_adj,
+                flags,
+                static_atten_cb,
+                stop_time,
+                start_time,
             },
         );
     }
@@ -3915,6 +3973,54 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut talking_activators = HashMap::new();
+    let mut radio_transmitters = Vec::new();
+    if version >= 24 && r.remaining() >= 4 {
+        let n = r.read_u32()? as usize;
+        talking_activators.reserve(n.min(1024));
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let name = r.read_str()?;
+            let model = r.read_opt_str()?;
+            let voice_type_id = r.read_opt_u32()?;
+            let loop_sound_id = r.read_opt_u32()?;
+            let radio_template_id = r.read_opt_u32()?;
+            let script_id = r.read_opt_u32()?;
+            talking_activators.insert(
+                form_id,
+                TactRecord {
+                    form_id,
+                    edid,
+                    name,
+                    model,
+                    voice_type_id,
+                    loop_sound_id,
+                    radio_template_id,
+                    script_id,
+                },
+            );
+        }
+        if r.remaining() >= 4 {
+            let rn = r.read_u32()? as usize;
+            radio_transmitters.reserve(rn.min(1024));
+            for _ in 0..rn {
+                radio_transmitters.push(RadioTransmitter {
+                    refr_id: r.read_u32()?,
+                    base_id: r.read_u32()?,
+                    world_or_cell_id: r.read_u32()?,
+                    pos: r.read_f32x3()?,
+                    radius: r.read_f32()?,
+                    broadcast_type: r.read_u8()?,
+                    static_pct: r.read_f32()?,
+                    name: r.read_str()?,
+                    voice_type_id: r.read_opt_u32()?,
+                    initially_disabled: r.read_bool()?,
+                });
+            }
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -3998,7 +4104,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_impacts(impacts)
     .with_impact_data_sets(impact_data_sets)
     .with_ragdolls(ragdolls)
-    .with_idle_markers(idle_markers))
+    .with_idle_markers(idle_markers)
+    .with_talking_activators(talking_activators)
+    .with_radio_transmitters(radio_transmitters))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -4293,6 +4401,7 @@ fn write_dialogue_db(w: &mut BinWriter, db: &DialogueDatabase) {
         }
         w.write_u32(info.response_numbers.len() as u32);
         w.write_bytes(&info.response_numbers);
+        w.write_opt_u32(info.response_sound_id);
         write_conditions(w, &info.conditions);
         write_u32_vec(w, &info.linked_topics);
         write_u32_vec(w, &info.follow_up_infos);
@@ -4362,6 +4471,11 @@ fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatab
         }
         let rnum_len = r.read_u32()? as usize;
         let response_numbers = r.read_slice(rnum_len)?.to_vec();
+        let response_sound_id = if version >= 24 {
+            r.read_opt_u32()?
+        } else {
+            None
+        };
         let conditions = read_conditions(r, version)?;
         let linked_topics = read_u32_vec(r)?;
         let follow_up_infos = read_u32_vec(r)?;
@@ -4393,6 +4507,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatab
             prompt_override,
             responses,
             response_numbers,
+            response_sound_id,
             conditions,
             linked_topics,
             follow_up_infos,
@@ -4601,6 +4716,7 @@ mod tests {
             prompt_override: Some("Hello Doc!".into()),
             responses: vec!["Welcome back to Goodsprings.".into()],
             response_numbers: vec![1],
+            response_sound_id: None,
             conditions: vec![Condition {
                 operator: 0,
                 comp_val: 1.0,

@@ -13,11 +13,13 @@
 //! 6. **Dialogue ducking** -> smoothly ducks ambient music multiplier to `~0.35x` while an NPC
 //!    voice line is actively playing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use openbryo_formats::esm::EsmIndex;
+use openbryo_formats::esm::{eval_conditions_with_esm, EsmIndex, RadioTransmitter};
+
+use crate::rpg::RpgState;
 
 /// Post-combat hysteresis cooldown (seconds) before transitioning back to exploration music.
 pub const COMBAT_MUSIC_COOLDOWN_SECS: f32 = 6.0;
@@ -837,6 +839,595 @@ pub fn compute_combat_intensity(hostile_count: usize, hostile_total_hp: f32) -> 
         2
     } else {
         1
+    }
+}
+
+/// Infer whether the player's current cell/world/region is an urban environment (for `BTTL/*_City_*`
+/// and `LOC/LargerTown` music selection).
+pub fn is_urban_context(cell_edid: &str, world_edid: &str, region_edids: &[&str]) -> bool {
+    let check = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("strip")
+            || low.contains("freeside")
+            || low.contains("newvegas")
+            || low.contains("westside")
+            || low.contains("northvegas")
+            || low.contains("vegas")
+            || low.contains("mccarran")
+            || low.contains("boulder")
+            || low.contains("urban")
+            || low.contains("city")
+            || low.contains("casino")
+            || low.contains("lucky38")
+            || low.contains("gomorrah")
+            || low.contains("ultraluxe")
+            || low.contains("thetops")
+    };
+    check(cell_edid) || check(world_edid) || region_edids.iter().any(|r| check(r))
+}
+
+/// Compute generic exploration intensity (`1..=3`) from interior/dungeon/region context.
+pub fn compute_explore_intensity(
+    is_interior: bool,
+    cell_edid: &str,
+    region_edids: &[&str],
+    nearby_hostiles: usize,
+) -> u8 {
+    if nearby_hostiles >= 3 {
+        return 3;
+    }
+    let is_high = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("quarry")
+            || low.contains("deathclaw")
+            || low.contains("vault34")
+            || low.contains("vault11")
+            || low.contains("vault22")
+            || low.contains("blackmountain")
+            || low.contains("cottonwood")
+            || low.contains("fort")
+            || low.contains("deadwind")
+            || low.contains("searchlight")
+            || low.contains("hooverdam")
+            || low.contains("nellis")
+    };
+    if is_high(cell_edid) || region_edids.iter().any(|r| is_high(r)) {
+        return 3;
+    }
+    if is_interior {
+        let low = cell_edid.to_ascii_lowercase();
+        if low.contains("vault")
+            || low.contains("cave")
+            || low.contains("sewer")
+            || low.contains("mine")
+            || low.contains("bunker")
+            || low.contains("ruin")
+            || low.contains("silo")
+            || low.contains("repconn")
+        {
+            return 2;
+        }
+    }
+    if nearby_hostiles >= 1 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Discovered data-driven radio broadcast station (from `TACT` + `REFR::XRDO` + radio `QUST`).
+#[derive(Clone, Debug)]
+pub struct RadioStationInfo {
+    /// Talking Activator base FormID (e.g. `0x14DF02` Radio New Vegas, `0x16B46F` Mojave Music Radio).
+    pub base_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub voice_type_id: Option<u32>,
+    pub voice_type_edid: Option<String>,
+    /// Linked radio `QUST` FormID (owning `dialogue_type == 7` `RadioHello`/news/song `INFO`s).
+    pub quest_id: Option<u32>,
+    pub quest_edid: String,
+    /// Persistent transmitter refs (`XRDO`) carrying this station.
+    pub transmitters: Vec<RadioTransmitter>,
+    /// Resolved on-disk song paths referenced by this station's `INFO` `TRDT` `SOUN` entries.
+    pub tracks: Vec<PathBuf>,
+    /// Count of non-song DJ/news `INFO` entries in this station's radio quest.
+    pub dj_info_count: usize,
+}
+
+/// Selected DJ / quest-reactive news line ready to play between radio songs.
+#[derive(Clone, Debug)]
+pub struct RadioDjLine {
+    pub info_id: u32,
+    pub response_num: u8,
+    pub voice_type_edid: String,
+    pub quest_edid: String,
+    pub topic_edid: String,
+    pub text: String,
+    pub is_news: bool,
+}
+
+/// Data-driven multi-station radio manager supporting `XRDO` range/enable state, `broadcast_states`,
+/// per-station song playlists, and CTDA-evaluated quest-reactive DJ commentary.
+#[derive(Clone, Debug, Default)]
+pub struct RadioManager {
+    stations: Vec<RadioStationInfo>,
+    fallback_tracks: Vec<PathBuf>,
+    track_cursor: HashMap<u32, usize>,
+    recent_dj_infos: VecDeque<u32>,
+    dj_rng: u64,
+    songs_since_dj: u32,
+}
+
+impl RadioManager {
+    const MAX_RECENT_DJ: usize = 32;
+
+    /// Discover all radio broadcast stations from `esm.radio_transmitters` / `esm.talking_activators`
+    /// and link them to their radio `QUST` + resolved on-disk song tracks from `available_tracks`.
+    pub fn from_esm(esm: &EsmIndex, available_tracks: &[PathBuf]) -> Self {
+        let mut by_stem: HashMap<String, PathBuf> = HashMap::new();
+        for p in available_tracks {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                let low = stem.to_ascii_lowercase();
+                let is_mono = low.ends_with("_mono");
+                let base_stem = low.strip_suffix("_mono").unwrap_or(&low).to_string();
+                by_stem
+                    .entry(low)
+                    .or_insert_with(|| p.clone());
+                if is_mono || !by_stem.contains_key(&base_stem) {
+                    by_stem.insert(base_stem, p.clone());
+                }
+            }
+        }
+
+        // Index radio-type INFOs (dialogue_type == 7) by quest_id -> (song SOUN ids, dj info count)
+        let dlg = esm.dialogue();
+        let mut quest_songs: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut quest_dj_count: HashMap<u32, usize> = HashMap::new();
+        for info in &dlg.infos {
+            let is_radio_topic = dlg
+                .topics
+                .get(&info.dial_id)
+                .map(|t| t.dialogue_type == 7)
+                .unwrap_or(false);
+            if !is_radio_topic || info.quest_id == 0 {
+                continue;
+            }
+            if let Some(sid) = info.response_sound_id {
+                let list = quest_songs.entry(info.quest_id).or_default();
+                if !list.contains(&sid) {
+                    list.push(sid);
+                }
+            } else if let Some(first) = info.responses.first() {
+                let tr = first.trim();
+                if !tr.is_empty() && !tr.starts_with('{') && !tr.starts_with('<') && tr != " " {
+                    *quest_dj_count.entry(info.quest_id).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Group transmitters by base_id
+        let mut grouped: HashMap<u32, Vec<RadioTransmitter>> = HashMap::new();
+        for tx in &esm.radio_transmitters {
+            grouped.entry(tx.base_id).or_default().push(tx.clone());
+        }
+
+        // Fallback for older packs lacking `radio_transmitters`: seed from `talking_activators`
+        if grouped.is_empty() {
+            for (&fid, tact) in &esm.talking_activators {
+                let low = tact.edid.to_ascii_lowercase();
+                if low.contains("radio") && !tact.name.is_empty() {
+                    grouped.entry(fid).or_default().push(RadioTransmitter {
+                        refr_id: fid,
+                        base_id: fid,
+                        world_or_cell_id: 0,
+                        pos: [0.0; 3],
+                        radius: 0.0,
+                        broadcast_type: 1,
+                        static_pct: 0.0,
+                        name: tact.name.clone(),
+                        voice_type_id: tact.voice_type_id,
+                        initially_disabled: false,
+                    });
+                }
+            }
+        }
+
+        let mut stations = Vec::new();
+        for (base_id, txs) in grouped {
+            let tact = esm.talking_activators.get(&base_id);
+            let edid = tact
+                .map(|t| t.edid.clone())
+                .or_else(|| esm.base_objects.get(&base_id).map(|b| b.edid.clone()))
+                .unwrap_or_default();
+            let name = tact
+                .map(|t| t.name.clone())
+                .filter(|n| !n.is_empty())
+                .or_else(|| txs.first().map(|t| t.name.clone()).filter(|n| !n.is_empty()))
+                .unwrap_or_else(|| edid.clone());
+            if name.trim().is_empty() {
+                continue;
+            }
+            let voice_type_id = tact
+                .and_then(|t| t.voice_type_id)
+                .or_else(|| txs.first().and_then(|t| t.voice_type_id));
+            let voice_type_edid = voice_type_id.and_then(|vid| esm.voice_types.get(&vid).cloned());
+
+            // Match station TACT EDID to its radio QUST (e.g. `RadioNewVegasTA` -> `RadioNewVegas`,
+            // `vCountryRadio` -> `vCountryRadioQuest`, `RadioBlackMountainTA` -> `RadioBlackMountain`).
+            let stem_edid = edid
+                .trim_end_matches("TA")
+                .trim_end_matches("Ref")
+                .to_ascii_lowercase();
+            let mut matched_quest: Option<(u32, String)> = None;
+            if !stem_edid.is_empty() {
+                let mut best_score = 0usize;
+                for (&qid, q) in &esm.quests {
+                    let ql = q.edid.to_ascii_lowercase();
+                    let has_radio_data =
+                        quest_songs.contains_key(&qid) || quest_dj_count.contains_key(&qid);
+                    if !has_radio_data {
+                        continue;
+                    }
+                    let score = if ql == stem_edid {
+                        100
+                    } else if ql == format!("{stem_edid}quest") || ql == format!("{stem_edid}qst") {
+                        90
+                    } else if ql.starts_with(&stem_edid) || stem_edid.starts_with(&ql) {
+                        70
+                    } else if ql.contains("radio")
+                        && !name.is_empty()
+                        && ql.contains(&name.to_ascii_lowercase().replace(' ', ""))
+                    {
+                        60
+                    } else {
+                        0
+                    };
+                    if score > best_score {
+                        best_score = score;
+                        matched_quest = Some((qid, q.edid.clone()));
+                    }
+                }
+            }
+
+            let (quest_id, quest_edid) = match matched_quest {
+                Some((qid, qed)) => (Some(qid), qed),
+                None => (None, String::new()),
+            };
+            let dj_info_count = quest_id
+                .and_then(|qid| quest_dj_count.get(&qid).copied())
+                .unwrap_or(0);
+
+            let mut tracks = Vec::new();
+            let mut seen_paths = std::collections::HashSet::new();
+            if let Some(qid) = quest_id {
+                if let Some(sids) = quest_songs.get(&qid) {
+                    for &sid in sids {
+                        if let Some(soun) = esm.sounds.get(&sid) {
+                            let fname = soun.filename.replace('\\', "/");
+                            if let Some(stem) = Path::new(&fname)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_ascii_lowercase)
+                            {
+                                let mono_key = format!("{stem}_mono");
+                                let resolved = by_stem
+                                    .get(&mono_key)
+                                    .or_else(|| by_stem.get(&stem));
+                                if let Some(p) = resolved {
+                                    if seen_paths.insert(p.clone()) {
+                                        tracks.push(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Skip internal-only PA speakers lacking radio keywords, songs, and DJ lines.
+            let name_low = name.to_ascii_lowercase();
+            let edid_low = edid.to_ascii_lowercase();
+            let is_radio_named = name_low.contains("radio")
+                || name_low.contains("broadcast")
+                || name_low.contains("beacon")
+                || name_low.contains("电台")
+                || name_low.contains("广播")
+                || edid_low.contains("radio");
+            if !is_radio_named && tracks.is_empty() && dj_info_count == 0 {
+                continue;
+            }
+            // Exclude purely interior lounge loops with zero songs on disk and zero DJ unless explicitly radio-named with Everywhere broadcast
+            let has_global_or_radius = txs
+                .iter()
+                .any(|t| t.broadcast_type == 0 || t.broadcast_type == 1 || t.broadcast_type == 2);
+            if !has_global_or_radius && tracks.is_empty() && dj_info_count == 0 {
+                continue;
+            }
+
+            stations.push(RadioStationInfo {
+                base_id,
+                edid,
+                name,
+                voice_type_id,
+                voice_type_edid,
+                quest_id,
+                quest_edid,
+                transmitters: txs,
+                tracks,
+                dj_info_count,
+            });
+        }
+
+        // Sort so full music/DJ wasteland stations come first deterministically.
+        stations.sort_by(|a, b| {
+            let a_score = (usize::from(a.dj_info_count > 0) * 1000)
+                + a.tracks.len() * 10
+                + usize::from(a.quest_id.is_some()) * 50;
+            let b_score = (usize::from(b.dj_info_count > 0) * 1000)
+                + b.tracks.len() * 10
+                + usize::from(b.quest_id.is_some()) * 50;
+            b_score
+                .cmp(&a_score)
+                .then_with(|| a.base_id.cmp(&b.base_id))
+        });
+
+        Self {
+            stations,
+            fallback_tracks: available_tracks.to_vec(),
+            track_cursor: HashMap::new(),
+            recent_dj_infos: VecDeque::with_capacity(Self::MAX_RECENT_DJ),
+            dj_rng: 0xD1B5_4A32_D192_ED03,
+            songs_since_dj: 0,
+        }
+    }
+
+    pub fn all_stations(&self) -> &[RadioStationInfo] {
+        &self.stations
+    }
+
+    pub fn station(&self, base_id: u32) -> Option<&RadioStationInfo> {
+        self.stations.iter().find(|s| s.base_id == base_id)
+    }
+
+    /// Resolve a `PipBoyRadio` script command target (by ref ID, base ID, EDID, or display name).
+    pub fn resolve_station_id(&self, ref_or_base: Option<u32>, query: &str) -> Option<u32> {
+        if let Some(id) = ref_or_base {
+            if let Some(st) = self
+                .stations
+                .iter()
+                .find(|s| s.base_id == id || s.transmitters.iter().any(|t| t.refr_id == id))
+            {
+                return Some(st.base_id);
+            }
+        }
+        let q = query.trim().to_ascii_lowercase();
+        if !q.is_empty() && q != "1" && q != "on" {
+            if let Some(st) = self.stations.iter().find(|s| {
+                s.edid.eq_ignore_ascii_case(&q)
+                    || s.name.eq_ignore_ascii_case(&q)
+                    || s.edid.to_ascii_lowercase().contains(&q)
+                    || s.name.to_ascii_lowercase().contains(&q)
+                    || s.quest_edid.eq_ignore_ascii_case(&q)
+            }) {
+                return Some(st.base_id);
+            }
+        }
+        self.stations.first().map(|s| s.base_id)
+    }
+
+    /// True if `station` is currently broadcasting and reachable from `player_pos` in `world_or_cell_id`.
+    pub fn is_station_receivable(
+        &self,
+        station: &RadioStationInfo,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        world_or_cell_id: Option<u32>,
+        player_pos: [f32; 3],
+    ) -> bool {
+        if let Some(&explicit) = rpg.broadcast_states.get(&station.base_id) {
+            if !explicit {
+                return false;
+            }
+        }
+        for tx in &station.transmitters {
+            let ref_override = rpg.broadcast_states.get(&tx.refr_id).copied();
+            let base_override = rpg.broadcast_states.get(&tx.base_id).copied();
+            let enabled = match ref_override.or(base_override) {
+                Some(v) => v,
+                None => esm.is_ref_enabled_with_overrides(
+                    tx.refr_id,
+                    &rpg.enabled_refs,
+                    &rpg.disabled_refs,
+                ),
+            };
+            if !enabled {
+                continue;
+            }
+            let in_range = match tx.broadcast_type {
+                1 => true, // Everywhere
+                0 => {
+                    // Radius (when radius <= 0, treat as everywhere)
+                    if tx.radius <= 0.0 {
+                        true
+                    } else {
+                        let dx = player_pos[0] - tx.pos[0];
+                        let dy = player_pos[1] - tx.pos[1];
+                        let dz = player_pos[2] - tx.pos[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt() <= tx.radius
+                    }
+                }
+                2 | 3 => true, // Worldspace / Linked Interiors
+                4 => world_or_cell_id
+                    .map(|cid| cid == tx.world_or_cell_id)
+                    .unwrap_or(false),
+                _ => true,
+            };
+            if in_range {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return all stations currently receivable at `(world_or_cell_id, player_pos)`.
+    pub fn available_stations(
+        &self,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        world_or_cell_id: Option<u32>,
+        player_pos: [f32; 3],
+    ) -> Vec<&RadioStationInfo> {
+        self.stations
+            .iter()
+            .filter(|s| self.is_station_receivable(s, esm, rpg, world_or_cell_id, player_pos))
+            .collect()
+    }
+
+    /// Return playable track list for `station_base_id` (falling back to discovered `radionv` tracks
+    /// when a station has no resolved song files on disk, e.g. compact packs).
+    pub fn tracks_for_station(&self, station_base_id: u32) -> &[PathBuf] {
+        if let Some(st) = self.station(station_base_id) {
+            if !st.tracks.is_empty() {
+                return &st.tracks;
+            }
+        }
+        &self.fallback_tracks
+    }
+
+    /// Advance and return the next track path for `station_base_id`.
+    pub fn next_track_for_station(&mut self, station_base_id: u32) -> Option<PathBuf> {
+        let len = self.tracks_for_station(station_base_id).len();
+        if len == 0 {
+            return None;
+        }
+        let cursor = self.track_cursor.entry(station_base_id).or_insert(0);
+        let idx = *cursor % len;
+        *cursor = (*cursor + 1) % len;
+        self.songs_since_dj = self.songs_since_dj.wrapping_add(1);
+        self.tracks_for_station(station_base_id).get(idx).cloned()
+    }
+
+    pub fn songs_since_dj(&self) -> u32 {
+        self.songs_since_dj
+    }
+
+    pub fn reset_dj_counter(&mut self) {
+        self.songs_since_dj = 0;
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.dj_rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.dj_rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Pick an eligible DJ commentary / quest-reactive news `INFO` line for `station_base_id`
+    /// evaluating live `CTDA` conditions against `rpg` and avoiding recently played `INFO` IDs.
+    pub fn select_dj_line(
+        &mut self,
+        station_base_id: u32,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        current_cell_id: Option<u32>,
+    ) -> Option<RadioDjLine> {
+        let st = self.station(station_base_id)?;
+        let quest_id = st.quest_id?;
+        let vt_edid = st.voice_type_edid.clone()?;
+        // Skip stations with generic placeholder voice types and no DJ lines
+        if st.dj_info_count == 0 {
+            return None;
+        }
+        let ctx = rpg.build_condition_context(
+            st.base_id,
+            None,
+            vt_edid.to_ascii_lowercase().starts_with("creature"),
+            current_cell_id,
+        );
+        let dlg = esm.dialogue();
+        let mut news_pool: Vec<RadioDjLine> = Vec::new();
+        let mut chatter_pool: Vec<RadioDjLine> = Vec::new();
+
+        for info in &dlg.infos {
+            if info.quest_id != quest_id || info.response_sound_id.is_some() {
+                continue;
+            }
+            if self.recent_dj_infos.contains(&info.form_id) {
+                continue;
+            }
+            let Some(topic) = dlg.topics.get(&info.dial_id) else {
+                continue;
+            };
+            if topic.dialogue_type != 7 {
+                continue;
+            }
+            let Some(text) = info.responses.first() else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('{')
+                || trimmed.starts_with('<')
+                || trimmed.len() < 4
+            {
+                continue;
+            }
+            // Evaluate CTDAs strictly for quest-stage/global/faction conditions (`unknown_default = false`
+            // for conditioned news so uncompleted-quest spoilers never leak!).
+            let has_quest_cond = info.conditions.iter().any(|c| {
+                matches!(c.func_id, 56 | 58 | 59 | 60 | 74 | 84 | 312 | 313 | 474 | 540)
+            });
+            let ok = if info.conditions.is_empty() {
+                true
+            } else {
+                eval_conditions_with_esm(&info.conditions, &ctx, !has_quest_cond, esm)
+            };
+            if !ok {
+                continue;
+            }
+            let rnum = info
+                .response_numbers
+                .first()
+                .copied()
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            let line = RadioDjLine {
+                info_id: info.form_id,
+                response_num: rnum,
+                voice_type_edid: vt_edid.clone(),
+                quest_edid: st.quest_edid.clone(),
+                topic_edid: topic.edid.clone(),
+                text: trimmed.to_string(),
+                is_news: has_quest_cond,
+            };
+            if has_quest_cond {
+                news_pool.push(line);
+            } else {
+                chatter_pool.push(line);
+            }
+        }
+
+        // Prefer quest-reactive news ~60% of the time when eligible news exists!
+        let r = self.next_rand() as usize;
+        let pick_news = !news_pool.is_empty() && (chatter_pool.is_empty() || (r % 5) < 3);
+        let pool = if pick_news { &news_pool } else { &chatter_pool };
+        if pool.is_empty() {
+            return None;
+        }
+        let chosen = pool[(r / 5) % pool.len()].clone();
+        if self.recent_dj_infos.len() >= Self::MAX_RECENT_DJ {
+            self.recent_dj_infos.pop_front();
+        }
+        self.recent_dj_infos.push_back(chosen.info_id);
+        self.songs_since_dj = 0;
+        Some(chosen)
+    }
+
+    pub fn clear_recent_dj(&mut self) {
+        self.recent_dj_infos.clear();
     }
 }
 

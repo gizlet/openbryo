@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process;
 
 use openbryo_pack::packer::{
-    run_pack, LodPackMode, MusicPackMode, PackConfig, PackMode, PackPreset, DEFAULT_PACK_CELLS,
+    run_pack, LodPackMode, MusicPackMode, PackConfig, PackMode, PackPreset, RadioPackMode,
+    VideoPackMode, DEFAULT_PACK_CELLS,
 };
 
 pub fn run_pack_subcommand(args: &[String]) {
@@ -197,6 +198,9 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut include_music = MusicPackMode::None;
     let mut include_lod = LodPackMode::Standard;
     let mut intro_video: Option<PathBuf> = None;
+    let mut include_videos: Option<VideoPackMode> = None;
+    let mut voice_budget_mb: Option<u32> = None;
+    let mut radio_mode = RadioPackMode::Compact;
     let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
     let mut preset = PackPreset::Goodsprings;
@@ -350,6 +354,34 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 let v = args.get(i).ok_or("--intro-video requires a video file path")?;
                 intro_video = Some(PathBuf::from(v));
             }
+            "--include-videos" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--include-videos requires none|intro|all")?;
+                include_videos = Some(VideoPackMode::parse(v).ok_or_else(|| {
+                    format!("invalid --include-videos '{v}' (expected none, intro, or all)")
+                })?);
+            }
+            "--voice-budget-mb" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--voice-budget-mb requires an integer MiB (0 = unlimited up to 1.5 GiB)")?;
+                voice_budget_mb = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --voice-budget-mb: {v}"))?,
+                );
+            }
+            "--radio-mode" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--radio-mode requires compact|all")?;
+                radio_mode = RadioPackMode::parse(v).ok_or_else(|| {
+                    format!("invalid --radio-mode '{v}' (expected compact or all)")
+                })?;
+            }
             "--esm" => {
                 i += 1;
                 let v = args.get(i).ok_or("--esm requires a master .esm file path")?;
@@ -387,6 +419,9 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         include_music,
         include_lod,
         intro_video,
+        include_videos,
+        voice_budget_mb,
+        radio_mode,
         esm_override,
         plugins,
         preset,
@@ -466,6 +501,9 @@ fn print_pack_usage() {
            --include-music <MODE> Bundle Data/Music/: none (default), compact/curated (~5 MiB), or all\n\
            --include-lod <MODE>   Bake exterior world LOD into world_lod.oblod: none, standard (default, ~4-10 MiB), or high\n\
            --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
+           --include-videos <M>   Transcode Data/Video/: none, intro (default if present), or all\n\
+           --voice-budget-mb <N>  Voice pack budget in MiB (0 = unlimited up to 1.5 GiB guard)\n\
+           --radio-mode <MODE>    Radio tracks: compact (default, 3 tracks) or all (_mono.mp3)\n\
            --esm <FILE.esm>       Override master ESM path while reading BSAs/Sound/Music from --input\n\
            --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"
     );

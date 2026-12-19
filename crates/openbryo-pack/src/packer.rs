@@ -33,7 +33,7 @@ use crate::obstm::{
     StaticCollisionTri, StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef,
 };
 use crate::obtex::write_texture_pack;
-use crate::obvid::try_transcode_intro_video;
+use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video};
 use crate::obvox::{make_voice_pack_key, write_lip_pack, write_voice_pack, VoiceFormat};
 use crate::optimize::{
     compute_rebatch_bucket, optimize_local_static_batch, optimize_scene, OptimizeConfig, RebatchKey,
@@ -648,6 +648,49 @@ impl MusicPackMode {
     }
 }
 
+/// Optional `Data/Video/` inclusion mode for `openbryo pack --include-videos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoPackMode {
+    /// Skip transcoding all videos.
+    None,
+    /// Transcode only the intro video (`--intro-video` or `<input>/Video/FNVIntro.bik`).
+    #[default]
+    Intro,
+    /// Scan `<input>/Video/*.bik` (case-insensitive) and transcode each into `.openbryo/videos/<stem>.obvid`.
+    All,
+}
+
+impl VideoPackMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "intro" => Some(Self::Intro),
+            "all" | "full" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Optional radio soundtrack bundling mode for `openbryo pack --radio-mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RadioPackMode {
+    /// Copy 3 curated Mojave radio `_mono.mp3` tracks (~6.8 MiB).
+    #[default]
+    Compact,
+    /// Copy all unique `_mono.mp3` tracks beneath `Data/Sound/songs/`.
+    All,
+}
+
+impl RadioPackMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "curated" => Some(Self::Compact),
+            "all" | "full" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 /// Optional exterior World LOD baking mode for `openbryo pack --include-lod`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LodPackMode {
@@ -703,6 +746,12 @@ pub struct PackConfig {
     pub include_lod: LodPackMode,
     /// Optional explicit intro video path (defaults to `<input>/Video/FNVIntro.bik` when present).
     pub intro_video: Option<PathBuf>,
+    /// Optional video transcoding mode (`None` preserves default: intro when `--intro-video` or `Video/FNVIntro.bik` exists).
+    pub include_videos: Option<VideoPackMode>,
+    /// Optional voice-pack payload budget in MiB (`Some(0)` = unlimited up to 1.5 GiB guard; `None` = 26 MiB Goodsprings / 34 MiB default).
+    pub voice_budget_mb: Option<u32>,
+    /// Radio track bundling mode (`compact` = 3 tracks, `all` = all unique `_mono.mp3` tracks).
+    pub radio_mode: RadioPackMode,
     /// Optional master `.esm` path overriding `<input>/FalloutNV.esm` while still loading all BSAs,
     /// Music, Sound, and Textures from `<input>` (e.g. a localized UTF-8 Simplified Chinese ESM).
     pub esm_override: Option<PathBuf>,
@@ -740,6 +789,9 @@ impl PackConfig {
             include_music: MusicPackMode::None,
             include_lod: LodPackMode::Standard,
             intro_video: None,
+            include_videos: None,
+            voice_budget_mb: None,
+            radio_mode: RadioPackMode::Compact,
             esm_override: None,
             plugins: Vec::new(),
             preset: PackPreset::Goodsprings,
@@ -1295,23 +1347,31 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
     let mut packed_meshes: Vec<PackedMesh> = Vec::new();
     let mut seen_mesh_paths: HashSet<String> = HashSet::new();
+    let max_sfx_variants = if cfg.radio_mode == RadioPackMode::All
+        || cfg.all_worlds
+        || cfg.preset == PackPreset::AllWorlds
+    {
+        3
+    } else {
+        1
+    };
     for wid in &needed_weapon_ids {
         let Some(weap) = esm.weapons.get(wid) else {
             continue;
         };
         if let Some(sid) = weap.fire_sound_id {
             if let Some(soun) = esm.sounds.get(&sid) {
-                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+                add_sound_path(&vfs, &soun.filename, max_sfx_variants, &mut needed_sfx);
             }
         }
         if let Some(sid) = weap.dry_fire_sound_id {
             if let Some(soun) = esm.sounds.get(&sid) {
-                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+                add_sound_path(&vfs, &soun.filename, max_sfx_variants, &mut needed_sfx);
             }
         }
         if let Some(sid) = weap.equip_sound_id {
             if let Some(soun) = esm.sounds.get(&sid) {
-                add_sound_path(&vfs, &soun.filename, &mut needed_sfx);
+                add_sound_path(&vfs, &soun.filename, max_sfx_variants, &mut needed_sfx);
             }
         }
         let Some(model_path) = weap.model.as_deref() else {
@@ -1538,10 +1598,19 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
     // 3c. Selectively pack matched NPC/companion voice-acting clips into `voices.obvox`.
-    let voice_budget = if cfg.preset == PackPreset::Goodsprings {
-        26 * 1024 * 1024
-    } else {
-        34 * 1024 * 1024
+    const MAX_VOICE_ARCHIVE_BYTES: usize = 1536 * 1024 * 1024;
+    let voice_budget = match cfg.voice_budget_mb {
+        Some(0) => MAX_VOICE_ARCHIVE_BYTES,
+        Some(mb) => (mb as usize)
+            .saturating_mul(1024 * 1024)
+            .min(MAX_VOICE_ARCHIVE_BYTES),
+        None => {
+            if cfg.preset == PackPreset::Goodsprings {
+                26 * 1024 * 1024
+            } else {
+                34 * 1024 * 1024
+            }
+        }
     };
     let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
         &vfs,
@@ -1717,7 +1786,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     copy_ambient_music(&cfg.input, &cfg.output)?;
     let frontend_music_count = copy_frontend_music(&cfg.input, &cfg.output)?;
     let music_count = copy_music_tracks(&cfg.input, &cfg.output, cfg.include_music)?;
-    let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output)?;
+    let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output, cfg.radio_mode)?;
 
     let mut sfx_extracted = 0usize;
     match cfg.mode {
@@ -1771,7 +1840,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 "sound\\fx\\obj\\obj_computerterminal_forward.wav",
                 "sound\\fx\\wpn\\riflevarmint\\fire_2d\\wpn_varmintriflefire2d_01.wav",
             ] {
-                add_sound_path(&vfs, sfx_spec, &mut needed_sfx);
+                add_sound_path(&vfs, sfx_spec, max_sfx_variants, &mut needed_sfx);
             }
             let mut sfx_list: Vec<String> = needed_sfx.into_iter().collect();
             sfx_list.sort_unstable();
@@ -1818,43 +1887,114 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         }
     }
 
-    // 5b. Optional intro video transcode (`Data/Video/FNVIntro.bik` or `--intro-video`) -> `.openbryo/intro.obvid`.
+    // 5b. Optional video transcoding (`--include-videos none|intro|all` & `--intro-video`).
     let intro_src = cfg
         .intro_video
         .clone()
         .filter(|p| p.is_file())
         .or_else(|| find_case_insensitive_file(&cfg.input, "Video/FNVIntro.bik"));
-    let intro_video_bytes = if let Some(src) = intro_src {
-        let out_obvid = pack_dir.join("intro.obvid");
-        match try_transcode_intro_video(
-            &src,
-            &out_obvid,
-            Some("Music/Special/mus_endgameslideshow.mp3"),
-        ) {
-            Ok(Some(bytes)) => {
+    let video_mode = cfg.include_videos.unwrap_or_else(|| {
+        if intro_src.is_some() {
+            VideoPackMode::Intro
+        } else {
+            VideoPackMode::None
+        }
+    });
+    let mut intro_video_bytes = 0u64;
+    match video_mode {
+        VideoPackMode::None => {
+            println!("Videos:             skipped (--include-videos none or none found)");
+        }
+        VideoPackMode::Intro | VideoPackMode::All => {
+            if !is_ffmpeg_available() {
                 println!(
-                    "Intro video:        transcoded {} -> intro.obvid ({:.2} MiB)",
-                    src.display(),
-                    bytes as f64 / (1024.0 * 1024.0)
+                    "Videos:             skipped (host ffmpeg unavailable on PATH; using animated 5-slide prologue)"
                 );
-                bytes
-            }
-            Ok(None) => {
-                println!(
-                    "Intro video:        skipped {} (host ffmpeg unavailable; using animated 5-slide prologue)",
-                    src.display()
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!("warning: intro video transcode failed ({e}); falling back to 5-slide prologue");
-                0
+            } else {
+                if let Some(src) = intro_src.as_ref() {
+                    let out_obvid = pack_dir.join("intro.obvid");
+                    match try_transcode_intro_video(
+                        src,
+                        &out_obvid,
+                        Some("Music/Special/mus_endgameslideshow.mp3"),
+                    ) {
+                        Ok(Some(bytes)) => {
+                            println!(
+                                "Intro video:        transcoded {} -> intro.obvid ({:.2} MiB)",
+                                src.display(),
+                                bytes as f64 / (1024.0 * 1024.0)
+                            );
+                            intro_video_bytes = bytes;
+                        }
+                        Ok(None) => {
+                            println!(
+                                "Intro video:        skipped {} (no frames produced)",
+                                src.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("warning: intro video transcode failed ({e}); falling back to 5-slide prologue");
+                        }
+                    }
+                } else if video_mode == VideoPackMode::Intro {
+                    println!("Intro video:        none found in Data/Video/ (using animated 5-slide prologue)");
+                }
+
+                if video_mode == VideoPackMode::All {
+                    if let Some(vid_dir) = find_case_insensitive_dir(&cfg.input, "Video") {
+                        let videos_out = pack_dir.join("videos");
+                        let _ = fs::create_dir_all(&videos_out);
+                        let mut biks: Vec<PathBuf> = fs::read_dir(&vid_dir)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("bik"))
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        biks.sort();
+                        let mut count = 0usize;
+                        let mut total_vid_bytes = 0u64;
+                        for bik in biks {
+                            let Some(stem) = bik.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let stem_low = stem.to_ascii_lowercase();
+                            let dest = videos_out.join(format!("{stem_low}.obvid"));
+                            if intro_src.as_deref() == Some(bik.as_path()) && intro_video_bytes > 0 {
+                                // Already transcoded into intro.obvid; hardlink/copy into videos/ too.
+                                if hardlink_or_copy(&pack_dir.join("intro.obvid"), &dest).is_ok() {
+                                    count += 1;
+                                    continue;
+                                }
+                            }
+                            match try_transcode_intro_video(&bik, &dest, None) {
+                                Ok(Some(bytes)) => {
+                                    total_vid_bytes += bytes;
+                                    count += 1;
+                                }
+                                Ok(None) => {
+                                    eprintln!("warning: skipped video {}", bik.display());
+                                }
+                                Err(e) => {
+                                    eprintln!("warning: video transcode failed for {}: {e}", bik.display());
+                                }
+                            }
+                        }
+                        println!(
+                            "Cutscene videos:    transcoded {count} .bik file(s) -> .openbryo/videos/ ({:.2} MiB extra)",
+                            total_vid_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
             }
         }
-    } else {
-        println!("Intro video:        none found in Data/Video/ (using animated 5-slide prologue)");
-        0
-    };
+    }
 
     // 6. Write final `pack.json` manifest (including accurate packed output size).
     let mut manifest = PackManifest {
@@ -2451,14 +2591,21 @@ fn bake_viewmodel_mesh(
     })
 }
 
-fn add_sound_path(vfs: &Vfs, spec: &str, out: &mut HashSet<String>) {
+fn add_sound_path(vfs: &Vfs, spec: &str, max_variants: usize, out: &mut HashSet<String>) {
     let norm = normalize_vfs_path(spec);
     if norm.ends_with(".wav") && vfs.exists(&norm) {
         out.insert(norm);
         return;
     }
-    if let Some(found) = vfs.find_first_with_prefix(&norm, ".wav") {
-        out.insert(found);
+    let cap = max_variants.max(1);
+    if cap == 1 {
+        if let Some(found) = vfs.find_first_with_prefix(&norm, ".wav") {
+            out.insert(found);
+        }
+    } else {
+        for found in vfs.find_all_with_prefix(&norm, ".wav").into_iter().take(cap) {
+            out.insert(found);
+        }
     }
 }
 
@@ -2555,8 +2702,43 @@ fn copy_music_tracks(input_dir: &Path, output_dir: &Path, mode: MusicPackMode) -
     }
 }
 
-/// Copy 3 iconic Mojave Music Radio `_mono.mp3` tracks (~6.8 MiB total) for Pip-Boy Radio playback.
-fn copy_mojave_radio_tracks(input_dir: &Path, output_dir: &Path) -> Result<usize> {
+/// Copy Mojave radio `_mono.mp3` tracks (`compact` = 3 tracks ~6.8 MiB; `all` = all unique `_mono.mp3` across `Sound/songs/`).
+fn copy_mojave_radio_tracks(input_dir: &Path, output_dir: &Path, mode: RadioPackMode) -> Result<usize> {
+    if mode == RadioPackMode::All {
+        let mut copied = 0usize;
+        if let Some(songs_root) = find_case_insensitive_dir(input_dir, "Sound/songs") {
+            let mut seen_names: HashSet<String> = HashSet::new();
+            let mut stack = vec![(songs_root, PathBuf::from("Sound/songs"))];
+            while let Some((dir, rel_dir)) = stack.pop() {
+                let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .collect();
+                entries.sort();
+                for p in entries {
+                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if p.is_dir() {
+                        stack.push((p.clone(), rel_dir.join(fname)));
+                        continue;
+                    }
+                    let low = fname.to_ascii_lowercase();
+                    if !(low.ends_with("_mono.mp3") || low.ends_with("_mono.ogg")) {
+                        continue;
+                    }
+                    if seen_names.insert(low) {
+                        let dest = output_dir.join(&rel_dir).join(fname);
+                        hardlink_or_copy(&p, &dest)?;
+                        copied += 1;
+                    }
+                }
+            }
+        }
+        return Ok(copied);
+    }
     let preferred = [
         "Sound/songs/radionv/MUS_Big_Iron_mono.mp3",
         "Sound/songs/radionv/MUS_Jingle_Jangle_Jingle_mono.mp3",
@@ -2679,6 +2861,21 @@ fn pack_scene_voices(
             speaker_vts.push((base_id, vt_low));
         }
     }
+    // Always include narrator & radio DJ voice types so ending slides and radio stations have clips.
+    for extra_vt in [
+        "maleuniquenarrator",
+        "maleuniquemrnewvegas",
+        "creatureuniquetabitha",
+    ] {
+        vt_set.insert(extra_vt.to_string());
+    }
+    for tx in &esm.radio_transmitters {
+        if let Some(vid) = tx.voice_type_id {
+            if let Some(vt) = esm.voice_types.get(&vid) {
+                vt_set.insert(vt.to_ascii_lowercase());
+            }
+        }
+    }
     if vt_set.is_empty() {
         let bytes = write_voice_pack(out_path, Vec::new())? as u64;
         return Ok((0, bytes, 0, 0));
@@ -2762,7 +2959,7 @@ fn pack_scene_voices(
             } else if is_greeting {
                 2
             } else {
-                4
+                5
             };
 
             let resp_count = info.responses.len().max(1);
@@ -2795,15 +2992,23 @@ fn pack_scene_voices(
             || qlow.starts_with("vms16")
             || qlow.starts_with("vfreeformgoodsprings")
             || qlow.starts_with("vgs");
-        if !is_opening && !is_ch1 {
+        let is_ending_or_dj = qlow.starts_with("vending")
+            || qlow.starts_with("vdialogueendgame")
+            || qlow == "radionewvegas"
+            || qlow == "vradionewvegas"
+            || qlow == "radioblackmountain";
+        if !is_opening && !is_ch1 && !is_ending_or_dj {
             continue;
         }
         let resp_count = info.responses.len().max(1);
         for vt_low in &vt_set {
             let prio = if is_opening || vt_low == "maleuniquedocmitchell" {
                 0
-            } else {
+            } else if is_ch1 {
                 1
+            } else {
+                // Tier 3: right after Ch1 (0/1) & GREETING (2), before ambient HELLO barks (4).
+                3
             };
             for r_idx in 0..resp_count {
                 let rnum = info
@@ -2845,7 +3050,7 @@ fn pack_scene_voices(
                 }
                 if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    record_candidate(3, key, vfs_path);
+                    record_candidate(4, key, vfs_path);
                     *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;
                 }
             }

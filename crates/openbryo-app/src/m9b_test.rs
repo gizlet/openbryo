@@ -99,9 +99,9 @@ pub fn run_test_m9b(
     let t0 = Instant::now();
     println!("=== Milestone M9b E2E Verification ===");
 
-    if PACK_SCHEMA_VERSION != 23 {
+    if PACK_SCHEMA_VERSION < 23 {
         return Err(format!(
-            "expected PACK_SCHEMA_VERSION == 23, got {PACK_SCHEMA_VERSION}"
+            "expected PACK_SCHEMA_VERSION >= 23, got {PACK_SCHEMA_VERSION}"
         ));
     }
 
@@ -545,6 +545,7 @@ pub fn run_test_m9b(
         navmeshes: Vec::new(),
         markers: Vec::new(),
         triggers: Vec::new(),
+        sound_emitters: Vec::new(),
         building_footprints: Vec::new(),
         water: None,
         extra_water_planes: Vec::new(),

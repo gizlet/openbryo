@@ -287,10 +287,92 @@ pub struct ObvidReader<R: Read + Seek> {
     rgb565_buf: Vec<u8>,
 }
 
+/// Bounded `Read + Seek` window into an open file, enabling zero-copy streaming of embedded
+/// `.obvid` Ogg Vorbis audio without decoding or copying the entire track into RAM.
+pub struct SubFile {
+    file: BufReader<File>,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl SubFile {
+    pub fn open(path: &Path, start: u64, len: u64) -> std::io::Result<Self> {
+        let f = File::open(path)?;
+        let mut reader = BufReader::new(f);
+        reader.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            file: reader,
+            start,
+            len,
+            pos: 0,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Read for SubFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let n = self.file.read(&mut buf[..max_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for SubFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next: i64 = match pos {
+            SeekFrom::Start(o) => o as i64,
+            SeekFrom::End(o) => (self.len as i64).saturating_add(o),
+            SeekFrom::Current(o) => (self.pos as i64).saturating_add(o),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of SubFile",
+            ));
+        }
+        let clamped = (next as u64).min(self.len);
+        self.file.seek(SeekFrom::Start(self.start + clamped))?;
+        self.pos = clamped;
+        Ok(clamped)
+    }
+}
+
 impl ObvidReader<BufReader<File>> {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let f = File::open(path.as_ref())?;
         Self::from_reader(BufReader::new(f))
+    }
+
+    /// Open a streaming bounded `SubFile` over the embedded audio payload of an `.obvid` file.
+    pub fn open_embedded_audio_stream<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<Option<(ObvidAudioKind, SubFile)>> {
+        let path = path.as_ref();
+        let mut f = BufReader::new(File::open(path)?);
+        let hdr = read_header(&mut f)?;
+        if hdr.audio_len == 0
+            || !matches!(
+                hdr.audio_kind,
+                ObvidAudioKind::EmbeddedOgg | ObvidAudioKind::EmbeddedWav
+            )
+        {
+            return Ok(None);
+        }
+        let sub = SubFile::open(path, hdr.audio_offset, hdr.audio_len as u64)?;
+        Ok(Some((hdr.audio_kind, sub)))
     }
 }
 
@@ -455,54 +537,61 @@ fn read_header<R: Read>(r: &mut R) -> Result<ObvidHeader> {
 }
 
 /// Host-side optional `openbryo pack` transcoder: if `input_video` exists (e.g. `Data/Video/FNVIntro.bik`)
-/// and host `ffmpeg` is available on `PATH`, transcode into a compact `320×240 @ 12 fps` `intro.obvid`.
+/// and host `ffmpeg` is available on `PATH`, transcode into a compact `320×240 @ 12 fps` `.obvid`.
 /// Returns `Ok(None)` gracefully when the source video or `ffmpeg` is absent.
 pub fn try_transcode_intro_video(
     input_video: &Path,
     output_obvid: &Path,
     fallback_audio_rel: Option<&str>,
 ) -> Result<Option<u64>> {
-    if !input_video.is_file() {
-        return Ok(None);
-    }
-    let has_ffmpeg = Command::new("ffmpeg")
+    try_transcode_video_with_config(input_video, output_obvid, 320, 240, 12, fallback_audio_rel)
+}
+
+/// Returns `true` if `ffmpeg` is available on `PATH`.
+pub fn is_ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false);
-    if !has_ffmpeg {
+        .unwrap_or(false)
+}
+
+/// Configurable host-side `.obvid` transcoder (`OBVD0001`, RGB565+zlib frames + optional embedded Ogg Vorbis).
+pub fn try_transcode_video_with_config(
+    input_video: &Path,
+    output_obvid: &Path,
+    width: u16,
+    height: u16,
+    fps: u16,
+    fallback_audio_rel: Option<&str>,
+) -> Result<Option<u64>> {
+    if !input_video.is_file() || !is_ffmpeg_available() {
         return Ok(None);
     }
 
-    const OUT_W: u16 = 320;
-    const OUT_H: u16 = 240;
-    const OUT_FPS: u16 = 12;
+    let out_w = width.clamp(64, 640);
+    let out_h = height.clamp(64, 480);
+    let out_fps = fps.clamp(1, 30);
 
-    // 1. Optional audio extraction into compact Ogg Vorbis (fallback to external music path if missing)
-    let embedded_ogg = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(input_video)
-        .args([
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "22050",
-            "-c:a",
-            "libvorbis",
-            "-q:a",
-            "2",
-            "-f",
-            "ogg",
-            "pipe:1",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success() && o.stdout.len() >= 16 && &o.stdout[0..4] == b"OggS")
-        .map(|o| o.stdout);
+    // 1. Optional audio extraction into compact Ogg Vorbis (try libvorbis first, fall back to
+    //    FFmpeg's built-in native vorbis encoder when libvorbis is absent).
+    let run_ogg_encode = |extra_args: &[&str]| -> Option<Vec<u8>> {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(input_video)
+            .args(["-vn", "-ac", "2", "-ar", "22050"])
+            .args(extra_args)
+            .args(["-f", "ogg", "pipe:1"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && o.stdout.len() >= 16 && &o.stdout[0..4] == b"OggS")
+            .map(|o| o.stdout)
+    };
+    let embedded_ogg = run_ogg_encode(&["-c:a", "libvorbis", "-q:a", "2"])
+        .or_else(|| run_ogg_encode(&["-c:a", "vorbis", "-strict", "-2", "-b:a", "64k"]));
 
     let (audio_kind, audio_path) = if embedded_ogg.is_some() {
         (ObvidAudioKind::EmbeddedOgg, String::new())
@@ -513,14 +602,18 @@ pub fn try_transcode_intro_video(
     };
 
     // 2. Stream scaled RGB24 frames out of host ffmpeg straight into pure-Rust ObvidWriter
+    let vf = format!(
+        "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
+    );
+    let fps_str = out_fps.to_string();
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(input_video)
         .args([
             "-vf",
-            "scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2",
+            &vf,
             "-r",
-            "12",
+            &fps_str,
             "-an",
             "-f",
             "rawvideo",
@@ -539,15 +632,15 @@ pub fn try_transcode_intro_video(
 
     let mut writer = ObvidWriter::create(
         output_obvid,
-        OUT_W,
-        OUT_H,
-        OUT_FPS,
+        out_w,
+        out_h,
+        out_fps,
         1,
         audio_kind,
         audio_path,
     )?;
 
-    let frame_bytes = (OUT_W as usize) * (OUT_H as usize) * 3;
+    let frame_bytes = (out_w as usize) * (out_h as usize) * 3;
     let mut frame_buf = vec![0u8; frame_bytes];
     let mut frames_written = 0usize;
     loop {

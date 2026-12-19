@@ -193,12 +193,140 @@ impl BaseObject {
     }
 }
 
-#[derive(Clone, Debug)]
+/// `SOUN::SNDD` / `SOUN::SNDX` bitflags.
+pub const SOUN_FLAG_RANDOM_FREQ_SHIFT: u16 = 0x0001;
+pub const SOUN_FLAG_PLAY_AT_RANDOM: u16 = 0x0002;
+pub const SOUN_FLAG_ENV_IGNORED: u16 = 0x0004;
+pub const SOUN_FLAG_RANDOM_LOCATION: u16 = 0x0008;
+pub const SOUN_FLAG_LOOPING: u16 = 0x0010;
+pub const SOUN_FLAG_MENU_SOUND: u16 = 0x0020;
+pub const SOUN_FLAG_IS_2D: u16 = 0x0040;
+pub const SOUN_FLAG_IS_360_LFE: u16 = 0x0080;
+pub const SOUN_FLAG_DIALOGUE_SOUND: u16 = 0x0100;
+pub const SOUN_FLAG_ENVELOPE_FAST: u16 = 0x0200;
+pub const SOUN_FLAG_ENVELOPE_SLOW: u16 = 0x0400;
+pub const SOUN_FLAG_RADIUS_2D: u16 = 0x0800;
+pub const SOUN_FLAG_MUTE_WHEN_SUBMERGED: u16 = 0x1000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SoundRecord {
     pub form_id: u32,
     pub edid: String,
     /// Normalized VFS path or directory prefix under `sound\...`.
     pub filename: String,
+    /// Minimum attenuation distance byte (`* 5.0` Gamebryo units).
+    pub min_atten_dist: u8,
+    /// Maximum attenuation distance byte (`* 100.0` Gamebryo units; `0` -> `1000.0`).
+    pub max_atten_dist: u8,
+    /// Frequency adjustment percent offset (`-100..=100`).
+    pub freq_adj: i8,
+    /// `SOUN_FLAG_*` bitmask from `SNDD`/`SNDX` bytes `4..6`.
+    pub flags: u16,
+    /// Static attenuation in hundredths of dB (centibels; positive attenuates).
+    pub static_atten_cb: i16,
+    /// Stop time byte (`b * 24.0 / 256.0` hours).
+    pub stop_time: u8,
+    /// Start time byte (`b * 24.0 / 256.0` hours).
+    pub start_time: u8,
+}
+
+impl SoundRecord {
+    /// True when this sound is scheduled to play at `hour` (`0.0..24.0`).
+    /// When `start_time == stop_time`, plays 24 hours a day.
+    #[inline]
+    pub fn is_active_at_hour(&self, hour: f32) -> bool {
+        if self.start_time == self.stop_time {
+            return true;
+        }
+        let start = (self.start_time as f32) * (24.0 / 256.0);
+        let stop = (self.stop_time as f32) * (24.0 / 256.0);
+        let h = hour.rem_euclid(24.0);
+        if start < stop {
+            h >= start && h < stop
+        } else {
+            h >= start || h < stop
+        }
+    }
+
+    #[inline]
+    pub fn min_dist_units(&self) -> f32 {
+        (self.min_atten_dist as f32) * 5.0
+    }
+
+    #[inline]
+    pub fn max_dist_units(&self) -> f32 {
+        if self.max_atten_dist == 0 {
+            1000.0
+        } else {
+            (self.max_atten_dist as f32) * 100.0
+        }
+    }
+
+    #[inline]
+    pub fn static_gain(&self) -> f32 {
+        10.0f32
+            .powf(-(self.static_atten_cb.max(0) as f32) / 2000.0)
+            .clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn is_looping(&self) -> bool {
+        (self.flags & SOUN_FLAG_LOOPING) != 0
+    }
+
+    #[inline]
+    pub fn is_2d(&self) -> bool {
+        (self.flags & SOUN_FLAG_IS_2D) != 0
+    }
+
+    #[inline]
+    pub fn is_random_freq(&self) -> bool {
+        (self.flags & SOUN_FLAG_RANDOM_FREQ_SHIFT) != 0
+    }
+
+    #[inline]
+    pub fn mute_when_submerged(&self) -> bool {
+        (self.flags & SOUN_FLAG_MUTE_WHEN_SUBMERGED) != 0
+    }
+
+    #[inline]
+    pub fn base_pitch_rate(&self) -> f32 {
+        (1.0 + (self.freq_adj.clamp(-100, 100) as f32) / 100.0).clamp(0.25, 4.0)
+    }
+}
+
+/// Bethesda `TACT` Talking Activator record (e.g. radio stations, PA speakers, intercoms).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TactRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub model: Option<String>,
+    /// `VNAM`: Voice Type (`VTYP`) FormID.
+    pub voice_type_id: Option<u32>,
+    /// `SNAM`: Looping sound (`SOUN`) FormID.
+    pub loop_sound_id: Option<u32>,
+    /// `INAM`: Radio template (`SOUN`) FormID.
+    pub radio_template_id: Option<u32>,
+    /// `SCRI`: Attached object script (`SCPT`) FormID.
+    pub script_id: Option<u32>,
+}
+
+/// Placed persistent radio broadcast transmitter collected from `REFR::XRDO`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RadioTransmitter {
+    pub refr_id: u32,
+    pub base_id: u32,
+    pub world_or_cell_id: u32,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    /// `XRDO` broadcast type: `0 = Radius`, `1 = Everywhere`, `2 = Worldspace+LinkedInteriors`,
+    /// `3 = LinkedInteriors`, `4 = CurrentCellOnly`.
+    pub broadcast_type: u8,
+    pub static_pct: f32,
+    pub name: String,
+    pub voice_type_id: Option<u32>,
+    pub initially_disabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2758,6 +2886,8 @@ pub struct DialogueInfo {
     pub responses: Vec<String>,
     /// 1-based response indices from `TRDT[12]` aligned 1:1 with `responses` (maps to `..._<n>.ogg`).
     pub response_numbers: Vec<u8>,
+    /// Optional `SOUN` FormID from `TRDT[16..20]` (used by radio song `INFO` entries, e.g. `MUSNV*`).
+    pub response_sound_id: Option<u32>,
     pub conditions: Vec<Condition>,
     /// `TCLT` linked player choice topics.
     pub linked_topics: Vec<u32>,
@@ -3572,6 +3702,10 @@ pub struct PlacedRef {
     pub initially_disabled: bool,
     /// `XPRM` Primitive trigger volume bounds (`1=Box, 2=Sphere, 3=PortalBox`).
     pub primitive: Option<PrimitiveBounds>,
+    /// `XRAD` radiation/radio radius float on `REFR` records.
+    pub radio_radius: Option<f32>,
+    /// `XRDO` radio broadcast data `(range_radius, broadcast_type)` on `TACT` transmitter refs.
+    pub radio_range: Option<(f32, u8)>,
 }
 
 impl PlacedRef {
@@ -3754,6 +3888,9 @@ pub struct EsmIndex {
     /// Milestone M9b (Pack v23): `RGDL` Ragdoll & `IDLM` Idle Marker tables.
     pub ragdolls: HashMap<u32, RgdlRecord>,
     pub idle_markers: HashMap<u32, IdleMarkerRecord>,
+    /// Milestone M8a (Pack v24): `TACT` Talking Activators & persistent `XRDO` radio transmitters.
+    pub talking_activators: HashMap<u32, TactRecord>,
+    pub radio_transmitters: Vec<RadioTransmitter>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -3916,6 +4053,7 @@ impl EsmIndex {
         let mut impact_data_sets = HashMap::new();
         let mut ragdolls = HashMap::new();
         let mut idle_markers = HashMap::new();
+        let mut talking_activators = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -3947,6 +4085,7 @@ impl EsmIndex {
                         b"TERM" => parse_terminals_buf(&data, &mut terminals)?,
                         b"PWAT" => parse_pwats_buf(&data, None, &mut placeable_waters)?,
                         b"IDLM" => parse_idlms_buf(&data, None, &mut idle_markers)?,
+                        b"TACT" => parse_tacts_buf(&data, None, &mut talking_activators)?,
                         _ => {}
                     }
                 } else if &label == b"FACT" {
@@ -4222,6 +4361,53 @@ impl EsmIndex {
                 gmst_by_name.insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
             }
         }
+        let mut radio_transmitters = Vec::with_capacity(enable_idx.raw_radios.len());
+        for (refr_id, base_id, owner, pos, radius, broadcast_type, static_pct, initially_disabled) in
+            enable_idx.raw_radios
+        {
+            let world_or_cell_id = match owner {
+                DoorOwner::Interior { cell_idx } => {
+                    interior_cells.get(cell_idx).map(|c| c.form_id).unwrap_or(0)
+                }
+                DoorOwner::World { world_idx } => {
+                    worlds.get(world_idx).map(|w| w.form_id).unwrap_or(0)
+                }
+            };
+            let tact = talking_activators.get(&base_id);
+            let name = tact
+                .map(|t| {
+                    if !t.name.is_empty() {
+                        t.name.clone()
+                    } else {
+                        t.edid.clone()
+                    }
+                })
+                .or_else(|| {
+                    base_objects.get(&base_id).map(|b| {
+                        if !b.full_name.is_empty() {
+                            b.full_name.clone()
+                        } else {
+                            b.edid.clone()
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            let voice_type_id = tact.and_then(|t| t.voice_type_id);
+            radio_transmitters.push(RadioTransmitter {
+                refr_id,
+                base_id,
+                world_or_cell_id,
+                pos,
+                radius,
+                broadcast_type,
+                static_pct,
+                name,
+                voice_type_id,
+                initially_disabled,
+            });
+        }
+        radio_transmitters.sort_by_key(|r| r.refr_id);
+
         let master_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -4309,6 +4495,8 @@ impl EsmIndex {
             impact_data_sets,
             ragdolls,
             idle_markers,
+            talking_activators,
+            radio_transmitters,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4360,6 +4548,7 @@ impl EsmIndex {
         if let Some(db) = dialogue {
             let _ = dialogue_cache.set(db);
         }
+
         let master_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -4447,6 +4636,8 @@ impl EsmIndex {
             impact_data_sets: HashMap::new(),
             ragdolls: HashMap::new(),
             idle_markers: HashMap::new(),
+            talking_activators: HashMap::new(),
+            radio_transmitters: Vec::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4888,6 +5079,16 @@ impl EsmIndex {
 
     pub fn with_idle_markers(mut self, idle_markers: HashMap<u32, IdleMarkerRecord>) -> Self {
         self.idle_markers = idle_markers;
+        self
+    }
+
+    pub fn with_talking_activators(mut self, talking_activators: HashMap<u32, TactRecord>) -> Self {
+        self.talking_activators = talking_activators;
+        self
+    }
+
+    pub fn with_radio_transmitters(mut self, radio_transmitters: Vec<RadioTransmitter>) -> Self {
+        self.radio_transmitters = radio_transmitters;
         self
     }
 
@@ -6592,6 +6793,8 @@ fn apply_base_objects_plugin(
             esm.containers.remove(&form_id);
             esm.terminals.remove(&form_id);
             esm.placeable_waters.remove(&form_id);
+            esm.talking_activators.remove(&form_id);
+            esm.idle_markers.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
@@ -6713,6 +6916,10 @@ fn apply_base_objects_plugin(
             b"IDLM" => {
                 let rec = parse_idlm_single(form_id, &body, Some(remapper));
                 esm.idle_markers.insert(form_id, rec);
+            }
+            b"TACT" => {
+                let rec = parse_tact_single(form_id, &body, Some(remapper));
+                esm.talking_activators.insert(form_id, rec);
             }
             _ => {}
         }
@@ -8457,6 +8664,7 @@ fn apply_topic_info_children_plugin(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
         let mut follow_up_infos = Vec::new();
@@ -8512,6 +8720,12 @@ fn apply_topic_info_children_plugin(
                     let rn = sub_data[12];
                     if rn > 0 {
                         pending_resp_num = Some(rn);
+                    }
+                    if response_sound_id.is_none() && sub_data.len() >= 20 {
+                        let sid = u32_le(&sub_data[16..20]);
+                        if sid != 0 {
+                            response_sound_id = Some(remapper.remap(sid));
+                        }
                     }
                 }
                 b"NAM1" => {
@@ -8620,6 +8834,9 @@ fn apply_topic_info_children_plugin(
                 ex.responses = responses;
                 ex.response_numbers = response_numbers;
             }
+            if let Some(sid) = response_sound_id {
+                ex.response_sound_id = Some(sid);
+            }
             if !conditions.is_empty() {
                 ex.conditions = conditions;
             }
@@ -8661,6 +8878,7 @@ fn apply_topic_info_children_plugin(
                 prompt_override,
                 responses,
                 response_numbers,
+                response_sound_id,
                 conditions,
                 linked_topics,
                 follow_up_infos,
@@ -9298,10 +9516,21 @@ fn apply_sounds_plugin(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut filename = String::new();
+        let mut parsed_data: Option<(u8, u8, i8, u16, i16, u8, u8)> = None;
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
-                b"FNAM" => filename = ensure_sound_prefix(&read_cstr(sub_data)),
+                b"FNAM" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        filename = ensure_sound_prefix(&s);
+                    }
+                }
+                b"SNDD" | b"SNDX" => {
+                    if let Some(d) = parse_sound_data_12(sub_data) {
+                        parsed_data = Some(d);
+                    }
+                }
                 _ => {}
             }
         }
@@ -9312,13 +9541,30 @@ fn apply_sounds_plugin(
             if !filename.is_empty() {
                 existing.filename = filename;
             }
+            if let Some((mn, mx, fa, fl, sa, stp, strt)) = parsed_data {
+                existing.min_atten_dist = mn;
+                existing.max_atten_dist = mx;
+                existing.freq_adj = fa;
+                existing.flags = fl;
+                existing.static_atten_cb = sa;
+                existing.stop_time = stp;
+                existing.start_time = strt;
+            }
         } else if !filename.is_empty() {
+            let (mn, mx, fa, fl, sa, stp, strt) = parsed_data.unwrap_or_default();
             out.insert(
                 form_id,
                 SoundRecord {
                     form_id,
                     edid,
                     filename,
+                    min_atten_dist: mn,
+                    max_atten_dist: mx,
+                    freq_adj: fa,
+                    flags: fl,
+                    static_atten_cb: sa,
+                    stop_time: stp,
+                    start_time: strt,
                 },
             );
         }
@@ -9678,6 +9924,9 @@ impl BufferedCursor {
 struct RefEnableIndex {
     enable_parents: HashMap<u32, (u32, bool)>,
     initially_disabled: HashSet<u32>,
+    /// Collected persistent `REFR::XRDO` records:
+    /// `(refr_id, base_id, owner, pos, radius, broadcast_type, static_pct, initially_disabled)`.
+    raw_radios: Vec<(u32, u32, DoorOwner, [f32; 3], f32, u8, f32, bool)>,
     scratch: Vec<u8>,
 }
 
@@ -10069,6 +10318,7 @@ fn index_refr_headers_buf(
                 let mut marker_name = String::new();
                 let mut marker_flags: u8 = 0;
                 let mut marker_type: u16 = 0;
+                let mut xrdo: Option<(f32, u8, f32)> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
                         b"EDID" => edid = read_cstr(sub_data),
@@ -10090,6 +10340,14 @@ fn index_refr_headers_buf(
                         }
                         b"TNAM" if !is_actor && sub_data.len() >= 2 => {
                             marker_type = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+                        }
+                        b"XRDO" if !is_actor && sub_data.len() >= 12 => {
+                            let radius = f32_le(&sub_data[0..4]);
+                            let btype = u32_le(&sub_data[4..8]).min(255) as u8;
+                            let static_pct = f32_le(&sub_data[8..12]);
+                            if radius.is_finite() && static_pct.is_finite() {
+                                xrdo = Some((radius.max(0.0), btype, static_pct.max(0.0)));
+                            }
                         }
                         b"DATA" if sub_data.len() >= 12 => {
                             let p = [
@@ -10175,6 +10433,21 @@ fn index_refr_headers_buf(
                             flags: marker_flags,
                             marker_type,
                         });
+                    }
+                }
+                if !is_actor && base_id != 0 {
+                    if let Some((radius, btype, static_pct)) = xrdo {
+                        let sp = ref_pos.unwrap_or([0.0, 0.0, 0.0]);
+                        enable_idx.raw_radios.push((
+                            form_id,
+                            base_id,
+                            owner,
+                            sp,
+                            radius,
+                            btype,
+                            static_pct,
+                            (flags & REC_FLAG_INITIALLY_DISABLED) != 0,
+                        ));
                     }
                 }
                 if is_actor && base_id != 0 {
@@ -10610,6 +10883,33 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
     Ok(())
 }
 
+/// Parse the shared 12-byte header of `SOUN::SNDD` (36 bytes) and `SOUN::SNDX` (12 bytes).
+/// Layout verified against `FalloutNV.esm` (`SNDD` = 3,054, `SNDX` = 136):
+/// `[0]=min_atten_dist, [1]=max_atten_dist, [2]=freq_adj(i8), [3]=pad, [4..6]=flags(u16),
+///  [6..8]=pad, [8..10]=static_atten_cb(i16), [10]=stop_time, [11]=start_time`.
+#[inline]
+fn parse_sound_data_12(data: &[u8]) -> Option<(u8, u8, i8, u16, i16, u8, u8)> {
+    if data.len() < 12 {
+        return None;
+    }
+    let min_atten_dist = data[0];
+    let max_atten_dist = data[1];
+    let freq_adj = data[2] as i8;
+    let flags = u16::from_le_bytes([data[4], data[5]]);
+    let static_atten_cb = i16::from_le_bytes([data[8], data[9]]);
+    let stop_time = data[10];
+    let start_time = data[11];
+    Some((
+        min_atten_dist,
+        max_atten_dist,
+        freq_adj,
+        flags,
+        static_atten_cb,
+        stop_time,
+        start_time,
+    ))
+}
+
 fn parse_sounds_buf(buf: &[u8], out: &mut HashMap<u32, SoundRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"SOUN" || (flags & REC_FLAG_DELETED) != 0 {
@@ -10618,6 +10918,7 @@ fn parse_sounds_buf(buf: &[u8], out: &mut HashMap<u32, SoundRecord>) -> Result<(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut filename = String::new();
+        let mut parsed_data: (u8, u8, i8, u16, i16, u8, u8) = (0, 0, 0, 0, 0, 0, 0);
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
@@ -10627,16 +10928,29 @@ fn parse_sounds_buf(buf: &[u8], out: &mut HashMap<u32, SoundRecord>) -> Result<(
                         filename = ensure_sound_prefix(&s);
                     }
                 }
+                b"SNDD" | b"SNDX" => {
+                    if let Some(d) = parse_sound_data_12(sub_data) {
+                        parsed_data = d;
+                    }
+                }
                 _ => {}
             }
         }
         if !filename.is_empty() {
+            let (mn, mx, fa, fl, sa, stp, strt) = parsed_data;
             out.insert(
                 form_id,
                 SoundRecord {
                     form_id,
                     edid,
                     filename,
+                    min_atten_dist: mn,
+                    max_atten_dist: mx,
+                    freq_adj: fa,
+                    flags: fl,
+                    static_atten_cb: sa,
+                    stop_time: stp,
+                    start_time: strt,
                 },
             );
         }
@@ -13362,6 +13676,7 @@ fn parse_topic_info_children(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
         let mut follow_up_infos = Vec::new();
@@ -13420,6 +13735,12 @@ fn parse_topic_info_children(
                     let rn = sub_data[12];
                     if rn > 0 {
                         pending_resp_num = Some(rn);
+                    }
+                    if response_sound_id.is_none() && sub_data.len() >= 20 {
+                        let sid = u32_le(&sub_data[16..20]);
+                        if sid != 0 {
+                            response_sound_id = Some(sid);
+                        }
                     }
                 }
                 b"NAM1" => {
@@ -13533,6 +13854,7 @@ fn parse_topic_info_children(
             prompt_override,
             responses,
             response_numbers,
+            response_sound_id,
             conditions,
             linked_topics,
             follow_up_infos,
@@ -14789,6 +15111,8 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
     let mut enable_parent_id = None;
     let mut enable_parent_flags = 0u8;
     let mut primitive = None;
+    let mut radio_radius = None;
+    let mut radio_range = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -14849,6 +15173,19 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
                 let s = f32_le(&data[0..4]);
                 if s.is_finite() && s >= 0.0 {
                     patrol_idle_secs = Some(s);
+                }
+            }
+            b"XRAD" if data.len() >= 4 => {
+                let r = f32_le(&data[0..4]);
+                if r.is_finite() {
+                    radio_radius = Some(r);
+                }
+            }
+            b"XRDO" if data.len() >= 8 => {
+                let r = f32_le(&data[0..4]);
+                let btype = u32_le(&data[4..8]).min(255) as u8;
+                if r.is_finite() {
+                    radio_range = Some((r.max(0.0), btype));
                 }
             }
             b"XPPA" => {
@@ -14934,6 +15271,8 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
         enable_parent_flags,
         initially_disabled,
         primitive,
+        radio_radius,
+        radio_range,
     })
 }
 
@@ -16635,6 +16974,79 @@ fn parse_idlm_single(
         idle_timer,
         idle_ids,
     }
+}
+
+fn parse_tact_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> TactRecord {
+    let mut edid = String::new();
+    let mut name = String::new();
+    let mut model = None;
+    let mut voice_type_id = None;
+    let mut loop_sound_id = None;
+    let mut radio_template_id = None;
+    let mut script_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if name.is_empty() => name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let m = read_cstr(sub_data);
+                if !m.is_empty() {
+                    model = Some(ensure_meshes_prefix(&m));
+                }
+            }
+            b"VNAM" if sub_data.len() >= 4 => {
+                let id = u32_le(&sub_data[0..4]);
+                if id != 0 {
+                    voice_type_id = Some(remap_opt_id(id, remapper));
+                }
+            }
+            b"SNAM" if sub_data.len() >= 4 => {
+                let id = u32_le(&sub_data[0..4]);
+                if id != 0 {
+                    loop_sound_id = Some(remap_opt_id(id, remapper));
+                }
+            }
+            b"INAM" if sub_data.len() >= 4 => {
+                let id = u32_le(&sub_data[0..4]);
+                if id != 0 {
+                    radio_template_id = Some(remap_opt_id(id, remapper));
+                }
+            }
+            b"SCRI" if sub_data.len() >= 4 => {
+                let id = u32_le(&sub_data[0..4]);
+                if id != 0 {
+                    script_id = Some(remap_opt_id(id, remapper));
+                }
+            }
+            _ => {}
+        }
+    }
+    TactRecord {
+        form_id,
+        edid,
+        name,
+        model,
+        voice_type_id,
+        loop_sound_id,
+        radio_template_id,
+        script_id,
+    }
+}
+
+fn parse_tacts_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, TactRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"TACT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_tact_single(form_id, &body, remapper));
+        Ok(())
+    })
 }
 
 fn parse_idlms_buf(
