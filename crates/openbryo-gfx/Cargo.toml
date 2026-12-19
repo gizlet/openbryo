@@ -11,3 +11,5 @@ game-kit-host.workspace = true
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
 openbryo-pack.workspace = true
+lewton = "0.10.2"
+nanomp3 = { version = "0.2.0", default-features = false, features = ["std"] }

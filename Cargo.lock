@@ -269,6 +269,8 @@ version = "0.1.0"
 dependencies = [
  "game-kit-gfx",
  "game-kit-host",
+ "lewton",
+ "nanomp3",
  "openbryo-formats",
  "openbryo-pack",
  "openbryo-world",

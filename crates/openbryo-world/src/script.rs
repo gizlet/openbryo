@@ -525,6 +525,19 @@ pub enum CharGenHookRequest {
 pub struct PlayBinkRequest {
     pub filename: String,
     pub interruptible: bool,
+    pub mute_audio: bool,
+    pub pause_audio: bool,
+    pub letterbox: bool,
+}
+
+/// Sound playback request emitted by `PlaySound` (`0x1026`), `PlaySound3D` (`0x10B2`), or portal transitions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundPlayRequest {
+    pub sound_id: u32,
+    pub filename: String,
+    pub emitter_ref_id: Option<u32>,
+    pub pos: Option<[f32; 3]>,
+    pub is_3d: bool,
 }
 
 /// Continuous gaze command emitted by `Look` (`0x105C`) / `StopLook` (`0x105D`).
@@ -816,7 +829,7 @@ pub struct ScriptExecReport {
     pub warning_messages: Vec<String>,
     pub queued_messages: Vec<u32>,
     pub consumed_button_press: bool,
-    pub sounds: Vec<String>,
+    pub sounds: Vec<SoundPlayRequest>,
     pub unlocked_refs: Vec<u32>,
     pub locked_refs: Vec<(u32, u8)>,
     pub enabled_refs: Vec<u32>,
@@ -2413,9 +2426,15 @@ fn exec_builtin_call(
         FN_PLAY_BINK => {
             if let Some(fname) = args.first().map(|a| a.as_text()).filter(|s| !s.is_empty()) {
                 let interruptible = args.get(1).map(|a| a.as_i32() != 0).unwrap_or(true);
+                let mute_audio = args.get(2).map(|a| a.as_i32() != 0).unwrap_or(false);
+                let pause_audio = args.get(3).map(|a| a.as_i32() != 0).unwrap_or(true);
+                let letterbox = args.get(4).map(|a| a.as_i32() != 0).unwrap_or(true);
                 report.play_binks.push(PlayBinkRequest {
                     filename: fname.to_string(),
                     interruptible,
+                    mute_audio,
+                    pause_audio,
+                    letterbox,
                 });
             }
             0.0
@@ -4444,7 +4463,21 @@ fn exec_builtin_call(
         FN_PLAY_SOUND | FN_PLAY_SOUND_3D => {
             if let Some(sid) = args.first().map(|a| a.as_u32()) {
                 if let Some(soun) = esm.sounds.get(&sid) {
-                    report.sounds.push(soun.filename.clone());
+                    let is_3d = func_op == FN_PLAY_SOUND_3D;
+                    let emitter_ref_id = if is_3d && effective_target != 0 {
+                        Some(effective_target)
+                    } else if is_3d {
+                        (ctx.owner_id != 0).then_some(ctx.owner_id)
+                    } else {
+                        None
+                    };
+                    report.sounds.push(SoundPlayRequest {
+                        sound_id: sid,
+                        filename: soun.filename.clone(),
+                        emitter_ref_id,
+                        pos: None,
+                        is_3d,
+                    });
                 }
             }
             0.0

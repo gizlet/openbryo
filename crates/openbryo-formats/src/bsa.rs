@@ -401,11 +401,18 @@ impl Vfs {
         out
     }
 
-    /// Resolve a Fallout: New Vegas voice `.ogg` entry for `(voice_type_edid, info_form_id, resp_num)`.
-    /// Tries the exact predicted path in O(1) first, then falls back to suffix match inside the
-    /// voice type's folder (`sound\voice\falloutnv.esm\<vt_lower>\..._<info_hex8>_<resp>.ogg`).
-    pub fn find_voice_ogg(
+    /// Collect all VFS paths matching a normalized prefix and file extension (deduplicated & sorted).
+    pub fn find_all_with_prefix(&self, prefix: &str, ext: &str) -> Vec<String> {
+        self.list_with_prefix(prefix, ext)
+    }
+
+    /// Resolve a Fallout: New Vegas voice `.ogg` (or `.mp3`/`.wav` fallback) entry across all loaded
+    /// plugins for `(voice_type_edid, info_form_id, resp_num)`.
+    /// Tries the exact predicted path in O(1) first, then falls back to suffix match inside each
+    /// plugin's voice folder (`sound\voice\<plugin>\<vt_lower>\..._<info_hex8>_<resp>.<ext>`).
+    pub fn find_voice_ogg_in_plugins(
         &self,
+        plugins: &[String],
         voice_type_edid: &str,
         info_form_id: u32,
         resp_num: u8,
@@ -417,24 +424,64 @@ impl Vfs {
                 return Some(norm);
             }
         }
-        let folder_prefix = format!(
-            "sound\\voice\\falloutnv.esm\\{}\\",
-            voice_type_edid.to_ascii_lowercase()
-        );
-        let suffix = format!("_{info_form_id:08x}_{resp_num}.ogg");
-        for k in self.loose_files.keys() {
-            if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                return Some(k.clone());
+        let vt_low = voice_type_edid.to_ascii_lowercase();
+        let default_plugins = ["falloutnv.esm"];
+        let plugin_list: Vec<String> = if plugins.is_empty() {
+            default_plugins.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            let mut v: Vec<String> = plugins
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p)
+                        .to_ascii_lowercase()
+                })
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !v.iter().any(|p| p == "falloutnv.esm") {
+                v.push("falloutnv.esm".to_string());
             }
-        }
-        for archive in &self.archives {
-            for k in archive.keys() {
-                if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                    return Some(k.to_string());
+            v
+        };
+        let prefixes: Vec<String> = plugin_list
+            .iter()
+            .map(|pl| format!("sound\\voice\\{pl}\\{vt_low}\\"))
+            .collect();
+        let suf_ogg = format!("_{info_form_id:08x}_{resp_num}.ogg");
+        let suf_mp3 = format!("_{info_form_id:08x}_{resp_num}.mp3");
+        let suf_wav = format!("_{info_form_id:08x}_{resp_num}.wav");
+        for ext_suf in [&suf_ogg, &suf_mp3, &suf_wav] {
+            for folder_prefix in &prefixes {
+                for k in self.loose_files.keys() {
+                    if k.starts_with(folder_prefix) && k.ends_with(ext_suf) {
+                        return Some(k.clone());
+                    }
+                }
+                for archive in &self.archives {
+                    for k in archive.keys() {
+                        if k.starts_with(folder_prefix) && k.ends_with(ext_suf) {
+                            return Some(k.to_string());
+                        }
+                    }
                 }
             }
         }
         None
+    }
+
+    /// Resolve a Fallout: New Vegas voice `.ogg` entry for `(voice_type_edid, info_form_id, resp_num)`.
+    /// Tries the exact predicted path in O(1) first, then falls back to suffix match inside
+    /// `sound\voice\falloutnv.esm\<vt_lower>\..._<info_hex8>_<resp>.ogg`.
+    pub fn find_voice_ogg(
+        &self,
+        voice_type_edid: &str,
+        info_form_id: u32,
+        resp_num: u8,
+        exact_candidate: Option<&str>,
+    ) -> Option<String> {
+        self.find_voice_ogg_in_plugins(&[], voice_type_edid, info_form_id, resp_num, exact_candidate)
     }
 
     /// Derive the paired `.lip` VFS path for a voice `.ogg` / `.wav` path, returning it if it exists.
@@ -452,9 +499,10 @@ impl Vfs {
         }
     }
 
-    /// Resolve a paired Fallout: New Vegas `.lip` entry for `(voice_type_edid, info_form_id, resp_num)`.
-    pub fn find_voice_lip(
+    /// Resolve a paired `.lip` entry across all loaded plugins for `(voice_type_edid, info_form_id, resp_num)`.
+    pub fn find_voice_lip_in_plugins(
         &self,
+        plugins: &[String],
         voice_type_edid: &str,
         info_form_id: u32,
         resp_num: u8,
@@ -465,24 +513,60 @@ impl Vfs {
                 return Some(lip);
             }
         }
-        let folder_prefix = format!(
-            "sound\\voice\\falloutnv.esm\\{}\\",
-            voice_type_edid.to_ascii_lowercase()
-        );
-        let suffix = format!("_{info_form_id:08x}_{resp_num}.lip");
-        for k in self.loose_files.keys() {
-            if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                return Some(k.clone());
+        let vt_low = voice_type_edid.to_ascii_lowercase();
+        let plugin_list: Vec<String> = if plugins.is_empty() {
+            vec!["falloutnv.esm".to_string()]
+        } else {
+            let mut v: Vec<String> = plugins
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p)
+                        .to_ascii_lowercase()
+                })
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !v.iter().any(|p| p == "falloutnv.esm") {
+                v.push("falloutnv.esm".to_string());
             }
-        }
-        for archive in &self.archives {
-            for k in archive.keys() {
+            v
+        };
+        let suffix = format!("_{info_form_id:08x}_{resp_num}.lip");
+        for pl in &plugin_list {
+            let folder_prefix = format!("sound\\voice\\{pl}\\{vt_low}\\");
+            for k in self.loose_files.keys() {
                 if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                    return Some(k.to_string());
+                    return Some(k.clone());
+                }
+            }
+            for archive in &self.archives {
+                for k in archive.keys() {
+                    if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
+                        return Some(k.to_string());
+                    }
                 }
             }
         }
         None
+    }
+
+    /// Resolve a paired Fallout: New Vegas `.lip` entry for `(voice_type_edid, info_form_id, resp_num)`.
+    pub fn find_voice_lip(
+        &self,
+        voice_type_edid: &str,
+        info_form_id: u32,
+        resp_num: u8,
+        exact_voice_candidate: Option<&str>,
+    ) -> Option<String> {
+        self.find_voice_lip_in_plugins(
+            &[],
+            voice_type_edid,
+            info_form_id,
+            resp_num,
+            exact_voice_candidate,
+        )
     }
 
     /// Collect up to `limit` normalized VFS paths starting with `prefix` (case-insensitive)
@@ -523,7 +607,10 @@ impl Vfs {
             return map;
         }
         let mut consider = |k: &str| {
-            let Some(rest) = k.strip_prefix("sound\\voice\\falloutnv.esm\\") else {
+            let Some(after_voice) = k.strip_prefix("sound\\voice\\") else {
+                return;
+            };
+            let Some((_plugin, rest)) = after_voice.split_once('\\') else {
                 return;
             };
             let Some((vt, fname)) = rest.split_once('\\') else {
@@ -532,7 +619,11 @@ impl Vfs {
             if !voice_types_lower.contains(vt) {
                 return;
             }
-            let Some(stem) = fname.strip_suffix(".ogg") else {
+            let Some(stem) = fname
+                .strip_suffix(".ogg")
+                .or_else(|| fname.strip_suffix(".mp3"))
+                .or_else(|| fname.strip_suffix(".wav"))
+            else {
                 return;
             };
             let Some((head, resp_str)) = stem.rsplit_once('_') else {

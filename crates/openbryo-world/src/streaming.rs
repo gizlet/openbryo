@@ -23,10 +23,10 @@ use crate::scene::{
     finalize_stats, is_refr_initially_enabled, try_build_activator, try_build_container,
     lookup_furniture_markers, try_build_furniture, try_build_terminal, try_extract_building_footprint,
     try_extract_point_light, try_extract_pwat_plane, try_extract_scene_marker,
-    try_extract_trigger_volume, try_promote_scripted_target_bottle, ActivatorInstance,
-    BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance, NifCache,
-    PointLight, Scene, SceneMarker, SceneStats, SwingDoorInstance, TargetBottleInstance,
-    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
+    try_extract_sound_emitter, try_extract_trigger_volume, try_promote_scripted_target_bottle,
+    ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance,
+    NifCache, PointLight, Scene, SceneMarker, SceneSoundEmitter, SceneStats, SwingDoorInstance,
+    TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::{MeshBatch, Vertex};
@@ -204,6 +204,7 @@ pub struct CellChunk {
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
     pub triggers: Vec<TriggerVolume>,
+    pub sound_emitters: Vec<SceneSoundEmitter>,
     pub building_footprints: Vec<[f32; 4]>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
@@ -247,6 +248,7 @@ impl CellChunk {
             navmeshes: scene.navmeshes,
             markers: scene.markers,
             triggers: scene.triggers,
+            sound_emitters: scene.sound_emitters,
             building_footprints: scene.building_footprints,
             refrs_total: scene.stats.refrs_total,
             refrs_rendered: scene.stats.refrs_rendered,
@@ -993,6 +995,7 @@ impl WorldStreamer {
         let mut furniture = Vec::new();
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
+        let mut sound_emitters = Vec::new();
         let mut building_footprints = Vec::new();
         let mut extra_water_planes = Vec::new();
         let mut refrs_rendered = 0usize;
@@ -1003,6 +1006,9 @@ impl WorldStreamer {
             }
             if let Some(tv) = try_extract_trigger_volume(esm, refr) {
                 triggers.push(tv);
+            }
+            if let Some(em) = try_extract_sound_emitter(esm, refr) {
+                sound_emitters.push(em);
             }
             let init_enabled = is_refr_initially_enabled(esm, refr);
             if let Some(pw) = try_extract_pwat_plane(esm, refr) {
@@ -1120,6 +1126,7 @@ impl WorldStreamer {
             navmeshes,
             markers,
             triggers,
+            sound_emitters,
             building_footprints,
             refrs_total,
             refrs_rendered,
@@ -1163,6 +1170,7 @@ impl WorldStreamer {
         let mut navmeshes = Vec::new();
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
+        let mut sound_emitters = Vec::new();
         let mut building_footprints = Vec::new();
         let mut water_height = None;
         let mut water_id = None;
@@ -1181,6 +1189,7 @@ impl WorldStreamer {
         let mut seen_navms: HashSet<u32> = HashSet::new();
         let mut seen_markers: HashSet<u32> = HashSet::new();
         let mut seen_triggers: HashSet<u32> = HashSet::new();
+        let mut seen_sound_emitters: HashSet<u32> = HashSet::new();
 
         let mut stats = SceneStats {
             cells_loaded: keys.len(),
@@ -1270,6 +1279,11 @@ impl WorldStreamer {
             for tr in &ch.triggers {
                 if seen_triggers.insert(tr.form_id) {
                     triggers.push(tr.clone());
+                }
+            }
+            for em in &ch.sound_emitters {
+                if seen_sound_emitters.insert(em.refr_form_id) {
+                    sound_emitters.push(em.clone());
                 }
             }
             building_footprints.extend(ch.building_footprints.iter().copied());
@@ -1366,6 +1380,7 @@ impl WorldStreamer {
             navmeshes,
             markers,
             triggers,
+            sound_emitters,
             building_footprints: compact_building_footprints(building_footprints),
             water,
             extra_water_planes,
@@ -1425,6 +1440,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             refrs_total: 10,
             refrs_rendered: 10,

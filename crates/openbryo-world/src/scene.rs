@@ -530,6 +530,15 @@ pub struct SceneStats {
     pub containers: usize,
 }
 
+/// Placed world `SOUN` ambient emitter collected from cell `REFR`s (Pack v24+).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneSoundEmitter {
+    pub refr_form_id: u32,
+    pub sound_id: u32,
+    pub pos: [f32; 3],
+    pub radius_override: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub name: String,
@@ -560,6 +569,8 @@ pub struct Scene {
     pub navmeshes: Vec<NavMeshRecord>,
     pub markers: Vec<SceneMarker>,
     pub triggers: Vec<TriggerVolume>,
+    /// Milestone M8a: placed `SOUN` world emitters (enabled state checked dynamically against `RpgState`).
+    pub sound_emitters: Vec<SceneSoundEmitter>,
     /// Projected 2D XY AABBs `[min_x, min_y, max_x, max_y]` of major static buildings/structures
     /// for Pip-Boy Local Map clarity in both Raw and Standalone PackedData modes.
     pub building_footprints: Vec<[f32; 4]>,
@@ -1031,6 +1042,7 @@ fn load_interior_scene(
     let mut furniture: Vec<FurnitureInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
+    let mut sound_emitters: Vec<SceneSoundEmitter> = Vec::new();
     let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
@@ -1044,6 +1056,9 @@ fn load_interior_scene(
         }
         if let Some(tv) = try_extract_trigger_volume(esm, refr) {
             triggers.push(tv);
+        }
+        if let Some(em) = try_extract_sound_emitter(esm, refr) {
+            sound_emitters.push(em);
         }
         let init_enabled = is_refr_initially_enabled(esm, refr);
         if let Some(pw) = try_extract_pwat_plane(esm, refr) {
@@ -1285,6 +1300,7 @@ fn load_interior_scene(
         navmeshes: contents.navmeshes,
         markers,
         triggers,
+        sound_emitters,
         building_footprints: Vec::new(),
         water,
         extra_water_planes,
@@ -1454,6 +1470,7 @@ fn load_exterior_scene(
     let mut target_bottles: Vec<TargetBottleInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
+    let mut sound_emitters: Vec<SceneSoundEmitter> = Vec::new();
     let mut building_footprints: Vec<[f32; 4]> = Vec::new();
     let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
@@ -1471,6 +1488,9 @@ fn load_exterior_scene(
         }
         if let Some(tv) = try_extract_trigger_volume(esm, refr) {
             triggers.push(tv);
+        }
+        if let Some(em) = try_extract_sound_emitter(esm, refr) {
+            sound_emitters.push(em);
         }
         let init_enabled = is_refr_initially_enabled(esm, refr);
         if let Some(pw) = try_extract_pwat_plane(esm, refr) {
@@ -1653,6 +1673,7 @@ fn load_exterior_scene(
         navmeshes: all_navmeshes,
         markers,
         triggers,
+        sound_emitters,
         building_footprints: compact_building_footprints(building_footprints),
         water,
         extra_water_planes,
@@ -1761,6 +1782,23 @@ fn try_marker_spawn(esm: &EsmIndex, refr: &PlacedRef) -> Option<CameraSpawn> {
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2] + PLAYER_STAND_EYE),
         yaw_deg: refr.rot[2].to_degrees(),
         pitch_deg: -4.0,
+    })
+}
+
+pub(crate) fn try_extract_sound_emitter(esm: &EsmIndex, refr: &PlacedRef) -> Option<SceneSoundEmitter> {
+    if !esm.sounds.contains_key(&refr.base_id) {
+        return None;
+    }
+    let radius_override = refr
+        .primitive
+        .as_ref()
+        .map(|p| p.bounds[0].max(p.bounds[1]).max(p.bounds[2]))
+        .filter(|&r| r > 1.0);
+    Some(SceneSoundEmitter {
+        refr_form_id: refr.form_id,
+        sound_id: refr.base_id,
+        pos: refr.pos,
+        radius_override,
     })
 }
 

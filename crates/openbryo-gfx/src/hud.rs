@@ -568,8 +568,16 @@ pub struct IntroCinematicUiState {
     pub body: String,
     pub slide_progress: f32,
     pub fade_alpha: f32,
-    /// True when playing full-screen `intro.obvid` video instead of the 5-slide story deck.
+    /// True when playing full-screen `.obvid` video instead of the 5-slide story deck.
     pub is_video_mode: bool,
+    /// When `false`, skip prompt is hidden and player skip inputs are ignored.
+    pub interruptible: bool,
+    /// Optional subtle title badge shown in top-left during video playback.
+    pub title_label: String,
+    /// Optional custom skip badge label (e.g. `Skip Cutscene` vs `Skip Intro Video`).
+    pub skip_label_override: Option<String>,
+    /// Active subtitle line for the current video timestamp (from optional sidecar `.srt`).
+    pub subtitle: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -618,6 +626,9 @@ pub enum SettingsRow {
     Language,
     MasterVolume,
     MusicVolume,
+    SfxVolume,
+    VoiceVolume,
+    RadioVolume,
     LookSensitivity,
     RenderScale,
     HardcoreMode,
@@ -625,10 +636,13 @@ pub enum SettingsRow {
 }
 
 impl SettingsRow {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Language,
         Self::MasterVolume,
         Self::MusicVolume,
+        Self::SfxVolume,
+        Self::VoiceVolume,
+        Self::RadioVolume,
         Self::LookSensitivity,
         Self::RenderScale,
         Self::HardcoreMode,
@@ -641,6 +655,9 @@ pub struct SettingsUiState {
     pub selected: usize,
     pub master_volume: u8,
     pub music_volume: u8,
+    pub sfx_volume: u8,
+    pub voice_volume: u8,
+    pub radio_volume: u8,
     pub look_sensitivity: f32,
     pub render_scale: f32,
     pub hardcore_mode: bool,
@@ -671,6 +688,30 @@ pub struct DeathUiState {
     pub has_any_save: bool,
     pub latest_save_hint: Option<String>,
     pub location: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndingAction {
+    ReturnToMainMenu,
+    LoadSave,
+    Credits,
+}
+
+impl EndingAction {
+    pub const ALL: [Self; 3] = [Self::ReturnToMainMenu, Self::LoadSave, Self::Credits];
+}
+
+#[derive(Clone, Debug)]
+pub struct EndingUiState {
+    pub selected: usize,
+    pub courier_name: String,
+    pub level: u32,
+    pub play_time_str: String,
+    pub completed_quests: usize,
+    pub ending_quest_title: Option<String>,
+    pub show_credits: bool,
+    pub credits_lines: Vec<String>,
+    pub credits_scroll: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -968,6 +1009,7 @@ pub enum UiOverlay {
     SaveLoad(SaveLoadUiState),
     Settings(SettingsUiState),
     Death(DeathUiState),
+    Ending(EndingUiState),
     Loading(LoadingUiState),
     CompanionWheel(CompanionWheelUiState),
     CompanionTransfer(CompanionTransferUiState),
@@ -1457,6 +1499,7 @@ impl HudRenderer {
                             | UiOverlay::SaveLoad(_)
                             | UiOverlay::Settings(_)
                             | UiOverlay::Death(_)
+                            | UiOverlay::Ending(_)
                             | UiOverlay::CompanionWheel(_)
                             | UiOverlay::CompanionTransfer(_)
                             | UiOverlay::Caravan(_)
@@ -1746,6 +1789,7 @@ impl HudRenderer {
                                 | UiOverlay::Settings(_)
                                 | UiOverlay::Cheats(_)
                                 | UiOverlay::Death(_)
+                                | UiOverlay::Ending(_)
                                 | UiOverlay::CompanionWheel(_)
                                 | UiOverlay::CompanionTransfer(_)
                                 | UiOverlay::Caravan(_)
@@ -1799,6 +1843,7 @@ impl HudRenderer {
                     UiOverlay::SaveLoad(sl) => draw_saveload_overlay(&mut cv, w, h, s, lang, sl),
                     UiOverlay::Settings(st) => draw_settings_overlay(&mut cv, w, h, s, lang, st),
                     UiOverlay::Death(death) => draw_death_overlay(&mut cv, w, h, s, lang, death),
+                    UiOverlay::Ending(ending) => draw_ending_overlay(&mut cv, w, h, s, lang, ending),
                     UiOverlay::CompanionWheel(cw) => {
                         draw_companion_wheel_overlay(&mut cv, w, h, s, lang, cw)
                     }
@@ -7246,17 +7291,57 @@ fn draw_intro_cinematic_overlay(
     let title_s = s * 1.25;
     let title_h = cv.text_h(title_s);
 
-    // Full-screen intro.obvid video mode: unobtrusive skip badge & timeline bar only
+    // Full-screen .obvid video mode: optional title badge, bottom-center subtitle, timeline bar,
+    // and skip badge (only when `interruptible == true`).
     if intro.is_video_mode {
+        if !intro.title_label.is_empty() {
+            let lbl = cv.truncate(&intro.title_label, s, w - 32.0 * s);
+            let tw = cv.measure(&lbl, s) + 14.0 * s;
+            cv.panel(14.0 * s, 12.0 * s, tw, th + 6.0 * s, 1.0 * s, [12, 9, 5, 185], COL_AMBER_DIM);
+            cv.text_shadow(21.0 * s, 15.0 * s, s, &lbl, COL_AMBER, COL_SHADOW);
+        }
         let bar_y = h - 10.0 * s;
         cv.bar(14.0 * s, bar_y, w - 28.0 * s, 3.0 * s, intro.slide_progress, COL_AMBER);
-        let skip_lbl = lang.pick("[A/Start] Skip Intro Video", "[A/Start] 跳过开场视频");
-        let sw = cv.measure(skip_lbl, s) + 16.0 * s;
-        let sh = th + 8.0 * s;
-        let sx = w - sw - 14.0 * s;
-        let sy = bar_y - sh - 6.0 * s;
-        cv.panel(sx, sy, sw, sh, 1.0 * s, [12, 9, 5, 200], COL_AMBER_DIM);
-        cv.text_shadow(sx + 8.0 * s, sy + 4.0 * s, s, skip_lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+        let skip_h = th + 8.0 * s;
+        let skip_y = bar_y - skip_h - 6.0 * s;
+        if intro.interruptible {
+            let skip_lbl = intro
+                .skip_label_override
+                .as_deref()
+                .unwrap_or_else(|| lang.pick("[A/Start] Skip Intro Video", "[A/Start] 跳过开场视频"));
+            let sw = cv.measure(skip_lbl, s) + 16.0 * s;
+            let sx = w - sw - 14.0 * s;
+            cv.panel(sx, skip_y, sw, skip_h, 1.0 * s, [12, 9, 5, 200], COL_AMBER_DIM);
+            cv.text_shadow(sx + 8.0 * s, skip_y + 4.0 * s, s, skip_lbl, COL_AMBER_BRIGHT, COL_SHADOW);
+        }
+        if let Some(sub) = intro.subtitle.as_deref().filter(|t| !t.trim().is_empty()) {
+            let max_sub_w = (w - 48.0 * s).min(560.0 * s);
+            let lines = cv.wrap(sub, s, max_sub_w - 20.0 * s);
+            let shown = lines.len().clamp(1, 2);
+            let widest = lines
+                .iter()
+                .take(2)
+                .map(|l| cv.measure(l, s))
+                .fold(0.0f32, f32::max);
+            let box_w = (widest + 22.0 * s).min(max_sub_w);
+            let box_h = (shown as f32) * line_h + 10.0 * s;
+            let box_x = ((w - box_w) * 0.5).floor();
+            let box_y = (skip_y - box_h - 8.0 * s).max(16.0 * s).floor();
+            cv.panel(box_x, box_y, box_w, box_h, 1.0 * s, [10, 8, 5, 215], COL_AMBER_DIM);
+            let mut sy = box_y + 5.0 * s;
+            for line in lines.iter().take(2) {
+                let lw = cv.measure(line, s);
+                cv.text_shadow(
+                    (box_x + (box_w - lw) * 0.5).floor(),
+                    sy,
+                    s,
+                    line,
+                    [255, 240, 198, 255],
+                    COL_SHADOW,
+                );
+                sy += line_h;
+            }
+        }
         return;
     }
 
@@ -7592,9 +7677,9 @@ fn draw_settings_overlay(
     let line_h = cv.line_h(s);
 
     let (pw, ph) = if st.show_controls {
-        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(404.0 * s))
+        ((w - 20.0 * s).min(616.0 * s), (h - 20.0 * s).min(430.0 * s))
     } else {
-        ((w - 28.0 * s).min(510.0 * s), (h - 28.0 * s).min(368.0 * s))
+        ((w - 28.0 * s).min(520.0 * s), (h - 24.0 * s).min(416.0 * s))
     };
     let px = ((w - pw) * 0.5).floor();
     let py = ((h - ph) * 0.5).floor();
@@ -7619,8 +7704,8 @@ fn draw_settings_overlay(
     } else {
         pw - pad * 2.0
     };
-    let row_h = (th + 13.0 * s).round();
-    let start_y = content_top + 8.0 * s;
+    let row_h = (th + 9.0 * s).round();
+    let start_y = content_top + 6.0 * s;
 
     let lang_val = match lang {
         UiLang::Zh => "简体中文",
@@ -7650,7 +7735,10 @@ fn draw_settings_overlay(
         let label = match row {
             SettingsRow::Language => lang.pick("Language", "界面语言"),
             SettingsRow::MasterVolume => lang.pick("Master Volume", "主音量"),
-            SettingsRow::MusicVolume => lang.pick("Music & Radio", "音乐与电台音量"),
+            SettingsRow::MusicVolume => lang.pick("Music Volume", "音乐音量"),
+            SettingsRow::SfxVolume => lang.pick("Effects Volume", "音效音量"),
+            SettingsRow::VoiceVolume => lang.pick("Voice Volume", "语音音量"),
+            SettingsRow::RadioVolume => lang.pick("Radio Volume", "电台音量"),
             SettingsRow::LookSensitivity => lang.pick("Look Sensitivity", "视角灵敏度"),
             SettingsRow::RenderScale => lang.pick("3D Render Scale", "3D 渲染分辨率"),
             SettingsRow::HardcoreMode => lang.pick("Hardcore Mode", "硬核生存模式"),
@@ -7661,6 +7749,9 @@ fn draw_settings_overlay(
             SettingsRow::Language => format!("< {lang_val} >"),
             SettingsRow::MasterVolume => format!("{}%", st.master_volume),
             SettingsRow::MusicVolume => format!("{}%", st.music_volume),
+            SettingsRow::SfxVolume => format!("{}%", st.sfx_volume),
+            SettingsRow::VoiceVolume => format!("{}%", st.voice_volume),
+            SettingsRow::RadioVolume => format!("{}%", st.radio_volume),
             SettingsRow::LookSensitivity => format!("{:.2}x", st.look_sensitivity),
             SettingsRow::RenderScale => format!("< {scale_val} >"),
             SettingsRow::HardcoreMode => format!("< {hc_val} >"),
@@ -7670,6 +7761,9 @@ fn draw_settings_overlay(
         let bar_frac: Option<f32> = match row {
             SettingsRow::MasterVolume => Some(st.master_volume as f32 / 100.0),
             SettingsRow::MusicVolume => Some(st.music_volume as f32 / 100.0),
+            SettingsRow::SfxVolume => Some(st.sfx_volume as f32 / 100.0),
+            SettingsRow::VoiceVolume => Some(st.voice_volume as f32 / 100.0),
+            SettingsRow::RadioVolume => Some(st.radio_volume as f32 / 100.0),
             SettingsRow::LookSensitivity => Some(((st.look_sensitivity - 0.5) / 1.5).clamp(0.0, 1.0)),
             _ => None,
         };
@@ -7737,8 +7831,20 @@ fn draw_settings_overlay(
                 "控制语音、音效与背景音乐的整体输出音量。",
             ),
             SettingsRow::MusicVolume => lang.pick(
-                "Volume for Main Title theme, Mojave ambient music, and Pip-Boy Radio.",
-                "单独调节主界面配乐、废土环境音与莫哈韦音乐电台音量。",
+                "Volume for Main Title theme, exploration, and combat music.",
+                "调节主界面配乐、探索与战斗背景音乐音量。",
+            ),
+            SettingsRow::SfxVolume => lang.pick(
+                "Volume for footsteps, weapons, doors, UI clicks, and world ambience.",
+                "调节脚步声、枪械、开关门、界面与环境音效音量。",
+            ),
+            SettingsRow::VoiceVolume => lang.pick(
+                "Volume for NPC dialogue, ambient barks, and cutscene narration.",
+                "调节 NPC 对话、环境语音与过场旁白音量。",
+            ),
+            SettingsRow::RadioVolume => lang.pick(
+                "Volume for Pip-Boy Radio stations and tabletop radios.",
+                "调节哔哔小子电台与场景台式收音机音量。",
             ),
             SettingsRow::LookSensitivity => lang.pick(
                 "Camera turn speed multiplier for both Right Stick and Mouse.",
@@ -7870,6 +7976,183 @@ fn draw_death_overlay(
     }
 
     let footer_y = py + ph - th - 10.0 * s;
+    let foot = lang.pick("[UP/DN] Select   [A/Enter] Confirm", "[上下] 选择   [A/Enter] 确认");
+    let fw = cv.measure(foot, s);
+    cv.text_shadow((px + (pw - fw) * 0.5).floor(), footer_y, s, foot, COL_AMBER_DIM, COL_SHADOW);
+}
+
+fn draw_ending_overlay(
+    cv: &mut HudCanvas<'_>,
+    w: f32,
+    h: f32,
+    s: f32,
+    lang: UiLang,
+    ending: &EndingUiState,
+) {
+    cv.rect(0.0, 0.0, w, h, [14, 10, 5, 224]);
+    let th = cv.text_h(s);
+    let line_h = cv.line_h(s);
+    let title_s = s * 1.45;
+    let title_h = cv.text_h(title_s);
+
+    let (pw, ph) = if ending.show_credits {
+        ((w - 28.0 * s).min(580.0 * s), (h - 24.0 * s).min(430.0 * s))
+    } else {
+        ((w - 32.0 * s).min(480.0 * s), (h - 32.0 * s).min(360.0 * s))
+    };
+    let px = ((w - pw) * 0.5).floor();
+    let py = ((h - ph) * 0.5).floor();
+    cv.double_panel(px, py, pw, ph, s, [18, 13, 7, 244], COL_AMBER);
+
+    let pad = 16.0 * s;
+    let headline = if ending.show_credits {
+        lang.pick("CREDITS", "演职员表")
+    } else {
+        lang.pick("END OF THE TRAIL", "废土传奇完结")
+    };
+    let hw = cv.measure(headline, title_s);
+    cv.text_shadow(
+        (px + (pw - hw) * 0.5).floor(),
+        py + 14.0 * s,
+        title_s,
+        headline,
+        COL_AMBER_BRIGHT,
+        COL_SHADOW,
+    );
+
+    let sub = if ending.show_credits {
+        lang.pick("Fallout: New Vegas · Openbryo", "辐射：新维加斯 · Openbryo")
+            .to_string()
+    } else if let Some(qt) = ending.ending_quest_title.as_deref().filter(|t| !t.is_empty()) {
+        qt.to_string()
+    } else {
+        lang.pick("War... War never changes.", "战争……战争从未改变。")
+            .to_string()
+    };
+    let sub_t = cv.truncate(&sub, s, pw - pad * 2.0);
+    let sub_w = cv.measure(&sub_t, s);
+    let sub_y = py + 14.0 * s + title_h + 6.0 * s;
+    cv.text_shadow(
+        (px + (pw - sub_w) * 0.5).floor(),
+        sub_y,
+        s,
+        &sub_t,
+        COL_AMBER,
+        COL_SHADOW,
+    );
+
+    let div_y = sub_y + line_h + 6.0 * s;
+    cv.rect(px + pad, div_y, pw - pad * 2.0, (1.5 * s).max(1.0), COL_AMBER);
+    let footer_y = py + ph - th - 10.0 * s;
+    cv.rect(px + pad, footer_y - 6.0 * s, pw - pad * 2.0, (1.0 * s).max(1.0), COL_AMBER_DIM);
+
+    if ending.show_credits {
+        let body_top = div_y + 8.0 * s;
+        let body_h = (footer_y - 12.0 * s - body_top).max(line_h);
+        let visible = ((body_h / line_h).floor() as usize).max(1);
+        let total = ending.credits_lines.len();
+        if total == 0 {
+            let msg = lang.pick("Credits.txt not found in Data/.", "未在 Data/ 目录找到 Credits.txt。");
+            let mw = cv.measure(msg, s);
+            cv.text_shadow(
+                (px + (pw - mw) * 0.5).floor(),
+                body_top + line_h,
+                s,
+                msg,
+                COL_AMBER_DIM,
+                COL_SHADOW,
+            );
+        } else {
+            let start = ending.credits_scroll.min(total.saturating_sub(1));
+            let mut y = body_top;
+            for line in ending.credits_lines.iter().skip(start).take(visible) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let txt = cv.truncate(trimmed, s, pw - pad * 2.0 - 8.0 * s);
+                    let lw = cv.measure(&txt, s);
+                    let is_hdr = trimmed.chars().all(|c| !c.is_ascii_lowercase()) && trimmed.len() <= 40;
+                    let col = if is_hdr { COL_AMBER_BRIGHT } else { [248, 224, 174, 255] };
+                    cv.text_shadow((px + (pw - lw) * 0.5).floor(), y, s, &txt, col, COL_SHADOW);
+                }
+                y += line_h;
+            }
+            let max_scroll = total.saturating_sub(visible);
+            if max_scroll > 0 {
+                let pct = (start as f32 / max_scroll as f32).clamp(0.0, 1.0);
+                let track_x = px + pw - pad + 4.0 * s;
+                cv.rect(track_x, body_top, 3.0 * s, body_h, [58, 42, 20, 180]);
+                let thumb_h = (body_h * (visible as f32 / total as f32)).clamp(16.0 * s, body_h);
+                let thumb_y = body_top + (body_h - thumb_h) * pct;
+                cv.rect(track_x, thumb_y, 3.0 * s, thumb_h, COL_AMBER);
+            }
+        }
+        let foot = lang.pick(
+            "[UP/DN] Scroll   [B/Esc/A] Back to Summary",
+            "[上下] 滚动   [B/Esc/A] 返回结局摘要",
+        );
+        let fw = cv.measure(foot, s);
+        cv.text_shadow((px + (pw - fw) * 0.5).floor(), footer_y, s, foot, COL_AMBER_DIM, COL_SHADOW);
+        return;
+    }
+
+    // Journey summary stats card
+    let card_x = px + pad;
+    let card_w = pw - pad * 2.0;
+    let card_y = div_y + 10.0 * s;
+    let rows = [
+        (
+            lang.pick("Courier", "信使姓名"),
+            if ending.courier_name.is_empty() {
+                lang.pick("Courier Six", "六号信使").to_string()
+            } else {
+                ending.courier_name.clone()
+            },
+        ),
+        (lang.pick("Level", "最终等级"), format!("LV. {}", ending.level)),
+        (lang.pick("Play Time", "游玩时长"), ending.play_time_str.clone()),
+        (
+            lang.pick("Completed Quests", "已完成任务"),
+            format!("{}", ending.completed_quests),
+        ),
+    ];
+    let stat_row_h = (th + 8.0 * s).round();
+    let card_h = (rows.len() as f32) * stat_row_h + 12.0 * s;
+    cv.panel(card_x, card_y, card_w, card_h, 1.0 * s, [26, 19, 10, 210], COL_AMBER_DIM);
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let ry = card_y + 6.0 * s + (i as f32) * stat_row_h;
+        cv.text_shadow(card_x + 10.0 * s, ry, s, k, COL_AMBER, COL_SHADOW);
+        let vt = cv.truncate(v, s, card_w * 0.6);
+        let vw = cv.measure(&vt, s);
+        cv.text_shadow(
+            (card_x + card_w - 10.0 * s - vw).floor(),
+            ry,
+            s,
+            &vt,
+            COL_AMBER_BRIGHT,
+            COL_SHADOW,
+        );
+    }
+
+    let labels = [
+        lang.pick("RETURN TO MAIN MENU", "返回主菜单"),
+        lang.pick("LOAD SAVE", "读取存档"),
+        lang.pick("CREDITS", "演职员表"),
+    ];
+    let btn_row_h = (th + 11.0 * s).round();
+    let list_y = card_y + card_h + 14.0 * s;
+    for (i, label) in labels.iter().enumerate() {
+        let ry = list_y + (i as f32) * btn_row_h;
+        let is_sel = i == ending.selected;
+        let prefix = if is_sel { "> " } else { "  " };
+        let txt = cv.truncate(&format!("{prefix}{label}"), s, card_w - 8.0 * s);
+        if is_sel {
+            cv.rect(card_x - 2.0 * s, ry, card_w + 4.0 * s, btn_row_h - 3.0 * s, COL_AMBER);
+            cv.text(card_x + 4.0 * s, ry + (btn_row_h - th - 3.0 * s) * 0.5, s, &txt, COL_DARK_TEXT);
+        } else {
+            cv.text_shadow(card_x + 4.0 * s, ry + (btn_row_h - th - 3.0 * s) * 0.5, s, &txt, COL_AMBER_BRIGHT, COL_SHADOW);
+        }
+    }
+
     let foot = lang.pick("[UP/DN] Select   [A/Enter] Confirm", "[上下] 选择   [A/Enter] 确认");
     let fw = cv.measure(foot, s);
     cv.text_shadow((px + (pw - fw) * 0.5).floor(), footer_y, s, foot, COL_AMBER_DIM, COL_SHADOW);
@@ -8795,6 +9078,10 @@ mod tests {
                 slide_progress: 0.35,
                 fade_alpha: 0.0,
                 is_video_mode: false,
+                interruptible: true,
+                title_label: String::new(),
+                skip_label_override: None,
+                subtitle: None,
             },
         );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);
@@ -8844,6 +9131,9 @@ mod tests {
                 selected: 1,
                 master_volume: 90,
                 music_volume: 70,
+                sfx_volume: 100,
+                voice_volume: 100,
+                radio_volume: 80,
                 look_sensitivity: 1.25,
                 render_scale: 0.85,
                 hardcore_mode: true,

@@ -25,7 +25,7 @@ use openbryo_world::actors::{
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
-    DoorInstance, FurnitureInstance, PointLight, Scene, SceneMarker, SceneStats,
+    DoorInstance, FurnitureInstance, PointLight, Scene, SceneMarker, SceneSoundEmitter, SceneStats,
     SwingDoorInstance, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
     WorldItemInstance,
 };
@@ -436,6 +436,18 @@ pub fn encode_scene_raw_v17(
             w.write_f32(fm.orientation_rad);
             w.write_u8(fm.pos_ref_1);
             w.write_u8(fm.pos_ref_2);
+        }
+    }
+
+    // Pack v24+ trailing placed `SOUN` world emitters
+    w.write_u32(scene.sound_emitters.len() as u32);
+    for em in &scene.sound_emitters {
+        w.write_u32(em.refr_form_id);
+        w.write_u32(em.sound_id);
+        w.write_f32x3(em.pos);
+        w.write_bool(em.radius_override.is_some());
+        if let Some(rad) = em.radius_override {
+            w.write_f32(rad);
         }
     }
 
@@ -1319,6 +1331,24 @@ fn decode_scene_raw(
             }
         }
     }
+    let mut sound_emitters = Vec::new();
+    if version >= 24 && r.remaining() >= 4 {
+        let en = r.read_u32()? as usize;
+        sound_emitters.reserve(en.min(4096));
+        for _ in 0..en {
+            let refr_form_id = r.read_u32()?;
+            let sound_id = r.read_u32()?;
+            let pos = r.read_f32x3()?;
+            let has_rad = r.read_bool()?;
+            let radius_override = if has_rad { Some(r.read_f32()?) } else { None };
+            sound_emitters.push(SceneSoundEmitter {
+                refr_form_id,
+                sound_id,
+                pos,
+                radius_override,
+            });
+        }
+    }
     if is_v17 && !static_instances.is_empty() {
         let mut unique_tex: HashSet<&str> = HashSet::new();
         let mut total_verts = 0usize;
@@ -1390,6 +1420,7 @@ fn decode_scene_raw(
         navmeshes,
         markers,
         triggers,
+        sound_emitters,
         building_footprints,
         water,
         extra_water_planes,
@@ -2744,6 +2775,7 @@ mod tests {
                 half_extents: [143.5, 598.2, 110.0],
                 prim_type: 1,
             }],
+            sound_emitters: Vec::new(),
             building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -2860,6 +2892,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3139,6 +3172,7 @@ mod tests {
             navmeshes: Vec::new(),
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

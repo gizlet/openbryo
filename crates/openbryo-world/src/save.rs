@@ -15,7 +15,7 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 12;
+pub const SAVE_FORMAT_VERSION: u32 = 13;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -162,6 +162,8 @@ pub struct SaveData {
     pub cell_cleared_hours: Vec<(u32, f64)>,
     pub looted_containers: Vec<(u32, u32, u32, f64)>,
     pub dead_respawnable_actors: Vec<(u32, u32, u32, bool, f64)>,
+    /// Milestone M8a (`SaveData` v13): per-station radio broadcast state overrides `(station_id, on)`.
+    pub broadcast_states: Vec<(u32, bool)>,
 }
 
 impl SaveData {
@@ -440,6 +442,10 @@ impl SaveData {
             .collect();
         dead_respawnable_actors.sort_unstable_by_key(|(rid, _, _, _, _)| *rid);
 
+        let mut broadcast_states: Vec<(u32, bool)> =
+            rpg.broadcast_states.iter().map(|(&k, &v)| (k, v)).collect();
+        broadcast_states.sort_unstable_by_key(|(k, _)| *k);
+
         let quest_title = rpg
             .quests
             .first()
@@ -590,6 +596,7 @@ impl SaveData {
             cell_cleared_hours,
             looted_containers,
             dead_respawnable_actors,
+            broadcast_states,
         }
     }
 
@@ -792,7 +799,7 @@ impl SaveData {
                 ..CompanionManager::default()
             },
             pc_enemy_factions: self.pc_enemy_factions.iter().copied().collect(),
-            broadcast_states: HashMap::new(),
+            broadcast_states: self.broadcast_states.iter().copied().collect(),
             destruction_stages: HashMap::new(),
             active_script_effects: Vec::new(),
             unlocked_challenges: self.unlocked_challenges.iter().copied().collect(),
@@ -1528,6 +1535,13 @@ impl SaveData {
                 &mut out,
                 format_args!("[{rid}, {cid}, {bid}, {is_c}, {h:.6}]"),
             );
+        }
+        out.push_str("],\n  \"broadcast_states\": [");
+        for (i, &(sid, on)) in self.broadcast_states.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{sid}, {on}]"));
         }
         out.push_str("]\n}\n");
         out
@@ -2409,6 +2423,23 @@ impl SaveData {
                 }
                 out
             },
+            broadcast_states: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("broadcast_states") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let Some(sid) = row[0].as_f64() {
+                                    let on = matches!(row[1], Value::Bool(true))
+                                        || row[1].as_f64().is_some_and(|v| v != 0.0);
+                                    out.push((sid as u32, on));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
         })
     }
 
@@ -2763,6 +2794,12 @@ pub struct UserSettings {
     pub master_volume: u8,
     /// `0..=100` (10% steps).
     pub music_volume: u8,
+    /// `0..=100` (10% steps).
+    pub sfx_volume: u8,
+    /// `0..=100` (10% steps).
+    pub voice_volume: u8,
+    /// `0..=100` (10% steps).
+    pub radio_volume: u8,
     /// `0.5..=2.0` (0.25 steps).
     pub look_sensitivity: f32,
     /// One of `1.0`, `0.85`, `0.75`.
@@ -2775,6 +2812,9 @@ impl Default for UserSettings {
             lang: "auto".to_string(),
             master_volume: 100,
             music_volume: 80,
+            sfx_volume: 100,
+            voice_volume: 100,
+            radio_volume: 100,
             look_sensitivity: 1.0,
             render_scale: 1.0,
         }
@@ -2795,6 +2835,9 @@ impl UserSettings {
         };
         self.master_volume = ((self.master_volume.min(100) + 5) / 10 * 10).min(100);
         self.music_volume = ((self.music_volume.min(100) + 5) / 10 * 10).min(100);
+        self.sfx_volume = ((self.sfx_volume.min(100) + 5) / 10 * 10).min(100);
+        self.voice_volume = ((self.voice_volume.min(100) + 5) / 10 * 10).min(100);
+        self.radio_volume = ((self.radio_volume.min(100) + 5) / 10 * 10).min(100);
         self.look_sensitivity = ((self.look_sensitivity.clamp(0.5, 2.0) * 4.0).round() / 4.0)
             .clamp(0.5, 2.0);
         // Snap render scale to nearest supported preset (`1.0`, `0.85`, `0.75`)
@@ -2817,6 +2860,21 @@ impl UserSettings {
     pub fn step_music_volume(&mut self, delta: i32) {
         let next = (self.music_volume as i32 + delta * 10).clamp(0, 100);
         self.music_volume = next as u8;
+    }
+
+    pub fn step_sfx_volume(&mut self, delta: i32) {
+        let next = (self.sfx_volume as i32 + delta * 10).clamp(0, 100);
+        self.sfx_volume = next as u8;
+    }
+
+    pub fn step_voice_volume(&mut self, delta: i32) {
+        let next = (self.voice_volume as i32 + delta * 10).clamp(0, 100);
+        self.voice_volume = next as u8;
+    }
+
+    pub fn step_radio_volume(&mut self, delta: i32) {
+        let next = (self.radio_volume as i32 + delta * 10).clamp(0, 100);
+        self.radio_volume = next as u8;
     }
 
     pub fn step_look_sensitivity(&mut self, delta: i32) {
@@ -2842,10 +2900,13 @@ impl UserSettings {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2}\n}}\n",
+            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"sfx_volume\": {},\n  \"voice_volume\": {},\n  \"radio_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2}\n}}\n",
             json_str(&self.lang),
             self.master_volume,
             self.music_volume,
+            self.sfx_volume,
+            self.voice_volume,
+            self.radio_volume,
             self.look_sensitivity,
             self.render_scale,
         )
@@ -2865,6 +2926,15 @@ impl UserSettings {
         }
         if let Some(n) = map.get("music_volume").and_then(Value::as_f64) {
             s.music_volume = n.clamp(0.0, 100.0).round() as u8;
+        }
+        if let Some(n) = map.get("sfx_volume").and_then(Value::as_f64) {
+            s.sfx_volume = n.clamp(0.0, 100.0).round() as u8;
+        }
+        if let Some(n) = map.get("voice_volume").and_then(Value::as_f64) {
+            s.voice_volume = n.clamp(0.0, 100.0).round() as u8;
+        }
+        if let Some(n) = map.get("radio_volume").and_then(Value::as_f64) {
+            s.radio_volume = n.clamp(0.0, 100.0).round() as u8;
         }
         if let Some(n) = map.get("look_sensitivity").and_then(Value::as_f64) {
             s.look_sensitivity = n as f32;

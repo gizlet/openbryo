@@ -2809,22 +2809,20 @@ impl Renderer {
         self.gpu.commit();
     }
 
-    /// Render a decoded `.obvid` RGBA8888 video frame (aspect-preserving letterbox) + HUD directly
-    /// to the window framebuffer, reusing a single texture (zero per-frame allocations).
-    pub fn render_rgba_frame_and_hud(
+    #[allow(clippy::too_many_arguments)]
+    fn render_rgba_frame_and_hud_into(
         &mut self,
+        target: Option<RenderTargetId>,
         rgba: &[u8],
         img_w: u32,
         img_h: u32,
         hud_state: &HudState,
-        width: i32,
-        height: i32,
-    ) {
-        let w = width.max(1);
-        let h = height.max(1);
+        w: i32,
+        h: i32,
+    ) -> bool {
         let expected = (img_w as usize) * (img_h as usize) * 4;
         if img_w == 0 || img_h == 0 || rgba.len() < expected {
-            return;
+            return false;
         }
         if !self.video_tex.is_valid() || self.video_tex_size != (img_w, img_h) {
             self.gpu.destroy_texture(self.video_tex);
@@ -2841,7 +2839,7 @@ impl Renderer {
                 generate_mipmaps: false,
                 label: "video_frame",
             }) else {
-                return;
+                return false;
             };
             self.video_tex = tex;
             self.video_tex_size = (img_w, img_h);
@@ -2851,7 +2849,9 @@ impl Renderer {
         }
 
         let hud_verts = self.hud.prepare(&mut self.gpu, w, h, hud_state);
-        self.gpu.resize(w as u32, h as u32);
+        if target.is_none() {
+            self.gpu.resize(w as u32, h as u32);
+        }
 
         // Aspect-preserving letterbox viewport inside (w, h)
         let vid_aspect = (img_w as f32) / (img_h as f32);
@@ -2869,16 +2869,70 @@ impl Renderer {
         };
         let pipeline = self.pipelines.backdrop;
         let video_tex = self.video_tex;
-        {
-            let mut pass = self
-                .gpu
-                .begin_pass(None, PassAction::clear([0.02, 0.015, 0.01, 1.0]));
-            pass.set_viewport(vx, vy, vw, vh);
-            record_backdrop(&mut pass, pipeline, video_tex, &bd_u);
-            pass.set_viewport(0, 0, w, h);
-            self.hud.draw_prepared(&mut pass, hud_verts, w, h);
+        let mut pass = self
+            .gpu
+            .begin_pass(target, PassAction::clear([0.02, 0.015, 0.01, 1.0]));
+        pass.set_viewport(vx, vy, vw, vh);
+        record_backdrop(&mut pass, pipeline, video_tex, &bd_u);
+        pass.set_viewport(0, 0, w, h);
+        self.hud.draw_prepared(&mut pass, hud_verts, w, h);
+        true
+    }
+
+    /// Render a decoded `.obvid` RGBA8888 video frame (aspect-preserving letterbox) + HUD directly
+    /// to the window framebuffer, reusing a single texture (zero per-frame allocations).
+    pub fn render_rgba_frame_and_hud(
+        &mut self,
+        rgba: &[u8],
+        img_w: u32,
+        img_h: u32,
+        hud_state: &HudState,
+        width: i32,
+        height: i32,
+    ) {
+        if self.render_rgba_frame_and_hud_into(
+            None,
+            rgba,
+            img_w,
+            img_h,
+            hud_state,
+            width.max(1),
+            height.max(1),
+        ) {
+            self.gpu.commit();
         }
+    }
+
+    /// Render a decoded `.obvid` RGBA8888 video frame + HUD into an offscreen target and save to PPM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_frame_and_hud_to_ppm<P: AsRef<Path>>(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        rgba: &[u8],
+        width: i32,
+        height: i32,
+        hud_state: &HudState,
+        out_path: P,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let rt = self.gpu.create_render_target(&RenderTargetDesc {
+            width: w as u32,
+            height: h as u32,
+            with_depth: true,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "video_ppm_rt",
+        })?;
+        let ok = self.render_rgba_frame_and_hud_into(Some(rt), rgba, img_w, img_h, hud_state, w, h);
+        let res = if ok {
+            self.gpu.save_target_ppm(rt, w as u32, h as u32, out_path)
+        } else {
+            Err("invalid RGBA video frame dimensions or buffer length".into())
+        };
+        self.gpu.destroy_render_target(rt);
         self.gpu.commit();
+        res
     }
 
     /// Render a full-screen Fallout artwork backdrop + HUD into an offscreen target and save to PPM.
@@ -3539,6 +3593,7 @@ impl Renderer {
                     | UiOverlay::SaveLoad(_)
                     | UiOverlay::Settings(_)
                     | UiOverlay::Death(_)
+                    | UiOverlay::Ending(_)
                     | UiOverlay::Loading(_)
             )
         );

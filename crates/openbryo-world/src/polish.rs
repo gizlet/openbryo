@@ -1607,6 +1607,7 @@ mod tests {
             navmeshes: vec![nav],
             markers: Vec::new(),
             triggers: Vec::new(),
+            sound_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

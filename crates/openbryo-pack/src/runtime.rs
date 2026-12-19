@@ -23,6 +23,70 @@ use crate::obtex::TexturePack;
 use crate::obvox::{LipPack, VoicePack};
 use crate::PACK_DIR_NAME;
 
+/// Case-insensitive multi-root relative file lookup (fixes Linux case sensitivity for
+/// `.obvid` `ExternalPath` audio, `Credits.txt`, `Video/`, etc.).
+pub fn find_file_case_insensitive(roots: &[&Path], rel_path: &str) -> Option<PathBuf> {
+    let norm = rel_path.trim().replace('\\', "/");
+    let segs: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let direct = root.join(&norm);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let mut cur = (*root).to_path_buf();
+        let mut ok = true;
+        for (i, seg) in segs.iter().enumerate() {
+            let is_last = i + 1 == segs.len();
+            let direct_seg = cur.join(seg);
+            if (is_last && direct_seg.is_file()) || (!is_last && direct_seg.is_dir()) {
+                cur = direct_seg;
+                continue;
+            }
+            let found = fs::read_dir(&cur).ok().and_then(|rd| {
+                rd.flatten().map(|e| e.path()).find(|p| {
+                    let kind_ok = if is_last { p.is_file() } else { p.is_dir() };
+                    kind_ok
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.eq_ignore_ascii_case(seg))
+                            .unwrap_or(false)
+                })
+            });
+            if let Some(next) = found {
+                cur = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && cur.is_file() {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+/// Normalize a requested Bink/video filename to its lowercase stem (stripping directory and `.bik`/`.obvid`).
+pub fn normalize_video_stem(filename: &str) -> String {
+    let norm = filename.trim().replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    let low = base.to_ascii_lowercase();
+    low.strip_suffix(".obvid")
+        .or_else(|| low.strip_suffix(".bik"))
+        .or_else(|| low.strip_suffix(".bk2"))
+        .unwrap_or(&low)
+        .to_string()
+}
+
 /// Handle to an opened `<data_dir>/.openbryo/` packed dataset (including Gizlet Schema 4
 /// split-mount layouts where parts live under `<data_dir>/<part>/.openbryo/`).
 pub struct PackedDataset {
@@ -265,12 +329,41 @@ impl PackedDataset {
 
     /// Return `intro.obvid` if an optional packed intro video is present.
     pub fn intro_video_path(&self) -> Option<PathBuf> {
-        let p = self.resolve_pack_file("intro.obvid");
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
+        self.video_path("FNVIntro.bik")
+    }
+
+    /// Resolve a packed `.obvid` cutscene video across `self.pack_dir` and all `self.extra_pack_dirs`.
+    /// Checks `videos/<stem_lower>.obvid` first, then falls back to `intro.obvid` for intro stems.
+    pub fn video_path(&self, filename: &str) -> Option<PathBuf> {
+        let stem = normalize_video_stem(filename);
+        if stem.is_empty() {
+            return None;
         }
+        let mut roots: Vec<&Path> = Vec::with_capacity(1 + self.extra_pack_dirs.len());
+        roots.push(self.pack_dir.as_path());
+        for d in &self.extra_pack_dirs {
+            roots.push(d.as_path());
+        }
+        let rel = format!("videos/{stem}.obvid");
+        if let Some(found) = find_file_case_insensitive(&roots, &rel) {
+            return Some(found);
+        }
+        if matches!(stem.as_str(), "fnvintro" | "intro" | "falloutintrovgo") {
+            if let Some(found) = find_file_case_insensitive(&roots, "intro.obvid") {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Return all data roots (`self.data_dir` plus split-mount companion `self.extra_data_dirs`).
+    pub fn data_roots(&self) -> Vec<&Path> {
+        let mut roots = Vec::with_capacity(1 + self.extra_data_dirs.len());
+        roots.push(self.data_dir.as_path());
+        for d in &self.extra_data_dirs {
+            roots.push(d.as_path());
+        }
+        roots
     }
 
     pub fn populate_anim_library(&self, lib: &mut AnimLibrary) {
