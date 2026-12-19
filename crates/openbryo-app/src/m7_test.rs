@@ -330,7 +330,7 @@ fn run_synthetic_tests() -> Result<(), String> {
         triggers: Vec::new(),
         building_footprints: Vec::new(),
         water: None,
-        extra_water_planes: Vec::new(),
+        extra_water_planes: Vec::new(), swing_doors: Vec::new(),
         collider: SpatialCollider::default(),
         default_camera: CameraSpawn {
             pos: Vec3::ZERO,
@@ -854,7 +854,7 @@ pub fn run_test_m7(
     let t_pack = Instant::now();
     let bytes = encode_esm_index(esm);
     let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if ver != PACK_SCHEMA_VERSION || ver != 21 {
+    if ver != PACK_SCHEMA_VERSION || ver < 21 {
         return Err(format!("expected obidx version 21, got {ver}"));
     }
     let dec = decode_esm_index(&bytes, PathBuf::new())

@@ -9,8 +9,8 @@ use openbryo_formats::math::Vec3;
 
 use crate::portal::{describe_cell_id, describe_owner_at_pos, ActorWorldPlacement, PortalNode};
 use crate::radiant::{
-    actor_facing_yaw_rad, slerp_yaw_rad, PackageLifecycleKind, PortalTransitionEvent,
-    RadiantAiState, RadiantTickEvents,
+    apply_actor_gaze_toward, PackageLifecycleKind, PortalTransitionEvent, RadiantAiState,
+    RadiantTickEvents,
 };
 use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, RpgState};
 use crate::scene::{DoorCellTarget, Scene};
@@ -2147,48 +2147,58 @@ impl ScriptDirector {
                 });
             }
 
-            // Smoothly orient speaker toward target (and target toward speaker!) in 3D!
+            // Smoothly orient speaker head (and root only when idle & >42°) toward target (and vice versa).
             if let Some(spk_idx) = scene
                 .actors
                 .iter()
                 .position(|a| a.form_id == line.speaker_ref_id)
             {
-                let target_pos = line
+                let player_eye = Vec3::new(player_pos.x, player_pos.y, player_pos.z + 104.0);
+                let target_eye = line
                     .target_ref_id
                     .and_then(|tid| {
                         if tid == PLAYER_REF_ID {
-                            Some(player_pos)
+                            Some(player_eye)
                         } else {
                             scene
                                 .actors
                                 .iter()
                                 .position(|a| a.form_id == tid)
-                                .map(|idx| runtimes[idx].pos)
+                                .map(|idx| {
+                                    let a = &scene.actors[idx];
+                                    let p = runtimes[idx].pos;
+                                    Vec3::new(
+                                        p.x,
+                                        p.y,
+                                        p.z + a.local_height * if a.is_creature { 0.68 } else { 0.86 },
+                                    )
+                                })
                         }
                     })
-                    .unwrap_or(player_pos);
+                    .unwrap_or(player_eye);
                 let spk_pos = runtimes[spk_idx].pos;
-                let dx = target_pos.x - spk_pos.x;
-                let dy = target_pos.y - spk_pos.y;
-                if dx * dx + dy * dy > 1.0 {
-                    let desired =
-                        actor_facing_yaw_rad(dx, dy, scene.actors[spk_idx].is_creature);
-                    let turn = if dt > 0.0 { dt * 6.5 } else { 1.0 };
-                    runtimes[spk_idx].yaw_rad =
-                        slerp_yaw_rad(runtimes[spk_idx].yaw_rad, desired, turn);
-                }
+                let spk_actor = &scene.actors[spk_idx];
+                apply_actor_gaze_toward(&mut runtimes[spk_idx], spk_actor, target_eye, dt, 6.5);
+                runtimes[spk_idx].slew_head_gaze(dt);
 
                 if let Some(tgt_id) = line.target_ref_id {
                     if let Some(tgt_idx) = scene.actors.iter().position(|a| a.form_id == tgt_id) {
-                        let tpos = runtimes[tgt_idx].pos;
-                        let tdx = spk_pos.x - tpos.x;
-                        let tdy = spk_pos.y - tpos.y;
-                        if tdx * tdx + tdy * tdy > 1.0 {
-                            let desired =
-                                actor_facing_yaw_rad(tdx, tdy, scene.actors[tgt_idx].is_creature);
-                            let turn = if dt > 0.0 { dt * 6.0 } else { 1.0 };
-                            runtimes[tgt_idx].yaw_rad =
-                                slerp_yaw_rad(runtimes[tgt_idx].yaw_rad, desired, turn);
+                        if tgt_idx != spk_idx {
+                            let spk_eye = Vec3::new(
+                                spk_pos.x,
+                                spk_pos.y,
+                                spk_pos.z
+                                    + spk_actor.local_height
+                                        * if spk_actor.is_creature { 0.68 } else { 0.86 },
+                            );
+                            apply_actor_gaze_toward(
+                                &mut runtimes[tgt_idx],
+                                &scene.actors[tgt_idx],
+                                spk_eye,
+                                dt,
+                                6.0,
+                            );
+                            runtimes[tgt_idx].slew_head_gaze(dt);
                         }
                     }
                 }
@@ -3790,7 +3800,7 @@ mod tests {
             }],
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(-225.0, -255.0, 3560.0),
@@ -3991,7 +4001,7 @@ mod tests {
             }],
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4156,7 +4166,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4367,7 +4377,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4615,7 +4625,7 @@ mod tests {
             markers: Vec::new(),
             triggers: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             building_footprints: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {

@@ -1014,6 +1014,10 @@ pub struct HudState {
     pub enemy_bar: Option<EnemyBarState>,
     pub hitmarker: Option<HitMarkerState>,
     pub damage_flash: f32,
+    /// Optional translucent fullscreen underwater tint `[r, g, b, a]` while camera eye is submerged.
+    pub underwater_tint_rgba: Option<[u8; 4]>,
+    /// Remaining underwater breath ratio `[0.0..=1.0]` (shown when `< 1.0`).
+    pub breath_fraction: Option<f32>,
     /// Fullscreen cross-fade alpha (`0.0` = clear, `1.0` = black) for scene transitions & clinic wake-up.
     pub scene_fade_alpha: f32,
     /// When true, renders the Doc Mitchell clinic wake-up warm vignette & opening eyelids effect.
@@ -1069,6 +1073,8 @@ impl Default for HudState {
             enemy_bar: None,
             hitmarker: None,
             damage_flash: 0.0,
+            underwater_tint_rgba: None,
+            breath_fraction: None,
             scene_fade_alpha: 0.0,
             scene_fade_warm: false,
             imad_fade_rgba: [0.0; 4],
@@ -1398,6 +1404,28 @@ impl HudRenderer {
                     cv.verts
                 }
                 _ => {
+                // Translucent underwater tint while camera eye is submerged (no shader discard).
+                if let Some(tint) = state.underwater_tint_rgba {
+                    if tint[3] > 0 {
+                        cv.rect(0.0, 0.0, w, h, tint);
+                    }
+                }
+                // Compact breath bar while underwater or refilling breath.
+                if let Some(frac) = state.breath_fraction {
+                    let f = frac.clamp(0.0, 1.0);
+                    let bw = 152.0 * s;
+                    let bh = 7.0 * s;
+                    let bx = (w - bw) * 0.5;
+                    let by = h - 54.0 * s;
+                    let pad = 2.0 * s;
+                    cv.rect(bx - pad, by - pad, bw + pad * 2.0, bh + pad * 2.0, [8, 16, 20, 185]);
+                    let fill_col = if f < 0.25 {
+                        [235, 118, 62, 230]
+                    } else {
+                        [108, 214, 226, 220]
+                    };
+                    cv.rect(bx, by, bw * f, bh, fill_col);
+                }
                 // Red damage vignette flash along viewport edges
                 if state.damage_flash > 0.01 {
                     let a = (state.damage_flash.clamp(0.0, 1.0) * 145.0) as u8;

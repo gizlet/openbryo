@@ -16,9 +16,10 @@ use crate::layer3::{
     degrade_armor_condition, degrade_weapon_condition, resolve_hit_limb, ActiveEffect,
     ActorStatModifiers, GmstRules, Limb, PerkModifiers, RadiationStage,
 };
-use crate::physics::{SpatialCollider, PLAYER_GRAVITY};
+use crate::physics::{actor_capsule_dims, SpatialCollider, PLAYER_GRAVITY};
 use crate::polish::speaking_offsets_from_lip;
 use crate::portal::WorldActorRegistry;
+use crate::radiant::{actor_facing_yaw_rad, actor_forward_xy};
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 use crate::stage2::{
@@ -479,11 +480,8 @@ pub fn compute_dialogue_camera_target(
     let dy = player_eye.y - actor_pos.y;
     let npc_yaw_rad = if dx * dx + dy * dy < 1e-4 {
         0.0
-    } else if is_creature {
-        dx.atan2(dy)
     } else {
-        // Humanoid idle skeletons face local `-X` (`(-cos(yaw), +sin(yaw))` under `from_refr_euler`).
-        dy.atan2(-dx)
+        actor_facing_yaw_rad(dx, dy, is_creature)
     };
 
     DialogueCameraTarget {
@@ -857,6 +855,8 @@ pub struct RpgState {
     pub gmst: GmstRules,
     /// Route A Phase 3: accumulated radiation (`0.0..=1000.0` RADs) driving FNV Radiation Sickness tiers.
     pub rads: f32,
+    /// Remaining underwater breath in seconds (drains while submerged, max `25 + 3 * END`).
+    pub breath_secs: f32,
     /// Route A Phase 3: active timed `ALCH`/`MGEF` effects persisted across frames & `SaveData` v6.
     pub active_effects: Vec<ActiveEffect>,
     /// Route A Phase 3: owned real ESM `PERK`s (`perk_form_id -> rank`).
@@ -1074,6 +1074,7 @@ impl Default for RpgState {
             world_actors: WorldActorRegistry::new(),
             gmst: GmstRules::legacy_default(),
             rads: 0.0,
+            breath_secs: 30.0,
             active_effects: Vec::new(),
             esm_perks: HashMap::new(),
             limb_conditions: [100.0; 6],
@@ -1196,6 +1197,7 @@ impl RpgState {
         s.weapon_holstered = true;
         s.discovered_locations.clear();
         s.god_mode = false;
+        s.breath_secs = s.max_breath_secs();
 
         // Seed runtime globals from FalloutNV.esm GLOB defaults
         for (&gid, glob) in &esm.globals {
@@ -1315,6 +1317,12 @@ impl RpgState {
         let end = self.effective_special()[2];
         (((end.saturating_sub(1)) as f32) * 2.0 + self.cached_stat_mods.rad_resist_bonus)
             .clamp(0.0, 85.0)
+    }
+
+    /// Maximum underwater breath duration in seconds (`25 + 3 * END`).
+    #[inline]
+    pub fn max_breath_secs(&self) -> f32 {
+        25.0 + (self.special[2].clamp(1, 10) as f32) * 3.0
     }
 
     pub fn add_rads(&mut self, delta: f32, esm: &EsmIndex) {
@@ -4627,7 +4635,8 @@ pub fn evaluate_stealth(q: &StealthQuery<'_>) -> StealthEvaluation {
             .map(|hit_d| hit_d >= eye_dist - 26.0)
             .unwrap_or(true);
 
-        let fwd = Vec3::new(rt.yaw_rad.sin(), rt.yaw_rad.cos(), 0.0);
+        let (fx, fy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
+        let fwd = Vec3::new(fx, fy, 0.0);
         let horiz = Vec3::new(to_player.x, to_player.y, 0.0).normalize_or_z();
         let facing_dot = fwd.dot(horiz);
         let facing_mult = if facing_dot > 0.35 {
@@ -4818,6 +4827,14 @@ pub struct ActorRuntime {
     pub pos: Vec3,
     pub home_pos: Vec3,
     pub yaw_rad: f32,
+    /// Current skeletal head-tracking yaw (radians, positive = turn RIGHT / CW from above).
+    pub head_yaw_rad: f32,
+    /// Current skeletal head-tracking pitch (radians, positive = look UP).
+    pub head_pitch_rad: f32,
+    /// Target skeletal head-tracking yaw written by `Look` / `SayTo` / dialogue gaze.
+    pub target_head_yaw_rad: f32,
+    /// Target skeletal head-tracking pitch written by `Look` / `SayTo` / dialogue gaze.
+    pub target_head_pitch_rad: f32,
     pub death_pitch: f32,
     /// Directional death collapse roll angle (radians) driven by impact impulse relative to facing.
     pub death_roll: f32,
@@ -4899,6 +4916,23 @@ pub struct ActorRenderPose {
 impl ActorRuntime {
     pub fn is_alive_active(&self) -> bool {
         !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
+    }
+
+    /// Smoothly slew `head_yaw_rad` / `head_pitch_rad` toward their targets (`~6.0 rad/s`),
+    /// resetting cleanly to `0.0` when dead or inactive.
+    pub fn slew_head_gaze(&mut self, dt: f32) {
+        if !self.is_alive_active() {
+            self.head_yaw_rad = 0.0;
+            self.head_pitch_rad = 0.0;
+            self.target_head_yaw_rad = 0.0;
+            self.target_head_pitch_rad = 0.0;
+            return;
+        }
+        let max_step = if dt > 0.0 { dt.clamp(0.0001, 0.1) * 6.0 } else { 1.0 };
+        let dy = (self.target_head_yaw_rad - self.head_yaw_rad).clamp(-max_step, max_step);
+        let dp = (self.target_head_pitch_rad - self.head_pitch_rad).clamp(-max_step, max_step);
+        self.head_yaw_rad += dy;
+        self.head_pitch_rad += dp;
     }
 
     /// Authentic Fallout `GetKnockedState` value: `0=standing, 1=knocked_down, 2=getting_up`.
@@ -5179,6 +5213,10 @@ impl ActorRuntime {
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
                     yaw_rad: yaw_rad_eff,
+                    head_yaw_rad: 0.0,
+                    head_pitch_rad: 0.0,
+                    target_head_yaw_rad: 0.0,
+                    target_head_pitch_rad: 0.0,
                     death_pitch: if is_dead && a.skin_rig.is_none() {
                         std::f32::consts::FRAC_PI_2
                     } else {
@@ -5230,6 +5268,14 @@ impl ActorRuntime {
     }
 
     pub fn to_render_pose(&self) -> ActorRenderPose {
+        let suppress_root_turn = matches!(
+            self.state,
+            ActorAiState::Walk
+                | ActorAiState::Follow
+                | ActorAiState::Chase
+                | ActorAiState::Attack
+                | ActorAiState::Sit
+        );
         let (speak_nod, speak_turn, speak_roll) =
             if (self.speaking_level > 0.005 || self.lip_pose.active)
                 && self.state != ActorAiState::Dead
@@ -5239,7 +5285,7 @@ impl ActorRuntime {
                     self.speaking_level,
                     self.speaking_phase,
                 );
-                if self.lip_pose.active {
+                let (nod, turn, roll) = if self.lip_pose.active {
                     (off.head_pitch_rad * 0.65, off.head_yaw_rad * 0.75, off.head_roll_rad * 0.65)
                 } else {
                     let p = self.speaking_phase;
@@ -5248,6 +5294,11 @@ impl ActorRuntime {
                         * self.speaking_level;
                     let turn = (p * 5.6).sin() * 0.055 * self.speaking_level;
                     (nod, turn, 0.0)
+                };
+                if suppress_root_turn {
+                    (nod * 0.2, 0.0, roll * 0.2)
+                } else {
+                    (nod, turn, roll)
                 }
             } else {
                 (0.0, 0.0, 0.0)
@@ -5424,6 +5475,10 @@ pub fn step_actors_ai_with_esm(
             continue;
         }
         if rt.state == ActorAiState::Dead {
+            rt.head_yaw_rad = 0.0;
+            rt.head_pitch_rad = 0.0;
+            rt.target_head_yaw_rad = 0.0;
+            rt.target_head_pitch_rad = 0.0;
             rt.death_anim_time += dt;
             let mut moved = rt.step_knockback(dt, collider);
             // Smoothly settle directional death collapse pose aligned with knockback impulse.
@@ -5504,6 +5559,7 @@ pub fn step_actors_ai_with_esm(
             }
         }
 
+        let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
         let Some((target_dist, target)) = chosen_target else {
             if rt.following_player {
                 if steer_followers {
@@ -5511,13 +5567,13 @@ pub fn step_actors_ai_with_esm(
                     let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
                     if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
                         rt.state = ActorAiState::Follow;
-                        rt.yaw_rad = to_p.x.atan2(to_p.y);
+                        rt.yaw_rad = actor_facing_yaw_rad(to_p.x, to_p.y, actor.is_creature);
                         let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
                         if step > 1e-3 && hdist > 1e-3 {
                             let nx = to_p.x / hdist;
                             let ny = to_p.y / hdist;
                             let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
-                            let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                            let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
                             let gz = collider
                                 .ground_height_below(res.x, res.y, rt.pos.z + 56.0, 260.0)
                                 .map(|(z, _)| z)
@@ -5547,7 +5603,7 @@ pub fn step_actors_ai_with_esm(
         let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
 
         if horiz_dist > 1e-3 {
-            rt.yaw_rad = to_target.x.atan2(to_target.y);
+            rt.yaw_rad = actor_facing_yaw_rad(to_target.x, to_target.y, actor.is_creature);
         }
 
         if actor.has_ranged_weapon && !actor.is_creature {
@@ -5572,9 +5628,10 @@ pub fn step_actors_ai_with_esm(
                 1.0
             };
 
+            let (mfx, mfy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
             let muzzle = Vec3::new(
-                rt.pos.x + rt.yaw_rad.sin() * 24.0,
-                rt.pos.y + rt.yaw_rad.cos() * 24.0,
+                rt.pos.x + mfx * 24.0,
+                rt.pos.y + mfy * 24.0,
                 rt.pos.z + (actor.local_height * 0.76).max(80.0),
             );
             let aim_pt = Vec3::new(target_pos.x, target_pos.y, target_eye_z);
@@ -5627,7 +5684,7 @@ pub fn step_actors_ai_with_esm(
                     rt.pos.y + (move_dir.y / mlen) * step,
                     rt.pos.z,
                 );
-                let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
                 let gz = collider
                     .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
                     .map(|(z, _)| z)
@@ -5709,7 +5766,7 @@ pub fn step_actors_ai_with_esm(
                     let nx = to_target.x / horiz_dist;
                     let ny = to_target.y / horiz_dist;
                     let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
-                    let res = collider.resolve_capsule_horizontal(nxt, 24.0, 90.0, 28.0);
+                    let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
                     let gz = collider
                         .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
                         .map(|(z, _)| z)
@@ -5899,7 +5956,7 @@ pub fn fire_hitscan_shot_with_esm(
     let rt = &mut runtimes[actor_idx];
 
     let hit_point = origin.add(dir.scale(hit_t));
-    let limb = resolve_hit_limb(hit_point, rt.world_aabb, rt.yaw_rad);
+    let limb = resolve_hit_limb(hit_point, rt.world_aabb, rt.yaw_rad, actor.is_creature);
     let headshot = limb == Limb::Head;
 
     let (bptd_mult, bptd_hpct) = match esm {
@@ -6418,7 +6475,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -6798,13 +6855,14 @@ mod tests {
             StealthState::Standing
         );
         // Crouching far behind Joe Cobb with high Sneak -> Hidden
-        runtimes[0].yaw_rad = 0.0; // facing +Y away from player at (0,0)
+        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false); // facing +Y away from player at (0,0)
+        runtimes[1].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false); // Sunny also faces +Y away from player
         assert_eq!(
             compute_stealth_state(true, Vec3::ZERO, Vec3::new(0.0, 0.0, 64.0), 80, &actors, &runtimes, &collider),
             StealthState::Hidden
         );
         // Crouching right in front of Joe Cobb facing us -> Danger
-        runtimes[0].yaw_rad = std::f32::consts::PI; // facing -Y toward player
+        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, -1.0, false); // facing -Y toward player
         assert_eq!(
             compute_stealth_state(true, Vec3::new(0.0, 560.0, 0.0), Vec3::new(0.0, 560.0, 64.0), 15, &actors, &runtimes, &collider),
             StealthState::Danger
@@ -6849,7 +6907,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -7015,7 +7073,7 @@ mod tests {
         };
         let rpg = RpgState::default();
         let mut rts = ActorRuntime::from_scene_actors(&[witness.clone()], &rpg);
-        rts[0].yaw_rad = std::f32::consts::PI; // facing -Y
+        rts[0].yaw_rad = actor_facing_yaw_rad(0.0, -1.0, false); // facing -Y
 
         // 1. Far away at night -> Hidden
         let ev_hidden = evaluate_stealth(&StealthQuery {

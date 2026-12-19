@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress};
 
-use openbryo_formats::math::Aabb;
+use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
@@ -46,17 +46,30 @@ const MAX_UNCOMPRESSED_MESH_BYTES: usize = 128 * 1024 * 1024;
 /// Default bounded CPU cache budget for decoded local-space `StaticMesh`es (`16 MiB`).
 pub const DEFAULT_STATIC_MESH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Compact local-space Havok collision triangle stored inside `statics.obstm` (Pack v22+).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticCollisionTri {
+    pub verts: [Vec3; 3],
+    pub material: u8,
+}
+
 /// Decoded local-space static mesh entry stored in `statics.obstm`.
 #[derive(Clone, Debug)]
 pub struct StaticMesh {
     pub aabb: Aabb,
     pub batches: Vec<MeshBatch>,
+    /// True when the source NIF authored Havok `bhk*` collision (Pack v22+; `false` on v17–v21).
+    pub has_bhk: bool,
+    /// Solid-layer Havok collision triangles in local NIF space (preserved before QEM decimation).
+    pub collision_tris: Vec<StaticCollisionTri>,
 }
 
 impl StaticMesh {
     /// Approximate heap byte footprint (bytes) of this decoded `StaticMesh`.
     pub fn approx_bytes(&self) -> usize {
-        let mut total = std::mem::size_of::<Self>() + self.batches.capacity() * std::mem::size_of::<MeshBatch>();
+        let mut total = std::mem::size_of::<Self>()
+            + self.batches.capacity() * std::mem::size_of::<MeshBatch>()
+            + self.collision_tris.len() * std::mem::size_of::<StaticCollisionTri>();
         for b in &self.batches {
             total += b.vertices.len() * std::mem::size_of::<Vertex>()
                 + b.indices.len() * std::mem::size_of::<u32>()
@@ -75,6 +88,9 @@ impl StaticMesh {
     }
 
     pub fn opaque_triangle_count(&self) -> usize {
+        if self.has_bhk {
+            return self.collision_tris.len();
+        }
         self.batches
             .iter()
             .filter(|b| matches!(b.alpha_mode, AlphaMode::Opaque))
@@ -173,9 +189,15 @@ impl StaticMeshWriter {
         let opaque_triangle_count = mesh.opaque_triangle_count() as u32;
         let batch_count = mesh.batches.len().min(u16::MAX as usize) as u16;
 
-        let mut w = BinWriter::with_capacity(64 + mesh.vertex_count() * 18 + mesh.triangle_count() * 6);
+        let mut w = BinWriter::with_capacity(
+            64 + mesh.vertex_count() * 18
+                + mesh.triangle_count() * 6
+                + mesh.collision_tris.len() * 19,
+        );
         w.write_aabb(&mesh.aabb);
         write_mesh_batches_quantized(&mut w, &mesh.batches);
+        // Pack v22+: append compact Havok `bhk*` collision triangles (u16 quantized when span fits).
+        write_static_collision(&mut w, mesh.has_bhk, &mesh.collision_tris);
         let raw = w.into_bytes();
         let uncompressed_len = raw.len() as u32;
 
@@ -529,11 +551,137 @@ impl StaticMeshPack {
         let mut r = BinReader::new(&raw);
         let aabb = r.read_aabb()?;
         let batches = read_mesh_batches_quantized(&mut r)?;
-        let decoded = Arc::new(StaticMesh { aabb, batches });
+        let (has_bhk, collision_tris) = if self.version >= 22 && r.remaining() >= 1 {
+            read_static_collision(&mut r)?
+        } else {
+            (false, Vec::new())
+        };
+        let decoded = Arc::new(StaticMesh {
+            aabb,
+            batches,
+            has_bhk,
+            collision_tris,
+        });
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.insert(mesh_id, decoded))
     }
+}
+
+fn write_static_collision(w: &mut BinWriter, has_bhk: bool, tris: &[StaticCollisionTri]) {
+    w.write_bool(has_bhk);
+    if !has_bhk {
+        return;
+    }
+    w.write_u32(tris.len() as u32);
+    if tris.is_empty() {
+        return;
+    }
+    let mut pmin = [f32::INFINITY; 3];
+    let mut pmax = [f32::NEG_INFINITY; 3];
+    let mut all_finite = true;
+    for t in tris {
+        for v in t.verts {
+            let a = v.to_array();
+            for c in 0..3 {
+                if !a[c].is_finite() {
+                    all_finite = false;
+                } else {
+                    pmin[c] = pmin[c].min(a[c]);
+                    pmax[c] = pmax[c].max(a[c]);
+                }
+            }
+        }
+    }
+    let span = [pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]];
+    let use_u16 = all_finite
+        && pmin[0].is_finite()
+        && span.iter().all(|&s| s.is_finite() && s <= 65535.0);
+    w.write_bool(use_u16);
+    if use_u16 {
+        w.write_f32x3(pmin);
+        w.write_f32x3(pmax);
+        let q = |val: f32, mn: f32, sp: f32| -> u16 {
+            if sp <= 1e-6 {
+                0
+            } else {
+                (((val - mn) / sp) * 65535.0).round().clamp(0.0, 65535.0) as u16
+            }
+        };
+        for t in tris {
+            for v in t.verts {
+                w.write_u16(q(v.x, pmin[0], span[0]));
+                w.write_u16(q(v.y, pmin[1], span[1]));
+                w.write_u16(q(v.z, pmin[2], span[2]));
+            }
+            w.write_u8(t.material);
+        }
+    } else {
+        for t in tris {
+            for v in t.verts {
+                w.write_vec3(v);
+            }
+            w.write_u8(t.material);
+        }
+    }
+}
+
+fn read_static_collision(r: &mut BinReader<'_>) -> Result<(bool, Vec<StaticCollisionTri>)> {
+    let has_bhk = r.read_bool()?;
+    if !has_bhk {
+        return Ok((false, Vec::new()));
+    }
+    let n = r.read_u32()? as usize;
+    if n == 0 {
+        return Ok((true, Vec::new()));
+    }
+    let use_u16 = r.read_bool()?;
+    let mut out = Vec::with_capacity(n.min(262_144));
+    if use_u16 {
+        let pmin = r.read_f32x3()?;
+        let pmax = r.read_f32x3()?;
+        let step = [
+            (pmax[0] - pmin[0]) / 65535.0,
+            (pmax[1] - pmin[1]) / 65535.0,
+            (pmax[2] - pmin[2]) / 65535.0,
+        ];
+        let bytes = r.read_slice(
+            n.checked_mul(19)
+                .ok_or_else(|| FormatError::InvalidData(".obstm collision len overflow".into()))?,
+        )?;
+        let dq = |q: u16, mn: f32, mx: f32, st: f32| -> f32 {
+            if q == 65535 {
+                mx
+            } else {
+                mn + (q as f32) * st
+            }
+        };
+        for ch in bytes.chunks_exact(19) {
+            let rv = |o: usize| {
+                Vec3::new(
+                    dq(u16::from_le_bytes([ch[o], ch[o + 1]]), pmin[0], pmax[0], step[0]),
+                    dq(u16::from_le_bytes([ch[o + 2], ch[o + 3]]), pmin[1], pmax[1], step[1]),
+                    dq(u16::from_le_bytes([ch[o + 4], ch[o + 5]]), pmin[2], pmax[2], step[2]),
+                )
+            };
+            out.push(StaticCollisionTri {
+                verts: [rv(0), rv(6), rv(12)],
+                material: ch[18],
+            });
+        }
+    } else {
+        for _ in 0..n {
+            let v0 = r.read_vec3()?;
+            let v1 = r.read_vec3()?;
+            let v2 = r.read_vec3()?;
+            let material = r.read_u8()?;
+            out.push(StaticCollisionTri {
+                verts: [v0, v1, v2],
+                material,
+            });
+        }
+    }
+    Ok((true, out))
 }
 
 #[cfg(unix)]
@@ -616,6 +764,8 @@ mod tests {
                 aabb,
                 max_draw_dist: 0.0,
             }],
+            has_bhk: false,
+            collision_tris: Vec::new(),
         }
     }
 

@@ -821,6 +821,7 @@ impl SaveData {
                 GmstRules::from_esm(esm)
             },
             rads: self.rads.clamp(0.0, 1000.0),
+            breath_secs: 25.0 + (self.special[2].clamp(1, 10) as f32) * 3.0,
             active_effects: self.active_effects.clone(),
             esm_perks: esm_perks_map,
             limb_conditions: self.limb_conditions,

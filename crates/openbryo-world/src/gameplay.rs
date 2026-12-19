@@ -940,6 +940,7 @@ pub fn ensure_merchant_initialized(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockpickTargetKind {
     Door(usize),
+    SwingDoor(usize),
     Container(usize),
 }
 
@@ -2947,7 +2948,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider,
             default_camera: CameraSpawn {
                 pos: Vec3::new(0.0, 0.0, 100.0),

@@ -1,14 +1,19 @@
 //! Walkable first-person physics, spatial-grid triangle + terrain collision, and crosshair raycasting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::math::{Aabb, Vec3};
 
 use crate::terrain::TerrainHeightMap;
 
 const GRID_CELL_SIZE: f32 = 128.0;
-/// Minimum |normal.z| to treat a surface as walkable (~49 degrees max slope).
-const WALKABLE_NORMAL_Z: f32 = 0.65;
+/// Minimum normal.z to treat a surface as walkable (~49 degrees max slope).
+/// Shared between `ground_height_below` and `resolve_capsule_horizontal` so there is no snag deadband.
+pub const WALKABLE_NORMAL_Z: f32 = 0.65;
+/// Submerged foot-to-surface depth (units) to enter swimming mode.
+pub const SWIM_ENTER_DEPTH: f32 = 68.0;
+/// Submerged foot-to-surface depth (units) below which swimming mode exits (hysteresis).
+pub const SWIM_EXIT_DEPTH: f32 = 56.0;
 
 pub const PLAYER_RADIUS: f32 = 22.0;
 pub const PLAYER_STAND_HEIGHT: f32 = 120.0;
@@ -34,11 +39,26 @@ pub struct ColliderTri {
     pub max_y: f32,
     pub min_z: f32,
     pub max_z: f32,
+    /// FNV `HavokMaterial` byte (0 = Stone, 2 = Dirt, 5 = Metal, 9 = Wood, etc.).
+    pub havok_material: u8,
+    /// Optional owning `REFR` FormID (`0` for merged/terrain triangles), used for O(1) toggle.
+    pub refr_form_id: u32,
 }
 
 impl ColliderTri {
     #[inline]
     pub fn from_vertices(v0: Vec3, v1: Vec3, v2: Vec3) -> Self {
+        Self::from_vertices_tagged(v0, v1, v2, 0, 0)
+    }
+
+    #[inline]
+    pub fn from_vertices_tagged(
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        havok_material: u8,
+        refr_form_id: u32,
+    ) -> Self {
         let e1 = v1.sub(v0);
         let e2 = v2.sub(v0);
         let cross = e1.cross(e2);
@@ -59,6 +79,57 @@ impl ColliderTri {
             max_y: v0.y.max(v1.y).max(v2.y),
             min_z: v0.z.min(v1.z).min(v2.z),
             max_z: v0.z.max(v1.z).max(v2.z),
+            havok_material,
+            refr_form_id,
+        }
+    }
+}
+
+/// Allocation-free stack-first triangle-index deduplicator (spills to `HashSet` only past 64 unique IDs).
+struct SeenTris {
+    inline: [u32; 64],
+    len: usize,
+    overflow: Option<HashSet<u32>>,
+}
+
+impl SeenTris {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 64],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(set) = self.overflow.as_mut() {
+            set.clear();
+        }
+    }
+
+    /// Returns `true` if `idx` was not yet seen and inserts it.
+    #[inline]
+    fn insert(&mut self, idx: u32) -> bool {
+        if let Some(set) = self.overflow.as_mut() {
+            return set.insert(idx);
+        }
+        let slice = &self.inline[..self.len];
+        if slice.contains(&idx) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = idx;
+            self.len += 1;
+            true
+        } else {
+            let mut set = HashSet::with_capacity(128);
+            set.extend(self.inline.iter().copied());
+            set.insert(idx);
+            self.overflow = Some(set);
+            true
         }
     }
 }
@@ -68,6 +139,10 @@ impl ColliderTri {
 pub struct SpatialCollider {
     triangles: Vec<ColliderTri>,
     grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Oversized triangles spanning `> 64` grid cells on X or Y (checked alongside grid buckets).
+    large_tris: Vec<u32>,
+    /// Disabled owning `REFR` FormIDs (open non-`XTEL` doors, script-disabled barriers).
+    disabled_refs: HashSet<u32>,
     terrain: TerrainHeightMap,
 }
 
@@ -84,6 +159,10 @@ impl SpatialCollider {
         self.triangles.len()
     }
 
+    pub fn large_triangle_count(&self) -> usize {
+        self.large_tris.len()
+    }
+
     pub fn raw_triangles(&self) -> &[ColliderTri] {
         &self.triangles
     }
@@ -92,14 +171,48 @@ impl SpatialCollider {
         &self.grid
     }
 
+    /// Toggle solid collision for all triangles tagged with `refr_id` (`0` is ignored).
+    #[inline]
+    pub fn set_ref_disabled(&mut self, refr_id: u32, disabled: bool) {
+        if refr_id == 0 {
+            return;
+        }
+        if disabled {
+            self.disabled_refs.insert(refr_id);
+        } else {
+            self.disabled_refs.remove(&refr_id);
+        }
+    }
+
+    #[inline]
+    pub fn is_ref_disabled(&self, refr_id: u32) -> bool {
+        refr_id != 0 && self.disabled_refs.contains(&refr_id)
+    }
+
+    pub fn clear_disabled_refs(&mut self) {
+        self.disabled_refs.clear();
+    }
+
     pub fn from_raw(
         triangles: Vec<ColliderTri>,
         grid: HashMap<(i32, i32), Vec<u32>>,
         terrain: TerrainHeightMap,
     ) -> Self {
+        let mut large_tris = Vec::new();
+        for (i, tri) in triangles.iter().enumerate() {
+            let gx0 = (tri.min_x / GRID_CELL_SIZE).floor() as i32;
+            let gx1 = (tri.max_x / GRID_CELL_SIZE).floor() as i32;
+            let gy0 = (tri.min_y / GRID_CELL_SIZE).floor() as i32;
+            let gy1 = (tri.max_y / GRID_CELL_SIZE).floor() as i32;
+            if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+                large_tris.push(i as u32);
+            }
+        }
         Self {
             triangles,
             grid,
+            large_tris,
+            disabled_refs: HashSet::new(),
             terrain,
         }
     }
@@ -118,15 +231,17 @@ impl SpatialCollider {
     ) -> Self {
         let mut grid: HashMap<(i32, i32), Vec<u32>> =
             HashMap::with_capacity((triangles.len() / 16).max(16));
+        let mut large_tris = Vec::new();
         for (i, tri) in triangles.iter().enumerate() {
             let gx0 = (tri.min_x / GRID_CELL_SIZE).floor() as i32;
             let gx1 = (tri.max_x / GRID_CELL_SIZE).floor() as i32;
             let gy0 = (tri.min_y / GRID_CELL_SIZE).floor() as i32;
             let gy1 = (tri.max_y / GRID_CELL_SIZE).floor() as i32;
+            let idx = i as u32;
             if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+                large_tris.push(idx);
                 continue;
             }
-            let idx = i as u32;
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
                     grid.entry((gx, gy)).or_default().push(idx);
@@ -136,11 +251,25 @@ impl SpatialCollider {
         Self {
             triangles,
             grid,
+            large_tris,
+            disabled_refs: HashSet::new(),
             terrain,
         }
     }
 
+    #[inline]
     pub fn add_triangle(&mut self, v0: Vec3, v1: Vec3, v2: Vec3) {
+        self.add_triangle_tagged(v0, v1, v2, 0, 0);
+    }
+
+    pub fn add_triangle_tagged(
+        &mut self,
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        havok_material: u8,
+        refr_form_id: u32,
+    ) {
         let e1 = v1.sub(v0);
         let e2 = v2.sub(v0);
         let cross = e1.cross(e2);
@@ -155,6 +284,15 @@ impl SpatialCollider {
         let max_y = v0.y.max(v1.y).max(v2.y);
         let min_z = v0.z.min(v1.z).min(v2.z);
         let max_z = v0.z.max(v1.z).max(v2.z);
+        if !(min_x.is_finite()
+            && max_x.is_finite()
+            && min_y.is_finite()
+            && max_y.is_finite()
+            && min_z.is_finite()
+            && max_z.is_finite())
+        {
+            return;
+        }
 
         let idx = self.triangles.len() as u32;
         self.triangles.push(ColliderTri {
@@ -168,14 +306,16 @@ impl SpatialCollider {
             max_y,
             min_z,
             max_z,
+            havok_material,
+            refr_form_id,
         });
 
         let gx0 = (min_x / GRID_CELL_SIZE).floor() as i32;
         let gx1 = (max_x / GRID_CELL_SIZE).floor() as i32;
         let gy0 = (min_y / GRID_CELL_SIZE).floor() as i32;
         let gy1 = (max_y / GRID_CELL_SIZE).floor() as i32;
-        // Clamp degenerate huge triangles from polluting thousands of cells.
         if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+            self.large_tris.push(idx);
             return;
         }
         for gy in gy0..=gy1 {
@@ -187,6 +327,7 @@ impl SpatialCollider {
 
     /// Sample the highest walkable surface (terrain or mesh triangle) at `(x, y)` whose Z lies
     /// within `[max_z - max_drop, max_z]`. Uses a 5-point foot footprint to bridge tiny mesh seams.
+    #[inline]
     pub fn ground_height_below(
         &self,
         x: f32,
@@ -194,14 +335,28 @@ impl SpatialCollider {
         max_z: f32,
         max_drop: f32,
     ) -> Option<(f32, Vec3)> {
-        let min_z = max_z - max_drop;
-        let mut best: Option<(f32, Vec3)> = None;
+        self.ground_height_below_with_mat(x, y, max_z, max_drop)
+            .map(|(z, n, _)| (z, n))
+    }
 
-        // 1. Continuous terrain heightfield
+    /// Like [`ground_height_below`], also returning the FNV `HavokMaterial` byte (`2` = Dirt for terrain).
+    pub fn ground_height_below_with_mat(
+        &self,
+        x: f32,
+        y: f32,
+        max_z: f32,
+        max_drop: f32,
+    ) -> Option<(f32, Vec3, u8)> {
+        let min_z = max_z - max_drop;
+        let mut best: Option<(f32, Vec3, u8)> = None;
+
+        // 1. Continuous terrain heightfield (reject overly steep cliffs so player can't walk up vertical walls)
         if let Some(th) = self.terrain.sample(x, y) {
             if th <= max_z && th >= min_z {
                 let n = self.terrain.sample_normal(x, y).unwrap_or(Vec3::Z);
-                best = Some((th, n));
+                if n.z >= WALKABLE_NORMAL_Z {
+                    best = Some((th, n, 2)); // Default terrain material: Dirt
+                }
             }
         }
 
@@ -219,43 +374,47 @@ impl SpatialCollider {
         let gx1 = ((x + r) / GRID_CELL_SIZE).floor() as i32;
         let gy0 = ((y - r) / GRID_CELL_SIZE).floor() as i32;
         let gy1 = ((y + r) / GRID_CELL_SIZE).floor() as i32;
+        let need_dedup = gx0 != gx1 || gy0 != gy1 || !self.large_tris.is_empty();
+        let mut seen = SeenTris::new();
 
-        for gy in gy0..=gy1 {
-            for gx in gx0..=gx1 {
-                let Some(list) = self.grid.get(&(gx, gy)) else {
-                    continue;
-                };
-                for &ti in list {
-                    let tri = &self.triangles[ti as usize];
-                    if tri.normal.z.abs() < WALKABLE_NORMAL_Z {
-                        continue;
-                    }
-                    if tri.min_z > max_z || tri.max_z < min_z {
-                        continue;
-                    }
-                    if tri.max_x < x - r || tri.min_x > x + r || tri.max_y < y - r || tri.min_y > y + r {
-                        continue;
-                    }
-                    for &(px, py) in &probes {
-                        if let Some(z) = eval_triangle_z_at_xy(tri, px, py) {
-                            if z <= max_z && z >= min_z {
-                                let better = match best {
-                                    Some((bz, _)) => z > bz,
-                                    None => true,
-                                };
-                                if better {
-                                    let up_n = if tri.normal.z >= 0.0 {
-                                        tri.normal
-                                    } else {
-                                        tri.normal.scale(-1.0)
-                                    };
-                                    best = Some((z, up_n));
-                                }
-                            }
-                        }
+        let mut test_tri = |ti: u32, best: &mut Option<(f32, Vec3, u8)>| {
+            if need_dedup && !seen.insert(ti) {
+                return;
+            }
+            let tri = &self.triangles[ti as usize];
+            if self.is_ref_disabled(tri.refr_form_id) {
+                return;
+            }
+            // Require upward-facing normal so undersides of ceilings cannot be stood upon.
+            if tri.normal.z < WALKABLE_NORMAL_Z {
+                return;
+            }
+            if tri.min_z > max_z || tri.max_z < min_z {
+                return;
+            }
+            if tri.max_x < x - r || tri.min_x > x + r || tri.max_y < y - r || tri.min_y > y + r {
+                return;
+            }
+            for &(px, py) in &probes {
+                if let Some(z) = eval_triangle_z_at_xy(tri, px, py) {
+                    if z <= max_z && z >= min_z && best.map(|(bz, _, _)| z > bz).unwrap_or(true) {
+                        *best = Some((z, tri.normal, tri.havok_material));
                     }
                 }
             }
+        };
+
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                if let Some(list) = self.grid.get(&(gx, gy)) {
+                    for &ti in list {
+                        test_tri(ti, &mut best);
+                    }
+                }
+            }
+        }
+        for &ti in &self.large_tris {
+            test_tri(ti, &mut best);
         }
 
         best
@@ -266,26 +425,57 @@ impl SpatialCollider {
         let max_z = start_z + max_rise;
         let gx = (x / GRID_CELL_SIZE).floor() as i32;
         let gy = (y / GRID_CELL_SIZE).floor() as i32;
-        let list = self.grid.get(&(gx, gy))?;
         let mut best: Option<f32> = None;
-        for &ti in list {
-            let tri = &self.triangles[ti as usize];
-            if tri.normal.z.abs() < 0.5 || tri.max_z < start_z || tri.min_z > max_z {
-                continue;
-            }
-            if let Some(z) = eval_triangle_z_at_xy(tri, x, y) {
-                if z >= start_z && z <= max_z {
-                    best = Some(match best {
-                        Some(b) => b.min(z),
-                        None => z,
-                    });
+        let check_list = |list: &[u32], best: &mut Option<f32>| {
+            for &ti in list {
+                let tri = &self.triangles[ti as usize];
+                if self.is_ref_disabled(tri.refr_form_id) {
+                    continue;
+                }
+                if tri.normal.z.abs() < 0.5 || tri.max_z < start_z || tri.min_z > max_z {
+                    continue;
+                }
+                if tri.max_x < x || tri.min_x > x || tri.max_y < y || tri.min_y > y {
+                    continue;
+                }
+                if let Some(z) = eval_triangle_z_at_xy(tri, x, y) {
+                    if z >= start_z && z <= max_z {
+                        *best = Some(best.map(|b| b.min(z)).unwrap_or(z));
+                    }
                 }
             }
+        };
+        if let Some(list) = self.grid.get(&(gx, gy)) {
+            check_list(list, &mut best);
+        }
+        if !self.large_tris.is_empty() {
+            check_list(&self.large_tris, &mut best);
         }
         best
     }
 
-    /// Resolve horizontal capsule penetration against solid walls/obstacles above `foot_z + step_height`.
+    /// Multi-point (center + 4 compass offsets at `0.7 * radius`) ceiling check for a capsule.
+    pub fn ceiling_height_above_capsule(
+        &self,
+        x: f32,
+        y: f32,
+        radius: f32,
+        start_z: f32,
+        max_rise: f32,
+    ) -> Option<f32> {
+        let off = radius * 0.7;
+        let pts = [(x, y), (x + off, y), (x - off, y), (x, y + off), (x, y - off)];
+        let mut lowest: Option<f32> = None;
+        for (px, py) in pts {
+            if let Some(cz) = self.ceiling_height_above(px, py, start_z, max_rise) {
+                lowest = Some(lowest.map(|b| b.min(cz)).unwrap_or(cz));
+            }
+        }
+        lowest
+    }
+
+    /// Resolve horizontal capsule penetration against solid walls/obstacles above `foot_z + step_height`
+    /// using exact vertical segment-vs-triangle closest-point pushout.
     pub fn resolve_capsule_horizontal(
         &self,
         mut pos: Vec3,
@@ -293,13 +483,12 @@ impl SpatialCollider {
         height: f32,
         step_height: f32,
     ) -> Vec3 {
-        let z_low = pos.z + step_height + radius * 0.35;
-        let z_mid = pos.z + height * 0.55;
-        let z_high = (pos.z + height - radius * 0.6).max(z_low);
-        let sphere_zs = [z_low, z_mid, z_high];
         let cap_min_z = pos.z + step_height;
         let cap_max_z = pos.z + height;
+        let seg_b_z = (pos.z + height - radius).max(cap_min_z);
+        let seg_a_z = (cap_min_z + 1.0).min(seg_b_z);
         let r2 = radius * radius;
+        let mut seen = SeenTris::new();
 
         for _iter in 0..4 {
             let mut moved = false;
@@ -307,50 +496,79 @@ impl SpatialCollider {
             let gx1 = ((pos.x + radius) / GRID_CELL_SIZE).floor() as i32;
             let gy0 = ((pos.y - radius) / GRID_CELL_SIZE).floor() as i32;
             let gy1 = ((pos.y + radius) / GRID_CELL_SIZE).floor() as i32;
+            let need_dedup = gx0 != gx1 || gy0 != gy1 || !self.large_tris.is_empty();
+            if need_dedup {
+                seen.clear();
+            }
+
+            let mut test_tri = |ti: u32, pos: &mut Vec3, moved: &mut bool| {
+                if need_dedup && !seen.insert(ti) {
+                    return;
+                }
+                let tri = &self.triangles[ti as usize];
+                if self.is_ref_disabled(tri.refr_form_id) {
+                    return;
+                }
+                if tri.max_z <= cap_min_z || tri.min_z >= cap_max_z {
+                    return;
+                }
+                if tri.max_x < pos.x - radius
+                    || tri.min_x > pos.x + radius
+                    || tri.max_y < pos.y - radius
+                    || tri.min_y > pos.y + radius
+                {
+                    return;
+                }
+                // Walkable floors & ceilings are handled vertically; align threshold with WALKABLE_NORMAL_Z.
+                if tri.normal.z.abs() >= WALKABLE_NORMAL_Z {
+                    return;
+                }
+                let seg_a = Vec3::new(pos.x, pos.y, seg_a_z);
+                let seg_b = Vec3::new(pos.x, pos.y, seg_b_z);
+                let (ps, pt) = closest_points_segment_triangle(seg_a, seg_b, tri.v0, tri.v1, tri.v2);
+                let diff = ps.sub(pt);
+                let dist_sq = diff.length_sq();
+                if dist_sq < r2 {
+                    let dist = dist_sq.sqrt();
+                    let pen = radius - dist;
+                    let (nx, ny) = if dist > 1e-4 {
+                        let hlen = (diff.x * diff.x + diff.y * diff.y).sqrt();
+                        if hlen > 1e-4 {
+                            (diff.x / hlen, diff.y / hlen)
+                        } else {
+                            let nh = (tri.normal.x * tri.normal.x + tri.normal.y * tri.normal.y).sqrt();
+                            if nh > 1e-4 {
+                                (tri.normal.x / nh, tri.normal.y / nh)
+                            } else {
+                                return;
+                            }
+                        }
+                    } else {
+                        let nh = (tri.normal.x * tri.normal.x + tri.normal.y * tri.normal.y).sqrt();
+                        if nh > 1e-4 {
+                            (tri.normal.x / nh, tri.normal.y / nh)
+                        } else {
+                            return;
+                        }
+                    };
+                    let push = pen.min(radius);
+                    pos.x += nx * push;
+                    pos.y += ny * push;
+                    *moved = true;
+                }
+            };
 
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
-                    let Some(list) = self.grid.get(&(gx, gy)) else {
-                        continue;
-                    };
-                    for &ti in list {
-                        let tri = &self.triangles[ti as usize];
-                        if tri.max_z <= cap_min_z || tri.min_z >= cap_max_z {
-                            continue;
-                        }
-                        if tri.max_x < pos.x - radius
-                            || tri.min_x > pos.x + radius
-                            || tri.max_y < pos.y - radius
-                            || tri.min_y > pos.y + radius
-                        {
-                            continue;
-                        }
-                        // Flat floors/ceilings are handled vertically; only push horizontally against
-                        // walls, furniture sides, steep slopes, or solid obstacles in the torso band.
-                        if tri.normal.z.abs() >= 0.85 {
-                            continue;
-                        }
-
-                        for &sz in &sphere_zs {
-                            let center = Vec3::new(pos.x, pos.y, sz);
-                            let cp = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
-                            let diff = center.sub(cp);
-                            let dist_sq = diff.length_sq();
-                            if dist_sq < r2 && dist_sq > 1e-8 {
-                                let dist = dist_sq.sqrt();
-                                let pen = radius - dist;
-                                let hlen = (diff.x * diff.x + diff.y * diff.y).sqrt();
-                                if hlen > 1e-4 {
-                                    // Project pushout onto XY plane to keep horizontal wall slide crisp.
-                                    let push = pen.min(radius);
-                                    pos.x += (diff.x / hlen) * push;
-                                    pos.y += (diff.y / hlen) * push;
-                                    moved = true;
-                                }
-                            }
+                    if let Some(list) = self.grid.get(&(gx, gy)) {
+                        for &ti in list {
+                            test_tri(ti, &mut pos, &mut moved);
                         }
                     }
                 }
+            }
+            for &ti in &self.large_tris {
+                test_tri(ti, &mut pos, &mut moved);
             }
             if !moved {
                 break;
@@ -368,13 +586,27 @@ impl SpatialCollider {
     /// Cast a ray from `origin` along unit `dir` up to `max_dist`, returning
     /// `(hit_point, surface_normal, t)` against solid collider triangles and exterior `LAND` terrain.
     /// The returned `surface_normal` is unit-length and oriented against `dir` (`normal.dot(dir) <= 0`).
+    #[inline]
     pub fn raycast_hit(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(Vec3, Vec3, f32)> {
+        self.raycast_hit_with_mat(origin, dir, max_dist)
+            .map(|(p, n, t, _)| (p, n, t))
+    }
+
+    /// Like [`raycast_hit`], also returning the FNV `HavokMaterial` byte (`2` = Dirt for terrain).
+    pub fn raycast_hit_with_mat(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<(Vec3, Vec3, f32, u8)> {
         if !max_dist.is_finite() || max_dist <= 0.0 {
             return None;
         }
         let mut best = max_dist;
         let mut best_normal = Vec3::Z;
+        let mut best_mat = 0u8;
         let mut hit_any = false;
+        let mut seen = SeenTris::new();
 
         // 1. March 2D uniform grid cells along XY projection of the ray.
         let mut gx = (origin.x / GRID_CELL_SIZE).floor() as i32;
@@ -410,6 +642,7 @@ impl SpatialCollider {
         } else {
             f32::INFINITY
         };
+        let need_dedup = gx != end_gx || gy != end_gy || !self.large_tris.is_empty();
 
         let mut t_cell_enter = 0.0f32;
         for _ in 0..256 {
@@ -418,7 +651,13 @@ impl SpatialCollider {
             }
             if let Some(list) = self.grid.get(&(gx, gy)) {
                 for &ti in list {
+                    if need_dedup && !seen.insert(ti) {
+                        continue;
+                    }
                     let tri = &self.triangles[ti as usize];
+                    if self.is_ref_disabled(tri.refr_form_id) {
+                        continue;
+                    }
                     if let Some(t) = ray_triangle_hit(origin, dir, tri.v0, tri.v1, tri.v2, best) {
                         if t < best {
                             best = t;
@@ -427,6 +666,7 @@ impl SpatialCollider {
                             } else {
                                 tri.normal
                             };
+                            best_mat = tri.havok_material;
                             hit_any = true;
                         }
                     }
@@ -443,6 +683,27 @@ impl SpatialCollider {
                 t_cell_enter = t_max_y;
                 t_max_y += t_delta_y;
                 gy += step_y;
+            }
+        }
+        for &ti in &self.large_tris {
+            if need_dedup && !seen.insert(ti) {
+                continue;
+            }
+            let tri = &self.triangles[ti as usize];
+            if self.is_ref_disabled(tri.refr_form_id) {
+                continue;
+            }
+            if let Some(t) = ray_triangle_hit(origin, dir, tri.v0, tri.v1, tri.v2, best) {
+                if t < best {
+                    best = t;
+                    best_normal = if tri.normal.dot(dir) > 0.0 {
+                        tri.normal.scale(-1.0)
+                    } else {
+                        tri.normal
+                    };
+                    best_mat = tri.havok_material;
+                    hit_any = true;
+                }
             }
         }
 
@@ -477,6 +738,7 @@ impl SpatialCollider {
                             best = hi;
                             let tn = self.terrain.sample_normal(hp.x, hp.y).unwrap_or(Vec3::Z);
                             best_normal = if tn.dot(dir) > 0.0 { tn.scale(-1.0) } else { tn };
+                            best_mat = 2;
                             hit_any = true;
                         }
                         break;
@@ -492,7 +754,7 @@ impl SpatialCollider {
 
         if hit_any {
             let n = best_normal.normalize_or_z();
-            Some((origin.add(dir.scale(best)), n, best))
+            Some((origin.add(dir.scale(best)), n, best, best_mat))
         } else {
             None
         }
@@ -526,42 +788,55 @@ impl SpatialCollider {
             let gy0 = (min_y / GRID_CELL_SIZE).floor() as i32;
             let gy1 = (max_y / GRID_CELL_SIZE).floor() as i32;
             let r2 = r * r;
+            let need_dedup = gx0 != gx1 || gy0 != gy1 || !self.large_tris.is_empty();
+            let mut seen = SeenTris::new();
             // Sample sphere against triangles at end position (catching grazing corner/edge contacts).
             let limit_t = best.map(|(_, _, t)| t).unwrap_or(max_dist);
             let test_p = origin.add(dir.scale(limit_t));
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    let Some(list) = self.grid.get(&(gx, gy)) else {
-                        continue;
-                    };
-                    for &ti in list {
-                        let tri = &self.triangles[ti as usize];
-                        if tri.max_x < min_x
-                            || tri.min_x > max_x
-                            || tri.max_y < min_y
-                            || tri.min_y > max_y
-                            || tri.max_z < min_z
-                            || tri.min_z > max_z
-                        {
-                            continue;
-                        }
-                        let cp = closest_point_on_triangle(test_p, tri.v0, tri.v1, tri.v2);
-                        let diff = test_p.sub(cp);
-                        let d2 = diff.length_sq();
-                        if d2 < r2 && d2 > 1e-8 {
-                            let d = d2.sqrt();
-                            let n = diff.scale(1.0 / d);
-                            if n.dot(dir) < 0.05 {
-                                let pen = r - d;
-                                let denom = (-n.dot(dir)).max(0.25);
-                                let ct = (limit_t - pen / denom).clamp(0.0, limit_t);
-                                if best.map(|(_, _, bt)| ct < bt).unwrap_or(true) {
-                                    best = Some((cp, n, ct));
-                                }
-                            }
+            let mut test_tri = |ti: u32, best: &mut Option<(Vec3, Vec3, f32)>| {
+                if need_dedup && !seen.insert(ti) {
+                    return;
+                }
+                let tri = &self.triangles[ti as usize];
+                if self.is_ref_disabled(tri.refr_form_id) {
+                    return;
+                }
+                if tri.max_x < min_x
+                    || tri.min_x > max_x
+                    || tri.max_y < min_y
+                    || tri.min_y > max_y
+                    || tri.max_z < min_z
+                    || tri.min_z > max_z
+                {
+                    return;
+                }
+                let cp = closest_point_on_triangle(test_p, tri.v0, tri.v1, tri.v2);
+                let diff = test_p.sub(cp);
+                let d2 = diff.length_sq();
+                if d2 < r2 && d2 > 1e-8 {
+                    let d = d2.sqrt();
+                    let n = diff.scale(1.0 / d);
+                    if n.dot(dir) < 0.05 {
+                        let pen = r - d;
+                        let denom = (-n.dot(dir)).max(0.25);
+                        let ct = (limit_t - pen / denom).clamp(0.0, limit_t);
+                        if best.map(|(_, _, bt)| ct < bt).unwrap_or(true) {
+                            *best = Some((cp, n, ct));
                         }
                     }
                 }
+            };
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    if let Some(list) = self.grid.get(&(gx, gy)) {
+                        for &ti in list {
+                            test_tri(ti, &mut best);
+                        }
+                    }
+                }
+            }
+            for &ti in &self.large_tris {
+                test_tri(ti, &mut best);
             }
             // Terrain sphere contact at sweep end
             let check_t = best.map(|(_, _, t)| t).unwrap_or(max_dist);
@@ -673,6 +948,20 @@ pub struct PlayerController {
     pub seat_eye_z: f32,
     /// Standing foot position saved before sitting so standing back up never clips into chair geometry.
     pub saved_stand_foot: Vec3,
+    /// FNV `HavokMaterial` byte of the surface currently supporting the player (0=Stone, 2=Dirt, 5=Metal, 9=Wood).
+    pub ground_material: u8,
+    /// Positive downward impact speed (u/s) recorded on the tick of landing from a fall (0.0 otherwise or when swimming).
+    pub landed_impact_speed: f32,
+    /// True while swimming inside a water volume (`submerged_depth >= 68`, exit hysteresis `< 56`).
+    pub is_swimming: bool,
+    /// True while camera eye lies below the active water surface.
+    pub is_underwater: bool,
+    /// Depth of `foot_pos.z` below the active water surface (`0.0` when dry).
+    pub submerged_depth: f32,
+    /// Optional `WATR` FormID of the active water volume.
+    pub water_id: Option<u32>,
+    /// Active water surface Z supplied before `step()` via [`set_water_surface`].
+    water_surface_z: Option<f32>,
 }
 
 impl PlayerController {
@@ -694,14 +983,18 @@ impl PlayerController {
         };
 
         let mut grounded = false;
+        let mut ground_material = 0u8;
         if walk_mode {
             // Probe downward from slightly above the spawn feet to land cleanly on floor/porch/terrain.
-            if let Some((gz, _)) = collider.ground_height_below(foot.x, foot.y, foot.z + 96.0, 2048.0)
+            if let Some((gz, _, mat)) =
+                collider.ground_height_below_with_mat(foot.x, foot.y, foot.z + 96.0, 2048.0)
             {
                 foot.z = gz;
+                ground_material = mat;
                 grounded = true;
             } else if let Some(tz) = collider.terrain().sample(foot.x, foot.y) {
                 foot.z = tz;
+                ground_material = 2;
                 grounded = true;
             }
         }
@@ -718,7 +1011,41 @@ impl PlayerController {
             is_seated: false,
             seat_eye_z: foot.z + PLAYER_STAND_EYE,
             saved_stand_foot: foot,
+            ground_material,
+            landed_impact_speed: 0.0,
+            is_swimming: false,
+            is_underwater: false,
+            submerged_depth: 0.0,
+            water_id: None,
+            water_surface_z: None,
         }
+    }
+
+    /// Supply the active water plane `(height_z, water_form_id)` at the player's current XY before calling `step()`.
+    #[inline]
+    pub fn set_water_surface(&mut self, surface: Option<(f32, Option<u32>)>) {
+        match surface {
+            Some((z, wid)) => {
+                self.water_surface_z = Some(z);
+                self.water_id = wid;
+            }
+            None => {
+                self.water_surface_z = None;
+                self.water_id = None;
+            }
+        }
+    }
+
+    /// Reset transient swim & fall-impact state (on teleport, cell load, new game, or respawn).
+    #[inline]
+    pub fn reset_water_and_fall(&mut self) {
+        self.vel = Vec3::ZERO;
+        self.landed_impact_speed = 0.0;
+        self.is_swimming = false;
+        self.is_underwater = false;
+        self.submerged_depth = 0.0;
+        self.water_id = None;
+        self.water_surface_z = None;
     }
 
     /// Smoothly sit the player onto a `FURN` chair/bench/stool, lowering eye height to seated level
@@ -814,6 +1141,9 @@ impl PlayerController {
         } else {
             self.grounded = false;
             self.crouching = false;
+            self.is_swimming = false;
+            self.is_underwater = false;
+            self.submerged_depth = 0.0;
         }
     }
 
@@ -826,13 +1156,59 @@ impl PlayerController {
         collider: &SpatialCollider,
     ) -> bool {
         let dt = dt.clamp(0.0001, 0.05);
+        self.landed_impact_speed = 0.0;
         if !self.walk_mode {
             self.step_free_fly(dt, input, is_interior);
             return false;
         }
 
-        self.crouching = input.crouch;
+        let was_grounded = self.grounded;
+
+        // Multi-point headroom check before uncrouching so the player cannot stand up inside a low ceiling.
+        if input.crouch {
+            self.crouching = true;
+        } else if self.crouching {
+            let can_stand = collider
+                .ceiling_height_above_capsule(
+                    self.foot_pos.x,
+                    self.foot_pos.y,
+                    PLAYER_RADIUS,
+                    self.foot_pos.z + 16.0,
+                    PLAYER_STAND_HEIGHT,
+                )
+                .map(|cz| cz >= self.foot_pos.z + PLAYER_STAND_HEIGHT - 2.0)
+                .unwrap_or(true);
+            if can_stand {
+                self.crouching = false;
+            }
+        }
         let height = self.capsule_height();
+
+        // Update water submersion & swim hysteresis (enter >= 68u, exit < 56u).
+        self.submerged_depth = self
+            .water_surface_z
+            .map(|wz| (wz - self.foot_pos.z).max(0.0))
+            .unwrap_or(0.0);
+        if self.is_swimming {
+            if self.submerged_depth < SWIM_EXIT_DEPTH {
+                self.is_swimming = false;
+            }
+        } else if self.submerged_depth >= SWIM_ENTER_DEPTH {
+            self.is_swimming = true;
+            self.grounded = false;
+            self.vel.z *= 0.25;
+        }
+        self.is_underwater = self
+            .water_surface_z
+            .map(|wz| wz > self.eye_pos().z)
+            .unwrap_or(false);
+
+        if self.is_swimming {
+            if let Some(wz) = self.water_surface_z {
+                self.step_swimming(dt, input, height, wz, collider);
+                return false;
+            }
+        }
 
         // Horizontal movement vector on XY plane
         let yaw = self.yaw_deg.to_radians();
@@ -852,77 +1228,93 @@ impl PlayerController {
         } else if self.crouching {
             speed *= PLAYER_CROUCH_MULT;
         }
+        // Slight wading drag when ankle/waist deep in water.
+        if self.submerged_depth > 18.0 {
+            speed *= 0.78;
+        }
 
         let desired_dx = wish.x * speed * dt;
         let desired_dy = wish.y * speed * dt;
         let desired_dist = (desired_dx * desired_dx + desired_dy * desired_dy).sqrt();
 
-        // 1. Try horizontal movement with wall slide + step-up over stairs/porches
+        // 1. Substepped horizontal movement with wall slide + step-up over stairs/porches
         if desired_dist > 1e-5 {
-            let flat_target = Vec3::new(
-                self.foot_pos.x + desired_dx,
-                self.foot_pos.y + desired_dy,
-                self.foot_pos.z,
-            );
-            let flat_resolved = collider.resolve_capsule_horizontal(
-                flat_target,
-                PLAYER_RADIUS,
-                height,
-                PLAYER_STEP_HEIGHT,
-            );
-            let flat_prog = ((flat_resolved.x - self.foot_pos.x).powi(2)
-                + (flat_resolved.y - self.foot_pos.y).powi(2))
-            .sqrt();
+            let max_substep = PLAYER_RADIUS * 0.5;
+            let n_steps = (desired_dist / max_substep).ceil().clamp(1.0, 16.0) as usize;
+            let sub_dx = desired_dx / n_steps as f32;
+            let sub_dy = desired_dy / n_steps as f32;
+            let sub_dist = desired_dist / n_steps as f32;
 
-            let mut chosen = flat_resolved;
-
-            // If grounded and blocked or climbing stairs, test a stepped-up capsule.
-            if self.grounded && flat_prog < desired_dist * 0.90 {
-                let stepped_target = Vec3::new(
-                    self.foot_pos.x + desired_dx,
-                    self.foot_pos.y + desired_dy,
-                    self.foot_pos.z + PLAYER_STEP_HEIGHT,
+            for _ in 0..n_steps {
+                let flat_target = Vec3::new(
+                    self.foot_pos.x + sub_dx,
+                    self.foot_pos.y + sub_dy,
+                    self.foot_pos.z,
                 );
-                let stepped_resolved = collider.resolve_capsule_horizontal(
-                    stepped_target,
+                let flat_resolved = collider.resolve_capsule_horizontal(
+                    flat_target,
                     PLAYER_RADIUS,
                     height,
-                    8.0,
+                    PLAYER_STEP_HEIGHT,
                 );
-                let stepped_prog = ((stepped_resolved.x - self.foot_pos.x).powi(2)
-                    + (stepped_resolved.y - self.foot_pos.y).powi(2))
+                let flat_prog = ((flat_resolved.x - self.foot_pos.x).powi(2)
+                    + (flat_resolved.y - self.foot_pos.y).powi(2))
                 .sqrt();
 
-                if stepped_prog > flat_prog + 0.25 {
-                    // Check there's actually walkable ground on the step and headroom above it.
-                    if let Some((step_gz, _)) = collider.ground_height_below(
-                        stepped_resolved.x,
-                        stepped_resolved.y,
-                        self.foot_pos.z + PLAYER_STEP_HEIGHT + 4.0,
-                        PLAYER_STEP_HEIGHT + 8.0,
-                    ) {
-                        let ceiling_ok = collider
-                            .ceiling_height_above(
-                                stepped_resolved.x,
-                                stepped_resolved.y,
-                                step_gz + 16.0,
-                                height,
-                            )
-                            .map(|cz| cz >= step_gz + height - 4.0)
-                            .unwrap_or(true);
-                        if ceiling_ok && step_gz >= self.foot_pos.z - 2.0 {
-                            chosen = Vec3::new(stepped_resolved.x, stepped_resolved.y, step_gz);
+                let mut chosen = flat_resolved;
+
+                // If grounded and blocked or climbing stairs, test a stepped-up capsule.
+                if self.grounded && flat_prog < sub_dist * 0.90 {
+                    let stepped_target = Vec3::new(
+                        self.foot_pos.x + sub_dx,
+                        self.foot_pos.y + sub_dy,
+                        self.foot_pos.z + PLAYER_STEP_HEIGHT,
+                    );
+                    let stepped_resolved = collider.resolve_capsule_horizontal(
+                        stepped_target,
+                        PLAYER_RADIUS,
+                        height,
+                        8.0,
+                    );
+                    let stepped_prog = ((stepped_resolved.x - self.foot_pos.x).powi(2)
+                        + (stepped_resolved.y - self.foot_pos.y).powi(2))
+                    .sqrt();
+
+                    if stepped_prog > flat_prog + 0.25 {
+                        // Check there's actually walkable ground on the step and multi-point headroom above it.
+                        if let Some((step_gz, _, _)) = collider.ground_height_below_with_mat(
+                            stepped_resolved.x,
+                            stepped_resolved.y,
+                            self.foot_pos.z + PLAYER_STEP_HEIGHT + 4.0,
+                            PLAYER_STEP_HEIGHT + 8.0,
+                        ) {
+                            let ceiling_ok = collider
+                                .ceiling_height_above_capsule(
+                                    stepped_resolved.x,
+                                    stepped_resolved.y,
+                                    PLAYER_RADIUS,
+                                    step_gz + 16.0,
+                                    height,
+                                )
+                                .map(|cz| cz >= step_gz + height - 4.0)
+                                .unwrap_or(true);
+                            if ceiling_ok && step_gz >= self.foot_pos.z - 2.0 {
+                                chosen = Vec3::new(stepped_resolved.x, stepped_resolved.y, step_gz);
+                            }
                         }
                     }
                 }
-            }
 
-            let moved_xy = ((chosen.x - self.foot_pos.x).powi(2)
-                + (chosen.y - self.foot_pos.y).powi(2))
-            .sqrt();
-            self.foot_pos = chosen;
-            if self.grounded {
-                self.distance_walked += moved_xy;
+                let moved_xy = ((chosen.x - self.foot_pos.x).powi(2)
+                    + (chosen.y - self.foot_pos.y).powi(2))
+                .sqrt();
+                self.foot_pos = chosen;
+                if self.grounded {
+                    self.distance_walked += moved_xy;
+                }
+                if moved_xy < 1e-4 {
+                    break;
+                }
             }
         }
 
@@ -937,12 +1329,14 @@ impl PlayerController {
 
         let prev_z = self.foot_pos.z;
         let next_z = prev_z + self.vel.z * dt;
+        let pre_land_vel_z = self.vel.z;
 
-        // Ceiling clamp while rising
+        // Multi-point ceiling clamp while rising
         if self.vel.z > 0.0 {
-            if let Some(cz) = collider.ceiling_height_above(
+            if let Some(cz) = collider.ceiling_height_above_capsule(
                 self.foot_pos.x,
                 self.foot_pos.y,
+                PLAYER_RADIUS,
                 prev_z + height * 0.5,
                 height * 0.5 + (next_z - prev_z) + 8.0,
             ) {
@@ -964,15 +1358,35 @@ impl PlayerController {
                 PLAYER_STEP_HEIGHT + (prev_z - next_z).max(0.0) + 12.0
             };
 
-            if let Some((gz, _normal)) =
-                collider.ground_height_below(self.foot_pos.x, self.foot_pos.y, probe_top, probe_drop)
-            {
+            if let Some((gz, _normal, mat)) = collider.ground_height_below_with_mat(
+                self.foot_pos.x,
+                self.foot_pos.y,
+                probe_top,
+                probe_drop,
+            ) {
                 if self.grounded {
-                    // Stay smoothly stuck to slopes & stairs descending within step_height
+                    // Stay smoothly stuck to slopes & stairs descending/ascending within step_height
                     if gz >= prev_z - PLAYER_STEP_HEIGHT && gz <= prev_z + PLAYER_STEP_HEIGHT {
-                        self.foot_pos.z = gz;
+                        let rise_ok = if gz > prev_z + 0.5 {
+                            collider
+                                .ceiling_height_above_capsule(
+                                    self.foot_pos.x,
+                                    self.foot_pos.y,
+                                    PLAYER_RADIUS,
+                                    gz + 16.0,
+                                    height,
+                                )
+                                .map(|cz| cz >= gz + height - 4.0)
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if rise_ok {
+                            self.foot_pos.z = gz;
+                        }
                         self.vel.z = 0.0;
                         self.grounded = true;
+                        self.ground_material = mat;
                     } else {
                         self.foot_pos.z = next_z;
                         self.grounded = false;
@@ -981,6 +1395,10 @@ impl PlayerController {
                     self.foot_pos.z = gz;
                     self.vel.z = 0.0;
                     self.grounded = true;
+                    self.ground_material = mat;
+                    if !was_grounded && pre_land_vel_z < 0.0 {
+                        self.landed_impact_speed = -pre_land_vel_z;
+                    }
                 } else {
                     self.foot_pos.z = next_z;
                 }
@@ -991,13 +1409,54 @@ impl PlayerController {
         }
 
         // Exterior terrain floor safety net: never tunnel beneath exterior ground heightmap.
+        // On steeper terrain cliffs (normal.z < WALKABLE_NORMAL_Z), slide gently downhill instead of standing.
         if let Some(tz) = collider.terrain().sample(self.foot_pos.x, self.foot_pos.y) {
             if self.foot_pos.z < tz {
+                let tn = collider
+                    .terrain()
+                    .sample_normal(self.foot_pos.x, self.foot_pos.y)
+                    .unwrap_or(Vec3::Z);
                 self.foot_pos.z = tz;
+                if !was_grounded && !self.grounded && pre_land_vel_z < 0.0 {
+                    self.landed_impact_speed = -pre_land_vel_z;
+                }
                 if self.vel.z < 0.0 {
                     self.vel.z = 0.0;
                 }
-                self.grounded = true;
+                if tn.z >= WALKABLE_NORMAL_Z {
+                    self.grounded = true;
+                    self.ground_material = 2;
+                } else {
+                    self.grounded = false;
+                    let nh = (tn.x * tn.x + tn.y * tn.y).sqrt();
+                    if nh > 1e-4 {
+                        let slide = 260.0 * (1.0 - tn.z.max(0.0)) * dt;
+                        let slid = collider.resolve_capsule_horizontal(
+                            Vec3::new(
+                                self.foot_pos.x + (tn.x / nh) * slide,
+                                self.foot_pos.y + (tn.y / nh) * slide,
+                                self.foot_pos.z,
+                            ),
+                            PLAYER_RADIUS,
+                            height,
+                            PLAYER_STEP_HEIGHT,
+                        );
+                        self.foot_pos.x = slid.x;
+                        self.foot_pos.y = slid.y;
+                    }
+                }
+            }
+        }
+
+        // Refresh underwater flag after vertical movement & clear fall impact if landing inside deep water.
+        if let Some(wz) = self.water_surface_z {
+            self.submerged_depth = (wz - self.foot_pos.z).max(0.0);
+            self.is_underwater = wz > self.eye_pos().z;
+            if self.submerged_depth >= SWIM_ENTER_DEPTH {
+                self.landed_impact_speed = 0.0;
+                self.ground_material = 8; // Water
+            } else if self.submerged_depth > 8.0 {
+                self.ground_material = 8;
             }
         }
 
@@ -1008,6 +1467,132 @@ impl PlayerController {
         } else {
             false
         }
+    }
+
+    fn step_swimming(
+        &mut self,
+        dt: f32,
+        input: MoveInput,
+        height: f32,
+        water_z: f32,
+        collider: &SpatialCollider,
+    ) {
+        self.grounded = false;
+        self.ground_material = 8;
+        let yaw = self.yaw_deg.to_radians();
+        let flat_right = Vec3::new(yaw.cos(), -yaw.sin(), 0.0);
+        let fwd = self.forward_dir();
+        let mut vert_in = input.fly_vertical;
+        if input.jump_pressed {
+            vert_in += 1.0;
+        }
+        if input.crouch {
+            vert_in -= 1.0;
+        }
+        let mut wish = fwd
+            .scale(input.forward)
+            .add(flat_right.scale(input.strafe))
+            .add(Vec3::Z.scale(vert_in));
+        let wlen = wish.length();
+        if wlen > 1.0 {
+            wish = wish.scale(1.0 / wlen);
+        }
+        let swim_speed = if input.sprint {
+            PLAYER_WALK_SPEED * 0.92
+        } else {
+            PLAYER_WALK_SPEED * 0.68
+        };
+        let target_vel = wish.scale(swim_speed);
+        let damp = 1.0 - (-6.5 * dt).exp();
+        self.vel = self.vel.lerp(target_vel, damp);
+
+        // Horizontal substepped swim movement
+        let dx = self.vel.x * dt;
+        let dy = self.vel.y * dt;
+        let hdist = (dx * dx + dy * dy).sqrt();
+        if hdist > 1e-5 {
+            let n_steps = (hdist / (PLAYER_RADIUS * 0.5)).ceil().clamp(1.0, 16.0) as usize;
+            let sdx = dx / n_steps as f32;
+            let sdy = dy / n_steps as f32;
+            for _ in 0..n_steps {
+                let res = collider.resolve_capsule_horizontal(
+                    Vec3::new(self.foot_pos.x + sdx, self.foot_pos.y + sdy, self.foot_pos.z),
+                    PLAYER_RADIUS,
+                    height,
+                    8.0,
+                );
+                self.foot_pos.x = res.x;
+                self.foot_pos.y = res.y;
+            }
+        }
+
+        // Check hop-out onto walkable ledge/bank near surface when pressing Jump.
+        let cur_depth = (water_z - self.foot_pos.z).max(0.0);
+        if input.jump_pressed && cur_depth < 80.0 {
+            let flat_fwd = Vec3::new(yaw.sin(), yaw.cos(), 0.0);
+            let probe_x = self.foot_pos.x + flat_fwd.x * (PLAYER_RADIUS + 20.0);
+            let probe_y = self.foot_pos.y + flat_fwd.y * (PLAYER_RADIUS + 20.0);
+            if let Some((gz, _)) = collider.ground_height_below(probe_x, probe_y, water_z + 48.0, 96.0)
+            {
+                if gz >= water_z - 48.0 {
+                    self.is_swimming = false;
+                    self.vel.z = PLAYER_JUMP_SPEED * 0.85;
+                    self.foot_pos.z = (water_z - SWIM_EXIT_DEPTH + 4.0).max(self.foot_pos.z);
+                    self.submerged_depth = (water_z - self.foot_pos.z).max(0.0);
+                    self.is_underwater = water_z > self.eye_pos().z;
+                    return;
+                }
+            }
+        }
+
+        let mut next_z = self.foot_pos.z + self.vel.z * dt;
+        // Clamp against water surface from below (keep chest/head at surface).
+        let max_swim_foot_z = water_z - (SWIM_EXIT_DEPTH + 2.0);
+        if next_z > max_swim_foot_z {
+            next_z = max_swim_foot_z;
+            if self.vel.z > 0.0 {
+                self.vel.z = 0.0;
+            }
+        }
+        // Clamp against submerged ceiling.
+        if self.vel.z > 0.0 {
+            if let Some(cz) = collider.ceiling_height_above_capsule(
+                self.foot_pos.x,
+                self.foot_pos.y,
+                PLAYER_RADIUS,
+                self.foot_pos.z + height * 0.5,
+                height * 0.5 + (next_z - self.foot_pos.z) + 8.0,
+            ) {
+                if next_z + height > cz {
+                    next_z = (cz - height).min(next_z);
+                    self.vel.z = 0.0;
+                }
+            }
+        }
+        // Clamp against solid riverbed / terrain.
+        if let Some((gz, _)) =
+            collider.ground_height_below(self.foot_pos.x, self.foot_pos.y, self.foot_pos.z + 12.0, 64.0)
+        {
+            if next_z < gz {
+                next_z = gz;
+                if self.vel.z < 0.0 {
+                    self.vel.z = 0.0;
+                }
+            }
+        } else if let Some(tz) = collider.terrain().sample(self.foot_pos.x, self.foot_pos.y) {
+            if next_z < tz {
+                next_z = tz;
+                if self.vel.z < 0.0 {
+                    self.vel.z = 0.0;
+                }
+            }
+        }
+        self.foot_pos.z = next_z;
+        self.submerged_depth = (water_z - self.foot_pos.z).max(0.0);
+        if self.submerged_depth < SWIM_EXIT_DEPTH {
+            self.is_swimming = false;
+        }
+        self.is_underwater = water_z > self.eye_pos().z;
     }
 
     fn step_free_fly(&mut self, dt: f32, input: MoveInput, is_interior: bool) {
@@ -1103,6 +1688,152 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let v = vb * denom;
     let w = vc * denom;
     a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+#[inline]
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b.sub(a);
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-8 {
+        a
+    } else {
+        let t = (p.sub(a).dot(ab) / len_sq).clamp(0.0, 1.0);
+        a.add(ab.scale(t))
+    }
+}
+
+/// Closest points `(c1, c2)` between two 3D segments `[p1, q1]` and `[p2, q2]` (Ericson).
+fn closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1.sub(p1);
+    let d2 = q2.sub(p2);
+    let r = p1.sub(p2);
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    const EPS: f32 = 1e-7;
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > EPS {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (p1.add(d1.scale(s)), p2.add(d2.scale(t)))
+}
+
+/// Exact closest point pair `(on_segment, on_triangle)` between segment `[a, b]` and triangle `(v0, v1, v2)`.
+fn closest_points_segment_triangle(
+    a: Vec3,
+    b: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+) -> (Vec3, Vec3) {
+    let ab = b.sub(a);
+    let seg_len = ab.length();
+    if seg_len <= 1e-5 {
+        return (a, closest_point_on_triangle(a, v0, v1, v2));
+    }
+    let dir = ab.scale(1.0 / seg_len);
+    if let Some(t) = ray_triangle_hit(a, dir, v0, v1, v2, seg_len) {
+        let hit = a.add(dir.scale(t));
+        return (hit, hit);
+    }
+    let qa = closest_point_on_triangle(a, v0, v1, v2);
+    let mut best_ps = a;
+    let mut best_pt = qa;
+    let mut best_d2 = a.sub(qa).length_sq();
+
+    let mut consider = |ps: Vec3, pt: Vec3| {
+        let d2 = ps.sub(pt).length_sq();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_ps = ps;
+            best_pt = pt;
+        }
+    };
+    consider(b, closest_point_on_triangle(b, v0, v1, v2));
+    consider(closest_point_on_segment(v0, a, b), v0);
+    consider(closest_point_on_segment(v1, a, b), v1);
+    consider(closest_point_on_segment(v2, a, b), v2);
+    let (e0s, e0t) = closest_points_segments(a, b, v0, v1);
+    consider(e0s, e0t);
+    let (e1s, e1t) = closest_points_segments(a, b, v1, v2);
+    consider(e1s, e1t);
+    let (e2s, e2t) = closest_points_segments(a, b, v2, v0);
+    consider(e2s, e2t);
+    (best_ps, best_pt)
+}
+
+/// Derive a sensible `(radius, height)` collision capsule for an NPC or creature from its local AABB.
+pub fn actor_capsule_dims(local_aabb: &Aabb, scale: f32, is_creature: bool) -> (f32, f32) {
+    let sc = if scale.is_finite() && scale > 0.1 {
+        scale.clamp(0.2, 4.0)
+    } else {
+        1.0
+    };
+    if !is_creature {
+        return ((PLAYER_RADIUS * sc).clamp(14.0, 48.0), (116.0 * sc).clamp(64.0, 240.0));
+    }
+    if local_aabb.is_valid() {
+        let ext = local_aabb.max.sub(local_aabb.min).scale(sc);
+        let r = (ext.x.min(ext.y) * 0.38).clamp(12.0, 64.0);
+        let h = ext.z.clamp(r * 1.4, 240.0);
+        (r, h)
+    } else {
+        ((24.0 * sc).clamp(12.0, 64.0), (76.0 * sc).clamp(32.0, 200.0))
+    }
+}
+
+/// Compute fall damage HP from a positive downward landing speed (u/s).
+/// Short jumps (`~340 u/s`) inflict `0`; drops above `550 u/s` scale smoothly into lethal territory.
+#[inline]
+pub fn compute_fall_damage(impact_speed: f32) -> f32 {
+    if !impact_speed.is_finite() || impact_speed <= 550.0 {
+        0.0
+    } else {
+        let excess = impact_speed - 550.0;
+        excess * 0.14 + (excess / 450.0) * (excess / 450.0) * 35.0
+    }
+}
+
+/// If two vertical cylinders at `a` (radius `ra`) and `b` (radius `rb`) overlap horizontally (XY),
+/// return the minimum push vector `(dx, dy)` separating `a` away from `b` (plus `b` by `-dx, -dy`).
+#[inline]
+pub fn separate_circles_xy(a: Vec3, ra: f32, b: Vec3, rb: f32) -> Option<(f32, f32)> {
+    let min_d = ra + rb;
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let d2 = dx * dx + dy * dy;
+    if d2 >= min_d * min_d {
+        return None;
+    }
+    if d2 < 1e-6 {
+        return Some((min_d, 0.0));
+    }
+    let d = d2.sqrt();
+    let pen = min_d - d;
+    Some(((dx / d) * pen, (dy / d) * pen))
 }
 
 #[cfg(test)]

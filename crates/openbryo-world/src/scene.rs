@@ -8,7 +8,7 @@ use openbryo_formats::esm::{
     DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedRef,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
-use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
+use openbryo_formats::nif::{is_solid_world_layer, parse_nif, NifAlphaMode, NifFile};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
@@ -447,6 +447,40 @@ impl DoorInstance {
     }
 }
 
+/// Non-`XTEL` in-cell swinging door whose tagged collider triangles toggle open/closed in O(1).
+#[derive(Clone, Debug)]
+pub struct SwingDoorInstance {
+    pub refr_form_id: u32,
+    pub base_id: u32,
+    pub name: String,
+    pub pos: Vec3,
+    pub rot_z: f32,
+    pub aabb: Aabb,
+    pub open_sound_path: Option<String>,
+    pub close_sound_path: Option<String>,
+    pub lock: Option<LockData>,
+    pub owner_id: Option<u32>,
+    pub is_open: bool,
+    pub open_progress: f32,
+}
+
+impl SwingDoorInstance {
+    pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
+        if !unlocked && !self.is_open {
+            if let Some(lock) = self.lock {
+                if lock.is_locked() {
+                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
+                }
+            }
+        }
+        if self.is_open {
+            format!("[A/E] Close {}", self.name)
+        } else {
+            format!("[A/E] Open {}", self.name)
+        }
+    }
+}
+
 impl ContainerInstance {
     pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
         if !unlocked {
@@ -512,6 +546,8 @@ pub struct Scene {
     pub batches: Vec<MeshBatch>,
     pub point_lights: Vec<PointLight>,
     pub doors: Vec<DoorInstance>,
+    /// Milestone M9a: non-`XTEL` in-cell swinging doors (collision toggled via `SpatialCollider::set_ref_disabled`).
+    pub swing_doors: Vec<SwingDoorInstance>,
     pub actors: Vec<ActorInstance>,
     pub world_items: Vec<WorldItemInstance>,
     pub containers: Vec<ContainerInstance>,
@@ -534,6 +570,26 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Return the highest active `WaterPlane` covering world XY `(x, y)` (checking both primary
+    /// `self.water` and `self.extra_water_planes`).
+    pub fn water_at(&self, x: f32, y: f32) -> Option<WaterPlane> {
+        let mut best: Option<WaterPlane> = None;
+        let mut consider = |wp: WaterPlane| {
+            if x >= wp.min_x && x <= wp.max_x && y >= wp.min_y && y <= wp.max_y {
+                if best.map(|b| wp.height > b.height).unwrap_or(true) {
+                    best = Some(wp);
+                }
+            }
+        };
+        if let Some(wp) = self.water {
+            consider(wp);
+        }
+        for &wp in &self.extra_water_planes {
+            consider(wp);
+        }
+        best
+    }
+
     /// Approximate CPU RAM footprint (bytes) of this assembled `Scene`.
     pub fn approx_bytes(&self) -> usize {
         let batch_bytes = |b: &MeshBatch| -> usize {
@@ -965,6 +1021,7 @@ fn load_interior_scene(
     let mut coc_spawn: Option<CameraSpawn> = None;
     let mut point_lights: Vec<PointLight> = Vec::new();
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
+    let mut swing_door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
@@ -1019,6 +1076,13 @@ fn load_interior_scene(
             stats.refrs_rendered += 1;
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
+            } else if esm
+                .base_objects
+                .get(&refr.base_id)
+                .map(|b| &b.sig == b"DOOR")
+                .unwrap_or(false)
+            {
+                swing_door_refrs.push((refr, aabb));
             }
             if let Some(cont) = try_build_container(vfs, esm, refr, cell.owner_id, aabb) {
                 containers.push(cont);
@@ -1049,6 +1113,7 @@ fn load_interior_scene(
     }
 
     let doors = build_door_instances(vfs, esm, &door_refrs, cell.owner_id);
+    let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, cell.owner_id);
     let empty_terrain = TerrainHeightMap::default();
     let mut interior_actors = contents.actors;
     // Materialize Trudy behind the Prospector Saloon bar (initially disabled by FNV intro script).
@@ -1205,6 +1270,7 @@ fn load_interior_scene(
         batches,
         point_lights,
         doors,
+        swing_doors,
         actors,
         world_items,
         containers,
@@ -1262,6 +1328,7 @@ fn load_exterior_scene(
     let mut seen_navm_ids: HashSet<u32> = HashSet::new();
     let mut water_height: Option<f32> = None;
     let mut water_id: Option<u32> = None;
+    let mut per_cell_waters: Vec<((i32, i32), f32, Option<u32>)> = Vec::new();
     let mut center_cell_form_id: Option<u32> = None;
 
     for gy in min_gy..=max_gy {
@@ -1273,6 +1340,9 @@ fn load_exterior_scene(
             stats.cells_loaded += 1;
             let cell_wh = esm.resolve_cell_water_height(cell, Some(world));
             let cell_wid = esm.resolve_cell_water_id(cell, Some(world));
+            if let Some(wh) = cell_wh {
+                per_cell_waters.push(((gx, gy), wh, cell_wid));
+            }
             if gx == cx && cy == gy {
                 water_height = cell_wh;
                 water_id = cell_wid;
@@ -1371,6 +1441,7 @@ fn load_exterior_scene(
     let mut world_aabb = Aabb::EMPTY;
     let mut point_lights: Vec<PointLight> = Vec::new();
     let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
+    let mut swing_door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
     let mut world_items: Vec<WorldItemInstance> = Vec::new();
     let mut containers: Vec<ContainerInstance> = Vec::new();
     let mut activators: Vec<ActivatorInstance> = Vec::new();
@@ -1446,6 +1517,13 @@ fn load_exterior_scene(
             );
             if refr.xtel.is_some() {
                 door_refrs.push((refr, aabb));
+            } else if esm
+                .base_objects
+                .get(&refr.base_id)
+                .map(|b| &b.sig == b"DOOR")
+                .unwrap_or(false)
+            {
+                swing_door_refrs.push((refr, aabb));
             }
             if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                 containers.push(cont);
@@ -1491,11 +1569,25 @@ fn load_exterior_scene(
     }
 
     let doors = build_door_instances(vfs, esm, &door_refrs, None);
+    let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, None);
     let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
 
     collider.set_terrain(height_map.clone());
 
     let batches = finalize_batches(builders, terrain_batches);
+
+    for ((gx, gy), cwh, cwid) in per_cell_waters {
+        if water_height.map(|wh| (cwh - wh).abs() > 0.5).unwrap_or(false) {
+            extra_water_planes.push(WaterPlane {
+                height: cwh,
+                min_x: gx as f32 * CELL_SIZE,
+                max_x: (gx + 1) as f32 * CELL_SIZE,
+                min_y: gy as f32 * CELL_SIZE,
+                max_y: (gy + 1) as f32 * CELL_SIZE,
+                water_id: cwid,
+            });
+        }
+    }
 
     let water = water_height.map(|wh| WaterPlane {
         height: wh,
@@ -1545,6 +1637,7 @@ fn load_exterior_scene(
         batches,
         point_lights,
         doors,
+        swing_doors,
         actors,
         world_items,
         containers,
@@ -1785,6 +1878,54 @@ pub(crate) fn build_door_instances(
             open_sound_path,
             lock: refr.lock,
             owner_id: refr.owner_id.or(cell_owner_id),
+        });
+    }
+    out
+}
+
+pub(crate) fn build_swing_door_instances(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    door_refrs: &[(&PlacedRef, Aabb)],
+    cell_owner_id: Option<u32>,
+) -> Vec<SwingDoorInstance> {
+    let mut out = Vec::with_capacity(door_refrs.len());
+    for &(refr, aabb) in door_refrs {
+        if refr.xtel.is_some() {
+            continue;
+        }
+        let Some(base) = esm.base_objects.get(&refr.base_id) else {
+            continue;
+        };
+        if &base.sig != b"DOOR" {
+            continue;
+        }
+        let name = if !base.full_name.is_empty() {
+            base.full_name.clone()
+        } else {
+            "Door".to_string()
+        };
+        let open_sound_path = base
+            .open_sound_id
+            .and_then(|sid| esm.sounds.get(&sid))
+            .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+        let close_sound_path = base
+            .close_sound_id
+            .and_then(|sid| esm.sounds.get(&sid))
+            .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+        out.push(SwingDoorInstance {
+            refr_form_id: refr.form_id,
+            base_id: refr.base_id,
+            name,
+            pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+            rot_z: refr.rot[2],
+            aabb,
+            open_sound_path,
+            close_sound_path,
+            lock: refr.lock,
+            owner_id: refr.owner_id.or(cell_owner_id),
+            is_open: false,
+            open_progress: 0.0,
         });
     }
     out
@@ -2147,16 +2288,73 @@ pub(crate) fn emit_refr(
         return None;
     }
     let model_path = base.model.as_deref()?;
-    if !model_path.ends_with(".nif") || is_marker_model_path(model_path) {
+    let is_collision_marker =
+        model_path.contains("\\collisionmarker") || model_path.contains("collisionbox");
+    if !model_path.ends_with(".nif") || (is_marker_model_path(model_path) && !is_collision_marker) {
         return None;
     }
 
     let nif = nif_cache.get(model_path)?.as_ref()?;
-    if nif.meshes.is_empty() {
+    let xform = refr_transform(refr.pos, refr.rot, refr.scale);
+    let add_to_collider = should_collide_base(&base.sig, model_path);
+
+    // Collision-only NIFs (e.g. `CollisionMarker` invisible walls or NIFs with zero visual meshes)
+    // still emit their solid-layer Havok collision geometry into `SpatialCollider` and `static_sink`.
+    if nif.meshes.is_empty() || is_collision_marker {
+        if !is_pickable && add_to_collider && nif.has_bhk {
+            if !initially_enabled {
+                if let Some(sink) = static_sink.as_deref_mut() {
+                    sink.static_placements.push(StaticMeshPlacement {
+                        refr_form_id: refr.form_id,
+                        model_path: normalize_vfs_path(model_path),
+                        alt_textures: Vec::new(),
+                        pos: refr.pos,
+                        rot: refr.rot,
+                        scale: refr.scale,
+                        lod_tier: 0,
+                        collidable: true,
+                        initially_disabled: true,
+                    });
+                }
+                return None;
+            }
+            let mut col_aabb = Aabb::EMPTY;
+            let mut any_col = false;
+            for ct in &nif.collisions {
+                if !is_solid_world_layer(ct.layer) {
+                    continue;
+                }
+                let v0 = xform.transform_point(ct.verts[0]);
+                let v1 = xform.transform_point(ct.verts[1]);
+                let v2 = xform.transform_point(ct.verts[2]);
+                col_aabb.expand(v0);
+                col_aabb.expand(v1);
+                col_aabb.expand(v2);
+                world_aabb.expand(v0);
+                world_aabb.expand(v1);
+                world_aabb.expand(v2);
+                collider.add_triangle_tagged(v0, v1, v2, ct.material, refr.form_id);
+                any_col = true;
+            }
+            if any_col {
+                if let Some(sink) = static_sink.as_deref_mut() {
+                    sink.static_placements.push(StaticMeshPlacement {
+                        refr_form_id: refr.form_id,
+                        model_path: normalize_vfs_path(model_path),
+                        alt_textures: Vec::new(),
+                        pos: refr.pos,
+                        rot: refr.rot,
+                        scale: refr.scale,
+                        lod_tier: 0,
+                        collidable: true,
+                        initially_disabled: false,
+                    });
+                }
+                return Some(col_aabb);
+            }
+        }
         return None;
     }
-
-    let xform = refr_transform(refr.pos, refr.rot, refr.scale);
 
     // Loose pickable items (including XESP-gated quest props & scripted target bottles) stay in
     // `world_items` so runtime `Enable`/`Disable` (and `combined_hidden_refs`) toggles them live
@@ -2283,7 +2481,8 @@ pub(crate) fn emit_refr(
         (0, 0)
     };
 
-    let add_to_collider = should_collide_base(&base.sig, model_path);
+    let use_bhk_collider = add_to_collider && nif.has_bhk;
+    let use_visual_collider = add_to_collider && !nif.has_bhk;
     let mut refr_aabb = Aabb::EMPTY;
     let mut emitted_any = false;
     let capturing_instances = static_sink.is_some();
@@ -2322,6 +2521,19 @@ pub(crate) fn emit_refr(
     }
     let mut can_instance = can_instance;
 
+    // Emit authoritative Havok `bhk*` collision once per ref (never fall back to visual mesh if `has_bhk`).
+    if use_bhk_collider {
+        for ct in &nif.collisions {
+            if !is_solid_world_layer(ct.layer) {
+                continue;
+            }
+            let v0 = xform.transform_point(ct.verts[0]);
+            let v1 = xform.transform_point(ct.verts[1]);
+            let v2 = xform.transform_point(ct.verts[2]);
+            collider.add_triangle_tagged(v0, v1, v2, ct.material, refr.form_id);
+        }
+    }
+
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
@@ -2359,7 +2571,7 @@ pub(crate) fn emit_refr(
             unlit: mesh.unlit,
         };
 
-        let mesh_collidable = add_to_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
+        let mesh_collidable = use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
 
         if can_instance {
             if let Some(sink) = static_sink.as_deref_mut() {
@@ -2378,7 +2590,7 @@ pub(crate) fn emit_refr(
                     let v0 = transformed_pts[tri[0] as usize];
                     let v1 = transformed_pts[tri[1] as usize];
                     let v2 = transformed_pts[tri[2] as usize];
-                    collider.add_triangle(v0, v1, v2);
+                    collider.add_triangle_tagged(v0, v1, v2, 0, refr.form_id);
                 }
             } else {
                 for &lp in &mesh.positions {
@@ -2424,7 +2636,7 @@ pub(crate) fn emit_refr(
                     let v0 = transformed_pts[tri[0] as usize];
                     let v1 = transformed_pts[tri[1] as usize];
                     let v2 = transformed_pts[tri[2] as usize];
-                    collider.add_triangle(v0, v1, v2);
+                    collider.add_triangle_tagged(v0, v1, v2, 0, refr.form_id);
                 }
             }
             can_instance = false;
