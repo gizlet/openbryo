@@ -1595,6 +1595,44 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
         }
     }
+    // Pack unique `BPTD::NAM1` + `DEBR` gore gib NIF meshes (capped at 64, compact footprint)
+    // so standalone packs render authentic Bethesda physical dismemberment gibs with zero BSAs.
+    {
+        let mut gore_paths: Vec<String> = Vec::new();
+        for bptd in esm.body_part_datas.values() {
+            for part in &bptd.parts {
+                if let Some(ref m) = part.replacement_model {
+                    let norm = normalize_vfs_path(m);
+                    if !norm.is_empty() && norm.ends_with(".nif") {
+                        gore_paths.push(norm);
+                    }
+                }
+            }
+        }
+        for debr in esm.debris.values() {
+            for entry in &debr.models {
+                let norm = normalize_vfs_path(&entry.model);
+                if !norm.is_empty() && norm.ends_with(".nif") {
+                    gore_paths.push(norm);
+                }
+            }
+        }
+        gore_paths.sort();
+        gore_paths.dedup();
+        let mut gore_packed = 0usize;
+        for norm in gore_paths {
+            if gore_packed >= 64 {
+                break;
+            }
+            if !seen_mesh_paths.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, cfg.pbr_maps, &mut needed_textures) {
+                packed_meshes.push(pm);
+                gore_packed += 1;
+            }
+        }
+    }
     let mesh_count = packed_meshes.len();
     let meshes_bytes = write_mesh_pack(pack_dir.join("meshes.obmsh"), packed_meshes)? as u64;
 
@@ -3106,6 +3144,8 @@ fn bake_viewmodel_mesh(
         aabb,
         batches,
         sighting_node: nif.sighting_node,
+        projectile_node: nif.projectile_node,
+        shell_casing_node: nif.shell_casing_node,
     })
 }
 

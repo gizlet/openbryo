@@ -24,6 +24,10 @@ pub struct PackedMesh {
     pub batches: Vec<MeshBatch>,
     /// Optional weapon iron-sight alignment anchor (`##SightingNode`) in local weapon space (Pack v26+).
     pub sighting_node: Option<Vec3>,
+    /// Optional weapon muzzle/projectile anchor (`ProjectileNode`) in local weapon space (Pack v31+).
+    pub projectile_node: Option<Vec3>,
+    /// Optional weapon shell ejection anchor (`ShellCasingNode`) in local weapon space (Pack v31+).
+    pub shell_casing_node: Option<Vec3>,
 }
 
 /// In-memory lookup table of pre-baked standalone meshes (weapon viewmodels).
@@ -69,6 +73,21 @@ impl MeshPack {
             } else {
                 None
             };
+            let (projectile_node, shell_casing_node) = if version >= 31 && r.remaining() >= 2 {
+                let pn = if r.read_bool()? {
+                    Some(r.read_vec3()?)
+                } else {
+                    None
+                };
+                let sn = if r.read_bool()? {
+                    Some(r.read_vec3()?)
+                } else {
+                    None
+                };
+                (pn, sn)
+            } else {
+                (None, None)
+            };
             entries.insert(
                 norm.clone(),
                 PackedMesh {
@@ -76,6 +95,8 @@ impl MeshPack {
                     aabb,
                     batches,
                     sighting_node,
+                    projectile_node,
+                    shell_casing_node,
                 },
             );
         }
@@ -114,6 +135,14 @@ pub fn write_mesh_pack<P: AsRef<Path>>(path: P, mut meshes: Vec<PackedMesh>) -> 
         w.write_bool(m.sighting_node.is_some());
         if let Some(sn) = m.sighting_node {
             w.write_vec3(sn);
+        }
+        w.write_bool(m.projectile_node.is_some());
+        if let Some(pn) = m.projectile_node {
+            w.write_vec3(pn);
+        }
+        w.write_bool(m.shell_casing_node.is_some());
+        if let Some(cn) = m.shell_casing_node {
+            w.write_vec3(cn);
         }
     }
     let bytes = w.into_bytes();
@@ -170,6 +199,8 @@ mod tests {
             aabb: Aabb { min: Vec3::ZERO, max: Vec3::new(8.0, 8.0, 1.0) },
             batches: vec![sample_batch(mat.clone())],
             sighting_node: Some(Vec3::new(1.5, 2.5, 3.5)),
+            projectile_node: Some(Vec3::new(14.0, 3.2, 0.0)),
+            shell_casing_node: Some(Vec3::new(5.5, 3.8, 1.1)),
         };
 
         let p30 = dir.join("meshes_v30.obmsh");
@@ -177,6 +208,8 @@ mod tests {
         let loaded = MeshPack::open(&p30).unwrap();
         let got = loaded.get("meshes/weapons/1handpistol/9mmpistol.nif").unwrap();
         assert_eq!(got.sighting_node, Some(Vec3::new(1.5, 2.5, 3.5)));
+        assert_eq!(got.projectile_node, Some(Vec3::new(14.0, 3.2, 0.0)));
+        assert_eq!(got.shell_casing_node, Some(Vec3::new(5.5, 3.8, 1.1)));
         let got_mat = &got.batches[0].material;
         assert_eq!(got_mat.normal_map, mat.normal_map);
         assert_eq!(got_mat.env_mask, mat.env_mask);

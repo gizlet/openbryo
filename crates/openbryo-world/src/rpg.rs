@@ -20,7 +20,7 @@ use crate::layer3::{
 use crate::physics::{actor_capsule_dims, SpatialCollider, PLAYER_GRAVITY};
 use crate::polish::speaking_offsets_from_lip;
 use crate::portal::WorldActorRegistry;
-use crate::radiant::{actor_facing_yaw_rad, actor_forward_xy};
+use crate::radiant::{actor_facing_yaw_rad, actor_forward_xy, slerp_yaw_rad};
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 use crate::stage2::{
@@ -5757,7 +5757,8 @@ pub fn step_actors_ai_with_esm(
                     let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
                     if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
                         rt.state = ActorAiState::Follow;
-                        rt.yaw_rad = actor_facing_yaw_rad(to_p.x, to_p.y, actor.is_creature);
+                        let desired_yaw = actor_facing_yaw_rad(to_p.x, to_p.y, actor.is_creature);
+                        rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * 6.5);
                         let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
                         if step > 1e-3 && hdist > 1e-3 {
                             let nx = to_p.x / hdist;
@@ -5793,7 +5794,9 @@ pub fn step_actors_ai_with_esm(
         let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
 
         if horiz_dist > 1e-3 {
-            rt.yaw_rad = actor_facing_yaw_rad(to_target.x, to_target.y, actor.is_creature);
+            let desired_yaw = actor_facing_yaw_rad(to_target.x, to_target.y, actor.is_creature);
+            let turn_rate = if actor.is_creature { 8.5 } else { 9.5 };
+            rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * turn_rate);
         }
 
         if actor.has_ranged_weapon && !actor.is_creature {
@@ -7648,5 +7651,67 @@ mod tests {
         assert!(rep_clr.respawned && rep_clr.was_cleared);
         assert_eq!(rep_clr.actors_respawned, vec![0xB3]);
         assert!(!rpg.dead_actors.contains(&0xB3));
+    }
+
+    #[test]
+    fn combat_ai_turns_smoothly_via_slerp_instead_of_snapping() {
+        use crate::actors::{ActorInstance, ActorRaidRole};
+        use crate::physics::SpatialCollider;
+        use openbryo_formats::math::{Aabb, Transform};
+
+        let actor = ActorInstance {
+            form_id: 0x5501,
+            base_id: 0x5502,
+            race_id: None,
+            name: "Powder Ganger".into(),
+            edid: "TestGanger".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 60.0,
+            attack_damage: 8.0,
+            dt: 0.0,
+            hostile_by_default: true,
+            faction: FactionGroup::PowderGangers,
+            has_ranged_weapon: false,
+            raid_role: ActorRaidRole::Normal,
+            loot_items: Vec::new(),
+            transform: Transform::IDENTITY,
+            local_aabb: Aabb {
+                min: Vec3::new(-16.0, -16.0, 0.0),
+                max: Vec3::new(16.0, 16.0, 120.0),
+            },
+            local_height: 120.0,
+            aabb: Aabb {
+                min: Vec3::new(-16.0, -16.0, 0.0),
+                max: Vec3::new(16.0, 16.0, 120.0),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+            initially_dead: false,
+            equipped_weapon_id: None,
+        };
+        let rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(std::slice::from_ref(&actor), &rpg);
+        // Facing +Y (yaw = 0); player stands directly behind at (0, -240, 0) -> desired yaw = PI.
+        rts[0].yaw_rad = 0.0;
+        let collider = SpatialCollider::default();
+        let dt = 0.05f32;
+        let _ = step_actors_ai(
+            dt,
+            Vec3::new(0.0, -240.0, 0.0),
+            0.0,
+            std::slice::from_ref(&actor),
+            &mut rts,
+            &collider,
+        );
+        // Must advance smoothly (~9.5 * 0.05 = 0.475 rad), NOT snap straight to PI!
+        let step_mag = rts[0].yaw_rad.abs();
+        assert!(
+            step_mag > 0.35 && step_mag < 0.65,
+            "combat yaw should slerp smoothly (~0.475 rad), got {step_mag}"
+        );
     }
 }

@@ -559,6 +559,8 @@ pub fn run_test_m9_1(
             },
             batches: Vec::new(),
             sighting_node: Some(test_sight),
+            projectile_node: None,
+            shell_casing_node: None,
         }],
     )
     .map_err(|e| format!("write_mesh_pack: {e}"))?;

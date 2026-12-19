@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 
 use openbryo_formats::esm::{
-    CamsRecord, EsmIndex, IMPACT_MAT_METAL, IMPACT_MAT_ORGANIC, IMPACT_MAT_ORGANIC_BUG,
-    IMPACT_MAT_ORGANIC_GLOW, IMPACT_MAT_STONE,
+    havok_material_to_impact_index, CamsRecord, EsmIndex, IMPACT_MAT_DIRT, IMPACT_MAT_GRASS,
+    IMPACT_MAT_METAL, IMPACT_MAT_ORGANIC, IMPACT_MAT_ORGANIC_BUG, IMPACT_MAT_ORGANIC_GLOW,
+    IMPACT_MAT_STONE, IMPACT_MAT_WATER,
 };
 use openbryo_formats::math::Vec3;
 use openbryo_formats::nif::{NifParticleEmitter, ParticleEmitterShape};
@@ -342,6 +343,7 @@ fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 pub struct ParticlePool {
     particles: Vec<SimParticle>,
     spawn_accum: Vec<f32>,
+    ambient_accum: f32,
     rng: u32,
 }
 
@@ -356,6 +358,7 @@ impl ParticlePool {
         Self {
             particles: Vec::new(),
             spawn_accum: Vec::new(),
+            ambient_accum: 0.0,
             rng: 0x51A7_90F3,
         }
     }
@@ -371,6 +374,7 @@ impl ParticlePool {
     pub fn clear(&mut self) {
         self.particles.clear();
         self.spawn_accum.clear();
+        self.ambient_accum = 0.0;
     }
 
     #[inline]
@@ -581,6 +585,280 @@ impl ParticlePool {
                 color_mid_t: 0.45,
                 texture_path: None,
                 additive: true,
+            };
+            self.push_capped(p, max_particles);
+        }
+        // 3 soft non-additive gunsmoke wisps rising gently from the muzzle barrel
+        for _ in 0..3 {
+            let spread = Vec3::new(
+                self.next_signed() * 0.38,
+                self.next_signed() * 0.38,
+                0.20 + self.next_unit() * 0.35,
+            );
+            let v = fwd
+                .scale(0.55)
+                .add(spread)
+                .normalize_or_z()
+                .scale(18.0 + self.next_unit() * 24.0);
+            let base_size = 5.0 + self.next_unit() * 4.0;
+            let max_age = 0.55 + self.next_unit() * 0.40;
+            let p = SimParticle {
+                pos: pos.add(fwd.scale(7.0 + self.next_unit() * 4.0)),
+                vel: v,
+                gravity: Vec3::new(0.0, 0.0, 24.0),
+                base_size,
+                grow_time: 0.10,
+                fade_time: max_age * 0.60,
+                age: 0.0,
+                max_age,
+                color_start: [0.72, 0.70, 0.66, 0.34],
+                color_mid: [0.68, 0.66, 0.62, 0.19],
+                color_end: [0.58, 0.56, 0.52, 0.0],
+                color_mid_t: 0.42,
+                texture_path: None,
+                additive: false,
+            };
+            self.push_capped(p, max_particles);
+        }
+    }
+
+    /// Emit a single airborne crimson blood droplet trailed by a tumbling gore gib.
+    pub fn spawn_blood_droplet(&mut self, pos: Vec3, inherit_vel: Vec3, max_particles: usize) {
+        let jitter = Vec3::new(
+            self.next_signed() * 14.0,
+            self.next_signed() * 14.0,
+            self.next_signed() * 10.0,
+        );
+        let p = SimParticle {
+            pos,
+            vel: inherit_vel.add(jitter),
+            gravity: Vec3::new(0.0, 0.0, -340.0),
+            base_size: 1.5 + self.next_unit() * 1.4,
+            grow_time: 0.02,
+            fade_time: 0.18,
+            age: 0.0,
+            max_age: 0.30 + self.next_unit() * 0.22,
+            color_start: [0.68, 0.04, 0.03, 0.88],
+            color_mid: [0.46, 0.02, 0.02, 0.65],
+            color_end: [0.22, 0.01, 0.01, 0.0],
+            color_mid_t: 0.45,
+            texture_path: None,
+            additive: false,
+        };
+        self.push_capped(p, max_particles);
+    }
+
+    /// Spawn subtle living-world atmospheric motes around `cam_pos`:
+    /// - Warm golden indoor floating dust motes in interiors
+    /// - Sunlit Mojave pollen during exterior daylight (`6.0..=19.5`)
+    /// - Windblown horizontal dust streaks during exterior dust storms
+    ///
+    /// Strictly respects a 60% particle budget guard (`len() > max_particles * 60 / 100`) so combat
+    /// and world `NiPSys` emitters always keep headroom.
+    pub fn step_ambient_atmosphere(
+        &mut self,
+        dt: f32,
+        cam_pos: Vec3,
+        is_interior: bool,
+        is_dust_storm: bool,
+        hour: f32,
+        max_particles: usize,
+    ) {
+        if !dt.is_finite() || dt <= 0.0 || max_particles == 0 {
+            return;
+        }
+        let budget = (max_particles * 60) / 100;
+        if self.particles.len() > budget {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        let (rate, mode) = if is_interior {
+            (7.0f32, 0u8)
+        } else if is_dust_storm {
+            (24.0f32, 2u8)
+        } else if (6.0..=19.5).contains(&hour) {
+            (5.0f32, 1u8)
+        } else {
+            return;
+        };
+
+        self.ambient_accum = (self.ambient_accum + rate * dt).min(6.0);
+        while self.ambient_accum >= 1.0 {
+            self.ambient_accum -= 1.0;
+            if self.particles.len() > budget {
+                break;
+            }
+            let p = match mode {
+                0 => {
+                    // Warm golden indoor dust mote floating gently in interior lamp pools
+                    let mut ox = self.next_signed() * 210.0;
+                    let mut oy = self.next_signed() * 210.0;
+                    if ox * ox + oy * oy < 32.0 * 32.0 {
+                        ox = if ox >= 0.0 { ox + 42.0 } else { ox - 42.0 };
+                        oy = if oy >= 0.0 { oy + 42.0 } else { oy - 42.0 };
+                    }
+                    let oz = self.next_signed() * 85.0;
+                    let max_age = 3.6 + self.next_unit() * 2.8;
+                    SimParticle {
+                        pos: cam_pos.add(Vec3::new(ox, oy, oz)),
+                        vel: Vec3::new(
+                            self.next_signed() * 7.5,
+                            self.next_signed() * 7.5,
+                            -1.5 + self.next_signed() * 3.5,
+                        ),
+                        gravity: Vec3::new(0.0, 0.0, -0.6),
+                        base_size: 1.25 + self.next_unit() * 1.10,
+                        grow_time: 0.65,
+                        fade_time: 1.1,
+                        age: 0.0,
+                        max_age,
+                        color_start: [1.0, 0.92, 0.70, 0.54],
+                        color_mid: [1.0, 0.88, 0.62, 0.45],
+                        color_end: [0.92, 0.78, 0.52, 0.0],
+                        color_mid_t: 0.50,
+                        texture_path: None,
+                        additive: true,
+                    }
+                }
+                1 => {
+                    // Sunlit Mojave exterior pollen / fine dust drifting on desert breeze
+                    let ox = self.next_signed() * 280.0;
+                    let oy = self.next_signed() * 280.0;
+                    let oz = self.next_signed() * 110.0;
+                    let max_age = 3.0 + self.next_unit() * 2.4;
+                    SimParticle {
+                        pos: cam_pos.add(Vec3::new(ox, oy, oz)),
+                        vel: Vec3::new(
+                            14.0 + self.next_unit() * 18.0,
+                            5.0 + self.next_signed() * 10.0,
+                            self.next_signed() * 5.0,
+                        ),
+                        gravity: Vec3::new(0.0, 0.0, -1.2),
+                        base_size: 0.85 + self.next_unit() * 0.85,
+                        grow_time: 0.55,
+                        fade_time: 0.95,
+                        age: 0.0,
+                        max_age,
+                        color_start: [1.0, 0.94, 0.76, 0.34],
+                        color_mid: [0.96, 0.88, 0.64, 0.26],
+                        color_end: [0.88, 0.78, 0.54, 0.0],
+                        color_mid_t: 0.48,
+                        texture_path: None,
+                        additive: true,
+                    }
+                }
+                _ => {
+                    // Dust storm: windblown horizontal Mojave sand & ochre dust streaks
+                    let ox = -260.0 + self.next_unit() * 520.0;
+                    let oy = self.next_signed() * 340.0;
+                    let oz = -55.0 + self.next_unit() * 185.0;
+                    let max_age = 1.3 + self.next_unit() * 1.1;
+                    SimParticle {
+                        pos: cam_pos.add(Vec3::new(ox, oy, oz)),
+                        vel: Vec3::new(
+                            155.0 + self.next_unit() * 95.0,
+                            45.0 + self.next_signed() * 35.0,
+                            -14.0 + self.next_signed() * 10.0,
+                        ),
+                        gravity: Vec3::new(22.0, 6.0, -6.0),
+                        base_size: 5.0 + self.next_unit() * 6.0,
+                        grow_time: 0.22,
+                        fade_time: 0.55,
+                        age: 0.0,
+                        max_age,
+                        color_start: [0.84, 0.69, 0.48, 0.42],
+                        color_mid: [0.76, 0.62, 0.43, 0.30],
+                        color_end: [0.66, 0.53, 0.36, 0.0],
+                        color_mid_t: 0.45,
+                        texture_path: None,
+                        additive: false,
+                    }
+                }
+            };
+            self.particles.push(p);
+        }
+    }
+
+    /// Spawn subtle footstep / landing surface puffs:
+    /// - Water splash droplets when `submerged_depth > 2.0` or water surface material
+    /// - Tan Mojave dust puffs on dirt/sand/grass ground (scaled up on hard landings)
+    /// - Suppressed on quiet stone/wood/metal walks (`intensity <= 1.1`)
+    pub fn spawn_footstep_puff(
+        &mut self,
+        foot_pos: Vec3,
+        ground_material: u8,
+        submerged_depth: f32,
+        intensity: f32,
+        max_particles: usize,
+    ) {
+        if max_particles == 0 || !intensity.is_finite() || intensity <= 0.05 {
+            return;
+        }
+        let scale = intensity.clamp(0.35, 2.2);
+        let impact_mat = havok_material_to_impact_index(ground_material);
+        if submerged_depth > 2.0 || impact_mat == IMPACT_MAT_WATER {
+            let count = (3.0 + scale * 4.0).round() as usize;
+            let count = count.clamp(3, 10);
+            for _ in 0..count {
+                let ang = self.next_unit() * std::f32::consts::TAU;
+                let r_spd = (24.0 + self.next_unit() * 52.0) * scale.sqrt();
+                let z_spd = (58.0 + self.next_unit() * 82.0) * scale.clamp(0.6, 1.6);
+                let p = SimParticle {
+                    pos: foot_pos.add(Vec3::new(
+                        ang.cos() * 4.0,
+                        ang.sin() * 4.0,
+                        submerged_depth.clamp(1.0, 20.0),
+                    )),
+                    vel: Vec3::new(ang.cos() * r_spd, ang.sin() * r_spd, z_spd),
+                    gravity: Vec3::new(0.0, 0.0, -380.0),
+                    base_size: 1.6 + self.next_unit() * 1.9,
+                    grow_time: 0.04,
+                    fade_time: 0.22,
+                    age: 0.0,
+                    max_age: 0.34 + self.next_unit() * 0.24,
+                    color_start: [0.84, 0.93, 0.96, 0.70],
+                    color_mid: [0.76, 0.88, 0.94, 0.45],
+                    color_end: [0.70, 0.84, 0.90, 0.0],
+                    color_mid_t: 0.45,
+                    texture_path: None,
+                    additive: false,
+                };
+                self.push_capped(p, max_particles);
+            }
+            return;
+        }
+
+        let is_dusty = matches!(impact_mat, IMPACT_MAT_DIRT | IMPACT_MAT_GRASS);
+        if !is_dusty && scale <= 1.1 {
+            // Suppress quiet footsteps on interior stone/wood/metal floors.
+            return;
+        }
+        let count = if is_dusty {
+            ((2.0 + scale * 3.0).round() as usize).clamp(2, 8)
+        } else {
+            // Hard landing scuff on stone/wood/metal
+            ((scale * 2.0).round() as usize).clamp(2, 4)
+        };
+        let alpha = (0.36 * scale.clamp(0.45, 1.35)).min(0.55);
+        for _ in 0..count {
+            let ang = self.next_unit() * std::f32::consts::TAU;
+            let r_spd = (12.0 + self.next_unit() * 24.0) * scale.sqrt();
+            let z_spd = (10.0 + self.next_unit() * 22.0) * scale.clamp(0.6, 1.5);
+            let p = SimParticle {
+                pos: foot_pos.add(Vec3::new(ang.cos() * 5.0, ang.sin() * 5.0, 3.0)),
+                vel: Vec3::new(ang.cos() * r_spd, ang.sin() * r_spd, z_spd),
+                gravity: Vec3::new(0.0, 0.0, 12.0),
+                base_size: (3.4 + self.next_unit() * 3.4) * scale.clamp(0.7, 1.5),
+                grow_time: 0.08,
+                fade_time: 0.38,
+                age: 0.0,
+                max_age: 0.48 + self.next_unit() * 0.36,
+                color_start: [0.76, 0.67, 0.54, alpha],
+                color_mid: [0.66, 0.58, 0.46, alpha * 0.58],
+                color_end: [0.54, 0.48, 0.38, 0.0],
+                color_mid_t: 0.45,
+                texture_path: None,
+                additive: false,
             };
             self.push_capped(p, max_particles);
         }
@@ -878,6 +1156,341 @@ impl ParticlePool {
         }
         let add_out: Vec<_> = add_map.into_iter().collect();
         (alpha_out, add_out)
+    }
+}
+
+// ============================================================================
+// 2b. Physical Bouncing Gore Gibs (`BPTD::NAM1` + `DEBR`) & Brass Shell Casings
+// ============================================================================
+
+pub const DESKTOP_MAX_GIBS: usize = 24;
+pub const HANDHELD_MAX_GIBS: usize = 8;
+pub const DESKTOP_MAX_CASINGS: usize = 16;
+pub const HANDHELD_MAX_CASINGS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicsPropKind {
+    GoreGib,
+    ShellCasing,
+}
+
+/// One physically simulated bouncing world prop (3D gore gib chunk or ejected brass shell casing).
+#[derive(Clone, Debug)]
+pub struct PhysicsProp {
+    pub kind: PhysicsPropKind,
+    /// Optional VFS/pack NIF model path (empty string selects procedural gib/casing mesh).
+    pub model_path: String,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub rot_euler: Vec3,
+    pub ang_vel: Vec3,
+    pub scale: f32,
+    pub radius: f32,
+    pub age: f32,
+    pub max_age: f32,
+    pub bounces: u8,
+    pub sleeping: bool,
+    pub trail_accum: f32,
+    pub decal_stamped: bool,
+}
+
+impl PhysicsProp {
+    /// Current display scale with smooth 1.5s fade-out shrink before expiration.
+    #[inline]
+    pub fn effective_scale(&self) -> f32 {
+        let rem = (self.max_age - self.age).max(0.0);
+        let fade = if rem < 1.5 {
+            (rem / 1.5).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.scale * fade
+    }
+}
+
+/// Bounded pool of physically simulated bouncing gore gibs and brass shell casings.
+#[derive(Clone, Debug)]
+pub struct PhysicsPropPool {
+    props: Vec<PhysicsProp>,
+    rng: u32,
+}
+
+impl Default for PhysicsPropPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhysicsPropPool {
+    pub fn new() -> Self {
+        Self {
+            props: Vec::new(),
+            rng: 0x9E37_79B9,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.props.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.props.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.props.is_empty()
+    }
+
+    pub fn props(&self) -> &[PhysicsProp] {
+        &self.props
+    }
+
+    pub fn count_kind(&self, kind: PhysicsPropKind) -> usize {
+        self.props.iter().filter(|p| p.kind == kind).count()
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if x == 0 {
+            x = 0x6D2B_79F5;
+        }
+        self.rng = x;
+        x
+    }
+
+    #[inline]
+    fn next_unit(&mut self) -> f32 {
+        (self.next_u32() & 0x00FF_FFFF) as f32 / 16_777_215.0
+    }
+
+    #[inline]
+    fn next_signed(&mut self) -> f32 {
+        self.next_unit() * 2.0 - 1.0
+    }
+
+    fn evict_fifo_for_kind(&mut self, kind: PhysicsPropKind, max_cap: usize) {
+        let cap = max_cap.max(1);
+        while self.count_kind(kind) >= cap {
+            if let Some(idx) = self.props.iter().position(|p| p.kind == kind) {
+                self.props.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Spawn bouncing 3D gore gibs from `models` (`(model_path, scale)`) around `origin`.
+    pub fn spawn_gore_gibs(
+        &mut self,
+        origin: Vec3,
+        blast_dir: Vec3,
+        models: &[(String, f32)],
+        is_explosion: bool,
+        max_gibs: usize,
+    ) {
+        if models.is_empty() || max_gibs == 0 {
+            return;
+        }
+        let base_dir = if blast_dir.length_sq() > 1e-4 {
+            blast_dir.normalize_or_z()
+        } else {
+            Vec3::Z
+        };
+        for (model_path, raw_scale) in models {
+            self.evict_fifo_for_kind(PhysicsPropKind::GoreGib, max_gibs);
+            let scale = if raw_scale.is_finite() && *raw_scale > 0.1 {
+                raw_scale.clamp(0.45, 2.5)
+            } else {
+                1.0
+            };
+            let spread = Vec3::new(
+                self.next_signed() * 1.15,
+                self.next_signed() * 1.15,
+                0.55 + self.next_unit() * 0.95,
+            );
+            let launch_dir = base_dir.scale(0.45).add(spread).normalize_or_z();
+            let spd = if is_explosion {
+                150.0 + self.next_unit() * 170.0
+            } else {
+                95.0 + self.next_unit() * 140.0
+            };
+            let jitter_pos = Vec3::new(
+                self.next_signed() * 6.0,
+                self.next_signed() * 6.0,
+                self.next_signed() * 5.0 + 3.0,
+            );
+            let prop = PhysicsProp {
+                kind: PhysicsPropKind::GoreGib,
+                model_path: model_path.clone(),
+                pos: origin.add(jitter_pos),
+                vel: launch_dir.scale(spd),
+                rot_euler: Vec3::new(
+                    self.next_unit() * std::f32::consts::TAU,
+                    self.next_unit() * std::f32::consts::TAU,
+                    self.next_unit() * std::f32::consts::TAU,
+                ),
+                ang_vel: Vec3::new(
+                    self.next_signed() * 11.0,
+                    self.next_signed() * 11.0,
+                    self.next_signed() * 11.0,
+                ),
+                scale,
+                radius: (5.2 * scale).clamp(3.0, 10.0),
+                age: 0.0,
+                max_age: 20.0,
+                bounces: 0,
+                sleeping: false,
+                trail_accum: 0.0,
+                decal_stamped: false,
+            };
+            self.props.push(prop);
+        }
+    }
+
+    /// Eject one spinning golden brass shell casing from `eject_pos` up and right of the weapon.
+    pub fn spawn_shell_casing(
+        &mut self,
+        eject_pos: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        cam_fwd: Vec3,
+        max_casings: usize,
+    ) {
+        if max_casings == 0 {
+            return;
+        }
+        self.evict_fifo_for_kind(PhysicsPropKind::ShellCasing, max_casings);
+        let r_spd = 42.0 + self.next_unit() * 28.0;
+        let u_spd = 36.0 + self.next_unit() * 26.0;
+        let f_spd = 18.0 + self.next_unit() * 26.0;
+        let vel = cam_right
+            .scale(r_spd)
+            .add(cam_up.scale(u_spd))
+            .add(cam_fwd.scale(f_spd));
+        let prop = PhysicsProp {
+            kind: PhysicsPropKind::ShellCasing,
+            model_path: String::new(),
+            pos: eject_pos,
+            vel,
+            rot_euler: Vec3::new(
+                self.next_unit() * std::f32::consts::TAU,
+                self.next_unit() * std::f32::consts::TAU,
+                self.next_unit() * std::f32::consts::TAU,
+            ),
+            ang_vel: Vec3::new(
+                14.0 + self.next_signed() * 14.0,
+                18.0 + self.next_signed() * 12.0,
+                self.next_signed() * 16.0,
+            ),
+            scale: 1.0,
+            radius: 1.2,
+            age: 0.0,
+            max_age: 3.5,
+            bounces: 0,
+            sleeping: false,
+            trail_accum: 0.0,
+            decal_stamped: false,
+        };
+        self.props.push(prop);
+    }
+
+    /// Advance all physical gibs & casings with swept `SpatialCollider::raycast_hit` bounces,
+    /// blood droplet trails, first-bounce floor splatter decals, and sleep settling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        dt: f32,
+        collider: &SpatialCollider,
+        particles: &mut ParticlePool,
+        decals: &mut DecalRingBuffer,
+        esm: &EsmIndex,
+        decal_seed: &mut u32,
+        max_particles: usize,
+        max_decals: usize,
+    ) {
+        let dt = dt.clamp(0.0, 0.05);
+        if dt <= 0.0 || self.props.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.props.len() {
+            let prop = &mut self.props[i];
+            prop.age += dt;
+            if prop.age >= prop.max_age {
+                self.props.swap_remove(i);
+                continue;
+            }
+            if !prop.sleeping {
+                prop.vel.z -= 760.0 * dt;
+                let disp = prop.vel.scale(dt);
+                let step_len = disp.length();
+                if step_len > 1e-4 {
+                    let step_dir = disp.scale(1.0 / step_len);
+                    if let Some((hit_pos, hit_n, _t)) =
+                        collider.raycast_hit(prop.pos, step_dir, step_len + prop.radius)
+                    {
+                        let n = if hit_n.length_sq() > 1e-6 {
+                            hit_n.normalize_or_z()
+                        } else {
+                            Vec3::Z
+                        };
+                        prop.pos = hit_pos.add(n.scale(prop.radius + 0.25));
+                        let vn = prop.vel.dot(n);
+                        let impact_speed = (-vn).max(0.0);
+                        let restitution = match prop.kind {
+                            PhysicsPropKind::GoreGib => 0.36,
+                            PhysicsPropKind::ShellCasing => 0.48,
+                        };
+                        let v_normal = n.scale(vn);
+                        let v_tangent = prop.vel.sub(v_normal);
+                        prop.vel = v_tangent.scale(0.60).sub(v_normal.scale(restitution));
+                        prop.ang_vel = prop.ang_vel.scale(0.55);
+                        prop.bounces = prop.bounces.saturating_add(1);
+
+                        if prop.kind == PhysicsPropKind::GoreGib
+                            && !prop.decal_stamped
+                            && prop.bounces == 1
+                            && impact_speed > 85.0
+                        {
+                            prop.decal_stamped = true;
+                            *decal_seed = decal_seed.wrapping_add(13);
+                            let imp = resolve_impact(esm, None, IMPACT_MAT_ORGANIC, *decal_seed);
+                            let mut dec = SurfaceDecal::from_impact(hit_pos, n, &imp, *decal_seed);
+                            dec.width = dec.width.clamp(9.0, 16.0);
+                            dec.height = dec.height.clamp(9.0, 16.0);
+                            decals.push(dec, max_decals);
+                        }
+
+                        if prop.bounces >= 3 && prop.vel.length_sq() < 324.0 && n.z > 0.6 {
+                            prop.vel = Vec3::ZERO;
+                            prop.ang_vel = Vec3::ZERO;
+                            prop.sleeping = true;
+                        }
+                    } else {
+                        prop.pos = prop.pos.add(disp);
+                    }
+                }
+                if !prop.sleeping {
+                    prop.rot_euler = prop.rot_euler.add(prop.ang_vel.scale(dt));
+                    if prop.kind == PhysicsPropKind::GoreGib && prop.age < 1.25 {
+                        prop.trail_accum += dt;
+                        while prop.trail_accum >= 0.06 {
+                            prop.trail_accum -= 0.06;
+                            particles.spawn_blood_droplet(
+                                prop.pos,
+                                prop.vel.scale(0.25),
+                                max_particles,
+                            );
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
     }
 }
 
@@ -1377,5 +1990,131 @@ mod tests {
         kc.cancel();
         assert!(!kc.is_active());
         assert!((kc.time_scale() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn physics_prop_pool_bounces_sleeps_emits_trails_decals_and_enforces_tier_caps() {
+        use crate::physics::ColliderTri;
+        use crate::terrain::TerrainHeightMap;
+
+        let esm = empty_esm();
+        // Flat floor quad at Z = 0 covering [-500..500, -500..500]
+        let floor_tris = vec![
+            ColliderTri::from_vertices_tagged(
+                Vec3::new(-500.0, -500.0, 0.0),
+                Vec3::new(500.0, -500.0, 0.0),
+                Vec3::new(500.0, 500.0, 0.0),
+                2,
+                0,
+            ),
+            ColliderTri::from_vertices_tagged(
+                Vec3::new(-500.0, -500.0, 0.0),
+                Vec3::new(500.0, 500.0, 0.0),
+                Vec3::new(-500.0, 500.0, 0.0),
+                2,
+                0,
+            ),
+        ];
+        let collider = SpatialCollider::from_triangles_and_terrain(floor_tris, TerrainHeightMap::default());
+        let mut pool = PhysicsPropPool::new();
+        let mut particles = ParticlePool::new();
+        let mut decals = DecalRingBuffer::new();
+        let mut seed = 42u32;
+
+        pool.spawn_gore_gibs(
+            Vec3::new(0.0, 0.0, 70.0),
+            Vec3::new(0.2, 0.0, 1.0),
+            &[("".to_string(), 1.0), ("".to_string(), 0.9)],
+            false,
+            DESKTOP_MAX_GIBS,
+        );
+        assert_eq!(pool.count_kind(PhysicsPropKind::GoreGib), 2);
+
+        for _ in 0..160 {
+            pool.step(
+                0.02,
+                &collider,
+                &mut particles,
+                &mut decals,
+                &esm,
+                &mut seed,
+                DESKTOP_MAX_PARTICLES,
+                DESKTOP_MAX_DECALS,
+            );
+        }
+        assert!(
+            !particles.is_empty(),
+            "airborne gore gibs must emit crimson blood droplet trails"
+        );
+        assert!(
+            !decals.is_empty(),
+            "first hard gib bounce must stamp a blood splatter SurfaceDecal"
+        );
+        assert!(
+            pool.props().iter().all(|p| p.bounces >= 1 && p.sleeping && p.pos.z >= 0.0),
+            "gibs must bounce and settle to sleep above the floor"
+        );
+
+        // Verify Handheld & Desktop FIFO cap eviction for gibs and casings.
+        let mut hh_pool = PhysicsPropPool::new();
+        let many_gibs: Vec<(String, f32)> = (0..30).map(|_| (String::new(), 1.0)).collect();
+        hh_pool.spawn_gore_gibs(Vec3::new(0.0, 0.0, 50.0), Vec3::Z, &many_gibs, true, HANDHELD_MAX_GIBS);
+        assert_eq!(hh_pool.count_kind(PhysicsPropKind::GoreGib), HANDHELD_MAX_GIBS);
+        for _ in 0..20 {
+            hh_pool.spawn_shell_casing(Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::Y, HANDHELD_MAX_CASINGS);
+        }
+        assert_eq!(hh_pool.count_kind(PhysicsPropKind::ShellCasing), HANDHELD_MAX_CASINGS);
+
+        let mut dt_pool = PhysicsPropPool::new();
+        dt_pool.spawn_gore_gibs(Vec3::new(0.0, 0.0, 50.0), Vec3::Z, &many_gibs, true, DESKTOP_MAX_GIBS);
+        assert_eq!(dt_pool.count_kind(PhysicsPropKind::GoreGib), DESKTOP_MAX_GIBS);
+        for _ in 0..24 {
+            dt_pool.spawn_shell_casing(Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::Y, DESKTOP_MAX_CASINGS);
+        }
+        assert_eq!(dt_pool.count_kind(PhysicsPropKind::ShellCasing), DESKTOP_MAX_CASINGS);
+    }
+
+    #[test]
+    fn ambient_atmosphere_respects_60pct_budget_and_footsteps_and_gunsmoke_spawn() {
+        let mut pool = ParticlePool::new();
+        // Muzzle flash emits core flash + 5 sparks (additive) + 3 gunsmoke wisps (non-additive) = 9
+        pool.spawn_muzzle_flash(Vec3::ZERO, Vec3::Y, DESKTOP_MAX_PARTICLES);
+        assert_eq!(pool.len(), 9);
+        let (alpha_b, add_b) = pool.collect_batches(Vec3::new(0.0, -50.0, 0.0));
+        let alpha_n: usize = alpha_b.iter().map(|(_, v)| v.len()).sum();
+        let add_n: usize = add_b.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(alpha_n, 3, "expected 3 non-additive gunsmoke wisps");
+        assert_eq!(add_n, 6, "expected flash + 5 sparks");
+
+        // Ambient atmosphere respects 60% budget cap strictly.
+        pool.clear();
+        let cap = 50usize;
+        let budget = (cap * 60) / 100; // 30
+        for _ in 0..120 {
+            pool.step_ambient_atmosphere(0.05, Vec3::ZERO, true, false, 14.0, cap);
+        }
+        assert!(
+            pool.len() > 0 && pool.len() <= budget + 1,
+            "ambient motes must respect 60% budget ({budget}), got {}",
+            pool.len()
+        );
+        // Once over 60% budget, ambient spawns stop completely.
+        while pool.len() <= budget {
+            pool.spawn_blood_droplet(Vec3::ZERO, Vec3::ZERO, cap);
+        }
+        let before = pool.len();
+        pool.step_ambient_atmosphere(0.1, Vec3::ZERO, false, true, 14.0, cap);
+        assert_eq!(pool.len(), before, "ambient must skip when > 60% budget");
+
+        // Footstep puffs: quiet stone walk suppressed; dirt walk spawns dust; water spawns droplets.
+        pool.clear();
+        pool.spawn_footstep_puff(Vec3::ZERO, 0, 0.0, 0.65, DESKTOP_MAX_PARTICLES);
+        assert_eq!(pool.len(), 0, "quiet stone walk must suppress dust puffs");
+        pool.spawn_footstep_puff(Vec3::ZERO, 2, 0.0, 0.8, DESKTOP_MAX_PARTICLES);
+        let dirt_n = pool.len();
+        assert!(dirt_n >= 2, "dirt walk must spawn tan Mojave dust puffs");
+        pool.clear();
+        pool.spawn_footstep_puff(Vec3::ZERO, 0, 8.0, 0.8, DESKTOP_MAX_PARTICLES);
+        assert!(pool.len() >= 3, "submerged_depth > 2.0 must spawn water splash droplets");
     }
 }

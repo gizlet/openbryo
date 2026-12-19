@@ -78,9 +78,10 @@ use openbryo_gfx::hud::{
 };
 use openbryo_gfx::i18n::{lock_difficulty_label_localized, UiLang};
 use openbryo_gfx::renderer::{
-    compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamiteVfx,
-    EfshDrawOverlay, ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment, PostFxParams,
-    RenderParams, RenderTier, Renderer, TracerVfx, ViewmodelAnim, WaterStyle, WorldVfxFrame,
+    compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamicPropDraw,
+    DynamiteVfx, EfshDrawOverlay, ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment,
+    PostFxParams, RenderParams, RenderTier, Renderer, TracerVfx, ViewmodelAnim,
+    ViewmodelFeelSpring, WaterStyle, WorldVfxFrame,
 };
 use openbryo_gfx::sdl::{
     scancode_to_ascii, SdlEvent, SdlWindow, WindowConfig, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
@@ -112,8 +113,10 @@ use openbryo_world::actors::{
     ActorAnimKind, ActorAnimState, ActorInstance, AnimLibrary, FaceGenTriLibrary, FirstPersonRig,
 };
 use openbryo_world::effects::{
-    resolve_impact, DecalRingBuffer, KillCamController, KillCamKind, ParticlePool, SurfaceDecal,
-    DESKTOP_MAX_DECALS, DESKTOP_MAX_PARTICLES, HANDHELD_MAX_DECALS, HANDHELD_MAX_PARTICLES,
+    resolve_impact, DecalRingBuffer, KillCamController, KillCamKind, ParticlePool,
+    PhysicsPropKind, PhysicsPropPool, SurfaceDecal, DESKTOP_MAX_CASINGS, DESKTOP_MAX_DECALS,
+    DESKTOP_MAX_GIBS, DESKTOP_MAX_PARTICLES, HANDHELD_MAX_CASINGS, HANDHELD_MAX_DECALS,
+    HANDHELD_MAX_GIBS, HANDHELD_MAX_PARTICLES,
 };
 #[cfg(target_os = "macos")]
 use openbryo_world::actors::{step_ragdoll_relax, RagdollRuntimeState};
@@ -135,8 +138,8 @@ use openbryo_world::gameplay::{
 use openbryo_world::layer3::{
     apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, eligible_esm_traits,
     find_repair_donor, live_projectile_for_weapon, localized_esm_perk_name, repair_inventory_item,
-    spawn_projectile_from_esm, step_active_projectiles, ActiveProjectile, Limb, RadiationStage,
-    RepairOutcome, WeatherEngine,
+    resolve_gib_models, spawn_projectile_from_esm, step_active_projectiles, ActiveProjectile,
+    Limb, RadiationStage, RepairOutcome, WeatherEngine,
 };
 use openbryo_world::identity::{
     door_targets_saloon, has_non_ascii, is_doc_mitchell, is_gecko, is_iconic_stealable_item,
@@ -746,6 +749,10 @@ pub(crate) fn is_known_screenshot_ui_mode(mode: &str) -> bool {
             | "first-person-ads"
             | "first-person-rifle-leather"
             | "first-person-unarmed-bare"
+            | "pipboy-light"
+            | "muzzle-casings"
+            | "gore-gibs"
+            | "dust-motes"
             | "swing-door-closed"
             | "swing-door-open"
             | "gunfight-polished"
@@ -1146,6 +1153,135 @@ enum LookHit {
     Actor { index: usize, dist: f32 },
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct StickyLookTarget {
+    last_hit: Option<LookHit>,
+    grace_rem: f32,
+}
+
+impl StickyLookTarget {
+    const GRACE_SECS: f32 = 0.08;
+
+    fn clear(&mut self) {
+        self.last_hit = None;
+        self.grace_rem = 0.0;
+    }
+
+    fn update(
+        &mut self,
+        raw: LookHit,
+        dt: f32,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        picked_up_refs: &HashSet<u32>,
+    ) -> LookHit {
+        if !matches!(raw, LookHit::None) {
+            self.last_hit = Some(raw);
+            self.grace_rem = Self::GRACE_SECS;
+            return raw;
+        }
+        if self.grace_rem > 0.0 {
+            self.grace_rem = (self.grace_rem - dt.max(0.0)).max(0.0);
+            if let Some(prev) = self.last_hit {
+                if Self::still_valid(prev, scene, runtimes, picked_up_refs) {
+                    return prev;
+                }
+            }
+        }
+        self.last_hit = None;
+        LookHit::None
+    }
+
+    fn fallback_if_valid(
+        &self,
+        raw: LookHit,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        picked_up_refs: &HashSet<u32>,
+    ) -> LookHit {
+        if !matches!(raw, LookHit::None) {
+            return raw;
+        }
+        if self.grace_rem > 0.0 {
+            if let Some(prev) = self.last_hit {
+                if Self::still_valid(prev, scene, runtimes, picked_up_refs) {
+                    return prev;
+                }
+            }
+        }
+        LookHit::None
+    }
+
+    fn still_valid(
+        hit: LookHit,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        picked_up_refs: &HashSet<u32>,
+    ) -> bool {
+        match hit {
+            LookHit::None => false,
+            LookHit::Door(i) => i < scene.doors.len(),
+            LookHit::SwingDoor(i) => i < scene.swing_doors.len(),
+            LookHit::WorldItem(i) => scene
+                .world_items
+                .get(i)
+                .map(|it| !picked_up_refs.contains(&it.form_id))
+                .unwrap_or(false),
+            LookHit::Container(i) => i < scene.containers.len(),
+            LookHit::Activator(i) => i < scene.activators.len(),
+            LookHit::Terminal(i) => i < scene.terminals.len(),
+            LookHit::Furniture(i) => i < scene.furniture.len(),
+            LookHit::Actor { index, .. } => runtimes
+                .get(index)
+                .map(|rt| rt.state != ActorAiState::Inactive)
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Returns `true` when the player's horizontal capsule overlaps a swinging door's closed doorway AABB.
+fn player_overlaps_door_xy(foot_pos: Vec3, radius: f32, door_aabb: &Aabb) -> bool {
+    if !door_aabb.is_valid() {
+        return false;
+    }
+    let player_top = foot_pos.z + PLAYER_STAND_HEIGHT;
+    if player_top < door_aabb.min.z || foot_pos.z > door_aabb.max.z {
+        return false;
+    }
+    let cx = foot_pos.x.clamp(door_aabb.min.x, door_aabb.max.x);
+    let cy = foot_pos.y.clamp(door_aabb.min.y, door_aabb.max.y);
+    let dx = foot_pos.x - cx;
+    let dy = foot_pos.y - cy;
+    let r = radius + 2.0;
+    dx * dx + dy * dy <= r * r
+}
+
+/// Returns `true` when an equipped firearm ejects physical brass shell casings (excludes energy/melee/explosive).
+fn weapon_ejects_brass(esm: &EsmIndex, weapon_id: Option<u32>) -> bool {
+    let Some(w) = weapon_id.and_then(|id| esm.weapons.get(&id)) else {
+        return false;
+    };
+    if w.is_melee() || w.is_explosive() {
+        return false;
+    }
+    let low = w.edid.to_ascii_lowercase();
+    if low.contains("laser")
+        || low.contains("plasma")
+        || low.contains("flamer")
+        || low.contains("gauss")
+        || low.contains("tesla")
+        || low.contains("incinerator")
+        || low.contains("alien")
+        || low.contains("recharger")
+        || low.contains("euclid")
+        || low.contains("missile")
+        || low.contains("fatman")
+    {
+        return false;
+    }
+    true
+}
+
 fn compute_look_hit(
     camera: &Camera,
     scene: &Scene,
@@ -1165,6 +1301,17 @@ fn compute_look_hit_filtered(
     let origin = camera.pos;
     let dir = camera.forward();
 
+    // Hoist wall-occlusion raycast so items/containers/terminals/furniture cannot be picked through solid walls.
+    let wall_dist = scene
+        .collider
+        .raycast_distance(origin, dir, ACTOR_AIM_REACH)
+        .unwrap_or(ACTOR_AIM_REACH);
+    let door_reach = DOOR_INTERACT_REACH.min(wall_dist + 16.0);
+    let item_reach = ITEM_INTERACT_REACH.min(wall_dist + 12.0);
+    let cont_reach = CONT_INTERACT_REACH.min(wall_dist + 12.0);
+    let act_reach = ACTIVATOR_INTERACT_REACH.min(wall_dist + 12.0);
+    let furn_reach = FURNITURE_INTERACT_REACH.min(wall_dist + 12.0);
+
     let mut best: Option<(f32, LookHit)> = None;
 
     // 1. Doors (skipping XESP/Disable-hidden doors)
@@ -1176,16 +1323,17 @@ fn compute_look_hit_filtered(
             door_aabbs.push(d.aabb);
         }
     }
-    if let Some((slot, dt)) = raycast_aabbs(origin, dir, DOOR_INTERACT_REACH, &door_aabbs, 10.0) {
+    if let Some((slot, dt)) = raycast_aabbs(origin, dir, door_reach, &door_aabbs, 10.0) {
         best = Some((dt, LookHit::Door(enabled_door_indices[slot])));
     }
 
-    // 1b. Non-`XTEL` in-cell swinging doors
+    // 1b. Non-`XTEL` in-cell swinging doors (raycast animated `current_world_aabb()` so open doorways pass through)
     for (idx, sd) in scene.swing_doors.iter().enumerate() {
         if !is_enabled(sd.refr_form_id) {
             continue;
         }
-        if let Some(t) = sd.aabb.expanded(10.0).intersects_ray(origin, dir, DOOR_INTERACT_REACH) {
+        let dyn_aabb = sd.current_world_aabb();
+        if let Some(t) = dyn_aabb.expanded(8.0).intersects_ray(origin, dir, door_reach) {
             if best.map(|(bt, _)| t < bt).unwrap_or(true) {
                 best = Some((t, LookHit::SwingDoor(idx)));
             }
@@ -1197,7 +1345,7 @@ fn compute_look_hit_filtered(
         if picked_up_refs.contains(&item.form_id) || !is_enabled(item.form_id) {
             continue;
         }
-        if let Some(t) = item.aabb.expanded(8.0).intersects_ray(origin, dir, ITEM_INTERACT_REACH) {
+        if let Some(t) = item.aabb.expanded(8.0).intersects_ray(origin, dir, item_reach) {
             if best.map(|(bt, _)| t < bt - 6.0).unwrap_or(true) {
                 best = Some((t, LookHit::WorldItem(idx)));
             }
@@ -1209,7 +1357,7 @@ fn compute_look_hit_filtered(
         if !is_enabled(cont.form_id) {
             continue;
         }
-        if let Some(t) = cont.aabb.expanded(6.0).intersects_ray(origin, dir, CONT_INTERACT_REACH) {
+        if let Some(t) = cont.aabb.expanded(6.0).intersects_ray(origin, dir, cont_reach) {
             if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
                 best = Some((t, LookHit::Container(idx)));
             }
@@ -1226,7 +1374,7 @@ fn compute_look_hit_filtered(
         if let Some(t) = act
             .aabb
             .expanded(10.0)
-            .intersects_ray(origin, dir, ACTIVATOR_INTERACT_REACH)
+            .intersects_ray(origin, dir, act_reach)
         {
             if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
                 best = Some((t, LookHit::Activator(idx)));
@@ -1242,7 +1390,7 @@ fn compute_look_hit_filtered(
         if let Some(t) = term
             .aabb
             .expanded(10.0)
-            .intersects_ray(origin, dir, ACTIVATOR_INTERACT_REACH)
+            .intersects_ray(origin, dir, act_reach)
         {
             if best.map(|(bt, _)| t < bt - 4.0).unwrap_or(true) {
                 best = Some((t, LookHit::Terminal(idx)));
@@ -1261,7 +1409,7 @@ fn compute_look_hit_filtered(
         if let Some(t) = furn
             .aabb
             .expanded(8.0)
-            .intersects_ray(origin, dir, FURNITURE_INTERACT_REACH)
+            .intersects_ray(origin, dir, furn_reach)
         {
             // Loose items / tabletop radios resting on or beside furniture win when closer.
             if best.map(|(bt, _)| t < bt - 8.0).unwrap_or(true) {
@@ -1271,10 +1419,6 @@ fn compute_look_hit_filtered(
     }
 
     // 4. Actors (both close-range Talk/Loot and longer-range combat targeting; skip Inactive!)
-    let wall_dist = scene
-        .collider
-        .raycast_distance(origin, dir, ACTOR_AIM_REACH)
-        .unwrap_or(ACTOR_AIM_REACH);
     for (idx, rt) in runtimes.iter().enumerate() {
         if rt.state == ActorAiState::Inactive {
             continue;
@@ -2639,14 +2783,14 @@ fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSe
 }
 
 /// Synchronize `SpatialCollider::disabled_refs` with `rpg.disabled_refs` (script `Disable`/`Enable`)
-/// and currently open non-`XTEL` swinging doors in `scene`.
+/// and currently open non-`XTEL` swinging doors in `scene` (synced to physical `open_progress > 0.35`).
 fn sync_collider_disabled_refs(scene: &mut Scene, rpg: &RpgState) {
     scene.collider.clear_disabled_refs();
     for &rid in &rpg.disabled_refs {
         scene.collider.set_ref_disabled(rid, true);
     }
     for sd in &scene.swing_doors {
-        if sd.is_open {
+        if sd.open_progress > 0.35 {
             scene.collider.set_ref_disabled(sd.refr_form_id, true);
         }
     }
@@ -8931,6 +9075,10 @@ fn main() {
         let mut shot_hide_telemetry = false;
         let mut shot_weather_env: Option<MojaveEnvironment> = None;
         let mut shot_weather_badge: Option<String> = None;
+        let mut shot_pipboy_light = false;
+        let mut shot_particles = ParticlePool::new();
+        let mut shot_decals = DecalRingBuffer::new();
+        let mut shot_dynamic_props: Vec<DynamicPropDraw> = Vec::new();
         let overlay = match args.screenshot_ui.as_deref() {
             Some("weapon-mod") => {
                 // PR #23 Stage 2: Real ESM `IMOD` + `WEAP::WMI1..3` + `DNAM` Weapon Modification Overlay!
@@ -11623,6 +11771,312 @@ fn main() {
                 shot_hide_telemetry = true;
                 AppOverlay::None
             }
+            Some("pipboy-light") => {
+                // Stage interior scene with the Pip-Boy 3000 wrist light toggled ON.
+                rpg.has_pipboy = true;
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                shot_viewmodel.hidden = true;
+                shot_pipboy_light = true;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("muzzle-casings") => {
+                // Stage 1st-person 9mm pistol right after firing in Goodsprings with muzzle flash,
+                // gunsmoke wisps, spring recoil kick, and gleaming flying/bouncing brass shell casings!
+                rpg.has_pipboy = true;
+                if let Some(w) = esm
+                    .find_weapon_by_edid("WeapNV9mmPistol")
+                    .or_else(|| esm.find_weapon_by_edid("Weap10mmPistol"))
+                {
+                    rpg.add_item(&esm, w.form_id, 1);
+                    rpg.equipped_weapon = Some(w.form_id);
+                    rpg.weapon_holstered = false;
+                }
+                if let Some(a) = esm
+                    .find_armor_by_edid("VaultSuit21")
+                    .or_else(|| esm.find_armor_by_edid("MS03VaultSuit21Armored"))
+                    .or_else(|| {
+                        esm.armors
+                            .values()
+                            .find(|a| a.edid.to_ascii_lowercase().contains("vaultsuit21"))
+                    })
+                {
+                    rpg.add_item(&esm, a.form_id, 1);
+                    rpg.equipped_armor = Some(a.form_id);
+                }
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    active_viewmodel_model(&esm, &rpg),
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                if let Some(mut rig) = build_fp_rig_for_player(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    rpg.player_is_female,
+                    rpg.equipped_armor,
+                    rpg.has_pipboy,
+                ) {
+                    renderer.set_viewmodel_hands(
+                        &vfs,
+                        tex_pack,
+                        Some(&rig.hands_batches),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                    let pfx = rpg
+                        .equipped_weapon
+                        .map(|id| esm.weapon_anim_prefix(id))
+                        .unwrap_or("1hp");
+                    if let Some(k) =
+                        FirstPersonRig::resolve_clip(pfx, "idle", 'a', &mut anim_lib, &vfs)
+                    {
+                        rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
+                    }
+                    if let Some(k) =
+                        FirstPersonRig::resolve_clip(pfx, "attack", 'a', &mut anim_lib, &vfs)
+                    {
+                        rig.anim_state.trigger_upper(&k, false);
+                    }
+                    let mut fp_bufs = Vec::new();
+                    let pose = rig.step_and_skin(0.05, &anim_lib, &mut fp_bufs);
+                    renderer.update_viewmodel_hands_vertices(&fp_bufs);
+                    if pose.valid {
+                        shot_viewmodel.rig_cam_inv = Some(pose.cam_skel.inverse());
+                        shot_viewmodel.rig_weapon_world = Some(pose.weapon_skel);
+                        shot_viewmodel.draw_hands = true;
+                    }
+                }
+                if args.cam_override.is_none() && !scene.is_interior {
+                    let yr = player.yaw_deg.to_radians();
+                    let fwd = Vec3::new(yr.sin(), yr.cos(), 0.0);
+                    let right = Vec3::new(yr.cos(), -yr.sin(), 0.0);
+                    let cand = player.foot_pos.add(fwd.scale(205.0)).add(right.scale(48.0));
+                    if let Some((gz, _)) =
+                        scene.collider.ground_height_below(cand.x, cand.y, cand.z + 180.0, 360.0)
+                    {
+                        player.foot_pos = Vec3::new(cand.x, cand.y, gz);
+                        camera = camera_from_player(player, scene, 68.0);
+                    }
+                }
+                let mut sp = ViewmodelFeelSpring::default();
+                let _ = sp.trigger_shot(0.65, false);
+                let _ = sp.step(0.032, 0.0, false, &mut shot_viewmodel);
+                shot_viewmodel.muzzle_flash = 0.88;
+                shot_viewmodel.hidden = false;
+                let (muzzle_pos, eject_pos) =
+                    renderer.viewmodel_muzzle_and_eject_world(&camera, shot_viewmodel);
+                let fwd = camera.forward();
+                let right = camera.right();
+                let up = camera.up();
+                // Spawn warm gunsmoke wisps + fresh muzzle flash particles right in front of barrel
+                shot_particles.spawn_muzzle_flash(muzzle_pos, fwd, DESKTOP_MAX_PARTICLES);
+                for _ in 0..4 {
+                    shot_particles.step(0.035, &[], camera.pos, DESKTOP_MAX_PARTICLES, 2000.0);
+                }
+                shot_particles.spawn_muzzle_flash(muzzle_pos, fwd, DESKTOP_MAX_PARTICLES);
+                shot_vfx.tracers.push(TracerVfx {
+                    start: muzzle_pos,
+                    end: muzzle_pos.add(fwd.scale(420.0)),
+                    color: [1.0, 0.90, 0.48],
+                    alpha: 0.90,
+                });
+                // Spawn 4 brass shell casings along a lively mid-air forward-right ejection arc
+                let mut cas_pool = PhysicsPropPool::new();
+                let mut tmp_seed = 0x51A7u32;
+                for _ in 0..4 {
+                    cas_pool.spawn_shell_casing(
+                        eject_pos.add(fwd.scale(10.0)).add(right.scale(2.0)),
+                        right,
+                        up,
+                        fwd,
+                        DESKTOP_MAX_CASINGS,
+                    );
+                    for _ in 0..4 {
+                        cas_pool.step(
+                            0.025,
+                            &scene.collider,
+                            &mut shot_particles,
+                            &mut shot_decals,
+                            &esm,
+                            &mut tmp_seed,
+                            DESKTOP_MAX_PARTICLES,
+                            DESKTOP_MAX_DECALS,
+                        );
+                    }
+                }
+                for p in cas_pool.props() {
+                    shot_dynamic_props.push(DynamicPropDraw {
+                        model_path: p.model_path.clone(),
+                        is_casing: p.kind == PhysicsPropKind::ShellCasing,
+                        pos: p.pos,
+                        rot_euler: p.rot_euler,
+                        scale: p.effective_scale(),
+                    });
+                }
+                hour = 13.5;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("gore-gibs") => {
+                // Stage physical 3D bouncing gore gibs + crimson blood trails & floor decals in Goodsprings.
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                shot_viewmodel.hidden = true;
+                if args.cam_override.is_none() && !scene.is_interior {
+                    let yr = player.yaw_deg.to_radians();
+                    let fwd = Vec3::new(yr.sin(), yr.cos(), 0.0);
+                    let cand = player.foot_pos.add(fwd.scale(210.0));
+                    if let Some((gz, _)) =
+                        scene.collider.ground_height_below(cand.x, cand.y, cand.z + 180.0, 360.0)
+                    {
+                        player.foot_pos = Vec3::new(cand.x, cand.y, gz);
+                        player.pitch_deg = -15.0;
+                        camera = camera_from_player(player, scene, 68.0);
+                    }
+                }
+                let fwd = camera.forward();
+                let burst_xy = camera.pos.add(Vec3::new(fwd.x * 135.0, fwd.y * 135.0, 0.0));
+                let ground_z = scene
+                    .collider
+                    .ground_height_below(burst_xy.x, burst_xy.y, camera.pos.z + 120.0, 420.0)
+                    .map(|(gz, _)| gz)
+                    .unwrap_or(player.foot_pos.z);
+                let burst_origin = Vec3::new(burst_xy.x, burst_xy.y, ground_z + 52.0);
+                // Resolve authentic Bethesda `DEBR` gore models (plus procedural fallback if absent)
+                let debr_id = esm
+                    .body_part_datas
+                    .values()
+                    .flat_map(|b| b.parts.iter())
+                    .find_map(|p| p.explodable_debris_id.or(p.severable_debris_id));
+                let rep_model = esm
+                    .body_part_datas
+                    .values()
+                    .flat_map(|b| b.parts.iter())
+                    .find_map(|p| p.replacement_model.clone());
+                let outcome = openbryo_world::layer3::DismemberOutcome::Exploded {
+                    limb: Limb::Head,
+                    decal_count: 4,
+                    debris_id: debr_id,
+                    debris_count: 7,
+                    debris_scale: 1.35,
+                    impact_dataset_id: None,
+                    explosion_id: None,
+                    replacement_model: rep_model,
+                    replacement_scale: 1.2,
+                };
+                let mut gib_pool = PhysicsPropPool::new();
+                let mut gib_seed = 0x60A3_BEEFu32;
+                let mut dec_seed = 0xB100_D001u32;
+                emit_dismemberment_vfx(
+                    &esm,
+                    scene,
+                    burst_origin,
+                    Vec3::new(0.0, 0.0, 1.0),
+                    &outcome,
+                    &mut shot_particles,
+                    &mut shot_decals,
+                    &mut gib_pool,
+                    &mut dec_seed,
+                    &mut gib_seed,
+                    DESKTOP_MAX_PARTICLES,
+                    DESKTOP_MAX_DECALS,
+                    DESKTOP_MAX_GIBS,
+                );
+                // Step ~0.48s so gibs arc, bounce on the Mojave dirt, leave blood droplets & stamp decals!
+                for _ in 0..16 {
+                    gib_pool.step(
+                        0.03,
+                        &scene.collider,
+                        &mut shot_particles,
+                        &mut shot_decals,
+                        &esm,
+                        &mut dec_seed,
+                        DESKTOP_MAX_PARTICLES,
+                        DESKTOP_MAX_DECALS,
+                    );
+                    shot_particles.step(0.03, &[], camera.pos, DESKTOP_MAX_PARTICLES, 2000.0);
+                }
+                // Spawn a fresh second burst slightly mid-air so both airborne trails and bounced ground gibs show!
+                let models = resolve_gib_models(&esm, &outcome, &mut gib_seed);
+                gib_pool.spawn_gore_gibs(
+                    burst_origin.add(Vec3::new(12.0, -8.0, 14.0)),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    &models[..models.len().min(4)],
+                    true,
+                    DESKTOP_MAX_GIBS,
+                );
+                for _ in 0..4 {
+                    gib_pool.step(
+                        0.03,
+                        &scene.collider,
+                        &mut shot_particles,
+                        &mut shot_decals,
+                        &esm,
+                        &mut dec_seed,
+                        DESKTOP_MAX_PARTICLES,
+                        DESKTOP_MAX_DECALS,
+                    );
+                    shot_particles.step(0.03, &[], camera.pos, DESKTOP_MAX_PARTICLES, 2000.0);
+                }
+                for p in gib_pool.props() {
+                    shot_dynamic_props.push(DynamicPropDraw {
+                        model_path: p.model_path.clone(),
+                        is_casing: false,
+                        pos: p.pos,
+                        rot_euler: p.rot_euler,
+                        scale: p.effective_scale(),
+                    });
+                }
+                hour = 14.0;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("dust-motes") => {
+                // Stage Doc Mitchell's house interior with warm floating indoor dust motes + NPC presence.
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    None,
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                shot_viewmodel.hidden = true;
+                // Simulate 8 seconds of gentle interior ambient dust mote spawning & drift
+                for _ in 0..160 {
+                    shot_particles.step_ambient_atmosphere(
+                        0.05,
+                        camera.pos,
+                        true,
+                        false,
+                        hour,
+                        DESKTOP_MAX_PARTICLES,
+                    );
+                    shot_particles.step(0.05, &scene.particle_emitters, camera.pos, DESKTOP_MAX_PARTICLES, 2000.0);
+                }
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
             Some(mode @ ("swing-door-closed" | "swing-door-open")) => {
                 // Stage an in-cell non-XTEL swinging door closed vs swung open, facing its center cleanly.
                 let want_open = mode == "swing-door-open";
@@ -12019,7 +12473,7 @@ fn main() {
                 args.width,
                 !shot_hide_telemetry,
                 false,
-                false,
+                shot_pipboy_light,
                 StealthMovementKind::Still,
                 look_hit,
                 shot_hitmarker,
@@ -12085,6 +12539,35 @@ fn main() {
             || !shot_vfx.explosions.is_empty()
             || !shot_vfx.impacts.is_empty();
         let shot_post_fx = PostFxParams::from_imad_composite(&shot_imad, 0.45);
+        if !shot_decals.is_empty() {
+            renderer.prepare_decals(
+                shot_decals.decals(),
+                &vfs,
+                tex_pack,
+                args.max_tex,
+                args.compact_tex,
+            );
+        }
+        if !shot_particles.is_empty() {
+            renderer.prepare_particles(
+                &shot_particles,
+                camera.pos,
+                &vfs,
+                tex_pack,
+                args.max_tex,
+                args.compact_tex,
+            );
+        }
+        if !shot_dynamic_props.is_empty() {
+            renderer.prepare_dynamic_props(
+                &shot_dynamic_props,
+                &vfs,
+                tex_pack,
+                mesh_pack,
+                args.max_tex,
+                args.compact_tex,
+            );
+        }
         let params = RenderParams {
             time_sec: args.anim_time.unwrap_or(0.0),
             hour,
@@ -12100,6 +12583,8 @@ fn main() {
             hud: hud_state.as_ref(),
             weather_env: shot_weather_env,
             post_fx: Some(shot_post_fx),
+            pipboy_light_on: shot_pipboy_light,
+            dynamic_props: &shot_dynamic_props,
         };
         // Sync real 2-pass World LOD for exterior screenshots (graceful no-op on Pack v13 / interiors).
         let mut shot_world_lod: Option<WorldLodManager> = None;
@@ -12547,6 +13032,8 @@ fn main() {
 
     let mut fire_cooldown = 0.0f32;
     let mut vm_anim = ViewmodelAnim::default();
+    let mut vm_spring = ViewmodelFeelSpring::default();
+    let mut frame_look_delta = [0.0f32; 2];
     let mut reload_timer = 0.0f32;
     let mut reload_duration = 1.1f32;
     let mut equip_timer = 0.0f32;
@@ -12562,7 +13049,8 @@ fn main() {
         rpg.has_pipboy,
     );
     let mut fp_skin_bufs: Vec<Vec<openbryo_world::Vertex>> = Vec::new();
-    let mut last_fp_aim_clip = false;
+    let mut last_fp_base_slot: &'static str = "idle";
+    let mut last_frame_moving_mag = 0.0f32;
     if let Some(ref mut rig) = fp_rig {
         renderer.set_viewmodel_hands(
             &vfs,
@@ -12627,10 +13115,13 @@ fn main() {
     let mut last_frame_sprinting = false;
     let mut decal_ring = DecalRingBuffer::new();
     let mut particle_pool = ParticlePool::new();
+    let mut physics_props = PhysicsPropPool::new();
+    let mut sticky_look = StickyLookTarget::default();
     let mut kill_cam = KillCamController::new();
     let mut kill_cam_target_idx: Option<usize> = None;
     let mut facegen_tris = FaceGenTriLibrary::new();
     let mut decal_seed: u32 = 0x10B5_A319;
+    let mut gib_rng: u32 = 0xD15B_CAFE;
 
     while running {
         let now = window.now_seconds();
@@ -12872,9 +13363,13 @@ fn main() {
                                     }
                                 }
                                 let sens = 0.18 * settings.look_sensitivity;
-                                aw.player.yaw_deg += xrel as f32 * sens;
+                                let dyaw = xrel as f32 * sens;
+                                let dpitch = -(yrel as f32 * sens);
+                                aw.player.yaw_deg += dyaw;
                                 aw.player.pitch_deg =
-                                    (aw.player.pitch_deg - yrel as f32 * sens).clamp(-89.0, 89.0);
+                                    (aw.player.pitch_deg + dpitch).clamp(-89.0, 89.0);
+                                frame_look_delta[0] += dyaw;
+                                frame_look_delta[1] += dpitch;
                             }
                         }
                     }
@@ -13694,6 +14189,16 @@ fn main() {
             DESKTOP_MAX_PARTICLES
         } else {
             HANDHELD_MAX_PARTICLES
+        };
+        let max_gibs = if renderer.render_tier().is_desktop() {
+            DESKTOP_MAX_GIBS
+        } else {
+            HANDHELD_MAX_GIBS
+        };
+        let max_casings = if renderer.render_tier().is_desktop() {
+            DESKTOP_MAX_CASINGS
+        } else {
+            HANDHELD_MAX_CASINGS
         };
         let max_emit_dist = if renderer.render_tier().is_desktop() {
             2200.0
@@ -16440,28 +16945,40 @@ fn main() {
                     (player.pitch_deg + (tpitch - player.pitch_deg) * (dt * 8.0).min(1.0))
                         .clamp(-89.0, 89.0);
                 aim_fov += (54.0 - aim_fov) * (dt * 8.0).min(1.0);
-                vm_anim.recoil = (vm_anim.recoil - dt * 5.0).max(0.0);
+                let _ = vm_spring.step(dt, 0.0, false, &mut vm_anim);
                 vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 12.0).max(0.0);
 
                 if session.executing {
                     let (ev, done) =
                         session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
-                        vm_anim.recoil = 1.0;
+                        let (pfx, edid) = rpg
+                            .equipped_weapon
+                            .and_then(|id| esm.weapons.get(&id))
+                            .map(|w| (w.anim_prefix(), w.edid.as_str()))
+                            .unwrap_or(("h2h", ""));
+                        let cls_scale =
+                            ViewmodelFeelSpring::weapon_class_scale(pfx, edid, session.is_melee);
+                        let _ = vm_spring.trigger_shot(cls_scale, session.is_melee);
                         if !session.is_melee {
                             vm_anim.muzzle_flash = 1.0;
-                            let yaw_r = player.yaw_deg.to_radians();
-                            let pitch_r = player.pitch_deg.to_radians();
-                            let vfwd = Vec3::new(
-                                yaw_r.sin() * pitch_r.cos(),
-                                yaw_r.cos() * pitch_r.cos(),
-                                pitch_r.sin(),
-                            );
+                            let vcam = camera_from_player(player, scene, aim_fov);
+                            let (muzzle_w, eject_w) =
+                                renderer.viewmodel_muzzle_and_eject_world(&vcam, vm_anim);
                             particle_pool.spawn_muzzle_flash(
-                                player.eye_pos().add(vfwd.scale(20.0)).add(Vec3::new(0.0, 0.0, -4.0)),
-                                vfwd,
+                                muzzle_w,
+                                vcam.forward(),
                                 max_particles,
                             );
+                            if weapon_ejects_brass(&esm, rpg.equipped_weapon) {
+                                physics_props.spawn_shell_casing(
+                                    eject_w,
+                                    vcam.right(),
+                                    vcam.up(),
+                                    vcam.forward(),
+                                    max_casings,
+                                );
+                            }
                         }
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.88);
@@ -16513,9 +17030,12 @@ fn main() {
                                         &shot.dismemberment,
                                         &mut particle_pool,
                                         &mut decal_ring,
+                                        &mut physics_props,
                                         &mut decal_seed,
+                                        &mut gib_rng,
                                         max_particles,
                                         max_decals,
+                                        max_gibs,
                                     );
                                 }
                                 if shot.killed && settings.kill_cam_enabled {
@@ -18584,6 +19104,8 @@ fn main() {
                     live_impacts.clear();
                     decal_ring.clear();
                     particle_pool.clear();
+                    physics_props.clear();
+                    sticky_look.clear();
                     kill_cam.cancel();
                     kill_cam_target_idx = None;
                     dialogue_cam = None;
@@ -18699,6 +19221,8 @@ fn main() {
                 live_impacts.clear();
                 decal_ring.clear();
                 particle_pool.clear();
+                physics_props.clear();
+                sticky_look.clear();
                 kill_cam.cancel();
                 kill_cam_target_idx = None;
                 toast_msg = Some((
@@ -18847,6 +19371,8 @@ fn main() {
                         live_impacts.clear();
                         decal_ring.clear();
                         particle_pool.clear();
+                        physics_props.clear();
+                        sticky_look.clear();
                         kill_cam.cancel();
                         kill_cam_target_idx = None;
                     }
@@ -18933,6 +19459,8 @@ fn main() {
                     live_impacts.clear();
                     decal_ring.clear();
                     particle_pool.clear();
+                    physics_props.clear();
+                    sticky_look.clear();
                     kill_cam.cancel();
                     kill_cam_target_idx = None;
                     active_dynamites.clear();
@@ -19081,6 +19609,8 @@ fn main() {
                     live_impacts.clear();
                     decal_ring.clear();
                     particle_pool.clear();
+                    physics_props.clear();
+                    sticky_look.clear();
                     kill_cam.cancel();
                     kill_cam_target_idx = None;
                     active_dynamites.clear();
@@ -19261,9 +19791,8 @@ fn main() {
                 aim_fov = 68.0 - (68.0 - target_zoom_fov) * vm_anim.aim_blend;
             }
 
-            // Decay weapon & damage animations
+            // Decay weapon & damage animations (2nd-order damped springs for recoil/sway/land/sprint)
             fire_cooldown = (fire_cooldown - dt).max(0.0);
-            vm_anim.recoil = (vm_anim.recoil - dt * 6.5).max(0.0);
             vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 16.0).max(0.0);
             damage_flash = (damage_flash - dt * 2.2).max(0.0);
             if reload_timer > 0.0 {
@@ -19316,7 +19845,7 @@ fn main() {
                         .and_then(|id| esm.weapons.get(&id))
                         .map(|w| w.reload_anim_letter())
                         .unwrap_or('a');
-                    let slot = if last_fp_aim_clip { "aim" } else { "idle" };
+                    let slot = last_fp_base_slot;
                     rig.weapon_prefix = pfx.to_string();
                     rig.reload_duration = reload_duration;
                     if let Some(k) = FirstPersonRig::resolve_clip(pfx, slot, rlet, &mut anim_lib, &vfs) {
@@ -19327,11 +19856,23 @@ fn main() {
             let weapon_changed =
                 rpg.equipped_weapon != last_vm_weapon || rpg.weapon_holstered != last_vm_holstered;
             let aiming_fp = vm_anim.aim_blend > 0.25 && rpg.equipped_weapon.is_some();
+            let desired_fp_base_slot: &'static str = if aiming_fp {
+                "aim"
+            } else if player.walk_mode
+                && player.grounded
+                && !player.is_seated
+                && !wakeup_active
+                && last_frame_moving_mag > 0.25
+            {
+                "move"
+            } else {
+                "idle"
+            };
             if weapon_changed {
                 let was_holstered = last_vm_holstered;
                 last_vm_weapon = rpg.equipped_weapon;
                 last_vm_holstered = rpg.weapon_holstered;
-                last_fp_aim_clip = aiming_fp;
+                last_fp_base_slot = desired_fp_base_slot;
                 equip_timer = 0.32;
                 reload_duration = weapon_reload_duration(&esm, &rpg, &mut anim_lib, &vfs);
                 if let Some(ref mut rig) = fp_rig {
@@ -19346,10 +19887,13 @@ fn main() {
                         .unwrap_or('a');
                     rig.weapon_prefix = pfx.to_string();
                     rig.reload_duration = reload_duration;
-                    let base_slot = if aiming_fp { "aim" } else { "idle" };
-                    if let Some(k) =
-                        FirstPersonRig::resolve_clip(pfx, base_slot, rlet, &mut anim_lib, &vfs)
-                    {
+                    if let Some(k) = FirstPersonRig::resolve_clip(
+                        pfx,
+                        desired_fp_base_slot,
+                        rlet,
+                        &mut anim_lib,
+                        &vfs,
+                    ) {
                         rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.14);
                     }
                     let slot = if rpg.weapon_holstered {
@@ -19363,8 +19907,8 @@ fn main() {
                         rig.anim_state.trigger_upper(&k, false);
                     }
                 }
-            } else if aiming_fp != last_fp_aim_clip {
-                last_fp_aim_clip = aiming_fp;
+            } else if desired_fp_base_slot != last_fp_base_slot {
+                last_fp_base_slot = desired_fp_base_slot;
                 if let Some(ref mut rig) = fp_rig {
                     let pfx = rpg
                         .equipped_weapon
@@ -19375,10 +19919,13 @@ fn main() {
                         .and_then(|id| esm.weapons.get(&id))
                         .map(|w| w.reload_anim_letter())
                         .unwrap_or('a');
-                    let base_slot = if aiming_fp { "aim" } else { "idle" };
-                    if let Some(k) =
-                        FirstPersonRig::resolve_clip(pfx, base_slot, rlet, &mut anim_lib, &vfs)
-                    {
+                    if let Some(k) = FirstPersonRig::resolve_clip(
+                        pfx,
+                        desired_fp_base_slot,
+                        rlet,
+                        &mut anim_lib,
+                        &vfs,
+                    ) {
                         rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.12);
                     }
                 }
@@ -19685,7 +20232,17 @@ fn main() {
 
                 if rpg.consume_equipped_shot(&esm) {
                     fire_cooldown = cooldown * rpg.fire_cooldown_multiplier(is_melee);
-                    vm_anim.recoil = 1.0;
+                    let (shot_pfx, shot_edid) = rpg
+                        .equipped_weapon
+                        .and_then(|id| esm.weapons.get(&id))
+                        .map(|w| (w.anim_prefix(), w.edid.as_str()))
+                        .unwrap_or(("h2h", ""));
+                    let cls_scale =
+                        ViewmodelFeelSpring::weapon_class_scale(shot_pfx, shot_edid, is_melee);
+                    let cam_punch = vm_spring.trigger_shot(cls_scale, is_melee);
+                    if cam_punch > 0.0 {
+                        player.pitch_deg = (player.pitch_deg + cam_punch).clamp(-89.0, 89.0);
+                    }
                     if is_melee {
                         melee_swing_timer = 0.34;
                     }
@@ -19794,9 +20351,19 @@ fn main() {
                             weapon_fire_noise_level(&esm, &rpg, rpg.equipped_weapon, is_melee);
                         rpg.push_noise_event(player.foot_pos, PLAYER_REF_ID, shot_noise, 3.0);
                         let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
-                        let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
+                        let (muzzle_start, eject_pos) =
+                            renderer.viewmodel_muzzle_and_eject_world(&cam, vm_anim);
                         if !is_melee {
                             particle_pool.spawn_muzzle_flash(muzzle_start, cam.forward(), max_particles);
+                            if weapon_ejects_brass(&esm, rpg.equipped_weapon) {
+                                physics_props.spawn_shell_casing(
+                                    eject_pos,
+                                    cam.right(),
+                                    cam.up(),
+                                    cam.forward(),
+                                    max_casings,
+                                );
+                            }
                         }
                         // Route A Phase 3: Launch real simulated `PROJ` for non-hitscan/energy/explosive weapons!
                         let live_proj = rpg
@@ -19899,9 +20466,12 @@ fn main() {
                                         &hit.dismemberment,
                                         &mut particle_pool,
                                         &mut decal_ring,
+                                        &mut physics_props,
                                         &mut decal_seed,
+                                        &mut gib_rng,
                                         max_particles,
                                         max_decals,
+                                        max_gibs,
                                     );
                                 }
                                 if hit.killed
@@ -20278,14 +20848,23 @@ fn main() {
                 }
             }
 
-            // Crosshair interaction (`[E]` / Gamepad `A`)
-            let pre_cam = camera_from_player(&player, &scene, aim_fov);
-            let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
+            // Crosshair interaction (`[E]` / Gamepad `A`) — unified 1st/3rd-person ray origin & sticky grace
+            let pre_cam = if *third_person && dialogue_cam.is_none() && !wakeup_active {
+                compute_third_person_camera(&player, &scene, *third_person_dist, aim_fov)
+            } else {
+                camera_from_player(&player, &scene, aim_fov)
+            };
+            let raw_pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
                 LookHit::None
             } else {
                 compute_look_hit_filtered(&pre_cam, &scene, &runtimes, &rpg.picked_up_refs, |rid| {
                     rpg.is_ref_enabled(&esm, rid)
                 })
+            };
+            let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
+                LookHit::None
+            } else {
+                sticky_look.fallback_if_valid(raw_pre_hit, &scene, &runtimes, &rpg.picked_up_refs)
             };
 
             if player.is_seated
@@ -20469,6 +21048,8 @@ fn main() {
                                         live_impacts.clear();
                                         decal_ring.clear();
                                         particle_pool.clear();
+                                        physics_props.clear();
+                                        sticky_look.clear();
                                         kill_cam.cancel();
                                         kill_cam_target_idx = None;
                                         active_dynamites.clear();
@@ -20664,24 +21245,22 @@ fn main() {
                             if let Some(slot) = scene.swing_doors.get_mut(sd_idx) {
                                 slot.is_open = new_open;
                             }
-                            let sfx_opt = if new_open {
-                                sd.open_sound_path.as_deref()
-                            } else {
-                                sd.close_sound_path.as_deref().or(sd.open_sound_path.as_deref())
-                            };
-                            if let Some(sfx) = sfx_opt {
-                                play_soun_or_path(
-                                    &mut audio,
-                                    &vfs,
-                                    &esm,
-                                    None,
-                                    Some(sfx),
-                                    Some(sd.aabb.center().to_array()),
-                                    true,
-                                    0.72,
-                                    AudioBus::Sfx,
-                                    make_audio_listener(player, hour),
-                                );
+                            // Opening plays immediately; closing latch sound triggers when leaf reaches `<= 0.06`.
+                            if new_open {
+                                if let Some(sfx) = sd.open_sound_path.as_deref() {
+                                    play_soun_or_path(
+                                        &mut audio,
+                                        &vfs,
+                                        &esm,
+                                        None,
+                                        Some(sfx),
+                                        Some(sd.aabb.center().to_array()),
+                                        true,
+                                        0.72,
+                                        AudioBus::Sfx,
+                                        make_audio_listener(player, hour),
+                                    );
+                                }
                             }
                             toast_msg = Some((
                                 if new_open {
@@ -21213,9 +21792,12 @@ fn main() {
             if !wakeup_active && !ctrl_flags.looking_disabled {
                 let rx = window.controller_axis(CONTROLLER_AXIS_RIGHTX);
                 let ry = window.controller_axis(CONTROLLER_AXIS_RIGHTY);
-                player.yaw_deg += rx * 130.0 * settings.look_sensitivity * dt;
-                player.pitch_deg = (player.pitch_deg - ry * 100.0 * settings.look_sensitivity * dt)
-                    .clamp(-89.0, 89.0);
+                let dyaw = rx * 130.0 * settings.look_sensitivity * dt;
+                let dpitch = -(ry * 100.0 * settings.look_sensitivity * dt);
+                player.yaw_deg += dyaw;
+                player.pitch_deg = (player.pitch_deg + dpitch).clamp(-89.0, 89.0);
+                frame_look_delta[0] += dyaw;
+                frame_look_delta[1] += dpitch;
             }
 
             // Movement input (keyboard + controller; respects `movement_disabled`!)
@@ -21257,6 +21839,7 @@ fn main() {
             }
 
             let moving_mag = (fwd_in * fwd_in + strafe_in * strafe_in).sqrt().min(1.0);
+            last_frame_moving_mag = moving_mag;
             if player.is_seated && !ctrl_flags.movement_disabled && moving_mag > 0.25 {
                 player.stand_up();
                 rpg.player_furniture_ref_id = None;
@@ -21264,12 +21847,6 @@ fn main() {
             }
             if moving_mag > 0.35 && player.distance_walked > 80.0 {
                 hint_dismissed_by_action = true;
-            }
-            if player.walk_mode && player.grounded && !player.is_seated && !wakeup_active && moving_mag > 0.1 {
-                vm_anim.bob_phase += dt * 7.5 * moving_mag;
-                vm_anim.bob_amount += (moving_mag - vm_anim.bob_amount) * (dt * 8.0).min(1.0);
-            } else {
-                vm_anim.bob_amount *= (1.0 - dt * 8.0).max(0.0);
             }
 
             if toggle_crouch && player.walk_mode && !player.is_seated && !wakeup_active {
@@ -21290,6 +21867,36 @@ fn main() {
                 rpg.spend_ap(dt * 11.0);
             }
             last_frame_sprinting = sprinting_active && player.walk_mode;
+
+            // Posture-scaled walk bob cadence (crouch 0.65x, walk 1.0x, sprint 1.42x) + spring viewmodel feel
+            if player.walk_mode && player.grounded && !player.is_seated && !wakeup_active && moving_mag > 0.1 {
+                let bob_cadence = if player.crouching {
+                    0.65
+                } else if sprinting_active {
+                    1.42
+                } else {
+                    1.0
+                };
+                vm_anim.bob_phase += dt * 7.5 * bob_cadence * moving_mag;
+                vm_anim.bob_amount += (moving_mag - vm_anim.bob_amount) * (dt * 8.0).min(1.0);
+            } else {
+                vm_anim.bob_amount *= (1.0 - dt * 8.0).max(0.0);
+            }
+            vm_spring.feed_look_delta(frame_look_delta[0], frame_look_delta[1]);
+            frame_look_delta = [0.0; 2];
+            let cam_pitch_recover = vm_spring.step(
+                dt,
+                if player.walk_mode && !player.is_seated && !wakeup_active {
+                    strafe_in
+                } else {
+                    0.0
+                },
+                sprinting_active && player.walk_mode,
+                &mut vm_anim,
+            );
+            if cam_pitch_recover > 0.0 && dialogue_cam.is_none() && !wakeup_active {
+                player.pitch_deg = (player.pitch_deg - cam_pitch_recover).clamp(-89.0, 89.0);
+            }
             let moving_input = fwd_in.abs() > 0.05 || strafe_in.abs() > 0.05;
             last_frame_movement = if !moving_input || wakeup_active || player.is_seated {
                 StealthMovementKind::Still
@@ -21413,6 +22020,17 @@ fn main() {
                 };
                 let rate = audio.random_pitch_jitter(0.05);
                 audio.play_vfs_sound_random(&vfs, &fst, gain, gain, rate, AudioBus::Sfx);
+                // Skip crouch-stealth dust puffs; spawn dust/water droplets on walk/sprint steps.
+                if !player.crouching {
+                    let step_int = if sprinting_active { 1.0 } else { 0.65 };
+                    particle_pool.spawn_footstep_puff(
+                        player.foot_pos,
+                        player.ground_material,
+                        player.submerged_depth,
+                        step_int,
+                        max_particles,
+                    );
+                }
             } else if was_grounded
                 && !player.grounded
                 && player.vel.z > 40.0
@@ -21429,6 +22047,9 @@ fn main() {
                 );
                 audio.play_vfs_sound_random(&vfs, &fst, 0.24, 0.24, 1.0, AudioBus::Sfx);
             }
+            if !player.is_swimming && player.landed_impact_speed > 95.0 && !wakeup_active {
+                vm_spring.trigger_landing(player.landed_impact_speed);
+            }
             if !player.is_swimming
                 && player.landed_impact_speed > 180.0
                 && !wakeup_active
@@ -21444,6 +22065,14 @@ fn main() {
                 );
                 let gain = (player.landed_impact_speed / 500.0).clamp(0.22, 0.55);
                 audio.play_vfs_sound_random(&vfs, &fst, gain, gain, 1.0, AudioBus::Sfx);
+                let land_int = (player.landed_impact_speed / 260.0).clamp(0.85, 2.0);
+                particle_pool.spawn_footstep_puff(
+                    player.foot_pos,
+                    player.ground_material,
+                    player.submerged_depth,
+                    land_int,
+                    max_particles,
+                );
             }
 
             // Fall damage on landing outside chargen/godmode/swimming.
@@ -22838,10 +23467,32 @@ fn main() {
                 pose.blink = pose.blink.max(periodic_eye_blink(anim_clock, actor.phase));
                 rt.lip_pose = pose;
             } else if rt.is_alive_active() && !actor.is_creature {
-                rt.lip_pose = LipPose {
-                    blink: periodic_eye_blink(anim_clock, actor.phase),
-                    ..LipPose::default()
-                };
+                // Gate non-speaking eye blinks to nearby NPCs (< 520u) so distant NPCs stay 100% on GPU skinning!
+                let dist_sq = rt.pos.sub(player.eye_pos()).length_sq();
+                if dist_sq < 520.0 * 520.0 {
+                    rt.lip_pose = LipPose {
+                        blink: periodic_eye_blink(anim_clock, actor.phase),
+                        ..LipPose::default()
+                    };
+                    // Subtle organic idle micro-gaze drift (±3.5° yaw, ±1.5° pitch) when not tracking the player.
+                    if matches!(
+                        rt.state,
+                        ActorAiState::Idle | ActorAiState::Sit | ActorAiState::Work
+                    ) && rt.target_head_yaw_rad.abs() < 1e-4
+                        && rt.target_head_pitch_rad.abs() < 1e-4
+                    {
+                        let t = anim_clock + actor.phase * 3.1;
+                        rt.target_head_yaw_rad =
+                            ((t * 0.42).sin() * 0.65 + (t * 0.19).cos() * 0.35)
+                                * 3.5_f32.to_radians();
+                        rt.target_head_pitch_rad =
+                            ((t * 0.31).cos() * 0.60 + (t * 0.17).sin() * 0.40)
+                                * 1.5_f32.to_radians();
+                        rt.slew_head_gaze(dt);
+                    }
+                } else {
+                    rt.lip_pose = LipPose::default();
+                }
             } else {
                 rt.lip_pose = LipPose::default();
             }
@@ -22918,6 +23569,32 @@ fn main() {
                 &mut audio,
                 frame_listener,
             );
+            // Spawn subtle dust/water puffs for nearby NPC footsteps (< 420u).
+            for &(_, pos_arr, _, is_run) in &npc_foot_events {
+                let fp = Vec3::new(pos_arr[0], pos_arr[1], pos_arr[2]);
+                if fp.sub(player.foot_pos).length_sq() < 420.0 * 420.0 {
+                    let sub = scene
+                        .water_at(fp.x, fp.y)
+                        .map(|w| (w.height - fp.z).max(0.0))
+                        .unwrap_or(0.0);
+                    let mat = scene
+                        .collider
+                        .raycast_hit_with_mat(
+                            fp.add(Vec3::new(0.0, 0.0, 32.0)),
+                            Vec3::new(0.0, 0.0, -1.0),
+                            64.0,
+                        )
+                        .map(|(_, _, _, m)| m)
+                        .unwrap_or(if scene.is_interior { 0 } else { 2 });
+                    particle_pool.spawn_footstep_puff(
+                        fp,
+                        mat,
+                        sub,
+                        if is_run { 0.85 } else { 0.55 },
+                        max_particles,
+                    );
+                }
+            }
             world_ambience.tick(
                 dt,
                 scene,
@@ -23090,24 +23767,84 @@ fn main() {
                     streamer.record_index_bytes(ds.manifest().index_bytes as usize);
                 }
             }
-            // Smoothly advance animated non-XTEL swinging/sliding doors & toggle tagged collision at 0.35.
+            // Smoothly advance animated non-XTEL swinging/sliding doors:
+            // - Lightweight NPC auto-open within 85u for closed, unlocked doors
+            // - Player-capsule safe-close pause at 0.38 so doors never trap/clip the player
+            // - Latch sound triggered when closing crosses <= 0.06
             let mut swing_door_progress: Vec<f32> = Vec::with_capacity(scene.swing_doors.len());
+            let mut door_sfx_events: Vec<(String, [f32; 3])> = Vec::new();
             for sd in &mut scene.swing_doors {
+                // Lightweight NPC auto-open
+                let is_unlocked = sd.lock.map(|l| !l.is_locked()).unwrap_or(true)
+                    || rpg.unlocked_refs.contains(&sd.refr_form_id);
+                if !sd.is_open && is_unlocked {
+                    let dcenter = sd.aabb.center();
+                    let npc_near = runtimes.iter().any(|rt| {
+                        rt.is_alive_active()
+                            && matches!(
+                                rt.state,
+                                ActorAiState::Walk | ActorAiState::Follow | ActorAiState::Chase
+                            )
+                            && (rt.pos.z - sd.aabb.min.z).abs() < 90.0
+                            && (rt.pos.x - dcenter.x).hypot(rt.pos.y - dcenter.y) <= 85.0
+                    });
+                    if npc_near {
+                        sd.is_open = true;
+                        if let Some(ref sfx) = sd.open_sound_path {
+                            door_sfx_events.push((sfx.clone(), dcenter.to_array()));
+                        }
+                    }
+                }
+
                 let target = if sd.is_open { 1.0f32 } else { 0.0f32 };
+                let prev_prog = sd.open_progress;
                 let prev_col_open = sd.open_progress > 0.35;
                 if (sd.open_progress - target).abs() > 1e-4 {
                     let step = dt / sd.open_duration.max(0.25);
                     if sd.open_progress < target {
                         sd.open_progress = (sd.open_progress + step).min(target);
                     } else {
-                        sd.open_progress = (sd.open_progress - step).max(target);
+                        let next_prog = (sd.open_progress - step).max(target);
+                        if prev_col_open
+                            && next_prog <= 0.38
+                            && player_overlaps_door_xy(player.foot_pos, PLAYER_RADIUS, &sd.aabb)
+                        {
+                            // Pause closing at 0.38 until the player clears the doorway.
+                            sd.open_progress = 0.38;
+                        } else {
+                            sd.open_progress = next_prog;
+                        }
                     }
                     let now_col_open = sd.open_progress > 0.35;
                     if now_col_open != prev_col_open {
                         scene.collider.set_ref_disabled(sd.refr_form_id, now_col_open);
                     }
+                    if !sd.is_open && prev_prog > 0.06 && sd.open_progress <= 0.06 {
+                        if let Some(sfx) = sd
+                            .close_sound_path
+                            .as_deref()
+                            .or(sd.open_sound_path.as_deref())
+                        {
+                            door_sfx_events
+                                .push((sfx.to_string(), sd.aabb.center().to_array()));
+                        }
+                    }
                 }
                 swing_door_progress.push(sd.open_progress);
+            }
+            for (sfx, pos) in door_sfx_events {
+                play_soun_or_path(
+                    &mut audio,
+                    &vfs,
+                    &esm,
+                    None,
+                    Some(&sfx),
+                    Some(pos),
+                    true,
+                    0.70,
+                    AudioBus::Sfx,
+                    make_audio_listener(player, hour),
+                );
             }
             let imad = director.sample_imad(&esm);
             let mut camera = if *third_person && dialogue_cam.is_none() && !wakeup_active {
@@ -23295,12 +24032,18 @@ fn main() {
                     kill_cam_target_idx = None;
                 }
             }
-            let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
+            let raw_look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
                 LookHit::None
             } else {
                 compute_look_hit_filtered(&camera, scene, runtimes, &rpg.picked_up_refs, |rid| {
                     rpg.is_ref_enabled(&esm, rid)
                 })
+            };
+            let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
+                sticky_look.clear();
+                LookHit::None
+            } else {
+                sticky_look.update(raw_look_hit, dt, scene, runtimes, &rpg.picked_up_refs)
             };
             let active_toast = toast_msg
                 .as_ref()
@@ -23588,29 +24331,55 @@ fn main() {
             let (actor_efsh, player_efsh) =
                 build_actor_efsh_overlays(scene, &director.imad_state, &esm, elapsed);
             let live_post_fx = PostFxParams::from_imad_composite(&imad, 0.45);
-            let params = RenderParams {
-                time_sec: elapsed,
-                hour,
-                draw_dist_scale: args.draw_dist,
-                render_scale,
-                actor_poses: &poses,
-                actor_efsh: &actor_efsh,
-                player_efsh,
-                hidden_refs: &hidden_refs,
-                swing_door_progress: &swing_door_progress,
-                viewmodel: vm_anim,
-                vfx: if has_vfx { Some(&vfx_frame) } else { None },
-                hud: hud_state.as_ref(),
-                weather_env: live_weather_env,
-                post_fx: Some(live_post_fx),
-            };
 
+            // Step physical bouncing gore gibs & brass shell casings before particle/decal GPU upload.
+            physics_props.step(
+                dt_sim,
+                &scene.collider,
+                &mut particle_pool,
+                &mut decal_ring,
+                &esm,
+                &mut decal_seed,
+                max_particles,
+                max_decals,
+            );
+            let is_dust_storm = sampled_weather
+                .as_ref()
+                .map(|w| w.is_dust_storm)
+                .unwrap_or(false);
+            particle_pool.step_ambient_atmosphere(
+                dt_sim,
+                camera.pos,
+                scene.is_interior,
+                is_dust_storm,
+                hour,
+                max_particles,
+            );
             particle_pool.step(
                 dt_sim,
                 &scene.particle_emitters,
                 camera.pos,
                 max_particles,
                 max_emit_dist,
+            );
+            let dynamic_prop_draws: Vec<DynamicPropDraw> = physics_props
+                .props()
+                .iter()
+                .map(|p| DynamicPropDraw {
+                    model_path: p.model_path.clone(),
+                    is_casing: p.kind == PhysicsPropKind::ShellCasing,
+                    pos: p.pos,
+                    rot_euler: p.rot_euler,
+                    scale: p.effective_scale(),
+                })
+                .collect();
+            renderer.prepare_dynamic_props(
+                &dynamic_prop_draws,
+                &vfs,
+                tex_pack,
+                mesh_pack,
+                args.max_tex,
+                args.compact_tex,
             );
             renderer.prepare_decals(
                 decal_ring.decals(),
@@ -23627,6 +24396,25 @@ fn main() {
                 args.max_tex,
                 args.compact_tex,
             );
+
+            let params = RenderParams {
+                time_sec: elapsed,
+                hour,
+                draw_dist_scale: args.draw_dist,
+                render_scale,
+                actor_poses: &poses,
+                actor_efsh: &actor_efsh,
+                player_efsh,
+                hidden_refs: &hidden_refs,
+                swing_door_progress: &swing_door_progress,
+                viewmodel: vm_anim,
+                vfx: if has_vfx { Some(&vfx_frame) } else { None },
+                hud: hud_state.as_ref(),
+                weather_env: live_weather_env,
+                post_fx: Some(live_post_fx),
+                pipboy_light_on,
+                dynamic_props: &dynamic_prop_draws,
+            };
 
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
@@ -23677,6 +24465,8 @@ fn main() {
             live_impacts.clear();
             decal_ring.clear();
             particle_pool.clear();
+            physics_props.clear();
+            sticky_look.clear();
             kill_cam.cancel();
             kill_cam_target_idx = None;
             active_dynamites.clear();
@@ -24088,9 +24878,12 @@ fn emit_dismemberment_vfx(
     outcome: &openbryo_world::layer3::DismemberOutcome,
     particle_pool: &mut ParticlePool,
     decal_ring: &mut DecalRingBuffer,
+    physics_props: &mut PhysicsPropPool,
     decal_seed: &mut u32,
+    gib_rng: &mut u32,
     max_particles: usize,
     max_decals: usize,
+    max_gibs: usize,
 ) {
     use openbryo_world::layer3::DismemberOutcome;
     let (decal_count, debris_count, is_explosion) = match *outcome {
@@ -24112,6 +24905,8 @@ fn emit_dismemberment_vfx(
         } => (decal_count, debris_count, true),
     };
     particle_pool.spawn_gore_burst(hit_pt, hit_n, debris_count, is_explosion, max_particles);
+    let gib_models = resolve_gib_models(esm, outcome, gib_rng);
+    physics_props.spawn_gore_gibs(hit_pt, hit_n, &gib_models, is_explosion, max_gibs);
     let extra_decals = (decal_count as usize).clamp(1, 4);
     let dirs = [
         Vec3::new(0.0, 0.0, -1.0),
@@ -24154,5 +24949,189 @@ mod tests {
         assert_eq!(rep.update(0.016, 0.0, -0.1), (false, false, false, false));
         // Push right -> immediate single right pulse
         assert_eq!(rep.update(0.016, 0.9, 0.0), (false, false, false, true));
+    }
+
+    #[test]
+    fn look_hit_blocks_items_through_solid_walls_and_passes_through_open_swing_doors() {
+        use openbryo_formats::math::{Mat3, Transform};
+        use openbryo_world::physics::{ColliderTri, SpatialCollider};
+        use openbryo_world::scene::{
+            CameraSpawn, SceneStats, SwingDoorInstance, SwingDoorPart, WorldItemInstance,
+        };
+        use openbryo_world::terrain::TerrainHeightMap;
+        use openbryo_world::{AlphaMode, MaterialProps, MeshBatch};
+
+        // Build a solid wall across Y = 50 (from X = -100..100, Z = 0..160).
+        let wall_tris = vec![
+            ColliderTri::from_vertices_tagged(
+                Vec3::new(-100.0, 50.0, 0.0),
+                Vec3::new(100.0, 50.0, 0.0),
+                Vec3::new(100.0, 50.0, 160.0),
+                0,
+                0,
+            ),
+            ColliderTri::from_vertices_tagged(
+                Vec3::new(-100.0, 50.0, 0.0),
+                Vec3::new(100.0, 50.0, 160.0),
+                Vec3::new(-100.0, 50.0, 160.0),
+                0,
+                0,
+            ),
+        ];
+        let collider = SpatialCollider::from_triangles_and_terrain(wall_tris, TerrainHeightMap::default());
+        let item_behind_wall = WorldItemInstance {
+            form_id: 0xAA01,
+            base_id: 0xBB01,
+            name: "Nuka-Cola".into(),
+            pos: Vec3::new(0.0, 110.0, 80.0),
+            aabb: Aabb {
+                min: Vec3::new(-8.0, 102.0, 72.0),
+                max: Vec3::new(8.0, 118.0, 88.0),
+            },
+            batches: Vec::new(),
+            owner_id: None,
+        };
+        let mut scene = Scene {
+            name: "TestCell".into(),
+            display_name: "Test".into(),
+            cell_form_id: Some(1),
+            cell_owner_id: None,
+            acoustic_space_id: None,
+            encounter_zone_id: None,
+            is_interior: true,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.3; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.2; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            swing_doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: vec![item_behind_wall],
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            sound_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            extra_water_planes: Vec::new(),
+            collider,
+            default_camera: CameraSpawn {
+                pos: Vec3::new(0.0, 0.0, 80.0),
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+        let cam = Camera {
+            pos: Vec3::new(0.0, 0.0, 80.0),
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            fov_y_deg: 68.0,
+            z_near: 2.0,
+            z_far: 5000.0,
+        };
+        let picked = HashSet::new();
+        // Item at Y=110 behind solid wall at Y=50 MUST be occluded!
+        assert!(matches!(
+            compute_look_hit_filtered(&cam, &scene, &[], &picked, |_| true),
+            LookHit::None
+        ));
+
+        // Now test swinging door dynamic AABB raycast pass-through when open (without wall blocking).
+        scene.collider = SpatialCollider::default();
+        scene.world_items.clear();
+        // Door hinged at X=-40, Y=80; leaf extends X in [0..80] in local pivot space, thickness Y in [-3..3].
+        let leaf_batch = MeshBatch {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            texture_path: None,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            unlit: false,
+            layer: 0,
+            aabb: Aabb {
+                min: Vec3::new(0.0, -3.0, 0.0),
+                max: Vec3::new(80.0, 3.0, 140.0),
+            },
+            max_draw_dist: 0.0,
+            material: MaterialProps::default(),
+        };
+        let sd = SwingDoorInstance {
+            refr_form_id: 0xDD01,
+            base_id: 0xDD02,
+            name: "Saloon Door".into(),
+            pos: Vec3::new(-40.0, 80.0, 0.0),
+            rot: [0.0; 3],
+            rot_z: 0.0,
+            scale: 1.0,
+            open_duration: 0.85,
+            aabb: Aabb {
+                min: Vec3::new(-40.0, 77.0, 0.0),
+                max: Vec3::new(40.0, 83.0, 140.0),
+            },
+            open_sound_path: None,
+            close_sound_path: None,
+            lock: None,
+            owner_id: None,
+            is_open: false,
+            open_progress: 0.0,
+            parts: vec![SwingDoorPart {
+                parent_xform: Transform::IDENTITY,
+                closed_local: Transform::IDENTITY,
+                open_local: Transform {
+                    translation: Vec3::ZERO,
+                    rotation: Mat3::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2),
+                    scale: 1.0,
+                },
+                batches: vec![leaf_batch],
+            }],
+        };
+        scene.swing_doors.push(sd);
+        // Closed (progress=0.0): aiming straight down +Y through doorway center (X=0) hits the door.
+        assert!(matches!(
+            compute_look_hit_filtered(&cam, &scene, &[], &picked, |_| true),
+            LookHit::SwingDoor(0)
+        ));
+        // Swung open 90 deg (progress=1.0): leaf sits at X=-40, Y in [80..160], so doorway center passes through!
+        scene.swing_doors[0].open_progress = 1.0;
+        assert!(matches!(
+            compute_look_hit_filtered(&cam, &scene, &[], &picked, |_| true),
+            LookHit::None
+        ));
+        // Looking toward the open leaf at (-40, 120, 80) hits SwingDoor(0) cleanly!
+        let to_leaf = Vec3::new(-40.0, 120.0, 80.0).sub(cam.pos);
+        let cam_leaf = Camera {
+            yaw_deg: to_leaf.x.atan2(to_leaf.y).to_degrees(),
+            ..cam
+        };
+        assert!(matches!(
+            compute_look_hit_filtered(&cam_leaf, &scene, &[], &picked, |_| true),
+            LookHit::SwingDoor(0)
+        ));
+        // Player overlap guard detects capsule standing inside the doorway AABB.
+        assert!(player_overlaps_door_xy(
+            Vec3::new(0.0, 80.0, 0.0),
+            PLAYER_RADIUS,
+            &scene.swing_doors[0].aabb
+        ));
+        assert!(!player_overlaps_door_xy(
+            Vec3::new(0.0, 140.0, 0.0),
+            PLAYER_RADIUS,
+            &scene.swing_doors[0].aabb
+        ));
     }
 }
