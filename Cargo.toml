@@ -6,6 +6,7 @@ members = [
     "crates/openbryo-pack",
     "crates/openbryo-gfx",
     "crates/openbryo-app",
+    "crates/openbryo-launch",
 ]
 
 [workspace.package]

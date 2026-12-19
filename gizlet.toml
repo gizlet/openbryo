@@ -1,0 +1,23 @@
+id = "io.gizlet.runtime-openbryo"
+name = "OpenBryo Runtime"
+version = "7.1.0"
+kind = "runtime"
+description = "Shared OpenBryo ARM64 engine runtime for Gizlet OS. Clean-room pure-Rust reimplementation of the Gamebryo engine with OpenGL ES 3.0 and Vulkan rendering, powered by gizlet/game-kit and linking Runtime 1 SDL2, Mesa EGL/GLES, ALSA, and glibc. Requires user-supplied game data; no copyrighted assets included."
+color = "#c88628"
+license = "MIT"
+runtime = 1
+
+[names]
+zh-CN = "OpenBryo 引擎运行时"
+
+[descriptions]
+zh-CN = "适用于 Gizlet OS 的共享 OpenBryo ARM64 引擎运行时。基于纯 Rust 与 gizlet/game-kit 的洁净室 Gamebryo 引擎重实现，支持 OpenGL ES 3.0 与 Vulkan 渲染，复用 Runtime 1 的 SDL2、Mesa EGL/GLES、ALSA 与 glibc。不含任何受版权保护的游戏资源，需用户自备正版游戏数据。"
+
+[links]
+website = "https://github.com/gizlet/openbryo"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/launch"
+rootfs = "runtime.sqfs"
