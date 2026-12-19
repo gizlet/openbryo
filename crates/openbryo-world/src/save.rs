@@ -15,7 +15,7 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 11;
+pub const SAVE_FORMAT_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -79,6 +79,13 @@ pub struct SaveData {
     pub said_infos: Vec<u32>,
     pub known_topics: Vec<u32>,
     pub script_locals: Vec<(u32, u16, f32)>,
+    /// Milestone M7a (`SaveData` v12): lossless `SCRV` local `ref` FormIDs `(owner, var_idx, form_id)`.
+    pub script_ref_locals: Vec<(u32, u16, u32)>,
+    /// Milestone M7a (`SaveData` v12): unlocked `CHAL` FormIDs, progress counts, completions, and stripped recurring flags.
+    pub unlocked_challenges: Vec<u32>,
+    pub challenge_progress: Vec<(u32, u32)>,
+    pub challenge_completions: Vec<(u32, u32)>,
+    pub removed_recurring_challenges: Vec<u32>,
     pub hacked_terminals: Vec<u32>,
     pub broken_bottles: Vec<u32>,
     pub bottles_shot: u32,
@@ -244,6 +251,34 @@ impl SaveData {
             .map(|(&(o, idx), &v)| (o, idx, v))
             .collect();
         script_locals.sort_unstable_by_key(|(o, idx, _)| (*o, *idx));
+
+        let mut script_ref_locals: Vec<(u32, u16, u32)> = rpg
+            .script_ref_locals
+            .iter()
+            .map(|(&(o, idx), &fid)| (o, idx, fid))
+            .collect();
+        script_ref_locals.sort_unstable();
+
+        let mut unlocked_challenges: Vec<u32> = rpg.unlocked_challenges.iter().copied().collect();
+        unlocked_challenges.sort_unstable();
+
+        let mut challenge_progress: Vec<(u32, u32)> = rpg
+            .challenge_progress
+            .iter()
+            .map(|(&cid, &p)| (cid, p))
+            .collect();
+        challenge_progress.sort_unstable();
+
+        let mut challenge_completions: Vec<(u32, u32)> = rpg
+            .challenge_completions
+            .iter()
+            .map(|(&cid, &c)| (cid, c))
+            .collect();
+        challenge_completions.sort_unstable();
+
+        let mut removed_recurring_challenges: Vec<u32> =
+            rpg.removed_recurring_challenges.iter().copied().collect();
+        removed_recurring_challenges.sort_unstable();
 
         let mut reputations: Vec<(u32, f32, f32)> = rpg
             .reputations
@@ -484,6 +519,11 @@ impl SaveData {
             said_infos,
             known_topics,
             script_locals,
+            script_ref_locals,
+            unlocked_challenges,
+            challenge_progress,
+            challenge_completions,
+            removed_recurring_challenges,
             hacked_terminals,
             broken_bottles,
             bottles_shot: rpg.bottles_shot,
@@ -701,6 +741,11 @@ impl SaveData {
             said_infos: self.said_infos.iter().copied().collect::<HashSet<_>>(),
             known_topics: self.known_topics.iter().copied().collect::<HashSet<_>>(),
             script_locals,
+            script_ref_locals: self
+                .script_ref_locals
+                .iter()
+                .map(|&(o, idx, fid)| ((o, idx), fid))
+                .collect(),
             completed_stages: self.completed_stages.iter().copied().collect(),
             displayed_objectives: self.displayed_objectives.iter().copied().collect(),
             completed_objectives: self.completed_objectives.iter().copied().collect(),
@@ -750,7 +795,14 @@ impl SaveData {
             broadcast_states: HashMap::new(),
             destruction_stages: HashMap::new(),
             active_script_effects: Vec::new(),
-            unlocked_challenges: HashSet::new(),
+            unlocked_challenges: self.unlocked_challenges.iter().copied().collect(),
+            challenge_progress: self.challenge_progress.iter().copied().collect(),
+            challenge_completions: self.challenge_completions.iter().copied().collect(),
+            removed_recurring_challenges: self
+                .removed_recurring_challenges
+                .iter()
+                .copied()
+                .collect(),
             dynamic_form_lists: HashMap::new(),
             quest_delays: HashMap::new(),
             pc_can_use_power_armor: self.pc_can_use_power_armor,
@@ -1081,7 +1133,36 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:.4}]"));
         }
-        out.push_str("],\n  \"reputations\": [");
+        out.push_str("],\n  \"script_ref_locals\": [");
+        for (i, &(o, idx, fid)) in self.script_ref_locals.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {fid}]"));
+        }
+        out.push_str("],\n");
+        write_u32_list(&mut out, "unlocked_challenges", &self.unlocked_challenges);
+        out.push_str(",\n  \"challenge_progress\": [");
+        for (i, &(cid, p)) in self.challenge_progress.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {p}]"));
+        }
+        out.push_str("],\n  \"challenge_completions\": [");
+        for (i, &(cid, c)) in self.challenge_completions.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {c}]"));
+        }
+        out.push_str("],\n");
+        write_u32_list(
+            &mut out,
+            "removed_recurring_challenges",
+            &self.removed_recurring_challenges,
+        );
+        out.push_str(",\n  \"reputations\": [");
         for (i, &(rid, fame, infamy)) in self.reputations.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -1664,6 +1745,54 @@ impl SaveData {
             }
         }
 
+        let mut script_ref_locals = Vec::new();
+        if let Some(Value::Array(arr)) = map.get("script_ref_locals") {
+            for entry in arr {
+                if let Value::Array(t) = entry {
+                    if t.len() >= 3 {
+                        let o = t[0]
+                            .as_u64()
+                            .map(|v| v as u32)
+                            .or_else(|| t[0].as_f64().map(|v| v as u32));
+                        let idx = t[1]
+                            .as_u64()
+                            .map(|v| v as u16)
+                            .or_else(|| t[1].as_f64().map(|v| v as u16));
+                        let fid = t[2]
+                            .as_u64()
+                            .map(|v| v as u32)
+                            .or_else(|| t[2].as_f64().map(|v| v as u32));
+                        if let (Some(o), Some(idx), Some(fid)) = (o, idx, fid) {
+                            if fid != 0 {
+                                script_ref_locals.push((o, idx, fid));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let unlocked_challenges = parse_u32s("unlocked_challenges");
+        let parse_u32_pairs = |key: &str| -> Vec<(u32, u32)> {
+            let mut out = Vec::new();
+            if let Some(Value::Array(arr)) = map.get(key) {
+                for entry in arr {
+                    if let Value::Array(p) = entry {
+                        if p.len() >= 2 {
+                            let a = p[0].as_u64().or_else(|| p[0].as_f64().map(|v| v as u64));
+                            let b = p[1].as_u64().or_else(|| p[1].as_f64().map(|v| v as u64));
+                            if let (Some(a), Some(b)) = (a, b) {
+                                out.push((a as u32, b as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let challenge_progress = parse_u32_pairs("challenge_progress");
+        let challenge_completions = parse_u32_pairs("challenge_completions");
+        let removed_recurring_challenges = parse_u32s("removed_recurring_challenges");
+
         let mut reputations = Vec::new();
         if let Some(Value::Array(arr)) = map.get("reputations") {
             for entry in arr {
@@ -1796,6 +1925,11 @@ impl SaveData {
             said_infos: parse_u32s("said_infos"),
             known_topics: parse_u32s("known_topics"),
             script_locals,
+            script_ref_locals,
+            unlocked_challenges,
+            challenge_progress,
+            challenge_completions,
+            removed_recurring_challenges,
             hacked_terminals: parse_u32s("hacked_terminals"),
             broken_bottles: parse_u32s("broken_bottles"),
             bottles_shot: get_u32("bottles_shot", 0),
@@ -3545,7 +3679,7 @@ mod tests {
 
         // Simulate legacy v9 JSON lacking v10/v11 fields
         let legacy_json = json
-            .replace("\"version\": 11", "\"version\": 9")
+            .replace(&format!("\"version\": {SAVE_FORMAT_VERSION}"), "\"version\": 9")
             .replace("\"caravan_wins\":", "\"_old_cw\":")
             .replace("\"casino_standings\":", "\"_old_cs\":")
             .replace("\"total_game_hours\":", "\"_old_tgh\":")
@@ -3611,7 +3745,7 @@ mod tests {
             15.5,
             &rpg,
         );
-        assert_eq!(sd.version, 11);
+        assert_eq!(sd.version, SAVE_FORMAT_VERSION);
         let json = sd.to_json();
         let parsed = SaveData::from_json(&json).expect("v11 parse");
         let restored = parsed.into_rpg_state(&esm);
@@ -3630,7 +3764,7 @@ mod tests {
         );
 
         let v10_json = json
-            .replace("\"version\": 11", "\"version\": 10")
+            .replace(&format!("\"version\": {SAVE_FORMAT_VERSION}"), "\"version\": 10")
             .replace("\"total_game_hours\":", "\"_old_tgh\":")
             .replace("\"enabled_refs\":", "\"_old_er\":")
             .replace("\"cell_last_visited_hours\":", "\"_old_clv\":")

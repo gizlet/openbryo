@@ -5,8 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    CellLighting, DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor,
-    PlacedRef,
+    DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedRef,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif, NifAlphaMode, NifFile};
@@ -468,6 +467,8 @@ pub struct WaterPlane {
     pub max_x: f32,
     pub min_y: f32,
     pub max_y: f32,
+    /// Optional resolved `WATR` FormID (`CELL::XCWT`, `WRLD::NAM2`, or `PWAT::DNAM.water_id`).
+    pub water_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -525,6 +526,8 @@ pub struct Scene {
     /// for Pip-Boy Local Map clarity in both Raw and Standalone PackedData modes.
     pub building_footprints: Vec<[f32; 4]>,
     pub water: Option<WaterPlane>,
+    /// Milestone M7a: placed `PWAT` water volumes (rendered in the water pass and tracked for physics).
+    pub extra_water_planes: Vec<WaterPlane>,
     pub collider: SpatialCollider,
     pub default_camera: CameraSpawn,
     pub stats: SceneStats,
@@ -969,6 +972,7 @@ fn load_interior_scene(
     let mut furniture: Vec<FurnitureInstance> = Vec::new();
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
+    let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
         if coc_spawn.is_none() {
@@ -983,6 +987,13 @@ fn load_interior_scene(
             triggers.push(tv);
         }
         let init_enabled = is_refr_initially_enabled(esm, refr);
+        if let Some(pw) = try_extract_pwat_plane(esm, refr) {
+            if init_enabled {
+                extra_water_planes.push(pw);
+                stats.refrs_rendered += 1;
+            }
+            continue;
+        }
         if init_enabled {
             if let Some(pl) = try_extract_point_light(esm, refr, idx) {
                 point_lights.push(pl);
@@ -1066,7 +1077,8 @@ fn load_interior_scene(
 
     let batches = finalize_batches(builders, Vec::new());
 
-    let water = cell.water_height.and_then(|wh| {
+    let water_id = esm.resolve_cell_water_id(cell, None);
+    let water = esm.resolve_cell_water_height(cell, None).and_then(|wh| {
         if world_aabb.is_valid() {
             Some(WaterPlane {
                 height: wh,
@@ -1074,6 +1086,7 @@ fn load_interior_scene(
                 max_x: world_aabb.max.x + 128.0,
                 min_y: world_aabb.min.y - 128.0,
                 max_y: world_aabb.max.y + 128.0,
+                water_id,
             })
         } else {
             None
@@ -1129,7 +1142,7 @@ fn load_interior_scene(
         }
     });
 
-    let lighting = cell.lighting.unwrap_or_else(CellLighting::default);
+    let lighting = esm.resolve_cell_lighting(cell);
     // With real interior LIGH point lights now illuminating rooms, keep ambient & directional
     // fill moderate and warm so lamps create genuine warm Fallout light pools and shadows.
     let has_lights = !point_lights.is_empty();
@@ -1204,6 +1217,7 @@ fn load_interior_scene(
         triggers,
         building_footprints: Vec::new(),
         water,
+        extra_water_planes,
         collider,
         default_camera,
         stats,
@@ -1247,6 +1261,7 @@ fn load_exterior_scene(
     let mut seen_actor_ids: HashSet<u32> = HashSet::new();
     let mut seen_navm_ids: HashSet<u32> = HashSet::new();
     let mut water_height: Option<f32> = None;
+    let mut water_id: Option<u32> = None;
     let mut center_cell_form_id: Option<u32> = None;
 
     for gy in min_gy..=max_gy {
@@ -1256,11 +1271,15 @@ fn load_exterior_scene(
             };
             let cell = &world.cells[idx];
             stats.cells_loaded += 1;
+            let cell_wh = esm.resolve_cell_water_height(cell, Some(world));
+            let cell_wid = esm.resolve_cell_water_id(cell, Some(world));
             if gx == cx && cy == gy {
-                water_height = cell.water_height;
+                water_height = cell_wh;
+                water_id = cell_wid;
                 center_cell_form_id = Some(cell.form_id);
-            } else if water_height.is_none() && cell.water_height.is_some() {
-                water_height = cell.water_height;
+            } else if water_height.is_none() && cell_wh.is_some() {
+                water_height = cell_wh;
+                water_id = cell_wid;
             }
             let Some(span) = cell.child_grup else {
                 continue;
@@ -1361,6 +1380,7 @@ fn load_exterior_scene(
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
     let mut building_footprints: Vec<[f32; 4]> = Vec::new();
+    let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
     // Track center-cell architecture / buildings for smart ground-level walk spawn.
     let center_min_x = cx as f32 * CELL_SIZE;
@@ -1378,6 +1398,13 @@ fn load_exterior_scene(
             triggers.push(tv);
         }
         let init_enabled = is_refr_initially_enabled(esm, refr);
+        if let Some(pw) = try_extract_pwat_plane(esm, refr) {
+            if init_enabled {
+                extra_water_planes.push(pw);
+                stats.refrs_rendered += 1;
+            }
+            continue;
+        }
         if init_enabled {
             if let Some(pl) = try_extract_point_light(esm, refr, idx) {
                 point_lights.push(pl);
@@ -1476,6 +1503,7 @@ fn load_exterior_scene(
         max_x,
         min_y,
         max_y,
+        water_id,
     });
 
     finalize_stats(
@@ -1529,6 +1557,7 @@ fn load_exterior_scene(
         triggers,
         building_footprints: compact_building_footprints(building_footprints),
         water,
+        extra_water_planes,
         collider,
         default_camera,
         stats,
@@ -2424,6 +2453,53 @@ pub(crate) fn emit_refr(
     } else {
         None
     }
+}
+
+/// Convert a placed `PWAT` (`Placeable Water`) `REFR` into an axis-aligned `WaterPlane`
+/// derived from `PWAT::OBND`, `REFR::DATA` position/rotation, and `REFR::XSCL`.
+pub(crate) fn try_extract_pwat_plane(esm: &EsmIndex, refr: &PlacedRef) -> Option<WaterPlane> {
+    let pwat = esm.placeable_waters.get(&refr.base_id)?;
+    let scale = if refr.scale.is_finite() && refr.scale > 0.01 {
+        refr.scale
+    } else {
+        1.0
+    };
+    let x1 = pwat.obnd[0] as f32 * scale;
+    let y1 = pwat.obnd[1] as f32 * scale;
+    let z1 = pwat.obnd[2] as f32 * scale;
+    let x2 = pwat.obnd[3] as f32 * scale;
+    let y2 = pwat.obnd[4] as f32 * scale;
+    let z2 = pwat.obnd[5] as f32 * scale;
+    let yaw = -refr.rot[2];
+    let (s, c) = yaw.sin_cos();
+    let corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (lx, ly) in corners {
+        let wx = refr.pos[0] + lx * c - ly * s;
+        let wy = refr.pos[1] + lx * s + ly * c;
+        min_x = min_x.min(wx);
+        max_x = max_x.max(wx);
+        min_y = min_y.min(wy);
+        max_y = max_y.max(wy);
+    }
+    if (max_x - min_x) < 1.0 || (max_y - min_y) < 1.0 {
+        let half = 64.0 * scale;
+        min_x = refr.pos[0] - half;
+        max_x = refr.pos[0] + half;
+        min_y = refr.pos[1] - half;
+        max_y = refr.pos[1] + half;
+    }
+    Some(WaterPlane {
+        height: refr.pos[2] + 0.5 * (z1 + z2),
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        water_id: pwat.water_id,
+    })
 }
 
 fn should_collide_base(sig: &[u8; 4], model_path: &str) -> bool {

@@ -1490,6 +1490,10 @@ pub struct CasinoSession {
     pub blackjack_payout: f32,
     pub num_decks: u32,
     pub max_winnings: u32,
+    /// Localized `CHIP` display name resolved via `CsnoRecord::chip_form_id` (fallback `"chips"`).
+    pub chip_name: String,
+    /// Optional `CHIP::ICON` VFS texture path resolved via `CsnoRecord::chip_form_id`.
+    pub chip_icon: Option<String>,
     pub dealer_stays_soft17: bool,
     pub slot_reel_stops: [u32; 7],
     pub min_bet: u32,
@@ -1551,6 +1555,18 @@ impl CasinoSession {
             };
             Self::from_record(&fallback, game, luck, seed)
         };
+        if let Some(chip) = rec
+            .and_then(|c| c.chip_form_id)
+            .and_then(|id| esm.chips.get(&id))
+        {
+            let name = chip.display_name().trim();
+            if !name.is_empty() {
+                s.chip_name = name.to_string();
+            }
+            if !chip.icon.is_empty() {
+                s.chip_icon = Some(chip.icon.clone());
+            }
+        }
         s.reshuffle_shoe();
         s
     }
@@ -1565,6 +1581,8 @@ impl CasinoSession {
             blackjack_payout: rec.blackjack_payout_ratio.clamp(1.0, 2.5),
             num_decks: rec.number_of_decks.clamp(1, 8),
             max_winnings: rec.max_winnings.max(100),
+            chip_name: "chips".to_string(),
+            chip_icon: None,
             dealer_stays_soft17: rec.dealer_stays_on_soft_17(),
             slot_reel_stops: rec.slot_reel_stops,
             min_bet,

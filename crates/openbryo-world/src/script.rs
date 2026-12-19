@@ -108,6 +108,7 @@ pub const FN_GET_SHOULD_ATTACK: u16 = 0x1042;
 pub const FN_GET_IN_CELL: u16 = 0x1043;
 pub const FN_GET_IS_SEX: u16 = 0x1046;
 pub const FN_GET_IN_FACTION: u16 = 0x1047;
+pub const FN_GET_IS_CLASS: u16 = 0x1044;
 pub const FN_GET_IS_ID: u16 = 0x1048;
 pub const FN_GET_GLOBAL_VALUE: u16 = 0x104A;
 pub const FN_GET_RANDOM_PERCENT: u16 = 0x104D;
@@ -1129,10 +1130,17 @@ impl ScriptVm {
             return report;
         }
 
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum PendingRef {
+            None,
+            Valid(u32),
+            Null,
+        }
+
         let mut pc = 0usize;
         let len = bytecode.len();
         let mut if_stack: Vec<BranchState> = Vec::new();
-        let mut pending_ref: Option<u32> = None;
+        let mut pending_ref = PendingRef::None;
         let mut rng_state = ctx.rng_seed.wrapping_add(0x9E37_79B9);
         const MAX_INSTRUCTIONS: usize = 4096;
         const MAX_SCANNED: usize = 16384;
@@ -1158,7 +1166,7 @@ impl ScriptVm {
                     }
                     let slen = u16_le(bytecode, pc) as usize;
                     pc = (pc + 2 + slen).min(len);
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                 }
                 OP_BEGIN => {
                     if pc + 2 > len {
@@ -1173,7 +1181,7 @@ impl ScriptVm {
                     let body_size = u32_le(bytecode, pc + 2) as usize;
                     let extra = &bytecode[pc + 6..pc + hdr_len];
                     pc += hdr_len;
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
 
                     let mut enter_block = match ctx.block_filter {
                         Some(wanted) => block_type == wanted,
@@ -1188,22 +1196,25 @@ impl ScriptVm {
                         let num_args = u16_le(extra, 0);
                         if num_args >= 1 && extra[2] == b'r' {
                             let scro_idx = u16_le(extra, 3);
-                            if let Some(req_id) = resolve_scro(refs, scro_idx) {
+                            if let Some(req_id) = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id) {
                                 if let Some(ev_id) = ctx.event_param_id {
                                     let matches_base = ctx.event_param_base_id == Some(req_id);
                                     if ev_id != req_id && !matches_base {
                                         enter_block = false;
                                     }
                                 }
+                            } else if is_scrv_ref(refs, scro_idx) {
+                                enter_block = false;
                             }
                         } else if num_args >= 1 && extra[2] == b'n' && extra.len() >= 7 {
                             let req_num = i32_le(extra, 3) as u32;
-                            match ctx.event_param_id {
-                                Some(ev_id) if ev_id == req_num => {}
-                                _ => {
-                                    enter_block = false;
+                            enter_block = match ctx.event_param_id {
+                                Some(ev_id) if block_type == BLOCK_MENU_MODE => {
+                                    menu_mode_matches(ev_id, req_num)
                                 }
-                            }
+                                Some(ev_id) => ev_id == req_num,
+                                None => false,
+                            };
                         }
                     }
 
@@ -1219,7 +1230,7 @@ impl ScriptVm {
                     }
                     let slen = u16_le(bytecode, pc) as usize;
                     pc = (pc + 2 + slen).min(len);
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                     if_stack.clear();
                 }
                 OP_RETURN => {
@@ -1237,7 +1248,7 @@ impl ScriptVm {
                     }
                     let slen = u16_le(bytecode, pc) as usize;
                     pc = (pc + 2 + slen).min(len);
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                 }
                 OP_REF => {
                     if pc + 2 > len {
@@ -1245,7 +1256,11 @@ impl ScriptVm {
                     }
                     let scro_idx = u16_le(bytecode, pc);
                     pc += 2;
-                    pending_ref = resolve_scro(refs, scro_idx);
+                    pending_ref = match resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id) {
+                        Some(id) if id != 0 => PendingRef::Valid(id),
+                        _ if is_scrv_ref(refs, scro_idx) || scro_idx > 0 => PendingRef::Null,
+                        _ => PendingRef::None,
+                    };
                 }
                 OP_IF => {
                     if pc + 2 > len {
@@ -1258,7 +1273,7 @@ impl ScriptVm {
                     }
                     let payload = &bytecode[pc..pc + slen];
                     pc += slen;
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
 
                     if !is_executing {
                         if_stack.push(BranchState::Done);
@@ -1294,7 +1309,7 @@ impl ScriptVm {
                     }
                     let payload = &bytecode[pc..pc + slen];
                     pc += slen;
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
 
                     let outer_active = if_stack
                         .len()
@@ -1331,7 +1346,7 @@ impl ScriptVm {
                     }
                     let slen = u16_le(bytecode, pc) as usize;
                     pc = (pc + 2 + slen).min(len);
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                     let outer_active = if_stack
                         .len()
                         .checked_sub(1)
@@ -1351,7 +1366,7 @@ impl ScriptVm {
                     }
                     let slen = u16_le(bytecode, pc) as usize;
                     pc = (pc + 2 + slen).min(len);
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                     if_stack.pop();
                 }
                 OP_SET => {
@@ -1365,19 +1380,32 @@ impl ScriptVm {
                     }
                     let payload = &bytecode[pc..pc + slen];
                     pc += slen;
-                    let explicit_ref = pending_ref.take();
+                    let explicit_ref = std::mem::replace(&mut pending_ref, PendingRef::None);
 
                     if is_executing && !payload.is_empty() {
-                        exec_set_stmt(
-                            payload,
-                            explicit_ref,
-                            refs,
-                            esm,
-                            rpg,
-                            ctx,
-                            &mut report,
-                            &mut rng_state,
-                        );
+                        match explicit_ref {
+                            PendingRef::Null => {}
+                            PendingRef::None => exec_set_stmt(
+                                payload,
+                                None,
+                                refs,
+                                esm,
+                                rpg,
+                                ctx,
+                                &mut report,
+                                &mut rng_state,
+                            ),
+                            PendingRef::Valid(r) => exec_set_stmt(
+                                payload,
+                                Some(r),
+                                refs,
+                                esm,
+                                rpg,
+                                ctx,
+                                &mut report,
+                                &mut rng_state,
+                            ),
+                        }
                     }
                 }
                 func_op if func_op >= 0x1000 => {
@@ -1391,14 +1419,19 @@ impl ScriptVm {
                     }
                     let params = &bytecode[pc..pc + param_len];
                     pc += param_len;
-                    let target_ref = pending_ref.take();
+                    let target_ref = std::mem::replace(&mut pending_ref, PendingRef::None);
 
                     if is_executing {
+                        let resolved_target = match target_ref {
+                            PendingRef::Null => continue,
+                            PendingRef::None => None,
+                            PendingRef::Valid(r) => Some(r),
+                        };
                         report.opcodes_called.push(func_op);
                         let _ = exec_builtin_call(
                             func_op,
                             params,
-                            target_ref,
+                            resolved_target,
                             refs,
                             esm,
                             rpg,
@@ -1409,7 +1442,7 @@ impl ScriptVm {
                     }
                 }
                 _ => {
-                    pending_ref = None;
+                    pending_ref = PendingRef::None;
                     if pc + 2 > len {
                         break;
                     }
@@ -1459,14 +1492,16 @@ fn exec_set_stmt(
         b'G' if pos + 3 <= payload.len() => {
             let scro_idx = u16_le(payload, pos + 1);
             pos += 3;
-            let Some(gid) = resolve_scro(refs, scro_idx) else {
+            let Some(gid) = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id) else {
                 return;
             };
             LhsTarget::Global(gid)
         }
         b'r' if pos + 6 <= payload.len() => {
             let scro_idx = u16_le(payload, pos + 1);
-            let owner = resolve_scro(refs, scro_idx).unwrap_or(ctx.owner_id);
+            let Some(owner) = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id) else {
+                return;
+            };
             pos += 3;
             let vtag = payload[pos];
             if vtag != b's' && vtag != b'f' {
@@ -1489,7 +1524,7 @@ fn exec_set_stmt(
     let expr_len = u16_le(payload, pos) as usize;
     pos += 2;
     let expr_end = (pos + expr_len).min(payload.len());
-    let val = eval_rpn(
+    let val_f64 = eval_rpn(
         &payload[pos..expr_end],
         refs,
         esm,
@@ -1497,15 +1532,32 @@ fn exec_set_stmt(
         ctx,
         report,
         rng_state,
-    ) as f32;
+    );
 
     match target {
         LhsTarget::Local { owner, idx, is_int } => {
-            let stored = if is_int { val.trunc() } else { val };
-            rpg.script_locals.insert((owner, idx), stored);
+            if !is_int && is_scrv_var_slot(owner, idx, refs, esm, rpg, ctx.owner_id) {
+                let fid = if val_f64.is_finite() && val_f64 >= 0.5 && val_f64 <= u32::MAX as f64 {
+                    val_f64.round() as u32
+                } else {
+                    0
+                };
+                if fid != 0 {
+                    rpg.script_ref_locals.insert((owner, idx), fid);
+                    rpg.script_locals.insert((owner, idx), fid as f32);
+                } else {
+                    rpg.script_ref_locals.remove(&(owner, idx));
+                    rpg.script_locals.insert((owner, idx), 0.0);
+                }
+            } else {
+                rpg.script_ref_locals.remove(&(owner, idx));
+                let val = val_f64 as f32;
+                let stored = if is_int { val.trunc() } else { val };
+                rpg.script_locals.insert((owner, idx), stored);
+            }
         }
         LhsTarget::Global(gid) => {
-            rpg.globals.insert(gid, val);
+            rpg.globals.insert(gid, val_f64 as f32);
         }
     }
 }
@@ -1534,20 +1586,19 @@ fn eval_rpn(
             b's' | b'f' if pos + 3 <= n => {
                 let idx = u16_le(expr, pos + 1);
                 pos += 3;
-                let v = *rpg.script_locals.get(&(ctx.owner_id, idx)).unwrap_or(&0.0) as f64;
-                stack.push(v);
+                stack.push(read_script_local_f64(rpg, ctx.owner_id, idx));
             }
             b'G' if pos + 3 <= n => {
                 let scro_idx = u16_le(expr, pos + 1);
                 pos += 3;
-                let v = resolve_scro(refs, scro_idx)
+                let v = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id)
                     .map(|gid| rpg.get_global(esm, gid) as f64)
                     .unwrap_or(0.0);
                 stack.push(v);
             }
             b'r' if pos + 3 <= n => {
                 let scro_idx = u16_le(expr, pos + 1);
-                let ref_id = resolve_scro(refs, scro_idx);
+                let ref_id = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id);
                 pos += 3;
                 if pos < n && expr[pos] == b'X' && pos + 5 <= n {
                     let fop = u16_le(expr, pos + 1);
@@ -1556,24 +1607,30 @@ fn eval_rpn(
                     let pend = (pos + plen).min(n);
                     let pslice = &expr[pos..pend];
                     pos = pend;
-                    report.opcodes_called.push(fop);
-                    let res = exec_builtin_call(
-                        fop,
-                        pslice,
-                        ref_id,
-                        refs,
-                        esm,
-                        rpg,
-                        ctx,
-                        report,
-                        rng_state,
-                    );
-                    stack.push(res);
+                    if ref_id.is_none() {
+                        stack.push(0.0);
+                    } else {
+                        report.opcodes_called.push(fop);
+                        let res = exec_builtin_call(
+                            fop,
+                            pslice,
+                            ref_id,
+                            refs,
+                            esm,
+                            rpg,
+                            ctx,
+                            report,
+                            rng_state,
+                        );
+                        stack.push(res);
+                    }
                 } else if pos + 3 <= n && (expr[pos] == b's' || expr[pos] == b'f') {
                     let var_idx = u16_le(expr, pos + 1);
                     pos += 3;
-                    let owner = ref_id.unwrap_or(ctx.owner_id);
-                    let v = *rpg.script_locals.get(&(owner, var_idx)).unwrap_or(&0.0) as f64;
+                    let v = match ref_id {
+                        Some(owner) => read_script_local_f64(rpg, owner, var_idx),
+                        None => 0.0,
+                    };
                     stack.push(v);
                 } else {
                     stack.push(ref_id.unwrap_or(0) as f64);
@@ -1885,13 +1942,15 @@ fn parse_call_args(
                 {
                     let var_idx = u16_le(params, pos + 4);
                     pos += 6;
-                    let v = resolve_scro(refs, scro_idx)
-                        .and_then(|owner| rpg.script_locals.get(&(owner, var_idx)).copied())
-                        .unwrap_or(0.0) as f64;
+                    let v = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id)
+                        .map(|owner| read_script_local_f64(rpg, owner, var_idx))
+                        .unwrap_or(0.0);
                     out.push(ArgVal::Num(v));
                 } else {
                     pos += 3;
-                    out.push(ArgVal::Form(resolve_scro(refs, scro_idx).unwrap_or(0)));
+                    out.push(ArgVal::Form(
+                        resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id).unwrap_or(0),
+                    ));
                 }
             }
             b'n' if pos + 5 <= params.len() => {
@@ -1907,13 +1966,12 @@ fn parse_call_args(
             b's' | b'f' if pos + 3 <= params.len() => {
                 let var_idx = u16_le(params, pos + 1);
                 pos += 3;
-                let v = *rpg.script_locals.get(&(ctx.owner_id, var_idx)).unwrap_or(&0.0) as f64;
-                out.push(ArgVal::Num(v));
+                out.push(ArgVal::Num(read_script_local_f64(rpg, ctx.owner_id, var_idx)));
             }
             b'G' if pos + 3 <= params.len() => {
                 let scro_idx = u16_le(params, pos + 1);
                 pos += 3;
-                let v = resolve_scro(refs, scro_idx)
+                let v = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id)
                     .map(|gid| rpg.get_global(esm, gid) as f64)
                     .unwrap_or(0.0);
                 out.push(ArgVal::Num(v));
@@ -2346,9 +2404,9 @@ fn exec_builtin_call(
             }
         }
         FN_MENU_MODE => {
-            let req = args.first().map(|a| a.as_i32()).unwrap_or(0);
+            let req = args.first().map(|a| a.as_i32()).unwrap_or(0).max(0) as u32;
             match ctx.active_menu_mode {
-                Some(active) if req == 0 || active as i32 == req => 1.0,
+                Some(active) if menu_mode_matches(active, req) => 1.0,
                 _ => 0.0,
             }
         }
@@ -3852,7 +3910,22 @@ fn exec_builtin_call(
             0.0
         }
         FN_IS_PLAYER_IN_REGION => {
-            if !ctx.is_interior { 1.0 } else { 0.0 }
+            if ctx.is_interior {
+                0.0
+            } else {
+                let req = args.first().map(|a| a.as_u32()).unwrap_or(0);
+                if req == 0 || esm.regions.is_empty() {
+                    1.0
+                } else if let Some(wid) = ctx.current_worldspace_id {
+                    let hit = esm
+                        .regions_at_world_pos(wid, ctx.player_pos[0], ctx.player_pos[1])
+                        .iter()
+                        .any(|r| r.form_id == req);
+                    if hit { 1.0 } else { 0.0 }
+                } else {
+                    0.0
+                }
+            }
         }
         FN_GET_DETECTED | FN_GET_LOS => {
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
@@ -4173,11 +4246,17 @@ fn exec_builtin_call(
         }
         FN_GET_CHALLENGE_COMPLETED => {
             let cid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if cid != 0 && rpg.unlocked_challenges.contains(&cid) {
+            if cid != 0 && rpg.challenge_completed_count(cid) > 0 {
                 1.0
             } else {
                 0.0
             }
+        }
+        FN_REMOVE_RECURRING_FROM_CHALLENGE => {
+            if let Some(cid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
+                rpg.remove_recurring_from_challenge(cid);
+            }
+            0.0
         }
         FN_SET_PC_CAN_USE_POWER_ARMOR => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
@@ -4319,6 +4398,20 @@ fn exec_builtin_call(
         FN_GET_IS_REFERENCE => {
             let id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if id != 0 && id == effective_target { 1.0 } else { 0.0 }
+        }
+        FN_GET_IS_CLASS => {
+            let cid = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if cid != 0
+                && esm
+                    .npcs
+                    .get(&target_base_id)
+                    .and_then(|n| n.class_id)
+                    == Some(cid)
+            {
+                1.0
+            } else {
+                0.0
+            }
         }
         FN_GET_IS_ID => {
             let id = args.first().map(|a| a.as_u32()).unwrap_or(0);
@@ -5163,7 +5256,6 @@ fn exec_builtin_call(
         | FN_PURGE_CELL_BUFFERS
         | FN_SET_RUMBLE
         | FN_SET_MINIMAL_USE
-        | FN_REMOVE_RECURRING_FROM_CHALLENGE
         | FN_ENABLE_LOADING_MENU => 0.0,
 
         // Unknown / long-tail opcode: record non-fatal diagnostic counter and continue safely.
@@ -5284,6 +5376,7 @@ pub fn is_opcode_implemented(op: u16) -> bool {
             | FN_GET_IN_CELL
             | FN_GET_IS_SEX
             | FN_GET_IN_FACTION
+            | FN_GET_IS_CLASS
             | FN_GET_IS_ID
             | FN_GET_GLOBAL_VALUE
             | FN_GET_RANDOM_PERCENT
@@ -5944,17 +6037,104 @@ fn set_player_actor_value(rpg: &mut RpgState, av: i32, val: f32) {
     }
 }
 
+/// Match an active FNV menu mode ID against a `Begin MenuMode` / `MenuMode` argument.
+/// `0` (no arg) matches any active menu; `1` matches any non-console/non-main active menu (`!= 3, 1007`);
+/// any other ID matches itself.
+#[inline]
+pub fn menu_mode_matches(active_menu_id: u32, requested: u32) -> bool {
+    if active_menu_id == 0 {
+        return false;
+    }
+    match requested {
+        0 => true,
+        1 => active_menu_id != 3 && active_menu_id != 1007,
+        other => active_menu_id == other,
+    }
+}
+
+#[inline]
+fn is_scrv_ref(refs: &[u32], scro_idx: u16) -> bool {
+    if scro_idx == 0 {
+        return false;
+    }
+    refs.get((scro_idx - 1) as usize)
+        .copied()
+        .map(|raw| (raw & 0xFFFF_0000) == openbryo_formats::esm::SCRV_REF_TAG)
+        .unwrap_or(false)
+}
+
 #[inline]
 fn resolve_scro(refs: &[u32], scro_idx: u16) -> Option<u32> {
     if scro_idx == 0 {
         return None;
     }
     let raw = refs.get((scro_idx - 1) as usize).copied()?;
-    if (raw & 0xFFFF_0000) == openbryo_formats::esm::SCRV_REF_TAG {
+    if (raw & 0xFFFF_0000) == openbryo_formats::esm::SCRV_REF_TAG || raw == 0 {
         None
     } else {
         Some(raw)
     }
+}
+
+#[inline]
+fn resolve_scro_with_rpg(refs: &[u32], scro_idx: u16, rpg: &RpgState, owner_id: u32) -> Option<u32> {
+    if scro_idx == 0 {
+        return None;
+    }
+    let raw = refs.get((scro_idx - 1) as usize).copied()?;
+    if (raw & 0xFFFF_0000) == openbryo_formats::esm::SCRV_REF_TAG {
+        let var_idx = (raw & 0xFFFF) as u16;
+        let fid = rpg.script_ref_locals.get(&(owner_id, var_idx)).copied().unwrap_or(0);
+        if fid != 0 { Some(fid) } else { None }
+    } else if raw != 0 {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn read_script_local_f64(rpg: &RpgState, owner_id: u32, var_idx: u16) -> f64 {
+    if let Some(&fid) = rpg.script_ref_locals.get(&(owner_id, var_idx)) {
+        f64::from(fid)
+    } else {
+        *rpg.script_locals.get(&(owner_id, var_idx)).unwrap_or(&0.0) as f64
+    }
+}
+
+fn is_scrv_var_slot(
+    owner: u32,
+    idx: u16,
+    current_refs: &[u32],
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    current_owner_id: u32,
+) -> bool {
+    let tagged = openbryo_formats::esm::SCRV_REF_TAG | idx as u32;
+    if owner == current_owner_id && current_refs.contains(&tagged) {
+        return true;
+    }
+    if rpg.script_ref_locals.contains_key(&(owner, idx)) {
+        return true;
+    }
+    let script_id = esm
+        .quests
+        .get(&owner)
+        .and_then(|q| q.script_id)
+        .or_else(|| {
+            esm.persistent_actors
+                .get(&owner)
+                .and_then(|pa| esm.resolve_object_script(pa.base_id))
+        })
+        .or_else(|| esm.resolve_object_script(owner));
+    if let Some(sid) = script_id {
+        if let Some(sc) = esm.scripts.get(&sid) {
+            if sc.refs.contains(&tagged) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[inline]

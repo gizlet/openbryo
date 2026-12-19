@@ -1810,6 +1810,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(0.0, 0.0, 100.0),
@@ -1887,7 +1888,7 @@ mod tests {
                     (WEAP_MOD_INCREASE_CLIP, 3.0),
                     (WEAP_MOD_INCREASE_ZOOM, 15.0),
                     (WEAP_MOD_SILENCE, 0.0),
-                ],
+                ], impact_data_set_id: None,
             },
         );
 
@@ -2079,7 +2080,7 @@ mod tests {
                 crit_damage: 20,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3],
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
             },
         );
 
@@ -2223,7 +2224,7 @@ mod tests {
                 factions: vec![(0x9001, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         esm.npcs.insert(
@@ -2251,7 +2252,7 @@ mod tests {
                 factions: vec![(0x9001, 0), (0x9004, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         esm.npcs.insert(
@@ -2279,7 +2280,7 @@ mod tests {
                 factions: vec![(0x9010, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
 

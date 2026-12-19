@@ -194,7 +194,7 @@ fn drive_clinic_to_couch_test(
                     saw_race_hook = true;
                     // Dispatch real `Begin MenuMode 1036` so `VCG01SCRIPT` advances Stage 36 -> 40!
                     let _ = director.dispatch_menu_mode(
-                        1036, scene, esm, rpg, radiant, runtimes, ppos, hour,
+                        1036, 0.0, scene, esm, rpg, radiant, runtimes, ppos, hour,
                     );
                 }
                 _ => {}

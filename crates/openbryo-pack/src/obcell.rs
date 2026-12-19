@@ -14,7 +14,7 @@ use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress};
 
 use openbryo_formats::esm::{
-    FurnitureKind, LockData, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
+    FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
 };
 use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
@@ -337,6 +337,12 @@ pub fn encode_scene_raw_v17(
             w.write_u32(ec.target_navm_id);
             w.write_u16(ec.target_tri);
         }
+        // Pack v21+: `NVDP` door portal triangle links
+        w.write_u32(nav.door_portals.len() as u32);
+        for dp in &nav.door_portals {
+            w.write_u32(dp.door_ref_id);
+            w.write_u16(dp.tri_idx);
+        }
     }
 
     // Living World Markers & Furniture (`REFR` patrol chains, chairs, quest markers)
@@ -387,6 +393,18 @@ pub fn encode_scene_raw_v17(
 
     // Stats
     write_stats(&mut w, &scene.stats);
+
+    // Pack v21+ trailing water metadata: primary water `WATR` FormID + `PWAT` extra water planes
+    w.write_opt_u32(scene.water.and_then(|wp| wp.water_id));
+    w.write_u32(scene.extra_water_planes.len() as u32);
+    for wp in &scene.extra_water_planes {
+        w.write_f32(wp.height);
+        w.write_f32(wp.min_x);
+        w.write_f32(wp.max_x);
+        w.write_f32(wp.min_y);
+        w.write_f32(wp.max_y);
+        w.write_opt_u32(wp.water_id);
+    }
 
     w.into_bytes()
 }
@@ -571,13 +589,14 @@ fn decode_scene_raw(
         pitch_deg: r.read_f32()?,
     };
 
-    let water = if r.read_u8()? != 0 {
+    let mut water = if r.read_u8()? != 0 {
         Some(WaterPlane {
             height: r.read_f32()?,
             min_x: r.read_f32()?,
             max_x: r.read_f32()?,
             min_y: r.read_f32()?,
             max_y: r.read_f32()?,
+            water_id: None,
         })
     } else {
         None
@@ -881,7 +900,7 @@ fn decode_scene_raw(
     let mut navmeshes = Vec::with_capacity(nav_len);
     for _ in 0..nav_len {
         let form_id = r.read_u32()?;
-        let version = r.read_u32()?;
+        let nav_version = r.read_u32()?;
         let cell_id = r.read_u32()?;
         let vn = r.read_u32()? as usize;
         let mut vertices = Vec::with_capacity(vn);
@@ -906,13 +925,27 @@ fn decode_scene_raw(
                 target_tri: r.read_u16()?,
             });
         }
+        let door_portals = if version >= 21 {
+            let dn = r.read_u32()? as usize;
+            let mut dps = Vec::with_capacity(dn);
+            for _ in 0..dn {
+                dps.push(NavMeshDoorPortal {
+                    door_ref_id: r.read_u32()?,
+                    tri_idx: r.read_u16()?,
+                });
+            }
+            dps
+        } else {
+            Vec::new()
+        };
         navmeshes.push(NavMeshRecord {
             form_id,
-            version,
+            version: nav_version,
             cell_id,
             vertices,
             triangles,
             external_conns,
+            door_portals,
         });
     }
 
@@ -1148,6 +1181,27 @@ fn decode_scene_raw(
         (unique_batches, read_collider(&mut r)?)
     };
     let mut stats = read_stats(&mut r)?;
+    let extra_water_planes = if version >= 21 && r.remaining() >= 5 {
+        let primary_water_id = r.read_opt_u32()?;
+        if let Some(wp) = water.as_mut() {
+            wp.water_id = primary_water_id;
+        }
+        let ew_len = r.read_u32()? as usize;
+        let mut ews = Vec::with_capacity(ew_len);
+        for _ in 0..ew_len {
+            ews.push(WaterPlane {
+                height: r.read_f32()?,
+                min_x: r.read_f32()?,
+                max_x: r.read_f32()?,
+                min_y: r.read_f32()?,
+                max_y: r.read_f32()?,
+                water_id: r.read_opt_u32()?,
+            });
+        }
+        ews
+    } else {
+        Vec::new()
+    };
     if is_v17 && !static_instances.is_empty() {
         let mut unique_tex: HashSet<&str> = HashSet::new();
         let mut total_verts = 0usize;
@@ -1220,6 +1274,7 @@ fn decode_scene_raw(
         triggers,
         building_footprints,
         water,
+        extra_water_planes,
         collider,
         default_camera,
         stats,
@@ -2543,7 +2598,7 @@ mod tests {
                     neighbors: [0xFFFF, 0xFFFF, 0xFFFF],
                     flags: 0,
                 }],
-                external_conns: Vec::new(),
+                external_conns: Vec::new(), door_portals: Vec::new()
             }],
             markers: vec![SceneMarker {
                 form_id: 0x0010_4c0e,
@@ -2569,6 +2624,7 @@ mod tests {
             }],
             building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
+            extra_water_planes: Vec::new(),
             collider,
             default_camera: CameraSpawn {
                 pos: Vec3::new(20.0, 20.0, 118.0),
@@ -2684,6 +2740,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 100.0, 80.0),
@@ -2960,6 +3017,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider,
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 200.0, 150.0),

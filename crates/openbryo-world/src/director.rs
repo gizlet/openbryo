@@ -15,7 +15,8 @@ use crate::radiant::{
 use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, RpgState};
 use crate::scene::{DoorCellTarget, Scene};
 use crate::script::{
-    reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand, PlayBinkRequest,
+    inspect_scda_blocks, reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand,
+    PlayBinkRequest,
     PlayerControlFlags, ReputationDelta, SayKind, SayRequest, ScreenSplatterEvent, ScriptContext,
     ScriptExecReport, ScriptVm, ScriptWeaponFire, SwapTextureEvent, BLOCK_GAME_MODE,
     BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
@@ -932,12 +933,13 @@ impl ScriptDirector {
         out
     }
 
-    /// Dispatch `Begin MenuMode <menu_id>` across active quest scripts (e.g. `MenuMode 1036`
-    /// for `ShowRaceMenu`, advancing `VCG01` Stage 36 -> Stage 40 cleanly via real bytecode!).
+    /// Dispatch `Begin MenuMode <menu_id>` across active quest scripts and enabled scene object/actor
+    /// scripts containing a `BLOCK_MENU_MODE` block (deduplicated by owner, with real `dt`).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_menu_mode(
         &mut self,
         menu_id: u32,
+        dt: f32,
         scene: &Scene,
         esm: &EsmIndex,
         rpg: &mut RpgState,
@@ -948,8 +950,13 @@ impl ScriptDirector {
     ) -> DirectorTickOutput {
         let mut out = DirectorTickOutput::default();
         self.refresh_active_quests(esm, rpg);
+        let dt_clamped = dt.max(0.0);
+        let mut seen_owners: HashSet<u32> = HashSet::new();
         let qids = self.active_quest_ids.clone();
         for qid in qids {
+            if !seen_owners.insert(qid) {
+                continue;
+            }
             let Some(sc) = esm
                 .quests
                 .get(&qid)
@@ -958,6 +965,9 @@ impl ScriptDirector {
             else {
                 continue;
             };
+            if !inspect_scda_blocks(&sc.bytecode).contains(&BLOCK_MENU_MODE) {
+                continue;
+            }
             let ctx = self.build_context(
                 qid,
                 qid,
@@ -967,7 +977,84 @@ impl ScriptDirector {
                 scene,
                 runtimes,
                 hour,
-                0.0,
+                dt_clamped,
+                Some(BLOCK_MENU_MODE),
+                Some(menu_id),
+                None,
+                PLAYER_REF_ID,
+                Some(menu_id),
+            );
+            let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
+
+        let mut ref_scripts: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
+        let mut push_ref = |ref_id: u32, base_id: u32, sid: u32, pos: [f32; 3]| {
+            if seen_owners.insert(ref_id) {
+                if let Some(sc) = esm.scripts.get(&sid) {
+                    if inspect_scda_blocks(&sc.bytecode).contains(&BLOCK_MENU_MODE) {
+                        ref_scripts.push((ref_id, base_id, sid, pos));
+                    }
+                }
+            }
+        };
+        for tv in &scene.triggers {
+            if rpg.is_ref_enabled(esm, tv.form_id) && tv.script_id != 0 {
+                push_ref(tv.form_id, tv.base_id, tv.script_id, tv.pos.to_array());
+            }
+        }
+        for act in &scene.activators {
+            if rpg.is_ref_enabled(esm, act.form_id) {
+                if let Some(sid) = esm.resolve_object_script(act.base_id) {
+                    push_ref(act.form_id, act.base_id, sid, act.pos.to_array());
+                }
+            }
+        }
+        for t in &scene.terminals {
+            if rpg.is_ref_enabled(esm, t.form_id) {
+                if let Some(sid) = esm.resolve_object_script(t.base_id) {
+                    push_ref(t.form_id, t.base_id, sid, t.pos.to_array());
+                }
+            }
+        }
+        for c in &scene.containers {
+            if rpg.is_ref_enabled(esm, c.form_id) {
+                if let Some(sid) = esm.resolve_object_script(c.base_id) {
+                    push_ref(c.form_id, c.base_id, sid, c.pos.to_array());
+                }
+            }
+        }
+        for f in &scene.furniture {
+            if rpg.is_ref_enabled(esm, f.form_id) {
+                if let Some(sid) = esm.resolve_object_script(f.base_id) {
+                    push_ref(f.form_id, f.base_id, sid, f.pos.to_array());
+                }
+            }
+        }
+        for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
+            if rpg.is_ref_enabled(esm, a.form_id) && rt.is_alive_active() {
+                if let Some(sid) = esm.resolve_object_script(a.base_id) {
+                    push_ref(a.form_id, a.base_id, sid, rt.pos.to_array());
+                }
+            }
+        }
+        for (ref_id, base_id, script_id, pos) in ref_scripts {
+            if !rpg.is_ref_enabled(esm, ref_id) {
+                continue;
+            }
+            let Some(sc) = esm.scripts.get(&script_id) else {
+                continue;
+            };
+            let ctx = self.build_context(
+                ref_id,
+                ref_id,
+                base_id,
+                pos,
+                player_pos,
+                scene,
+                runtimes,
+                hour,
+                dt_clamped,
                 Some(BLOCK_MENU_MODE),
                 Some(menu_id),
                 None,
@@ -3703,6 +3790,7 @@ mod tests {
             }],
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(-225.0, -255.0, 3560.0),
@@ -3829,7 +3917,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: Some(0x0099_0001),
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         let esm = EsmIndex::from_parts(
@@ -3903,6 +3991,7 @@ mod tests {
             }],
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4067,6 +4156,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4277,6 +4367,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -4524,6 +4615,7 @@ mod tests {
             markers: Vec::new(),
             triggers: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             building_footprints: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
