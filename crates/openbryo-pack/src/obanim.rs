@@ -103,7 +103,7 @@ pub fn decode_anim_pack(bytes: &[u8]) -> Result<AnimPack> {
     let mut clips = HashMap::with_capacity(count);
     for _ in 0..count {
         let path = normalize_vfs_path(&r.read_str()?);
-        let clip = read_kf_clip(&mut r)?;
+        let clip = read_kf_clip(&mut r, version)?;
         clips.insert(path, clip);
     }
     Ok(AnimPack { clips })
@@ -115,6 +115,13 @@ fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
     w.write_u32(clip.cycle_type);
     w.write_f32(clip.frequency);
     w.write_opt_str(clip.accum_root.as_deref());
+    // Pack v23+: sequence blend weight and NiTextKeyExtraData events.
+    w.write_f32(clip.weight);
+    w.write_u32(clip.text_keys.len() as u32);
+    for (t, label) in &clip.text_keys {
+        w.write_f32(*t);
+        w.write_str(label);
+    }
 
     let mut bone_names: Vec<&String> = clip.tracks.keys().collect();
     bone_names.sort_unstable();
@@ -122,6 +129,7 @@ fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
     for bone in bone_names {
         let tr = &clip.tracks[bone];
         w.write_str(bone);
+        w.write_u8(tr.priority);
         match tr.base_translation {
             Some(v) => {
                 w.write_u8(1);
@@ -158,17 +166,29 @@ fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
     }
 }
 
-fn read_kf_clip(r: &mut BinReader<'_>) -> Result<KfClip> {
+fn read_kf_clip(r: &mut BinReader<'_>, version: u32) -> Result<KfClip> {
     let name = r.read_str()?;
     let duration = r.read_f32()?;
     let cycle_type = r.read_u32()?;
     let frequency = r.read_f32()?;
     let accum_root = r.read_opt_str()?;
+    let (weight, text_keys) = if version >= 23 {
+        let wt = r.read_f32()?;
+        let tkn = r.read_u32()? as usize;
+        let mut tks = Vec::with_capacity(tkn.min(256));
+        for _ in 0..tkn {
+            tks.push((r.read_f32()?, r.read_str()?));
+        }
+        (if wt.is_finite() && wt > 0.0 { wt } else { 1.0 }, tks)
+    } else {
+        (1.0, Vec::new())
+    };
 
     let tn = r.read_u32()? as usize;
     let mut tracks = HashMap::with_capacity(tn);
     for _ in 0..tn {
         let bone = r.read_str()?;
+        let priority = if version >= 23 { r.read_u8()? } else { 0 };
         let base_translation = if r.read_u8()? != 0 {
             Some(r.read_vec3()?)
         } else {
@@ -202,6 +222,7 @@ fn read_kf_clip(r: &mut BinReader<'_>) -> Result<KfClip> {
         tracks.insert(
             bone,
             BoneTrack {
+                priority,
                 base_translation,
                 base_rotation,
                 base_scale,
@@ -217,7 +238,9 @@ fn read_kf_clip(r: &mut BinReader<'_>) -> Result<KfClip> {
         duration,
         cycle_type,
         frequency,
+        weight,
         accum_root,
+        text_keys,
         tracks,
     })
 }
@@ -251,6 +274,7 @@ mod tests {
         tracks.insert(
             "bip01 spine".to_string(),
             BoneTrack {
+                priority: 15,
                 base_translation: Some(Vec3::new(0.0, 0.0, 10.0)),
                 base_rotation: Some(Quat::IDENTITY),
                 base_scale: Some(1.0),
@@ -270,7 +294,9 @@ mod tests {
             duration: 1.0,
             cycle_type: 0,
             frequency: 1.0,
+            weight: 0.75,
             accum_root: Some("bip01".into()),
+            text_keys: vec![(0.0, "start".into()), (0.5, "FootLeft".into())],
             tracks,
         };
         let bytes = encode_anim_pack(&[(

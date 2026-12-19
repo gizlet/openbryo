@@ -325,6 +325,14 @@ pub struct ViewmodelAnim {
     pub aim_blend: f32,
     /// Transient muzzle-flash intensity (0..1), injects a warm dynamic point light.
     pub muzzle_flash: f32,
+    /// Smooth equip/unequip/holster raise-lower dip (0=ready, 1=lowered below viewport).
+    pub equip_dip: f32,
+    /// Smooth melee swing progress (0=idle, >0=active swing arc).
+    pub melee_swing: f32,
+    /// Hide 1st-person viewmodel & hands (e.g. while in 3rd-person camera mode).
+    pub hidden: bool,
+    /// Optional clamped positional delta (in camera right/fwd/up units) from `_1stperson` `.kf` `Weapon` bone.
+    pub rig_offset: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1712,8 +1720,11 @@ pub struct Renderer {
     evicted_textures_total: usize,
     batches: Vec<GpuBatch>,
     actors: Vec<GpuActorGroup>,
+    player_actor: Option<GpuActorGroup>,
+    player_actor_pose: Option<ActorRenderPose>,
     world_items: Vec<GpuWorldItem>,
     viewmodel: Option<GpuViewmodel>,
+    viewmodel_hands: Option<Vec<GpuBatch>>,
     scale_target: Option<ScaleTarget>,
     point_lights: Vec<PointLight>,
     water: Option<GpuWater>,
@@ -1767,8 +1778,11 @@ impl Renderer {
             evicted_textures_total: 0,
             batches: Vec::new(),
             actors: Vec::new(),
+            player_actor: None,
+            player_actor_pose: None,
             world_items: Vec::new(),
             viewmodel: None,
+            viewmodel_hands: None,
             scale_target: None,
             point_lights: Vec::new(),
             water: None,
@@ -2468,6 +2482,142 @@ impl Renderer {
             align_rot,
         });
         self.recompute_texture_stats();
+    }
+
+    /// Upload or clear the 3rd-person playable `ActorInstance` GPU buffers.
+    pub fn set_player_actor(
+        &mut self,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        actor: Option<&openbryo_world::actors::ActorInstance>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        if let Some(old) = self.player_actor.take() {
+            for b in &old.batches {
+                delete_gpu_batch(&mut self.gpu, b);
+            }
+        }
+        let Some(actor) = actor else {
+            self.player_actor_pose = None;
+            return;
+        };
+        let mut gpu_batches = Vec::with_capacity(actor.batches.len());
+        for batch in &actor.batches {
+            if batch.vertices.is_empty() || batch.indices.is_empty() {
+                continue;
+            }
+            let texture = match batch.texture_path.as_deref() {
+                Some(path) => {
+                    self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                }
+                None => self.white_tex,
+            };
+            let (vbo, ebo) = upload_mesh_usage(
+                &mut self.gpu,
+                &batch.vertices,
+                &batch.indices,
+                BufferUsage::Dynamic,
+            );
+            gpu_batches.push(GpuBatch {
+                vbo,
+                ebo,
+                vertex_count: batch.vertices.len(),
+                index_count: batch.indices.len() as u32,
+                texture,
+                alpha_mode: batch.alpha_mode,
+                double_sided: batch.double_sided,
+                unlit: batch.unlit,
+                aabb: batch.aabb,
+                max_draw_dist: 0.0,
+            });
+        }
+        self.player_actor = Some(GpuActorGroup {
+            transform: actor.transform,
+            aabb: actor.aabb,
+            phase: 0.0,
+            batches: gpu_batches,
+        });
+        self.recompute_texture_stats();
+    }
+
+    pub fn set_player_actor_pose(&mut self, pose: Option<ActorRenderPose>) {
+        self.player_actor_pose = pose;
+    }
+
+    pub fn update_player_actor_vertices(&mut self, batches: &[Vec<Vertex>]) {
+        let Some(actor) = self.player_actor.as_ref() else {
+            return;
+        };
+        for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
+            if verts.is_empty() || verts.len() != gb.vertex_count || !gb.vbo.is_valid() {
+                continue;
+            }
+            self.gpu.update_buffer(gb.vbo, vertex_slice_bytes(verts));
+        }
+    }
+
+    pub fn set_viewmodel_hands(
+        &mut self,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        batches: Option<&[openbryo_world::MeshBatch]>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        if let Some(old) = self.viewmodel_hands.take() {
+            for b in &old {
+                delete_gpu_batch(&mut self.gpu, b);
+            }
+        }
+        let Some(batches) = batches else {
+            return;
+        };
+        let mut gpu_batches = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if batch.vertices.is_empty() || batch.indices.is_empty() {
+                continue;
+            }
+            let texture = match batch.texture_path.as_deref() {
+                Some(path) => {
+                    self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                }
+                None => self.white_tex,
+            };
+            let (vbo, ebo) = upload_mesh_usage(
+                &mut self.gpu,
+                &batch.vertices,
+                &batch.indices,
+                BufferUsage::Dynamic,
+            );
+            gpu_batches.push(GpuBatch {
+                vbo,
+                ebo,
+                vertex_count: batch.vertices.len(),
+                index_count: batch.indices.len() as u32,
+                texture,
+                alpha_mode: batch.alpha_mode,
+                double_sided: batch.double_sided,
+                unlit: batch.unlit,
+                aabb: batch.aabb,
+                max_draw_dist: 0.0,
+            });
+        }
+        if !gpu_batches.is_empty() {
+            self.viewmodel_hands = Some(gpu_batches);
+        }
+    }
+
+    pub fn update_viewmodel_hands_vertices(&mut self, batches: &[Vec<Vertex>]) {
+        let Some(hands) = self.viewmodel_hands.as_ref() else {
+            return;
+        };
+        for (gb, verts) in hands.iter().zip(batches.iter()) {
+            if verts.is_empty() || verts.len() != gb.vertex_count || !gb.vbo.is_valid() {
+                continue;
+            }
+            self.gpu.update_buffer(gb.vbo, vertex_slice_bytes(verts));
+        }
     }
 
     /// Update dynamic vertex buffers for an animated actor via the RHI's ring/orphaned upload path,
@@ -3423,7 +3573,7 @@ impl Renderer {
             let lod_textures = &self.lod_textures;
             let hud = &self.hud;
 
-            let visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = actors
+            let mut visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = actors
                 .iter()
                 .enumerate()
                 .filter_map(|(i, a)| {
@@ -3442,6 +3592,11 @@ impl Renderer {
                     }
                 })
                 .collect();
+            if let (Some(pa), Some(ppose)) = (self.player_actor.as_ref(), self.player_actor_pose.as_ref()) {
+                if ppose.visible {
+                    visible_actors.push((pa, actor_pose_model_matrix(pa, ppose, time_sec), ppose.world_aabb));
+                }
+            }
 
             let visible_items: Vec<&GpuWorldItem> = world_items
                 .iter()
@@ -3716,7 +3871,7 @@ impl Renderer {
             }
 
             // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane)
-            if !modal_open {
+            if !modal_open && !params.viewmodel.hidden {
                 if let Some(vm) = viewmodel {
                     record_viewmodel(
                         &mut pass,
@@ -4107,10 +4262,16 @@ fn record_viewmodel(
     let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
     let recoil = anim.recoil.clamp(0.0, 1.0);
     let reload = anim.reload_dip.clamp(0.0, 1.0);
+    let equip = anim.equip_dip.clamp(0.0, 1.0);
+    let swing = anim.melee_swing.clamp(0.0, 1.0);
+    let swing_arc = (swing * std::f32::consts::PI).sin();
+    let rx_off = anim.rig_offset[0].clamp(-6.0, 6.0);
+    let ry_off = anim.rig_offset[1].clamp(-6.0, 6.0);
+    let rz_off = anim.rig_offset[2].clamp(-6.0, 6.0);
 
-    let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x;
-    let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8;
-    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 + recoil * 0.6;
+    let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x - swing_arc * 6.5 + rx_off;
+    let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8 - equip * 4.5 + swing_arc * 2.4 + ry_off;
+    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 - equip * 12.5 + recoil * 0.6 - swing_arc * 2.2 + rz_off;
 
     let anchor = camera
         .pos
@@ -4124,10 +4285,10 @@ fn record_viewmodel(
         right.y, fwd.y, up.y, //
         right.z, fwd.z, up.z,
     ]);
-    // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload tilt
-    let yaw_in = (7.5_f32 * (1.0 - aim)).to_radians();
-    let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0).to_radians();
-    let roll_tilt = (reload * 18.0).to_radians();
+    // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload/equip/swing tilt
+    let yaw_in = (7.5_f32 * (1.0 - aim) + swing_arc * 42.0).to_radians();
+    let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0 - equip * 36.0 - swing_arc * 24.0).to_radians();
+    let roll_tilt = (reload * 18.0 + equip * 22.0 + swing_arc * 32.0).to_radians();
     let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
         .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
         .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, roll_tilt));
@@ -4167,6 +4328,16 @@ impl Drop for Renderer {
         self.destroy_scale_target();
         if let Some(vm) = self.viewmodel.take() {
             for b in &vm.batches {
+                delete_gpu_batch(&mut self.gpu, b);
+            }
+        }
+        if let Some(hands) = self.viewmodel_hands.take() {
+            for b in &hands {
+                delete_gpu_batch(&mut self.gpu, b);
+            }
+        }
+        if let Some(pa) = self.player_actor.take() {
+            for b in &pa.batches {
                 delete_gpu_batch(&mut self.gpu, b);
             }
         }

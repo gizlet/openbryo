@@ -4809,6 +4809,8 @@ pub enum ActorAiState {
     Idle,
     Walk,
     Sit,
+    Sleep,
+    Work,
     Follow,
     Chase,
     Attack,
@@ -4888,6 +4890,8 @@ pub struct ActorRuntime {
     pub anim_group_timer: f32,
     /// Dynamic actor sneaking state (`SetForceSneak`).
     pub sneaking: bool,
+    /// Two-layer skeletal animation mixer & ragdoll settling state (transient; not in `SaveData`).
+    pub anim: crate::actors::ActorAnimState,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -5127,7 +5131,7 @@ impl ActorRuntime {
             .iter()
             .enumerate()
             .map(|(idx, a)| {
-                let is_dead = rpg.dead_actors.contains(&a.form_id);
+                let is_dead = rpg.dead_actors.contains(&a.form_id) || a.initially_dead;
                 let fwd = a.transform.rotation.mul_vec3(Vec3::Y);
                 let yaw_rad = fwd.x.atan2(fwd.y);
                 let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
@@ -5229,7 +5233,7 @@ impl ActorRuntime {
                         0.0
                     },
                     death_target_roll: 0.0,
-                    death_anim_time: if is_dead { 1.5 } else { 0.0 },
+                    death_anim_time: if is_dead { 2.0 } else { 0.0 },
                     flinch_timer: 0.0,
                     attack_cooldown: 0.35 + ((idx % 5) as f32) * 0.22,
                     strafe_dir: if idx % 2 == 0 { 1.0 } else { -1.0 },
@@ -5258,6 +5262,7 @@ impl ActorRuntime {
                     active_anim_group: rpg.actor_anim_groups.get(&a.form_id).copied(),
                     anim_group_timer: 0.0,
                     sneaking: force_snk,
+                    anim: crate::actors::ActorAnimState::with_initial_phase(a.phase),
                 };
                 if (scale_ov - 1.0).abs() > 1e-3 || saved_angles.is_some() {
                     rt.update_aabb(a);
@@ -5275,6 +5280,8 @@ impl ActorRuntime {
                 | ActorAiState::Chase
                 | ActorAiState::Attack
                 | ActorAiState::Sit
+                | ActorAiState::Sleep
+                | ActorAiState::Work
         );
         let (speak_nod, speak_turn, speak_roll) =
             if (self.speaking_level > 0.005 || self.lip_pose.active)
@@ -6599,7 +6606,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         weapons.insert(
@@ -6629,7 +6636,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         let mut alchs = HashMap::new();
@@ -6817,7 +6824,7 @@ mod tests {
                 dt: 0.0,
                 hostile_by_default: hostile,
                 faction,
-                has_ranged_weapon: true,
+                has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
                 raid_role: ActorRaidRole::Normal,
                 loot_items: Vec::new(),
                 transform: Transform {
@@ -7049,7 +7056,7 @@ mod tests {
             dt: 0.0,
             hostile_by_default: false,
             faction: FactionGroup::Neutral,
-            has_ranged_weapon: false,
+            has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -7195,7 +7202,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         npcs.insert(
@@ -7223,7 +7230,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         let mut creatures = HashMap::new();
@@ -7248,7 +7255,7 @@ mod tests {
                 packages: Vec::new(),
                 script_id: None,
                 combat_style_id: None,
-                body_part_data_id: None,
+                body_part_data_id: None, kffz: Vec::new(), cscr: None, starts_dead: false,
             },
         );
         let mut containers = HashMap::new();

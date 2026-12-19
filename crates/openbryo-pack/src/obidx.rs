@@ -14,7 +14,7 @@ use openbryo_formats::esm::{
     ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic,
     DoorOwner, DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction,
     FactionRecord, FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord,
-    IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
+    IdleMarkerRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
     IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
     LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord,
     MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MuscRecord,
@@ -22,7 +22,7 @@ use openbryo_formats::esm::{
     PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
     PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord, QuestStage,
     RaceGenderParts, RaceRecord, RcctRecord, RcpeRecord, RegionArea, RegionSoundEntry,
-    RegionWeatherEntry, RegnRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord,
+    RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord, ScriptVar, SoundRecord,
     SpellEffectEntry, SpellRecord, TerminalMenuItem, TerminalRecord, TextureSet, WatrRecord,
     WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord, CELL_REF_COUNT_UNKNOWN,
 };
@@ -124,6 +124,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.combat_style_id);
         // Pack v21+: `NPC_::CNAM`
         w.write_opt_u32(r.class_id);
+        // Pack v23+: `NPC_` `StartsDead` record flag
+        w.write_u8(u8::from(r.starts_dead));
     }
 
     // 5. Creatures
@@ -157,6 +159,13 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.script_id);
         w.write_opt_u32(r.combat_style_id);
         w.write_opt_u32(r.body_part_data_id);
+        // Pack v23+: `CREA::KFFZ`, `CSCR`, `StartsDead`
+        w.write_u32(r.kffz.len() as u32);
+        for f in &r.kffz {
+            w.write_str(f);
+        }
+        w.write_opt_u32(r.cscr);
+        w.write_u8(u8::from(r.starts_dead));
     }
 
     // 6. Races
@@ -229,6 +238,18 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         }
         // Pack v21+: `WEAP::INAM`
         w.write_opt_u32(r.impact_data_set_id);
+        // Pack v23+: `WEAP::WNAM`, `DNAM` reload/attack/fire_rate, `EAMT`
+        w.write_opt_u32(r.first_person_model_id);
+        w.write_u8(r.reload_anim);
+        w.write_u8(r.attack_anim);
+        w.write_f32(r.fire_rate);
+        match r.embedded_ammo {
+            Some(v) => {
+                w.write_u8(1);
+                w.write_u16(v);
+            }
+            None => w.write_u8(0),
+        }
     }
 
     // 9. Alchs
@@ -1435,6 +1456,49 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         }
     }
 
+    // 76. `RGDL` Ragdolls (Pack v23+)
+    let keys = sorted_keys(&esm.ragdolls);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let rg = &esm.ragdolls[&k];
+        w.write_u32(rg.form_id);
+        w.write_str(&rg.edid);
+        w.write_u32(rg.version);
+        w.write_u32(rg.num_bones);
+        w.write_u32(rg.unused_data);
+        w.write_u8(rg.feedback_type);
+        w.write_u8(rg.foot_ik);
+        w.write_u8(rg.look_ik);
+        w.write_u8(rg.grab_ik);
+        w.write_u8(rg.match_pose);
+        w.write_u8(rg.unused_byte);
+        w.write_opt_u32(rg.actor_base_id);
+        w.write_opt_u32(rg.body_part_data_id);
+        w.write_u32(rg.feedback_data.len() as u32);
+        for &v in &rg.feedback_data {
+            w.write_f32(v);
+        }
+        w.write_u32(rg.pose_matching_data.len() as u32);
+        for &v in &rg.pose_matching_data {
+            w.write_f32(v);
+        }
+        w.write_u32(rg.dynamic_bone_bytes.len() as u32);
+        w.write_bytes(&rg.dynamic_bone_bytes);
+        w.write_opt_str(rg.death_pose_path.as_deref());
+    }
+
+    // 77. `IDLM` Idle Markers (Pack v23+)
+    let keys = sorted_keys(&esm.idle_markers);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let im = &esm.idle_markers[&k];
+        w.write_u32(im.form_id);
+        w.write_str(&im.edid);
+        w.write_u8(im.flags);
+        w.write_f32(im.idle_timer);
+        write_u32_vec(&mut w, &im.idle_ids);
+    }
+
     w.into_bytes()
 }
 
@@ -1582,6 +1646,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let script_id = r.read_opt_u32()?;
         let combat_style_id = r.read_opt_u32()?;
         let class_id = if version >= 21 { r.read_opt_u32()? } else { None };
+        let starts_dead = if version >= 23 { r.read_u8()? != 0 } else { false };
         npcs.insert(
             form_id,
             NpcRecord {
@@ -1609,6 +1674,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 script_id,
                 combat_style_id,
                 class_id,
+                starts_dead,
             },
         );
     }
@@ -1646,6 +1712,18 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let script_id = r.read_opt_u32()?;
         let combat_style_id = r.read_opt_u32()?;
         let body_part_data_id = r.read_opt_u32()?;
+        let (kffz, cscr, starts_dead) = if version >= 23 {
+            let kn = r.read_u32()? as usize;
+            let mut kv = Vec::with_capacity(kn.min(256));
+            for _ in 0..kn {
+                kv.push(r.read_str()?);
+            }
+            let cs = r.read_opt_u32()?;
+            let sd = r.read_u8()? != 0;
+            (kv, cs, sd)
+        } else {
+            (Vec::new(), None, false)
+        };
         creatures.insert(
             form_id,
             CreaRecord {
@@ -1668,6 +1746,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 script_id,
                 combat_style_id,
                 body_part_data_id,
+                kffz,
+                cscr,
+                starts_dead,
             },
         );
     }
@@ -1778,6 +1859,21 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             }
         }
         let impact_data_set_id = if version >= 21 { r.read_opt_u32()? } else { None };
+        let (first_person_model_id, reload_anim, attack_anim, fire_rate, embedded_ammo) =
+            if version >= 23 {
+                let fp = r.read_opt_u32()?;
+                let ra = r.read_u8()?;
+                let aa = r.read_u8()?;
+                let fr = r.read_f32()?;
+                let ea = if r.read_u8()? != 0 {
+                    Some(r.read_u16()?)
+                } else {
+                    None
+                };
+                (fp, ra, aa, fr, ea)
+            } else {
+                (None, 0, 255, 0.0, None)
+            };
         weapons.insert(
             form_id,
             WeaponRecord {
@@ -1807,6 +1903,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 mod_ids,
                 mod_effects,
                 impact_data_set_id,
+                first_person_model_id,
+                reload_anim,
+                attack_anim,
+                fire_rate,
+                embedded_ammo,
             },
         );
     }
@@ -3738,6 +3839,82 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut ragdolls = HashMap::new();
+    let mut idle_markers = HashMap::new();
+    if version >= 23 {
+        let n = r.read_u32()? as usize;
+        ragdolls.reserve(n.min(256));
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let ver = r.read_u32()?;
+            let num_bones = r.read_u32()?;
+            let unused_data = r.read_u32()?;
+            let feedback_type = r.read_u8()?;
+            let foot_ik = r.read_u8()?;
+            let look_ik = r.read_u8()?;
+            let grab_ik = r.read_u8()?;
+            let match_pose = r.read_u8()?;
+            let unused_byte = r.read_u8()?;
+            let actor_base_id = r.read_opt_u32()?;
+            let body_part_data_id = r.read_opt_u32()?;
+            let fn_len = r.read_u32()? as usize;
+            let mut feedback_data = Vec::with_capacity(fn_len.min(64));
+            for _ in 0..fn_len {
+                feedback_data.push(r.read_f32()?);
+            }
+            let pn_len = r.read_u32()? as usize;
+            let mut pose_matching_data = Vec::with_capacity(pn_len.min(64));
+            for _ in 0..pn_len {
+                pose_matching_data.push(r.read_f32()?);
+            }
+            let bn_len = r.read_u32()? as usize;
+            let dynamic_bone_bytes = r.read_slice(bn_len)?.to_vec();
+            let death_pose_path = r.read_opt_str()?;
+            ragdolls.insert(
+                form_id,
+                RgdlRecord {
+                    form_id,
+                    edid,
+                    version: ver,
+                    num_bones,
+                    unused_data,
+                    feedback_type,
+                    foot_ik,
+                    look_ik,
+                    grab_ik,
+                    match_pose,
+                    unused_byte,
+                    actor_base_id,
+                    body_part_data_id,
+                    feedback_data,
+                    pose_matching_data,
+                    dynamic_bone_bytes,
+                    death_pose_path,
+                },
+            );
+        }
+        let n = r.read_u32()? as usize;
+        idle_markers.reserve(n.min(4096));
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let flags = r.read_u8()?;
+            let idle_timer = r.read_f32()?;
+            let idle_ids = read_u32_vec(&mut r)?;
+            idle_markers.insert(
+                form_id,
+                IdleMarkerRecord {
+                    form_id,
+                    edid,
+                    flags,
+                    idle_timer,
+                    idle_ids,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -3819,7 +3996,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_actor_value_infos(actor_value_infos)
     .with_menu_icons(menu_icons)
     .with_impacts(impacts)
-    .with_impact_data_sets(impact_data_sets))
+    .with_impact_data_sets(impact_data_sets)
+    .with_ragdolls(ragdolls)
+    .with_idle_markers(idle_markers))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -4395,7 +4574,7 @@ mod tests {
                 crit_damage: 16,
                 crit_mult: 1.0,
                 mod_ids: [Some(0x6001), None, None],
-                mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)], impact_data_set_id: None,
+                mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         let mut door_owners = HashMap::new();
@@ -4474,7 +4653,7 @@ mod tests {
                 packages: vec![0x0016_8fac],
                 script_id: Some(0x4001),
                 combat_style_id: Some(0x0000_003d),
-                class_id: None,
+                class_id: None, starts_dead: false,
             },
         );
         let mut globals = HashMap::new();
@@ -5115,7 +5294,7 @@ mod tests {
                 crit_damage: 18,
                 crit_mult: 1.0,
                 mod_ids: [Some(0x7101), Some(0x7102), Some(0x7103)],
-                mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)], impact_data_set_id: None,
+                mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         let mut ammos = HashMap::new();
@@ -5504,7 +5683,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         esm.creatures.insert(
@@ -5528,7 +5707,7 @@ mod tests {
                 packages: Vec::new(),
                 script_id: None,
                 combat_style_id: None,
-                body_part_data_id: None,
+                body_part_data_id: None, kffz: Vec::new(), cscr: None, starts_dead: false,
             },
         );
         esm.containers.insert(

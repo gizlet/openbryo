@@ -1756,7 +1756,7 @@ mod tests {
             dt: 4.0,
             hostile_by_default: hostile,
             faction: FactionGroup::Neutral,
-            has_ranged_weapon: true,
+            has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -1888,7 +1888,7 @@ mod tests {
                     (WEAP_MOD_INCREASE_CLIP, 3.0),
                     (WEAP_MOD_INCREASE_ZOOM, 15.0),
                     (WEAP_MOD_SILENCE, 0.0),
-                ], impact_data_set_id: None,
+                ], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
 
@@ -2080,7 +2080,7 @@ mod tests {
                 crit_damage: 20,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
 
@@ -2224,7 +2224,7 @@ mod tests {
                 factions: vec![(0x9001, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         esm.npcs.insert(
@@ -2252,7 +2252,7 @@ mod tests {
                 factions: vec![(0x9001, 0), (0x9004, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         esm.npcs.insert(
@@ -2280,7 +2280,7 @@ mod tests {
                 factions: vec![(0x9010, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
 

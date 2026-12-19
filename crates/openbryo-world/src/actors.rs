@@ -10,8 +10,8 @@ use openbryo_formats::esm::{
 use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{
-    parse_nif_skeleton, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions, NifMesh,
-    NifSkeleton, NifSkinBinding,
+    parse_nif_skeleton, parse_nif_with_skeleton, ClipLayer, HeadGazePose, NifAlphaMode,
+    NifLoadOptions, NifMesh, NifRagdollRig, NifSkeleton, NifSkinBinding,
 };
 use openbryo_formats::normalize_vfs_path;
 
@@ -32,6 +32,8 @@ const BMDT_HEADBAND_MASK: u32 = BMDT_HEAD | BMDT_HAIR | BMDT_HAT | (1 << 9) | (1
 pub struct SkinBatchRig {
     /// `(lowercase_bone_name, inv_bind)` matrix palette entries.
     pub bones: Vec<(String, Transform)>,
+    /// Pre-indexed node indices into `ActorSkinRig::skeleton.nodes` (aligned 1:1 with `bones`).
+    pub bone_node_indices: Vec<Option<usize>>,
     pub src_positions: Vec<[f32; 3]>,
     pub src_normals: Vec<[f32; 3]>,
     pub bone_indices: Vec<[u16; 4]>,
@@ -45,6 +47,42 @@ pub struct ActorSkinRig {
     pub skeleton_path: String,
     pub skeleton: NifSkeleton,
     pub batch_rigs: Vec<SkinBatchRig>,
+    /// Precomputed upper-body bone mask over `skeleton.nodes` (spine descendants, excluding legs/pelvis).
+    pub upper_body_mask: Vec<bool>,
+}
+
+impl ActorSkinRig {
+    pub fn new(
+        skeleton_path: String,
+        skeleton: NifSkeleton,
+        mut batch_rigs: Vec<SkinBatchRig>,
+    ) -> Self {
+        let upper_body_mask = skeleton.compute_upper_body_mask();
+        for br in &mut batch_rigs {
+            br.bone_node_indices = br
+                .bones
+                .iter()
+                .map(|(name, _)| skeleton.find_node_index(name))
+                .collect();
+        }
+        Self {
+            skeleton_path,
+            skeleton,
+            batch_rigs,
+            upper_body_mask,
+        }
+    }
+
+    pub fn reindex(&mut self) {
+        self.upper_body_mask = self.skeleton.compute_upper_body_mask();
+        for br in &mut self.batch_rigs {
+            br.bone_node_indices = br
+                .bones
+                .iter()
+                .map(|(name, _)| self.skeleton.find_node_index(name))
+                .collect();
+        }
+    }
 }
 
 /// Faction combat allegiance used by allied townsfolk, Powder Gangers, and Mojave wildlife.
@@ -133,6 +171,8 @@ pub struct ActorInstance {
     pub hostile_by_default: bool,
     pub faction: FactionGroup,
     pub has_ranged_weapon: bool,
+    pub equipped_weapon_id: Option<u32>,
+    pub initially_dead: bool,
     pub raid_role: ActorRaidRole,
     pub loot_items: Vec<(u32, u32)>,
     pub transform: Transform,
@@ -188,15 +228,396 @@ impl ActorInstance {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ActorAnimKind {
+    #[default]
     Idle,
     Walk,
+    Run,
+    Back,
+    StrafeLeft,
+    StrafeRight,
+    SneakIdle,
+    SneakWalk,
+    Jump,
+    SwimIdle,
+    SwimForward,
     Sit,
+    Sleep,
+    Work,
+    Equip,
+    Unequip,
+    Reload,
+    Aim,
     Attack,
     RangedAttack,
     HitFlinch,
     Death,
+    GetUp,
+}
+
+impl ActorAnimKind {
+    pub const fn is_oneshot(self) -> bool {
+        matches!(
+            self,
+            Self::Equip
+                | Self::Unequip
+                | Self::Reload
+                | Self::Attack
+                | Self::RangedAttack
+                | Self::HitFlinch
+                | Self::Death
+                | Self::GetUp
+        )
+    }
+
+    pub const fn is_upper_body(self) -> bool {
+        matches!(
+            self,
+            Self::Equip
+                | Self::Unequip
+                | Self::Reload
+                | Self::Aim
+                | Self::Attack
+                | Self::RangedAttack
+                | Self::HitFlinch
+        )
+    }
+}
+
+/// Map a numeric Gamebryo `PlayGroup` ID (`0..=170`) to an `ActorAnimKind`.
+pub fn map_play_group_id_to_kind(group_id: u16) -> Option<ActorAnimKind> {
+    match group_id {
+        0 => Some(ActorAnimKind::Idle),
+        1 | 2 => Some(ActorAnimKind::Idle),
+        3 => Some(ActorAnimKind::Walk),
+        4 => Some(ActorAnimKind::Back),
+        5 => Some(ActorAnimKind::StrafeLeft),
+        6 => Some(ActorAnimKind::StrafeRight),
+        7..=10 => Some(ActorAnimKind::Run),
+        11..=14 => Some(ActorAnimKind::Walk), // dodge
+        15 | 16 => Some(ActorAnimKind::Idle), // turn left/right
+        17 => Some(ActorAnimKind::Equip),
+        18 => Some(ActorAnimKind::Unequip),
+        19 => Some(ActorAnimKind::Aim),
+        20..=25 => Some(ActorAnimKind::Attack), // attack left/right/power
+        26..=31 => Some(ActorAnimKind::Attack),
+        32..=91 => Some(ActorAnimKind::RangedAttack), // AttackRight/3..8/Loop/Spin
+        92..=121 => Some(ActorAnimKind::Reload),      // ReloadA..Z / PlaceMine / Throw
+        122..=126 => Some(ActorAnimKind::HitFlinch),  // BlockHit / Recoil / Jam
+        _ => None,
+    }
+}
+
+/// Map a standard Gamebryo `PlayGroup` name (case-insensitive) to an `ActorAnimKind`.
+pub fn map_play_group_name_to_kind(name: &str) -> Option<ActorAnimKind> {
+    let low = name.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "idle" | "dynamicidle" | "specialidle" | "turnleft" | "turnright" => {
+            Some(ActorAnimKind::Idle)
+        }
+        "forward" => Some(ActorAnimKind::Walk),
+        "backward" => Some(ActorAnimKind::Back),
+        "left" => Some(ActorAnimKind::StrafeLeft),
+        "right" => Some(ActorAnimKind::StrafeRight),
+        "fastforward" | "fastbackward" | "fastleft" | "fastright" => Some(ActorAnimKind::Run),
+        "equip" => Some(ActorAnimKind::Equip),
+        "unequip" | "holster" => Some(ActorAnimKind::Unequip),
+        "aim" | "aimis" | "blockidle" => Some(ActorAnimKind::Aim),
+        s if s.starts_with("attack") || s.starts_with("cast") => Some(ActorAnimKind::Attack),
+        s if s.starts_with("reload") => Some(ActorAnimKind::Reload),
+        s if s.starts_with("hit")
+            || s.starts_with("recoil")
+            || s.starts_with("jam")
+            || s.starts_with("block") =>
+        {
+            Some(ActorAnimKind::HitFlinch)
+        }
+        s if s.starts_with("dodge") => Some(ActorAnimKind::Walk),
+        _ => None,
+    }
+}
+
+/// Lightweight desktop-only damped capsule-chain settling state for dead actors with `NifRagdollRig`.
+/// Sleeps automatically once velocity drops below threshold or `elapsed >= 2.0s` (0 CPU when idle).
+#[derive(Clone, Debug, Default)]
+pub struct RagdollRuntimeState {
+    pub elapsed: f32,
+    pub sleeping: bool,
+    pub initialized: bool,
+    /// Per-body positions in actor-local space (matching `NifRagdollRig::bodies`).
+    pub body_pos: Vec<Vec3>,
+    pub body_vel: Vec<Vec3>,
+    /// Captured rest distances for `NifRagdollRig::constraints`.
+    pub rest_lengths: Vec<f32>,
+}
+
+/// Per-actor two-layer animation mixer state (stored on `ActorRuntime`, NOT serialized to saves).
+#[derive(Clone, Debug)]
+pub struct ActorAnimState {
+    pub base_kind: ActorAnimKind,
+    pub base_clip_key: String,
+    pub base_time: f32,
+    pub base_looping: bool,
+    pub prev_base_clip_key: Option<String>,
+    pub prev_base_time: f32,
+    pub prev_base_looping: bool,
+    pub blend_alpha: f32,
+    pub blend_duration: f32,
+    pub upper_clip_key: Option<String>,
+    pub upper_time: f32,
+    pub upper_blend: f32,
+    pub upper_looping: bool,
+    pub oneshot_idle_key: Option<String>,
+    pub oneshot_idle_time: f32,
+    pub oneshot_idle_loop: bool,
+    pub oneshot_idle_loops_left: u8,
+    pub last_text_key_time: f32,
+    pub speed_scale: f32,
+    pub last_pos: Vec3,
+    pub last_pos_valid: bool,
+    pub slope_settled: bool,
+    pub settled_pitch: f32,
+    pub settled_roll: f32,
+    pub ragdoll: Option<RagdollRuntimeState>,
+    /// Reusable flat node-indexed pose buffer (avoids per-frame `HashMap` / `Vec` churn).
+    pub pose_buf: Vec<Transform>,
+}
+
+impl Default for ActorAnimState {
+    fn default() -> Self {
+        Self {
+            base_kind: ActorAnimKind::Idle,
+            base_clip_key: String::new(),
+            base_time: 0.0,
+            base_looping: true,
+            prev_base_clip_key: None,
+            prev_base_time: 0.0,
+            prev_base_looping: true,
+            blend_alpha: 1.0,
+            blend_duration: 0.18,
+            upper_clip_key: None,
+            upper_time: 0.0,
+            upper_blend: 0.0,
+            upper_looping: false,
+            oneshot_idle_key: None,
+            oneshot_idle_time: 0.0,
+            oneshot_idle_loop: false,
+            oneshot_idle_loops_left: 0,
+            last_text_key_time: -1.0,
+            speed_scale: 1.0,
+            last_pos: Vec3::ZERO,
+            last_pos_valid: false,
+            slope_settled: false,
+            settled_pitch: 0.0,
+            settled_roll: 0.0,
+            ragdoll: None,
+            pose_buf: Vec::new(),
+        }
+    }
+}
+
+impl ActorAnimState {
+    pub fn with_initial_phase(phase: f32) -> Self {
+        Self {
+            base_time: (phase.abs() * 0.73).rem_euclid(10.0),
+            ..Self::default()
+        }
+    }
+
+    /// Transition the base layer to a new clip key with a smooth cross-fade (`blend_secs`).
+    pub fn set_base_clip(
+        &mut self,
+        kind: ActorAnimKind,
+        clip_key: &str,
+        looping: bool,
+        blend_secs: f32,
+    ) {
+        if self.base_clip_key == clip_key && self.base_kind == kind && (looping || self.base_time < 0.05) {
+            self.base_looping = looping;
+            return;
+        }
+        if !self.base_clip_key.is_empty() && blend_secs > 1e-3 {
+            self.prev_base_clip_key = Some(self.base_clip_key.clone());
+            self.prev_base_time = self.base_time;
+            self.prev_base_looping = self.base_looping;
+            self.blend_duration = blend_secs.clamp(0.05, 0.5);
+            self.blend_alpha = 0.0;
+        } else {
+            self.prev_base_clip_key = None;
+            self.blend_alpha = 1.0;
+        }
+        self.base_kind = kind;
+        self.base_clip_key.clear();
+        self.base_clip_key.push_str(clip_key);
+        self.base_time = 0.0;
+        self.base_looping = looping;
+        self.last_text_key_time = -1.0;
+    }
+
+    /// Trigger an upper-body overlay clip (e.g. `Attack`, `RangedAttack`, `Reload`, `Equip`, `HitFlinch`)
+    /// starting cleanly from `t = 0.0`.
+    pub fn trigger_upper(&mut self, clip_key: &str, looping: bool) {
+        self.upper_clip_key = Some(clip_key.to_string());
+        self.upper_time = 0.0;
+        self.upper_blend = 1.0;
+        self.upper_looping = looping;
+    }
+
+    /// Clear any active upper-body overlay clip.
+    pub fn clear_upper(&mut self) {
+        self.upper_clip_key = None;
+        self.upper_time = 0.0;
+        self.upper_blend = 0.0;
+        self.upper_looping = false;
+    }
+
+    /// Trigger a full-body `PlayIdle` / `PlayGroup` clip starting at `t = 0.0`.
+    /// When `loops == 0`, loops continuously until cleared; otherwise plays `loops` times.
+    pub fn trigger_idle(&mut self, clip_key: &str, loops: u8) {
+        if !self.base_clip_key.is_empty() {
+            self.prev_base_clip_key = Some(self.base_clip_key.clone());
+            self.prev_base_time = self.base_time;
+            self.prev_base_looping = self.base_looping;
+            self.blend_duration = 0.18;
+            self.blend_alpha = 0.0;
+        }
+        self.oneshot_idle_key = Some(clip_key.to_string());
+        self.oneshot_idle_time = 0.0;
+        self.oneshot_idle_loop = loops == 0;
+        self.oneshot_idle_loops_left = loops;
+    }
+
+    pub fn clear_idle(&mut self) {
+        self.oneshot_idle_key = None;
+        self.oneshot_idle_time = 0.0;
+        self.oneshot_idle_loop = false;
+        self.oneshot_idle_loops_left = 0;
+    }
+
+    /// Advance clocks, cross-fade alpha, and one-shot completions. Returns any `NiTextKeyExtraData`
+    /// event labels crossed during this tick without double-triggering on loop wraparound.
+    pub fn advance(&mut self, dt: f32, lib: &AnimLibrary) -> Vec<String> {
+        let mut events = Vec::new();
+        if dt <= 0.0 {
+            return events;
+        }
+        let scale = self.speed_scale.clamp(0.25, 2.5);
+        let scaled_dt = dt * scale;
+
+        if self.blend_alpha < 1.0 {
+            let dur = self.blend_duration.max(0.05);
+            self.blend_alpha = (self.blend_alpha + dt / dur).min(1.0);
+            if self.blend_alpha >= 1.0 {
+                self.prev_base_clip_key = None;
+            } else {
+                self.prev_base_time += scaled_dt;
+            }
+        }
+
+        // Advance active one-shot idle if set; otherwise advance base clip.
+        if let Some(ref ikey) = self.oneshot_idle_key.clone() {
+            let dur = lib
+                .peek_by_key(ikey)
+                .map(|c| c.duration.max(0.05))
+                .unwrap_or(1.0);
+            self.oneshot_idle_time += dt;
+            if self.oneshot_idle_time >= dur {
+                if self.oneshot_idle_loop {
+                    self.oneshot_idle_time = self.oneshot_idle_time.rem_euclid(dur);
+                } else if self.oneshot_idle_loops_left > 1 {
+                    self.oneshot_idle_loops_left -= 1;
+                    self.oneshot_idle_time -= dur;
+                } else {
+                    self.clear_idle();
+                }
+            }
+        } else if !self.base_clip_key.is_empty() {
+            let prev_t = self.base_time;
+            let step = if matches!(
+                self.base_kind,
+                ActorAnimKind::Walk
+                    | ActorAnimKind::Run
+                    | ActorAnimKind::Back
+                    | ActorAnimKind::StrafeLeft
+                    | ActorAnimKind::StrafeRight
+                    | ActorAnimKind::SneakWalk
+                    | ActorAnimKind::SwimForward
+            ) {
+                scaled_dt
+            } else {
+                dt
+            };
+            self.base_time += step;
+            if let Some(clip) = lib.peek_by_key(&self.base_clip_key) {
+                let dur = clip.duration;
+                if dur > 1e-4 {
+                    if self.base_looping {
+                        let new_t = self.base_time.rem_euclid(dur);
+                        let p_norm = prev_t.rem_euclid(dur);
+                        collect_crossed_text_keys(clip, self.last_text_key_time.max(p_norm), new_t, self.base_time >= dur && prev_t < dur, &mut events);
+                        self.base_time = new_t;
+                        self.last_text_key_time = new_t;
+                    } else {
+                        let new_t = self.base_time.min(dur);
+                        collect_crossed_text_keys(clip, self.last_text_key_time.max(prev_t), new_t, false, &mut events);
+                        self.base_time = new_t;
+                        self.last_text_key_time = new_t;
+                    }
+                }
+            }
+        }
+
+        // Advance upper-body overlay clip (one-shot clears cleanly on completion).
+        if let Some(ref ukey) = self.upper_clip_key.clone() {
+            let prev_u = self.upper_time;
+            self.upper_time += dt;
+            if let Some(clip) = lib.peek_by_key(ukey) {
+                let dur = clip.duration.max(0.05);
+                let new_u = if self.upper_looping {
+                    self.upper_time.rem_euclid(dur)
+                } else {
+                    self.upper_time.min(dur)
+                };
+                collect_crossed_text_keys(clip, prev_u, new_u, self.upper_looping && new_u < prev_u, &mut events);
+                if self.upper_looping {
+                    self.upper_time = new_u;
+                } else if self.upper_time >= dur {
+                    self.clear_upper();
+                } else {
+                    // Quick smooth fade-out over the final 0.08s of one-shot upper-body clips.
+                    let rem = dur - self.upper_time;
+                    self.upper_blend = if rem < 0.08 { (rem / 0.08).clamp(0.0, 1.0) } else { 1.0 };
+                }
+            } else if self.upper_time > 0.6 && !self.upper_looping {
+                self.clear_upper();
+            }
+        }
+
+        events
+    }
+}
+
+fn collect_crossed_text_keys(
+    clip: &KfClip,
+    prev_t: f32,
+    new_t: f32,
+    wrapped: bool,
+    out: &mut Vec<String>,
+) {
+    if clip.text_keys.is_empty() {
+        return;
+    }
+    for (kt, label) in &clip.text_keys {
+        let hit = if wrapped || new_t < prev_t {
+            *kt > prev_t || *kt <= new_t
+        } else {
+            *kt > prev_t && *kt <= new_t
+        };
+        if hit && !label.eq_ignore_ascii_case("start") && !label.eq_ignore_ascii_case("end") {
+            out.push(label.clone());
+        }
+    }
 }
 
 /// Resolve ordered candidate `.kf` VFS paths for an actor's skeleton & motion state.
@@ -206,84 +627,386 @@ pub fn resolve_actor_kf_candidates(
     is_female: bool,
     kind: ActorAnimKind,
 ) -> Vec<String> {
+    resolve_actor_kf_candidates_ex(skeleton_path, is_creature, is_female, kind, None, &[], &[])
+}
+
+/// Fallback order when an exact `ActorAnimKind` has no matching `.kf` clip.
+fn fallback_anim_kinds(kind: ActorAnimKind) -> &'static [ActorAnimKind] {
+    match kind {
+        ActorAnimKind::Idle => &[ActorAnimKind::Idle],
+        ActorAnimKind::Walk => &[ActorAnimKind::Walk, ActorAnimKind::Idle],
+        ActorAnimKind::Run => &[ActorAnimKind::Run, ActorAnimKind::Walk, ActorAnimKind::Idle],
+        ActorAnimKind::Back => &[ActorAnimKind::Back, ActorAnimKind::Walk, ActorAnimKind::Idle],
+        ActorAnimKind::StrafeLeft => &[
+            ActorAnimKind::StrafeLeft,
+            ActorAnimKind::Walk,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::StrafeRight => &[
+            ActorAnimKind::StrafeRight,
+            ActorAnimKind::Walk,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::SneakIdle => &[ActorAnimKind::SneakIdle, ActorAnimKind::Idle],
+        ActorAnimKind::SneakWalk => &[
+            ActorAnimKind::SneakWalk,
+            ActorAnimKind::Walk,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::Jump => &[ActorAnimKind::Jump, ActorAnimKind::Idle],
+        ActorAnimKind::SwimIdle => &[
+            ActorAnimKind::SwimIdle,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::SwimForward => &[
+            ActorAnimKind::SwimForward,
+            ActorAnimKind::SwimIdle,
+            ActorAnimKind::Walk,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::Sit => &[ActorAnimKind::Sit, ActorAnimKind::Idle],
+        ActorAnimKind::Sleep => &[
+            ActorAnimKind::Sleep,
+            ActorAnimKind::Sit,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::Work => &[ActorAnimKind::Work, ActorAnimKind::Idle],
+        ActorAnimKind::Equip => &[ActorAnimKind::Equip, ActorAnimKind::Idle],
+        ActorAnimKind::Unequip => &[ActorAnimKind::Unequip, ActorAnimKind::Idle],
+        ActorAnimKind::Reload => &[ActorAnimKind::Reload, ActorAnimKind::Idle],
+        ActorAnimKind::Aim => &[ActorAnimKind::Aim, ActorAnimKind::Idle],
+        ActorAnimKind::Attack => &[ActorAnimKind::Attack, ActorAnimKind::Idle],
+        ActorAnimKind::RangedAttack => &[
+            ActorAnimKind::RangedAttack,
+            ActorAnimKind::Attack,
+            ActorAnimKind::Idle,
+        ],
+        ActorAnimKind::HitFlinch => &[ActorAnimKind::HitFlinch],
+        ActorAnimKind::Death => &[ActorAnimKind::Death],
+        ActorAnimKind::GetUp => &[ActorAnimKind::GetUp, ActorAnimKind::Idle],
+    }
+}
+
+/// Resolve ordered candidate `.kf` VFS paths incorporating weapon prefix, `CREA.KFFZ`,
+/// inherited `CSCR` skeleton directories, and graceful fallback chains.
+pub fn resolve_actor_kf_candidates_ex(
+    skeleton_path: &str,
+    is_creature: bool,
+    is_female: bool,
+    kind: ActorAnimKind,
+    weapon_prefix: Option<&str>,
+    kffz: &[String],
+    extra_dirs: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    };
     let norm = normalize_vfs_path(skeleton_path);
-    let base_dir = parent_vfs_dir(&norm);
-    if !is_creature {
-        match kind {
-            ActorAnimKind::Idle => vec![
-                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
-                "meshes\\characters\\_male\\mtidle.kf".to_string(),
-            ],
-            ActorAnimKind::Walk => {
-                if is_female {
-                    vec![
-                        "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf".to_string(),
-                        "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf".to_string(),
-                    ]
-                } else {
-                    vec![
-                        "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf".to_string(),
-                        "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf".to_string(),
-                    ]
+    let base_dir = parent_vfs_dir(&norm).to_string();
+    let wp = match weapon_prefix {
+        Some("1ha") => "1hp",
+        Some("1gm") => "1gt",
+        Some(p) if !p.is_empty() => p,
+        _ => "h2h",
+    };
+
+    for &k in fallback_anim_kinds(kind) {
+        if !is_creature {
+            let (g1, g2) = if is_female { ("female", "male") } else { ("male", "female") };
+            match k {
+                ActorAnimKind::Idle => {
+                    push_unique("meshes\\characters\\_male\\locomotion\\mtidle.kf".into());
+                    push_unique("meshes\\characters\\_male\\mtidle.kf".into());
+                }
+                ActorAnimKind::Walk => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\mtforward.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g2}\\mtforward.kf"));
+                }
+                ActorAnimKind::Run => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\mtfastforward.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g2}\\mtfastforward.kf"));
+                    push_unique("meshes\\characters\\_male\\locomotion\\mtfastforward.kf".into());
+                }
+                ActorAnimKind::Back => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\mtbackward.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g2}\\mtbackward.kf"));
+                }
+                ActorAnimKind::StrafeLeft => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\mtleft.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g2}\\mtleft.kf"));
+                }
+                ActorAnimKind::StrafeRight => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\mtright.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g2}\\mtright.kf"));
+                }
+                ActorAnimKind::SneakIdle => {
+                    push_unique("meshes\\characters\\_male\\locomotion\\sneakmtidle.kf".into());
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\sneakmtidle.kf"));
+                }
+                ActorAnimKind::SneakWalk => {
+                    push_unique(format!("meshes\\characters\\_male\\locomotion\\{g1}\\sneakmtforward.kf"));
+                    push_unique("meshes\\characters\\_male\\locomotion\\sneakmtforward.kf".into());
+                }
+                ActorAnimKind::Jump => {
+                    push_unique("meshes\\characters\\_male\\locomotion\\mtjumpstart.kf".into());
+                    push_unique("meshes\\characters\\_male\\locomotion\\mtjumploop.kf".into());
+                }
+                ActorAnimKind::SwimIdle => {
+                    push_unique("meshes\\characters\\_male\\locomotion\\swimmtidle.kf".into());
+                }
+                ActorAnimKind::SwimForward => {
+                    push_unique("meshes\\characters\\_male\\locomotion\\swimmtforward.kf".into());
+                }
+                ActorAnimKind::Sit => {
+                    push_unique("meshes\\characters\\_male\\idleanims\\sitchairrelaxa.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\sitchairleanbacka.kf".into());
+                }
+                ActorAnimKind::Sleep => {
+                    push_unique("meshes\\characters\\_male\\idleanims\\dynamicidle_sleep.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\dynamicidle_nvsleeponbedonback.kf".into());
+                }
+                ActorAnimKind::Work => {
+                    push_unique("meshes\\characters\\_male\\idleanims\\useopenterminalstanding.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\scientistinspectterminala.kf".into());
+                }
+                ActorAnimKind::Equip => {
+                    push_unique(format!("meshes\\characters\\_male\\{wp}equip.kf"));
+                    push_unique("meshes\\characters\\_male\\1hpequip.kf".into());
+                    push_unique("meshes\\characters\\_male\\h2hequip.kf".into());
+                }
+                ActorAnimKind::Unequip => {
+                    push_unique(format!("meshes\\characters\\_male\\{wp}unequip.kf"));
+                    push_unique(format!("meshes\\characters\\_male\\{wp}holster.kf"));
+                    push_unique("meshes\\characters\\_male\\1hpholster.kf".into());
+                }
+                ActorAnimKind::Reload => {
+                    push_unique(format!("meshes\\characters\\_male\\{wp}reloada.kf"));
+                    push_unique("meshes\\characters\\_male\\1hpreloada.kf".into());
+                    push_unique("meshes\\characters\\_male\\2hrreloada.kf".into());
+                }
+                ActorAnimKind::Aim => {
+                    push_unique(format!("meshes\\characters\\_male\\{wp}aim.kf"));
+                    push_unique("meshes\\characters\\_male\\1hpaim.kf".into());
+                    push_unique("meshes\\characters\\_male\\2hraim.kf".into());
+                }
+                ActorAnimKind::Attack => {
+                    if wp != "h2h" {
+                        push_unique(format!("meshes\\characters\\_male\\{wp}attackright.kf"));
+                        push_unique(format!("meshes\\characters\\_male\\{wp}attackleft.kf"));
+                    }
+                    push_unique("meshes\\characters\\_male\\h2hattackleft_a.kf".into());
+                    push_unique("meshes\\characters\\_male\\1hpattackright.kf".into());
+                }
+                ActorAnimKind::RangedAttack => {
+                    if wp != "h2h" {
+                        push_unique(format!("meshes\\characters\\_male\\{wp}attackright.kf"));
+                        push_unique(format!("meshes\\characters\\_male\\{wp}attackloop.kf"));
+                    }
+                    push_unique("meshes\\characters\\_male\\1hpattackright.kf".into());
+                    push_unique("meshes\\characters\\_male\\2haattackright.kf".into());
+                    push_unique("meshes\\characters\\_male\\2hrattackright.kf".into());
+                    push_unique("meshes\\characters\\_male\\1hpaim.kf".into());
+                }
+                ActorAnimKind::HitFlinch => {
+                    push_unique("meshes\\characters\\_male\\idleanims\\mt_hittorso.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\mt_hithead.kf".into());
+                }
+                ActorAnimKind::Death => {
+                    // Vanilla FNV has no full-body humanoid death-fall `.kf` clips (it drops into
+                    // Havok ragdoll; `deathpose1.kf` is an unused seated FO3 prop pose,
+                    // `deathpose2.kf` is standing height, and `2h*death.kf` are 3-bone stubs).
+                    // Leaving this empty falls directly into articulated `evaluate_death_collapse_into`
+                    // + slope settling + desktop ragdoll relax.
+                }
+                ActorAnimKind::GetUp => {
+                    push_unique("meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf".into());
+                    push_unique("meshes\\characters\\_male\\idleanims\\pushupsgetup.kf".into());
                 }
             }
-            ActorAnimKind::Sit => vec![
-                "meshes\\characters\\_male\\idleanims\\sitchairrelaxa.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\sitchairleanbacka.kf".to_string(),
-                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
-            ],
-            ActorAnimKind::Attack => vec![
-                "meshes\\characters\\_male\\h2hattackleft_a.kf".to_string(),
-                "meshes\\characters\\_male\\1hpattackright.kf".to_string(),
-                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
-            ],
-            ActorAnimKind::RangedAttack => vec![
-                "meshes\\characters\\_male\\1hpattackright.kf".to_string(),
-                "meshes\\characters\\_male\\2haattackright.kf".to_string(),
-                "meshes\\characters\\_male\\2hrattackright.kf".to_string(),
-                "meshes\\characters\\_male\\1hpaim.kf".to_string(),
-                "meshes\\characters\\_male\\locomotion\\mtidle.kf".to_string(),
-            ],
-            ActorAnimKind::HitFlinch => vec![
-                "meshes\\characters\\_male\\idleanims\\mt_hittorso.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\mt_hithead.kf".to_string(),
-            ],
-            ActorAnimKind::Death => vec![
-                "meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf".to_string(),
-                "meshes\\characters\\_male\\2hadeath.kf".to_string(),
-                "meshes\\characters\\_male\\idleanims\\deathpose1.kf".to_string(),
-            ],
+        } else {
+            let mut dirs: Vec<&str> = Vec::new();
+            if !base_dir.is_empty() {
+                dirs.push(base_dir.as_str());
+            }
+            for ed in extra_dirs {
+                if !ed.is_empty() && !dirs.iter().any(|d| d.eq_ignore_ascii_case(ed)) {
+                    dirs.push(ed.as_str());
+                }
+            }
+            // 1. Prefer explicit KFFZ entries that match the requested motion kind.
+            for dir in &dirs {
+                for kf in kffz {
+                    let low = kf.to_ascii_lowercase();
+                    if creature_kf_matches_kind(&low, k) {
+                        if low.contains('\\') || low.contains('/') {
+                            push_unique(format!("{dir}\\{low}").replace('/', "\\"));
+                        } else {
+                            push_unique(format!("{dir}\\{low}"));
+                            push_unique(format!("{dir}\\locomotion\\{low}"));
+                            push_unique(format!("{dir}\\idleanims\\{low}"));
+                        }
+                    }
+                }
+            }
+            // 2. Standard creature & robot directory conventions (including weapon-class prefixes).
+            let weap_prefixes: &[&str] = if weapon_prefix.is_some() {
+                &[wp, "1hp", "2hr", "2ha", "2hh", "2hl", "1hm", "2hm", "h2h"]
+            } else {
+                &["h2h", "1hp", "2hr", "2ha", "2hh", "2hl", "1hm", "2hm"]
+            };
+            for dir in &dirs {
+                match k {
+                    ActorAnimKind::Idle | ActorAnimKind::Sit | ActorAnimKind::Sleep | ActorAnimKind::Work | ActorAnimKind::SneakIdle | ActorAnimKind::Jump => {
+                        push_unique(format!("{dir}\\mtidle.kf"));
+                        push_unique(format!("{dir}\\locomotion\\mtidle.kf"));
+                        push_unique(format!("{dir}\\h2hidle.kf"));
+                        push_unique(format!("{dir}\\1hpidle.kf"));
+                        push_unique(format!("{dir}\\2hridle.kf"));
+                        push_unique(format!("{dir}\\2hlidle.kf"));
+                    }
+                    ActorAnimKind::Walk | ActorAnimKind::SneakWalk => {
+                        push_unique(format!("{dir}\\locomotion\\mtforward.kf"));
+                        push_unique(format!("{dir}\\mtforward.kf"));
+                        push_unique(format!("{dir}\\locomotion\\mtfastforward.kf"));
+                        push_unique(format!("{dir}\\locomotion\\mtfastfoward.kf")); // vanilla Nightstalker typo
+                        push_unique(format!("{dir}\\mtfastforward.kf"));
+                        push_unique(format!("{dir}\\h2hforward.kf"));
+                    }
+                    ActorAnimKind::Run => {
+                        push_unique(format!("{dir}\\locomotion\\mtfastforward.kf"));
+                        push_unique(format!("{dir}\\locomotion\\mtfastfoward.kf"));
+                        push_unique(format!("{dir}\\mtfastforward.kf"));
+                    }
+                    ActorAnimKind::Back => {
+                        push_unique(format!("{dir}\\locomotion\\mtbackward.kf"));
+                        push_unique(format!("{dir}\\mtbackward.kf"));
+                        push_unique(format!("{dir}\\h2hbackward.kf"));
+                    }
+                    ActorAnimKind::StrafeLeft => {
+                        push_unique(format!("{dir}\\locomotion\\mtleft.kf"));
+                        push_unique(format!("{dir}\\mtleft.kf"));
+                        push_unique(format!("{dir}\\h2hleft.kf"));
+                    }
+                    ActorAnimKind::StrafeRight => {
+                        push_unique(format!("{dir}\\locomotion\\mtright.kf"));
+                        push_unique(format!("{dir}\\mtright.kf"));
+                        push_unique(format!("{dir}\\h2hright.kf"));
+                    }
+                    ActorAnimKind::SwimIdle => {
+                        push_unique(format!("{dir}\\locomotion\\swimmtidle.kf"));
+                        push_unique(format!("{dir}\\swimmtidle.kf"));
+                    }
+                    ActorAnimKind::SwimForward => {
+                        push_unique(format!("{dir}\\locomotion\\swimmtforward.kf"));
+                        push_unique(format!("{dir}\\swimmtforward.kf"));
+                    }
+                    ActorAnimKind::Equip => {
+                        for p in weap_prefixes {
+                            push_unique(format!("{dir}\\{p}equip.kf"));
+                        }
+                    }
+                    ActorAnimKind::Unequip => {
+                        for p in weap_prefixes {
+                            push_unique(format!("{dir}\\{p}unequip.kf"));
+                            push_unique(format!("{dir}\\{p}holster.kf"));
+                        }
+                    }
+                    ActorAnimKind::Reload => {
+                        for p in &["1hp", "2hr", "2ha", "2hh", "2hl"] {
+                            push_unique(format!("{dir}\\{p}reloada.kf"));
+                        }
+                    }
+                    ActorAnimKind::Aim => {
+                        for p in weap_prefixes {
+                            push_unique(format!("{dir}\\{p}aim.kf"));
+                        }
+                    }
+                    ActorAnimKind::RangedAttack => {
+                        let r_pfx: &[&str] = if weapon_prefix.is_some() && wp != "h2h" {
+                            &[wp, "1hp", "2hr", "2ha", "2hh", "2hl", "1gt"]
+                        } else {
+                            &["1hp", "2hh", "2hr", "2ha", "2hl", "1gt"]
+                        };
+                        for p in r_pfx {
+                            push_unique(format!("{dir}\\{p}attackright.kf"));
+                            push_unique(format!("{dir}\\{p}attackleft.kf"));
+                            push_unique(format!("{dir}\\{p}attackloop.kf"));
+                            push_unique(format!("{dir}\\{p}attackspin.kf"));
+                            push_unique(format!("{dir}\\{p}attack3.kf"));
+                            push_unique(format!("{dir}\\{p}attackthrow.kf"));
+                        }
+                    }
+                    ActorAnimKind::Attack => {
+                        push_unique(format!("{dir}\\h2hattackleft.kf"));
+                        push_unique(format!("{dir}\\h2hattackright.kf"));
+                        push_unique(format!("{dir}\\h2hattackleft_a.kf"));
+                        push_unique(format!("{dir}\\h2hattackright_a.kf"));
+                        push_unique(format!("{dir}\\h2hattackpower.kf"));
+                        push_unique(format!("{dir}\\h2hattackforwardpower.kf"));
+                        push_unique(format!("{dir}\\h2hattackleft_chop.kf"));
+                        push_unique(format!("{dir}\\h2hattackleft_mid.kf"));
+                        for p in weap_prefixes {
+                            push_unique(format!("{dir}\\{p}attackright.kf"));
+                            push_unique(format!("{dir}\\{p}attackleft.kf"));
+                        }
+                    }
+                    ActorAnimKind::HitFlinch => {
+                        push_unique(format!("{dir}\\idleanims\\hitreaction_torso.kf"));
+                        push_unique(format!("{dir}\\idleanims\\hitreaction_head.kf"));
+                        push_unique(format!("{dir}\\idleanims\\specialidle_hithead.kf"));
+                        push_unique(format!("{dir}\\idleanims\\mtspecialidle_hitleft.kf"));
+                        push_unique(format!("{dir}\\h2hrecoil.kf"));
+                    }
+                    ActorAnimKind::Death => {
+                        push_unique(format!("{dir}\\death.kf"));
+                        push_unique(format!("{dir}\\1hpdeath.kf"));
+                        push_unique(format!("{dir}\\1gtdeath.kf"));
+                        push_unique(format!("{dir}\\2hrdeath.kf"));
+                        push_unique(format!("{dir}\\idleanims\\mt_knockdownfaceup.kf"));
+                        push_unique(format!("{dir}\\idleanims\\specialidle_getupfacedown.kf"));
+                    }
+                    ActorAnimKind::GetUp => {
+                        push_unique(format!("{dir}\\idleanims\\getup.kf"));
+                        push_unique(format!("{dir}\\idleanims\\specialidle_getupfaceup.kf"));
+                        push_unique(format!("{dir}\\idleanims\\specialidle_getupfacedown.kf"));
+                        push_unique(format!("{dir}\\idleanims\\specialidle_knockdowngetup.kf"));
+                    }
+                }
+            }
         }
-    } else if !base_dir.is_empty() {
-        match kind {
-            ActorAnimKind::Idle | ActorAnimKind::Sit => vec![
-                format!("{base_dir}\\mtidle.kf"),
-                format!("{base_dir}\\locomotion\\mtidle.kf"),
-            ],
-            ActorAnimKind::Walk => vec![
-                format!("{base_dir}\\locomotion\\mtforward.kf"),
-                format!("{base_dir}\\locomotion\\mtfastforward.kf"),
-                format!("{base_dir}\\mtforward.kf"),
-                format!("{base_dir}\\mtidle.kf"),
-            ],
-            ActorAnimKind::Attack | ActorAnimKind::RangedAttack => vec![
-                format!("{base_dir}\\h2hattackleft.kf"),
-                format!("{base_dir}\\h2hattackright.kf"),
-                format!("{base_dir}\\h2hattackpower.kf"),
-                format!("{base_dir}\\mtidle.kf"),
-            ],
-            ActorAnimKind::HitFlinch => vec![
-                format!("{base_dir}\\idleanims\\hitreaction_torso.kf"),
-                format!("{base_dir}\\idleanims\\hitreaction_head.kf"),
-            ],
-            ActorAnimKind::Death => vec![
-                format!("{base_dir}\\idleanims\\mt_knockdownfaceup.kf"),
-                format!("{base_dir}\\death.kf"),
-            ],
+    }
+    out
+}
+
+fn creature_kf_matches_kind(low: &str, kind: ActorAnimKind) -> bool {
+    match kind {
+        ActorAnimKind::Idle => low.contains("mtidle") || low.ends_with("idle.kf") && !low.contains("combat") && !low.contains("special"),
+        ActorAnimKind::Walk => low.contains("forward") && !low.contains("fast") && !low.contains("attack") && !low.contains("swim"),
+        ActorAnimKind::Run => low.contains("fastforward") || low.contains("fastfoward"),
+        ActorAnimKind::Back => low.contains("backward") && !low.contains("attack"),
+        ActorAnimKind::StrafeLeft => low.ends_with("left.kf") && !low.contains("attack") && !low.contains("turn"),
+        ActorAnimKind::StrafeRight => low.ends_with("right.kf") && !low.contains("attack") && !low.contains("turn"),
+        ActorAnimKind::SwimIdle => low.contains("swim") && low.contains("idle"),
+        ActorAnimKind::SwimForward => low.contains("swim") && low.contains("forward"),
+        ActorAnimKind::Equip => low.ends_with("equip.kf") && !low.contains("unequip"),
+        ActorAnimKind::Unequip => low.contains("unequip") || low.contains("holster"),
+        ActorAnimKind::Reload => low.contains("reload"),
+        ActorAnimKind::Aim => low.ends_with("aim.kf"),
+        ActorAnimKind::RangedAttack => {
+            (low.starts_with("1hp") || low.starts_with("2hr") || low.starts_with("2ha") || low.starts_with("2hh") || low.starts_with("2hl") || low.starts_with("1gt"))
+                && low.contains("attack")
+                && !low.contains("down")
+                && !low.contains("up")
         }
-    } else {
-        Vec::new()
+        ActorAnimKind::Attack => low.contains("attack") && !low.contains("down") && !low.contains("up"),
+        ActorAnimKind::HitFlinch => low.contains("hit") || low.contains("recoil"),
+        ActorAnimKind::Death => low.contains("death") || low.contains("knockdown"),
+        ActorAnimKind::GetUp => low.contains("getup"),
+        _ => false,
     }
 }
 
@@ -306,6 +1029,108 @@ impl AnimLibrary {
         self.clips.values().filter(|v| v.is_some()).count()
     }
 
+    pub fn peek_by_key(&self, key: &str) -> Option<&KfClip> {
+        self.clips.get(key).and_then(|o| o.as_ref())
+    }
+
+    /// Look up or lazily load a `.kf` clip by exact VFS path. Returns normalized key if loaded.
+    pub fn ensure_key(&mut self, vfs_path: &str, vfs: &Vfs) -> Option<String> {
+        let key = normalize_vfs_path(vfs_path);
+        if !self.clips.contains_key(&key) {
+            let loaded = vfs.read(&key).ok().and_then(|bytes| parse_kf(&bytes).ok());
+            self.clips.insert(key.clone(), loaded);
+        }
+        if self.clips.get(&key).and_then(|o| o.as_ref()).is_some() {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_by_key(&mut self, vfs_path: &str, vfs: &Vfs) -> Option<&KfClip> {
+        let key = self.ensure_key(vfs_path, vfs)?;
+        self.clips.get(&key).and_then(|o| o.as_ref())
+    }
+
+    /// Resolve and cache the best matching `.kf` clip key for `actor` and `kind`, consulting
+    /// `esm` (`CREA.KFFZ`, `CREA.CSCR`, `WEAP` animation prefix, `RGDL.ANAM`) when provided.
+    pub fn resolve_for_actor_key(
+        &mut self,
+        actor: &ActorInstance,
+        kind: ActorAnimKind,
+        esm: Option<&EsmIndex>,
+        vfs: &Vfs,
+    ) -> Option<String> {
+        let skel_path = actor.skin_rig.as_ref()?.skeleton_path.clone();
+        let wp = actor
+            .equipped_weapon_id
+            .and_then(|wid| esm.map(|e| e.weapon_anim_prefix(wid)));
+        let (kffz, extra_dirs) = if actor.is_creature {
+            if let Some(e) = esm {
+                let mut dirs = Vec::new();
+                if let Some(tpl) = e.resolve_creature_anim_template(actor.base_id) {
+                    if let Some(ref sm) = tpl.skeleton_model {
+                        let d = parent_vfs_dir(&normalize_vfs_path(sm)).to_string();
+                        if !d.is_empty() {
+                            dirs.push(d);
+                        }
+                    }
+                }
+                (e.resolve_creature_kffz(actor.base_id), dirs)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // If Death is requested and RGDL.ANAM points to a `.kf` (not `.psa`), prefer it.
+        if kind == ActorAnimKind::Death {
+            if let Some(rgdl_kf) = esm
+                .and_then(|e| e.ragdoll_for_actor(actor.base_id, actor.race_id))
+                .and_then(|r| r.death_pose_path.as_deref())
+                .filter(|p| p.to_ascii_lowercase().ends_with(".kf"))
+            {
+                if let Some(k) = self.ensure_key(rgdl_kf, vfs) {
+                    return Some(k);
+                }
+            }
+        }
+        let candidates = resolve_actor_kf_candidates_ex(
+            &skel_path,
+            actor.is_creature,
+            actor.is_female,
+            kind,
+            wp,
+            &kffz,
+            &extra_dirs,
+        );
+        for cand in &candidates {
+            if let Some(k) = self.ensure_key(cand, vfs) {
+                return Some(k);
+            }
+        }
+        // Final creature safety fallback: look for any prebaked/VFS `.kf` in the creature's folder.
+        if actor.is_creature {
+            let dir = format!("{}\\", parent_vfs_dir(&normalize_vfs_path(&skel_path)));
+            if dir.len() > 2 && kind != ActorAnimKind::HitFlinch && kind != ActorAnimKind::Death {
+                if let Some(found) = self
+                    .clips
+                    .iter()
+                    .find(|(k, v)| v.is_some() && k.starts_with(&dir) && creature_kf_matches_kind(&k[dir.len()..], kind))
+                    .map(|(k, _)| k.clone())
+                {
+                    return Some(found);
+                }
+                if let Some(found) = vfs.find_first_with_prefix(&dir, ".kf") {
+                    if let Some(k) = self.ensure_key(&found, vfs) {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Look up or lazily load the best matching `.kf` clip for `actor` and `kind`.
     pub fn get_for_actor(
         &mut self,
@@ -313,20 +1138,8 @@ impl AnimLibrary {
         kind: ActorAnimKind,
         vfs: &Vfs,
     ) -> Option<&KfClip> {
-        let skel_path = actor.skin_rig.as_ref()?.skeleton_path.as_str();
-        let candidates =
-            resolve_actor_kf_candidates(skel_path, actor.is_creature, actor.is_female, kind);
-        for cand in &candidates {
-            let key = normalize_vfs_path(cand);
-            if !self.clips.contains_key(&key) {
-                let loaded = vfs.read(&key).ok().and_then(|bytes| parse_kf(&bytes).ok());
-                self.clips.insert(key.clone(), loaded);
-            }
-            if self.clips.get(&key).and_then(|o| o.as_ref()).is_some() {
-                return self.clips.get(&key).and_then(|o| o.as_ref());
-            }
-        }
-        None
+        let key = self.resolve_for_actor_key(actor, kind, None, vfs)?;
+        self.clips.get(&key).and_then(|o| o.as_ref())
     }
 }
 
@@ -442,6 +1255,532 @@ pub fn reskin_actor_death_collapse(
     }
     let disp = reskin_actor_with_bone_map(actor, rig, &posed_bones, out_batches);
     (moved, disp)
+}
+
+/// Evaluate `actor`'s two-layer blended `ActorAnimState` directly into its reusable flat
+/// `state.pose_buf` (zero per-frame `HashMap<String>` allocations!) and re-skin all vertex batches.
+pub fn reskin_actor_blended(
+    actor: &ActorInstance,
+    state: &mut ActorAnimState,
+    lib: &AnimLibrary,
+    gaze: HeadGazePose,
+    lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return (0, 0.0);
+    };
+    let (active_base_key, active_base_time, active_base_loop) =
+        if let Some(ref ikey) = state.oneshot_idle_key {
+            (ikey.as_str(), state.oneshot_idle_time, state.oneshot_idle_loop)
+        } else {
+            (state.base_clip_key.as_str(), state.base_time, state.base_looping)
+        };
+    let base_layer = lib.peek_by_key(active_base_key).map(|clip| ClipLayer {
+        clip,
+        time: active_base_time,
+        looping: active_base_loop,
+        weight: if state.prev_base_clip_key.is_some() {
+            state.blend_alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
+    });
+    let prev_layer = if state.blend_alpha < 0.999 {
+        state
+            .prev_base_clip_key
+            .as_deref()
+            .and_then(|k| lib.peek_by_key(k))
+            .map(|clip| ClipLayer {
+                clip,
+                time: state.prev_base_time,
+                looping: state.prev_base_looping,
+                weight: 1.0,
+            })
+    } else {
+        None
+    };
+    let upper_layer = if state.upper_blend > 1e-4 {
+        state
+            .upper_clip_key
+            .as_deref()
+            .and_then(|k| lib.peek_by_key(k))
+            .map(|clip| ClipLayer {
+                clip,
+                time: state.upper_time,
+                looping: state.upper_looping,
+                weight: state.upper_blend,
+            })
+    } else {
+        None
+    };
+
+    let mask_opt = if rig.upper_body_mask.len() == rig.skeleton.nodes.len() {
+        Some(rig.upper_body_mask.as_slice())
+    } else {
+        None
+    };
+    let animated = rig.skeleton.evaluate_blended_into(
+        base_layer,
+        prev_layer,
+        upper_layer,
+        mask_opt,
+        gaze,
+        &mut state.pose_buf,
+    );
+    if animated == 0 && base_layer.is_none() && upper_layer.is_none() {
+        return (0, 0.0);
+    }
+    let disp = reskin_actor_with_world_slice(actor, rig, &state.pose_buf, out_batches);
+    if !actor.is_creature
+        && (lip.jaw_open > 0.015
+            || lip.lip_round > 0.015
+            || lip.lip_wide > 0.015
+            || lip.blink > 0.05)
+    {
+        apply_head_lip_vertex_deform_slice(actor, rig, &state.pose_buf, lip, out_batches);
+    }
+    (animated.max(1), disp)
+}
+
+/// Fast zero-allocation CPU skinning from a flat node-indexed `posed_world` slice using
+/// `SkinBatchRig::bone_node_indices`.
+pub fn reskin_actor_with_world_slice(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_world: &[Transform],
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> f32 {
+    if out_batches.len() != actor.batches.len() {
+        out_batches.clear();
+        for b in &actor.batches {
+            out_batches.push(b.vertices.clone());
+        }
+    }
+
+    let mut max_disp_sq = 0.0f32;
+    let mut palette: Vec<Transform> = Vec::new();
+
+    for (bi, (batch, brig)) in actor.batches.iter().zip(rig.batch_rigs.iter()).enumerate() {
+        let dst = &mut out_batches[bi];
+        if dst.len() != batch.vertices.len() {
+            *dst = batch.vertices.clone();
+        }
+        if brig.bones.is_empty() || brig.src_positions.len() != dst.len() {
+            continue;
+        }
+        palette.clear();
+        palette.reserve(brig.bones.len());
+        let has_idx = brig.bone_node_indices.len() == brig.bones.len();
+        for (k, (bname, inv_bind)) in brig.bones.iter().enumerate() {
+            let bw = if has_idx {
+                brig.bone_node_indices[k]
+                    .and_then(|ni| posed_world.get(ni).copied())
+            } else {
+                rig.skeleton
+                    .find_node_index(bname)
+                    .and_then(|ni| posed_world.get(ni).copied())
+            }
+            .or_else(|| rig.skeleton.bones.get(bname).copied())
+            .unwrap_or(Transform::IDENTITY);
+            palette.push(bw.combine(inv_bind));
+        }
+
+        for i in 0..dst.len() {
+            let bw = brig.bone_weights[i];
+            let w_total = (bw[0] as u32) + (bw[1] as u32) + (bw[2] as u32) + (bw[3] as u32);
+            if w_total == 0 {
+                continue;
+            }
+            let bi4 = brig.bone_indices[i];
+            let sp = Vec3::new(
+                brig.src_positions[i][0],
+                brig.src_positions[i][1],
+                brig.src_positions[i][2],
+            );
+            let sn = Vec3::new(
+                brig.src_normals[i][0],
+                brig.src_normals[i][1],
+                brig.src_normals[i][2],
+            );
+
+            let mut acc_p = Vec3::ZERO;
+            let mut acc_n = Vec3::ZERO;
+            let inv_w = 1.0 / (w_total as f32);
+            for slot in 0..4 {
+                let w_u8 = bw[slot];
+                if w_u8 == 0 {
+                    continue;
+                }
+                let pidx = bi4[slot] as usize;
+                if pidx >= palette.len() {
+                    continue;
+                }
+                let wf = (w_u8 as f32) * inv_w;
+                let xf = &palette[pidx];
+                acc_p = acc_p.add(xf.transform_point(sp).scale(wf));
+                acc_n = acc_n.add(xf.transform_normal(sn).scale(wf));
+            }
+            let prev = batch.vertices[i].pos;
+            let dx = acc_p.x - prev[0];
+            let dy = acc_p.y - prev[1];
+            let dz = acc_p.z - prev[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > max_disp_sq {
+                max_disp_sq = d2;
+            }
+            dst[i].pos = acc_p.to_array();
+            dst[i].normal = acc_n.normalize_or_z().to_array();
+        }
+    }
+
+    max_disp_sq.sqrt()
+}
+
+fn apply_head_lip_vertex_deform_slice(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_world: &[Transform],
+    lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut [Vec<Vertex>],
+) {
+    let head_idx = rig
+        .skeleton
+        .find_node_index("bip01 head")
+        .or_else(|| rig.skeleton.find_node_index("npc head"));
+    let Some(hi) = head_idx else { return };
+    let Some(&head_posed) = posed_world.get(hi) else { return };
+    let mut single = HashMap::with_capacity(1);
+    single.insert(rig.skeleton.nodes[hi].name_lower.clone(), head_posed);
+    apply_head_lip_vertex_deform(actor, rig, &single, lip, out_batches);
+}
+
+/// Sample local ground slope under a fallen corpse at pelvis, head (`+fwd * span`), feet (`-fwd * span`),
+/// and lateral (`±right * span`) offsets to return `(pitch_rad, roll_rad, pelvis_ground_z)`.
+pub fn compute_corpse_slope_angles(
+    pos: Vec3,
+    yaw_rad: f32,
+    height: f32,
+    sample_ground: impl Fn(f32, f32, f32) -> Option<f32>,
+) -> (f32, f32, Option<f32>) {
+    let span = (height * 0.34).clamp(18.0, 58.0);
+    let side_span = (span * 0.55).clamp(12.0, 34.0);
+    let probe_z = pos.z + 56.0;
+    let fwd = Vec3::new(yaw_rad.sin(), yaw_rad.cos(), 0.0);
+    let right = Vec3::new(yaw_rad.cos(), -yaw_rad.sin(), 0.0);
+
+    let z_mid = sample_ground(pos.x, pos.y, probe_z);
+    let z_head = sample_ground(pos.x + fwd.x * span, pos.y + fwd.y * span, probe_z);
+    let z_feet = sample_ground(pos.x - fwd.x * span, pos.y - fwd.y * span, probe_z);
+    let z_r = sample_ground(pos.x + right.x * side_span, pos.y + right.y * side_span, probe_z);
+    let z_l = sample_ground(pos.x - right.x * side_span, pos.y - right.y * side_span, probe_z);
+
+    let base = z_mid.unwrap_or(pos.z);
+    // Ignore sharp cliff/table-edge drop-offs so corpses on furniture lie flat instead of nose-diving.
+    let valid_sample = |z: Option<f32>| -> Option<f32> {
+        let zv = z?;
+        let d = zv - base;
+        if d.abs() <= span * 0.72 { Some(d) } else { None }
+    };
+    let pitch = match (valid_sample(z_head), valid_sample(z_feet)) {
+        (Some(dh), Some(df)) => ((dh - df) / (span * 2.0)).atan().clamp(-0.62, 0.62),
+        (Some(dh), None) => (dh / span).atan().clamp(-0.52, 0.52),
+        (None, Some(df)) => (-df / span).atan().clamp(-0.52, 0.52),
+        (None, None) => 0.0,
+    };
+    let roll = match (valid_sample(z_r), valid_sample(z_l)) {
+        (Some(dr), Some(dl)) => ((dl - dr) / (side_span * 2.0)).atan().clamp(-0.55, 0.55),
+        _ => 0.0,
+    };
+    (pitch, roll, z_mid)
+}
+
+/// Lightweight desktop damped capsule-chain settling pass driven by `NifRagdollRig` + `RGDL`
+/// damping. Sleeps automatically once velocity drops below threshold or `elapsed >= 2.0s`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_ragdoll_relax(
+    rig: &NifRagdollRig,
+    state: &mut RagdollRuntimeState,
+    actor_xf: &Transform,
+    damping: f32,
+    dt: f32,
+    posed_world: &mut [Transform],
+    sample_ground: impl Fn(f32, f32, f32) -> Option<f32>,
+) {
+    if state.sleeping || rig.bodies.is_empty() || dt <= 0.0 {
+        return;
+    }
+    let dt = dt.clamp(0.004, 0.05);
+    if !state.initialized {
+        state.body_pos = rig
+            .bodies
+            .iter()
+            .map(|b| {
+                b.node_idx
+                    .and_then(|ni| posed_world.get(ni))
+                    .map(|xf| xf.translation)
+                    .unwrap_or(Vec3::new(0.0, 0.0, b.radius))
+            })
+            .collect();
+        state.body_vel = vec![Vec3::ZERO; rig.bodies.len()];
+        state.rest_lengths = rig
+            .constraints
+            .iter()
+            .map(|c| {
+                let pa = state.body_pos.get(c.body_a).copied().unwrap_or(Vec3::ZERO);
+                let pb = state.body_pos.get(c.body_b).copied().unwrap_or(Vec3::ZERO);
+                pa.sub(pb).length().clamp(2.0, 120.0)
+            })
+            .collect();
+        state.initialized = true;
+    }
+
+    let damp = (-damping.clamp(0.4, 8.0) * 6.0 * dt).exp();
+    let actor_inv = actor_xf.inverse();
+    let mut max_speed_sq = 0.0f32;
+
+    for (bi, body) in rig.bodies.iter().enumerate() {
+        let Some(p) = state.body_pos.get_mut(bi) else { continue };
+        let Some(v) = state.body_vel.get_mut(bi) else { continue };
+        // Gentle settling gravity toward local floor.
+        v.z -= 420.0 * dt;
+        *v = v.scale(damp);
+        let next = p.add(v.scale(dt));
+        let wp = actor_xf.transform_point(next);
+        let min_local_z = if let Some(gz) = sample_ground(wp.x, wp.y, wp.z + 64.0) {
+            let gp_local = actor_inv.transform_point(Vec3::new(wp.x, wp.y, gz));
+            (gp_local.z + body.radius * 0.45).clamp(-48.0, 48.0)
+        } else {
+            body.radius * 0.35
+        };
+        if next.z <= min_local_z {
+            p.x = next.x;
+            p.y = next.y;
+            p.z = min_local_z;
+            v.z = 0.0;
+            v.x *= 0.55;
+            v.y *= 0.55;
+        } else {
+            *p = next;
+        }
+        max_speed_sq = max_speed_sq.max(v.length_sq());
+    }
+
+    // Clamp parent-child distances using `bhk*Constraint` pairs (2 iterations).
+    for _ in 0..2 {
+        for (ci, c) in rig.constraints.iter().enumerate() {
+            if c.body_a >= state.body_pos.len() || c.body_b >= state.body_pos.len() {
+                continue;
+            }
+            let pa = state.body_pos[c.body_a];
+            let pb = state.body_pos[c.body_b];
+            let diff = pb.sub(pa);
+            let dist = diff.length();
+            let rest = state.rest_lengths.get(ci).copied().unwrap_or(dist).max(1.0);
+            if dist > 1e-4 {
+                let err = (dist - rest) / dist;
+                let corr = diff.scale(err * 0.35);
+                state.body_pos[c.body_a] = pa.add(corr);
+                state.body_pos[c.body_b] = pb.sub(corr);
+            }
+        }
+    }
+
+    for (bi, body) in rig.bodies.iter().enumerate() {
+        if let Some(ni) = body.node_idx {
+            if let Some(xf) = posed_world.get_mut(ni) {
+                xf.translation = xf.translation.lerp(state.body_pos[bi], 0.65);
+            }
+        }
+    }
+
+    state.elapsed += dt;
+    if state.elapsed >= 2.0 || (state.elapsed >= 0.25 && max_speed_sq < 16.0) {
+        state.sleeping = true;
+    }
+}
+
+/// First-person animated arms/hands rig driven by `meshes\characters\_1stperson\skeleton.nif`
+/// and matching `_1stperson\<prefix>*.kf` clips.
+#[derive(Clone, Debug)]
+pub struct FirstPersonRig {
+    pub skeleton: NifSkeleton,
+    pub is_female: bool,
+    pub weapon_node_idx: Option<usize>,
+    pub camera_node_idx: Option<usize>,
+    pub hands_batches: Vec<MeshBatch>,
+    pub hands_rigs: Vec<SkinBatchRig>,
+    pub anim_state: ActorAnimState,
+    pub weapon_prefix: String,
+    pub reload_duration: f32,
+}
+
+impl FirstPersonRig {
+    pub fn load(vfs: &Vfs, is_female: bool) -> Option<Self> {
+        let skel_bytes = vfs.read("meshes\\characters\\_1stperson\\skeleton.nif").ok()?;
+        let skeleton = parse_nif_skeleton(&skel_bytes).ok()?;
+        if skeleton.bones.is_empty() {
+            return None;
+        }
+        let weapon_node_idx = skeleton.find_node_index("weapon");
+        let camera_node_idx = skeleton.find_node_index("camera1st");
+
+        let (lh, rh) = if is_female {
+            (
+                "meshes\\characters\\_male\\femalelefthand1st.nif",
+                "meshes\\characters\\_male\\femalerighthand1st.nif",
+            )
+        } else {
+            (
+                "meshes\\characters\\_male\\lefthand1st.nif",
+                "meshes\\characters\\_male\\righthand1st.nif",
+            )
+        };
+        let mut local_batches = Vec::new();
+        let mut local_aabb = Aabb::EMPTY;
+        for hp in [lh, rh] {
+            if let Ok(bytes) = vfs.read(hp) {
+                if let Ok(nif) =
+                    parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+                {
+                    append_nif_meshes(
+                        &nif.meshes,
+                        None,
+                        None,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                }
+            }
+        }
+        let (hands_batches, mut hands_rigs) = merge_actor_batches(local_batches);
+        for br in &mut hands_rigs {
+            br.bone_node_indices = br
+                .bones
+                .iter()
+                .map(|(n, _)| skeleton.find_node_index(n))
+                .collect();
+        }
+        Some(Self {
+            skeleton,
+            is_female,
+            weapon_node_idx,
+            camera_node_idx,
+            hands_batches,
+            hands_rigs,
+            anim_state: ActorAnimState::default(),
+            weapon_prefix: "h2h".to_string(),
+            reload_duration: 1.1,
+        })
+    }
+
+    /// Resolve a `_1stperson` `.kf` clip key for `(prefix, slot, reload_letter)`.
+    pub fn resolve_clip(
+        prefix: &str,
+        slot: &str,
+        reload_letter: char,
+        lib: &mut AnimLibrary,
+        vfs: &Vfs,
+    ) -> Option<String> {
+        let p = match prefix {
+            "1ha" => "1hp",
+            "1gm" => "1gt",
+            "" => "h2h",
+            other => other,
+        };
+        let cands: Vec<String> = match slot {
+            "idle" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}idle.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}aim.kf"),
+                format!("meshes\\characters\\_1stperson\\locomotion\\{p}forward.kf"),
+                "meshes\\characters\\_1stperson\\1hpaim.kf".into(),
+                "meshes\\characters\\_1stperson\\h2hidle.kf".into(),
+            ],
+            "aim" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}aimis.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}aim.kf"),
+                "meshes\\characters\\_1stperson\\1hpaimis.kf".into(),
+            ],
+            "equip" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}equip.kf"),
+                "meshes\\characters\\_1stperson\\1hpequip.kf".into(),
+            ],
+            "unequip" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}holster.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}unequip.kf"),
+                "meshes\\characters\\_1stperson\\1hpholster.kf".into(),
+            ],
+            "attack" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}attackright.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}attackleft.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}attack3.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}attackloop.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}attackspin.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}attackthrow.kf"),
+                "meshes\\characters\\_1stperson\\1hpattackright.kf".into(),
+            ],
+            "reload" => vec![
+                format!("meshes\\characters\\_1stperson\\{p}reload{reload_letter}.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}reloada.kf"),
+                "meshes\\characters\\_1stperson\\1hpreloada.kf".into(),
+            ],
+            _ => Vec::new(),
+        };
+        for c in &cands {
+            if let Some(k) = lib.ensure_key(c, vfs) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// Evaluate the 1st-person rig for one step and return `(weapon_rel_camera, animated_bones)`.
+    pub fn evaluate_weapon_rel_camera(
+        &mut self,
+        dt: f32,
+        lib: &AnimLibrary,
+    ) -> (Option<Transform>, usize) {
+        let _ = self.anim_state.advance(dt, lib);
+        let base_layer = lib
+            .peek_by_key(&self.anim_state.base_clip_key)
+            .map(|clip| ClipLayer {
+                clip,
+                time: self.anim_state.base_time,
+                looping: self.anim_state.base_looping,
+                weight: 1.0,
+            });
+        let upper_layer = self
+            .anim_state
+            .upper_clip_key
+            .as_deref()
+            .and_then(|k| lib.peek_by_key(k))
+            .map(|clip| ClipLayer {
+                clip,
+                time: self.anim_state.upper_time,
+                looping: self.anim_state.upper_looping,
+                weight: self.anim_state.upper_blend,
+            });
+        let n = self.skeleton.evaluate_blended_into(
+            base_layer,
+            None,
+            upper_layer,
+            None,
+            HeadGazePose::default(),
+            &mut self.anim_state.pose_buf,
+        );
+        let rel = match (self.camera_node_idx, self.weapon_node_idx) {
+            (Some(ci), Some(wi)) => match (
+                self.anim_state.pose_buf.get(ci).copied(),
+                self.anim_state.pose_buf.get(wi).copied(),
+            ) {
+                (Some(cw), Some(ww)) => Some(cw.inverse().combine(&ww)),
+                _ => None,
+            },
+            _ => None,
+        };
+        (rel, n)
+    }
 }
 
 fn reskin_actor_with_bone_map(
@@ -865,11 +2204,13 @@ fn build_creature(
     }
 
     let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
-    let skin_rig = Some(ActorSkinRig {
-        skeleton_path: normalize_vfs_path(skel_path),
+    let skin_rig = Some(ActorSkinRig::new(
+        normalize_vfs_path(skel_path),
         skeleton,
         batch_rigs,
-    });
+    ));
+    let (has_ranged_weapon, equipped_weapon_id) = creature_ranged_and_weapon(esm, &crea);
+    let initially_dead = placed.starts_dead || crea.starts_dead;
 
     Some(ActorInstance {
         form_id: placed.form_id,
@@ -885,7 +2226,9 @@ fn build_creature(
         dt: 0.0,
         hostile_by_default,
         faction,
-        has_ranged_weapon: false,
+        has_ranged_weapon,
+        equipped_weapon_id,
+        initially_dead,
         raid_role: ActorRaidRole::Normal,
         loot_items,
         transform,
@@ -923,6 +2266,12 @@ fn build_npc(
             skeleton = fallback.clone();
         }
     }
+    // Keep the unrelaxed raw bind skeleton for `.kf` sampling so unkeyed child bones preserve exact
+    // bind-pose local transforms (while initial static `batch.vertices` stay baked in relaxed pose).
+    let raw_skeleton = skel_cache
+        .get(vfs, skel_path, false)
+        .cloned()
+        .unwrap_or_else(|| skeleton.clone());
 
     let race = npc.race_id.and_then(|id| esm.races.get(&id));
     let race_parts: Option<&RaceGenderParts> = race.map(|r| {
@@ -1261,6 +2610,22 @@ fn build_npc(
     let armor_dt: f32 = worn_armors.iter().map(|a| a.dt).sum::<f32>().clamp(0.0, 30.0);
     let hostile_by_default = is_npc_hostile(&npc);
     let has_ranged_weapon = npc_has_ranged_weapon(esm, &npc, faction, &name);
+    let equipped_weapon_id = resolve_npc_equipped_weapon(esm, &npc);
+    let initially_dead = placed.starts_dead || npc.starts_dead;
+    // 8. Rigidly attach the NPC's equipped weapon NIF to the `Weapon` bone when alive & aggressive
+    //    (guard-railed so missing/oversized NIFs never break actor assembly).
+    if !initially_dead && (hostile_by_default || npc.aggression >= 2) {
+        if let Some(wid) = equipped_weapon_id {
+            attach_weapon_to_actor_batches(
+                vfs,
+                esm,
+                wid,
+                &skeleton,
+                &mut local_batches,
+                &mut local_aabb,
+            );
+        }
+    }
     let mut loot_items = resolve_actor_loot(esm, &npc.item_counts);
     if faction == FactionGroup::PowderGangers {
         if let Some(dyn_w) = esm.find_weapon_by_edid("WeapNVDynamite") {
@@ -1276,11 +2641,11 @@ fn build_npc(
     }
 
     let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
-    let skin_rig = Some(ActorSkinRig {
-        skeleton_path: normalize_vfs_path(skel_path),
-        skeleton,
+    let skin_rig = Some(ActorSkinRig::new(
+        normalize_vfs_path(skel_path),
+        raw_skeleton,
         batch_rigs,
-    });
+    ));
 
     Some(ActorInstance {
         form_id: placed.form_id,
@@ -1297,6 +2662,8 @@ fn build_npc(
         hostile_by_default,
         faction,
         has_ranged_weapon,
+        equipped_weapon_id,
+        initially_dead,
         raid_role: ActorRaidRole::Normal,
         loot_items,
         transform,
@@ -1391,6 +2758,7 @@ fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
         && !base.model_parts.is_empty()
         && !base.full_name.is_empty()
         && base.health > 0
+        && (!base.inventory.is_empty() || base.template_id.is_none())
     {
         return Some(base);
     }
@@ -1431,6 +2799,15 @@ fn resolve_creature(esm: &EsmIndex, id: u32) -> Option<CreaRecord> {
         merged.aggression = merged.aggression.max(tpl.aggression);
         if merged.inventory.is_empty() {
             merged.inventory = tpl.inventory.clone();
+        }
+        if merged.kffz.is_empty() && !tpl.kffz.is_empty() {
+            merged.kffz = tpl.kffz.clone();
+        }
+        if merged.cscr.is_none() {
+            merged.cscr = tpl.cscr;
+        }
+        if merged.body_part_data_id.is_none() {
+            merged.body_part_data_id = tpl.body_part_data_id;
         }
         cur_tplt = tpl.template_id;
     }
@@ -1743,6 +3120,7 @@ fn merge_actor_batches(
                     bone_weights.push(bw);
                 }
                 return SkinBatchRig {
+                    bone_node_indices: vec![None; sb.bones.len()],
                     bones: sb.bones,
                     src_positions: sb.src_positions.into_iter().map(Vec3::to_array).collect(),
                     src_normals: sb.src_normals.into_iter().map(Vec3::to_array).collect(),
@@ -1754,6 +3132,7 @@ fn merge_actor_batches(
         let n = b.vertices.len();
         SkinBatchRig {
             bones: Vec::new(),
+            bone_node_indices: Vec::new(),
             src_positions: b.vertices.iter().map(|v| v.pos).collect(),
             src_normals: b.vertices.iter().map(|v| v.normal).collect(),
             bone_indices: vec![[0u16; 4]; n],
@@ -1772,16 +3151,35 @@ fn merge_actor_batches(
         let rig = make_rig(&b, bind);
         if let Some((existing, ex_rig)) = map.get_mut(&key) {
             let base_v = existing.vertices.len() as u32;
-            let base_b = ex_rig.bones.len() as u16;
             existing.vertices.extend_from_slice(&b.vertices);
             existing.indices.extend(b.indices.iter().map(|&i| base_v + i));
             existing.aabb.merge(b.aabb);
-            ex_rig.bones.extend(rig.bones);
+            // Deduplicate `rig.bones` by lowercased name & matching inverse-bind transform so
+            // merged submeshes stay compact without corrupting differing mesh-local origins.
+            let mut remap: Vec<u16> = Vec::with_capacity(rig.bones.len());
+            for (bname, inv_bind) in rig.bones {
+                let low = bname.to_ascii_lowercase();
+                if let Some(pos) = ex_rig
+                    .bones
+                    .iter()
+                    .position(|(en, ei)| *en == low && inv_bind_approx_eq(ei, &inv_bind))
+                {
+                    remap.push(pos as u16);
+                } else {
+                    let ni = ex_rig.bones.len().min(u16::MAX as usize) as u16;
+                    ex_rig.bones.push((low, inv_bind));
+                    ex_rig.bone_node_indices.push(None);
+                    remap.push(ni);
+                }
+            }
             ex_rig.src_positions.extend(rig.src_positions);
             ex_rig.src_normals.extend(rig.src_normals);
             for mut bi in rig.bone_indices {
                 for slot in &mut bi {
-                    *slot = slot.saturating_add(base_b);
+                    let idx = *slot as usize;
+                    if idx < remap.len() {
+                        *slot = remap[idx];
+                    }
                 }
                 ex_rig.bone_indices.push(bi);
             }
@@ -1799,6 +3197,358 @@ fn merge_actor_batches(
         out_rigs.push(r);
     }
     (out_batches, out_rigs)
+}
+
+fn inv_bind_approx_eq(a: &Transform, b: &Transform) -> bool {
+    if (a.scale - b.scale).abs() > 1e-3 {
+        return false;
+    }
+    if a.translation.sub(b.translation).length_sq() > 1e-4 {
+        return false;
+    }
+    for i in 0..9 {
+        if (a.rotation.m[i] - b.rotation.m[i]).abs() > 1e-3 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Determine whether a creature has a ranged weapon (from `CNTO` inventory / `TPLT` / `CSCR` chain
+/// and explicit `KFFZ` ranged attack clips) and return `(has_ranged, best_weapon_id)`.
+pub fn creature_ranged_and_weapon(esm: &EsmIndex, crea: &CreaRecord) -> (bool, Option<u32>) {
+    let mut best_weap: Option<u32> = None;
+    let mut best_ranged = false;
+    let mut scan_inv = |inv: &[(u32, i32)]| {
+        for &(item_id, _) in inv {
+            let Some(cid) = esm.resolve_leveled_item(item_id, 3) else {
+                continue;
+            };
+            let Some(w) = esm.weapons.get(&cid) else {
+                continue;
+            };
+            let ranged = !w.is_melee();
+            if ranged && !best_ranged {
+                best_ranged = true;
+                best_weap = Some(cid);
+            } else if best_weap.is_none() {
+                best_weap = Some(cid);
+            }
+        }
+    };
+    scan_inv(&crea.inventory);
+    let mut cur = crea.template_id.or(crea.cscr);
+    let mut visited = [0u32; 8];
+    let mut vlen = 0usize;
+    while let Some(tid) = cur {
+        if vlen >= visited.len() || visited[..vlen].contains(&tid) {
+            break;
+        }
+        visited[vlen] = tid;
+        vlen += 1;
+        if let Some(cid) = esm.resolve_leveled_creature(tid, 3) {
+            if let Some(tpl) = esm.creatures.get(&cid) {
+                scan_inv(&tpl.inventory);
+                cur = tpl.template_id.or(tpl.cscr);
+                continue;
+            }
+        }
+        break;
+    }
+    if best_ranged {
+        return (true, best_weap);
+    }
+    // Check explicit KFFZ & CSCR KFFZ for ranged attack clips (e.g. Protectron/Eyebot/Securitron/SentryBot/MrGutsy).
+    let kffz = if !crea.kffz.is_empty() {
+        crea.kffz.clone()
+    } else {
+        esm.resolve_creature_kffz(crea.form_id)
+    };
+    let has_ranged_kf = kffz.iter().any(|f| {
+        let low = f.to_ascii_lowercase();
+        (low.starts_with("1hp")
+            || low.starts_with("2hr")
+            || low.starts_with("2ha")
+            || low.starts_with("2hh")
+            || low.starts_with("2hl")
+            || low.starts_with("1gt"))
+            && (low.contains("attack") || low.contains("aim") || low.contains("reload"))
+    });
+    (has_ranged_kf, best_weap)
+}
+
+fn resolve_npc_equipped_weapon(esm: &EsmIndex, npc: &NpcRecord) -> Option<u32> {
+    let mut best_ranged: Option<(u16, u32)> = None;
+    let mut best_melee: Option<(u16, u32)> = None;
+    for &item_id in &npc.inventory {
+        let Some(cid) = esm.resolve_leveled_item(item_id, 3) else {
+            continue;
+        };
+        let Some(w) = esm.weapons.get(&cid) else {
+            continue;
+        };
+        if w.model.as_deref().is_none_or(|m| m.is_empty()) {
+            continue;
+        }
+        if !w.is_melee() {
+            if best_ranged.is_none_or(|(d, _)| w.base_damage > d) {
+                best_ranged = Some((w.base_damage, cid));
+            }
+        } else if best_melee.is_none_or(|(d, _)| w.base_damage > d) {
+            best_melee = Some((w.base_damage, cid));
+        }
+    }
+    best_ranged.or(best_melee).map(|(_, id)| id)
+}
+
+fn attach_weapon_to_actor_batches(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    weapon_id: u32,
+    skeleton: &NifSkeleton,
+    out_batches: &mut Vec<(MeshBatch, Option<NifSkinBinding>)>,
+    out_aabb: &mut Aabb,
+) {
+    let Some(weap) = esm.weapons.get(&weapon_id) else {
+        return;
+    };
+    let Some(model_path) = weap.model.as_deref() else {
+        return;
+    };
+    if skeleton.bone("weapon").is_none() {
+        return;
+    }
+    let Ok(bytes) = vfs.read(model_path) else {
+        return;
+    };
+    let opts = NifLoadOptions {
+        attach_to_prn: true,
+        fallback_bone: Some("Weapon"),
+        upright_head_frame: false,
+        skip_gore_caps: false,
+        prefer_hat_hair: false,
+    };
+    let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(skeleton), opts) else {
+        return;
+    };
+    let total_tris: usize = nif.meshes.iter().map(|m| m.indices.len() / 3).sum();
+    if total_tris == 0 || total_tris > 12_000 {
+        return;
+    }
+    let filtered: Vec<NifMesh> = nif
+        .meshes
+        .into_iter()
+        .filter(|m| {
+            let nl = m.node_name.to_ascii_lowercase();
+            !nl.contains("projectile") && !nl.contains("muzzle") && !nl.contains("shell")
+        })
+        .collect();
+    append_nif_meshes(&filtered, None, None, None, out_batches, out_aabb);
+}
+
+/// Build the playable 3rd-person player `ActorInstance` from `NPC_` `0x0000_0007` (or race defaults)
+/// using the player's current sex, race, equipped armors, and optional held weapon.
+#[allow(clippy::too_many_arguments)]
+pub fn build_player_actor(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    is_female: bool,
+    race_id: Option<u32>,
+    equipped_armor_ids: &[u32],
+    equipped_weapon_id: Option<u32>,
+    weapon_holstered: bool,
+    terrain: &TerrainHeightMap,
+) -> Option<ActorInstance> {
+    let mut skel_cache = SkeletonCache::new();
+    let placed = PlacedActor {
+        form_id: 0x0000_0014,
+        is_creature: false,
+        edid: "Player".to_string(),
+        base_id: 0x0000_0007,
+        pos: [0.0, 0.0, 0.0],
+        rot: [0.0, 0.0, 0.0],
+        scale: 1.0,
+        linked_ref_id: None,
+        patrol_idle_secs: None,
+        enable_parent_id: None,
+        enable_parent_flags: 0,
+        initially_disabled: false,
+        starts_dead: false,
+    };
+    const DEFAULT_HUMANOID_SKELETON: &str = "meshes\\characters\\_male\\skeleton.nif";
+    let base_npc = esm.npcs.get(&0x0000_0007);
+    let skel_path = base_npc
+        .and_then(|n| n.skeleton_model.as_deref())
+        .filter(|p| !is_marker_skeleton(p))
+        .unwrap_or(DEFAULT_HUMANOID_SKELETON);
+    let skeleton = skel_cache.get(vfs, skel_path, true)?.clone();
+    let raw_skeleton = skel_cache
+        .get(vfs, skel_path, false)
+        .cloned()
+        .unwrap_or_else(|| skeleton.clone());
+    let eff_race_id = race_id.or_else(|| base_npc.and_then(|n| n.race_id));
+    let race_parts = eff_race_id
+        .and_then(|id| esm.races.get(&id))
+        .map(|r| if is_female { &r.female } else { &r.male });
+
+    let mut worn_armors: Vec<&ArmorRecord> = Vec::new();
+    let mut occupied_slots = 0u32;
+    for &aid in equipped_armor_ids {
+        if let Some(armor) = esm.armors.get(&aid) {
+            occupied_slots |= armor.biped_flags;
+            worn_armors.push(armor);
+        }
+    }
+    if (occupied_slots & BMDT_UPPER_BODY) == 0 {
+        if let Some(n) = base_npc {
+            for &iid in &n.inventory {
+                if let Some(a) = resolve_armor_item(esm, iid, 2) {
+                    if (a.biped_flags & BMDT_UPPER_BODY) != 0 {
+                        occupied_slots |= a.biped_flags;
+                        worn_armors.push(a);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let has_upper = (occupied_slots & BMDT_UPPER_BODY) != 0;
+    let has_hands = (occupied_slots & (BMDT_LEFT_HAND | BMDT_RIGHT_HAND)) != 0;
+    let mut local_batches = Vec::new();
+    let mut local_aabb = Aabb::EMPTY;
+
+    for armor in &worn_armors {
+        let model_opt = if is_female {
+            armor.female_model.as_deref().or(armor.male_model.as_deref())
+        } else {
+            armor.male_model.as_deref().or(armor.female_model.as_deref())
+        };
+        if let Some(mp) = model_opt {
+            if let Ok(bytes) = vfs.read(mp) {
+                let is_head = (armor.biped_flags & BMDT_HEADBAND_MASK) != 0
+                    && (armor.biped_flags & BMDT_UPPER_BODY) == 0;
+                let opts = NifLoadOptions {
+                    attach_to_prn: is_head,
+                    fallback_bone: if is_head { Some("Bip01 Head") } else { None },
+                    upright_head_frame: is_head,
+                    skip_gore_caps: true,
+                    prefer_hat_hair: false,
+                };
+                if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
+                    append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
+                }
+            }
+        }
+    }
+    if !has_upper {
+        let fb = race_parts
+            .and_then(|p| p.upper_body_model.as_deref())
+            .unwrap_or(if is_female {
+                "meshes\\characters\\_male\\femaleupperbody.nif"
+            } else {
+                "meshes\\characters\\_male\\upperbody.nif"
+            });
+        if let Ok(bytes) = vfs.read(fb) {
+            if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default()) {
+                append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
+            }
+        }
+    }
+    if !has_hands {
+        let (lh, rh) = if is_female {
+            ("meshes\\characters\\_male\\femalelefthand.nif", "meshes\\characters\\_male\\femalerighthand.nif")
+        } else {
+            ("meshes\\characters\\_male\\lefthand.nif", "meshes\\characters\\_male\\righthand.nif")
+        };
+        for hp in [lh, rh] {
+            if let Ok(bytes) = vfs.read(hp) {
+                if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default()) {
+                    append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
+                }
+            }
+        }
+    }
+    let head = race_parts
+        .and_then(|p| p.head_model.as_deref())
+        .unwrap_or(if is_female {
+            "meshes\\characters\\head\\headfemale.nif"
+        } else {
+            "meshes\\characters\\head\\headhuman.nif"
+        });
+    if let Ok(bytes) = vfs.read(head) {
+        if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default()) {
+            append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
+        }
+    }
+    if let Some(hid) = base_npc.and_then(|n| n.hair_id) {
+        if let Some(hair) = esm.hairs.get(&hid) {
+            if let Some(mp) = hair.model.as_deref() {
+                if let Ok(bytes) = vfs.read(mp) {
+                    let opts = NifLoadOptions {
+                        attach_to_prn: true,
+                        fallback_bone: Some("Bip01 Head"),
+                        upright_head_frame: true,
+                        skip_gore_caps: true,
+                        prefer_hat_hair: false,
+                    };
+                    if let Ok(mut nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
+                        if let Some(ht) = hair.texture.as_deref() {
+                            for m in &mut nif.meshes {
+                                m.diffuse_texture = Some(ht.to_string());
+                            }
+                        }
+                        append_nif_meshes(&nif.meshes, None, None, Some([110, 92, 74]), &mut local_batches, &mut local_aabb);
+                    }
+                }
+            }
+        }
+    }
+    if !weapon_holstered {
+        if let Some(wid) = equipped_weapon_id {
+            attach_weapon_to_actor_batches(vfs, esm, wid, &skeleton, &mut local_batches, &mut local_aabb);
+        }
+    }
+    if local_batches.is_empty() || !local_aabb.is_valid() {
+        return build_npc(vfs, esm, &placed, terrain, 0, 1, &mut skel_cache);
+    }
+    let triangle_count: usize = local_batches.iter().map(|(b, _)| b.indices.len() / 3).sum();
+    let local_height = (local_aabb.max.z - local_aabb.min.z).clamp(80.0, 160.0);
+    let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
+    let has_ranged = equipped_weapon_id
+        .and_then(|id| esm.weapons.get(&id))
+        .is_some_and(|w| !w.is_melee());
+    Some(ActorInstance {
+        form_id: 0x0000_0014,
+        base_id: 0x0000_0007,
+        race_id: eff_race_id,
+        name: "Player".to_string(),
+        edid: "Player".to_string(),
+        is_creature: false,
+        is_female,
+        services: 0,
+        max_hp: 100.0,
+        attack_damage: 10.0,
+        dt: 0.0,
+        hostile_by_default: false,
+        faction: FactionGroup::PlayerAllies,
+        has_ranged_weapon: has_ranged,
+        equipped_weapon_id,
+        initially_dead: false,
+        raid_role: ActorRaidRole::Normal,
+        loot_items: Vec::new(),
+        transform: Transform::IDENTITY,
+        local_aabb,
+        local_height,
+        aabb: local_aabb,
+        triangle_count,
+        phase: 0.0,
+        batches: merged_batches,
+        skin_rig: Some(ActorSkinRig::new(
+            normalize_vfs_path(skel_path),
+            raw_skeleton,
+            batch_rigs,
+        )),
+    })
 }
 
 fn parent_vfs_dir(path: &str) -> &str {

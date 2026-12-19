@@ -413,7 +413,7 @@ pub fn run_test_engine_b2(
         dt: 0.0,
         hostile_by_default: false,
         faction: FactionGroup::PlayerAllies,
-        has_ranged_weapon: true,
+        has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
         raid_role: ActorRaidRole::Normal,
         loot_items: Vec::new(),
         transform: openbryo_formats::math::Transform {

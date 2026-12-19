@@ -17,7 +17,7 @@ use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
 };
 use openbryo_formats::math::{Aabb, Vec3};
-use openbryo_formats::nif::{NifSkeleton, SkeletonNode};
+use openbryo_formats::nif::{NifFurnitureMarker, NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
     ActorInstance, ActorRaidRole, ActorSkinRig, FactionGroup, SkinBatchRig,
@@ -422,6 +422,23 @@ pub fn encode_scene_raw_v17(
         w.write_opt_u32(sd.owner_id);
     }
 
+    // Pack v23+ trailing actor M9b metadata (initially_dead + equipped_weapon_id) & BSFurnitureMarkers
+    w.write_u32(scene.actors.len() as u32);
+    for a in &scene.actors {
+        w.write_u8(u8::from(a.initially_dead));
+        w.write_opt_u32(a.equipped_weapon_id);
+    }
+    w.write_u32(scene.furniture.len() as u32);
+    for f in &scene.furniture {
+        w.write_u16(f.markers.len().min(u16::MAX as usize) as u16);
+        for fm in f.markers.iter().take(u16::MAX as usize) {
+            w.write_vec3(fm.offset);
+            w.write_f32(fm.orientation_rad);
+            w.write_u8(fm.pos_ref_1);
+            w.write_u8(fm.pos_ref_2);
+        }
+    }
+
     w.into_bytes()
 }
 
@@ -732,6 +749,8 @@ fn decode_scene_raw(
             hostile_by_default,
             faction,
             has_ranged_weapon,
+            equipped_weapon_id: None,
+            initially_dead: false,
             raid_role,
             loot_items,
             transform,
@@ -893,6 +912,7 @@ fn decode_scene_raw(
             rot_z: r.read_f32()?,
             aabb: r.read_aabb()?,
             owner_id: r.read_opt_u32()?,
+            markers: Vec::new(),
         });
     }
 
@@ -1270,6 +1290,35 @@ fn decode_scene_raw(
     } else {
         Vec::new()
     };
+    if version >= 23 && r.remaining() >= 4 {
+        let an = r.read_u32()? as usize;
+        for i in 0..an {
+            let dead = r.read_u8()? != 0;
+            let wid = r.read_opt_u32()?;
+            if let Some(a) = actors.get_mut(i) {
+                a.initially_dead = dead;
+                a.equipped_weapon_id = wid;
+            }
+        }
+        if r.remaining() >= 4 {
+            let fn_cnt = r.read_u32()? as usize;
+            for i in 0..fn_cnt {
+                let mn = r.read_u16()? as usize;
+                let mut mlist = Vec::with_capacity(mn.min(64));
+                for _ in 0..mn {
+                    mlist.push(NifFurnitureMarker {
+                        offset: r.read_vec3()?,
+                        orientation_rad: r.read_f32()?,
+                        pos_ref_1: r.read_u8()?,
+                        pos_ref_2: r.read_u8()?,
+                    });
+                }
+                if let Some(f) = furniture.get_mut(i) {
+                    f.markers = mlist;
+                }
+            }
+        }
+    }
     if is_v17 && !static_instances.is_empty() {
         let mut unique_tex: HashSet<&str> = HashSet::new();
         let mut total_verts = 0usize;
@@ -1504,17 +1553,18 @@ fn read_opt_skin_rig(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> {
         }
         batch_rigs.push(SkinBatchRig {
             bones,
+            bone_node_indices: Vec::new(),
             src_positions,
             src_normals,
             bone_indices,
             bone_weights,
         });
     }
-    Ok(Some(ActorSkinRig {
+    Ok(Some(ActorSkinRig::new(
         skeleton_path,
         skeleton,
         batch_rigs,
-    }))
+    )))
 }
 
 #[inline]
@@ -1676,6 +1726,7 @@ fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> 
         if vn == 0 {
             batch_rigs.push(SkinBatchRig {
                 bones,
+                bone_node_indices: Vec::new(),
                 src_positions: Vec::new(),
                 src_normals: Vec::new(),
                 bone_indices: Vec::new(),
@@ -1769,17 +1820,18 @@ fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> 
 
         batch_rigs.push(SkinBatchRig {
             bones,
+            bone_node_indices: Vec::new(),
             src_positions,
             src_normals,
             bone_indices,
             bone_weights,
         });
     }
-    Ok(Some(ActorSkinRig {
+    Ok(Some(ActorSkinRig::new(
         skeleton_path,
         skeleton,
         batch_rigs,
-    }))
+    )))
 }
 
 pub(crate) fn write_mesh_batches(w: &mut BinWriter, batches: &[MeshBatch]) {
@@ -2655,6 +2707,7 @@ mod tests {
                     max: Vec3::new(90.0, 80.0, 45.0),
                 },
                 owner_id: None,
+                markers: Vec::new(),
             }],
             target_bottles: Vec::new(),
             navmeshes: vec![NavMeshRecord {

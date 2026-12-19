@@ -21,7 +21,7 @@ use crate::scene::{
     build_door_instances, build_swing_door_instances, collect_unique_nif_paths,
     compact_building_footprints, compute_exterior_walk_spawn, emit_refr, finalize_batches,
     finalize_stats, is_refr_initially_enabled, try_build_activator, try_build_container,
-    try_build_furniture, try_build_terminal, try_extract_building_footprint,
+    lookup_furniture_markers, try_build_furniture, try_build_terminal, try_extract_building_footprint,
     try_extract_point_light, try_extract_pwat_plane, try_extract_scene_marker,
     try_extract_trigger_volume, try_promote_scripted_target_bottle, ActivatorInstance,
     BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance, NifCache,
@@ -1070,7 +1070,8 @@ impl WorldStreamer {
                 if let Some(term) = try_build_terminal(esm, refr, aabb) {
                     terminals.push(term);
                 }
-                if let Some(furn) = try_build_furniture(esm, refr, None, aabb) {
+                if let Some(mut furn) = try_build_furniture(esm, refr, None, aabb) {
+                    furn.markers = lookup_furniture_markers(esm, refr, nif_cache);
                     furniture.push(furn);
                 }
                 if let Some(fp) = try_extract_building_footprint(esm, refr, aabb) {

@@ -315,6 +315,8 @@ pub struct FurnitureInstance {
     pub aabb: Aabb,
     /// Owner FormID for beds (`REFR::XOWN` or `CELL::XOWN`); `None` for public chairs/benches.
     pub owner_id: Option<u32>,
+    /// Optional `BSFurnitureMarker` seat/entry offsets parsed from the furniture's NIF (Pack v23+).
+    pub markers: Vec<openbryo_formats::nif::NifFurnitureMarker>,
 }
 
 /// Living World marker or furniture reference (`REFR` patrol point, `FURN` chair/bed, or named quest marker)
@@ -1093,7 +1095,8 @@ fn load_interior_scene(
             if let Some(term) = try_build_terminal(esm, refr, aabb) {
                 terminals.push(term);
             }
-            if let Some(furn) = try_build_furniture(esm, refr, cell.owner_id, aabb) {
+            if let Some(mut furn) = try_build_furniture(esm, refr, cell.owner_id, aabb) {
+                furn.markers = lookup_furniture_markers(esm, refr, nif_cache);
                 furniture.push(furn);
             }
         } else {
@@ -1134,6 +1137,7 @@ fn load_interior_scene(
                     enable_parent_id: None,
                     enable_parent_flags: 0,
                     initially_disabled: false,
+                    starts_dead: false,
                 });
             }
         }
@@ -1534,7 +1538,8 @@ fn load_exterior_scene(
             if let Some(term) = try_build_terminal(esm, refr, aabb) {
                 terminals.push(term);
             }
-            if let Some(furn) = try_build_furniture(esm, refr, None, aabb) {
+            if let Some(mut furn) = try_build_furniture(esm, refr, None, aabb) {
+                furn.markers = lookup_furniture_markers(esm, refr, nif_cache);
                 furniture.push(furn);
             }
             if let Some(fp) = try_extract_building_footprint(esm, refr, aabb) {
@@ -2086,7 +2091,27 @@ pub(crate) fn try_build_furniture(
         rot_z: refr.rot[2],
         aabb,
         owner_id,
+        markers: Vec::new(),
     })
+}
+
+pub(crate) fn lookup_furniture_markers(
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    nif_cache: &mut NifCache,
+) -> Vec<openbryo_formats::nif::NifFurnitureMarker> {
+    let Some(base) = esm.base_objects.get(&refr.base_id) else {
+        return Vec::new();
+    };
+    let Some(model) = base.model.as_deref() else {
+        return Vec::new();
+    };
+    let key = openbryo_formats::normalize_vfs_path(model);
+    nif_cache
+        .get(&key)
+        .and_then(|o| o.as_ref())
+        .map(|nif| nif.furniture_markers.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn try_build_furniture_fallback(

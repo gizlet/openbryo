@@ -9,7 +9,7 @@ use openbryo_formats::esm::{
     eval_conditions_with_esm, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
     PACK_TYPE_ACCOMPANY, PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_ESCORT,
     PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW, PACK_TYPE_GUARD, PACK_TYPE_PATROL,
-    PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT, PACK_TYPE_WANDER,
+    FurnitureKind, PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT, PACK_TYPE_WANDER,
 };
 use openbryo_formats::math::Vec3;
 
@@ -65,6 +65,39 @@ pub fn actor_facing_yaw_rad(dx: f32, dy: f32, is_creature: bool) -> f32 {
     } else {
         dy.atan2(-dx)
     }
+}
+
+/// Resolve world-space seating/sleeping/working position & heading for furniture `fid`,
+/// applying its parsed `BSFurnitureMarker` offset & orientation when present (falling back to
+/// `SceneMarker::pos` / `rot_z`).
+fn resolve_furniture_slot(
+    scene: &Scene,
+    marker_by_id: &HashMap<u32, usize>,
+    fid: u32,
+    fallback_pos: Vec3,
+) -> (Vec3, Option<f32>, FurnitureKind) {
+    if let Some(furn) = scene.furniture.iter().find(|f| f.form_id == fid) {
+        if let Some(fm) = furn.markers.first() {
+            let (s, c) = furn.rot_z.sin_cos();
+            // REFR Euler rot_z rotates CW around +Z (`Mat3::from_refr_euler`).
+            let world_off = Vec3::new(
+                fm.offset.x * c + fm.offset.y * s,
+                -fm.offset.x * s + fm.offset.y * c,
+                fm.offset.z,
+            );
+            return (
+                furn.pos.add(world_off),
+                Some(furn.rot_z + fm.orientation_rad),
+                furn.kind,
+            );
+        }
+        return (furn.pos, Some(furn.rot_z), furn.kind);
+    }
+    if let Some(&mi) = marker_by_id.get(&fid) {
+        let m = &scene.markers[mi];
+        return (m.pos, Some(m.rot_z), m.furniture_kind);
+    }
+    (fallback_pos, None, FurnitureKind::Chair)
 }
 
 /// Smoothly rotate `current` yaw toward `target` yaw by at most `max_delta` radians.
@@ -123,6 +156,8 @@ pub fn apply_actor_gaze_toward(
             | ActorAiState::Chase
             | ActorAiState::Attack
             | ActorAiState::Sit
+            | ActorAiState::Sleep
+            | ActorAiState::Work
     );
     if !body_locked && rel_yaw.abs() > PIVOT_THRESHOLD && pivot_rate > 0.0 {
         let step = if dt > 0.0 { dt * pivot_rate } else { std::f32::consts::PI };
@@ -767,20 +802,18 @@ impl RadiantAiState {
                         if let Some(fid) = target_furn_id {
                             self.actors[i].is_seated = true;
                             self.actors[i].seated_furniture_ref_id = Some(fid);
-                            rt.pos = dest;
-                            rt.state = ActorAiState::Sit;
-                            let furn_rot = self
-                                .marker_by_id
-                                .get(&fid)
-                                .map(|&mi| scene.markers[mi].rot_z)
-                                .or_else(|| {
-                                    scene
-                                        .furniture
-                                        .iter()
-                                        .find(|f| f.form_id == fid)
-                                        .map(|f| f.rot_z)
-                                });
-                            if let Some(rz) = furn_rot {
+                            let (fpos, frot, fkind) = resolve_furniture_slot(scene, &self.marker_by_id, fid, dest);
+                            rt.pos = fpos;
+                            rt.state = if fkind.is_bed() {
+                                ActorAiState::Sleep
+                            } else if pack_type == PACK_TYPE_USE_ITEM_AT
+                                && fkind == FurnitureKind::Other
+                            {
+                                ActorAiState::Work
+                            } else {
+                                ActorAiState::Sit
+                            };
+                            if let Some(rz) = frot {
                                 rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, rz, dt * 5.0);
                             }
                             rt.update_aabb_public(actor);
@@ -1474,9 +1507,16 @@ impl RadiantAiState {
             if let Some(fi) = furn_idx {
                 let m = &scene.markers[fi];
                 self.actors[actor_idx].seated_furniture_ref_id = Some(m.form_id);
-                rt.pos = m.pos;
-                rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, m.rot_z, dt * 4.0);
-                rt.state = ActorAiState::Sit;
+                let (fpos, frot, fkind) = resolve_furniture_slot(scene, &self.marker_by_id, m.form_id, m.pos);
+                rt.pos = fpos;
+                rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, frot.unwrap_or(m.rot_z), dt * 4.0);
+                rt.state = if is_sleep || fkind.is_bed() {
+                    ActorAiState::Sleep
+                } else if fkind == FurnitureKind::Other {
+                    ActorAiState::Work
+                } else {
+                    ActorAiState::Sit
+                };
             } else {
                 self.actors[actor_idx].seated_furniture_ref_id = None;
                 rt.state = ActorAiState::Idle;
@@ -1506,7 +1546,12 @@ impl RadiantAiState {
         if self.actors[actor_idx].pause_timer > 0.0 {
             self.actors[actor_idx].pause_timer = (self.actors[actor_idx].pause_timer - dt).max(0.0);
             if self.actors[actor_idx].is_seated {
-                rt.state = ActorAiState::Sit;
+                if !matches!(
+                    rt.state,
+                    ActorAiState::Sit | ActorAiState::Sleep | ActorAiState::Work
+                ) {
+                    rt.state = ActorAiState::Sit;
+                }
             } else {
                 rt.state = ActorAiState::Idle;
             }
@@ -1582,10 +1627,19 @@ impl RadiantAiState {
             self.actors[actor_idx].pause_timer = pause;
             self.actors[actor_idx].clear_path();
             if let Some(fi) = self.actors[actor_idx].claimed_furniture_idx {
+                let m = &scene.markers[fi];
                 self.actors[actor_idx].is_seated = true;
-                self.actors[actor_idx].seated_furniture_ref_id = Some(scene.markers[fi].form_id);
-                rt.yaw_rad = scene.markers[fi].rot_z;
-                rt.state = ActorAiState::Sit;
+                self.actors[actor_idx].seated_furniture_ref_id = Some(m.form_id);
+                let (fpos, frot, fkind) = resolve_furniture_slot(scene, &self.marker_by_id, m.form_id, m.pos);
+                rt.pos = fpos;
+                rt.yaw_rad = frot.unwrap_or(m.rot_z);
+                rt.state = if fkind.is_bed() {
+                    ActorAiState::Sleep
+                } else if fkind == FurnitureKind::Other {
+                    ActorAiState::Work
+                } else {
+                    ActorAiState::Sit
+                };
                 rt.update_aabb_public(actor);
             } else {
                 self.actors[actor_idx].is_seated = false;
@@ -1994,7 +2048,7 @@ mod tests {
             dt: 0.0,
             hostile_by_default: false,
             faction: FactionGroup::Neutral,
-            has_ranged_weapon: false,
+            has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -2138,7 +2192,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0050_0001],
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
 

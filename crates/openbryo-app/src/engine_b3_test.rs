@@ -360,9 +360,9 @@ pub fn run_audit_esm(
                 return Err(format!("M7a record table {name} is empty on raw ESM"));
             }
         }
-        if sig_counts.len() >= 108 && parsed_sigs < 88 {
+        if sig_counts.len() >= 108 && parsed_sigs < 89 {
             return Err(format!(
-                "expected >= 88/108 parsed ESM signatures, got {parsed_sigs}/{}",
+                "expected >= 89/108 parsed ESM signatures, got {parsed_sigs}/{}",
                 sig_counts.len()
             ));
         }

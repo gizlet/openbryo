@@ -149,11 +149,61 @@ pub struct SkeletonNode {
 }
 
 /// Hierarchical bone pose parsed from an actor `skeleton.nif`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollBody {
+    pub bone_name_lower: String,
+    pub node_idx: Option<usize>,
+    pub radius: f32,
+    pub half_height: f32,
+    pub local_offset: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RagdollConstraintKind {
+    Ragdoll,
+    LimitedHinge,
+    Malleable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollConstraint {
+    pub body_a: usize,
+    pub body_b: usize,
+    pub kind: RagdollConstraintKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NifRagdollRig {
+    pub bodies: Vec<RagdollBody>,
+    pub constraints: Vec<RagdollConstraint>,
+}
+
+/// One animation clip layer sampled during blended skeleton evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct ClipLayer<'a> {
+    pub clip: &'a KfClip,
+    pub time: f32,
+    pub looping: bool,
+    pub weight: f32,
+}
+
+/// Additive head/neck/spine/jaw gaze & lip-sync offsets applied after clip blending.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadGazePose {
+    pub head_pitch_rad: f32,
+    pub head_yaw_rad: f32,
+    pub head_roll_rad: f32,
+    pub spine_pitch_rad: f32,
+    pub jaw_open_rad: f32,
+}
+
+/// Hierarchical bone pose parsed from an actor `skeleton.nif`.
 #[derive(Clone, Debug, Default)]
 pub struct NifSkeleton {
     pub nodes: Vec<SkeletonNode>,
     pub root_idx: Option<usize>,
     pub bones: HashMap<String, Transform>,
+    pub ragdoll: Option<NifRagdollRig>,
 }
 
 impl NifSkeleton {
@@ -174,11 +224,70 @@ impl NifSkeleton {
             nodes,
             root_idx,
             bones,
+            ragdoll: None,
         }
     }
 
     pub fn bone(&self, name: &str) -> Option<Transform> {
         self.bones.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    pub fn find_node_index(&self, name_lower: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.name_lower == name_lower)
+    }
+
+    pub fn parent_indices(&self) -> Vec<Option<usize>> {
+        let mut parents = vec![None; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            for &c in &n.children {
+                if c < parents.len() {
+                    parents[c] = Some(i);
+                }
+            }
+        }
+        parents
+    }
+
+    /// Build a boolean mask over `self.nodes` marking upper-body bones (descendants of
+    /// `Bip01 Spine` / `NPC Spine`, excluding pelvis/legs/thighs/calves/feet/toes).
+    pub fn compute_upper_body_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.nodes.len()];
+        fn mark(nodes: &[SkeletonNode], idx: usize, in_upper: bool, mask: &mut [bool]) {
+            if idx >= nodes.len() {
+                return;
+            }
+            let nl = nodes[idx].name_lower.as_str();
+            let is_lower = nl.contains("pelvis")
+                || nl.contains("thigh")
+                || nl.contains("calf")
+                || nl.contains("foot")
+                || nl.contains("toe")
+                || nl.contains("leg");
+            let now_upper = if is_lower {
+                false
+            } else {
+                in_upper
+                    || nl == "bip01 spine"
+                    || nl == "npc spine"
+                    || nl.contains("spine")
+                    || nl.contains("clavicle")
+                    || nl.contains("upperarm")
+                    || nl.contains("forearm")
+                    || nl.contains("hand")
+                    || nl.contains("finger")
+                    || nl.contains("neck")
+                    || nl.contains("head")
+                    || nl == "weapon"
+            };
+            mask[idx] = now_upper;
+            for &c in &nodes[idx].children {
+                mark(nodes, c, now_upper, mask);
+            }
+        }
+        if let Some(root) = self.root_idx {
+            mark(&self.nodes, root, false, &mut mask);
+        }
+        mask
     }
 
     /// Evaluate hierarchical world-space bone transforms driven by a `.kf` clip at `time` (seconds).
@@ -375,8 +484,188 @@ impl NifSkeleton {
         (out, animated_bones)
     }
 
+    /// Evaluate two-layer blended `.kf` pose (`prev_base` cross-faded into `base`, then `upper`
+    /// overlaid on `upper_mask` or tracks with strictly higher priority, followed by gaze/lip-sync)
+    /// directly into a flat node-indexed `out_world` slice (zero per-frame `HashMap` allocations).
+    /// Returns the number of bones driven by animation tracks.
+    pub fn evaluate_blended_into(
+        &self,
+        base: Option<ClipLayer<'_>>,
+        prev_base: Option<ClipLayer<'_>>,
+        upper: Option<ClipLayer<'_>>,
+        upper_mask: Option<&[bool]>,
+        gaze: HeadGazePose,
+        out_world: &mut Vec<Transform>,
+    ) -> usize {
+        let n = self.nodes.len();
+        out_world.resize(n, Transform::IDENTITY);
+        let Some(root) = self.root_idx else {
+            return 0;
+        };
+        if root >= n {
+            return 0;
+        }
+        fn prep_layer<'a>(layer: ClipLayer<'a>) -> (f32, Option<&'a str>, bool) {
+            let norm_t = if layer.looping {
+                layer.clip.normalize_time(layer.time)
+            } else {
+                let dur = layer.clip.duration.max(0.0);
+                let freq = if layer.clip.frequency > 0.01 {
+                    layer.clip.frequency
+                } else {
+                    1.0
+                };
+                (layer.time.max(0.0) * freq).clamp(0.0, dur)
+            };
+            let accum_lower = layer.clip.accum_root.as_deref();
+            let nonaccum_has_trans = accum_lower
+                .and_then(|a| {
+                    let nm = format!("{a} nonaccum");
+                    layer.clip.sample_bone_lower(&nm, norm_t)
+                })
+                .and_then(|s| s.translation)
+                .is_some();
+            (norm_t, accum_lower, nonaccum_has_trans)
+        }
+        let b_meta = base.map(prep_layer);
+        let p_meta = prev_base.map(prep_layer);
+        let u_meta = upper.map(prep_layer);
+
+        let sample_node = |node: &SkeletonNode,
+                           clip: &KfClip,
+                           norm_t: f32,
+                           accum_lower: Option<&str>,
+                           nonaccum_has_trans: bool|
+         -> (Transform, bool, u8) {
+            let mut xf = node.local_xform;
+            let is_accum = Some(node.name_lower.as_str()) == accum_lower;
+            if let Some(tr) = clip.tracks.get(&node.name_lower) {
+                let sample = tr.sample(norm_t);
+                if let Some(q) = sample.rotation {
+                    xf.rotation = q.to_mat3();
+                }
+                if let Some(tv) = sample.translation {
+                    if is_accum {
+                        xf.translation = if nonaccum_has_trans {
+                            Vec3::ZERO
+                        } else {
+                            Vec3::new(0.0, 0.0, tv.z)
+                        };
+                    } else {
+                        xf.translation = tv;
+                    }
+                } else if is_accum && nonaccum_has_trans {
+                    xf.translation = Vec3::ZERO;
+                }
+                if let Some(sc) = sample.scale {
+                    xf.scale = sc;
+                }
+                (xf, true, tr.priority)
+            } else {
+                if is_accum && nonaccum_has_trans {
+                    xf.translation = Vec3::ZERO;
+                }
+                (xf, false, 0)
+            }
+        };
+
+        let apply_speak = gaze.head_pitch_rad.abs() > 1e-4
+            || gaze.head_yaw_rad.abs() > 1e-4
+            || gaze.head_roll_rad.abs() > 1e-4
+            || gaze.spine_pitch_rad.abs() > 1e-4
+            || gaze.jaw_open_rad.abs() > 1e-4;
+        let has_bip01_head = apply_speak
+            && self.nodes.iter().any(|nd| {
+                matches!(
+                    nd.name_lower.as_str(),
+                    "bip01 head" | "npc head" | "bip01 neck" | "npc neck"
+                )
+            });
+
+        let mut local_xforms = Vec::with_capacity(n);
+        let mut animated_bones = 0usize;
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            let mut xf = node.local_xform;
+            let mut base_prio = 0u8;
+            let mut driven = false;
+
+            if let (Some(bl), Some((bt, ba, bna))) = (base, b_meta) {
+                let (bxf, bhit, bprio) = sample_node(node, bl.clip, bt, ba, bna);
+                base_prio = bprio;
+                if bhit {
+                    driven = true;
+                }
+                if let (Some(pl), Some((pt, pa, pna))) = (prev_base, p_meta) {
+                    let alpha = bl.weight.clamp(0.0, 1.0);
+                    if alpha < 0.999 {
+                        let (pxf, phit, pprio) = sample_node(node, pl.clip, pt, pa, pna);
+                        if phit {
+                            driven = true;
+                            base_prio = base_prio.max(pprio);
+                        }
+                        xf = blend_transform(&pxf, &bxf, alpha);
+                    } else {
+                        xf = bxf;
+                    }
+                } else {
+                    let w = bl.weight.clamp(0.0, 1.0);
+                    xf = if w < 0.999 {
+                        blend_transform(&node.local_xform, &bxf, w)
+                    } else {
+                        bxf
+                    };
+                }
+            }
+
+            if let (Some(ul), Some((ut, ua, una))) = (upper, u_meta) {
+                let uw = ul.weight.clamp(0.0, 1.0);
+                if uw > 1e-4 {
+                    if let Some(utr) = ul.clip.tracks.get(&node.name_lower) {
+                        let in_mask = upper_mask.map_or(true, |m| m.get(i).copied().unwrap_or(false));
+                        if in_mask || utr.priority > base_prio {
+                            let (uxf, _, _) = sample_node(node, ul.clip, ut, ua, una);
+                            xf = if uw >= 0.999 {
+                                uxf
+                            } else {
+                                blend_transform(&xf, &uxf, uw)
+                            };
+                            driven = true;
+                        }
+                    }
+                }
+            }
+
+            if driven {
+                animated_bones += 1;
+            }
+
+            if apply_speak {
+                apply_gaze_to_node(
+                    &node.name_lower,
+                    &mut xf,
+                    gaze,
+                    has_bip01_head,
+                    &self.bones,
+                );
+            }
+            local_xforms.push(xf);
+        }
+
+        compute_skel_world_custom(
+            &self.nodes,
+            &local_xforms,
+            root,
+            Transform::IDENTITY,
+            true,
+            out_world,
+        );
+        animated_bones
+    }
+
     /// Return a copy of this skeleton with humanoid arms lowered from the stiff
-    /// T/A-pose into a relaxed standing posture (only affects `Bip01 L/R UpperArm` subtrees).
+    /// T/A-pose into a relaxed standing posture (only affects `Bip01 L/R UpperArm` subtrees),
+    /// updating `nodes[i].local_xform` consistently so `bones` and `nodes` always agree.
     pub fn with_relaxed_humanoid_arms(&self) -> Self {
         let mut out = self.clone();
         let Some(root) = out.root_idx else {
@@ -384,8 +673,9 @@ impl NifSkeleton {
         };
         let mut world = vec![Transform::IDENTITY; out.nodes.len()];
         compute_skel_world(&out.nodes, root, Transform::IDENTITY, true, &mut world);
+        let parents = out.parent_indices();
+        let mut modified = Vec::new();
 
-        // Find left/right upper arm nodes and pivot their subtrees downward toward -Z.
         let l_arm = out
             .nodes
             .iter()
@@ -396,18 +686,17 @@ impl NifSkeleton {
             .position(|n| n.name_lower == "bip01 r upperarm");
         if let Some(idx) = l_arm {
             let pivot = world[idx].translation;
-            // Left arm points roughly along -X; rotating by -48 deg around +Y lowers it cleanly to side.
             let rot = Mat3::from_axis_angle(Vec3::Y, -48.0_f32.to_radians());
             pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+            modified.push(idx);
         }
         if let Some(idx) = r_arm {
             let pivot = world[idx].translation;
-            // Right arm points roughly along +X; rotating by +48 deg around +Y lowers it cleanly to side.
             let rot = Mat3::from_axis_angle(Vec3::Y, 48.0_f32.to_radians());
             pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+            modified.push(idx);
         }
 
-        // Slightly bend forearms forward (+Y) for a natural idle posture.
         let l_fore = out
             .nodes
             .iter()
@@ -420,13 +709,27 @@ impl NifSkeleton {
             let pivot = world[idx].translation;
             let rot = Mat3::from_axis_angle(Vec3::X, 16.0_f32.to_radians());
             pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+            modified.push(idx);
         }
         if let Some(idx) = r_fore {
             let pivot = world[idx].translation;
             let rot = Mat3::from_axis_angle(Vec3::X, 16.0_f32.to_radians());
             pivot_subtree(&out.nodes, idx, pivot, rot, &mut world);
+            modified.push(idx);
         }
 
+        // Write modified world transforms back into `local_xform` and recompute world cache from `nodes`.
+        for idx in modified {
+            let parent_w = parents
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(|p| world[p])
+                .unwrap_or(Transform::IDENTITY);
+            out.nodes[idx].local_xform = parent_w.inverse().combine(&world[idx]);
+        }
+
+        compute_skel_world(&out.nodes, root, Transform::IDENTITY, true, &mut world);
         out.bones.clear();
         for (i, n) in out.nodes.iter().enumerate() {
             if !n.name_lower.is_empty() {
@@ -434,6 +737,160 @@ impl NifSkeleton {
             }
         }
         out
+    }
+
+    /// Evaluate an articulated skeletal collapse pose (`progress` in `0.0..=1.0`) directly into
+    /// a flat node-indexed `world` slice.
+    pub fn evaluate_death_collapse_into(
+        &self,
+        progress: f32,
+        is_creature: bool,
+        world: &mut Vec<Transform>,
+    ) -> usize {
+        world.resize(self.nodes.len(), Transform::IDENTITY);
+        let Some(root) = self.root_idx else {
+            return 0;
+        };
+        if root >= self.nodes.len() {
+            return 0;
+        }
+        let t = progress.clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t) * (1.0 - t);
+        compute_skel_world(&self.nodes, root, Transform::IDENTITY, true, world);
+
+        let mut moved = 0usize;
+        if !is_creature {
+            // Note: `self` is the unrelaxed bind skeleton, so drop upper arms ~58-64 deg
+            // around Y (matching `with_relaxed_humanoid_arms` + slack) before laying supine.
+            let knee_bend = (t * 1.45).min(1.0);
+            for (bname, y_deg, x_deg) in [
+                ("bip01 l thigh", -7.0f32, 10.0f32),
+                ("bip01 r thigh", 8.0f32, 6.0f32),
+            ] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::Y, y_deg.to_radians() * ease)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, x_deg.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                }
+            }
+            for (bname, deg) in [("bip01 l calf", -24.0f32), ("bip01 r calf", -14.0f32)] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, deg.to_radians() * knee_bend);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                }
+            }
+            for (bname, angle_deg) in [
+                ("bip01 spine", 6.0f32),
+                ("bip01 spine1", 4.0f32),
+                ("bip01 head", -14.0f32),
+            ] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, angle_deg.to_radians() * ease);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                }
+            }
+            for (bname, y_deg, x_deg) in [
+                ("bip01 l upperarm", -58.0f32, 14.0f32),
+                ("bip01 r upperarm", 64.0f32, 8.0f32),
+                ("bip01 l forearm", 0.0f32, -12.0f32),
+                ("bip01 r forearm", 0.0f32, 10.0f32),
+            ] {
+                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::Y, y_deg.to_radians() * ease)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, x_deg.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                }
+            }
+            // Pivot near mid-body (z=60) so the collapsed corpse stays centered over its
+            // spawn point (e.g. on tables/stairs) rather than cantilevering off one edge.
+            let body_root = self
+                .nodes
+                .iter()
+                .position(|n| n.name_lower == "bip01 nonaccum")
+                .or_else(|| self.nodes.iter().position(|n| n.name_lower == "bip01 pelvis"))
+                .unwrap_or(root);
+            let pivot = Vec3::new(0.0, 0.0, 60.0);
+            let fall_rot = Mat3::from_axis_angle(Vec3::X, -88.0_f32.to_radians() * ease)
+                .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, 6.0_f32.to_radians() * ease));
+            pivot_subtree(&self.nodes, body_root, pivot, fall_rot, world);
+            let drop_z = -50.0 * ease;
+            for xf in world.iter_mut() {
+                xf.translation.z = (xf.translation.z + drop_z).max(2.0);
+            }
+            moved += 1;
+        } else {
+            // Articulated creature collapse: buckle legs/knees, curl spine/tail/neck/head,
+            // flop arms/wings/claws, and settle pelvis onto the ground instead of rigid-rolling.
+            let leg_bend = (t * 1.4).min(1.0);
+            for (idx, node) in self.nodes.iter().enumerate() {
+                let nl = node.name_lower.as_str();
+                if nl.contains("calf") || nl.contains("shin") || nl.contains("knee") || nl.contains("hock") {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, -46.0_f32.to_radians() * leg_bend);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                } else if nl.contains("thigh") || nl.contains("uleg") || nl.contains("hindleg1") || nl.contains("frontleg1") {
+                    let side = if nl.contains(" l ") || nl.contains("left") || nl.contains("_l_") {
+                        -1.0f32
+                    } else if nl.contains(" r ") || nl.contains("right") || nl.contains("_r_") {
+                        1.0f32
+                    } else {
+                        0.0
+                    };
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, 28.0_f32.to_radians() * leg_bend)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, side * 22.0_f32.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                } else if nl.contains("upperarm") || nl.contains("forearm") || nl.contains("claw") || nl.contains("wing") {
+                    let side = if nl.contains(" l ") || nl.contains("left") { -1.0f32 } else { 1.0f32 };
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::Y, side * 26.0_f32.to_radians() * ease)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, 20.0_f32.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                } else if nl.contains("spine") || nl.contains("neck") {
+                    let pivot = world[idx].translation;
+                    let rot = Mat3::from_axis_angle(Vec3::X, 14.0_f32.to_radians() * ease)
+                        .mul_mat3(&Mat3::from_axis_angle(Vec3::Z, 8.0_f32.to_radians() * ease));
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                } else if nl.contains("head") || nl.contains("tail") {
+                    let pivot = world[idx].translation;
+                    let ang = if nl.contains("head") { -20.0f32 } else { -12.0f32 };
+                    let rot = Mat3::from_axis_angle(Vec3::X, ang.to_radians() * ease);
+                    pivot_subtree(&self.nodes, idx, pivot, rot, world);
+                    moved += 1;
+                }
+            }
+            let pelvis_idx = self
+                .nodes
+                .iter()
+                .position(|n| {
+                    n.name_lower.contains("pelvis")
+                        || n.name_lower.contains("nonaccum")
+                        || n.name_lower == "npc com"
+                        || n.name_lower == "bip01"
+                })
+                .unwrap_or(root);
+            let pivot = Vec3::new(0.0, 0.0, 12.0);
+            let roll_rot = Mat3::from_axis_angle(Vec3::Y, 64.0_f32.to_radians() * ease)
+                .mul_mat3(&Mat3::from_axis_angle(Vec3::X, -18.0_f32.to_radians() * ease));
+            pivot_subtree(&self.nodes, pelvis_idx, pivot, roll_rot, world);
+            for xf in world.iter_mut() {
+                xf.translation.z = (xf.translation.z - 10.0 * ease).max(1.5);
+            }
+            moved += 1;
+        }
+        moved
     }
 
     /// Evaluate an articulated skeletal collapse pose (`progress` in `0.0..=1.0`) for actors
@@ -444,85 +901,11 @@ impl NifSkeleton {
         progress: f32,
         is_creature: bool,
     ) -> (HashMap<String, Transform>, usize) {
-        let Some(root) = self.root_idx else {
-            return (self.bones.clone(), 0);
-        };
-        if root >= self.nodes.len() {
+        let mut world = Vec::new();
+        let moved = self.evaluate_death_collapse_into(progress, is_creature, &mut world);
+        if moved == 0 {
             return (self.bones.clone(), 0);
         }
-        let t = progress.clamp(0.0, 1.0);
-        // Smooth ease-out curve so collapse accelerates with gravity then settles cleanly.
-        let ease = 1.0 - (1.0 - t) * (1.0 - t);
-        let mut world = vec![Transform::IDENTITY; self.nodes.len()];
-        compute_skel_world(&self.nodes, root, Transform::IDENTITY, true, &mut world);
-
-        let mut moved = 0usize;
-        if !is_creature {
-            // 1. Buckle knees first as the actor drops.
-            let knee_bend = (t * 1.45).min(1.0);
-            for (bname, axis_sign) in [("bip01 l calf", 1.0f32), ("bip01 r calf", 1.0f32)] {
-                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
-                    let pivot = world[idx].translation;
-                    let rot = Mat3::from_axis_angle(Vec3::X, axis_sign * -52.0_f32.to_radians() * knee_bend);
-                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
-                    moved += 1;
-                }
-            }
-            // 2. Curl spine & head slightly as torso hits the dust.
-            for (bname, angle_deg) in [
-                ("bip01 spine", 22.0f32),
-                ("bip01 spine1", 16.0f32),
-                ("bip01 head", -18.0f32),
-            ] {
-                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
-                    let pivot = world[idx].translation;
-                    let rot = Mat3::from_axis_angle(Vec3::X, angle_deg.to_radians() * ease);
-                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
-                    moved += 1;
-                }
-            }
-            // 3. Flop upper arms outward & down to rest beside the body.
-            for (bname, y_deg, x_deg) in [
-                ("bip01 l upperarm", -28.0f32, 34.0f32),
-                ("bip01 r upperarm", 32.0f32, 26.0f32),
-                ("bip01 l forearm", 0.0f32, 24.0f32),
-                ("bip01 r forearm", 0.0f32, 18.0f32),
-            ] {
-                if let Some(idx) = self.nodes.iter().position(|n| n.name_lower == bname) {
-                    let pivot = world[idx].translation;
-                    let rot = Mat3::from_axis_angle(Vec3::Y, y_deg.to_radians() * ease)
-                        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, x_deg.to_radians() * ease));
-                    pivot_subtree(&self.nodes, idx, pivot, rot, &mut world);
-                    moved += 1;
-                }
-            }
-            // 4. Lower and recline the pelvis/body naturally onto the ground (Z ~= 12u).
-            let pelvis_idx = self
-                .nodes
-                .iter()
-                .position(|n| n.name_lower == "bip01 pelvis" || n.name_lower == "bip01 nonaccum")
-                .unwrap_or(root);
-            let pivot = Vec3::new(0.0, 0.0, 12.0);
-            let fall_rot = Mat3::from_axis_angle(Vec3::X, -82.0_f32.to_radians() * ease)
-                .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, 10.0_f32.to_radians() * ease));
-            pivot_subtree(&self.nodes, pelvis_idx, pivot, fall_rot, &mut world);
-            let drop_z = -6.0 * ease;
-            for xf in &mut world {
-                xf.translation.z = (xf.translation.z + drop_z).max(2.0);
-            }
-            moved += 1;
-        } else {
-            // Creature collapse: roll onto side and slump close to ground.
-            let pivot = Vec3::new(0.0, 0.0, 14.0);
-            let roll_rot = Mat3::from_axis_angle(Vec3::Y, 78.0_f32.to_radians() * ease)
-                .mul_mat3(&Mat3::from_axis_angle(Vec3::X, -14.0_f32.to_radians() * ease));
-            pivot_subtree(&self.nodes, root, pivot, roll_rot, &mut world);
-            for xf in &mut world {
-                xf.translation.z = (xf.translation.z - 8.0 * ease).max(1.5);
-            }
-            moved += 1;
-        }
-
         let mut out = HashMap::with_capacity(self.nodes.len());
         for (i, n) in self.nodes.iter().enumerate() {
             if !n.name_lower.is_empty() {
@@ -530,6 +913,66 @@ impl NifSkeleton {
             }
         }
         (out, moved)
+    }
+}
+
+#[inline]
+fn blend_transform(a: &Transform, b: &Transform, t: f32) -> Transform {
+    let qa = Quat::from_mat3(&a.rotation);
+    let qb = Quat::from_mat3(&b.rotation);
+    Transform {
+        translation: a.translation.lerp(b.translation, t),
+        rotation: qa.slerp(qb, t).to_mat3(),
+        scale: a.scale + (b.scale - a.scale) * t,
+    }
+}
+
+fn apply_gaze_to_node(
+    name_lower: &str,
+    xf: &mut Transform,
+    gaze: HeadGazePose,
+    has_bip01_head: bool,
+    bind_bones: &HashMap<String, Transform>,
+) {
+    if name_lower == "bip01 head" || name_lower == "npc head" {
+        let nod = Mat3::from_axis_angle(Vec3::Z, -gaze.head_pitch_rad * 0.70);
+        let turn = Mat3::from_axis_angle(Vec3::X, -gaze.head_yaw_rad * 0.60);
+        let tilt = Mat3::from_axis_angle(Vec3::Y, gaze.head_roll_rad);
+        xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn).mul_mat3(&tilt);
+    } else if name_lower == "bip01 neck" || name_lower == "npc neck" {
+        let nod = Mat3::from_axis_angle(Vec3::Z, -gaze.head_pitch_rad * 0.30);
+        let turn = Mat3::from_axis_angle(Vec3::X, -gaze.head_yaw_rad * 0.30);
+        let tilt = Mat3::from_axis_angle(Vec3::Y, gaze.head_roll_rad * 0.30);
+        xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn).mul_mat3(&tilt);
+    } else if name_lower == "bip01 spine2" {
+        let lean = Mat3::from_axis_angle(Vec3::Z, gaze.spine_pitch_rad * 0.55);
+        let turn = Mat3::from_axis_angle(Vec3::X, -gaze.head_yaw_rad * 0.10);
+        xf.rotation = xf.rotation.mul_mat3(&lean).mul_mat3(&turn);
+    } else if name_lower == "bip01 spine1" {
+        let lean = Mat3::from_axis_angle(Vec3::Z, gaze.spine_pitch_rad * 0.55);
+        xf.rotation = xf.rotation.mul_mat3(&lean);
+    } else if gaze.jaw_open_rad.abs() > 1e-4
+        && (name_lower == "bip01 jaw" || name_lower == "npc jaw" || name_lower.contains("jaw"))
+    {
+        let jaw = Mat3::from_axis_angle(Vec3::Z, gaze.jaw_open_rad);
+        xf.rotation = xf.rotation.mul_mat3(&jaw);
+    } else if !has_bip01_head
+        && is_creature_head_bone(name_lower)
+        && (gaze.head_yaw_rad.abs() > 1e-4 || gaze.head_pitch_rad.abs() > 1e-4)
+    {
+        let (up_axis, left_axis) = bind_bones
+            .get(name_lower)
+            .map(|bw| {
+                let inv = bw.rotation.transpose();
+                (
+                    inv.mul_vec3(Vec3::Z).normalize_or_z(),
+                    inv.mul_vec3(Vec3::new(-1.0, 0.0, 0.0)).normalize_or_z(),
+                )
+            })
+            .unwrap_or((Vec3::Z, Vec3::X));
+        let turn = Mat3::from_axis_angle(up_axis, -gaze.head_yaw_rad * 0.65);
+        let nod = Mat3::from_axis_angle(left_axis, -gaze.head_pitch_rad * 0.55);
+        xf.rotation = xf.rotation.mul_mat3(&turn).mul_mat3(&nod);
     }
 }
 
@@ -694,6 +1137,7 @@ struct ParsedGeom {
 
 struct ParsedSkinInstance {
     data_idx: i32,
+    skin_partition_idx: i32,
     bones: Vec<i32>,
 }
 
@@ -732,11 +1176,18 @@ pub fn parse_nif_skeleton(data: &[u8]) -> Result<NifSkeleton> {
 
     let mut nodes = Vec::new();
     let mut visited = vec![false; ctx.block_slices.len()];
+    let mut block_to_skel_node = HashMap::new();
     let mut root_idx = None;
 
     for &root in &parsed.roots {
         if root >= 0 && (root as usize) < ctx.block_slices.len() {
-            if let Some(r_id) = build_skeleton_tree(&ctx, root as usize, &mut visited, &mut nodes) {
+            if let Some(r_id) = build_skeleton_tree(
+                &ctx,
+                root as usize,
+                &mut visited,
+                &mut nodes,
+                &mut block_to_skel_node,
+            ) {
                 root_idx = Some(r_id);
                 break;
             }
@@ -754,10 +1205,166 @@ pub fn parse_nif_skeleton(data: &[u8]) -> Result<NifSkeleton> {
         }
     }
 
+    let ragdoll = parse_ragdoll_rig_from_ctx(&ctx, &nodes, &block_to_skel_node);
+
     Ok(NifSkeleton {
         nodes,
         root_idx,
         bones,
+        ragdoll,
+    })
+}
+
+/// Parse only the `NifRagdollRig` (`bhkBlendCollisionObject` / `bhkCollisionObject` bodies +
+/// `bhkRagdollConstraint` / `bhkLimitedHingeConstraint` / `bhkMalleableConstraint` links)
+/// from a skeleton NIF.
+pub fn parse_nif_ragdoll(data: &[u8]) -> Result<Option<NifRagdollRig>> {
+    Ok(parse_nif_skeleton(data)?.ragdoll)
+}
+
+fn parse_ragdoll_rig_from_ctx(
+    ctx: &NifContext<'_>,
+    nodes: &[SkeletonNode],
+    block_to_skel_node: &HashMap<usize, usize>,
+) -> Option<NifRagdollRig> {
+    let mut bodies = Vec::new();
+    let mut body_block_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut constraints = Vec::new();
+
+    for i in 0..ctx.block_slices.len() {
+        let bt = ctx.block_type(i);
+        if matches!(
+            bt,
+            "bhkBlendCollisionObject"
+                | "bhkCollisionObject"
+                | "bhkPCollisionObject"
+                | "bhkSPCollisionObject"
+        ) {
+            let mut r = Reader::new(ctx.block_slices[i]);
+            let (Ok(target), Ok(_flags), Ok(body_ref)) = (r.read_i32(), r.read_u16(), r.read_i32())
+            else {
+                continue;
+            };
+            if target < 0 || body_ref < 0 {
+                continue;
+            }
+            let tidx = target as usize;
+            let bidx = body_ref as usize;
+            if bidx >= ctx.block_slices.len() {
+                continue;
+            }
+            let btype = ctx.block_type(bidx);
+            if btype != "bhkRigidBody" && btype != "bhkRigidBodyT" {
+                continue;
+            }
+            let node_idx = block_to_skel_node.get(&tidx).copied();
+            let bone_name_lower = node_idx
+                .and_then(|ni| nodes.get(ni))
+                .map(|n| n.name_lower.clone())
+                .unwrap_or_default();
+            if bone_name_lower.is_empty() {
+                continue;
+            }
+            let buf = ctx.block_slices[bidx];
+            let (mut radius, mut half_height, mut local_offset) = (4.0f32, 4.0f32, Vec3::ZERO);
+            if buf.len() >= 4 {
+                let sref = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                if sref >= 0 && (sref as usize) < ctx.block_slices.len() {
+                    let st = ctx.block_type(sref as usize);
+                    let sb = ctx.block_slices[sref as usize];
+                    match st {
+                        "bhkCapsuleShape" if sb.len() >= 44 => {
+                            let rad = f32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]);
+                            let p1 = Vec3::new(
+                                f32::from_le_bytes([sb[16], sb[17], sb[18], sb[19]]),
+                                f32::from_le_bytes([sb[20], sb[21], sb[22], sb[23]]),
+                                f32::from_le_bytes([sb[24], sb[25], sb[26], sb[27]]),
+                            );
+                            let p2 = Vec3::new(
+                                f32::from_le_bytes([sb[32], sb[33], sb[34], sb[35]]),
+                                f32::from_le_bytes([sb[36], sb[37], sb[38], sb[39]]),
+                                f32::from_le_bytes([sb[40], sb[41], sb[42], sb[43]]),
+                            );
+                            if rad.is_finite() && rad > 1e-4 {
+                                radius = rad * HAVOK_TO_NIF;
+                            }
+                            let diff = p2.sub(p1).length();
+                            if diff.is_finite() {
+                                half_height = diff * 0.5 * HAVOK_TO_NIF;
+                                local_offset = p1.add(p2).scale(0.5 * HAVOK_TO_NIF);
+                            }
+                        }
+                        "bhkSphereShape" if sb.len() >= 8 => {
+                            let rad = f32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]);
+                            if rad.is_finite() && rad > 1e-4 {
+                                radius = rad * HAVOK_TO_NIF;
+                                half_height = 0.0;
+                            }
+                        }
+                        "bhkBoxShape" if sb.len() >= 28 => {
+                            let hx = f32::from_le_bytes([sb[16], sb[17], sb[18], sb[19]]).abs();
+                            let hy = f32::from_le_bytes([sb[20], sb[21], sb[22], sb[23]]).abs();
+                            let hz = f32::from_le_bytes([sb[24], sb[25], sb[26], sb[27]]).abs();
+                            let m = hx.max(hy).max(hz);
+                            if m.is_finite() && m > 1e-4 {
+                                radius = hx.min(hy).min(hz).max(0.1) * HAVOK_TO_NIF;
+                                half_height = m * HAVOK_TO_NIF;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let out_idx = bodies.len();
+            body_block_to_idx.insert(bidx, out_idx);
+            bodies.push(RagdollBody {
+                bone_name_lower,
+                node_idx,
+                radius: radius.clamp(1.0, 60.0),
+                half_height: half_height.clamp(0.0, 120.0),
+                local_offset,
+            });
+        }
+    }
+
+    if bodies.is_empty() {
+        return None;
+    }
+
+    for i in 0..ctx.block_slices.len() {
+        let kind = match ctx.block_type(i) {
+            "bhkRagdollConstraint" => RagdollConstraintKind::Ragdoll,
+            "bhkLimitedHingeConstraint" => RagdollConstraintKind::LimitedHinge,
+            "bhkMalleableConstraint" => RagdollConstraintKind::Malleable,
+            _ => continue,
+        };
+        let buf = ctx.block_slices[i];
+        if buf.len() < 12 {
+            continue;
+        }
+        let num_ent = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if num_ent < 2 || buf.len() < 4 + num_ent * 4 {
+            continue;
+        }
+        let ea = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let eb = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        if ea >= 0 && eb >= 0 {
+            if let (Some(&ba), Some(&bb)) = (
+                body_block_to_idx.get(&(ea as usize)),
+                body_block_to_idx.get(&(eb as usize)),
+            ) {
+                constraints.push(RagdollConstraint {
+                    body_a: ba,
+                    body_b: bb,
+                    kind,
+                });
+            }
+        }
+    }
+
+    Some(NifRagdollRig {
+        bodies,
+        constraints,
     })
 }
 
@@ -766,6 +1373,7 @@ fn build_skeleton_tree(
     idx: usize,
     visited: &mut [bool],
     out: &mut Vec<SkeletonNode>,
+    block_to_skel_node: &mut HashMap<usize, usize>,
 ) -> Option<usize> {
     if idx >= ctx.block_slices.len() || visited[idx] {
         return None;
@@ -778,6 +1386,7 @@ fn build_skeleton_tree(
         return None;
     };
     let my_id = out.len();
+    block_to_skel_node.insert(idx, my_id);
     out.push(SkeletonNode {
         name_lower: node.header.name.to_ascii_lowercase(),
         local_xform: node.header.transform,
@@ -786,7 +1395,9 @@ fn build_skeleton_tree(
     let mut child_ids = Vec::new();
     for c in node.children {
         if c >= 0 {
-            if let Some(cid) = build_skeleton_tree(ctx, c as usize, visited, out) {
+            if let Some(cid) =
+                build_skeleton_tree(ctx, c as usize, visited, out, block_to_skel_node)
+            {
                 child_ids.push(cid);
             }
         }
@@ -1479,6 +2090,7 @@ impl<'a> NifContext<'a> {
         let mut palette_bones: Vec<(String, Transform)> = Vec::with_capacity(sdata.bones.len());
         let mut vert_influences: Vec<Vec<(u16, f32)>> = vec![Vec::new(); nv];
 
+        let mut bone_to_pal: Vec<Option<(u16, Transform)>> = vec![None; sdata.bones.len()];
         for (bi, sbone) in sdata.bones.iter().enumerate() {
             let bone_ref = inst.bones[bi];
             if bone_ref < 0 {
@@ -1496,10 +2108,43 @@ impl<'a> NifContext<'a> {
             let pal_idx = palette_bones.len() as u16;
             palette_bones.push((bname_lower, sbone.inv_bind));
 
+            // NOTE: `NiSkinData`'s overall `SkinTransform` equals `geom_world^-1` (cancelling the
+            // geometry node's transform); because we emit directly in skeleton-root space without
+            // applying `geom_world`, `bone_world * sbone.inv_bind` is exact without double-transform.
             let comb = bone_world.combine(&sbone.inv_bind);
+            bone_to_pal[bi] = Some((pal_idx, comb));
             for &(vi, w) in &sbone.weights {
                 let idx = vi as usize;
                 if idx < nv && w > 0.0 {
+                    any_weights = true;
+                    let tp = comb.transform_point(src_pos[idx]);
+                    let tn = comb.transform_normal(src_nrm[idx]);
+                    acc_pos[idx] = acc_pos[idx].add(tp.scale(w));
+                    acc_nrm[idx] = acc_nrm[idx].add(tn.scale(w));
+                    w_sum[idx] += w;
+                    vert_influences[idx].push((pal_idx, w));
+                }
+            }
+        }
+
+        // Fallback: when `NiSkinData.has_vertex_weights == 0`, read per-vertex weights from `NiSkinPartition`.
+        if !any_weights
+            && inst.skin_partition_idx >= 0
+            && (inst.skin_partition_idx as usize) < self.block_slices.len()
+            && self.block_type(inst.skin_partition_idx as usize) == "NiSkinPartition"
+        {
+            if let Ok(part_weights) = self.parse_skin_partition_weights(inst.skin_partition_idx as usize) {
+                for (vi, bone_idx, w) in part_weights {
+                    let idx = vi as usize;
+                    if idx >= nv || w <= 0.0 {
+                        continue;
+                    }
+                    let Some((pal_idx, comb)) = bone_to_pal.get(bone_idx as usize).and_then(|o| *o) else {
+                        continue;
+                    };
+                    if vert_influences[idx].iter().any(|&(p, _)| p == pal_idx) {
+                        continue;
+                    }
                     any_weights = true;
                     let tp = comb.transform_point(src_pos[idx]);
                     let tn = comb.transform_normal(src_nrm[idx]);
@@ -1563,14 +2208,86 @@ impl<'a> NifContext<'a> {
     fn parse_skin_instance(&self, idx: usize) -> Result<ParsedSkinInstance> {
         let mut r = Reader::new(self.block_slices[idx]);
         let data_idx = r.read_i32()?;
-        let _skin_partition = r.read_i32()?;
+        let skin_partition_idx = r.read_i32()?;
         let _skeleton_root = r.read_i32()?;
         let num_bones = r.read_u32()? as usize;
         let mut bones = Vec::with_capacity(num_bones.min(256));
         for _ in 0..num_bones {
             bones.push(r.read_i32()?);
         }
-        Ok(ParsedSkinInstance { data_idx, bones })
+        Ok(ParsedSkinInstance {
+            data_idx,
+            skin_partition_idx,
+            bones,
+        })
+    }
+
+    fn parse_skin_partition_weights(&self, idx: usize) -> Result<Vec<(u16, u16, f32)>> {
+        let mut r = Reader::new(self.block_slices[idx]);
+        let num_parts = r.read_u32()? as usize;
+        let mut out = Vec::new();
+        for _ in 0..num_parts.min(64) {
+            let num_verts = r.read_u16()? as usize;
+            let num_tris = r.read_u16()? as usize;
+            let num_bones = r.read_u16()? as usize;
+            let num_strips = r.read_u16()? as usize;
+            let num_wpv = r.read_u16()? as usize;
+            let mut bones = Vec::with_capacity(num_bones.min(256));
+            for _ in 0..num_bones {
+                bones.push(r.read_u16()?);
+            }
+            let has_vmap = r.read_u8()? != 0;
+            let mut vmap = Vec::with_capacity(if has_vmap { num_verts } else { 0 });
+            if has_vmap {
+                for _ in 0..num_verts {
+                    vmap.push(r.read_u16()?);
+                }
+            }
+            let has_weights = r.read_u8()? != 0;
+            let mut weights = Vec::new();
+            if has_weights {
+                weights.reserve(num_verts.saturating_mul(num_wpv));
+                for _ in 0..num_verts.saturating_mul(num_wpv) {
+                    weights.push(r.read_f32()?);
+                }
+            }
+            let mut strip_lens = Vec::with_capacity(num_strips);
+            for _ in 0..num_strips {
+                strip_lens.push(r.read_u16()? as usize);
+            }
+            let has_faces = r.read_u8()? != 0;
+            if has_faces {
+                if num_strips > 0 {
+                    for sl in strip_lens {
+                        r.skip(sl * 2)?;
+                    }
+                } else {
+                    r.skip(num_tris * 6)?;
+                }
+            }
+            let has_bone_indices = r.read_u8()? != 0;
+            if has_bone_indices {
+                let mut bindices = Vec::with_capacity(num_verts.saturating_mul(num_wpv));
+                for _ in 0..num_verts.saturating_mul(num_wpv) {
+                    bindices.push(r.read_u8()?);
+                }
+                if has_weights && num_wpv > 0 {
+                    for lv in 0..num_verts {
+                        let gv = if has_vmap { vmap[lv] } else { lv as u16 };
+                        for s in 0..num_wpv {
+                            let w = weights[lv * num_wpv + s];
+                            let local_b = bindices[lv * num_wpv + s] as usize;
+                            if w > 1e-5 {
+                                if let Some(&gb) = bones.get(local_b) {
+                                    out.push((gv, gb, w));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn parse_skin_data(&self, idx: usize) -> Result<ParsedSkinData> {

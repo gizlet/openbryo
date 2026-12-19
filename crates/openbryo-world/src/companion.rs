@@ -786,7 +786,7 @@ mod tests {
                 crit_damage: 52,
                 crit_mult: 2.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         weapons.insert(
@@ -816,7 +816,7 @@ mod tests {
                 crit_damage: 15,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         let mut armors = HashMap::new();
