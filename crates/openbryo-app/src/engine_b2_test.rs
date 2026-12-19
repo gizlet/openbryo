@@ -302,7 +302,7 @@ pub fn run_test_engine_b2(
     // -------------------------------------------------------------------------
     // 2. Multi-World CellPortalGraph BFS, Cross-World Streaming, LOD, Env & Save
     // -------------------------------------------------------------------------
-    let graph = CellPortalGraph::from_esm(esm);
+    let graph = std::sync::Arc::new(CellPortalGraph::from_esm(esm));
     let w_nodes = graph.worldspace_nodes();
     if w_nodes.len() < 10 {
         return Err(format!(
@@ -379,7 +379,8 @@ pub fn run_test_engine_b2(
     let mut streamer_opt: Option<WorldStreamer> = None;
     let mut lod_mgr = WorldLodManager::default();
     let mut weather = WeatherEngine::from_esm(esm);
-    let mut music = MusicDirector::from_data_dir(data_dir);
+    let music_roots = crate::effective_data_roots(data_dir, packed);
+    let mut music = MusicDirector::from_data_dirs(&music_roots);
     let mut director = ScriptDirector::new();
     let mut rpg = RpgState::new_game(esm);
     let mut templates = ActorTemplateCache::new();

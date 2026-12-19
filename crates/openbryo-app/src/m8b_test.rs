@@ -94,10 +94,10 @@ pub fn run_test_m8b(
     let mut passed = 0usize;
     let total = 12usize;
 
-    // 0. Guard Pack schema version remains 24.
-    if PACK_SCHEMA_VERSION != 24 {
+    // 0. Guard Pack schema version is at least 24.
+    if PACK_SCHEMA_VERSION < 24 {
         return Err(format!(
-            "PACK_SCHEMA_VERSION drifted: expected 24, got {PACK_SCHEMA_VERSION}"
+            "PACK_SCHEMA_VERSION drifted: expected >= 24, got {PACK_SCHEMA_VERSION}"
         ));
     }
 

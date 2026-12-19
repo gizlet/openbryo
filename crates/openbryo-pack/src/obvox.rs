@@ -13,11 +13,12 @@
 //!   - `byte_len: u32`
 //!   - `format: u8` (`0 = OggVorbis`, `1 = Wav`, `2 = Mp3`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use openbryo_formats::bsa::ExtraVfsArchive;
 use openbryo_formats::{FormatError, Result};
 
 use crate::binio::{BinReader, BinWriter};
@@ -74,6 +75,106 @@ pub fn make_voice_pack_key(voice_type: &str, info_id: u32, response_num: u8) -> 
     )
 }
 
+/// Streaming writer for `voices.obvox` (and `.openbryo/sfx.obvox`), keeping only compact entry
+/// metadata in RAM while payloads flush straight to disk through a buffered writer.
+pub struct VoicePackWriter {
+    writer: BufWriter<File>,
+    cur_offset: u64,
+    entries: Vec<(String, VoiceEntryMeta)>,
+    seen: HashSet<String>,
+}
+
+impl VoicePackWriter {
+    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path.as_ref())?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        writer.write_all(&[0u8; HEADER_SIZE])?;
+        Ok(Self {
+            writer,
+            cur_offset: HEADER_SIZE as u64,
+            entries: Vec::new(),
+            seen: HashSet::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Current written payload+header bytes on disk (excluding the trailing directory table).
+    pub fn payload_bytes(&self) -> u64 {
+        self.cur_offset
+    }
+
+    /// Append `(key, format, payload)` if `key` (trimmed, lowercased) has not already been written.
+    /// Returns `Ok(true)` if written, `Ok(false)` if skipped as duplicate.
+    pub fn push(&mut self, key: &str, format: VoiceFormat, payload: &[u8]) -> Result<bool> {
+        let norm = key.trim().to_ascii_lowercase();
+        if !self.seen.insert(norm.clone()) {
+            return Ok(false);
+        }
+        let pad = ((8 - (self.cur_offset % 8)) % 8) as usize;
+        if pad > 0 {
+            self.writer.write_all(&[0u8; 8][..pad])?;
+            self.cur_offset += pad as u64;
+        }
+        let offset = self.cur_offset;
+        self.writer.write_all(payload)?;
+        self.cur_offset += payload.len() as u64;
+        self.entries.push((
+            norm,
+            VoiceEntryMeta {
+                offset,
+                byte_len: payload.len() as u32,
+                format,
+            },
+        ));
+        Ok(true)
+    }
+
+    /// Write the sorted directory table, patch the 24-byte header, and return `(count, total_bytes)`.
+    pub fn finish(mut self) -> Result<(usize, u64)> {
+        self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let count = self.entries.len();
+        let table_offset = self.cur_offset;
+        let mut table = BinWriter::with_capacity(count.saturating_mul(48).min(8 * 1024 * 1024));
+        for (key, meta) in &self.entries {
+            table.write_str(key);
+            table.write_u64(meta.offset);
+            table.write_u32(meta.byte_len);
+            table.write_u8(meta.format as u8);
+            if table.as_bytes().len() >= 1024 * 1024 {
+                self.writer.write_all(table.as_bytes())?;
+                self.cur_offset += table.as_bytes().len() as u64;
+                table = BinWriter::with_capacity(1024 * 1024);
+            }
+        }
+        let rem = table.as_bytes();
+        if !rem.is_empty() {
+            self.writer.write_all(rem)?;
+            self.cur_offset += rem.len() as u64;
+        }
+        self.writer.flush()?;
+        let mut file = self.writer.into_inner().map_err(|e| e.into_error())?;
+
+        let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
+        hdr.write_bytes(OBVOX_MAGIC);
+        hdr.write_u32(PACK_SCHEMA_VERSION);
+        hdr.write_u32(count as u32);
+        hdr.write_u64(table_offset);
+        write_all_at(&mut file, 0, hdr.as_bytes())?;
+
+        Ok((count, self.cur_offset))
+    }
+}
+
 /// Write a collection of `(canonical_key, VoiceFormat, raw_audio_bytes)` into `voices.obvox`.
 /// Returns total written file bytes.
 pub fn write_voice_pack<P: AsRef<Path>>(
@@ -86,113 +187,102 @@ pub fn write_voice_pack<P: AsRef<Path>>(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
 
-    if let Some(parent) = path.as_ref().parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut file = File::create(path.as_ref())?;
-    file.write_all(&[0u8; HEADER_SIZE])?;
-
-    let mut cur_offset = HEADER_SIZE as u64;
-    let mut table = BinWriter::with_capacity(entries.len() * 48);
-
+    let mut w = VoicePackWriter::create(path)?;
     for (key, fmt, payload) in &entries {
-        let pad = ((8 - (cur_offset % 8)) % 8) as usize;
-        if pad > 0 {
-            file.write_all(&[0u8; 8][..pad])?;
-            cur_offset += pad as u64;
-        }
-        let payload_offset = cur_offset;
-        file.write_all(payload)?;
-        cur_offset += payload.len() as u64;
-
-        table.write_str(key);
-        table.write_u64(payload_offset);
-        table.write_u32(payload.len() as u32);
-        table.write_u8(*fmt as u8);
+        w.push(key, *fmt, payload)?;
     }
-
-    let table_offset = cur_offset;
-    let table_bytes = table.as_bytes();
-    file.write_all(table_bytes)?;
-    let total_size = table_offset as usize + table_bytes.len();
-
-    let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
-    hdr.write_bytes(OBVOX_MAGIC);
-    hdr.write_u32(PACK_SCHEMA_VERSION);
-    hdr.write_u32(entries.len() as u32);
-    hdr.write_u64(table_offset);
-    write_all_at(&mut file, 0, hdr.as_bytes())?;
-
-    Ok(total_size)
+    let (_, total_size) = w.finish()?;
+    Ok(total_size as usize)
 }
 
-/// Thread-safe O(1) random-access reader for `voices.obvox`.
+/// Thread-safe O(1) random-access reader for one or more sharded `.obvox` archives.
 pub struct VoicePack {
     path: PathBuf,
-    file: File,
-    entries: HashMap<String, VoiceEntryMeta>,
+    files: Vec<File>,
+    entries: HashMap<String, (usize, VoiceEntryMeta)>,
 }
 
 impl VoicePack {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < HEADER_SIZE as u64 {
-            return Err(FormatError::InvalidData("truncated .obvox header".into()));
-        }
+        Self::open_many(&[path.as_ref().to_path_buf()])
+    }
 
-        let mut hdr = [0u8; HEADER_SIZE];
-        read_exact_at(&file, 0, &mut hdr)?;
-        let mut hr = BinReader::new(&hdr);
-        let magic = hr.read_array::<8>()?;
-        if &magic != OBVOX_MAGIC {
-            return Err(FormatError::InvalidData("bad .obvox magic".into()));
-        }
-        let version = hr.read_u32()?;
-        if !is_supported_pack_schema_version(version) {
-            return Err(FormatError::Unsupported(format!(
-                "unsupported .obvox schema version {version}"
-            )));
-        }
-        let entry_count = hr.read_u32()? as usize;
-        let table_offset = hr.read_u64()?;
-        if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
-            return Err(FormatError::InvalidData(
-                "invalid .obvox table offset".into(),
-            ));
-        }
+    /// Open and merge multiple `.obvox` shards (`voices.obvox`, `voices.2.obvox`, `voices-1.obvox`, ...).
+    /// Earlier shards take precedence on duplicate keys.
+    pub fn open_many<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
+        let Some(first) = paths.first() else {
+            return Err(FormatError::InvalidData("empty .obvox path list".into()));
+        };
+        let primary_path = first.as_ref().to_path_buf();
+        let mut files = Vec::with_capacity(paths.len());
+        let mut entries = HashMap::new();
 
-        let table_len = (file_len - table_offset) as usize;
-        let mut table_buf = vec![0u8; table_len];
-        read_exact_at(&file, table_offset, &mut table_buf)?;
+        for p in paths {
+            let path = p.as_ref();
+            let file = File::open(path)?;
+            let file_len = file.metadata()?.len();
+            if file_len < HEADER_SIZE as u64 {
+                return Err(FormatError::InvalidData("truncated .obvox header".into()));
+            }
 
-        let mut tr = BinReader::new(&table_buf);
-        let mut entries = HashMap::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let key = tr.read_str()?;
-            let offset = tr.read_u64()?;
-            let byte_len = tr.read_u32()?;
-            let fmt_raw = tr.read_u8()?;
-            let format = VoiceFormat::from_u8(fmt_raw).ok_or_else(|| {
-                FormatError::InvalidData(format!("invalid VoiceFormat tag {fmt_raw}"))
-            })?;
-            entries.insert(
-                key,
-                VoiceEntryMeta {
-                    offset,
-                    byte_len,
-                    format,
-                },
-            );
+            let mut hdr = [0u8; HEADER_SIZE];
+            read_exact_at(&file, 0, &mut hdr)?;
+            let mut hr = BinReader::new(&hdr);
+            let magic = hr.read_array::<8>()?;
+            if &magic != OBVOX_MAGIC {
+                return Err(FormatError::InvalidData("bad .obvox magic".into()));
+            }
+            let version = hr.read_u32()?;
+            if !is_supported_pack_schema_version(version) {
+                return Err(FormatError::Unsupported(format!(
+                    "unsupported .obvox schema version {version}"
+                )));
+            }
+            let entry_count = hr.read_u32()? as usize;
+            let table_offset = hr.read_u64()?;
+            if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
+                return Err(FormatError::InvalidData(
+                    "invalid .obvox table offset".into(),
+                ));
+            }
+
+            let table_len = (file_len - table_offset) as usize;
+            let mut table_buf = vec![0u8; table_len];
+            read_exact_at(&file, table_offset, &mut table_buf)?;
+
+            let file_idx = files.len();
+            files.push(file);
+
+            let mut tr = BinReader::new(&table_buf);
+            entries.reserve(entry_count);
+            for _ in 0..entry_count {
+                let key = tr.read_str()?;
+                let offset = tr.read_u64()?;
+                let byte_len = tr.read_u32()?;
+                let fmt_raw = tr.read_u8()?;
+                let format = VoiceFormat::from_u8(fmt_raw).ok_or_else(|| {
+                    FormatError::InvalidData(format!("invalid VoiceFormat tag {fmt_raw}"))
+                })?;
+                entries.entry(key).or_insert((
+                    file_idx,
+                    VoiceEntryMeta {
+                        offset,
+                        byte_len,
+                        format,
+                    },
+                ));
+            }
         }
 
         Ok(Self {
-            path,
-            file,
+            path: primary_path,
+            files,
             entries,
         })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.files.len()
     }
 
     pub fn path(&self) -> &Path {
@@ -222,11 +312,11 @@ impl VoicePack {
 
     pub fn read_key(&self, key: &str) -> Result<Option<(VoiceFormat, Vec<u8>)>> {
         let norm = key.trim().to_ascii_lowercase();
-        let Some(&meta) = self.entries.get(&norm) else {
+        let Some(&(file_idx, meta)) = self.entries.get(&norm) else {
             return Ok(None);
         };
         let mut buf = vec![0u8; meta.byte_len as usize];
-        read_exact_at(&self.file, meta.offset, &mut buf)?;
+        read_exact_at(&self.files[file_idx], meta.offset, &mut buf)?;
         Ok(Some((meta.format, buf)))
     }
 
@@ -241,14 +331,128 @@ impl VoicePack {
     }
 }
 
-/// Optional O(1) indexed compact lip-sync archive (`voices.oblip`).
+impl ExtraVfsArchive for VoicePack {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains(&self, norm_path: &str) -> bool {
+        self.entries.contains_key(norm_path)
+    }
+
+    fn read_normalized(&self, norm_path: &str) -> Result<Vec<u8>> {
+        let Some(&(file_idx, meta)) = self.entries.get(norm_path) else {
+            return Err(FormatError::NotFound(norm_path.to_string()));
+        };
+        let mut buf = vec![0u8; meta.byte_len as usize];
+        read_exact_at(&self.files[file_idx], meta.offset, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn collect_matching(&self, norm_prefix: &str, ext_lower: &str, out: &mut Vec<String>) {
+        for k in self.entries.keys() {
+            if k.starts_with(norm_prefix) && k.ends_with(ext_lower) {
+                out.push(k.clone());
+            }
+        }
+    }
+}
+
+/// Optional O(1) indexed compact lip-sync archive (`voices.oblip`, optionally sharded).
 ///
 /// Uses the same 24-byte header + aligned payload + sorted directory table layout as
 /// `voices.obvox`, storing compact 20 Hz `OLIP` curves from `openbryo_formats::lip::LipTrack`.
 pub struct LipPack {
     path: PathBuf,
-    file: File,
-    entries: HashMap<String, (u64, u32)>,
+    files: Vec<File>,
+    entries: HashMap<String, (usize, u64, u32)>,
+}
+
+/// Streaming writer for `voices.oblip`, flushing compact `OLIP` payloads straight to disk.
+pub struct LipPackWriter {
+    writer: BufWriter<File>,
+    cur_offset: u64,
+    entries: Vec<(String, u64, u32)>,
+    seen: HashSet<String>,
+}
+
+impl LipPackWriter {
+    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path.as_ref())?;
+        let mut writer = BufWriter::with_capacity(128 * 1024, file);
+        writer.write_all(&[0u8; HEADER_SIZE])?;
+        Ok(Self {
+            writer,
+            cur_offset: HEADER_SIZE as u64,
+            entries: Vec::new(),
+            seen: HashSet::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn payload_bytes(&self) -> u64 {
+        self.cur_offset
+    }
+
+    pub fn push(&mut self, key: &str, payload: &[u8]) -> Result<bool> {
+        let norm = key.trim().to_ascii_lowercase();
+        if !self.seen.insert(norm.clone()) {
+            return Ok(false);
+        }
+        let pad = ((4 - (self.cur_offset % 4)) % 4) as usize;
+        if pad > 0 {
+            self.writer.write_all(&[0u8; 4][..pad])?;
+            self.cur_offset += pad as u64;
+        }
+        let offset = self.cur_offset;
+        self.writer.write_all(payload)?;
+        self.cur_offset += payload.len() as u64;
+        self.entries.push((norm, offset, payload.len() as u32));
+        Ok(true)
+    }
+
+    pub fn finish(mut self) -> Result<(usize, u64)> {
+        self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let count = self.entries.len();
+        let table_offset = self.cur_offset;
+        let mut table = BinWriter::with_capacity(count.saturating_mul(44).min(8 * 1024 * 1024));
+        for (key, offset, byte_len) in &self.entries {
+            table.write_str(key);
+            table.write_u64(*offset);
+            table.write_u32(*byte_len);
+            if table.as_bytes().len() >= 1024 * 1024 {
+                self.writer.write_all(table.as_bytes())?;
+                self.cur_offset += table.as_bytes().len() as u64;
+                table = BinWriter::with_capacity(1024 * 1024);
+            }
+        }
+        let rem = table.as_bytes();
+        if !rem.is_empty() {
+            self.writer.write_all(rem)?;
+            self.cur_offset += rem.len() as u64;
+        }
+        self.writer.flush()?;
+        let mut file = self.writer.into_inner().map_err(|e| e.into_error())?;
+
+        let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
+        hdr.write_bytes(OBLIP_MAGIC);
+        hdr.write_u32(PACK_SCHEMA_VERSION);
+        hdr.write_u32(count as u32);
+        hdr.write_u64(table_offset);
+        write_all_at(&mut file, 0, hdr.as_bytes())?;
+
+        Ok((count, self.cur_offset))
+    }
 }
 
 /// Write `(canonical_voice_key, compact_olip_bytes)` entries into `voices.oblip`.
@@ -262,84 +466,67 @@ pub fn write_lip_pack<P: AsRef<Path>>(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
 
-    if let Some(parent) = path.as_ref().parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = File::create(path.as_ref())?;
-    file.write_all(&[0u8; HEADER_SIZE])?;
-
-    let mut cur_offset = HEADER_SIZE as u64;
-    let mut table = BinWriter::with_capacity(entries.len() * 48);
+    let mut w = LipPackWriter::create(path)?;
     for (key, payload) in &entries {
-        let pad = ((4 - (cur_offset % 4)) % 4) as usize;
-        if pad > 0 {
-            file.write_all(&[0u8; 4][..pad])?;
-            cur_offset += pad as u64;
-        }
-        let payload_offset = cur_offset;
-        file.write_all(payload)?;
-        cur_offset += payload.len() as u64;
-
-        table.write_str(key);
-        table.write_u64(payload_offset);
-        table.write_u32(payload.len() as u32);
+        w.push(key, payload)?;
     }
-
-    let table_offset = cur_offset;
-    let table_bytes = table.as_bytes();
-    file.write_all(table_bytes)?;
-    let total_size = table_offset as usize + table_bytes.len();
-
-    let mut hdr = BinWriter::with_capacity(HEADER_SIZE);
-    hdr.write_bytes(OBLIP_MAGIC);
-    hdr.write_u32(PACK_SCHEMA_VERSION);
-    hdr.write_u32(entries.len() as u32);
-    hdr.write_u64(table_offset);
-    write_all_at(&mut file, 0, hdr.as_bytes())?;
-
-    Ok(total_size)
+    let (_, total_size) = w.finish()?;
+    Ok(total_size as usize)
 }
 
 impl LipPack {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < HEADER_SIZE as u64 {
-            return Err(FormatError::InvalidData("truncated .oblip header".into()));
-        }
-        let mut hdr = [0u8; HEADER_SIZE];
-        read_exact_at(&file, 0, &mut hdr)?;
-        let mut hr = BinReader::new(&hdr);
-        let magic = hr.read_array::<8>()?;
-        if &magic != OBLIP_MAGIC {
-            return Err(FormatError::InvalidData("bad .oblip magic".into()));
-        }
-        let version = hr.read_u32()?;
-        if !is_supported_pack_schema_version(version) {
-            return Err(FormatError::Unsupported(format!(
-                "unsupported .oblip schema version {version}"
-            )));
-        }
-        let entry_count = hr.read_u32()? as usize;
-        let table_offset = hr.read_u64()?;
-        if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
-            return Err(FormatError::InvalidData("invalid .oblip table offset".into()));
-        }
-        let table_len = (file_len - table_offset) as usize;
-        let mut table_buf = vec![0u8; table_len];
-        read_exact_at(&file, table_offset, &mut table_buf)?;
-        let mut tr = BinReader::new(&table_buf);
-        let mut entries = HashMap::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let key = tr.read_str()?;
-            let offset = tr.read_u64()?;
-            let byte_len = tr.read_u32()?;
-            entries.insert(key, (offset, byte_len));
+        Self::open_many(&[path.as_ref().to_path_buf()])
+    }
+
+    pub fn open_many<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
+        let Some(first) = paths.first() else {
+            return Err(FormatError::InvalidData("empty .oblip path list".into()));
+        };
+        let primary_path = first.as_ref().to_path_buf();
+        let mut files = Vec::with_capacity(paths.len());
+        let mut entries = HashMap::new();
+        for p in paths {
+            let file = File::open(p.as_ref())?;
+            let file_len = file.metadata()?.len();
+            if file_len < HEADER_SIZE as u64 {
+                return Err(FormatError::InvalidData("truncated .oblip header".into()));
+            }
+            let mut hdr = [0u8; HEADER_SIZE];
+            read_exact_at(&file, 0, &mut hdr)?;
+            let mut hr = BinReader::new(&hdr);
+            let magic = hr.read_array::<8>()?;
+            if &magic != OBLIP_MAGIC {
+                return Err(FormatError::InvalidData("bad .oblip magic".into()));
+            }
+            let version = hr.read_u32()?;
+            if !is_supported_pack_schema_version(version) {
+                return Err(FormatError::Unsupported(format!(
+                    "unsupported .oblip schema version {version}"
+                )));
+            }
+            let entry_count = hr.read_u32()? as usize;
+            let table_offset = hr.read_u64()?;
+            if table_offset < HEADER_SIZE as u64 || table_offset > file_len {
+                return Err(FormatError::InvalidData("invalid .oblip table offset".into()));
+            }
+            let table_len = (file_len - table_offset) as usize;
+            let mut table_buf = vec![0u8; table_len];
+            read_exact_at(&file, table_offset, &mut table_buf)?;
+            let file_idx = files.len();
+            files.push(file);
+            let mut tr = BinReader::new(&table_buf);
+            entries.reserve(entry_count);
+            for _ in 0..entry_count {
+                let key = tr.read_str()?;
+                let offset = tr.read_u64()?;
+                let byte_len = tr.read_u32()?;
+                entries.entry(key).or_insert((file_idx, offset, byte_len));
+            }
         }
         Ok(Self {
-            path,
-            file,
+            path: primary_path,
+            files,
             entries,
         })
     }
@@ -363,11 +550,11 @@ impl LipPack {
         response_num: u8,
     ) -> Result<Option<openbryo_formats::lip::LipTrack>> {
         let key = make_voice_pack_key(voice_type, info_id, response_num);
-        let Some(&(offset, byte_len)) = self.entries.get(&key) else {
+        let Some(&(file_idx, offset, byte_len)) = self.entries.get(&key) else {
             return Ok(None);
         };
         let mut buf = vec![0u8; byte_len as usize];
-        read_exact_at(&self.file, offset, &mut buf)?;
+        read_exact_at(&self.files[file_idx], offset, &mut buf)?;
         Ok(Some(openbryo_formats::lip::LipTrack::decode_compact(&buf)?))
     }
 }
@@ -490,5 +677,36 @@ mod tests {
         assert!(loaded.sample(0.25).jaw_open > 0.75);
         assert!(pack.read_lip("maleuniquedocmitchell", 0x0012_6ebc, 2).unwrap().is_none());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn obvox_streaming_sharded_and_extra_vfs_archive() {
+        let dir = std::env::temp_dir().join(format!(
+            "openbryo_obvox_shard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("voices.obvox");
+        let p2 = dir.join("voices.2.obvox");
+        let mut w1 = VoicePackWriter::create(&p1).unwrap();
+        assert!(w1.push("sound\\fx\\ui\\ok.wav", VoiceFormat::Wav, b"WAV1").unwrap());
+        assert!(!w1.push("SOUND\\FX\\UI\\OK.WAV", VoiceFormat::Wav, b"DUP").unwrap());
+        assert_eq!(w1.finish().unwrap().0, 1);
+
+        let mut w2 = VoicePackWriter::create(&p2).unwrap();
+        assert!(w2.push("sound\\fx\\ui\\cancel.wav", VoiceFormat::Wav, b"WAV2").unwrap());
+        assert_eq!(w2.finish().unwrap().0, 1);
+
+        let merged = VoicePack::open_many(&[&p1, &p2]).unwrap();
+        assert_eq!(merged.shard_count(), 2);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.read_key("sound\\fx\\ui\\ok.wav").unwrap().unwrap().1, b"WAV1");
+        assert_eq!(merged.read_key("sound\\fx\\ui\\cancel.wav").unwrap().unwrap().1, b"WAV2");
+        assert!(merged.contains("sound\\fx\\ui\\ok.wav"));
+        let mut hits = Vec::new();
+        merged.collect_matching("sound\\fx\\ui\\", ".wav", &mut hits);
+        assert_eq!(hits.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

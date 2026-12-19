@@ -22,9 +22,9 @@ use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::save::{SaveData, SaveManager, SaveSlotId, UserSettings};
 
 use crate::frontend::{
-    find_special_music_mp3, resolve_main_backdrop_path, DeathOverlayState, IntroCinematicState,
-    LoadingScreenPicker, MainMenuState, OverlayOrigin, SaveLoadOverlayState, INTRO_SLIDES,
-    LOADING_BACKDROPS,
+    find_special_music_mp3_in_roots, resolve_main_backdrop_path, DeathOverlayState,
+    IntroCinematicState, LoadingScreenPicker, MainMenuState, OverlayOrigin, SaveLoadOverlayState,
+    INTRO_SLIDES, LOADING_BACKDROPS,
 };
 
 pub fn run_test_frontend(
@@ -98,8 +98,9 @@ pub fn run_test_frontend(
     );
 
     // 3. Verify MainTitle.mp3 & mus_endgameslideshow.mp3 exist and decode real PCM frames
+    let music_roots = crate::effective_data_roots(data_dir, packed);
     for fname in ["MainTitle.mp3", "mus_endgameslideshow.mp3"] {
-        let p = find_special_music_mp3(data_dir, fname)
+        let p = find_special_music_mp3_in_roots(&music_roots, fname)
             .ok_or_else(|| format!("missing front-end music {fname} under {}", data_dir.display()))?;
         let (sr, ch, n) = openbryo_gfx::audio::probe_mp3_file(&p)?;
         if n == 0 || sr == 0 || ch == 0 {

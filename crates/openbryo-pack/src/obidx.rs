@@ -18,7 +18,7 @@ use openbryo_formats::esm::{
     IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
     LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord,
     MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MuscRecord,
-    NaviConnInfo, NaviMeshInfo, NaviRecord, NpcRecord, PackageLocation, PackageRecord,
+    NaviConnInfo, NaviMeshInfo, NaviRecord, NoteRecord, NpcRecord, PackageLocation, PackageRecord,
     PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
     PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord, QuestStage,
     RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
@@ -135,6 +135,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.class_id);
         // Pack v23+: `NPC_` `StartsDead` record flag
         w.write_u8(u8::from(r.starts_dead));
+        // Pack v25+: `NPC_` effective Repair skill (`DNAM` base[7] + offset[7])
+        w.write_u8(r.repair_skill);
     }
 
     // 5. Creatures
@@ -585,6 +587,12 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_str(&it.label);
             w.write_str(&it.result_text);
             w.write_opt_u32(it.note_id);
+            // Pack v25+: `ANAM` flags, `INAM` item/note id, `TNAM` sub-menu id, `SCDA` bytecode
+            w.write_u8(it.flags);
+            w.write_opt_u32(it.item_id);
+            w.write_opt_u32(it.sub_menu_id);
+            w.write_u32(it.result_script.len() as u32);
+            w.write_bytes(&it.result_script);
         }
     }
 
@@ -1536,6 +1544,18 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_bool(rt.initially_disabled);
     }
 
+    // 79. `NOTE` Notes (Pack v25+)
+    let note_keys = sorted_keys(&esm.notes);
+    w.write_u32(note_keys.len() as u32);
+    for k in note_keys {
+        let note = &esm.notes[&k];
+        w.write_u32(note.form_id);
+        w.write_str(&note.edid);
+        w.write_str(&note.full_name);
+        w.write_u8(note.note_type);
+        w.write_str(&note.text);
+    }
+
     w.into_bytes()
 }
 
@@ -1705,6 +1725,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let combat_style_id = r.read_opt_u32()?;
         let class_id = if version >= 21 { r.read_opt_u32()? } else { None };
         let starts_dead = if version >= 23 { r.read_u8()? != 0 } else { false };
+        let repair_skill = if version >= 25 { r.read_u8()? } else { 0 };
         npcs.insert(
             form_id,
             NpcRecord {
@@ -1733,7 +1754,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 combat_style_id,
                 class_id,
                 starts_dead,
-                repair_skill: 0,
+                repair_skill,
             },
         );
     }
@@ -2516,14 +2537,27 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let inum = r.read_u32()? as usize;
         let mut items = Vec::with_capacity(inum);
         for _ in 0..inum {
+            let label = r.read_str()?;
+            let result_text = r.read_str()?;
+            let note_id = r.read_opt_u32()?;
+            let (item_flags, item_id, sub_menu_id, result_script) = if version >= 25 {
+                let f = r.read_u8()?;
+                let iid = r.read_opt_u32()?;
+                let sub = r.read_opt_u32()?;
+                let slen = r.read_u32()? as usize;
+                let sbytes = r.read_slice(slen)?.to_vec();
+                (f, iid, sub, sbytes)
+            } else {
+                (0, None, None, Vec::new())
+            };
             items.push(TerminalMenuItem {
-                label: r.read_str()?,
-                result_text: r.read_str()?,
-                note_id: r.read_opt_u32()?,
-                flags: 0,
-                item_id: None,
-                sub_menu_id: None,
-                result_script: Vec::new(),
+                label,
+                result_text,
+                note_id,
+                flags: item_flags,
+                item_id,
+                sub_menu_id,
+                result_script,
             });
         }
         terminals.insert(
@@ -4026,6 +4060,29 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut notes = HashMap::new();
+    if version >= 25 && r.remaining() >= 4 {
+        let nn = r.read_u32()? as usize;
+        notes.reserve(nn.min(4096));
+        for _ in 0..nn {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let note_type = r.read_u8()?;
+            let text = r.read_str()?;
+            notes.insert(
+                form_id,
+                NoteRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    note_type,
+                    text,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -4111,7 +4168,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_ragdolls(ragdolls)
     .with_idle_markers(idle_markers)
     .with_talking_activators(talking_activators)
-    .with_radio_transmitters(radio_transmitters))
+    .with_radio_transmitters(radio_transmitters)
+    .with_notes(notes))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -5925,5 +5983,117 @@ mod tests {
             assert_eq!(last_c.reference, 0x0010_4C68);
             assert!(last_c.use_global());
         }
+    }
+
+    #[test]
+    fn obidx_v25_roundtrip_repair_terminal_and_notes() {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.npcs.insert(
+            0x0010_AA01,
+            NpcRecord {
+                form_id: 0x0010_AA01,
+                edid: "MajorKnightTest".into(),
+                full_name: "Major Knight".into(),
+                is_female: false,
+                acbs_flags: 0,
+                level: 10,
+                base_health: 120,
+                aggression: 0,
+                services: 0x0002_0000,
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+                class_id: None,
+                starts_dead: false,
+                repair_skill: 100,
+            },
+        );
+        esm.terminals.insert(
+            0x0010_BB01,
+            TerminalRecord {
+                form_id: 0x0010_BB01,
+                edid: "TestTerm".into(),
+                full_name: "Security Terminal".into(),
+                desc: "ROBCO".into(),
+                difficulty: 1,
+                flags: 0x02,
+                items: vec![TerminalMenuItem {
+                    label: "Unlock Door".into(),
+                    result_text: "Unlocked.".into(),
+                    note_id: Some(0x0010_CC01),
+                    flags: 0x03,
+                    item_id: Some(0x0010_CC02),
+                    sub_menu_id: Some(0x0010_BB02),
+                    result_script: vec![0x1D, 0x00, 0x04, 0x00, 0x22, 0x10],
+                }],
+            },
+        );
+        esm.notes.insert(
+            0x0010_CC01,
+            NoteRecord {
+                form_id: 0x0010_CC01,
+                edid: "TestNote".into(),
+                full_name: "密码便签".into(),
+                note_type: 1,
+                text: "大门密码：101".into(),
+            },
+        );
+
+        let bytes = encode_esm_index(&esm);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 25);
+        let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
+        assert_eq!(dec.npcs[&0x0010_AA01].repair_skill, 100);
+        assert_eq!(dec.npcs[&0x0010_AA01].services, 0x0002_0000);
+        let it = &dec.terminals[&0x0010_BB01].items[0];
+        assert_eq!(it.flags, 0x03);
+        assert_eq!(it.item_id, Some(0x0010_CC02));
+        assert_eq!(it.sub_menu_id, Some(0x0010_BB02));
+        assert_eq!(it.result_script, vec![0x1D, 0x00, 0x04, 0x00, 0x22, 0x10]);
+        let note = &dec.notes[&0x0010_CC01];
+        assert_eq!(note.edid, "TestNote");
+        assert_eq!(note.full_name, "密码便签");
+        assert_eq!(note.note_type, 1);
+        assert_eq!(note.text, "大门密码：101");
     }
 }

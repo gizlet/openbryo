@@ -108,13 +108,17 @@ pub fn run_pack_subcommand(args: &[String]) {
         "Cell", "Kind", "Draw Calls", "Triangles", "Size"
     );
     println!("{}", "-".repeat(94));
-    for c in &m.cells {
+    let show_all_cells = m.cells.len() <= 80;
+    for (idx, c) in m.cells.iter().enumerate() {
         total_dc_before += c.draw_calls_before;
         total_dc_after += c.draw_calls_after;
         total_tris_before += c.triangles_before;
         total_tris_after += c.triangles_after;
         total_cells_bytes += c.byte_len;
 
+        if !show_all_cells && idx >= 15 {
+            continue;
+        }
         let dc_pct = pct_change(c.draw_calls_before, c.draw_calls_after);
         let tri_pct = pct_change(c.triangles_before, c.triangles_after);
         let kind = if c.is_interior { "interior" } else { "exterior" };
@@ -130,6 +134,9 @@ pub fn run_pack_subcommand(args: &[String]) {
             tri_pct,
             mib(c.byte_len),
         );
+    }
+    if !show_all_cells {
+        println!("... ({} additional cells omitted) ...", m.cells.len() - 15);
     }
     println!("{}", "-".repeat(94));
     println!(
@@ -169,13 +176,24 @@ pub fn run_pack_subcommand(args: &[String]) {
         m.voice_count,
         mib(m.voices_bytes),
     );
+    let sfx_desc = if report.sfx_packed {
+        format!("{} SFX (sfx.obvox={:.2} MiB)", report.sfx_extracted, mib(report.sfx_bytes))
+    } else {
+        format!("{} SFX (loose)", report.sfx_extracted)
+    };
     println!(
-        "Front-End & Audio:  {} LSCR tips | {} title/intro music | {} Mojave Radio tracks | {} SFX",
+        "Front-End & Audio:  {} LSCR tips | {} title/intro music | {} Mojave Radio tracks | {}",
         m.loading_screen_count,
         m.frontend_music_count,
         m.radio_count,
-        report.sfx_extracted
+        sfx_desc
     );
+    if !report.failed_cells.is_empty() {
+        println!("Failed cells ({}):", report.failed_cells.len());
+        for f in &report.failed_cells {
+            println!("  - {f}");
+        }
+    }
     println!(
         "Elapsed time:       {:.2}s (index={:.2}s, cells+LOD={:.2}s, ETC2 textures={:.2}s)",
         report.elapsed_secs, report.esm_index_secs, report.cells_secs, report.textures_secs
@@ -209,6 +227,10 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut populated_only: Option<bool> = None;
     let mut bounds: Option<(i32, i32, i32, i32)> = None;
     let mut dry_run = false;
+    let mut max_lod_blocks: Option<usize> = None;
+    let mut continue_on_cell_error = false;
+    let mut pack_sfx: Option<bool> = None;
+    let mut max_archive_mb: Option<u32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -349,6 +371,29 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                     format!("invalid --include-lod '{v}' (expected none, standard/compact, or high)")
                 })?;
             }
+            "--max-lod-blocks" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--max-lod-blocks requires a non-negative integer")?;
+                max_lod_blocks = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-lod-blocks: {v}"))?,
+                );
+            }
+            "--continue-on-cell-error" => continue_on_cell_error = true,
+            "--pack-sfx" => pack_sfx = Some(true),
+            "--loose-sfx" => pack_sfx = Some(false),
+            "--max-archive-mb" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--max-archive-mb requires an integer MiB")?;
+                max_archive_mb = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-archive-mb: {v}"))?,
+                );
+            }
             "--intro-video" => {
                 i += 1;
                 let v = args.get(i).ok_or("--intro-video requires a video file path")?;
@@ -430,6 +475,10 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         populated_only,
         bounds,
         dry_run,
+        max_lod_blocks,
+        continue_on_cell_error,
+        pack_sfx,
+        max_archive_mb,
     })
 }
 
@@ -500,6 +549,11 @@ fn print_pack_usage() {
            --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\
            --include-music <MODE> Bundle Data/Music/: none (default), compact/curated (~5 MiB), or all\n\
            --include-lod <MODE>   Bake exterior world LOD into world_lod.oblod: none, standard (default, ~4-10 MiB), or high\n\
+           --max-lod-blocks <N>   Override per-world level4 LOD block tile cap\n\
+           --pack-sfx             Pack standalone SFX into .openbryo/sfx.obvox (default for mojave-all/all-worlds)\n\
+           --loose-sfx            Extract standalone SFX as loose WAV files (default for goodsprings/mojave-route)\n\
+           --max-archive-mb <N>   Optional max MiB per voices*.obvox/.oblip shard before rotating\n\
+           --continue-on-cell-error  Log & skip failing cells instead of aborting\n\
            --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
            --include-videos <M>   Transcode Data/Video/: none, intro (default if present), or all\n\
            --voice-budget-mb <N>  Voice pack budget in MiB (0 = unlimited up to 1.5 GiB guard)\n\

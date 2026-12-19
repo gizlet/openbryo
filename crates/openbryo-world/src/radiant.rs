@@ -4,6 +4,7 @@
 //! `HELLO` voice barks.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use openbryo_formats::esm::{
     eval_conditions_with_esm, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
@@ -358,7 +359,7 @@ impl RadiantActorState {
 #[derive(Clone, Debug, Default)]
 pub struct RadiantAiState {
     pub navmesh: NavMeshGraph,
-    pub portal_graph: Option<CellPortalGraph>,
+    pub portal_graph: Option<Arc<CellPortalGraph>>,
     marker_by_id: HashMap<u32, usize>,
     furniture_indices: Vec<usize>,
     patrol_indices: Vec<usize>,
@@ -370,7 +371,7 @@ impl RadiantAiState {
     /// Build a `RadiantAiState` from a loaded `Scene`'s `NAVM` records, `SceneMarker`s, `XTEL` portals, and actors.
     pub fn new(scene: &Scene, esm: &EsmIndex) -> Self {
         let portal_graph = if !esm.door_portals.is_empty() {
-            Some(CellPortalGraph::from_esm(esm))
+            Some(Arc::new(CellPortalGraph::from_esm(esm)))
         } else {
             None
         };
@@ -378,7 +379,7 @@ impl RadiantAiState {
     }
 
     /// Build a `RadiantAiState` reusing a prebuilt `CellPortalGraph` (zero rebuild cost across cell switches).
-    pub fn new_with_portal_graph(scene: &Scene, portal_graph: Option<CellPortalGraph>) -> Self {
+    pub fn new_with_portal_graph(scene: &Scene, portal_graph: Option<Arc<CellPortalGraph>>) -> Self {
         let navmesh = NavMeshGraph::from_records(&scene.navmeshes);
         let mut marker_by_id = HashMap::with_capacity(scene.markers.len());
         let mut furniture_indices = Vec::new();
@@ -413,7 +414,7 @@ impl RadiantAiState {
     }
 
     /// Attach or override the `CellPortalGraph` used for cross-cell NPC portal walking.
-    pub fn set_portal_graph(&mut self, graph: CellPortalGraph) {
+    pub fn set_portal_graph(&mut self, graph: Arc<CellPortalGraph>) {
         self.portal_graph = Some(graph);
     }
 

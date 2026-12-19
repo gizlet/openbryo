@@ -194,8 +194,10 @@ pub fn stage_cobb_crosscell_outside(
     rpg.set_ref_enabled(esm, 0x0010_521E, true);
 
     let mut runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, rpg);
-    let mut radiant =
-        RadiantAiState::new_with_portal_graph(&saloon_scene, Some(portal_graph.clone()));
+    let mut radiant = RadiantAiState::new_with_portal_graph(
+        &saloon_scene,
+        Some(std::sync::Arc::new(portal_graph.clone())),
+    );
     let mut director = ScriptDirector::new();
 
     // Start native game quests (`VFreeformGoodsprings`, etc.) and enter Saloon!
@@ -410,8 +412,10 @@ pub fn stage_follower_crosscell_portal(
     }
 
     let mut saloon_runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, rpg);
-    let saloon_radiant =
-        RadiantAiState::new_with_portal_graph(&saloon_scene, Some(portal_graph.clone()));
+    let saloon_radiant = RadiantAiState::new_with_portal_graph(
+        &saloon_scene,
+        Some(std::sync::Arc::new(portal_graph.clone())),
+    );
     saloon_runtimes[sunny_idx_saloon].following_player = true;
 
     let saloon_exit = saloon_scene
@@ -453,8 +457,10 @@ pub fn stage_follower_crosscell_portal(
         .ok_or("Sunny Smiles missing in Goodsprings exterior after Saloon exit")?;
 
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, rpg);
-    let mut gs_radiant =
-        RadiantAiState::new_with_portal_graph(&gs_scene, Some(portal_graph.clone()));
+    let mut gs_radiant = RadiantAiState::new_with_portal_graph(
+        &gs_scene,
+        Some(std::sync::Arc::new(portal_graph.clone())),
+    );
     sync_reconciled_runtimes(&gs_scene, rpg, &mut gs_runtimes, &mut gs_radiant);
     gs_runtimes[sunny_idx_gs].following_player = true;
 
@@ -508,8 +514,10 @@ pub fn stage_follower_crosscell_portal(
     }
 
     let mut dest_runtimes = ActorRuntime::from_scene_actors(&dest_scene.actors, rpg);
-    let mut dest_radiant =
-        RadiantAiState::new_with_portal_graph(&dest_scene, Some(portal_graph.clone()));
+    let mut dest_radiant = RadiantAiState::new_with_portal_graph(
+        &dest_scene,
+        Some(std::sync::Arc::new(portal_graph.clone())),
+    );
     sync_reconciled_runtimes(&dest_scene, rpg, &mut dest_runtimes, &mut dest_radiant);
 
     let sunny_idx = dest_scene
@@ -755,7 +763,7 @@ pub fn run_test_route_a_phase2(
 
     let mut rpg_blocks = RpgState::new_game(esm);
     let mut doc_runtimes = ActorRuntime::from_scene_actors(&doc_scene.actors, &rpg_blocks);
-    let portal_graph = CellPortalGraph::from_esm(esm);
+    let portal_graph = std::sync::Arc::new(CellPortalGraph::from_esm(esm));
     let mut doc_radiant =
         RadiantAiState::new_with_portal_graph(&doc_scene, Some(portal_graph.clone()));
     let mut director = ScriptDirector::new();

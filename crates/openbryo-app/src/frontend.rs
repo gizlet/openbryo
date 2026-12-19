@@ -127,22 +127,42 @@ pub fn resolve_main_backdrop_path(vfs: &Vfs, tex_pack: Option<&TexturePack>) -> 
 
 /// Case-insensitive lookup for `Data/Music/Special/<filename>` (`MainTitle.mp3`, `mus_endgameslideshow.mp3`).
 pub fn find_special_music_mp3(data_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let direct = data_dir.join("Music/Special").join(filename);
-    if direct.is_file() {
-        return Some(direct);
+    find_special_music_mp3_in_roots(&[data_dir], filename)
+}
+
+/// Case-insensitive lookup for `Music/Special/<filename>` across multiple data roots
+/// (primary `Data/` plus split-mount `.gzla` shard directories).
+pub fn find_special_music_mp3_in_roots<P: AsRef<Path>>(
+    roots: &[P],
+    filename: &str,
+) -> Option<PathBuf> {
+    for root in roots {
+        let data_dir = root.as_ref();
+        let direct = data_dir.join("Music/Special").join(filename);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let Some(music_dir) = find_dir_ci(data_dir, "Music/Special") else {
+            continue;
+        };
+        if let Some(found) = std::fs::read_dir(&music_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case(filename))
+                        .unwrap_or(false)
+            })
+        {
+            return Some(found);
+        }
     }
-    let music_dir = find_dir_ci(data_dir, "Music/Special")?;
-    std::fs::read_dir(&music_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.eq_ignore_ascii_case(filename))
-                    .unwrap_or(false)
-        })
+    None
 }
 
 fn find_dir_ci(root: &Path, rel: &str) -> Option<PathBuf> {

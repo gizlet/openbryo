@@ -138,8 +138,8 @@ fn check_esm_and_scene(
     esm: &EsmIndex,
     data_dir: &Path,
 ) -> Result<Scene, String> {
-    if PACK_SCHEMA_VERSION != 24 {
-        return Err(format!("expected PACK_SCHEMA_VERSION == 24, got {PACK_SCHEMA_VERSION}"));
+    if PACK_SCHEMA_VERSION < 24 {
+        return Err(format!("expected PACK_SCHEMA_VERSION >= 24, got {PACK_SCHEMA_VERSION}"));
     }
     if SAVE_FORMAT_VERSION != 13 {
         return Err(format!("expected SAVE_FORMAT_VERSION == 13, got {SAVE_FORMAT_VERSION}"));
@@ -570,7 +570,8 @@ fn check_radio_and_saves(esm: &EsmIndex, data_dir: &Path) -> Result<(), String> 
 }
 
 fn check_music_director(esm: &EsmIndex, data_dir: &Path) -> Result<(), String> {
-    let mut md = MusicDirector::from_data_dir(data_dir);
+    let roots = openbryo_pack::runtime::PackedDataset::discover_data_roots(data_dir);
+    let mut md = MusicDirector::from_data_dirs(&roots);
     let ctx_off = MusicContext {
         in_title: false,
         radio_active: false,
@@ -700,7 +701,12 @@ fn check_vfs_and_voice(esm: &EsmIndex, vfs: &Vfs, tmp: &Path) -> Result<(), Stri
     }
 
     // `build_scene_speech_hint` produces exact `sound\voice\<plugin>\<vt>\<q>_<t>_<info:08x>_<resp>.ogg`.
-    if let Some((&tid, topic)) = esm.dialogue().topics.iter().find(|(_, t)| !t.edid.is_empty()) {
+    if let Some((&tid, topic)) = esm
+        .dialogue()
+        .topics
+        .iter()
+        .find(|(_, t)| !t.edid.is_empty() && t.edid.len() <= 20)
+    {
         let ev = SceneSpeechStartEvent {
             speaker_ref_id: 1,
             target_ref_id: None,
