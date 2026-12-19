@@ -33,7 +33,7 @@ struct SkinnedVertexIn {
 
 struct ShadowOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) depth: f32,
+    @location(0) clip_zw: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) alpha: f32,
 };
@@ -58,7 +58,7 @@ fn vs_shadow(inp: VertexIn) -> ShadowOut {
     let clip = gl_to_rhi_clip(u_shadow.light_view_proj * world_p);
     var out: ShadowOut;
     out.clip_pos = clip;
-    out.depth = clamp(clip.z / max(abs(clip.w), 1e-5), 0.0, 1.0);
+    out.clip_zw = vec2<f32>(clip.z, clip.w);
     out.uv = inp.uv;
     out.alpha = inp.color.a;
     return out;
@@ -89,7 +89,7 @@ fn vs_shadow_skinned(inp: SkinnedVertexIn) -> ShadowOut {
     let clip = gl_to_rhi_clip(u_shadow.light_view_proj * world_p);
     var out: ShadowOut;
     out.clip_pos = clip;
-    out.depth = clamp(clip.z / max(abs(clip.w), 1e-5), 0.0, 1.0);
+    out.clip_zw = vec2<f32>(clip.z, clip.w);
     out.uv = inp.uv;
     out.alpha = inp.color.a;
     return out;
@@ -97,7 +97,8 @@ fn vs_shadow_skinned(inp: SkinnedVertexIn) -> ShadowOut {
 
 @fragment
 fn fs_shadow_opaque(inp: ShadowOut) -> @location(0) vec4<f32> {
-    return pack_depth24(inp.depth);
+    let depth = clamp(inp.clip_zw.x / max(inp.clip_zw.y, 1e-5), 0.0, 1.0);
+    return pack_depth24(depth);
 }
 
 @fragment
@@ -107,5 +108,6 @@ fn fs_shadow_alpha(inp: ShadowOut) -> @location(0) vec4<f32> {
     if (u_shadow.params.x > 0.0 && alpha < u_shadow.params.x) {
         discard;
     }
-    return pack_depth24(inp.depth);
+    let depth = clamp(inp.clip_zw.x / max(inp.clip_zw.y, 1e-5), 0.0, 1.0);
+    return pack_depth24(depth);
 }

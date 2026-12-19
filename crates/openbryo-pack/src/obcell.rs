@@ -2540,14 +2540,15 @@ pub(crate) fn write_mesh_batches_quantized(w: &mut BinWriter, batches: &[MeshBat
             && uspan.iter().all(|&s| s.is_finite() && s <= UV_QUANT_MAX_SPAN);
         let use_u16_idx = b.vertices.len() <= 65535;
 
-        let has_material = !b.material.is_default();
+        let has_material = b.material.has_material_payload();
         let flags = u8::from(b.double_sided)
             | (u8::from(b.unlit) << 1)
             | (u8::from(pos_u16) << 2)
             | (u8::from(uv_u16) << 3)
             | (u8::from(use_u16_idx) << 4)
             | (u8::from(all_white) << 5)
-            | (u8::from(has_material) << 6);
+            | (u8::from(has_material) << 6)
+            | (u8::from(b.material.is_skin) << 7);
         w.write_u8(flags);
         w.write_i16(b.layer);
         w.write_aabb(&b.aabb);
@@ -2648,6 +2649,7 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
         let use_u16_idx = (flags & 0x10) != 0;
         let all_white = (flags & 0x20) != 0;
         let has_material = (flags & 0x40) != 0;
+        let is_skin = (flags & 0x80) != 0;
 
         let layer = r.read_i16()?;
         let aabb = r.read_aabb()?;
@@ -2661,9 +2663,13 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
                 spec_strength: r.read_f32()?,
                 glossiness: r.read_f32()?,
                 env_scale: r.read_f32()?,
+                is_skin,
             }
         } else {
-            MaterialProps::default()
+            MaterialProps {
+                is_skin,
+                ..MaterialProps::default()
+            }
         };
 
         let vn = r.read_u32()? as usize;

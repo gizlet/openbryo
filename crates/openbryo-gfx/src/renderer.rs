@@ -41,9 +41,10 @@ use crate::font::{FontAtlas, FontConfig};
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
 use crate::i18n::UiLang;
 use crate::shader::{
-    self, BackdropUniforms, BlitUniforms, BloomUniforms, GrassDrawUniforms, ParticleFrameUniforms,
-    ParticleQuadVertex, PostFxUniforms, ShadowUniforms, SkinBonesUniforms, SkinVertex, SkyUniforms,
-    WaterUniforms, WorldDrawUniforms, WorldFrameUniforms, MAX_POINT_LIGHTS, MAX_SKIN_BONES,
+    self, BackdropUniforms, BlitUniforms, BloomUniforms, DepthDrawUniforms, DepthFrameUniforms,
+    GrassDrawUniforms, ParticleFrameUniforms, ParticleQuadVertex, PostFxUniforms, ShadowUniforms,
+    SkinBonesUniforms, SkinVertex, SkyUniforms, SsaoUniforms, WaterUniforms, WorldDrawUniforms,
+    WorldFrameUniforms, MAX_POINT_LIGHTS, MAX_SKIN_BONES,
 };
 
 /// Runtime rendering quality tier (`Auto` resolves to `Desktop` on macOS/desktop and `Handheld`
@@ -255,11 +256,11 @@ impl WaterStyle {
 }
 
 /// Cap persistent cross-cell GPU texture cache strictly (`<= 64 MiB` on Linux handhelds,
-/// `<= 96 MiB` on macOS) with real `glDeleteTextures` eviction on tile/cell transitions.
+/// `<= 256 MiB` on Desktop macOS/PC) with real `glDeleteTextures` eviction on tile/cell transitions.
 #[cfg(target_os = "linux")]
 pub const MAX_TEXTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(not(target_os = "linux"))]
-pub const MAX_TEXTURE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -1588,6 +1589,8 @@ struct GpuBatch {
     glow_texture: TextureId,
     has_normal_map: bool,
     has_glow_map: bool,
+    has_env_mask: bool,
+    is_skin: bool,
     emissive_color: [f32; 3],
     spec_strength: f32,
     glossiness: f32,
@@ -1759,17 +1762,54 @@ struct ScaleTarget {
     height: i32,
 }
 
+#[derive(Clone, Copy)]
+struct PostFxRts {
+    scene_rt: RenderTargetId,
+    bloom_a_rt: RenderTargetId,
+    bloom_b_rt: RenderTargetId,
+    ssao_depth_rt: RenderTargetId,
+    ssao_a_rt: RenderTargetId,
+    ssao_b_rt: RenderTargetId,
+    bloom_w: i32,
+    bloom_h: i32,
+    ssao_w: i32,
+    ssao_h: i32,
+}
+
 struct PostFxTargets {
     scene_rt: RenderTargetId,
     bloom_a_rt: RenderTargetId,
     bloom_b_rt: RenderTargetId,
+    ssao_depth_rt: RenderTargetId,
+    ssao_a_rt: RenderTargetId,
+    ssao_b_rt: RenderTargetId,
     scene_w: i32,
     scene_h: i32,
     bloom_w: i32,
     bloom_h: i32,
+    ssao_w: i32,
+    ssao_h: i32,
+}
+
+impl PostFxTargets {
+    fn rts(&self) -> PostFxRts {
+        PostFxRts {
+            scene_rt: self.scene_rt,
+            bloom_a_rt: self.bloom_a_rt,
+            bloom_b_rt: self.bloom_b_rt,
+            ssao_depth_rt: self.ssao_depth_rt,
+            ssao_a_rt: self.ssao_a_rt,
+            ssao_b_rt: self.ssao_b_rt,
+            bloom_w: self.bloom_w,
+            bloom_h: self.bloom_h,
+            ssao_w: self.ssao_w,
+            ssao_h: self.ssao_h,
+        }
+    }
 }
 
 const SHADOW_MAP_RES: u32 = 2048;
+const SSAO_MAX_DEPTH: f32 = 2400.0;
 
 struct GpuWater {
     vbo: BufferId,
@@ -1798,12 +1838,20 @@ struct DesktopPipelines {
     shadow_opaque_sh: ShaderId,
     shadow_alpha_sh: ShaderId,
     shadow_skinned_sh: ShaderId,
+    depth_prepass_static_sh: ShaderId,
+    depth_prepass_skinned_sh: ShaderId,
+    ssao_compute_sh: ShaderId,
+    ssao_blur_sh: ShaderId,
     bloom_extract_sh: ShaderId,
     bloom_blur_sh: ShaderId,
     postfx_sh: ShaderId,
     shadow_opaque: PipelineId,
     shadow_alpha: PipelineId,
     shadow_skinned: PipelineId,
+    depth_prepass_static: [PipelineId; 2],
+    depth_prepass_skinned: [PipelineId; 2],
+    ssao_compute: PipelineId,
+    ssao_blur: PipelineId,
     bloom_extract: PipelineId,
     bloom_blur: PipelineId,
     postfx: PipelineId,
@@ -1818,6 +1866,10 @@ impl DesktopPipelines {
         let shadow_opaque_sh = gpu.create_shader(&shader::SHADOW_OPAQUE)?;
         let shadow_alpha_sh = gpu.create_shader(&shader::SHADOW_ALPHA)?;
         let shadow_skinned_sh = gpu.create_shader(&shader::SHADOW_SKINNED_OPAQUE)?;
+        let depth_prepass_static_sh = gpu.create_shader(&shader::DEPTH_PREPASS_STATIC)?;
+        let depth_prepass_skinned_sh = gpu.create_shader(&shader::DEPTH_PREPASS_SKINNED)?;
+        let ssao_compute_sh = gpu.create_shader(&shader::SSAO_COMPUTE)?;
+        let ssao_blur_sh = gpu.create_shader(&shader::SSAO_BLUR)?;
         let bloom_extract_sh = gpu.create_shader(&shader::BLOOM_EXTRACT)?;
         let bloom_blur_sh = gpu.create_shader(&shader::BLOOM_BLUR)?;
         let postfx_sh = gpu.create_shader(&shader::POSTFX)?;
@@ -1865,6 +1917,72 @@ impl DesktopPipelines {
             label: "shadow_skinned",
             ..Default::default()
         })?;
+        let depth_prepass_static_single = gpu.create_pipeline(&PipelineDesc {
+            shader: depth_prepass_static_sh,
+            vertex_buffers: world_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::Back,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "depth_prepass_static",
+            ..Default::default()
+        })?;
+        let depth_prepass_static_double = gpu.create_pipeline(&PipelineDesc {
+            shader: depth_prepass_static_sh,
+            vertex_buffers: world_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "depth_prepass_static_ds",
+            ..Default::default()
+        })?;
+        let depth_prepass_skinned_single = gpu.create_pipeline(&PipelineDesc {
+            shader: depth_prepass_skinned_sh,
+            vertex_buffers: skinned_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::Back,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "depth_prepass_skinned",
+            ..Default::default()
+        })?;
+        let depth_prepass_skinned_double = gpu.create_pipeline(&PipelineDesc {
+            shader: depth_prepass_skinned_sh,
+            vertex_buffers: skinned_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "depth_prepass_skinned_ds",
+            ..Default::default()
+        })?;
+        let ssao_compute = gpu.create_pipeline(&PipelineDesc {
+            shader: ssao_compute_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: false,
+            label: "ssao_compute",
+            ..Default::default()
+        })?;
+        let ssao_blur = gpu.create_pipeline(&PipelineDesc {
+            shader: ssao_blur_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: false,
+            label: "ssao_blur",
+            ..Default::default()
+        })?;
         let bloom_extract = gpu.create_pipeline(&PipelineDesc {
             shader: bloom_extract_sh,
             cull: CullMode::None,
@@ -1897,12 +2015,20 @@ impl DesktopPipelines {
             shadow_opaque_sh,
             shadow_alpha_sh,
             shadow_skinned_sh,
+            depth_prepass_static_sh,
+            depth_prepass_skinned_sh,
+            ssao_compute_sh,
+            ssao_blur_sh,
             bloom_extract_sh,
             bloom_blur_sh,
             postfx_sh,
             shadow_opaque,
             shadow_alpha,
             shadow_skinned,
+            depth_prepass_static: [depth_prepass_static_single, depth_prepass_static_double],
+            depth_prepass_skinned: [depth_prepass_skinned_single, depth_prepass_skinned_double],
+            ssao_compute,
+            ssao_blur,
             bloom_extract,
             bloom_blur,
             postfx,
@@ -1914,6 +2040,12 @@ impl DesktopPipelines {
             self.shadow_opaque,
             self.shadow_alpha,
             self.shadow_skinned,
+            self.depth_prepass_static[0],
+            self.depth_prepass_static[1],
+            self.depth_prepass_skinned[0],
+            self.depth_prepass_skinned[1],
+            self.ssao_compute,
+            self.ssao_blur,
             self.bloom_extract,
             self.bloom_blur,
             self.postfx,
@@ -1924,6 +2056,10 @@ impl DesktopPipelines {
             self.shadow_opaque_sh,
             self.shadow_alpha_sh,
             self.shadow_skinned_sh,
+            self.depth_prepass_static_sh,
+            self.depth_prepass_skinned_sh,
+            self.ssao_compute_sh,
+            self.ssao_blur_sh,
             self.bloom_extract_sh,
             self.bloom_blur_sh,
             self.postfx_sh,
@@ -2485,6 +2621,7 @@ pub struct Renderer {
     scale_target: Option<ScaleTarget>,
     shadow_rt: Option<RenderTargetId>,
     postfx_targets: Option<PostFxTargets>,
+    prev_interior_shadow_light: Option<usize>,
     point_lights: Vec<PointLight>,
     water: Option<GpuWater>,
     lod_tiles: HashMap<LodTileKey, GpuLodTile>,
@@ -2619,6 +2756,7 @@ impl Renderer {
             scale_target: None,
             shadow_rt: None,
             postfx_targets: None,
+            prev_interior_shadow_light: None,
             point_lights: Vec::new(),
             water: None,
             lod_tiles: HashMap::new(),
@@ -2654,11 +2792,18 @@ impl Renderer {
         self.requested_tier
     }
 
-    /// Returns `true` when any Desktop-only offscreen FBO (`shadow_rt` or `postfx_targets`) is
-    /// currently allocated. Always `false` on `RenderTier::Handheld`.
+    /// Returns `true` when any Desktop-only offscreen FBO (`shadow_rt` or `postfx_targets`,
+    /// including half-res depth+normal and SSAO render targets) is currently allocated.
+    /// Always `false` on `RenderTier::Handheld`.
     #[inline]
     pub fn has_desktop_fbo_targets(&self) -> bool {
         self.shadow_rt.is_some() || self.postfx_targets.is_some()
+    }
+
+    /// Returns `true` when Desktop half-res linear-depth+normal & SSAO render targets are active.
+    #[inline]
+    pub fn has_desktop_ssao_targets(&self) -> bool {
+        self.postfx_targets.is_some()
     }
 
     /// Switch the runtime rendering tier (`Auto` / `Handheld` / `Desktop`), cleanly recreating
@@ -2755,6 +2900,7 @@ impl Renderer {
         self.decal_draws.clear();
         self.particle_draws.clear();
         self.point_lights.clear();
+        self.prev_interior_shadow_light = None;
         self.mem_stats.geometry_vram_bytes = 0;
     }
 
@@ -3214,6 +3360,8 @@ impl Renderer {
                 }
                 if let Some(gp) = &b.material.glow_map {
                     needed_rgba8.insert(gp.clone());
+                } else if let Some(mp) = &b.material.env_mask {
+                    needed_rgba8.insert(mp.clone());
                 }
             }
         };
@@ -3256,8 +3404,8 @@ impl Renderer {
         }
         self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
         if load_pbr && !needed_rgba8.is_empty() {
-            // Normal maps carry tangent XY in RG and specular mask in Alpha -> always RGBA8 (non-compact).
-            self.preload_textures_parallel(&needed_rgba8, vfs, tex_pack, max_tex.min(512), false);
+            // Normal/glow/env-mask maps carry tangent XY+spec or linear masks -> always RGBA8 (non-compact).
+            self.preload_textures_parallel(&needed_rgba8, vfs, tex_pack, max_tex.min(1024), false);
         }
 
         // 2. Upload static world batches
@@ -3787,9 +3935,10 @@ impl Renderer {
             None => self.white_tex,
         };
         let load_pbr = self.active_tier == RenderTier::Desktop;
+        let aux_max = max_tex.min(1024);
         let (normal_texture, has_normal_map) = if load_pbr {
             match batch.material.normal_map.as_deref().and_then(|p| {
-                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(512), false)
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, aux_max, false)
             }) {
                 Some(tid) => (tid, true),
                 None => (self.flat_normal_tex, false),
@@ -3797,15 +3946,20 @@ impl Renderer {
         } else {
             (self.flat_normal_tex, false)
         };
-        let (glow_texture, has_glow_map) = if load_pbr {
-            match batch.material.glow_map.as_deref().and_then(|p| {
-                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(512), false)
+        let (glow_texture, has_glow_map, has_env_mask) = if load_pbr {
+            if let Some(tid) = batch.material.glow_map.as_deref().and_then(|p| {
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, aux_max, false)
             }) {
-                Some(tid) => (tid, true),
-                None => (self.black_tex, false),
+                (tid, true, false)
+            } else if let Some(tid) = batch.material.env_mask.as_deref().and_then(|p| {
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, aux_max, false)
+            }) {
+                (tid, false, true)
+            } else {
+                (self.black_tex, false, false)
             }
         } else {
-            (self.black_tex, false)
+            (self.black_tex, false, false)
         };
 
         let (vbo, ebo) = upload_mesh_usage(&mut self.gpu, &batch.vertices, &batch.indices, vbo_usage);
@@ -3887,6 +4041,8 @@ impl Renderer {
             glow_texture,
             has_normal_map,
             has_glow_map,
+            has_env_mask,
+            is_skin: batch.material.is_skin,
             emissive_color: batch.material.emissive_color,
             spec_strength: batch.material.spec_strength,
             glossiness: batch.material.glossiness,
@@ -4684,19 +4840,24 @@ impl Renderer {
         Some(rt)
     }
 
-    fn ensure_postfx_targets(&mut self, w: i32, h: i32) -> Option<(RenderTargetId, RenderTargetId, RenderTargetId, i32, i32)> {
+    fn ensure_postfx_targets(&mut self, w: i32, h: i32) -> Option<PostFxRts> {
         if let Some(pt) = &self.postfx_targets {
             if pt.scene_w == w && pt.scene_h == h {
-                return Some((pt.scene_rt, pt.bloom_a_rt, pt.bloom_b_rt, pt.bloom_w, pt.bloom_h));
+                return Some(pt.rts());
             }
         }
         if let Some(old) = self.postfx_targets.take() {
             self.gpu.destroy_render_target(old.scene_rt);
             self.gpu.destroy_render_target(old.bloom_a_rt);
             self.gpu.destroy_render_target(old.bloom_b_rt);
+            self.gpu.destroy_render_target(old.ssao_depth_rt);
+            self.gpu.destroy_render_target(old.ssao_a_rt);
+            self.gpu.destroy_render_target(old.ssao_b_rt);
         }
         let bw = (w / 4).max(32);
         let bh = (h / 4).max(32);
+        let sw = (w / 2).max(32);
+        let sh = (h / 2).max(32);
         let scene_rt = self
             .gpu
             .create_render_target(&RenderTargetDesc {
@@ -4734,16 +4895,72 @@ impl Renderer {
                 return None;
             }
         };
-        self.postfx_targets = Some(PostFxTargets {
+        let ssao_depth_rt = match self.gpu.create_render_target(&RenderTargetDesc {
+            width: sw as u32,
+            height: sh as u32,
+            with_depth: true,
+            // Nearest filter is mandatory so 16-bit RG packed eye depth never corrupts across carry bits.
+            sampler: SamplerDesc::nearest_clamp(),
+            label: "desktop_ssao_depth",
+        }) {
+            Ok(rt) => rt,
+            Err(_) => {
+                self.gpu.destroy_render_target(scene_rt);
+                self.gpu.destroy_render_target(bloom_a_rt);
+                self.gpu.destroy_render_target(bloom_b_rt);
+                return None;
+            }
+        };
+        let ssao_a_rt = match self.gpu.create_render_target(&RenderTargetDesc {
+            width: sw as u32,
+            height: sh as u32,
+            with_depth: false,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "desktop_ssao_a",
+        }) {
+            Ok(rt) => rt,
+            Err(_) => {
+                self.gpu.destroy_render_target(scene_rt);
+                self.gpu.destroy_render_target(bloom_a_rt);
+                self.gpu.destroy_render_target(bloom_b_rt);
+                self.gpu.destroy_render_target(ssao_depth_rt);
+                return None;
+            }
+        };
+        let ssao_b_rt = match self.gpu.create_render_target(&RenderTargetDesc {
+            width: sw as u32,
+            height: sh as u32,
+            with_depth: false,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "desktop_ssao_b",
+        }) {
+            Ok(rt) => rt,
+            Err(_) => {
+                self.gpu.destroy_render_target(scene_rt);
+                self.gpu.destroy_render_target(bloom_a_rt);
+                self.gpu.destroy_render_target(bloom_b_rt);
+                self.gpu.destroy_render_target(ssao_depth_rt);
+                self.gpu.destroy_render_target(ssao_a_rt);
+                return None;
+            }
+        };
+        let targets = PostFxTargets {
             scene_rt,
             bloom_a_rt,
             bloom_b_rt,
+            ssao_depth_rt,
+            ssao_a_rt,
+            ssao_b_rt,
             scene_w: w,
             scene_h: h,
             bloom_w: bw,
             bloom_h: bh,
-        });
-        Some((scene_rt, bloom_a_rt, bloom_b_rt, bw, bh))
+            ssao_w: sw,
+            ssao_h: sh,
+        };
+        let rts = targets.rts();
+        self.postfx_targets = Some(targets);
+        Some(rts)
     }
 
     fn destroy_desktop_targets(&mut self) {
@@ -4754,6 +4971,9 @@ impl Renderer {
             self.gpu.destroy_render_target(pt.scene_rt);
             self.gpu.destroy_render_target(pt.bloom_a_rt);
             self.gpu.destroy_render_target(pt.bloom_b_rt);
+            self.gpu.destroy_render_target(pt.ssao_depth_rt);
+            self.gpu.destroy_render_target(pt.ssao_a_rt);
+            self.gpu.destroy_render_target(pt.ssao_b_rt);
         }
     }
 
@@ -4815,7 +5035,7 @@ impl Renderer {
         // Handheld tier allocates ZERO extra FBOs when `render_scale >= 0.995`!
         let (world_target, postfx_rts) = if is_desktop {
             if let Some(rts) = self.ensure_postfx_targets(world_w, world_h) {
-                (Some(rts.0), Some(rts))
+                (Some(rts.scene_rt), Some(rts))
             } else if use_scaled {
                 (self.ensure_scale_target(world_w, world_h).or(dest), None)
             } else {
@@ -4872,12 +5092,20 @@ impl Renderer {
                 )
             };
 
+        let interior_shadow_idx = if is_desktop && self.lighting.is_interior {
+            self.select_interior_shadow_light(camera.pos)
+        } else {
+            None
+        };
+        self.prev_interior_shadow_light = interior_shadow_idx;
+
         let mut light_rel_rad = [[0.0f32; 4]; MAX_POINT_LIGHTS];
         let mut light_col_int = [[0.0f32; 4]; MAX_POINT_LIGHTS];
         let mut light_falloff = [[1.0f32; 4]; 2];
         let mut active_lights = self.select_active_lights(
             camera.pos,
             time_sec,
+            interior_shadow_idx,
             &mut light_rel_rad,
             &mut light_col_int,
             &mut light_falloff,
@@ -4989,20 +5217,34 @@ impl Renderer {
         }
 
         let origin_top_left = self.gpu.caps().origin_top_left;
-        let shadows_active = is_desktop && !self.lighting.is_interior && env.sun_dir.z >= 0.08;
-        let shadow_rt_id = if shadows_active {
+        let ext_shadows_active = is_desktop && !self.lighting.is_interior && env.sun_dir.z >= 0.08;
+        let int_shadows_active =
+            is_desktop && self.lighting.is_interior && interior_shadow_idx.is_some();
+        let shadow_rt_id = if ext_shadows_active || int_shadows_active {
             self.ensure_shadow_target()
         } else {
             None
         };
         let (light_vp, shadow_tex, shadow_params) = if let Some(srt) = shadow_rt_id {
-            let lvp = compute_sun_shadow_matrix(camera.pos, env.sun_dir, 1750.0, SHADOW_MAP_RES);
-            let mode = if origin_top_left { 2.0 } else { 1.0 };
-            (
-                lvp,
-                self.gpu.render_target_texture(srt),
-                [mode, 0.0008, 1700.0, 1.0 / (SHADOW_MAP_RES as f32)],
-            )
+            if int_shadows_active {
+                let l = &self.point_lights[interior_shadow_idx.unwrap()];
+                let (lvp, z_far) =
+                    compute_interior_spot_shadow_matrix(l.pos, l.radius, &self.point_lights);
+                let mode = if origin_top_left { 4.0 } else { 3.0 };
+                (
+                    lvp,
+                    self.gpu.render_target_texture(srt),
+                    [mode, 0.00045, z_far, 1.0 / (SHADOW_MAP_RES as f32)],
+                )
+            } else {
+                let lvp = compute_sun_shadow_matrix(camera.pos, env.sun_dir, 1750.0, SHADOW_MAP_RES);
+                let mode = if origin_top_left { 2.0 } else { 1.0 };
+                (
+                    lvp,
+                    self.gpu.render_target_texture(srt),
+                    [mode, 0.0008, 1700.0, 1.0 / (SHADOW_MAP_RES as f32)],
+                )
+            }
         } else {
             (Mat4::IDENTITY, self.white_shadow_tex, [0.0; 4])
         };
@@ -5143,8 +5385,212 @@ impl Renderer {
             }
         }
 
+        // Pass 0b & 0c (Desktop-only): Half-res Linear-Depth+Normal Prepass + SSAO + Bilateral Blur.
+        // Runs before Pass 1 so `water.wgsl` can read `ssao_depth_rt` for soft shoreline depth & foam.
+        if let (Some(rts), Some(dp)) = (postfx_rts, self.pipelines.desktop) {
+            let dp_frame = DepthFrameUniforms {
+                view_proj: vp.c,
+                view: view.c,
+                params: [SSAO_MAX_DEPTH, 0.0, 0.0, 0.0],
+            };
+            {
+                let batches = &self.batches;
+                let actors = &self.actors;
+                let player_actor = self.player_actor.as_ref();
+                let player_pose = self.player_actor_pose.as_ref();
+                let world_items = &self.world_items;
+                let swing_doors = &self.swing_doors;
+                let viewmodel = self.viewmodel.as_ref();
+                let viewmodel_hands = self.viewmodel_hands.as_deref();
+
+                let mut pass = self
+                    .gpu
+                    .begin_pass(Some(rts.ssao_depth_rt), PassAction::clear([1.0, 1.0, 0.5, 0.5]));
+                pass.set_viewport(0, 0, rts.ssao_w, rts.ssao_h);
+                pass.set_uniform(0, &dp_frame);
+
+                for b in batches {
+                    if !matches!(b.alpha_mode, AlphaMode::Opaque) {
+                        continue;
+                    }
+                    if !frustum.intersects_aabb(&b.aabb)
+                        || should_distance_cull(camera.pos, &b.aabb, b.max_draw_dist, dist_scale)
+                    {
+                        continue;
+                    }
+                    record_depth_batch(
+                        &mut pass,
+                        dp.depth_prepass_static[b.double_sided as usize],
+                        b,
+                        Mat4::IDENTITY.c,
+                        0.0,
+                    );
+                }
+                for it in world_items {
+                    if params.hidden_refs.contains(&it.form_id)
+                        || !frustum.intersects_aabb(&it.aabb)
+                    {
+                        continue;
+                    }
+                    for b in &it.batches {
+                        if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                            record_depth_batch(
+                                &mut pass,
+                                dp.depth_prepass_static[b.double_sided as usize],
+                                b,
+                                Mat4::IDENTITY.c,
+                                0.0,
+                            );
+                        }
+                    }
+                }
+                for (di, door) in swing_doors.iter().enumerate() {
+                    if door.parts.is_empty() || !frustum.intersects_aabb(&door.aabb) {
+                        continue;
+                    }
+                    let prog = params
+                        .swing_door_progress
+                        .get(di)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    for part in &door.parts {
+                        let local_xf =
+                            lerp_transform_smooth(&part.closed_local, &part.open_local, prog);
+                        let world_xf = door
+                            .base_xform
+                            .combine(&part.parent_xform)
+                            .combine(&local_xf);
+                        let m = Mat4::from_transform(&world_xf);
+                        for b in &part.batches {
+                            if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                                record_depth_batch(
+                                    &mut pass,
+                                    dp.depth_prepass_static[b.double_sided as usize],
+                                    b,
+                                    m.c,
+                                    0.0,
+                                );
+                            }
+                        }
+                    }
+                }
+                for (i, a) in actors.iter().enumerate() {
+                    let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
+                        if !pose.visible {
+                            continue;
+                        }
+                        (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
+                    } else {
+                        (actor_idle_model_matrix(a, time_sec), a.aabb)
+                    };
+                    if frustum.intersects_aabb(&aabb) {
+                        record_actor_depth(&mut pass, dp, a, model.c);
+                    }
+                }
+                if let (Some(pa), Some(ppose)) = (player_actor, player_pose) {
+                    if ppose.visible && frustum.intersects_aabb(&ppose.world_aabb) {
+                        let m = actor_pose_model_matrix(pa, ppose, time_sec);
+                        record_actor_depth(&mut pass, dp, pa, m.c);
+                    }
+                }
+
+                // Stamp 1st-person viewmodel hands & weapon with `d = 0.0` sentinel so SSAO never
+                // creates dark halos on or around foreground arms/weapons.
+                if !modal_open
+                    && !params.viewmodel.hidden
+                    && (viewmodel.is_some()
+                        || (params.viewmodel.draw_hands && viewmodel_hands.is_some()))
+                {
+                    record_viewmodel_depth_sentinel(
+                        &mut pass,
+                        dp,
+                        viewmodel,
+                        if params.viewmodel.draw_hands {
+                            viewmodel_hands
+                        } else {
+                            None
+                        },
+                        camera,
+                        aspect,
+                        &view,
+                        params.viewmodel,
+                    );
+                }
+            }
+
+            let ssao_depth_tex = self.gpu.render_target_texture(rts.ssao_depth_rt);
+            let ssao_a_tex = self.gpu.render_target_texture(rts.ssao_a_rt);
+            let ssao_b_tex = self.gpu.render_target_texture(rts.ssao_b_rt);
+            let otl = if origin_top_left { 1.0 } else { 0.0 };
+            let tan_half = (0.5 * camera.fov_y_deg.to_radians()).tan();
+            let dont_care_color = PassAction {
+                color_load: LoadOp::DontCare,
+                color_store: StoreOp::Store,
+                depth_load: LoadOp::DontCare,
+                depth_store: StoreOp::DontCare,
+            };
+
+            let ssao_u = SsaoUniforms {
+                proj_flags: [tan_half * aspect, tan_half, otl, SSAO_MAX_DEPTH],
+                params: [
+                    1.0 / (rts.ssao_w as f32),
+                    1.0 / (rts.ssao_h as f32),
+                    26.0,
+                    1.25,
+                ],
+                blur_fade: [0.0, 0.0, 18.0, 1400.0],
+                extra: [2200.0, 1.2, 0.0, 0.0],
+            };
+            {
+                let mut pass = self.gpu.begin_pass(Some(rts.ssao_a_rt), dont_care_color);
+                pass.set_viewport(0, 0, rts.ssao_w, rts.ssao_h);
+                pass.set_pipeline(dp.ssao_compute);
+                pass.set_uniform(0, &ssao_u);
+                pass.set_bindings(&Bindings {
+                    textures: &[ssao_depth_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+            }
+            let blur_h = SsaoUniforms {
+                blur_fade: [1.0, 0.0, 18.0, 1400.0],
+                ..ssao_u
+            };
+            {
+                let mut pass = self.gpu.begin_pass(Some(rts.ssao_b_rt), dont_care_color);
+                pass.set_viewport(0, 0, rts.ssao_w, rts.ssao_h);
+                pass.set_pipeline(dp.ssao_blur);
+                pass.set_uniform(0, &blur_h);
+                pass.set_bindings(&Bindings {
+                    textures: &[ssao_depth_tex, ssao_a_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+            }
+            let blur_v = SsaoUniforms {
+                blur_fade: [0.0, 1.0, 18.0, 1400.0],
+                ..ssao_u
+            };
+            {
+                let mut pass = self.gpu.begin_pass(Some(rts.ssao_a_rt), dont_care_color);
+                pass.set_viewport(0, 0, rts.ssao_w, rts.ssao_h);
+                pass.set_pipeline(dp.ssao_blur);
+                pass.set_uniform(0, &blur_v);
+                pass.set_bindings(&Bindings {
+                    textures: &[ssao_depth_tex, ssao_b_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+            }
+        }
+
         // Pass 1: 3D world (plus native-res HUD in the same pass on Handheld when render_scale == 1.0).
         {
+            let water_depth_tex = postfx_rts
+                .map(|rts| self.gpu.render_target_texture(rts.ssao_depth_rt))
+                .unwrap_or(self.white_tex);
+            let water_has_depth = postfx_rts.is_some();
             let pipelines = self.pipelines;
             let white_tex = self.white_tex;
             let missing_tex = self.missing_tex;
@@ -5273,7 +5719,7 @@ impl Renderer {
 
             // Sky pass + Real 2-pass World LOD (or procedural Mojave horizon skyline fallback).
             if !is_interior {
-                record_sky(&mut pass, pipelines.sky, camera, aspect, &env, time_sec);
+                record_sky(&mut pass, pipelines.sky, camera, aspect, &env, time_sec, is_desktop);
                 if !lod_tiles.is_empty() {
                     record_world_lod(
                         &mut pass,
@@ -5570,6 +6016,9 @@ impl Renderer {
                     pipelines.water,
                     w,
                     water_noise_tex,
+                    water_depth_tex,
+                    water_has_depth,
+                    origin_top_left,
                     water_style,
                     &vp,
                     camera.pos,
@@ -5763,13 +6212,16 @@ impl Renderer {
             }
         }
 
-        // Desktop-only offscreen Bloom + Post-FX (`IMGS`/`IMAD` + ACES) + native-res HUD.
-        if let (Some((scene_rt, bloom_a_rt, bloom_b_rt, bw, bh)), Some(dp)) =
-            (postfx_rts, self.pipelines.desktop)
-        {
-            let scene_tex = self.gpu.render_target_texture(scene_rt);
-            let bloom_a_tex = self.gpu.render_target_texture(bloom_a_rt);
-            let bloom_b_tex = self.gpu.render_target_texture(bloom_b_rt);
+        // Desktop-only offscreen Bloom + Post-FX (`FXAA`/`RCAS`/`SSAO`/`IMGS`/`IMAD` + ACES) + native-res HUD.
+        if let (Some(rts), Some(dp)) = (postfx_rts, self.pipelines.desktop) {
+            let scene_tex = self.gpu.render_target_texture(rts.scene_rt);
+            let bloom_a_tex = self.gpu.render_target_texture(rts.bloom_a_rt);
+            let bloom_b_tex = self.gpu.render_target_texture(rts.bloom_b_rt);
+            let ssao_a_tex = self.gpu.render_target_texture(rts.ssao_a_rt);
+            let bloom_a_rt = rts.bloom_a_rt;
+            let bloom_b_rt = rts.bloom_b_rt;
+            let bw = rts.bloom_w;
+            let bh = rts.bloom_h;
             let otl = if origin_top_left { 1.0 } else { 0.0 };
 
             let pfx = params.post_fx.unwrap_or_else(|| {
@@ -5892,7 +6344,7 @@ impl Renderer {
                 pass.set_pipeline(dp.postfx);
                 pass.set_uniform(0, &post_u);
                 pass.set_bindings(&Bindings {
-                    textures: &[scene_tex, bloom_a_tex],
+                    textures: &[scene_tex, bloom_a_tex, ssao_a_tex],
                     ..Default::default()
                 });
                 pass.draw(0, 3, 1);
@@ -5935,10 +6387,36 @@ impl Renderer {
         stats
     }
 
+    fn select_interior_shadow_light(&self, cam_pos: Vec3) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (idx, l) in self.point_lights.iter().enumerate() {
+            if l.radius < 90.0 || l.intensity < 0.08 {
+                continue;
+            }
+            let d = l.pos.sub(cam_pos).length();
+            if d > (l.radius * 1.45).max(320.0) || d > 1100.0 {
+                continue;
+            }
+            let in_range = if d < l.radius * 1.15 { 1.35 } else { 0.75 };
+            let dist_w = (1.0 - (d / (l.radius.max(120.0) * 1.35)).clamp(0.0, 0.92)).max(0.08);
+            let power = l.intensity.clamp(0.1, 4.0) * l.radius.clamp(120.0, 900.0);
+            let height_bonus = if l.pos.z >= cam_pos.z - 22.0 { 1.28 } else { 0.48 };
+            let mut score = power * dist_w * in_range * height_bonus;
+            if self.prev_interior_shadow_light == Some(idx) {
+                score *= 1.15;
+            }
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, idx));
+            }
+        }
+        best.map(|(_, idx)| idx)
+    }
+
     fn select_active_lights(
         &self,
         cam_pos: Vec3,
         time_sec: f32,
+        pin_first: Option<usize>,
         out_rel_rad: &mut [[f32; 4]; MAX_POINT_LIGHTS],
         out_col_int: &mut [[f32; 4]; MAX_POINT_LIGHTS],
         out_falloff: &mut [[f32; 4]; 2],
@@ -5946,20 +6424,35 @@ impl Renderer {
         if self.point_lights.is_empty() {
             return 0;
         }
-        let mut ranked: Vec<(f32, &PointLight)> = self
+        let mut ranked: Vec<(f32, usize, &PointLight)> = self
             .point_lights
             .iter()
-            .map(|l| {
+            .enumerate()
+            .filter(|(idx, _)| pin_first != Some(*idx))
+            .map(|(idx, l)| {
                 let d = l.pos.sub(cam_pos).length();
                 // Rank by normalized distance so bright close lights win cleanly.
                 let score = d / l.radius.max(64.0) + d * 0.0005;
-                (score, l)
+                (score, idx, l)
             })
             .collect();
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let count = ranked.len().min(MAX_POINT_LIGHTS);
-        for (i, (_, l)) in ranked.into_iter().take(count).enumerate() {
+        let mut chosen: Vec<&PointLight> = Vec::with_capacity(MAX_POINT_LIGHTS);
+        if let Some(pidx) = pin_first {
+            if let Some(pl) = self.point_lights.get(pidx) {
+                chosen.push(pl);
+            }
+        }
+        for (_, _, l) in ranked {
+            if chosen.len() >= MAX_POINT_LIGHTS {
+                break;
+            }
+            chosen.push(l);
+        }
+
+        let count = chosen.len();
+        for (i, l) in chosen.into_iter().enumerate() {
             let rel = l.pos.sub(cam_pos);
             let mut intensity = l.intensity;
             if l.flicker {
@@ -6033,13 +6526,14 @@ fn record_backdrop(
 
 #[inline]
 fn build_draw_uniforms(b: &GpuBatch, model: [f32; 16], alpha_ref: f32, efsh: EfshDrawOverlay) -> WorldDrawUniforms {
+    let flag_bits = (if b.is_skin { 1.0 } else { 0.0 }) + (if b.has_env_mask { 2.0 } else { 0.0 });
     WorldDrawUniforms {
         model,
         params: [
             alpha_ref,
             if b.unlit { 1.0 } else { 0.0 },
             if efsh.edge_falloff > 0.05 { efsh.edge_falloff } else { 1.5 },
-            0.0,
+            flag_bits,
         ],
         emissive_spec: [
             b.emissive_color[0],
@@ -6236,6 +6730,218 @@ fn record_actor_shadow(
     }
 }
 
+fn record_depth_batch(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    b: &GpuBatch,
+    model: [f32; 16],
+    sentinel_override: f32,
+) {
+    if b.index_count == 0 {
+        return;
+    }
+    let du = DepthDrawUniforms {
+        model,
+        params: [sentinel_override, 0.0, 0.0, 0.0],
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(1, &du);
+    pass.set_bindings(&Bindings {
+        vertex_buffers: &[b.vbo],
+        index_buffer: Some((b.ebo, IndexType::U32, 0)),
+        ..Default::default()
+    });
+    pass.draw_indexed(0, b.index_count, 1);
+}
+
+fn record_actor_depth(
+    pass: &mut Pass<'_>,
+    dp: DesktopPipelines,
+    actor: &GpuActorGroup,
+    model: [f32; 16],
+) {
+    for (bi, b) in actor.batches.iter().enumerate() {
+        if b.index_count == 0 || !matches!(b.alpha_mode, AlphaMode::Opaque) {
+            continue;
+        }
+        let ds = b.double_sided as usize;
+        let use_gpu_skin = !actor.use_cpu_skin
+            && b.skin_src_vbo.is_valid()
+            && b.skin_weights_vbo.is_valid()
+            && actor.bone_palettes.get(bi).and_then(|o| o.as_ref()).is_some();
+        if use_gpu_skin {
+            if let Some(bones) = actor.bone_palettes.get(bi).and_then(|o| o.as_ref()) {
+                let du = DepthDrawUniforms {
+                    model,
+                    params: [0.0; 4],
+                };
+                pass.set_pipeline(dp.depth_prepass_skinned[ds]);
+                pass.set_uniform(1, &du);
+                pass.set_uniform(2, bones);
+                pass.set_bindings(&Bindings {
+                    vertex_buffers: &[b.skin_src_vbo, b.skin_weights_vbo],
+                    index_buffer: Some((b.ebo, IndexType::U32, 0)),
+                    ..Default::default()
+                });
+                pass.draw_indexed(0, b.index_count, 1);
+                continue;
+            }
+        }
+        record_depth_batch(pass, dp.depth_prepass_static[ds], b, model, 0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_viewmodel_depth_sentinel(
+    pass: &mut Pass<'_>,
+    dp: DesktopPipelines,
+    vm_opt: Option<&GpuViewmodel>,
+    hands_opt: Option<&[GpuBatch]>,
+    camera: &Camera,
+    aspect: f32,
+    view: &Mat4,
+    anim: ViewmodelAnim,
+) {
+    pass.clear_depth(1.0);
+    let vm_proj = Mat4::perspective(55.0_f32.to_radians(), aspect, 0.5, 250.0);
+    let vm_vp = vm_proj.mul(view);
+    let dp_frame = DepthFrameUniforms {
+        view_proj: vm_vp.c,
+        view: view.c,
+        params: [SSAO_MAX_DEPTH, 0.0, 0.0, 0.0],
+    };
+    pass.set_uniform(0, &dp_frame);
+
+    let fwd = camera.forward();
+    let right = camera.right();
+    let up = camera.up();
+    let cam_basis = Mat3::from_rows([
+        right.x, fwd.x, up.x, //
+        right.y, fwd.y, up.y, //
+        right.z, fwd.z, up.z,
+    ]);
+    let aim = anim.aim_blend.clamp(0.0, 1.0);
+    let recoil = anim.recoil.clamp(0.0, 1.0);
+    let equip = anim.equip_dip.clamp(0.0, 1.0);
+
+    if let Some(cam_inv) = anim.rig_cam_inv {
+        let bob_x = anim.bob_phase.cos() * 0.34 * anim.bob_amount * (1.0 - aim * 0.85);
+        let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.30 * anim.bob_amount * (1.0 - aim * 0.85);
+        let mut nudge_trans = Vec3::new(
+            bob_x,
+            -recoil * 1.6,
+            -bob_z - equip * 10.5 + recoil * 0.3,
+        );
+        let nudge_rot = Mat3::from_axis_angle(
+            Vec3::X,
+            (recoil * 4.5 - equip * 16.0).to_radians(),
+        );
+        if aim > 1e-4 {
+            if let (Some(vm), Some(wpn_skel)) = (vm_opt, anim.rig_weapon_world) {
+                if let Some(sight_local) = vm.sighting_node {
+                    let wpn_in_cam = cam_inv.combine(&wpn_skel);
+                    let sight_in_cam = wpn_in_cam.transform_point(sight_local);
+                    nudge_trans = nudge_trans.add(Vec3::new(
+                        (-sight_in_cam.x).clamp(-24.0, 24.0) * aim,
+                        (-sight_in_cam.y).clamp(-24.0, 24.0) * aim,
+                        (-sight_in_cam.z).clamp(-24.0, 24.0) * aim,
+                    ));
+                }
+            }
+        }
+        let cam_world = Transform {
+            translation: camera.pos,
+            rotation: cam_basis,
+            scale: 1.0,
+        };
+        let cam_nudge = Transform {
+            translation: nudge_trans,
+            rotation: nudge_rot,
+            scale: 1.0,
+        };
+        let rig_to_world = cam_world.combine(&cam_nudge).combine(&cam_inv);
+        let hands_model = Mat4::from_transform(&rig_to_world);
+        if let Some(hands) = hands_opt {
+            for b in hands {
+                if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                    record_depth_batch(
+                        pass,
+                        dp.depth_prepass_static[b.double_sided as usize],
+                        b,
+                        hands_model.c,
+                        1.0,
+                    );
+                }
+            }
+        }
+        if let (Some(vm), Some(wpn_skel)) = (vm_opt, anim.rig_weapon_world) {
+            let wm = Mat4::from_transform(&rig_to_world.combine(&wpn_skel));
+            for b in &vm.batches {
+                if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                    record_depth_batch(
+                        pass,
+                        dp.depth_prepass_static[b.double_sided as usize],
+                        b,
+                        wm.c,
+                        1.0,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(vm) = vm_opt else {
+        return;
+    };
+    let bob_x = (anim.bob_phase).cos() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+    let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
+    let reload = anim.reload_dip.clamp(0.0, 1.0);
+    let swing = anim.melee_swing.clamp(0.0, 1.0);
+    let swing_arc = (swing * std::f32::consts::PI).sin();
+    let rx_off = anim.rig_offset[0].clamp(-6.0, 6.0);
+    let ry_off = anim.rig_offset[1].clamp(-6.0, 6.0);
+    let rz_off = anim.rig_offset[2].clamp(-6.0, 6.0);
+
+    let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x - swing_arc * 6.5 + rx_off;
+    let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8 - equip * 4.5 + swing_arc * 2.4 + ry_off;
+    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 - equip * 12.5 + recoil * 0.6
+        - swing_arc * 2.2
+        + rz_off;
+    let anchor = camera
+        .pos
+        .add(right.scale(off_right))
+        .add(fwd.scale(off_fwd))
+        .add(up.scale(off_up));
+
+    let yaw_in = (7.5_f32 * (1.0 - aim) + swing_arc * 42.0).to_radians();
+    let pitch_kick =
+        (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0 - equip * 36.0 - swing_arc * 24.0)
+            .to_radians();
+    let roll_tilt = (reload * 18.0 + equip * 22.0 + swing_arc * 32.0).to_radians();
+    let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
+        .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
+        .mul_mat3(&Mat3::from_axis_angle(Vec3::Y, roll_tilt));
+    let rot = cam_basis.mul_mat3(&local_anim_rot).mul_mat3(&vm.align_rot);
+    let center_offset = rot.mul_vec3(vm.local_center).scale(vm.norm_scale);
+    let model = Mat4::from_transform(&Transform {
+        translation: anchor.sub(center_offset),
+        rotation: rot,
+        scale: vm.norm_scale,
+    });
+    for b in &vm.batches {
+        if matches!(b.alpha_mode, AlphaMode::Opaque) {
+            record_depth_batch(
+                pass,
+                dp.depth_prepass_static[b.double_sided as usize],
+                b,
+                model.c,
+                1.0,
+            );
+        }
+    }
+}
+
 fn record_sky(
     pass: &mut Pass<'_>,
     pipeline: PipelineId,
@@ -6243,10 +6949,12 @@ fn record_sky(
     aspect: f32,
     env: &MojaveEnvironment,
     time_sec: f32,
+    is_desktop: bool,
 ) {
     let tan_half = (0.5 * camera.fov_y_deg.to_radians()).tan();
+    let cf = camera.forward();
     let u = SkyUniforms {
-        cam_forward: vec3_pad(camera.forward()),
+        cam_forward: [cf.x, cf.y, cf.z, if is_desktop { 1.0 } else { 0.0 }],
         cam_right: vec3_pad(camera.right()),
         cam_up: vec3_pad(camera.up()),
         proj_night: [tan_half * aspect, tan_half, env.night_factor, time_sec],
@@ -6428,6 +7136,9 @@ fn record_water(
     pipeline: PipelineId,
     water: &GpuWater,
     noise_tex: TextureId,
+    depth_tex: TextureId,
+    has_depth: bool,
+    origin_top_left: bool,
     style: &WaterStyle,
     vp: &Mat4,
     cam_pos: Vec3,
@@ -6465,12 +7176,18 @@ fn record_water(
             style.reflection_color[2],
             1.0,
         ],
+        depth_params: [
+            if has_depth { 1.0 } else { 0.0 },
+            if origin_top_left { 1.0 } else { 0.0 },
+            SSAO_MAX_DEPTH,
+            0.0,
+        ],
     };
     pass.set_pipeline(pipeline);
     pass.set_uniform(0, &u);
     pass.set_bindings(&Bindings {
         vertex_buffers: &[water.vbo],
-        textures: &[noise_tex],
+        textures: &[noise_tex, depth_tex],
         ..Default::default()
     });
     pass.draw(0, water.vertex_count, 1);
@@ -6949,6 +7666,45 @@ fn apply_actor_bone_palettes(
         }
         actor.bone_palettes[bi] = Some(u);
     }
+}
+
+/// Build a rock-steady perspective spot shadow view-projection matrix anchored at an interior
+/// `LIGH`'s 3D world position aimed downward (`-Z`, gently biased toward nearby room light centroid
+/// for wall sconces so it never swims as the camera rotates).
+fn compute_interior_spot_shadow_matrix(
+    light_pos: Vec3,
+    light_radius: f32,
+    all_lights: &[PointLight],
+) -> (Mat4, f32) {
+    let mut bias_xy = Vec3::ZERO;
+    let mut count = 0.0f32;
+    for other in all_lights {
+        let dx = other.pos.x - light_pos.x;
+        let dy = other.pos.y - light_pos.y;
+        if dx * dx + dy * dy < 700.0 * 700.0 {
+            bias_xy.x += dx;
+            bias_xy.y += dy;
+            count += 1.0;
+        }
+    }
+    let horiz = if count > 1.0 {
+        let ax = bias_xy.x / count;
+        let ay = bias_xy.y / count;
+        let hlen = (ax * ax + ay * ay).sqrt();
+        if hlen > 20.0 {
+            let scale = (hlen * 0.25).min(45.0) / hlen;
+            Vec3::new(ax * scale, ay * scale, 0.0)
+        } else {
+            Vec3::ZERO
+        }
+    } else {
+        Vec3::ZERO
+    };
+    let target = light_pos.add(Vec3::new(horiz.x, horiz.y, -160.0));
+    let view = Mat4::look_at(light_pos, target, Vec3::Y);
+    let z_far = light_radius.clamp(250.0, 1200.0);
+    let proj = Mat4::perspective(124.0_f32.to_radians(), 1.0, 20.0, z_far);
+    (proj.mul(&view), z_far)
 }
 
 /// Build a texel-snapped orthographic sun shadow view-projection matrix centered on `cam_pos`
