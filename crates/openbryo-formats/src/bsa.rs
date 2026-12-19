@@ -378,6 +378,104 @@ impl Vfs {
         self.archives.len()
     }
 
+    /// Return the on-disk paths of all mounted `.bsa` archives in current priority order (index 0 = highest).
+    pub fn archive_paths(&self) -> Vec<&Path> {
+        self.archives.iter().map(|a| a.path.as_path()).collect()
+    }
+
+    /// Reorder mounted `.bsa` archives to match Bethesda plugin load order:
+    /// 1. Loose files in `Data/` (always checked before `archives`)
+    /// 2. Plugin-matched BSAs (`<stem>.bsa`, `<stem> - *.bsa`) for `loaded_plugins[1..]` in **reverse** load order
+    /// 3. `Update.bsa`
+    /// 4. Base `Fallout - *.bsa` (and slot-0 stem BSAs), with `Textures2` before `Textures`
+    /// 5. Any remaining unmatched `.bsa` files sorted deterministically.
+    pub fn prioritize_bsas_for_plugins(&mut self, loaded_plugins: &[String]) {
+        if self.archives.len() <= 1 {
+            return;
+        }
+        let stems: Vec<String> = loaded_plugins
+            .iter()
+            .map(|p| {
+                let fname = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p);
+                Path::new(fname)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(fname)
+                    .to_ascii_lowercase()
+            })
+            .collect();
+
+        let matches_stem = |bsa_stem: &str, plugin_stem: &str| -> bool {
+            if plugin_stem.is_empty() {
+                return false;
+            }
+            if bsa_stem == plugin_stem {
+                return true;
+            }
+            if let Some(rest) = bsa_stem.strip_prefix(plugin_stem) {
+                return rest.starts_with(" - ") || rest.starts_with('-') || rest.starts_with('_');
+            }
+            false
+        };
+
+        let key_for = |archive: &BsaArchive| -> (u8, usize, u8, String) {
+            let fname = archive
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bsa_stem = fname.strip_suffix(".bsa").unwrap_or(&fname);
+
+            // Tier 0: overlay plugins (`loaded_plugins[1..]`), reverse load order (highest slot first).
+            for slot in (1..stems.len()).rev() {
+                if matches_stem(bsa_stem, &stems[slot]) {
+                    let sub_rank = if bsa_stem.contains("textures2") {
+                        0
+                    } else if bsa_stem.contains("textures") {
+                        1
+                    } else if bsa_stem.contains("main") {
+                        2
+                    } else {
+                        3
+                    };
+                    return (0, usize::MAX - slot, sub_rank, fname);
+                }
+            }
+
+            // Tier 1: Update.bsa
+            if fname == "update.bsa" {
+                return (1, 0, 0, fname);
+            }
+
+            // Tier 2: Base Fallout / slot-0 BSAs (Textures2 before Textures).
+            let is_base = fname.starts_with("fallout - ")
+                || fname.starts_with("fallout-")
+                || stems
+                    .first()
+                    .map(|s0| matches_stem(bsa_stem, s0))
+                    .unwrap_or(false);
+            if is_base {
+                let sub_rank = if bsa_stem.contains("textures2") {
+                    0
+                } else if bsa_stem.contains("textures") {
+                    1
+                } else {
+                    2
+                };
+                return (2, 0, sub_rank, fname);
+            }
+
+            // Tier 3: Other BSAs
+            (3, 0, 0, fname)
+        };
+
+        self.archives.sort_by_cached_key(key_for);
+    }
+
     pub fn total_archived_files(&self) -> usize {
         self.archives.iter().map(BsaArchive::len).sum::<usize>()
             + self.extra_archives.iter().map(|a| a.len()).sum::<usize>()
@@ -495,8 +593,11 @@ impl Vfs {
 
     /// Resolve a Fallout: New Vegas voice `.ogg` (or `.mp3`/`.wav` fallback) entry across all loaded
     /// plugins for `(voice_type_edid, info_form_id, resp_num)`.
-    /// Tries the exact predicted path in O(1) first, then falls back to suffix match inside each
-    /// plugin's voice folder (`sound\voice\<plugin>\<vt_lower>\..._<info_hex8>_<resp>.<ext>`).
+    ///
+    /// When `info_form_id` belongs to an overlay plugin slot `s = (info_form_id >> 24) > 0`,
+    /// Bethesda stores DLC voices under `sound\voice\<plugins[s]>\<vt>\..._<local24:08x>_<resp>.<ext>`
+    /// using the 24-bit local FormID (`info_form_id & 0x00FF_FFFF`), while retaining full-hex lookup
+    /// as a fallback for loose overrides.
     pub fn find_voice_ogg_in_plugins(
         &self,
         plugins: &[String],
@@ -512,35 +613,49 @@ impl Vfs {
             }
         }
         let vt_low = voice_type_edid.to_ascii_lowercase();
-        let default_plugins = ["falloutnv.esm"];
-        let plugin_list: Vec<String> = if plugins.is_empty() {
-            default_plugins.iter().map(|s| (*s).to_string()).collect()
-        } else {
-            let mut v: Vec<String> = plugins
-                .iter()
-                .map(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(p)
-                        .to_ascii_lowercase()
-                })
-                .filter(|p| !p.is_empty())
-                .collect();
-            if !v.iter().any(|p| p == "falloutnv.esm") {
-                v.push("falloutnv.esm".to_string());
-            }
-            v
+        let slot = (info_form_id >> 24) as usize;
+        let local_id = info_form_id & 0x00FF_FFFF;
+
+        let norm_plugin = |p: &str| -> String {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p)
+                .to_ascii_lowercase()
         };
+
+        let mut plugin_list: Vec<String> = Vec::new();
+        let mut push_pl = |s: String| {
+            if !s.is_empty() && !plugin_list.iter().any(|x| x == &s) {
+                plugin_list.push(s);
+            }
+        };
+        if slot > 0 {
+            if let Some(owner) = plugins.get(slot) {
+                push_pl(norm_plugin(owner));
+            }
+        }
+        // Search later plugins first (overrides win), then earlier plugins, then FalloutNV.esm.
+        for p in plugins.iter().rev() {
+            push_pl(norm_plugin(p));
+        }
+        push_pl("falloutnv.esm".to_string());
+
         let prefixes: Vec<String> = plugin_list
             .iter()
             .map(|pl| format!("sound\\voice\\{pl}\\{vt_low}\\"))
             .collect();
-        let suf_ogg = format!("_{info_form_id:08x}_{resp_num}.ogg");
-        let suf_mp3 = format!("_{info_form_id:08x}_{resp_num}.mp3");
-        let suf_wav = format!("_{info_form_id:08x}_{resp_num}.wav");
-        for ext_suf in [&suf_ogg, &suf_mp3, &suf_wav] {
-            for folder_prefix in &prefixes {
+
+        let mut suffixes: Vec<String> = Vec::with_capacity(6);
+        for ext in ["ogg", "mp3", "wav"] {
+            suffixes.push(format!("_{local_id:08x}_{resp_num}.{ext}"));
+            if local_id != info_form_id {
+                suffixes.push(format!("_{info_form_id:08x}_{resp_num}.{ext}"));
+            }
+        }
+
+        for folder_prefix in &prefixes {
+            for ext_suf in &suffixes {
                 for k in self.loose_files.keys() {
                     if k.starts_with(folder_prefix) && k.ends_with(ext_suf) {
                         return Some(k.clone());
@@ -587,6 +702,8 @@ impl Vfs {
     }
 
     /// Resolve a paired `.lip` entry across all loaded plugins for `(voice_type_edid, info_form_id, resp_num)`.
+    /// Mirrors [`Self::find_voice_ogg_in_plugins`] by searching the owning plugin's folder using the
+    /// 24-bit local FormID (`info_form_id & 0x00FF_FFFF`) with full-hex fallback.
     pub fn find_voice_lip_in_plugins(
         &self,
         plugins: &[String],
@@ -601,37 +718,51 @@ impl Vfs {
             }
         }
         let vt_low = voice_type_edid.to_ascii_lowercase();
-        let plugin_list: Vec<String> = if plugins.is_empty() {
-            vec!["falloutnv.esm".to_string()]
-        } else {
-            let mut v: Vec<String> = plugins
-                .iter()
-                .map(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(p)
-                        .to_ascii_lowercase()
-                })
-                .filter(|p| !p.is_empty())
-                .collect();
-            if !v.iter().any(|p| p == "falloutnv.esm") {
-                v.push("falloutnv.esm".to_string());
-            }
-            v
+        let slot = (info_form_id >> 24) as usize;
+        let local_id = info_form_id & 0x00FF_FFFF;
+
+        let norm_plugin = |p: &str| -> String {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p)
+                .to_ascii_lowercase()
         };
-        let suffix = format!("_{info_form_id:08x}_{resp_num}.lip");
+
+        let mut plugin_list: Vec<String> = Vec::new();
+        let mut push_pl = |s: String| {
+            if !s.is_empty() && !plugin_list.iter().any(|x| x == &s) {
+                plugin_list.push(s);
+            }
+        };
+        if slot > 0 {
+            if let Some(owner) = plugins.get(slot) {
+                push_pl(norm_plugin(owner));
+            }
+        }
+        for p in plugins.iter().rev() {
+            push_pl(norm_plugin(p));
+        }
+        push_pl("falloutnv.esm".to_string());
+
+        let mut suffixes = vec![format!("_{local_id:08x}_{resp_num}.lip")];
+        if local_id != info_form_id {
+            suffixes.push(format!("_{info_form_id:08x}_{resp_num}.lip"));
+        }
+
         for pl in &plugin_list {
             let folder_prefix = format!("sound\\voice\\{pl}\\{vt_low}\\");
-            for k in self.loose_files.keys() {
-                if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                    return Some(k.clone());
+            for suffix in &suffixes {
+                for k in self.loose_files.keys() {
+                    if k.starts_with(&folder_prefix) && k.ends_with(suffix) {
+                        return Some(k.clone());
+                    }
                 }
-            }
-            for archive in &self.archives {
-                for k in archive.keys() {
-                    if k.starts_with(&folder_prefix) && k.ends_with(&suffix) {
-                        return Some(k.to_string());
+                for archive in &self.archives {
+                    for k in archive.keys() {
+                        if k.starts_with(&folder_prefix) && k.ends_with(suffix) {
+                            return Some(k.to_string());
+                        }
                     }
                 }
             }
@@ -693,12 +824,13 @@ impl Vfs {
         out
     }
 
-    /// Build a fast O(1) lookup table `(voicetype_lower, info_form_id, resp_num) -> vfs_path`
-    /// in a single scan over the given lowercase voice type folders (used by `openbryo pack`).
+    /// Build a fast O(1) lookup table `(plugin_lower, voicetype_lower, local_info_id, resp_num) -> vfs_path`
+    /// in a single scan over the given lowercase voice type folders (used by `openbryo pack`), keeping
+    /// base-game and DLC voices distinct even when their 24-bit local FormIDs match.
     pub fn build_voice_lookup_map(
         &self,
         voice_types_lower: &std::collections::HashSet<String>,
-    ) -> HashMap<(String, u32, u8), String> {
+    ) -> HashMap<(String, String, u32, u8), String> {
         let mut map = HashMap::new();
         if voice_types_lower.is_empty() {
             return map;
@@ -707,7 +839,7 @@ impl Vfs {
             let Some(after_voice) = k.strip_prefix("sound\\voice\\") else {
                 return;
             };
-            let Some((_plugin, rest)) = after_voice.split_once('\\') else {
+            let Some((plugin, rest)) = after_voice.split_once('\\') else {
                 return;
             };
             let Some((vt, fname)) = rest.split_once('\\') else {
@@ -735,10 +867,11 @@ impl Vfs {
             if hex8.len() != 8 {
                 return;
             }
-            let Ok(info_id) = u32::from_str_radix(hex8, 16) else {
+            let Ok(raw_info_id) = u32::from_str_radix(hex8, 16) else {
                 return;
             };
-            map.entry((vt.to_string(), info_id, resp_num))
+            let local_id = raw_info_id & 0x00FF_FFFF;
+            map.entry((plugin.to_string(), vt.to_string(), local_id, resp_num))
                 .or_insert_with(|| k.to_string());
         };
         for k in self.loose_files.keys() {

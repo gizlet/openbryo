@@ -59,6 +59,8 @@ pub struct PackManifest {
     pub packed_output_bytes: u64,
     /// Distinct exterior worldspace EDIDs packed in this dataset (Pack v18+; derived from `cells` on v13–v17).
     pub worlds: Vec<String>,
+    /// Loaded plugin load order baked into this dataset (Pack v29+; defaults to `[source_plugin]` on v13–v28).
+    pub loaded_plugins: Vec<String>,
     pub cells: Vec<PackedCellEntry>,
 }
 
@@ -107,6 +109,13 @@ impl PackManifest {
                 out.push_str(", ");
             }
             out.push_str(&json_str(w));
+        }
+        out.push_str("],\n  \"loaded_plugins\": [");
+        for (i, p) in self.loaded_plugins.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&json_str(p));
         }
         out.push_str("],\n  \"cells\": [");
         for (i, c) in self.cells.iter().enumerate() {
@@ -254,9 +263,25 @@ impl PackManifest {
             worlds.sort_unstable();
         }
 
+        let source_plugin = get_str("source_plugin", "FalloutNV.esm");
+        let mut loaded_plugins: Vec<String> = Vec::new();
+        if let Some(Value::Array(arr)) = map.get("loaded_plugins") {
+            for item in arr {
+                if let Value::String(s) = item {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        loaded_plugins.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if loaded_plugins.is_empty() && !source_plugin.is_empty() {
+            loaded_plugins.push(source_plugin.clone());
+        }
+
         Ok(Self {
             version,
-            source_plugin: get_str("source_plugin", "FalloutNV.esm"),
+            source_plugin,
             mode: get_str("mode", "hybrid"),
             max_tex: get_u64("max_tex", 512) as u32,
             tex_format: get_str("tex_format", "etc2"),
@@ -286,6 +311,7 @@ impl PackManifest {
             raw_input_bytes: get_u64("raw_input_bytes", 0),
             packed_output_bytes: get_u64("packed_output_bytes", 0),
             worlds,
+            loaded_plugins,
             cells,
         })
     }

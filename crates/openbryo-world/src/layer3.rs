@@ -532,6 +532,8 @@ pub struct PerkModifiers {
     pub barter_sell_mult: f32,
     pub explosion_radius_mult: f32,
     pub carry_weight_add: f32,
+    /// Milestone M11: true when the player owns the `BloodyMess` perk (full-body gore explosions).
+    pub bloody_mess: bool,
 }
 
 impl Default for PerkModifiers {
@@ -554,6 +556,7 @@ impl Default for PerkModifiers {
             barter_sell_mult: 1.0,
             explosion_radius_mult: 1.0,
             carry_weight_add: 0.0,
+            bloody_mess: false,
         }
     }
 }
@@ -627,6 +630,11 @@ pub fn compute_perk_modifiers(esm: &EsmIndex, rpg: &RpgState) -> (PerkModifiers,
         let Some(perk) = esm.perks.get(&perk_id) else {
             continue;
         };
+        if perk.edid.eq_ignore_ascii_case("bloodymess")
+            || perk.edid.to_ascii_lowercase().contains("bloodymess")
+        {
+            pm.bloody_mess = true;
+        }
         let active_rank_idx = rank.saturating_sub(1);
         for entry in &perk.entries {
             match entry.kind {
@@ -812,10 +820,34 @@ pub fn compute_combined_modifiers(
         mods.apply_av_delta(eff.actor_value, signed);
     }
 
-    // Radiation Sickness SPECIAL penalties
-    let rad_pen = RadiationStage::from_rads(rpg.rads).special_penalties();
-    for i in 0..7 {
-        mods.special_delta[i] += rad_pen[i];
+    // Radiation Sickness SPECIAL penalties driven by real `RADS -> SPEL -> MGEF` records when present
+    // (falling back cleanly to standard `200/400/600/800/1000` penalties on synthetic ESMs).
+    if !esm.radiation_stages.is_empty() {
+        let mut rad_stages: Vec<&openbryo_formats::esm::NeedStageRecord> =
+            esm.radiation_stages.values().collect();
+        rad_stages.sort_by_key(|s| s.trigger_threshold);
+        let active_stage = rad_stages
+            .iter()
+            .rev()
+            .find(|s| rpg.rads >= s.trigger_threshold as f32)
+            .copied();
+        if let Some(st) = active_stage {
+            if let Some(spel) = st.effect_spell_id.and_then(|sid| esm.spells.get(&sid)) {
+                for ef in &spel.effects {
+                    accumulate_passive_effect(esm, ef, &mut mods);
+                }
+            } else {
+                let rad_pen = RadiationStage::from_rads(rpg.rads).special_penalties();
+                for i in 0..7 {
+                    mods.special_delta[i] += rad_pen[i];
+                }
+            }
+        }
+    } else {
+        let rad_pen = RadiationStage::from_rads(rpg.rads).special_penalties();
+        for i in 0..7 {
+            mods.special_delta[i] += rad_pen[i];
+        }
     }
 
     // Engine Stage 2: Native Hardcore survival stage SPECIAL debuffs (`H2O` / `FOD` / `SLP`)
@@ -1415,6 +1447,253 @@ pub fn resolve_hit_limb(
     }
 }
 
+/// Resolve the matching `BodyPartEntry` inside an actor's `BPTD` record for `limb`.
+pub fn bptd_part_entry<'a>(
+    esm: &'a EsmIndex,
+    base_id: u32,
+    is_creature: bool,
+    limb: Limb,
+) -> Option<&'a openbryo_formats::esm::BodyPartEntry> {
+    let bptd = esm.resolve_actor_bptd(base_id, is_creature)?;
+    let wanted_av = limb.actor_value();
+    if let Some(part) = bptd.parts.iter().find(|p| p.actor_value == wanted_av) {
+        return Some(part);
+    }
+    let wanted_pt = match limb {
+        Limb::Torso => 0,
+        Limb::Head => 1,
+        Limb::LeftArm => 3,
+        Limb::RightArm => 5,
+        Limb::LeftLeg => 7,
+        Limb::RightLeg => 10,
+    };
+    bptd.parts.iter().find(|p| p.part_type == wanted_pt)
+}
+
+/// Convert a combat `Limb` to our compact 6-bit dismemberment bitmask (`esm::LIMB_MASK_*`).
+#[inline]
+pub const fn limb_to_mask_bit(limb: Limb) -> u8 {
+    match limb {
+        Limb::Head => openbryo_formats::esm::LIMB_MASK_HEAD,
+        Limb::Torso => openbryo_formats::esm::LIMB_MASK_TORSO,
+        Limb::LeftArm => openbryo_formats::esm::LIMB_MASK_LEFT_ARM,
+        Limb::RightArm => openbryo_formats::esm::LIMB_MASK_RIGHT_ARM,
+        Limb::LeftLeg => openbryo_formats::esm::LIMB_MASK_LEFT_LEG,
+        Limb::RightLeg => openbryo_formats::esm::LIMB_MASK_RIGHT_LEG,
+    }
+}
+
+/// Result of evaluating Bethesda `BPTD::BPND` dismemberment / gore on a lethal hit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DismemberOutcome {
+    #[default]
+    None,
+    Severed {
+        limb: Limb,
+        decal_count: u8,
+        debris_id: Option<u32>,
+        debris_count: u16,
+        impact_dataset_id: Option<u32>,
+        explosion_id: Option<u32>,
+        replacement_model: Option<String>,
+    },
+    Exploded {
+        limb: Limb,
+        decal_count: u8,
+        debris_id: Option<u32>,
+        debris_count: u16,
+        impact_dataset_id: Option<u32>,
+        explosion_id: Option<u32>,
+        replacement_model: Option<String>,
+    },
+    BloodyMessFull {
+        decal_count: u8,
+        debris_id: Option<u32>,
+        debris_count: u16,
+        impact_dataset_id: Option<u32>,
+        explosion_id: Option<u32>,
+    },
+}
+
+impl DismemberOutcome {
+    #[inline]
+    pub fn is_dismembered(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Compact `LIMB_MASK_*` bits removed by this dismemberment event.
+    #[inline]
+    pub fn limb_mask_bits(&self) -> u8 {
+        match *self {
+            Self::None => 0,
+            Self::Severed { limb, .. } | Self::Exploded { limb, .. } => limb_to_mask_bit(limb),
+            Self::BloodyMessFull { .. } => {
+                openbryo_formats::esm::LIMB_MASK_HEAD
+                    | openbryo_formats::esm::LIMB_MASK_TORSO
+                    | openbryo_formats::esm::LIMB_MASK_LEFT_ARM
+                    | openbryo_formats::esm::LIMB_MASK_RIGHT_ARM
+                    | openbryo_formats::esm::LIMB_MASK_LEFT_LEG
+                    | openbryo_formats::esm::LIMB_MASK_RIGHT_LEG
+            }
+        }
+    }
+
+    #[inline]
+    pub fn debris_id(&self) -> Option<u32> {
+        match *self {
+            Self::None => None,
+            Self::Severed { debris_id, .. }
+            | Self::Exploded { debris_id, .. }
+            | Self::BloodyMessFull { debris_id, .. } => debris_id,
+        }
+    }
+
+    #[inline]
+    pub fn decal_count(&self) -> u8 {
+        match *self {
+            Self::None => 0,
+            Self::Severed { decal_count, .. }
+            | Self::Exploded { decal_count, .. }
+            | Self::BloodyMessFull { decal_count, .. } => decal_count,
+        }
+    }
+
+    #[inline]
+    pub fn impact_dataset_id(&self) -> Option<u32> {
+        match *self {
+            Self::None => None,
+            Self::Severed {
+                impact_dataset_id, ..
+            }
+            | Self::Exploded {
+                impact_dataset_id, ..
+            }
+            | Self::BloodyMessFull {
+                impact_dataset_id, ..
+            } => impact_dataset_id,
+        }
+    }
+}
+
+/// Evaluate authentic `BPTD::BPND` limb severing, limb explosion, or `BloodyMess` full-body
+/// explosion on a lethal kill (respecting `rpg.gore_disabled`, `BPND_FLAG_SEVERABLE`,
+/// `BPND_FLAG_EXPLODABLE`, `explodable_chance`, `PerkModifiers::bloody_mess`, and overkill).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_dismemberment(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    base_id: u32,
+    is_creature: bool,
+    max_hp: f32,
+    limb: Limb,
+    dmg: f32,
+    is_crit: bool,
+    is_explosive: bool,
+    rng: &mut u64,
+) -> DismemberOutcome {
+    if rpg.gore_disabled {
+        return DismemberOutcome::None;
+    }
+    *rng = rng
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let roll_100 = ((*rng >> 33) % 100) as u8;
+    let hp_ref = max_hp.max(20.0);
+    let overkill_ratio = dmg.max(0.0) / hp_ref;
+    let part = bptd_part_entry(esm, base_id, is_creature, limb);
+
+    if rpg.cached_perk_mods.bloody_mess {
+        let triggers = is_crit || is_explosive || overkill_ratio >= 0.35 || roll_100 < 55;
+        if triggers {
+            return DismemberOutcome::BloodyMessFull {
+                decal_count: part
+                    .map(|p| p.explodable_decal_count.max(6))
+                    .unwrap_or(6),
+                debris_id: part.and_then(|p| p.explodable_debris_id.or(p.severable_debris_id)),
+                debris_count: part
+                    .map(|p| p.explodable_debris_count.max(5))
+                    .unwrap_or(5),
+                impact_dataset_id: part.and_then(|p| {
+                    p.explodable_impact_dataset_id
+                        .or(p.severable_impact_dataset_id)
+                }),
+                explosion_id: part
+                    .and_then(|p| p.explodable_explosion_id.or(p.severable_explosion_id)),
+            };
+        }
+    }
+
+    if let Some(p) = part {
+        if p.is_explodable() {
+            let eff_chance = p.explodable_chance.max(if is_explosive { 80 } else { 0 });
+            let triggers = is_explosive
+                || (is_crit && overkill_ratio >= 0.55)
+                || overkill_ratio >= 1.15
+                || (overkill_ratio >= 0.35 && roll_100 < eff_chance);
+            if triggers {
+                return DismemberOutcome::Exploded {
+                    limb,
+                    decal_count: p.explodable_decal_count.max(4),
+                    debris_id: p.explodable_debris_id.or(p.severable_debris_id),
+                    debris_count: p.explodable_debris_count.max(3),
+                    impact_dataset_id: p
+                        .explodable_impact_dataset_id
+                        .or(p.severable_impact_dataset_id),
+                    explosion_id: p.explodable_explosion_id,
+                    replacement_model: p.replacement_model.clone(),
+                };
+            }
+        }
+        if p.is_severable() {
+            let triggers = is_crit
+                || is_explosive
+                || overkill_ratio >= 0.45
+                || (limb == Limb::Head && overkill_ratio >= 0.30)
+                || roll_100 < 35;
+            if triggers {
+                return DismemberOutcome::Severed {
+                    limb,
+                    decal_count: p.severable_decal_count.max(3),
+                    debris_id: p.severable_debris_id.or(p.explodable_debris_id),
+                    debris_count: (p.severable_debris_count.max(1) as u16)
+                        .max(p.explodable_debris_count.min(2)),
+                    impact_dataset_id: p
+                        .severable_impact_dataset_id
+                        .or(p.explodable_impact_dataset_id),
+                    explosion_id: p.severable_explosion_id,
+                    replacement_model: p.replacement_model.clone(),
+                };
+            }
+        }
+        return DismemberOutcome::None;
+    }
+
+    // Fallback for minimal synthetic ESMs lacking a `BPTD` record.
+    if is_explosive && overkill_ratio >= 0.45 {
+        DismemberOutcome::Exploded {
+            limb,
+            decal_count: 5,
+            debris_id: None,
+            debris_count: 3,
+            impact_dataset_id: None,
+            explosion_id: None,
+            replacement_model: None,
+        }
+    } else if limb != Limb::Torso && (is_crit || overkill_ratio >= 0.55) {
+        DismemberOutcome::Severed {
+            limb,
+            decal_count: 3,
+            debris_id: None,
+            debris_count: 1,
+            impact_dataset_id: None,
+            explosion_id: None,
+            replacement_model: None,
+        }
+    } else {
+        DismemberOutcome::None
+    }
+}
+
 /// Query real `FalloutNV.esm` `BPTD` `(damage_mult, health_percent)` for `(base_id, is_creature, limb)`.
 pub fn bptd_part_stats(
     esm: &EsmIndex,
@@ -1427,26 +1706,7 @@ pub fn bptd_part_stats(
         Limb::Torso => (1.0, 60.0),
         Limb::LeftArm | Limb::RightArm | Limb::LeftLeg | Limb::RightLeg => (1.0, 25.0),
     };
-    let Some(bptd) = esm.resolve_actor_bptd(base_id, is_creature) else {
-        return default_pair;
-    };
-    let wanted_av = limb.actor_value();
-    if let Some(part) = bptd.parts.iter().find(|p| p.actor_value == wanted_av) {
-        return (
-            part.damage_mult.clamp(0.5, 4.0),
-            (part.health_percent as f32).clamp(10.0, 100.0),
-        );
-    }
-    // Secondary match by `part_type` (`0=Torso, 1=Head1, 3=LeftArm1, 5=RightArm1, 7=LeftLeg1, 10=RightLeg1`)
-    let wanted_pt = match limb {
-        Limb::Torso => 0,
-        Limb::Head => 1,
-        Limb::LeftArm => 3,
-        Limb::RightArm => 5,
-        Limb::LeftLeg => 7,
-        Limb::RightLeg => 10,
-    };
-    if let Some(part) = bptd.parts.iter().find(|p| p.part_type == wanted_pt) {
+    if let Some(part) = bptd_part_entry(esm, base_id, is_creature, limb) {
         return (
             part.damage_mult.clamp(0.5, 4.0),
             (part.health_percent as f32).clamp(10.0, 100.0),
@@ -2582,7 +2842,7 @@ mod tests {
         let mut esm = empty_esm();
         esm.explosions.insert(0x4002, ExplRecord { form_id: 0x4002, edid: "TestBoom".into(), full_name: "Boom".into(), force: 50.0, damage: 60.0, radius: 260.0, light_id: None, sound_id: None, flags: 2, is_radius: 100.0 });
         esm.projectiles.insert(0x4001, ProjRecord { form_id: 0x4001, edid: "TestPlasma".into(), full_name: "Plasma".into(), flags: 0x0002, proj_type: 1, gravity: 0.4, speed: 900.0, range: 3000.0, light_id: None, explosion_id: Some(0x4002), impact_force: 10.0, explosion_proximity: 0.0, explosion_timer: 0.0 });
-        esm.body_part_datas.insert(0x5001, BptdRecord { form_id: 0x5001, edid: "DefaultBodyPartData".into(), model: None, parts: vec![BodyPartEntry { name: "Head".into(), node_name: "Head".into(), vats_target: "Head".into(), ik_data_start: String::new(), damage_mult: 2.0, flags: 1, part_type: 1, health_percent: 20, actor_value: 25, to_hit_chance: 60 }] });
+        esm.body_part_datas.insert(0x5001, BptdRecord { form_id: 0x5001, edid: "DefaultBodyPartData".into(), model: None, parts: vec![BodyPartEntry { name: "Head".into(), node_name: "Head".into(), vats_target: "Head".into(), ik_data_start: String::new(), damage_mult: 2.0, flags: 1, part_type: 1, health_percent: 20, actor_value: 25, to_hit_chance: 60, ..BodyPartEntry::default() }], ragdoll_id: None });
         esm.form_lists.insert(0x6100, FormListRecord { form_id: 0x6100, edid: "RepairPistols".into(), entries: vec![0x7001, 0x7002] });
         esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None });
         esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None });
@@ -2621,12 +2881,12 @@ mod tests {
             triangle_count: 0, phase: 0.0, batches: Vec::new(), skin_rig: None,
         };
         let scene = Scene {
-            name: "Test".into(), display_name: "Test".into(), cell_form_id: None, cell_owner_id: None, is_interior: false,
+            name: "Test".into(), display_name: "Test".into(), cell_form_id: None, cell_owner_id: None, encounter_zone_id: None, acoustic_space_id: None, is_interior: false,
             sun_dir: Vec3::Z, sun_color: [1.0; 3], ambient_color: [0.5; 3], sky_color: [0.5; 3], ground_color: [0.3; 3],
             fog_color: [0.5; 3], fog_near: 1000.0, fog_far: 5000.0, batches: Vec::new(), point_lights: Vec::new(),
             doors: Vec::new(), actors: vec![raider], world_items: Vec::new(), containers: Vec::new(), activators: Vec::new(),
             terminals: Vec::new(), furniture: Vec::new(), target_bottles: Vec::new(), navmeshes: Vec::new(), markers: Vec::new(),
-            triggers: Vec::new(), sound_emitters: Vec::new(), grass_patches: Vec::new(), particle_emitters: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), swing_doors: Vec::new(), collider,
+            triggers: Vec::new(), sound_emitters: Vec::new(), grass_patches: Vec::new(), particle_emitters: Vec::new(), placed_explosives: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), swing_doors: Vec::new(), collider,
             default_camera: CameraSpawn { pos: Vec3::new(0.0, 0.0, 100.0), yaw_deg: 0.0, pitch_deg: 0.0 },
             stats: SceneStats::default(),
         };

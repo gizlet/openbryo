@@ -21,6 +21,7 @@ mod m9a_test;
 mod m9b_test;
 mod m10a_test;
 mod m10b_test;
+mod m11_test;
 mod media_audio;
 mod pack_cli;
 mod phase_a_test;
@@ -291,6 +292,7 @@ struct CliArgs {
     test_m9_1: bool,
     test_m10a: bool,
     test_m10b: bool,
+    test_m11: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -336,6 +338,7 @@ impl CliArgs {
             || self.test_m9_1
             || self.test_m10a
             || self.test_m10b
+            || self.test_m11
     }
 }
 
@@ -409,6 +412,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m9_1 = false;
     let mut test_m10a = false;
     let mut test_m10b = false;
+    let mut test_m11 = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -569,6 +573,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m9-1" => test_m9_1 = true,
             "--test-m10a" => test_m10a = true,
             "--test-m10b" => test_m10b = true,
+            "--test-m11" => test_m11 = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -651,6 +656,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m9_1,
         test_m10a,
         test_m10b,
+        test_m11,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -2943,12 +2949,21 @@ fn apply_kf_animations_full(
             }
 
             if bones > 0 {
-                if actor_supports_gpu_skinning(actor) {
+                if rt.dismembered_mask == 0 && actor_supports_gpu_skinning(actor) {
                     let palettes = compute_actor_bone_palettes(actor, rig, &rt.anim.pose_buf);
                     rt.kf_animated = true;
                     renderer.update_actor_bone_palettes(i, &palettes);
                 } else {
                     let _ = reskin_actor_with_world_slice(actor, rig, &rt.anim.pose_buf, &mut skin_bufs[i]);
+                    if rt.dismembered_mask != 0 {
+                        openbryo_world::actors::apply_dismemberment_to_batches(
+                            actor,
+                            rig,
+                            Some(&rt.anim.pose_buf),
+                            rt.dismembered_mask,
+                            &mut skin_bufs[i],
+                        );
+                    }
                     rt.kf_animated = true;
                     renderer.update_actor_vertices(i, &skin_bufs[i]);
                 }
@@ -3121,7 +3136,7 @@ fn apply_kf_animations_full(
                 || rt.lip_pose.lip_round > 0.015
                 || rt.lip_pose.lip_wide > 0.015
                 || rt.lip_pose.blink > 0.05);
-        if !needs_cpu_lip && actor_supports_gpu_skinning(actor) {
+        if !needs_cpu_lip && rt.dismembered_mask == 0 && actor_supports_gpu_skinning(actor) {
             let bones = evaluate_actor_pose_blended(actor, &mut rt.anim, anim_lib, gaze);
             if bones > 0 {
                 if let Some(rig) = actor.skin_rig.as_ref() {
@@ -3148,6 +3163,17 @@ fn apply_kf_animations_full(
                 &mut skin_bufs[i],
             );
             if bones > 0 {
+                if rt.dismembered_mask != 0 {
+                    if let Some(rig) = actor.skin_rig.as_ref() {
+                        openbryo_world::actors::apply_dismemberment_to_batches(
+                            actor,
+                            rig,
+                            Some(&rt.anim.pose_buf),
+                            rt.dismembered_mask,
+                            &mut skin_bufs[i],
+                        );
+                    }
+                }
                 rt.kf_animated = true;
                 renderer.update_actor_vertices(i, &skin_bufs[i]);
             }
@@ -7353,6 +7379,7 @@ fn load_boot_data(
             plugin_paths.push(resolved);
         }
     }
+    let plugin_paths = openbryo_formats::esm::sort_plugins_load_order(&plugin_paths);
     for plugin_path in plugin_paths {
         match esm.apply_plugin(&plugin_path) {
             Ok(rep) => {
@@ -7365,6 +7392,7 @@ fn load_boot_data(
             Err(e) => return Err(format!("error applying plugin {}: {e}", plugin_path.display())),
         }
     }
+    vfs.prioritize_bsas_for_plugins(&esm.loaded_plugins);
 
     Ok(BootDataResult {
         packed,
@@ -8134,6 +8162,14 @@ fn main() {
     if args.test_m10b {
         if let Err(e) = m10b_test::run_test_m10b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M10b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_m11 {
+        if let Err(e) = m11_test::run_test_m11(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M11 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -12511,7 +12547,10 @@ fn main() {
     let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
     let mut live_impacts: Vec<(Vec3, Vec3, ImpactKind, f32, f32)> = Vec::new();
     let mut active_dynamites: Vec<ActiveDynamite> = Vec::new();
-    let mut placed_explosives: Vec<PlacedExplosive> = Vec::new();
+    let mut placed_explosives: Vec<PlacedExplosive> = active_world
+        .as_ref()
+        .map(|aw| seed_scene_placed_explosives(&aw.scene, &rpg))
+        .unwrap_or_default();
     let mut active_projectiles: Vec<ActiveProjectile> = Vec::new();
     let mut weather_engine = WeatherEngine::from_esm(&esm);
     if let Some(aw) = active_world.as_mut() {
@@ -13972,7 +14011,8 @@ fn main() {
                 qtitle,
                 play_time_secs as u64,
                 now_unix_secs(),
-            );
+            )
+            .with_loaded_plugins(&esm.loaded_plugins);
             let res = SaveManager::save_to_slot(&save_dir, SaveSlotId::Quicksave, &sd);
             if args.save_path.is_some() {
                 let _ = sd.write_to_file(&save_path);
@@ -15442,7 +15482,8 @@ fn main() {
                                             qtitle,
                                             play_time_secs as u64,
                                             now_unix_secs(),
-                                        );
+                                        )
+                                        .with_loaded_plugins(&esm.loaded_plugins);
                                         let res = SaveManager::save_to_slot(
                                             &save_dir,
                                             SaveSlotId::Quicksave,
@@ -16410,6 +16451,20 @@ fn main() {
                                     SurfaceDecal::from_impact(dpos, dn, &blood_imp, decal_seed),
                                     max_decals,
                                 );
+                                if shot.dismemberment.is_dismembered() {
+                                    emit_dismemberment_vfx(
+                                        &esm,
+                                        scene,
+                                        hit_pt,
+                                        hit_n,
+                                        &shot.dismemberment,
+                                        &mut particle_pool,
+                                        &mut decal_ring,
+                                        &mut decal_seed,
+                                        max_particles,
+                                        max_decals,
+                                    );
+                                }
                                 if shot.killed && settings.kill_cam_enabled {
                                     let kind = if session.is_melee {
                                         KillCamKind::MeleeKill
@@ -16958,7 +17013,8 @@ fn main() {
                                     qtitle,
                                     play_time_secs as u64,
                                     now_unix_secs(),
-                                );
+                                )
+                                .with_loaded_plugins(&esm.loaded_plugins);
                                 let res = SaveManager::save_to_slot(
                                     &save_dir,
                                     SaveSlotId::Quicksave,
@@ -17356,7 +17412,8 @@ fn main() {
                                             qtitle,
                                             play_time_secs as u64,
                                             now_unix_secs(),
-                                        );
+                                        )
+                                        .with_loaded_plugins(&esm.loaded_plugins);
                                         match SaveManager::save_to_slot(&save_dir, sel.slot, &sd) {
                                             Ok(_) => {
                                                 if let Some(sfx) = ui_ok_wav.as_deref() {
@@ -18319,7 +18376,10 @@ fn main() {
             None
         };
 
-        if let Some((sd, loaded_toast)) = load_data_opt {
+        if let Some((mut sd, loaded_toast)) = load_data_opt {
+            for w in sd.remap_form_ids_for_load_order(&esm.loaded_plugins) {
+                eprintln!("[SaveData v14] load-order warning: {w}");
+            }
             let dest_lbl = if !sd.location_name.is_empty() {
                 sd.location_name.as_str()
             } else {
@@ -18441,7 +18501,7 @@ fn main() {
                     damage_flash = 0.0;
                     live_tracers.clear();
                     active_dynamites.clear();
-                    placed_explosives.clear();
+                    placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                     active_projectiles.clear();
                     active_explosions.clear();
                     for sp in dir_load.speech_starts {
@@ -18567,7 +18627,7 @@ fn main() {
                 damage_flash = 0.0;
                 live_tracers.clear();
                 active_dynamites.clear();
-                placed_explosives.clear();
+                placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                 active_projectiles.clear();
                 active_explosions.clear();
                 overlay = AppOverlay::None;
@@ -18816,7 +18876,7 @@ fn main() {
                     kill_cam.cancel();
                     kill_cam_target_idx = None;
                     active_dynamites.clear();
-                    placed_explosives.clear();
+                    placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                     active_projectiles.clear();
                     active_explosions.clear();
                     scene_fade_timer = 0.35;
@@ -18964,7 +19024,7 @@ fn main() {
                     kill_cam.cancel();
                     kill_cam_target_idx = None;
                     active_dynamites.clear();
-                    placed_explosives.clear();
+                    placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                     active_projectiles.clear();
                     active_explosions.clear();
                     scene_fade_timer = 0.35;
@@ -19767,6 +19827,23 @@ fn main() {
                                     SurfaceDecal::from_impact(bpos, bn, &blood_imp, decal_seed),
                                     max_decals,
                                 );
+                                if hit.dismemberment.is_dismembered() {
+                                    if let Some(rt) = runtimes.get_mut(hit.actor_idx) {
+                                        rt.kf_animated = false;
+                                    }
+                                    emit_dismemberment_vfx(
+                                        &esm,
+                                        scene,
+                                        hit.hit_point,
+                                        cam.forward().scale(-1.0),
+                                        &hit.dismemberment,
+                                        &mut particle_pool,
+                                        &mut decal_ring,
+                                        &mut decal_seed,
+                                        max_particles,
+                                        max_decals,
+                                    );
+                                }
                                 if hit.killed
                                     && (hit.sneak_crit || hit.headshot)
                                     && settings.kill_cam_enabled
@@ -20335,7 +20412,7 @@ fn main() {
                                         kill_cam.cancel();
                                         kill_cam_target_idx = None;
                                         active_dynamites.clear();
-                                        placed_explosives.clear();
+                                        placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                     active_projectiles.clear();
                                         active_explosions.clear();
                                         scene_fade_timer = 0.35;
@@ -22652,7 +22729,8 @@ fn main() {
                 qtitle,
                 play_time_secs as u64,
                 now_unix_secs(),
-            );
+            )
+            .with_loaded_plugins(&esm.loaded_plugins);
             if SaveManager::save_to_slot(&save_dir, SaveSlotId::Autosave, &sd).is_ok() {
                 if toast_msg.is_none() {
                     toast_msg = Some((
@@ -23919,6 +23997,81 @@ fn build_casino_ui(
         } else {
             sess.last_comp_banner_en.clone()
         },
+    }
+}
+
+/// Milestone M11: Seed live cell `PGRE` mines/satchels from `scene.placed_explosives`,
+/// skipping any references already disabled, destroyed, or picked up in `rpg`.
+fn seed_scene_placed_explosives(scene: &Scene, rpg: &RpgState) -> Vec<PlacedExplosive> {
+    scene
+        .placed_explosives
+        .iter()
+        .filter(|pe| {
+            pe.ref_form_id.map_or(true, |rid| {
+                !rpg.disabled_refs.contains(&rid)
+                    && !rpg.destroyed_refs.contains(&rid)
+                    && !rpg.picked_up_refs.contains(&rid)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Milestone M11: Emit blood-mist + `DEBR` gib particles and `IPDS` blood surface decals
+/// when `BPTD` dismemberment triggers on a lethal hitscan / V.A.T.S. / explosive kill.
+#[allow(clippy::too_many_arguments)]
+fn emit_dismemberment_vfx(
+    esm: &EsmIndex,
+    scene: &Scene,
+    hit_pt: Vec3,
+    hit_n: Vec3,
+    outcome: &openbryo_world::layer3::DismemberOutcome,
+    particle_pool: &mut ParticlePool,
+    decal_ring: &mut DecalRingBuffer,
+    decal_seed: &mut u32,
+    max_particles: usize,
+    max_decals: usize,
+) {
+    use openbryo_world::layer3::DismemberOutcome;
+    let (decal_count, debris_count, is_explosion) = match *outcome {
+        DismemberOutcome::None => return,
+        DismemberOutcome::Severed {
+            decal_count,
+            debris_count,
+            ..
+        } => (decal_count, debris_count, false),
+        DismemberOutcome::Exploded {
+            decal_count,
+            debris_count,
+            ..
+        }
+        | DismemberOutcome::BloodyMessFull {
+            decal_count,
+            debris_count,
+            ..
+        } => (decal_count, debris_count, true),
+    };
+    particle_pool.spawn_gore_burst(hit_pt, hit_n, debris_count, is_explosion, max_particles);
+    let extra_decals = (decal_count as usize).clamp(1, 4);
+    let dirs = [
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.35, 0.25, -0.9).normalize_or_z(),
+        Vec3::new(-0.35, -0.25, -0.9).normalize_or_z(),
+        Vec3::new(0.2, -0.4, -0.88).normalize_or_z(),
+    ];
+    for idx in 0..extra_decals {
+        *decal_seed = decal_seed.wrapping_add(17);
+        let dir = dirs[idx % dirs.len()];
+        let (pos, nrm) = scene
+            .collider
+            .raycast_hit_with_mat(hit_pt, dir, 160.0)
+            .map(|(p, n, _, _)| (p, n))
+            .unwrap_or((hit_pt, hit_n));
+        let imp = resolve_impact(esm, None, IMPACT_MAT_ORGANIC, *decal_seed);
+        let mut dec = SurfaceDecal::from_impact(pos, nrm, &imp, *decal_seed);
+        dec.width = dec.width.clamp(20.0, 34.0);
+        dec.height = dec.height.clamp(20.0, 34.0);
+        decal_ring.push(dec, max_decals);
     }
 }
 

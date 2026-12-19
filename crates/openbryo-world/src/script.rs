@@ -4523,6 +4523,21 @@ fn exec_builtin_call(
                 };
                 rpg.dead_actors.insert(victim);
                 rpg.record_actor_killer(victim, victim_base, killer);
+                // Optional GECK `Kill [Killer] [Limb] [Cause]` dismemberment argument.
+                if !rpg.gore_disabled {
+                    if let Some(limb_arg) = args.get(1).map(|a| a.as_i32()) {
+                        if limb_arg >= 0 {
+                            let bit =
+                                openbryo_formats::esm::body_part_type_to_limb_bit(limb_arg as u32);
+                            if bit != 0 {
+                                rpg.dismembered_actors
+                                    .entry(victim)
+                                    .and_modify(|m| *m |= bit)
+                                    .or_insert(bit);
+                            }
+                        }
+                    }
+                }
             }
             0.0
         }
@@ -4531,6 +4546,7 @@ fn exec_builtin_call(
             rpg.dead_ref_bases.remove(&effective_target);
             rpg.actor_killers.remove(&effective_target);
             rpg.ash_piles.remove(&effective_target);
+            rpg.dismembered_actors.remove(&effective_target);
             0.0
         }
         FN_GET_RANDOM_PERCENT => {
@@ -4682,34 +4698,31 @@ fn exec_builtin_call(
         }
         FN_IS_LIMB_GONE => {
             let part = args.first().map(|a| a.as_i32()).unwrap_or(0);
-            let limb_idx = match part {
-                0 => 1,         // Torso
-                1 | 2 => 0,     // Head1 / Head2
-                3 | 4 => 2,     // LeftArm1 / LeftArm2
-                5 | 6 => 3,     // RightArm1 / RightArm2
-                7..=9 => 4,     // LeftLeg1..3
-                10..=12 => 5,   // RightLeg1..3
-                _ => 1,
-            };
-            let conds = if is_player {
-                rpg.limb_conditions
+            if part < 0 {
+                0.0
             } else {
-                ctx.actor_limb_conditions
-                    .iter()
-                    .find(|&&(id, _)| id == effective_target)
-                    .map(|&(_, c)| c)
-                    .unwrap_or([100.0; 6])
-            };
-            if conds[limb_idx] <= 0.0 { 1.0 } else { 0.0 }
+                let bit = openbryo_formats::esm::body_part_type_to_limb_bit(part as u32);
+                let mask = rpg.dismembered_actors.get(&effective_target).copied().unwrap_or(0);
+                if bit != 0 && (mask & bit) != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
         FN_GET_CASINO_WINNINGS_LEVEL => {
             let casino_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             f64::from(rpg.casino_winnings_level(esm, casino_id))
         }
+        FN_IS_GORE_DISABLED => {
+            if rpg.gore_disabled { 1.0 } else { 0.0 }
+        }
+        FN_IS_DLC_INSTALLED => {
+            let dlc_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if esm.is_dlc_installed(dlc_id) { 1.0 } else { 0.0 }
+        }
         FN_GET_FRIEND_HIT
         | FN_HAS_BEEN_EATEN
-        | FN_IS_GORE_DISABLED
-        | FN_IS_DLC_INSTALLED
         | FN_IS_PLAYER_MOVING_INTO_NEW_SPACE
         | FN_IS_PLAYER_GRABBED_REF
         | FN_GET_OWNER_LAST_TARGET => 0.0,
@@ -7043,7 +7056,9 @@ mod tests {
         assert!(rpg.disabled_navmeshes.contains(&0x000B_E880));
         assert_eq!(rep.detonate_placed_explosives, vec![actor_ref]);
 
-        // Verify player GetWeaponHealthPerc (40.0 out of 100.0) and IsLimbGone(1=Head) == 1.0
+        // Verify player GetWeaponHealthPerc (40.0 out of 100.0) and IsLimbGone(1=Head):
+        // Crippled-but-intact head must return 0.0 (preserving Three-Card Bounty intact-head checks),
+        // while a truly dismembered head in `dismembered_actors` returns 1.0!
         let mut p_bc = Vec::new();
         push_set_from(&mut p_bc, 10, FN_GET_WEAPON_HEALTH_PERC, &[0, 0]);
         let mut lp = vec![1, 0, b'n'];
@@ -7056,6 +7071,10 @@ mod tests {
         };
         let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
         assert!((rpg.script_locals[&(0x0010_9901, 10)] - 40.0).abs() < 1e-2);
+        assert!(rpg.script_locals[&(0x0010_9901, 11)].abs() < 1e-3);
+        rpg.dismembered_actors
+            .insert(PLAYER_REF_ID, openbryo_formats::esm::LIMB_MASK_HEAD);
+        let _ = ScriptVm::execute(&p_bc, &[], &esm, &mut rpg, &p_ctx);
         assert!((rpg.script_locals[&(0x0010_9901, 11)] - 1.0).abs() < 1e-3);
         // Unarmed player must return 100.0 so `GetWeaponHealthPerc < 25` does not false-trigger.
         rpg.equipped_weapon = None;

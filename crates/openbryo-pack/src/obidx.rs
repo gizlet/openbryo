@@ -8,21 +8,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    AddnRecord, AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, AvifRecord,
-    BaseObject, BodyPartEntry, BptdRecord, ByteSpan, CamsRecord, CcrdRecord, CdckRecord,
-    CellLighting, CellMeta, ChalRecord, ChipRecord, ClasRecord, ClmtRecord, CmnyRecord,
-    CompiledScript, Condition, ContRecord, CpthRecord, CreaRecord, CsnoRecord, CstyRecord,
-    DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner, DoorPortalRecord, EfshRecord,
-    EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord, FormListRecord,
-    GlobalRecord, GmstRecord, GmstValue, GrasRecord, HairRecord, HeadPartRecord, IdleMarkerRecord,
-    IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
+    AddnRecord, AlchRecord, AlocRecord, AltTexture, AmmoEffectRecord, AmmoRecord, AnioRecord,
+    ArmorRecord, AspcRecord, AvifRecord, BaseObject, BodyPartEntry, BptdRecord, ByteSpan,
+    CamsRecord, CcrdRecord, CdckRecord, CellLighting, CellMeta, ChalRecord, ChipRecord, ClasRecord,
+    ClmtRecord, CmnyRecord, CompiledScript, Condition, ContRecord, CpthRecord, CreaRecord,
+    CsnoRecord, CstyRecord, DebrModelEntry, DebrRecord, DefaultObjectsRecord, DialogueDatabase,
+    DialogueInfo, DialogueTopic, DoorOwner, DoorPortalRecord, EcznRecord, EfshRecord, EnchRecord,
+    EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord, FormListRecord, GlobalRecord,
+    GmstRecord, GmstValue, GrasRecord, HairRecord, HeadPartRecord, IdleMarkerRecord, IdleRecord,
+    ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData, IngrRecord,
     IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
     LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord, LsctRecord,
-    MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MuscRecord,
-    NaviConnInfo, NaviMeshInfo, NaviRecord, NoteRecord, NpcRecord, PackageLocation, PackageRecord,
-    PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
-    PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord, QuestStage,
-    RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
+    MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MsetRecord,
+    MuscRecord, NaviConnInfo, NaviMeshInfo, NaviRecord, NeedStageRecord, NoteRecord, NpcRecord,
+    PackageLocation, PackageRecord, PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind,
+    PerkRecord, PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord,
+    QuestStage, RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
     RegionSoundEntry, RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord,
     ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TactRecord, TerminalMenuItem,
     TerminalRecord, TextureSet, WatrRecord, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
@@ -394,6 +395,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         let r = &esm.leveled_items[&k];
         w.write_u32(r.form_id);
         write_u32_vec(&mut w, &r.entries);
+        write_u16_vec(&mut w, &r.entry_levels);
     }
 
     // 18. Leveled creatures
@@ -404,6 +406,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.form_id);
         w.write_str(&r.edid);
         write_u32_vec(&mut w, &r.entries);
+        write_u16_vec(&mut w, &r.entry_levels);
     }
 
     // 19. Quests
@@ -999,7 +1002,28 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u8(p.health_percent);
             w.write_u8(p.actor_value);
             w.write_u8(p.to_hit_chance);
+            // Pack v29+: full 84-byte BPND dismemberment/gore fields + NAM1/NAM4
+            w.write_u8(p.explodable_chance);
+            w.write_u16(p.explodable_debris_count);
+            w.write_opt_u32(p.explodable_debris_id);
+            w.write_opt_u32(p.explodable_explosion_id);
+            w.write_f32(p.tracking_max_angle);
+            w.write_f32(p.explodable_debris_scale);
+            w.write_i32(p.severable_debris_count);
+            w.write_opt_u32(p.severable_debris_id);
+            w.write_opt_u32(p.severable_explosion_id);
+            w.write_f32(p.severable_debris_scale);
+            w.write_f32x3(p.gore_translate);
+            w.write_f32x3(p.gore_rotate);
+            w.write_opt_u32(p.severable_impact_dataset_id);
+            w.write_opt_u32(p.explodable_impact_dataset_id);
+            w.write_u8(p.severable_decal_count);
+            w.write_u8(p.explodable_decal_count);
+            w.write_f32(p.limb_replacement_scale);
+            w.write_opt_str(p.replacement_model.as_deref());
+            w.write_str(&p.gore_target_bone);
         }
+        w.write_opt_u32(b.ragdoll_id);
     }
 
     // 49. CSTY
@@ -1579,6 +1603,7 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&note.full_name);
         w.write_u8(note.note_type);
         w.write_str(&note.text);
+        w.write_opt_u32(note.tnam_form_id);
     }
 
     // 80. `EFSH` Effect Shaders (Pack v27+)
@@ -1671,6 +1696,149 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&l.edid);
         w.write_u32(l.screen_type);
         w.write_u32(l.data_len);
+    }
+
+    // 86. Loaded plugin list (Pack v29+)
+    w.write_u32(esm.loaded_plugins.len() as u32);
+    for p in &esm.loaded_plugins {
+        w.write_str(p);
+    }
+
+    // 87..90. `HUNG` / `DEHY` / `SLPD` / `RADS` need stage tables (Pack v29+)
+    write_need_stage_table(&mut w, &esm.hunger_stages);
+    write_need_stage_table(&mut w, &esm.dehydration_stages);
+    write_need_stage_table(&mut w, &esm.sleep_stages);
+    write_need_stage_table(&mut w, &esm.radiation_stages);
+
+    // 91. `ECZN` Encounter Zones (Pack v29+)
+    let eczn_keys = sorted_keys(&esm.encounter_zones);
+    w.write_u32(eczn_keys.len() as u32);
+    for k in eczn_keys {
+        let ez = &esm.encounter_zones[&k];
+        w.write_u32(ez.form_id);
+        w.write_str(&ez.edid);
+        w.write_opt_u32(ez.owner_id);
+        w.write_u8(ez.rank as u8);
+        w.write_u8(ez.min_level as u8);
+        w.write_u8(ez.flags);
+    }
+
+    // 92. `DOBJ` Default Objects singleton (Pack v29+)
+    match &esm.default_objects {
+        Some(dobj) => {
+            w.write_u8(1);
+            w.write_u32(dobj.form_id);
+            w.write_str(&dobj.edid);
+            write_u32_vec(&mut w, &dobj.slots);
+        }
+        None => w.write_u8(0),
+    }
+
+    // 93. `DEBR` Debris chunks (Pack v29+)
+    let debr_keys = sorted_keys(&esm.debris);
+    w.write_u32(debr_keys.len() as u32);
+    for k in debr_keys {
+        let db = &esm.debris[&k];
+        w.write_u32(db.form_id);
+        w.write_str(&db.edid);
+        w.write_u32(db.models.len() as u32);
+        for m in &db.models {
+            w.write_u8(m.pct);
+            w.write_str(&m.model);
+            w.write_bool(m.has_collision);
+        }
+    }
+
+    // 94. `MSET` Media Sets (Pack v29+)
+    let mset_keys = sorted_keys(&esm.media_sets);
+    w.write_u32(mset_keys.len() as u32);
+    for k in mset_keys {
+        let ms = &esm.media_sets[&k];
+        w.write_u32(ms.form_id);
+        w.write_str(&ms.edid);
+        w.write_str(&ms.full_name);
+        w.write_u32(ms.set_type);
+        for t in &ms.tracks {
+            w.write_opt_str(t.as_deref());
+        }
+        for &db in &ms.track_db {
+            w.write_f32(db);
+        }
+        w.write_u8(ms.flags);
+        w.write_f32(ms.min_time);
+        w.write_f32(ms.max_time);
+        w.write_f32(ms.fade_time);
+        w.write_opt_u32(ms.intro_sound_id);
+        w.write_opt_u32(ms.outro_sound_id);
+    }
+
+    // 95. `ALOC` Media Location Controllers (Pack v29+)
+    let aloc_keys = sorted_keys(&esm.media_location_controllers);
+    w.write_u32(aloc_keys.len() as u32);
+    for k in aloc_keys {
+        let al = &esm.media_location_controllers[&k];
+        w.write_u32(al.form_id);
+        w.write_str(&al.edid);
+        w.write_str(&al.full_name);
+        w.write_u32(al.flags);
+        write_u32_vec(&mut w, &al.neutral_sets);
+        write_u32_vec(&mut w, &al.ally_sets);
+        write_u32_vec(&mut w, &al.friend_sets);
+        write_u32_vec(&mut w, &al.enemy_sets);
+        write_u32_vec(&mut w, &al.location_sets);
+        write_u32_vec(&mut w, &al.battle_sets);
+        write_u32_vec(&mut w, &al.conditional_factions);
+    }
+
+    // 96. `ASPC` Acoustic Spaces (Pack v29+)
+    let aspc_keys = sorted_keys(&esm.acoustic_spaces);
+    w.write_u32(aspc_keys.len() as u32);
+    for k in aspc_keys {
+        let sp = &esm.acoustic_spaces[&k];
+        w.write_u32(sp.form_id);
+        w.write_str(&sp.edid);
+        w.write_opt_u32(sp.dawn_sound_id);
+        w.write_opt_u32(sp.afternoon_sound_id);
+        w.write_opt_u32(sp.dusk_sound_id);
+        w.write_opt_u32(sp.night_sound_id);
+        w.write_opt_u32(sp.walla_sound_id);
+        w.write_u32(sp.walla_trigger_count);
+        w.write_opt_u32(sp.region_id);
+        w.write_u32(sp.env_type);
+        w.write_bool(sp.is_interior);
+    }
+
+    // 97. `ANIO` Animated Objects (Pack v29+)
+    let anio_keys = sorted_keys(&esm.anim_objects);
+    w.write_u32(anio_keys.len() as u32);
+    for k in anio_keys {
+        let an = &esm.anim_objects[&k];
+        w.write_u32(an.form_id);
+        w.write_str(&an.edid);
+        w.write_opt_str(an.model.as_deref());
+        w.write_opt_u32(an.idle_id);
+    }
+
+    // 98. `INGR` Ingredients (Pack v29+)
+    let ingr_keys = sorted_keys(&esm.ingredients);
+    w.write_u32(ingr_keys.len() as u32);
+    for k in ingr_keys {
+        let ig = &esm.ingredients[&k];
+        w.write_u32(ig.form_id);
+        w.write_str(&ig.edid);
+        w.write_str(&ig.full_name);
+        w.write_opt_str(ig.model.as_deref());
+        w.write_f32(ig.weight);
+        w.write_u32(ig.value);
+        w.write_u8(ig.flags);
+        w.write_u32(ig.effects.len() as u32);
+        for ef in &ig.effects {
+            w.write_u32(ef.mgef_id);
+            w.write_f32(ef.magnitude);
+            w.write_u32(ef.area);
+            w.write_u32(ef.duration);
+            w.write_i32(ef.actor_value);
+        }
     }
 
     w.into_bytes()
@@ -2341,7 +2509,19 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     for _ in 0..n {
         let form_id = r.read_u32()?;
         let entries = read_u32_vec(&mut r)?;
-        leveled_items.insert(form_id, LeveledItemRecord { form_id, entries });
+        let entry_levels = if version >= 29 {
+            read_u16_vec(&mut r)?
+        } else {
+            Vec::new()
+        };
+        leveled_items.insert(
+            form_id,
+            LeveledItemRecord {
+                form_id,
+                entries,
+                entry_levels,
+            },
+        );
     }
 
     // 18. Leveled creatures
@@ -2351,12 +2531,18 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let entries = read_u32_vec(&mut r)?;
+        let entry_levels = if version >= 29 {
+            read_u16_vec(&mut r)?
+        } else {
+            Vec::new()
+        };
         leveled_creatures.insert(
             form_id,
             LeveledCreatureRecord {
                 form_id,
                 edid,
                 entries,
+                entry_levels,
             },
         );
     }
@@ -2645,6 +2831,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             lod_water_id,
             lod_water_height,
             persistent_grup,
+            overlay_persistent_grups: Vec::new(),
             cells,
             grid_index,
         });
@@ -3292,19 +3479,70 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let pn = r.read_u32()? as usize;
         let mut parts = Vec::with_capacity(pn);
         for _ in 0..pn {
-            parts.push(BodyPartEntry {
-                name: r.read_str()?,
-                node_name: r.read_str()?,
-                vats_target: r.read_str()?,
-                ik_data_start: r.read_str()?,
-                damage_mult: r.read_f32()?,
-                flags: r.read_u8()?,
-                part_type: r.read_u8()?,
-                health_percent: r.read_u8()?,
-                actor_value: r.read_u8()?,
-                to_hit_chance: r.read_u8()?,
-            });
+            let name = r.read_str()?;
+            let node_name = r.read_str()?;
+            let vats_target = r.read_str()?;
+            let ik_data_start = r.read_str()?;
+            let damage_mult = r.read_f32()?;
+            let flags = r.read_u8()?;
+            let part_type = r.read_u8()?;
+            let health_percent = r.read_u8()?;
+            let actor_value = r.read_u8()?;
+            let to_hit_chance = r.read_u8()?;
+            let entry = if version >= 29 {
+                BodyPartEntry {
+                    name,
+                    node_name,
+                    vats_target,
+                    ik_data_start,
+                    damage_mult,
+                    flags,
+                    part_type,
+                    health_percent,
+                    actor_value,
+                    to_hit_chance,
+                    explodable_chance: r.read_u8()?,
+                    explodable_debris_count: r.read_u16()?,
+                    explodable_debris_id: r.read_opt_u32()?,
+                    explodable_explosion_id: r.read_opt_u32()?,
+                    tracking_max_angle: r.read_f32()?,
+                    explodable_debris_scale: r.read_f32()?,
+                    severable_debris_count: r.read_i32()?,
+                    severable_debris_id: r.read_opt_u32()?,
+                    severable_explosion_id: r.read_opt_u32()?,
+                    severable_debris_scale: r.read_f32()?,
+                    gore_translate: r.read_f32x3()?,
+                    gore_rotate: r.read_f32x3()?,
+                    severable_impact_dataset_id: r.read_opt_u32()?,
+                    explodable_impact_dataset_id: r.read_opt_u32()?,
+                    severable_decal_count: r.read_u8()?,
+                    explodable_decal_count: r.read_u8()?,
+                    limb_replacement_scale: r.read_f32()?,
+                    replacement_model: r.read_opt_str()?,
+                    gore_target_bone: r.read_str()?,
+                }
+            } else {
+                BodyPartEntry {
+                    name,
+                    node_name,
+                    vats_target,
+                    ik_data_start,
+                    damage_mult,
+                    flags,
+                    part_type,
+                    health_percent,
+                    actor_value,
+                    to_hit_chance,
+                    ..BodyPartEntry::default()
+                }
+            };
+            parts.push(entry);
         }
+        let ragdoll_id = if version >= 29 {
+            r.read_opt_u32()?
+        } else {
+            None
+        };
         body_part_datas.insert(
             form_id,
             BptdRecord {
@@ -3312,6 +3550,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 edid,
                 model,
                 parts,
+                ragdoll_id,
             },
         );
     }
@@ -4239,6 +4478,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let full_name = r.read_str()?;
             let note_type = r.read_u8()?;
             let text = r.read_str()?;
+            let tnam_form_id = if version >= 29 {
+                r.read_opt_u32()?
+            } else {
+                None
+            };
             notes.insert(
                 form_id,
                 NoteRecord {
@@ -4247,6 +4491,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                     full_name,
                     note_type,
                     text,
+                    tnam_form_id,
                 },
             );
         }
@@ -4426,6 +4671,268 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut loaded_plugins = Vec::new();
+    let mut hunger_stages = HashMap::new();
+    let mut dehydration_stages = HashMap::new();
+    let mut sleep_stages = HashMap::new();
+    let mut radiation_stages = HashMap::new();
+    let mut encounter_zones = HashMap::new();
+    let mut default_objects = None;
+    let mut debris = HashMap::new();
+    let mut media_sets = HashMap::new();
+    let mut media_location_controllers = HashMap::new();
+    let mut acoustic_spaces = HashMap::new();
+    let mut anim_objects = HashMap::new();
+    let mut ingredients = HashMap::new();
+    if version >= 29 && r.remaining() >= 4 {
+        let pln = r.read_u32()? as usize;
+        loaded_plugins.reserve(pln.min(256));
+        for _ in 0..pln {
+            loaded_plugins.push(r.read_str()?);
+        }
+        if r.remaining() >= 4 {
+            hunger_stages = read_need_stage_table(&mut r)?;
+        }
+        if r.remaining() >= 4 {
+            dehydration_stages = read_need_stage_table(&mut r)?;
+        }
+        if r.remaining() >= 4 {
+            sleep_stages = read_need_stage_table(&mut r)?;
+        }
+        if r.remaining() >= 4 {
+            radiation_stages = read_need_stage_table(&mut r)?;
+        }
+        if r.remaining() >= 4 {
+            let ezn = r.read_u32()? as usize;
+            encounter_zones.reserve(ezn.min(4096));
+            for _ in 0..ezn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let owner_id = r.read_opt_u32()?;
+                let rank = r.read_u8()? as i8;
+                let min_level = r.read_u8()? as i8;
+                let flags = r.read_u8()?;
+                encounter_zones.insert(
+                    form_id,
+                    EcznRecord {
+                        form_id,
+                        edid,
+                        owner_id,
+                        rank,
+                        min_level,
+                        flags,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 1 && r.read_u8()? != 0 {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let slots = read_u32_vec(&mut r)?;
+            default_objects = Some(DefaultObjectsRecord {
+                form_id,
+                edid,
+                slots,
+            });
+        }
+        if r.remaining() >= 4 {
+            let dn = r.read_u32()? as usize;
+            debris.reserve(dn.min(4096));
+            for _ in 0..dn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let mn = r.read_u32()? as usize;
+                let mut models = Vec::with_capacity(mn.min(256));
+                for _ in 0..mn {
+                    models.push(DebrModelEntry {
+                        pct: r.read_u8()?,
+                        model: r.read_str()?,
+                        has_collision: r.read_bool()?,
+                    });
+                }
+                debris.insert(
+                    form_id,
+                    DebrRecord {
+                        form_id,
+                        edid,
+                        models,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let msn = r.read_u32()? as usize;
+            media_sets.reserve(msn.min(4096));
+            for _ in 0..msn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let full_name = r.read_str()?;
+                let set_type = r.read_u32()?;
+                let tracks = [
+                    r.read_opt_str()?,
+                    r.read_opt_str()?,
+                    r.read_opt_str()?,
+                    r.read_opt_str()?,
+                    r.read_opt_str()?,
+                    r.read_opt_str()?,
+                ];
+                let track_db = [
+                    r.read_f32()?,
+                    r.read_f32()?,
+                    r.read_f32()?,
+                    r.read_f32()?,
+                    r.read_f32()?,
+                    r.read_f32()?,
+                ];
+                let flags = r.read_u8()?;
+                let min_time = r.read_f32()?;
+                let max_time = r.read_f32()?;
+                let fade_time = r.read_f32()?;
+                let intro_sound_id = r.read_opt_u32()?;
+                let outro_sound_id = r.read_opt_u32()?;
+                media_sets.insert(
+                    form_id,
+                    MsetRecord {
+                        form_id,
+                        edid,
+                        full_name,
+                        set_type,
+                        tracks,
+                        track_db,
+                        flags,
+                        min_time,
+                        max_time,
+                        fade_time,
+                        intro_sound_id,
+                        outro_sound_id,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let aln = r.read_u32()? as usize;
+            media_location_controllers.reserve(aln.min(4096));
+            for _ in 0..aln {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let full_name = r.read_str()?;
+                let flags = r.read_u32()?;
+                let neutral_sets = read_u32_vec(&mut r)?;
+                let ally_sets = read_u32_vec(&mut r)?;
+                let friend_sets = read_u32_vec(&mut r)?;
+                let enemy_sets = read_u32_vec(&mut r)?;
+                let location_sets = read_u32_vec(&mut r)?;
+                let battle_sets = read_u32_vec(&mut r)?;
+                let conditional_factions = read_u32_vec(&mut r)?;
+                media_location_controllers.insert(
+                    form_id,
+                    AlocRecord {
+                        form_id,
+                        edid,
+                        full_name,
+                        flags,
+                        neutral_sets,
+                        ally_sets,
+                        friend_sets,
+                        enemy_sets,
+                        location_sets,
+                        battle_sets,
+                        conditional_factions,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let asn = r.read_u32()? as usize;
+            acoustic_spaces.reserve(asn.min(4096));
+            for _ in 0..asn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let dawn_sound_id = r.read_opt_u32()?;
+                let afternoon_sound_id = r.read_opt_u32()?;
+                let dusk_sound_id = r.read_opt_u32()?;
+                let night_sound_id = r.read_opt_u32()?;
+                let walla_sound_id = r.read_opt_u32()?;
+                let walla_trigger_count = r.read_u32()?;
+                let region_id = r.read_opt_u32()?;
+                let env_type = r.read_u32()?;
+                let is_interior = r.read_bool()?;
+                acoustic_spaces.insert(
+                    form_id,
+                    AspcRecord {
+                        form_id,
+                        edid,
+                        dawn_sound_id,
+                        afternoon_sound_id,
+                        dusk_sound_id,
+                        night_sound_id,
+                        walla_sound_id,
+                        walla_trigger_count,
+                        region_id,
+                        env_type,
+                        is_interior,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let ann = r.read_u32()? as usize;
+            anim_objects.reserve(ann.min(4096));
+            for _ in 0..ann {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let model = r.read_opt_str()?;
+                let idle_id = r.read_opt_u32()?;
+                anim_objects.insert(
+                    form_id,
+                    AnioRecord {
+                        form_id,
+                        edid,
+                        model,
+                        idle_id,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let ign = r.read_u32()? as usize;
+            ingredients.reserve(ign.min(4096));
+            for _ in 0..ign {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let full_name = r.read_str()?;
+                let model = r.read_opt_str()?;
+                let weight = r.read_f32()?;
+                let value = r.read_u32()?;
+                let flags = r.read_u8()?;
+                let en = r.read_u32()? as usize;
+                let mut effects = Vec::with_capacity(en.min(64));
+                for _ in 0..en {
+                    effects.push(SpellEffectEntry {
+                        mgef_id: r.read_u32()?,
+                        magnitude: r.read_f32()?,
+                        area: r.read_u32()?,
+                        duration: r.read_u32()?,
+                        actor_value: r.read_i32()?,
+                    });
+                }
+                ingredients.insert(
+                    form_id,
+                    IngrRecord {
+                        form_id,
+                        edid,
+                        full_name,
+                        model,
+                        weight,
+                        value,
+                        flags,
+                        effects,
+                    },
+                );
+            }
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -4518,7 +5025,20 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_camera_shots(camera_shots)
     .with_camera_paths(camera_paths)
     .with_addon_nodes(addon_nodes)
-    .with_loading_screen_types(loading_screen_types))
+    .with_loading_screen_types(loading_screen_types)
+    .with_loaded_plugins(loaded_plugins)
+    .with_hunger_stages(hunger_stages)
+    .with_dehydration_stages(dehydration_stages)
+    .with_sleep_stages(sleep_stages)
+    .with_radiation_stages(radiation_stages)
+    .with_encounter_zones(encounter_zones)
+    .with_default_objects(default_objects)
+    .with_debris(debris)
+    .with_media_sets(media_sets)
+    .with_media_location_controllers(media_location_controllers)
+    .with_acoustic_spaces(acoustic_spaces)
+    .with_anim_objects(anim_objects)
+    .with_ingredients(ingredients))
 }
 
 const FACEGEN_QUANT_SCALE: f32 = 1024.0;
@@ -4605,6 +5125,55 @@ fn write_u32_vec(w: &mut BinWriter, vals: &[u32]) {
     for &v in vals {
         w.write_u32(v);
     }
+}
+
+fn write_u16_vec(w: &mut BinWriter, vals: &[u16]) {
+    w.write_u32(vals.len() as u32);
+    for &v in vals {
+        w.write_u16(v);
+    }
+}
+
+fn read_u16_vec(r: &mut BinReader<'_>) -> Result<Vec<u16>> {
+    let n = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        out.push(r.read_u16()?);
+    }
+    Ok(out)
+}
+
+fn write_need_stage_table(w: &mut BinWriter, map: &HashMap<u32, NeedStageRecord>) {
+    let keys = sorted_keys(map);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let rec = &map[&k];
+        w.write_u32(rec.form_id);
+        w.write_str(&rec.edid);
+        w.write_u32(rec.trigger_threshold);
+        w.write_opt_u32(rec.effect_spell_id);
+    }
+}
+
+fn read_need_stage_table(r: &mut BinReader<'_>) -> Result<HashMap<u32, NeedStageRecord>> {
+    let n = r.read_u32()? as usize;
+    let mut out = HashMap::with_capacity(n.min(256));
+    for _ in 0..n {
+        let form_id = r.read_u32()?;
+        let edid = r.read_str()?;
+        let trigger_threshold = r.read_u32()?;
+        let effect_spell_id = r.read_opt_u32()?;
+        out.insert(
+            form_id,
+            NeedStageRecord {
+                form_id,
+                edid,
+                trigger_threshold,
+                effect_spell_id,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn read_u32_vec(r: &mut BinReader<'_>) -> Result<Vec<u32>> {
@@ -4727,6 +5296,9 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
     w.write_opt_u32(c.water_id);
     write_u32_vec(w, &c.region_ids);
     w.write_opt_u32(c.image_space_id);
+    // Pack v29+: `XEZN` / `XCAS`
+    w.write_opt_u32(c.encounter_zone_id);
+    w.write_opt_u32(c.acoustic_space_id);
 }
 
 fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
@@ -4787,6 +5359,11 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         } else {
             (None, 0, None, Vec::new(), None)
         };
+    let (encounter_zone_id, acoustic_space_id) = if version >= 29 {
+        (r.read_opt_u32()?, r.read_opt_u32()?)
+    } else {
+        (None, None)
+    };
     Ok(CellMeta {
         form_id,
         edid,
@@ -4798,6 +5375,7 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         lighting,
         world_form_id,
         child_grup,
+        overlay_child_grups: Vec::new(),
         owner_id,
         owner_rank,
         music_type_id,
@@ -4806,6 +5384,8 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         water_id,
         region_ids,
         image_space_id,
+        encounter_zone_id,
+        acoustic_space_id,
         ref_count,
     })
 }
@@ -5274,6 +5854,7 @@ mod tests {
                 lighting: Some(CellLighting::default()),
                 world_form_id: None,
                 child_grup: Some(ByteSpan { offset: 100, len: 500 }),
+                overlay_child_grups: Vec::new(),
                 owner_id: Some(0x104C78),
                 owner_rank: Some(1),
                 music_type_id: Some(0x00090907),
@@ -5282,6 +5863,8 @@ mod tests {
                 water_id: None,
                 region_ids: Vec::new(),
                 image_space_id: None,
+                encounter_zone_id: None,
+                acoustic_space_id: None,
                 ref_count: 42,
             }],
             vec![WorldMeta {
@@ -5301,6 +5884,7 @@ mod tests {
                     lighting: None,
                     world_form_id: Some(0x000DA726),
                     child_grup: None,
+                    overlay_child_grups: Vec::new(),
                     owner_id: None,
                     owner_rank: None,
                     music_type_id: None,
@@ -5309,6 +5893,8 @@ mod tests {
                     water_id: None,
                     region_ids: Vec::new(),
                     image_space_id: None,
+                    encounter_zone_id: None,
+                    acoustic_space_id: None,
                     ref_count: 17,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
@@ -5660,7 +6246,9 @@ mod tests {
                     health_percent: 20,
                     actor_value: 25,
                     to_hit_chance: 65,
+                    ..BodyPartEntry::default()
                 }],
+                ragdoll_id: None,
             },
         )]))
         .with_combat_styles(HashMap::from([(
@@ -6127,6 +6715,7 @@ mod tests {
             lighting: None,
             world_form_id: Some(0x0013_B308),
             child_grup: None,
+            overlay_child_grups: Vec::new(),
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
@@ -6135,6 +6724,8 @@ mod tests {
             water_id: None,
             region_ids: Vec::new(),
             image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             ref_count: 54,
         });
         esm.worlds[0].grid_index.insert((0, 1), 0);
@@ -6455,6 +7046,7 @@ mod tests {
                 full_name: "密码便签".into(),
                 note_type: 1,
                 text: "大门密码：101".into(),
+                tnam_form_id: None,
             },
         );
 

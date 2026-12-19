@@ -876,7 +876,7 @@ pub struct PackReport {
 pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let t_total = Instant::now();
 
-    let vfs = Vfs::open(&cfg.input)?;
+    let mut vfs = Vfs::open(&cfg.input)?;
     let esm_path = if let Some(ov) = cfg.esm_override.as_ref() {
         let resolved = if ov.is_file() {
             ov.clone()
@@ -953,6 +953,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             ordered_plugins.push(resolved);
         }
     }
+    let ordered_plugins = openbryo_formats::esm::sort_plugins_load_order(&ordered_plugins);
     for plugin_path in &ordered_plugins {
         let rep = esm.apply_plugin(plugin_path)?;
         println!(
@@ -966,6 +967,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             rep.records_deleted
         );
     }
+    vfs.prioritize_bsas_for_plugins(&esm.loaded_plugins);
     let _ = esm.dialogue(); // populate full DIAL/INFO database before writing
 
     // Resolve target worldspaces & concrete cell/tile plan from preset (unless user supplied explicit `--cells`).
@@ -1196,6 +1198,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             raw_input_bytes,
             packed_output_bytes: 0,
             worlds: plan.worlds.clone(),
+            loaded_plugins: esm.loaded_plugins.clone(),
             cells: Vec::new(),
         };
         return Ok(PackReport {
@@ -2229,10 +2232,32 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
         }
         PackMode::Hybrid => {
-            // Hardlink (with copy fallback) FalloutNV.esm & Sound.bsa (plus optional BSAs).
+            // Hardlink (with copy fallback) base master, Fallout - Sound.bsa, and any loaded DLC Sound BSAs.
             hardlink_or_copy(&esm_path, &cfg.output.join(&plugin_name))?;
             if let Some(sound_bsa) = vfs.find_plugin("Fallout - Sound.bsa") {
                 hardlink_or_copy(&sound_bsa, &cfg.output.join("Fallout - Sound.bsa"))?;
+            }
+            for loaded in esm.loaded_plugins.iter().skip(1) {
+                let stem = Path::new(loaded)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if stem.is_empty() {
+                    continue;
+                }
+                for cand in [
+                    format!("{stem} - Sounds.bsa"),
+                    format!("{stem} - Sound.bsa"),
+                ] {
+                    if let Some(src) = vfs.find_plugin(&cand) {
+                        if let Some(fname) = src.file_name() {
+                            let dest = cfg.output.join(fname);
+                            if !dest.exists() {
+                                hardlink_or_copy(&src, &dest)?;
+                            }
+                        }
+                    }
+                }
             }
             if cfg.include_bsa {
                 for entry in fs::read_dir(&cfg.input)? {
@@ -2401,6 +2426,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         raw_input_bytes,
         packed_output_bytes: 0,
         worlds: packed_world_names,
+        loaded_plugins: esm.loaded_plugins.clone(),
         cells: packed_cells,
     };
     let manifest_path = pack_dir.join("pack.json");
@@ -3342,12 +3368,30 @@ fn pack_scene_voices(
         return Ok((0, bytes, 0, 0));
     }
 
-    // Build single-pass O(1) voice lookup map across Fallout - Voices*.bsa for active voice types.
+    // Build single-pass O(1) voice lookup map across base & DLC Voices/Sounds BSAs for active voice types.
     let voice_map = vfs.build_voice_lookup_map(&vt_set);
     if voice_map.is_empty() {
         let (_, bytes) = VoicePackWriter::create(out_path)?.finish()?;
         return Ok((0, bytes, 0, 0));
     }
+    let lookup_voice_path = |vt_low: &str, info_form_id: u32, rnum: u8| -> Option<&String> {
+        let slot = ((info_form_id >> 24) & 0xFF) as usize;
+        let local_id = info_form_id & 0x00FF_FFFF;
+        if let Some(plug) = esm.loaded_plugins.get(slot) {
+            let plug_low = plug.to_ascii_lowercase();
+            if let Some(p) = voice_map.get(&(plug_low, vt_low.to_string(), local_id, rnum)) {
+                return Some(p);
+            }
+        }
+        if slot == 0 {
+            if let Some(p) =
+                voice_map.get(&("falloutnv.esm".to_string(), vt_low.to_string(), local_id, rnum))
+            {
+                return Some(p);
+            }
+        }
+        None
+    };
 
     // Collect candidate `(priority, pack_key, vfs_path)` tuples, keeping the highest-priority
     // (lowest numeric) tier when a clip appears in multiple sweeps so opening & Chapter 1 lines
@@ -3431,7 +3475,7 @@ fn pack_scene_voices(
                     .copied()
                     .filter(|&n| n > 0)
                     .unwrap_or((r_idx + 1) as u8);
-                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
                     record_candidate(prio, key, vfs_path);
                 }
@@ -3478,7 +3522,7 @@ fn pack_scene_voices(
                     .copied()
                     .filter(|&n| n > 0)
                     .unwrap_or((r_idx + 1) as u8);
-                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
                     record_candidate(prio, key, vfs_path);
                 }
@@ -3509,7 +3553,7 @@ fn pack_scene_voices(
                 if *hello_per_vt.get(vt_low).unwrap_or(&0) >= 6 {
                     continue;
                 }
-                if let Some(vfs_path) = voice_map.get(&(vt_low.clone(), info.form_id, rnum)) {
+                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
                     let key = make_voice_pack_key(vt_low, info.form_id, rnum);
                     record_candidate(4, key, vfs_path);
                     *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;

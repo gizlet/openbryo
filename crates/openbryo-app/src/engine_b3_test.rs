@@ -252,6 +252,8 @@ pub fn run_audit_esm(
     let mut cell_ltmp = 0usize;
     let mut cell_xcwt = 0usize;
     let mut cell_xclr = 0usize;
+    let mut cell_xezn = 0usize;
+    let mut cell_xcas = 0usize;
     for c in all_cells {
         if c.lighting_template_id.is_some() {
             cell_ltmp += 1;
@@ -261,6 +263,12 @@ pub fn run_audit_esm(
         }
         if !c.region_ids.is_empty() {
             cell_xclr += 1;
+        }
+        if c.encounter_zone_id.is_some() {
+            cell_xezn += 1;
+        }
+        if c.acoustic_space_id.is_some() {
+            cell_xcas += 1;
         }
     }
     let wrld_dnam = esm
@@ -275,6 +283,7 @@ pub fn run_audit_esm(
         .filter(|w| w.impact_data_set_id.is_some())
         .count();
     let mut pwat_ref_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut pgre_ref_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if esm.path().is_file() && !esm.placeable_waters.is_empty() {
         let mut scan_span = |span: openbryo_formats::esm::ByteSpan| {
             if let Ok(contents) = esm.load_cell_contents(span) {
@@ -282,6 +291,9 @@ pub fn run_audit_esm(
                     if esm.placeable_waters.contains_key(&r.base_id) {
                         pwat_ref_ids.insert(r.form_id);
                     }
+                }
+                for pg in &contents.placed_grenades {
+                    pgre_ref_ids.insert(pg.form_id);
                 }
             }
         };
@@ -319,8 +331,24 @@ pub fn run_audit_esm(
         esm.impact_data_sets.len(),
     );
     println!(
-        "M7a link: WRLD::DNAM={} | CELL LTMP={} XCWT={} XCLR={} | NPC_::CNAM={} | WEAP::INAM={}",
-        wrld_dnam, cell_ltmp, cell_xcwt, cell_xclr, npc_cnam, weap_inam
+        "M7a link: WRLD::DNAM={} | CELL LTMP={} XCWT={} XCLR={} XEZN={} XCAS={} | NPC_::CNAM={} | WEAP::INAM={}",
+        wrld_dnam, cell_ltmp, cell_xcwt, cell_xclr, cell_xezn, cell_xcas, npc_cnam, weap_inam
+    );
+    println!(
+        "M11 recs: HUNG={} DEHY={} SLPD={} RADS={} ECZN={} DOBJ={} DEBR={} PGRE={} MSET={} ALOC={} ASPC={} ANIO={} INGR={}",
+        esm.hunger_stages.len(),
+        esm.dehydration_stages.len(),
+        esm.sleep_stages.len(),
+        esm.radiation_stages.len(),
+        esm.encounter_zones.len(),
+        usize::from(esm.default_objects.is_some()),
+        esm.debris.len(),
+        pgre_ref_ids.len(),
+        esm.media_sets.len(),
+        esm.media_location_controllers.len(),
+        esm.acoustic_spaces.len(),
+        esm.anim_objects.len(),
+        esm.ingredients.len(),
     );
     if esm.path().is_file() {
         let sig_counts = scan_record_signature_counts(esm.path())
@@ -341,6 +369,13 @@ pub fn run_audit_esm(
             unparsed.len(),
             unparsed.join(", ")
         );
+        if !unparsed.is_empty() {
+            return Err(format!(
+                "expected 100% ESM signature coverage, but {} unparsed: {}",
+                unparsed.len(),
+                unparsed.join(", ")
+            ));
+        }
         let m7_counts = [
             ("REGN", esm.regions.len()),
             ("NAVI", navi_infos),

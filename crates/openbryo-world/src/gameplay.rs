@@ -4,13 +4,20 @@
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
 use openbryo_formats::esm::{
-    eval_conditions_with_esm, EsmIndex, LockData, RcpeRecord, TerminalRecord, AIDT_SERVICE_REPAIR,
+    eval_conditions_with_esm, EsmIndex, LockData, PlacedGrenadeRef, RcpeRecord, TerminalRecord,
+    AIDT_SERVICE_REPAIR,
 };
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
-use crate::layer3::{apply_limb_damage, bptd_part_stats, degrade_weapon_condition, Limb};
-use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk, RpgState, Skill};
+use crate::layer3::{
+    apply_limb_damage, bptd_part_stats, degrade_weapon_condition, resolve_dismemberment,
+    DismemberOutcome, Limb,
+};
+use crate::rpg::{
+    apply_dismemberment_to_actor, compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk,
+    RpgState, Skill,
+};
 use crate::stage2::{compute_damage_with_ammo, AmmoCombatModifiers};
 use crate::scene::{Scene, TerminalInstance};
 
@@ -117,6 +124,8 @@ pub struct VatsShotEvent {
     pub xp_awarded: u32,
     pub level_up_toast: Option<String>,
     pub quest_toast: Option<String>,
+    /// Milestone M11: `BPTD::BPND` dismemberment outcome on a lethal V.A.T.S. shot.
+    pub dismemberment: DismemberOutcome,
 }
 
 #[derive(Clone, Debug)]
@@ -549,6 +558,7 @@ impl VatsSession {
         let mut xp_awarded = 0u32;
         let mut level_up_toast = None;
         let mut quest_toast = None;
+        let mut dismemberment = DismemberOutcome::None;
 
         if hit {
             let limb = shot.part.to_limb();
@@ -591,6 +601,20 @@ impl VatsSession {
                 xp_awarded = 25;
                 level_up_toast = rpg.award_xp(xp_awarded);
                 quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+                let mut rng_seed = self.rng_state as u64 ^ (actor.form_id as u64);
+                dismemberment = resolve_dismemberment(
+                    esm,
+                    rpg,
+                    actor.base_id,
+                    actor.is_creature,
+                    actor.max_hp,
+                    limb,
+                    dmg,
+                    crit || shot.part == VatsBodyPart::Head,
+                    false,
+                    &mut rng_seed,
+                );
+                apply_dismemberment_to_actor(rpg, rt, actor.form_id, &dismemberment);
             }
         }
 
@@ -612,6 +636,7 @@ impl VatsSession {
                 xp_awarded,
                 level_up_toast,
                 quest_toast,
+                dismemberment,
             }),
             done,
         )
@@ -2592,6 +2617,20 @@ pub fn detonate_dynamite_ex(
             if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
                 quest_toast = Some(qt);
             }
+            if !rpg.gore_disabled && (rpg.cached_perk_mods.bloody_mess || dmg >= actor.max_hp.max(20.0) * 0.45) {
+                let bits = if rpg.cached_perk_mods.bloody_mess {
+                    0x3F
+                } else {
+                    openbryo_formats::esm::LIMB_MASK_TORSO
+                        | openbryo_formats::esm::LIMB_MASK_LEFT_LEG
+                        | openbryo_formats::esm::LIMB_MASK_RIGHT_LEG
+                };
+                rt.dismembered_mask |= bits;
+                rpg.dismembered_actors
+                    .entry(actor.form_id)
+                    .and_modify(|m| *m |= bits)
+                    .or_insert(bits);
+            }
         }
         hits.push((idx, actor.name.clone(), dmg, killed));
     }
@@ -2635,9 +2674,51 @@ pub struct PlacedExplosive {
     pub fuse_remaining: Option<f32>,
     /// When reverse-pickpocketed onto an actor, tracks their live ref FormID & explodes right on them.
     pub attached_actor_ref_id: Option<u32>,
+    /// Milestone M11: original world `PGRE` reference FormID (when spawned from a cell's `PGRE` mine).
+    pub ref_form_id: Option<u32>,
+    /// Milestone M11: proximity trigger radius (`PROJ::explosion_proximity`, >0 for armed landmines).
+    pub proximity_radius: f32,
+    /// Milestone M11: `PROJ::explosion_timer` armed beep delay (seconds) once proximity is tripped.
+    pub arm_delay_secs: f32,
+    /// Milestone M11: true while armed and capable of detonating (false once disarmed).
+    pub armed: bool,
 }
 
 impl PlacedExplosive {
+    /// Spawn a live armed mine / satchel charge from a Bethesda `PGRE` placed grenade reference.
+    pub fn from_pgre(esm: &EsmIndex, pgre: &PlacedGrenadeRef) -> Self {
+        let proj = esm.projectiles.get(&pgre.base_id);
+        let expl_id = proj
+            .and_then(|p| p.explosion_id)
+            .or_else(|| esm.default_mine_explosion_id());
+        let (radius, base_damage) = expl_id
+            .and_then(|eid| esm.explosions.get(&eid))
+            .map(|ex| (ex.radius.max(180.0), ex.damage.max(75.0)))
+            .unwrap_or((DYNAMITE_BLAST_RADIUS, 100.0));
+        let proximity_radius = proj
+            .map(|p| p.explosion_proximity)
+            .filter(|&r| r > 1.0)
+            .unwrap_or(96.0);
+        let arm_delay_secs = proj
+            .map(|p| p.explosion_timer)
+            .filter(|&t| t > 0.05)
+            .unwrap_or(1.0);
+        Self {
+            pos: Vec3::new(pgre.pos[0], pgre.pos[1], pgre.pos[2]),
+            owner_ref_id: pgre.owner_id.unwrap_or(0),
+            weapon_id: None,
+            expl_id,
+            radius,
+            base_damage,
+            fuse_remaining: None,
+            attached_actor_ref_id: None,
+            ref_form_id: Some(pgre.form_id),
+            proximity_radius,
+            arm_delay_secs,
+            armed: true,
+        }
+    }
+
     /// Resolve authentic `EXPL` radius & damage from `EsmIndex` (via `expl_id` or `weapon_id` -> `PROJ` -> `EXPL`).
     pub fn from_weapon_esm(
         esm: &EsmIndex,
@@ -2674,6 +2755,10 @@ impl PlacedExplosive {
             base_damage: final_dmg,
             fuse_remaining,
             attached_actor_ref_id,
+            ref_form_id: None,
+            proximity_radius: 0.0,
+            arm_delay_secs: 0.0,
+            armed: true,
         }
     }
 }
@@ -2757,6 +2842,22 @@ pub fn detonate_placed_explosive(
             if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
                 quest_toast = Some(qt);
             }
+            let mut rng_seed = (actor.form_id as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (dmg.to_bits() as u64);
+            let outcome = resolve_dismemberment(
+                esm,
+                rpg,
+                actor.base_id,
+                actor.is_creature,
+                actor.max_hp,
+                Limb::Torso,
+                dmg,
+                true,
+                true,
+                &mut rng_seed,
+            );
+            apply_dismemberment_to_actor(rpg, rt, actor.form_id, &outcome);
         }
         hits.push((idx, actor.name.clone(), dmg, killed));
     }
@@ -2806,9 +2907,28 @@ pub fn step_placed_explosives(
                 placed[i].pos = rt.world_aabb.center();
             }
         }
-        let expired = if let Some(f) = placed[i].fuse_remaining.as_mut() {
-            *f -= dt;
-            *f <= 0.0
+        // Milestone M11: Armed world `PGRE` proximity mines arm their countdown fuse when any
+        // living actor enters `proximity_radius`.
+        if placed[i].armed
+            && placed[i].fuse_remaining.is_none()
+            && placed[i].proximity_radius > 1.0
+        {
+            let mpos = placed[i].pos;
+            let pr = placed[i].proximity_radius;
+            let tripped = runtimes
+                .iter()
+                .any(|rt| rt.is_alive_active() && rt.pos.sub(mpos).length() <= pr);
+            if tripped {
+                placed[i].fuse_remaining = Some(placed[i].arm_delay_secs.max(0.1));
+            }
+        }
+        let expired = if placed[i].armed {
+            if let Some(f) = placed[i].fuse_remaining.as_mut() {
+                *f -= dt;
+                *f <= 0.0
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -3274,6 +3394,8 @@ mod tests {
             display_name: "Test".into(),
             cell_form_id: None,
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: false,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -3299,6 +3421,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

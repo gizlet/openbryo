@@ -1522,8 +1522,43 @@ impl HardcoreNeedStage {
     }
 }
 
-/// Compute combined Hardcore Mode SPECIAL penalties by reading real `FalloutNV.esm` stage `SPEL`s
-/// (`Dehydration200..800`, `Starvation200..800`, `SleepDeprivation200..800`) directly when present!
+/// Resolve the active `NeedStageRecord` threshold index (`0..=5`) and optional effect `SPEL`
+/// from real `FalloutNV.esm` `DEHY` / `HUNG` / `SLPD` records (falling back to classic `200..=1000`
+/// thresholds when synthetic ESMs omit those tables).
+fn resolve_need_stage_from_esm(
+    stages: &std::collections::HashMap<u32, openbryo_formats::esm::NeedStageRecord>,
+    value: f32,
+) -> Option<(HardcoreNeedStage, Option<u32>)> {
+    if stages.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&openbryo_formats::esm::NeedStageRecord> = stages.values().collect();
+    sorted.sort_by_key(|s| s.trigger_threshold);
+    let mut active_idx: Option<usize> = None;
+    for (idx, st) in sorted.iter().enumerate() {
+        if value >= st.trigger_threshold as f32 {
+            active_idx = Some(idx);
+        }
+    }
+    let Some(idx) = active_idx else {
+        return Some((HardcoreNeedStage::None, None));
+    };
+    let stage = if idx + 1 >= sorted.len() && sorted.len() >= 5 {
+        HardcoreNeedStage::Fatal
+    } else {
+        match idx {
+            0 => HardcoreNeedStage::Minor,
+            1 => HardcoreNeedStage::Advanced,
+            2 => HardcoreNeedStage::Critical,
+            3 => HardcoreNeedStage::Deadly,
+            _ => HardcoreNeedStage::Fatal,
+        }
+    };
+    Some((stage, sorted[idx].effect_spell_id))
+}
+
+/// Compute combined Hardcore Mode SPECIAL penalties by reading real `FalloutNV.esm` `DEHY`/`HUNG`/`SLPD`
+/// stage records -> `SPEL` -> `MGEF` directly when present (falling back cleanly on synthetic ESMs).
 pub fn hardcore_stage_modifiers(esm: &EsmIndex, rpg: &RpgState) -> ActorStatModifiers {
     let mut mods = ActorStatModifiers::default();
     if !rpg.is_hardcore {
@@ -1531,23 +1566,29 @@ pub fn hardcore_stage_modifiers(esm: &EsmIndex, rpg: &RpgState) -> ActorStatModi
     }
 
     let needs = [
-        (HardcoreNeedKind::Dehydration, rpg.dehydration_h2o),
-        (HardcoreNeedKind::Starvation, rpg.starvation_fod),
-        (HardcoreNeedKind::SleepDeprivation, rpg.sleep_deprivation_slp),
+        (HardcoreNeedKind::Dehydration, rpg.dehydration_h2o, &esm.dehydration_stages),
+        (HardcoreNeedKind::Starvation, rpg.starvation_fod, &esm.hunger_stages),
+        (HardcoreNeedKind::SleepDeprivation, rpg.sleep_deprivation_slp, &esm.sleep_stages),
     ];
 
-    for (kind, value) in needs {
-        let stage = HardcoreNeedStage::from_value(value);
+    for (kind, value, stage_table) in needs {
+        let (stage, explicit_spell_id) = match resolve_need_stage_from_esm(stage_table, value) {
+            Some(pair) => pair,
+            None => (HardcoreNeedStage::from_value(value), None),
+        };
         if stage == HardcoreNeedStage::None {
             continue;
         }
-        let lookup_tier = stage.threshold_num().min(800);
-        let spell_edid = format!("{}{}", kind.esm_spell_prefix(), lookup_tier);
-        if let Some(spel) = esm
-            .spells
-            .values()
-            .find(|s| s.edid.eq_ignore_ascii_case(&spell_edid))
-        {
+        let spel = explicit_spell_id
+            .and_then(|sid| esm.spells.get(&sid))
+            .or_else(|| {
+                let lookup_tier = stage.threshold_num().min(800);
+                let spell_edid = format!("{}{}", kind.esm_spell_prefix(), lookup_tier);
+                esm.spells
+                    .values()
+                    .find(|s| s.edid.eq_ignore_ascii_case(&spell_edid))
+            });
+        if let Some(spel) = spel {
             for ef in &spel.effects {
                 let mgef = esm.magic_effects.get(&ef.mgef_id);
                 let av = if ef.actor_value >= 0 {
@@ -1601,9 +1642,15 @@ pub fn advance_hardcore_needs(
         return out;
     }
 
-    let old_h2o = HardcoreNeedStage::from_value(rpg.dehydration_h2o);
-    let old_fod = HardcoreNeedStage::from_value(rpg.starvation_fod);
-    let old_slp = HardcoreNeedStage::from_value(rpg.sleep_deprivation_slp);
+    let old_h2o = resolve_need_stage_from_esm(&esm.dehydration_stages, rpg.dehydration_h2o)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.dehydration_h2o));
+    let old_fod = resolve_need_stage_from_esm(&esm.hunger_stages, rpg.starvation_fod)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.starvation_fod));
+    let old_slp = resolve_need_stage_from_esm(&esm.sleep_stages, rpg.sleep_deprivation_slp)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.sleep_deprivation_slp));
 
     let metabolic = if is_sleeping { 0.45 } else { 1.0 };
     let h2o_delta = rpg.gmst.hc_dehydration_rate * game_hours * metabolic;
@@ -1623,9 +1670,15 @@ pub fn advance_hardcore_needs(
         out.limbs_healed_by_sleep = true;
     }
 
-    let new_h2o = HardcoreNeedStage::from_value(rpg.dehydration_h2o);
-    let new_fod = HardcoreNeedStage::from_value(rpg.starvation_fod);
-    let new_slp = HardcoreNeedStage::from_value(rpg.sleep_deprivation_slp);
+    let new_h2o = resolve_need_stage_from_esm(&esm.dehydration_stages, rpg.dehydration_h2o)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.dehydration_h2o));
+    let new_fod = resolve_need_stage_from_esm(&esm.hunger_stages, rpg.starvation_fod)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.starvation_fod));
+    let new_slp = resolve_need_stage_from_esm(&esm.sleep_stages, rpg.sleep_deprivation_slp)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| HardcoreNeedStage::from_value(rpg.sleep_deprivation_slp));
 
     for (kind, prev, cur) in [
         (HardcoreNeedKind::Dehydration, old_h2o, new_h2o),
@@ -1786,6 +1839,8 @@ mod tests {
             display_name: "Test Cell".into(),
             cell_form_id: None,
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: false,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -1811,6 +1866,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

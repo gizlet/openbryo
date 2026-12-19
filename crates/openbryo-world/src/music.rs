@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use openbryo_formats::esm::{eval_conditions_with_esm, EsmIndex, RadioTransmitter};
+use openbryo_formats::esm::{eval_conditions_with_esm, EsmIndex, MsetRecord, RadioTransmitter};
 
 use crate::rpg::RpgState;
 
@@ -653,8 +653,21 @@ impl MusicDirector {
             let track = if self.current_category == cat && self.current_track.is_some() {
                 self.current_track.clone()
             } else {
-                self.catalog
-                    .pick_battle(intensity, ctx.is_urban, self.rotation_seed)
+                esm.and_then(|idx| {
+                    self.resolve_aloc_track(
+                        idx,
+                        &ctx.cell_edid,
+                        true,
+                        false,
+                        MusicTimeOfDay::from_hour(ctx.game_hour),
+                        intensity,
+                    )
+                    .map(|(_, p)| p)
+                })
+                .or_else(|| {
+                    self.catalog
+                        .pick_battle(intensity, ctx.is_urban, self.rotation_seed)
+                })
             };
             self.current_category = cat;
             self.current_track = track.clone();
@@ -786,6 +799,34 @@ impl MusicDirector {
             }
         }
 
+        // 5a-bis. Milestone M11: ESM `ALOC` (Media Location Controller) -> `MSET` (Media Set) resolution.
+        if let Some(idx) = esm {
+            let edid_low_aloc = ctx.cell_edid.to_ascii_lowercase();
+            let is_dngn_hint = ctx.is_interior
+                && (edid_low_aloc.contains("vault")
+                    || edid_low_aloc.contains("cave")
+                    || edid_low_aloc.contains("dungeon")
+                    || edid_low_aloc.contains("sewer")
+                    || edid_low_aloc.contains("mine")
+                    || edid_low_aloc.contains("bunker"));
+            if let Some((mset_id, trk)) = self.resolve_aloc_track(
+                idx,
+                &ctx.cell_edid,
+                false,
+                is_dngn_hint,
+                tod,
+                intensity,
+            ) {
+                let mset_type = idx.media_sets.get(&mset_id).map(|m| m.set_type).unwrap_or(1);
+                let cat = match mset_type {
+                    0 => MusicCategory::Combat { intensity },
+                    2 => MusicCategory::Dungeon,
+                    _ => MusicCategory::ExploreLoc,
+                };
+                return (cat, Some(trk));
+            }
+        }
+
         let edid_low = ctx.cell_edid.to_ascii_lowercase();
         // 5b. Interior dungeons / caves / vaults / bunkers / sewers.
         if ctx.is_interior {
@@ -872,6 +913,133 @@ impl MusicDirector {
             MusicCategory::ExploreDesert,
             self.catalog.pick_any_explore(tod, intensity, self.rotation_seed),
         )
+    }
+
+    /// Milestone M11: resolve a concrete track path from an ESM `MSET` Media Set record.
+    pub fn resolve_mset_track(
+        &self,
+        mset: &MsetRecord,
+        tod: MusicTimeOfDay,
+        intensity: u8,
+    ) -> Option<PathBuf> {
+        let idx = (intensity.clamp(1, 3) - 1) as usize;
+        let preferred_slots: [usize; 6] = match mset.set_type {
+            0 => [idx, (idx + 3) % 6, 0, 1, 2, 3],
+            _ => match tod {
+                MusicTimeOfDay::Day => [idx, 0, 1, 2, idx + 3, 3],
+                MusicTimeOfDay::Night => [idx + 3, 3, 4, 5, idx, 0],
+            },
+        };
+        for slot in preferred_slots {
+            if let Some(path_str) = mset.tracks.get(slot).and_then(|o| o.as_deref()) {
+                if let Some(resolved) = self.catalog.resolve_file(path_str) {
+                    return Some(resolved);
+                }
+            }
+        }
+        None
+    }
+
+    /// Milestone M11: resolve an `ALOC` Media Location Controller + `MSET` track for the current cell.
+    pub fn resolve_aloc_track(
+        &self,
+        esm: &EsmIndex,
+        cell_edid: &str,
+        is_battle: bool,
+        is_dungeon: bool,
+        tod: MusicTimeOfDay,
+        intensity: u8,
+    ) -> Option<(u32, PathBuf)> {
+        if esm.media_sets.is_empty() {
+            return None;
+        }
+        let cell_low = cell_edid.trim().to_ascii_lowercase();
+        let mut candidates: Vec<(i32, u32)> = Vec::new();
+        for (&aloc_id, aloc) in &esm.media_location_controllers {
+            let mut score = 0i32;
+            let ed = aloc.edid.to_ascii_lowercase();
+            let stripped = ed
+                .trim_start_matches("mlc")
+                .trim_start_matches("aloc")
+                .trim_start_matches("loc")
+                .trim_start_matches("nv")
+                .trim_start_matches('_');
+            if !cell_low.is_empty() {
+                if !stripped.is_empty() && stripped.len() >= 4 && cell_low.contains(stripped) {
+                    score += 40 + stripped.len() as i32;
+                } else if !aloc.full_name.is_empty() {
+                    let fl = aloc.full_name.to_ascii_lowercase();
+                    if fl.len() >= 4 && cell_low.contains(&fl) {
+                        score += 35 + fl.len() as i32;
+                    }
+                }
+            }
+            if score > 0 {
+                candidates.push((score, aloc_id));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, aloc_id) in candidates {
+            let Some(aloc) = esm.media_location_controllers.get(&aloc_id) else {
+                continue;
+            };
+            let set_lists: [&[u32]; 3] = if is_battle {
+                [&aloc.battle_sets, &aloc.enemy_sets, &[]]
+            } else if is_dungeon {
+                [&aloc.location_sets, &aloc.neutral_sets, &aloc.enemy_sets]
+            } else {
+                [&aloc.location_sets, &aloc.neutral_sets, &aloc.ally_sets]
+            };
+            for list in set_lists {
+                if list.is_empty() {
+                    continue;
+                }
+                let start = self.rotation_seed % list.len();
+                for off in 0..list.len() {
+                    let mset_id = list[(start + off) % list.len()];
+                    if let Some(mset) = esm.media_sets.get(&mset_id) {
+                        if is_dungeon && mset.set_type == 0 {
+                            continue;
+                        }
+                        if let Some(trk) = self.resolve_mset_track(mset, tod, intensity) {
+                            return Some((mset_id, trk));
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: direct `MSET` match when cell EDID matches a specific `MSET` (e.g. dungeon/location sets).
+        if !cell_low.is_empty() {
+            let mut mset_ids: Vec<u32> = esm.media_sets.keys().copied().collect();
+            mset_ids.sort_unstable();
+            for mset_id in mset_ids {
+                let mset = &esm.media_sets[&mset_id];
+                let want_type = if is_battle {
+                    0
+                } else if is_dungeon {
+                    2
+                } else {
+                    1
+                };
+                if mset.set_type != want_type {
+                    continue;
+                }
+                let ed = mset.edid.to_ascii_lowercase();
+                let stripped = ed
+                    .trim_start_matches("mus")
+                    .trim_start_matches("mset")
+                    .trim_start_matches("loc")
+                    .trim_start_matches("dngn")
+                    .trim_start_matches("bttl")
+                    .trim_start_matches('_');
+                if stripped.len() >= 4 && cell_low.contains(stripped) {
+                    if let Some(trk) = self.resolve_mset_track(mset, tod, intensity) {
+                        return Some((mset_id, trk));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

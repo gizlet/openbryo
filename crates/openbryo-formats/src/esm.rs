@@ -10,6 +10,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::{normalize_vfs_path, FormatError, Result};
 
+pub const REC_FLAG_MASTER: u32 = 0x0000_0001;
 pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
 pub const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
 const REC_FLAG_COMPRESSED: u32 = 0x0004_0000;
@@ -31,22 +32,24 @@ pub const XESP_FLAG_POP_IN: u8 = 0x02;
 const BASE_OBJECT_TYPES: &[[u8; 4]] = &[
     *b"STAT", *b"MSTT", *b"ACTI", *b"DOOR", *b"CONT", *b"FURN", *b"TREE", *b"LIGH", *b"MISC",
     *b"WEAP", *b"ARMO", *b"BOOK", *b"ALCH", *b"AMMO", *b"TERM", *b"NOTE", *b"KEYM", *b"TACT",
-    *b"IDLM", *b"SCOL", *b"PWAT",
+    *b"IDLM", *b"SCOL", *b"PWAT", *b"INGR",
 ];
 
 /// Every Bethesda ESM/ESP record signature parsed by `EsmIndex` (top-level + `TES4` + cell/world/dialogue children).
+/// Covers all 108/108 distinct record signatures present in Fallout: New Vegas (`FalloutNV.esm`).
 pub const PARSED_RECORD_SIGNATURES: &[[u8; 4]] = &[
     *b"TES4", *b"STAT", *b"MSTT", *b"ACTI", *b"DOOR", *b"CONT", *b"FURN", *b"TREE", *b"LIGH",
     *b"MISC", *b"WEAP", *b"ARMO", *b"BOOK", *b"ALCH", *b"AMMO", *b"TERM", *b"NOTE", *b"KEYM",
-    *b"TACT", *b"IDLM", *b"SCOL", *b"PWAT", *b"FACT", *b"AMEF", *b"CSNO", *b"CCRD", *b"CDCK",
-    *b"CMNY", *b"ARMA", *b"SOUN", *b"NPC_", *b"CREA", *b"RACE", *b"HAIR", *b"HDPT", *b"EYES",
-    *b"LVLI", *b"LVLC", *b"FLST", *b"QUST", *b"GLOB", *b"SCPT", *b"VTYP", *b"LSCR", *b"PACK",
-    *b"MESG", *b"REPU", *b"IMAD", *b"IMGS", *b"IDLE", *b"MUSC", *b"MGEF", *b"SPEL", *b"GMST",
-    *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE", *b"IMOD",
-    *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD", *b"REGN",
-    *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN", *b"IPCT",
-    *b"IPDS", *b"RGDL", *b"EFSH", *b"GRAS", *b"CAMS", *b"CPTH", *b"ADDN", *b"LSCT", *b"INFO",
-    *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
+    *b"TACT", *b"IDLM", *b"SCOL", *b"PWAT", *b"INGR", *b"FACT", *b"AMEF", *b"CSNO", *b"CCRD",
+    *b"CDCK", *b"CMNY", *b"ARMA", *b"SOUN", *b"NPC_", *b"CREA", *b"RACE", *b"HAIR", *b"HDPT",
+    *b"EYES", *b"LVLI", *b"LVLC", *b"FLST", *b"QUST", *b"GLOB", *b"SCPT", *b"VTYP", *b"LSCR",
+    *b"PACK", *b"MESG", *b"REPU", *b"IMAD", *b"IMGS", *b"IDLE", *b"MUSC", *b"MGEF", *b"SPEL",
+    *b"GMST", *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE",
+    *b"IMOD", *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD",
+    *b"REGN", *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN",
+    *b"IPCT", *b"IPDS", *b"RGDL", *b"EFSH", *b"GRAS", *b"CAMS", *b"CPTH", *b"ADDN", *b"LSCT",
+    *b"HUNG", *b"DEHY", *b"SLPD", *b"RADS", *b"ECZN", *b"DOBJ", *b"DEBR", *b"MSET", *b"ALOC",
+    *b"ASPC", *b"ANIO", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"PGRE", *b"NAVM", *b"LAND",
 ];
 
 #[derive(Clone, Debug)]
@@ -954,7 +957,16 @@ pub struct ExplRecord {
     pub is_radius: f32,
 }
 
-/// Single body part entry inside a `BPTD` record (`BPTN`/`BPNN`/`BPNT`/`BPNI`/`BPND`).
+/// `BPTD::BPND[4]` body-part bitflags.
+pub const BPND_FLAG_SEVERABLE: u8 = 0x01;
+pub const BPND_FLAG_IK_DATA: u8 = 0x02;
+pub const BPND_FLAG_IK_BIPED: u8 = 0x04;
+pub const BPND_FLAG_EXPLODABLE: u8 = 0x08;
+pub const BPND_FLAG_IS_HEAD: u8 = 0x10;
+pub const BPND_FLAG_HEADTRACKING: u8 = 0x20;
+pub const BPND_FLAG_TO_HIT_ABSOLUTE: u8 = 0x40;
+
+/// Single body part entry inside a `BPTD` record (`BPTN`/`BPNN`/`BPNT`/`BPNI`/`BPND`/`NAM1`/`NAM4`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BodyPartEntry {
     pub name: String,
@@ -971,15 +983,103 @@ pub struct BodyPartEntry {
     pub actor_value: u8,
     /// `BPND[8]` base V.A.T.S. to-hit chance percentage (`0..=100`).
     pub to_hit_chance: u8,
+    /// `BPND[9]` chance (0..=100) for explodable limb destruction.
+    pub explodable_chance: u8,
+    /// `BPND[10..12]` number of gore `DEBR` chunks spawned on explosion.
+    pub explodable_debris_count: u16,
+    /// `BPND[12..16]` `DEBR` FormID spawned on explosion.
+    pub explodable_debris_id: Option<u32>,
+    /// `BPND[16..20]` `EXPL` FormID triggered on explosion.
+    pub explodable_explosion_id: Option<u32>,
+    /// `BPND[20..24]` head-tracking max angle in degrees.
+    pub tracking_max_angle: f32,
+    /// `BPND[24..28]` debris scale on explosion.
+    pub explodable_debris_scale: f32,
+    /// `BPND[28..32]` number of gore `DEBR` chunks spawned on sever.
+    pub severable_debris_count: i32,
+    /// `BPND[32..36]` `DEBR` FormID spawned on sever.
+    pub severable_debris_id: Option<u32>,
+    /// `BPND[36..40]` `EXPL` FormID triggered on sever.
+    pub severable_explosion_id: Option<u32>,
+    /// `BPND[40..44]` debris scale on sever.
+    pub severable_debris_scale: f32,
+    /// `BPND[44..56]` gore positioning translation offset.
+    pub gore_translate: [f32; 3],
+    /// `BPND[56..68]` gore positioning Euler rotation.
+    pub gore_rotate: [f32; 3],
+    /// `BPND[68..72]` `IPDS` blood-spout impact dataset on sever.
+    pub severable_impact_dataset_id: Option<u32>,
+    /// `BPND[72..76]` `IPDS` blood-spout impact dataset on explosion.
+    pub explodable_impact_dataset_id: Option<u32>,
+    /// `BPND[76]` blood decal count on sever.
+    pub severable_decal_count: u8,
+    /// `BPND[77]` blood decal count on explosion.
+    pub explodable_decal_count: u8,
+    /// `BPND[80..84]` replacement gore stump mesh scale.
+    pub limb_replacement_scale: f32,
+    /// `NAM1` limb-replacement gore mesh path (normalized `meshes\...`).
+    pub replacement_model: Option<String>,
+    /// `NAM4` skeleton target bone name for gore effects positioning.
+    pub gore_target_bone: String,
 }
 
-/// Bethesda `BPTD` Body Part Data record (`EDID`, `MODL`, body parts list).
+impl Default for BodyPartEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            node_name: String::new(),
+            vats_target: String::new(),
+            ik_data_start: String::new(),
+            damage_mult: 1.0,
+            flags: 0,
+            part_type: 0,
+            health_percent: 25,
+            actor_value: 26,
+            to_hit_chance: 50,
+            explodable_chance: 0,
+            explodable_debris_count: 0,
+            explodable_debris_id: None,
+            explodable_explosion_id: None,
+            tracking_max_angle: 0.0,
+            explodable_debris_scale: 1.0,
+            severable_debris_count: 0,
+            severable_debris_id: None,
+            severable_explosion_id: None,
+            severable_debris_scale: 1.0,
+            gore_translate: [0.0; 3],
+            gore_rotate: [0.0; 3],
+            severable_impact_dataset_id: None,
+            explodable_impact_dataset_id: None,
+            severable_decal_count: 0,
+            explodable_decal_count: 0,
+            limb_replacement_scale: 1.0,
+            replacement_model: None,
+            gore_target_bone: String::new(),
+        }
+    }
+}
+
+impl BodyPartEntry {
+    #[inline]
+    pub fn is_severable(&self) -> bool {
+        (self.flags & BPND_FLAG_SEVERABLE) != 0
+    }
+
+    #[inline]
+    pub fn is_explodable(&self) -> bool {
+        (self.flags & BPND_FLAG_EXPLODABLE) != 0
+    }
+}
+
+/// Bethesda `BPTD` Body Part Data record (`EDID`, `MODL`, body parts list, optional `RAGA` ragdoll).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BptdRecord {
     pub form_id: u32,
     pub edid: String,
     pub model: Option<String>,
     pub parts: Vec<BodyPartEntry>,
+    /// Optional `RAGA` `RGDL` Ragdoll FormID associated with this body part data.
+    pub ragdoll_id: Option<u32>,
 }
 
 /// Bethesda `CSTY` Combat Style record (`EDID`, `CSTD` + `CSSD` tactical combat parameters).
@@ -1265,6 +1365,8 @@ pub struct LeveledCreatureRecord {
     pub form_id: u32,
     pub edid: String,
     pub entries: Vec<u32>,
+    /// Parallel `LVLO` minimum-level thresholds per entry (empty in legacy packs < v29).
+    pub entry_levels: Vec<u16>,
 }
 
 /// `QSDT[0]` flag bit: reaching this quest stage marks the quest completed.
@@ -2017,12 +2119,17 @@ pub struct ConditionContext {
     pub player_hp_pct: f32,
     /// Optional deterministic/rolled `GetRandomPercent` (`0..=99`); `None` keeps `None` (`unknown_default`).
     pub random_percent: Option<f32>,
+    /// Milestone M11: dismembered body-part bitmask per actor ref (`0x01=Head..0x20=RLeg`) for `IsLimbGone`.
+    pub dismembered_actors: HashMap<u32, u8>,
+    /// Milestone M11: global gore-disabled flag for `IsGoreDisabled`.
+    pub gore_disabled: bool,
 }
 
 /// Key FNV CTDA function IDs.
 pub const CTDA_GET_DISTANCE: u16 = 1;
 pub const CTDA_GET_LOCKED: u16 = 5;
 pub const CTDA_GET_ACTOR_VALUE: u16 = 14;
+pub const CTDA_GET_FACTION_REACTION: u16 = 15;
 pub const CTDA_GET_CURRENT_TIME: u16 = 18;
 pub const CTDA_GET_DISABLED: u16 = 35;
 pub const CTDA_GET_DEAD: u16 = 46;
@@ -2032,6 +2139,7 @@ pub const CTDA_GET_SCRIPT_VARIABLE: u16 = 53;
 pub const CTDA_GET_QUEST_RUNNING: u16 = 56;
 pub const CTDA_GET_STAGE: u16 = 58;
 pub const CTDA_GET_STAGE_DONE: u16 = 59;
+pub const CTDA_GET_FACTION_RANK_DIFFERENCE: u16 = 60;
 pub const CTDA_GET_IS_CREATURE: u16 = 64;
 pub const CTDA_GET_IN_CELL: u16 = 67;
 pub const CTDA_GET_IS_CLASS: u16 = 68;
@@ -2061,6 +2169,8 @@ pub const CTDA_IS_XBOX: u16 = 309;
 pub const CTDA_GET_IN_SAME_CELL: u16 = 32;
 pub const CTDA_GET_PC_ENEMY_OF_FACTION: u16 = 197;
 pub const CTDA_IS_IN_LIST: u16 = 372;
+pub const CTDA_IS_LIMB_GONE: u16 = 398;
+pub const CTDA_GET_FACTION_COMBAT_REACTION: u16 = 411;
 pub const CTDA_GET_HEALTH_PERCENTAGE: u16 = 431;
 pub const CTDA_GET_PLAYER_TEAMMATE: u16 = 454;
 pub const CTDA_GET_ACTOR_FACTION_PLAYER_ENEMY: u16 = 460;
@@ -2075,9 +2185,11 @@ pub const CTDA_HAS_PERK: u16 = 449;
 pub const CTDA_IS_PLAYER_TAG_SKILL: u16 = 462;
 pub const CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR: u16 = 503;
 pub const CTDA_GET_QUEST_COMPLETED: u16 = 546;
+pub const CTDA_IS_GORE_DISABLED: u16 = 550;
 pub const CTDA_GET_REPUTATION: u16 = 573;
 pub const CTDA_GET_REPUTATION_THRESHOLD: u16 = 575;
 pub const CTDA_IS_HARDCORE: u16 = 586;
+pub const CTDA_IS_DLC_INSTALLED: u16 = 623;
 
 /// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2696,6 +2808,20 @@ fn eval_condition_inner(
                 .unwrap_or(false);
             if in_list { 1.0 } else { 0.0 }
         }
+        CTDA_IS_LIMB_GONE => {
+            let mask = ctx.dismembered_actors.get(&subj_ref).copied().unwrap_or(0);
+            let bit = body_part_type_to_limb_bit(cond.param1);
+            if (mask & bit) != 0 { 1.0 } else { 0.0 }
+        }
+        CTDA_IS_GORE_DISABLED => {
+            if ctx.gore_disabled { 1.0 } else { 0.0 }
+        }
+        CTDA_IS_DLC_INSTALLED => {
+            let installed = esm
+                .map(|e| e.is_dlc_installed(cond.param1))
+                .unwrap_or(false);
+            if installed { 1.0 } else { 0.0 }
+        }
         CTDA_IS_TALKING => {
             if ctx.talking_refs.contains(&subj_ref) {
                 1.0
@@ -2976,6 +3102,8 @@ pub struct EyesRecord {
 pub struct LeveledItemRecord {
     pub form_id: u32,
     pub entries: Vec<u32>,
+    /// Parallel `LVLO` minimum-level thresholds per entry (empty in legacy packs < v29).
+    pub entry_levels: Vec<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3355,6 +3483,8 @@ pub struct NoteRecord {
     /// `DATA[0]`: `0` = Sound, `1` = Text, `2` = Image, `3` = Voice.
     pub note_type: u8,
     pub text: String,
+    /// Optional `TNAM` FormID for Sound (`0` -> `SOUN`) or Voice (`3` -> `DIAL`) notes.
+    pub tnam_form_id: Option<u32>,
 }
 
 /// Bethesda `CHAL` Challenge record (`EDID`, `FULL`, `DESC`, `SCRI`, 24-byte `DATA`, `SNAM`, `XNAM`).
@@ -3495,10 +3625,247 @@ pub struct IpdsRecord {
     pub impact_ids: [Option<u32>; 12],
 }
 
+/// Limb bitmask constants shared across `BPTD`, `BSDismemberSkinInstance`, `RpgState`, and `IsLimbGone`.
+pub const LIMB_MASK_HEAD: u8 = 0x01;
+pub const LIMB_MASK_TORSO: u8 = 0x02;
+pub const LIMB_MASK_LEFT_ARM: u8 = 0x04;
+pub const LIMB_MASK_RIGHT_ARM: u8 = 0x08;
+pub const LIMB_MASK_LEFT_LEG: u8 = 0x10;
+pub const LIMB_MASK_RIGHT_LEG: u8 = 0x20;
+
+/// Map a Bethesda `BPTD::BPND[5]` body-part enum (`0=Torso, 1/2/13=Head, 3/4=LArm, 5/6=RArm, 7..9=LLeg, 10..12=RLeg`)
+/// to our compact 6-bit limb mask (`LIMB_MASK_*`).
+#[inline]
+pub const fn body_part_type_to_limb_bit(part_type: u32) -> u8 {
+    match part_type {
+        0 => LIMB_MASK_TORSO,
+        1 | 2 | 13 => LIMB_MASK_HEAD,
+        3 | 4 => LIMB_MASK_LEFT_ARM,
+        5 | 6 => LIMB_MASK_RIGHT_ARM,
+        7 | 8 | 9 => LIMB_MASK_LEFT_LEG,
+        10 | 11 | 12 => LIMB_MASK_RIGHT_LEG,
+        _ => 0,
+    }
+}
+
+/// Bethesda `HUNG`, `DEHY`, `SLPD`, `RADS` Actor Value stage record (`EDID`, 8-byte `DATA` trigger threshold + `SPEL` FormID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedStageRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub trigger_threshold: u32,
+    pub effect_spell_id: Option<u32>,
+}
+
+/// `ECZN::DATA[6]` encounter-zone bitflags.
+pub const ECZN_FLAG_NEVER_RESETS: u8 = 0x01;
+pub const ECZN_FLAG_MATCH_PC_BELOW_MIN: u8 = 0x02;
+pub const ECZN_FLAG_DISABLE_COMBAT_BOUNDARY: u8 = 0x04;
+
+/// Bethesda `ECZN` Encounter Zone record (`EDID`, 8-byte `DATA`: owner, rank, min_level, flags).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcznRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub owner_id: Option<u32>,
+    pub rank: i8,
+    pub min_level: i8,
+    pub flags: u8,
+}
+
+impl EcznRecord {
+    #[inline]
+    pub fn never_resets(&self) -> bool {
+        (self.flags & ECZN_FLAG_NEVER_RESETS) != 0
+    }
+
+    #[inline]
+    pub fn match_pc_below_min(&self) -> bool {
+        (self.flags & ECZN_FLAG_MATCH_PC_BELOW_MIN) != 0
+    }
+
+    #[inline]
+    pub fn disable_combat_boundary(&self) -> bool {
+        (self.flags & ECZN_FLAG_DISABLE_COMBAT_BOUNDARY) != 0
+    }
+}
+
+/// Bethesda `DOBJ` Default Object Manager singleton (`EDID`, 34-slot `DATA` FormID array in FNV).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DefaultObjectsRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// Raw 32-bit FormID slots (`[0]` Stimpak, `[1]` Food/SuperStimpak, `[2]` RadX, `[3]` RadAway,
+    /// `[4]` Med-X, `[6]` PlayerFaction, `[7]` Stranger, `[9..=13]` Default MUSC, `[21]` DoctorBag,
+    /// `[22]` MissFortune, `[24]` MinePlasmaExplosion, `[27]` HeadCrippleEffect, `[31..=33]` EFSH).
+    pub slots: Vec<u32>,
+}
+
+impl DefaultObjectsRecord {
+    #[inline]
+    pub fn slot(&self, idx: usize) -> Option<u32> {
+        self.slots.get(idx).copied().filter(|&id| id != 0)
+    }
+}
+
+/// Single debris chunk entry inside a `DEBR` record (`DATA`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebrModelEntry {
+    pub pct: u8,
+    pub model: String,
+    pub has_collision: bool,
+}
+
+/// Bethesda `DEBR` Debris record (`EDID`, repeating `DATA` gore/shrapnel chunk NIFs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebrRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub models: Vec<DebrModelEntry>,
+}
+
+/// Placed armed mine / satchel / grenade reference (`PGRE`) inside a cell or world persistent child `GRUP`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedGrenadeRef {
+    pub form_id: u32,
+    pub edid: String,
+    /// `NAME` `PROJ` Projectile FormID (e.g. `MineFragProjectile`, `MinePlasmaProjectile`).
+    pub base_id: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+    pub owner_id: Option<u32>,
+    pub enable_parent_id: Option<u32>,
+    pub enable_parent_flags: u8,
+    pub initially_disabled: bool,
+}
+
+/// Bethesda `MSET` Media Set record (FNV adaptive Battle/Location/Dungeon/Incidental music tracks).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MsetRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `NAM1`: `0` = Battle, `1` = Location, `2` = Dungeon, `3` = Incidental.
+    pub set_type: u32,
+    /// `NAM2..NAM7`: up to 6 relative track paths (`[0..3]` Day/Battle Low/Mid/High, `[3..6]` Night/Perc).
+    pub tracks: [Option<String>; 6],
+    /// `NAM8`/`NAM9`/`NAM0`/`ANAM`/`BNAM`/`CNAM` track dB adjustments.
+    pub track_db: [f32; 6],
+    /// `PNAM` flags bitmask.
+    pub flags: u8,
+    /// `DNAM`/`ENAM`/`FNAM` min/max/fade timings (seconds).
+    pub min_time: f32,
+    pub max_time: f32,
+    pub fade_time: f32,
+    /// Optional `HNAM`/`INAM` intro/outro `SOUN` FormIDs.
+    pub intro_sound_id: Option<u32>,
+    pub outro_sound_id: Option<u32>,
+}
+
+/// Bethesda `ALOC` Media Location Controller record (`EDID`, `FULL`, `MSET` lists, conditional `FACT`s).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlocRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub flags: u32,
+    /// `HNAM` Neutral `MSET` FormIDs.
+    pub neutral_sets: Vec<u32>,
+    /// `ZNAM` Ally `MSET` FormIDs.
+    pub ally_sets: Vec<u32>,
+    /// `XNAM` Friend `MSET` FormIDs.
+    pub friend_sets: Vec<u32>,
+    /// `YNAM` Enemy `MSET` FormIDs.
+    pub enemy_sets: Vec<u32>,
+    /// `LNAM` Location/Dungeon `MSET` FormIDs.
+    pub location_sets: Vec<u32>,
+    /// `GNAM` Battle `MSET` FormIDs.
+    pub battle_sets: Vec<u32>,
+    /// `RNAM` Conditional `FACT` FormIDs.
+    pub conditional_factions: Vec<u32>,
+}
+
+/// Bethesda `ASPC` Acoustic Space record (`EDID`, 5 `SNAM` ambience loops, `WNAM`, `RDAT`, `ANAM`, `INAM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AspcRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub dawn_sound_id: Option<u32>,
+    pub afternoon_sound_id: Option<u32>,
+    pub dusk_sound_id: Option<u32>,
+    pub night_sound_id: Option<u32>,
+    pub walla_sound_id: Option<u32>,
+    pub walla_trigger_count: u32,
+    pub region_id: Option<u32>,
+    pub env_type: u32,
+    pub is_interior: bool,
+}
+
+impl AspcRecord {
+    /// Pick the active room-tone ambience `SOUN` FormID for `game_hour` (`0.0..24.0`), falling back
+    /// to Dawn/slot 0 when only a single interior room tone is assigned.
+    pub fn sound_for_hour(&self, game_hour: f32) -> Option<u32> {
+        let h = game_hour.rem_euclid(24.0);
+        let preferred = if (5.0..10.0).contains(&h) {
+            self.dawn_sound_id
+        } else if (10.0..17.0).contains(&h) {
+            self.afternoon_sound_id
+        } else if (17.0..21.0).contains(&h) {
+            self.dusk_sound_id
+        } else {
+            self.night_sound_id
+        };
+        preferred
+            .or(self.dawn_sound_id)
+            .or(self.afternoon_sound_id)
+            .or(self.dusk_sound_id)
+            .or(self.night_sound_id)
+    }
+}
+
+/// Bethesda `ANIO` Animated Object record (`EDID`, `MODL` prop NIF, `DATA` `IDLE` FormID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnioRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub idle_id: Option<u32>,
+}
+
+/// Bethesda `INGR` Ingredient record (`EDID`, `FULL`, `MODL`, `DATA`, `ENIT`, `EFID`/`EFIT`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IngrRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub model: Option<String>,
+    pub weight: f32,
+    pub value: u32,
+    pub flags: u8,
+    pub effects: Vec<SpellEffectEntry>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ByteSpan {
     pub offset: u64,
     pub len: u64,
+}
+
+/// Byte span inside an arbitrary loaded plugin (`plugin_idx` indexes `EsmIndex::plugin_paths` / `plugin_remappers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginSpan {
+    pub plugin_idx: u8,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Parsed `TES4` plugin header metadata used for topological load-order sorting and dependency checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginHeaderInfo {
+    pub is_master: bool,
+    pub masters: Vec<String>,
+    pub overridden_forms: Vec<u32>,
 }
 
 /// Sentinel `CellMeta::ref_count` value for legacy `index.obidx` (v13–v16) lacking ref counts.
@@ -3516,6 +3883,8 @@ pub struct CellMeta {
     pub lighting: Option<CellLighting>,
     pub world_form_id: Option<u32>,
     pub child_grup: Option<ByteSpan>,
+    /// Milestone M11: ordered overlay child `GRUP` spans from `.esm`/`.esp` plugins (slot `>= 1`).
+    pub overlay_child_grups: Vec<PluginSpan>,
     /// Cell-level `XOWN` owner (`NPC_` or `FACT` FormID, e.g. Chet in `GSGeneralStore`, Trudy in Prospector Saloon).
     pub owner_id: Option<u32>,
     /// Optional cell-level `XRNK` faction rank threshold.
@@ -3532,6 +3901,10 @@ pub struct CellMeta {
     pub region_ids: Vec<u32>,
     /// Optional cell-level `XCIM` ImageSpace (`IMGS` FormID).
     pub image_space_id: Option<u32>,
+    /// Milestone M11: optional cell-level `XEZN` Encounter Zone (`ECZN` FormID).
+    pub encounter_zone_id: Option<u32>,
+    /// Milestone M11: optional cell-level `XCAS` Acoustic Space (`ASPC` FormID).
+    pub acoustic_space_id: Option<u32>,
     /// Non-deleted `REFR`/`ACHR`/`ACRE` count inside this cell's persistent/temporary children
     /// (plus worldspace persistent refs landing in its 4096u grid for exterior cells).
     /// Set to `CELL_REF_COUNT_UNKNOWN` when loaded from legacy `index.obidx` (v13–v16).
@@ -3616,6 +3989,8 @@ pub struct WorldMeta {
     /// Optional `NAM4` LOD Water height.
     pub lod_water_height: Option<f32>,
     pub persistent_grup: Option<ByteSpan>,
+    /// Milestone M11: ordered overlay persistent `GRUP` spans from `.esm`/`.esp` plugins (slot `>= 1`).
+    pub overlay_persistent_grups: Vec<PluginSpan>,
     pub cells: Vec<CellMeta>,
     pub grid_index: HashMap<(i32, i32), usize>,
 }
@@ -3642,6 +4017,7 @@ impl Default for WorldMeta {
             lod_water_id: None,
             lod_water_height: None,
             persistent_grup: None,
+            overlay_persistent_grups: Vec::new(),
             cells: Vec::new(),
             grid_index: HashMap::new(),
         }
@@ -3838,6 +4214,8 @@ pub struct PlacedRef {
     pub radio_radius: Option<f32>,
     /// `XRDO` radio broadcast data `(range_radius, broadcast_type)` on `TACT` transmitter refs.
     pub radio_range: Option<(f32, u8)>,
+    /// Milestone M11: optional `XEZN` Encounter Zone (`ECZN` FormID) override on a placed reference.
+    pub encounter_zone_id: Option<u32>,
 }
 
 impl PlacedRef {
@@ -3921,13 +4299,18 @@ pub struct LandData {
 pub struct CellContents {
     pub refrs: Vec<PlacedRef>,
     pub actors: Vec<PlacedActor>,
+    /// Milestone M11: placed armed mines / satchel charges (`PGRE`).
+    pub placed_grenades: Vec<PlacedGrenadeRef>,
     pub land: Option<LandData>,
     pub navmeshes: Vec<NavMeshRecord>,
 }
 
-/// Indexed ESM file supporting fast on-demand loading of individual cells and persistent world refs.
+/// Indexed ESM file supporting fast on-demand loading of individual cells and persistent world refs
+/// across one base master `.esm` plus any number of overlaid DLC / mod `.esm` / `.esp` plugins.
 pub struct EsmIndex {
-    path: PathBuf,
+    plugin_paths: Vec<PathBuf>,
+    plugin_memory_blobs: Vec<Option<Vec<u8>>>,
+    plugin_remappers: Vec<FormIdRemapper>,
     pub base_objects: HashMap<u32, BaseObject>,
     pub sounds: HashMap<u32, SoundRecord>,
     pub lights: HashMap<u32, LightRecord>,
@@ -4033,7 +4416,20 @@ pub struct EsmIndex {
     pub camera_paths: HashMap<u32, CpthRecord>,
     pub addon_nodes: HashMap<u32, AddnRecord>,
     pub loading_screen_types: HashMap<u32, LsctRecord>,
-    /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
+    /// Milestone M11 (Pack v29): remaining 13 ESM record signatures (`108/108` = 100%).
+    pub hunger_stages: HashMap<u32, NeedStageRecord>,
+    pub dehydration_stages: HashMap<u32, NeedStageRecord>,
+    pub sleep_stages: HashMap<u32, NeedStageRecord>,
+    pub radiation_stages: HashMap<u32, NeedStageRecord>,
+    pub encounter_zones: HashMap<u32, EcznRecord>,
+    pub default_objects: Option<DefaultObjectsRecord>,
+    pub debris: HashMap<u32, DebrRecord>,
+    pub media_sets: HashMap<u32, MsetRecord>,
+    pub media_location_controllers: HashMap<u32, AlocRecord>,
+    pub acoustic_spaces: HashMap<u32, AspcRecord>,
+    pub anim_objects: HashMap<u32, AnioRecord>,
+    pub ingredients: HashMap<u32, IngrRecord>,
+    /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esm`/`.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
     dialogue_cache: OnceLock<DialogueDatabase>,
@@ -4044,12 +4440,147 @@ pub struct EsmIndex {
 pub struct PluginApplyReport {
     pub plugin_name: String,
     pub plugin_slot: u8,
+    pub is_master: bool,
     pub masters: Vec<String>,
+    pub missing_masters: Vec<String>,
+    pub overridden_forms: Vec<u32>,
     pub records_applied: usize,
     pub records_deleted: usize,
     pub dialogue_topics_applied: usize,
     pub dialogue_infos_applied: usize,
     pub cells_updated: usize,
+    pub cells_added: usize,
+    pub worlds_added: usize,
+}
+
+/// Parse just the leading `TES4` record header (`REC_FLAG_MASTER`, `MAST` masters, `ONAM` overrides)
+/// of a Bethesda `.esm`/`.esp` file on disk.
+pub fn read_plugin_header(path: &Path) -> Result<PluginHeaderInfo> {
+    let mut file = File::open(path)?;
+    let mut hdr = [0u8; 24];
+    file.read_exact(&mut hdr)?;
+    if &hdr[0..4] != b"TES4" {
+        return Ok(PluginHeaderInfo::default());
+    }
+    let data_size = u32_le(&hdr[4..8]) as usize;
+    let flags = u32_le(&hdr[8..12]);
+    let mut raw = vec![0u8; data_size];
+    file.read_exact(&mut raw)?;
+    parse_tes4_header_body(flags, &raw)
+}
+
+fn parse_tes4_header_body(flags: u32, raw_body: &[u8]) -> Result<PluginHeaderInfo> {
+    let body = maybe_decompress(flags, raw_body)?;
+    let mut info = PluginHeaderInfo {
+        is_master: (flags & REC_FLAG_MASTER) != 0,
+        masters: Vec::new(),
+        overridden_forms: Vec::new(),
+    };
+    for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+        match &sub_sig {
+            b"MAST" => {
+                let m = read_cstr(sub_data);
+                if !m.is_empty() {
+                    info.masters.push(m);
+                }
+            }
+            b"ONAM" => {
+                for chunk in sub_data.chunks_exact(4) {
+                    let id = u32_le(chunk);
+                    if id != 0 {
+                        info.overridden_forms.push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(info)
+}
+
+/// Topologically sort `.esm`/`.esp` plugin paths in Bethesda load order:
+/// 1. Masters (`TES4` flag `0x01` or `.esm` extension) before regular `.esp` plugins.
+/// 2. Every plugin appears after all of its `MAST` dependencies that are present in `plugin_paths`.
+/// 3. Ties preserve the caller's original order (e.g. `plugins.txt` + CLI `--plugin`).
+pub fn sort_plugins_load_order(plugin_paths: &[PathBuf]) -> Vec<PathBuf> {
+    if plugin_paths.len() <= 1 {
+        return plugin_paths.to_vec();
+    }
+    struct Entry {
+        orig_idx: usize,
+        path: PathBuf,
+        name_lower: String,
+        is_master: bool,
+        masters_lower: Vec<String>,
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(plugin_paths.len());
+    for (orig_idx, p) in plugin_paths.iter().enumerate() {
+        let name_lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext_is_esm = name_lower.ends_with(".esm");
+        let hdr = read_plugin_header(p).unwrap_or_default();
+        entries.push(Entry {
+            orig_idx,
+            path: p.clone(),
+            name_lower,
+            is_master: hdr.is_master || ext_is_esm,
+            masters_lower: hdr
+                .masters
+                .into_iter()
+                .map(|m| m.to_ascii_lowercase())
+                .collect(),
+        });
+    }
+    let name_to_idx: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name_lower.clone(), i))
+        .collect();
+
+    let n = entries.len();
+    let mut in_deg = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for m in &entries[i].masters_lower {
+            if let Some(&dep_idx) = name_to_idx.get(m) {
+                if dep_idx != i {
+                    dependents[dep_idx].push(i);
+                    in_deg[i] += 1;
+                }
+            }
+        }
+    }
+
+    let mut emitted = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        // Pick the ready plugin with lowest `(is_esp, orig_idx)`.
+        let next = (0..n)
+            .filter(|&i| !emitted[i] && in_deg[i] == 0)
+            .min_by_key(|&i| (!entries[i].is_master, entries[i].orig_idx));
+        let chosen = match next {
+            Some(i) => i,
+            None => {
+                // Break any dependency cycle cleanly by remaining `(is_esp, orig_idx)`.
+                let Some(fallback) = (0..n)
+                    .filter(|&i| !emitted[i])
+                    .min_by_key(|&i| (!entries[i].is_master, entries[i].orig_idx))
+                else {
+                    break;
+                };
+                fallback
+            }
+        };
+        emitted[chosen] = true;
+        out.push(entries[chosen].path.clone());
+        for &dep in &dependents[chosen] {
+            in_deg[dep] = in_deg[dep].saturating_sub(1);
+        }
+    }
+    out
 }
 
 /// Auto-discover Bethesda `plugins.txt` load order inside `data_dir` if present.
@@ -4203,6 +4734,18 @@ impl EsmIndex {
         let mut camera_paths = HashMap::new();
         let mut addon_nodes = HashMap::new();
         let mut loading_screen_types = HashMap::new();
+        let mut hunger_stages = HashMap::new();
+        let mut dehydration_stages = HashMap::new();
+        let mut sleep_stages = HashMap::new();
+        let mut radiation_stages = HashMap::new();
+        let mut encounter_zones = HashMap::new();
+        let mut default_objects = None;
+        let mut debris = HashMap::new();
+        let mut media_sets = HashMap::new();
+        let mut media_location_controllers = HashMap::new();
+        let mut acoustic_spaces = HashMap::new();
+        let mut anim_objects = HashMap::new();
+        let mut ingredients = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -4236,6 +4779,7 @@ impl EsmIndex {
                         b"PWAT" => parse_pwats_buf(&data, None, &mut placeable_waters)?,
                         b"IDLM" => parse_idlms_buf(&data, None, &mut idle_markers)?,
                         b"TACT" => parse_tacts_buf(&data, None, &mut talking_activators)?,
+                        b"INGR" => parse_ingrs_buf(&data, None, &mut ingredients)?,
                         _ => {}
                     }
                 } else if &label == b"FACT" {
@@ -4424,6 +4968,39 @@ impl EsmIndex {
                 } else if &label == b"LSCT" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_lsct_buf(&data, None, &mut loading_screen_types)?;
+                } else if &label == b"HUNG" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_need_stages_buf(&data, *b"HUNG", None, &mut hunger_stages)?;
+                } else if &label == b"DEHY" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_need_stages_buf(&data, *b"DEHY", None, &mut dehydration_stages)?;
+                } else if &label == b"SLPD" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_need_stages_buf(&data, *b"SLPD", None, &mut sleep_stages)?;
+                } else if &label == b"RADS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_need_stages_buf(&data, *b"RADS", None, &mut radiation_stages)?;
+                } else if &label == b"ECZN" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_eczns_buf(&data, None, &mut encounter_zones)?;
+                } else if &label == b"DOBJ" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_dobj_buf(&data, None, &mut default_objects)?;
+                } else if &label == b"DEBR" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_debrs_buf(&data, None, &mut debris)?;
+                } else if &label == b"MSET" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_msets_buf(&data, None, &mut media_sets)?;
+                } else if &label == b"ALOC" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_alocs_buf(&data, None, &mut media_location_controllers)?;
+                } else if &label == b"ASPC" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_aspcs_buf(&data, None, &mut acoustic_spaces)?;
+                } else if &label == b"ANIO" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_anios_buf(&data, None, &mut anim_objects)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -4582,7 +5159,9 @@ impl EsmIndex {
             .unwrap_or("FalloutNV.esm")
             .to_string();
         Ok(Self {
-            path,
+            plugin_paths: vec![path],
+            plugin_memory_blobs: vec![None],
+            plugin_remappers: vec![FormIdRemapper::identity()],
             base_objects,
             sounds,
             lights,
@@ -4672,6 +5251,18 @@ impl EsmIndex {
             camera_paths,
             addon_nodes,
             loading_screen_types,
+            hunger_stages,
+            dehydration_stages,
+            sleep_stages,
+            radiation_stages,
+            encounter_zones,
+            default_objects,
+            debris,
+            media_sets,
+            media_location_controllers,
+            acoustic_spaces,
+            anim_objects,
+            ingredients,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4679,7 +5270,121 @@ impl EsmIndex {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.plugin_paths
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+
+    pub fn plugin_paths(&self) -> &[PathBuf] {
+        &self.plugin_paths
+    }
+
+    /// Check whether a DLC or overlay plugin is loaded in this `EsmIndex` (backing `IsDLCInstalled` `0x126F`).
+    /// - `dlc_id == 0`: true if any plugin beyond slot 0 is loaded.
+    /// - `dlc_id` `1..=9`: matches official FNV DLC filenames (`DeadMoney.esm`, `HonestHearts.esm`,
+    ///   `OldWorldBlues.esm`, `LonesomeRoad.esm`, `GunRunnersArsenal.esm`, `CaravanPack.esm`,
+    ///   `ClassicPack.esm`, `MercenaryPack.esm`, `TribalPack.esm`), or a non-official `.esm` plugin
+    ///   at slot `dlc_id`.
+    /// - `dlc_id > 9`: true if slot `dlc_id` is present in `loaded_plugins`.
+    pub fn is_dlc_installed(&self, dlc_id: u32) -> bool {
+        const OFFICIAL_DLCS: &[(u32, &str)] = &[
+            (1, "deadmoney.esm"),
+            (2, "honesthearts.esm"),
+            (3, "oldworldblues.esm"),
+            (4, "lonesomeroad.esm"),
+            (5, "gunrunnersarsenal.esm"),
+            (6, "caravanpack.esm"),
+            (7, "classicpack.esm"),
+            (8, "mercenarypack.esm"),
+            (9, "tribalpack.esm"),
+        ];
+        if dlc_id == 0 {
+            return self.loaded_plugins.len() > 1;
+        }
+        if let Some(&(_, expected)) = OFFICIAL_DLCS.iter().find(|&&(id, _)| id == dlc_id) {
+            if self
+                .loaded_plugins
+                .iter()
+                .skip(1)
+                .any(|p| p.eq_ignore_ascii_case(expected))
+            {
+                return true;
+            }
+            if let Some(slot_name) = self.loaded_plugins.get(dlc_id as usize) {
+                let low = slot_name.to_ascii_lowercase();
+                let is_other_official = OFFICIAL_DLCS
+                    .iter()
+                    .any(|&(id, name)| id != dlc_id && low == name);
+                if !is_other_official && low.ends_with(".esm") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        (dlc_id as usize) < self.loaded_plugins.len()
+    }
+
+    /// Typed `DOBJ` Default Object Manager getters (FNV 34-slot `DATA` table).
+    #[inline]
+    pub fn default_object_slot(&self, slot: usize) -> Option<u32> {
+        self.default_objects.as_ref().and_then(|d| d.slot(slot))
+    }
+    #[inline]
+    pub fn default_stimpak_id(&self) -> Option<u32> {
+        self.default_object_slot(0)
+    }
+    #[inline]
+    pub fn default_super_stimpak_id(&self) -> Option<u32> {
+        self.default_object_slot(1)
+    }
+    #[inline]
+    pub fn default_radx_id(&self) -> Option<u32> {
+        self.default_object_slot(2)
+    }
+    #[inline]
+    pub fn default_radaway_id(&self) -> Option<u32> {
+        self.default_object_slot(3)
+    }
+    #[inline]
+    pub fn default_medx_id(&self) -> Option<u32> {
+        self.default_object_slot(4)
+    }
+    #[inline]
+    pub fn default_player_faction_id(&self) -> Option<u32> {
+        self.default_object_slot(6)
+    }
+    #[inline]
+    pub fn default_explore_music_id(&self) -> Option<u32> {
+        self.default_object_slot(9)
+    }
+    #[inline]
+    pub fn default_battle_music_id(&self) -> Option<u32> {
+        self.default_object_slot(10)
+    }
+    #[inline]
+    pub fn default_death_music_id(&self) -> Option<u32> {
+        self.default_object_slot(11)
+    }
+    #[inline]
+    pub fn default_success_music_id(&self) -> Option<u32> {
+        self.default_object_slot(12)
+    }
+    #[inline]
+    pub fn default_levelup_music_id(&self) -> Option<u32> {
+        self.default_object_slot(13)
+    }
+    #[inline]
+    pub fn default_doctor_bag_id(&self) -> Option<u32> {
+        self.default_object_slot(21)
+    }
+    #[inline]
+    pub fn default_mine_explosion_id(&self) -> Option<u32> {
+        self.default_object_slot(24)
+    }
+    #[inline]
+    pub fn default_head_cripple_spell_id(&self) -> Option<u32> {
+        self.default_object_slot(27)
     }
 
     pub fn dial_grup(&self) -> Option<ByteSpan> {
@@ -4730,7 +5435,9 @@ impl EsmIndex {
             .unwrap_or("FalloutNV.esm")
             .to_string();
         Self {
-            path,
+            plugin_paths: vec![path],
+            plugin_memory_blobs: vec![None],
+            plugin_remappers: vec![FormIdRemapper::identity()],
             base_objects,
             sounds,
             lights,
@@ -4820,6 +5527,18 @@ impl EsmIndex {
             camera_paths: HashMap::new(),
             addon_nodes: HashMap::new(),
             loading_screen_types: HashMap::new(),
+            hunger_stages: HashMap::new(),
+            dehydration_stages: HashMap::new(),
+            sleep_stages: HashMap::new(),
+            radiation_stages: HashMap::new(),
+            encounter_zones: HashMap::new(),
+            default_objects: None,
+            debris: HashMap::new(),
+            media_sets: HashMap::new(),
+            media_location_controllers: HashMap::new(),
+            acoustic_spaces: HashMap::new(),
+            anim_objects: HashMap::new(),
+            ingredients: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4861,6 +5580,82 @@ impl EsmIndex {
         loading_screen_types: HashMap<u32, LsctRecord>,
     ) -> Self {
         self.loading_screen_types = loading_screen_types;
+        self
+    }
+
+    pub fn with_loaded_plugins(mut self, loaded_plugins: Vec<String>) -> Self {
+        if !loaded_plugins.is_empty() {
+            self.loaded_plugins = loaded_plugins;
+        }
+        self
+    }
+
+    pub fn with_hunger_stages(mut self, hunger_stages: HashMap<u32, NeedStageRecord>) -> Self {
+        self.hunger_stages = hunger_stages;
+        self
+    }
+
+    pub fn with_dehydration_stages(
+        mut self,
+        dehydration_stages: HashMap<u32, NeedStageRecord>,
+    ) -> Self {
+        self.dehydration_stages = dehydration_stages;
+        self
+    }
+
+    pub fn with_sleep_stages(mut self, sleep_stages: HashMap<u32, NeedStageRecord>) -> Self {
+        self.sleep_stages = sleep_stages;
+        self
+    }
+
+    pub fn with_radiation_stages(
+        mut self,
+        radiation_stages: HashMap<u32, NeedStageRecord>,
+    ) -> Self {
+        self.radiation_stages = radiation_stages;
+        self
+    }
+
+    pub fn with_encounter_zones(mut self, encounter_zones: HashMap<u32, EcznRecord>) -> Self {
+        self.encounter_zones = encounter_zones;
+        self
+    }
+
+    pub fn with_default_objects(mut self, default_objects: Option<DefaultObjectsRecord>) -> Self {
+        self.default_objects = default_objects;
+        self
+    }
+
+    pub fn with_debris(mut self, debris: HashMap<u32, DebrRecord>) -> Self {
+        self.debris = debris;
+        self
+    }
+
+    pub fn with_media_sets(mut self, media_sets: HashMap<u32, MsetRecord>) -> Self {
+        self.media_sets = media_sets;
+        self
+    }
+
+    pub fn with_media_location_controllers(
+        mut self,
+        media_location_controllers: HashMap<u32, AlocRecord>,
+    ) -> Self {
+        self.media_location_controllers = media_location_controllers;
+        self
+    }
+
+    pub fn with_acoustic_spaces(mut self, acoustic_spaces: HashMap<u32, AspcRecord>) -> Self {
+        self.acoustic_spaces = acoustic_spaces;
+        self
+    }
+
+    pub fn with_anim_objects(mut self, anim_objects: HashMap<u32, AnioRecord>) -> Self {
+        self.anim_objects = anim_objects;
+        self
+    }
+
+    pub fn with_ingredients(mut self, ingredients: HashMap<u32, IngrRecord>) -> Self {
+        self.ingredients = ingredients;
         self
     }
 
@@ -5709,7 +6504,7 @@ impl EsmIndex {
             let Some(span) = self.dial_grup else {
                 return DialogueDatabase::default();
             };
-            let Ok(mut file) = File::open(&self.path) else {
+            let Ok(mut file) = File::open(self.path()) else {
                 return DialogueDatabase::default();
             };
             let Ok(buf) = read_span(&mut file, span.offset, span.len) else {
@@ -5780,6 +6575,7 @@ impl EsmIndex {
             || self.alchs.contains_key(&item_id)
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
+            || self.ingredients.contains_key(&item_id)
         {
             return Some(item_id);
         }
@@ -5789,6 +6585,67 @@ impl EsmIndex {
         let lvli = self.leveled_items.get(&item_id)?;
         for &entry in &lvli.entries {
             if let Some(resolved) = self.resolve_leveled_item(entry, depth - 1) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    /// Resolve a possibly leveled item (`LVLI`) respecting an encounter-zone-clamped `level`!
+    /// Selects the highest eligible tier `<= level` (or lowest available when below all thresholds).
+    pub fn resolve_leveled_item_for_level(
+        &self,
+        item_id: u32,
+        level: u32,
+        seed: u32,
+        depth: u8,
+    ) -> Option<u32> {
+        if self.weapons.contains_key(&item_id)
+            || self.armors.contains_key(&item_id)
+            || self.alchs.contains_key(&item_id)
+            || self.ammos.contains_key(&item_id)
+            || self.miscs.contains_key(&item_id)
+            || self.ingredients.contains_key(&item_id)
+        {
+            return Some(item_id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let lvli = self.leveled_items.get(&item_id)?;
+        if lvli.entries.is_empty() {
+            return None;
+        }
+        if lvli.entry_levels.len() != lvli.entries.len() {
+            return self.resolve_leveled_item(item_id, depth);
+        }
+        let plvl = level.clamp(1, u16::MAX as u32) as u16;
+        let best_lvl = lvli
+            .entry_levels
+            .iter()
+            .copied()
+            .filter(|&l| l <= plvl)
+            .max()
+            .unwrap_or_else(|| lvli.entry_levels.iter().copied().min().unwrap_or(1));
+        let eligible: Vec<u32> = lvli
+            .entries
+            .iter()
+            .zip(lvli.entry_levels.iter())
+            .filter(|(_, &l)| l == best_lvl)
+            .map(|(&id, _)| id)
+            .collect();
+        if eligible.is_empty() {
+            return self.resolve_leveled_item(item_id, depth);
+        }
+        let start = (seed as usize) % eligible.len();
+        for off in 0..eligible.len() {
+            let cand = eligible[(start + off) % eligible.len()];
+            if let Some(resolved) = self.resolve_leveled_item_for_level(
+                cand,
+                level,
+                seed.wrapping_mul(31).wrapping_add(7),
+                depth - 1,
+            ) {
                 return Some(resolved);
             }
         }
@@ -5806,6 +6663,60 @@ impl EsmIndex {
         let lvlc = self.leveled_creatures.get(&id)?;
         for &entry in &lvlc.entries {
             if let Some(resolved) = self.resolve_leveled_creature(entry, depth - 1) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    /// Resolve a possibly leveled creature (`LVLC`) respecting an encounter-zone-clamped `level`!
+    pub fn resolve_leveled_creature_for_level(
+        &self,
+        id: u32,
+        level: u32,
+        seed: u32,
+        depth: u8,
+    ) -> Option<u32> {
+        if self.creatures.contains_key(&id) {
+            return Some(id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let lvlc = self.leveled_creatures.get(&id)?;
+        if lvlc.entries.is_empty() {
+            return None;
+        }
+        if lvlc.entry_levels.len() != lvlc.entries.len() {
+            return self.resolve_leveled_creature(id, depth);
+        }
+        let plvl = level.clamp(1, u16::MAX as u32) as u16;
+        let best_lvl = lvlc
+            .entry_levels
+            .iter()
+            .copied()
+            .filter(|&l| l <= plvl)
+            .max()
+            .unwrap_or_else(|| lvlc.entry_levels.iter().copied().min().unwrap_or(1));
+        let eligible: Vec<u32> = lvlc
+            .entries
+            .iter()
+            .zip(lvlc.entry_levels.iter())
+            .filter(|(_, &l)| l == best_lvl)
+            .map(|(&eid, _)| eid)
+            .collect();
+        if eligible.is_empty() {
+            return self.resolve_leveled_creature(id, depth);
+        }
+        let start = (seed as usize) % eligible.len();
+        for off in 0..eligible.len() {
+            let cand = eligible[(start + off) % eligible.len()];
+            if let Some(resolved) = self.resolve_leveled_creature_for_level(
+                cand,
+                level,
+                seed.wrapping_mul(31).wrapping_add(7),
+                depth - 1,
+            ) {
                 return Some(resolved);
             }
         }
@@ -6639,16 +7550,56 @@ impl EsmIndex {
         Some((world, &world.cells[idx]))
     }
 
-    /// Load `REFR` and `LAND` records from a cell's child `GRUP` byte span.
+    /// Read a byte span from a specific plugin slot (`0` = base master `.esm`, `1..` = overlaid `.esm`/`.esp`).
+    fn read_plugin_span(&self, plugin_idx: u8, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let idx = plugin_idx as usize;
+        if let Some(Some(blob)) = self.plugin_memory_blobs.get(idx) {
+            let start = offset as usize;
+            let end = start
+                .checked_add(len as usize)
+                .ok_or_else(|| FormatError::InvalidData("plugin span offset overflow".into()))?;
+            if end > blob.len() {
+                return Err(FormatError::InvalidData(format!(
+                    "plugin span 0x{offset:x}+0x{len:x} exceeds in-memory plugin slot {plugin_idx} ({} bytes)",
+                    blob.len()
+                )));
+            }
+            return Ok(blob[start..end].to_vec());
+        }
+        let path = self.plugin_paths.get(idx).ok_or_else(|| {
+            FormatError::InvalidData(format!("missing backing path for plugin slot {plugin_idx}"))
+        })?;
+        let mut file = File::open(path)?;
+        read_span(&mut file, offset, len)
+    }
+
+    /// Load `REFR`, `ACHR`/`ACRE`, `PGRE`, `LAND`, and `NAVM` records from a base-master cell child `GRUP` byte span.
     pub fn load_cell_contents(&self, span: ByteSpan) -> Result<CellContents> {
-        let mut file = File::open(&self.path)?;
-        let buf = read_span(&mut file, span.offset, span.len)?;
+        let buf = self.read_plugin_span(0, span.offset, span.len)?;
         let mut out = CellContents::default();
-        parse_cell_children_buf(&buf, &mut out, None)?;
+        parse_cell_children_buf(&buf, &mut out, None, None)?;
         Ok(out)
     }
 
-    /// Load persistent `REFR`s and `ACHR`/`ACRE` actors for a worldspace within XY bounds.
+    /// Load merged cell contents across the base master (`cell.child_grup`) and ALL overlaid
+    /// `.esm`/`.esp` plugin spans (`cell.overlay_child_grups`) in load order, applying FormID
+    /// remapping, record upserts, and `REC_FLAG_DELETED` removals.
+    pub fn load_cell_meta_contents(&self, cell: &CellMeta) -> Result<CellContents> {
+        let mut out = CellContents::default();
+        if let Some(span) = cell.child_grup {
+            let buf = self.read_plugin_span(0, span.offset, span.len)?;
+            parse_cell_children_buf(&buf, &mut out, None, None)?;
+        }
+        for ospan in &cell.overlay_child_grups {
+            let buf = self.read_plugin_span(ospan.plugin_idx, ospan.offset, ospan.len)?;
+            let remapper = self.plugin_remappers.get(ospan.plugin_idx as usize);
+            parse_cell_children_buf(&buf, &mut out, None, remapper)?;
+        }
+        Ok(out)
+    }
+
+    /// Load persistent `REFR`s, `ACHR`/`ACRE` actors, and `PGRE` mines for a worldspace within XY bounds
+    /// across both the base master (`world.persistent_grup`) and all plugin overlays (`world.overlay_persistent_grups`).
     pub fn load_persistent_in_bounds(
         &self,
         world: &WorldMeta,
@@ -6657,13 +7608,17 @@ impl EsmIndex {
         min_y: f32,
         max_y: f32,
     ) -> Result<CellContents> {
-        let Some(span) = world.persistent_grup else {
-            return Ok(CellContents::default());
-        };
-        let mut file = File::open(&self.path)?;
-        let buf = read_span(&mut file, span.offset, span.len)?;
         let mut out = CellContents::default();
-        parse_cell_children_buf(&buf, &mut out, Some((min_x, max_x, min_y, max_y)))?;
+        let bounds = Some((min_x, max_x, min_y, max_y));
+        if let Some(span) = world.persistent_grup {
+            let buf = self.read_plugin_span(0, span.offset, span.len)?;
+            parse_cell_children_buf(&buf, &mut out, bounds, None)?;
+        }
+        for ospan in &world.overlay_persistent_grups {
+            let buf = self.read_plugin_span(ospan.plugin_idx, ospan.offset, ospan.len)?;
+            let remapper = self.plugin_remappers.get(ospan.plugin_idx as usize);
+            parse_cell_children_buf(&buf, &mut out, bounds, remapper)?;
+        }
         Ok(out)
     }
 
@@ -6695,12 +7650,12 @@ impl EsmIndex {
 
     /// Overlay a Bethesda `.esp` / `.esm` plugin onto this `EsmIndex` in load order.
     ///
-    /// - Parses `TES4` `MAST` master dependencies to remap FormIDs (`0x00` -> master,
-    ///   new plugin records -> assigned load-order slot `1..=254`).
+    /// - Parses `TES4` flags (`REC_FLAG_MASTER`), `MAST` master dependencies, and `ONAM` override lists
+    ///   to remap FormIDs across multi-master DLC chains (`0x00` -> master, new plugin records ->
+    ///   assigned load-order slot `1..=254`).
     /// - Decodes UTF-8, GB18030/GBK (community Chinese `.esp` patches), and Windows-1252 text.
-    /// - Merges record overrides onto base objects, NPCs, creatures, items, terminals, quests,
-    ///   dialogue (`DIAL`/`INFO`), messages (`MESG`), loading screens (`LSCR`), factions,
-    ///   reputations, globals, packages, scripts, and cell display names, respecting `REC_FLAG_DELETED`.
+    /// - Merges all 108 Bethesda record types including new DLC `WRLD`s, `CELL`s, `PluginSpan` child
+    ///   overlays, `FLST` union-append injections, `DIAL`/`INFO` `PNAM` ordering, and `REC_FLAG_DELETED`.
     pub fn apply_plugin<P: AsRef<Path>>(&mut self, plugin_path: P) -> Result<PluginApplyReport> {
         let path = plugin_path.as_ref();
         let bytes = std::fs::read(path)?;
@@ -6709,7 +7664,7 @@ impl EsmIndex {
             .and_then(|n| n.to_str())
             .unwrap_or("plugin.esp")
             .to_string();
-        self.merge_plugin_bytes(&plugin_name, &bytes)
+        self.merge_plugin_bytes_inner(&plugin_name, Some(path.to_path_buf()), &bytes)
     }
 
     /// Merge raw `.esp` / `.esm` plugin bytes onto this `EsmIndex` in load order.
@@ -6718,11 +7673,21 @@ impl EsmIndex {
         plugin_name: &str,
         bytes: &[u8],
     ) -> Result<PluginApplyReport> {
+        self.merge_plugin_bytes_inner(plugin_name, None, bytes)
+    }
+
+    fn merge_plugin_bytes_inner(
+        &mut self,
+        plugin_name: &str,
+        disk_path: Option<PathBuf>,
+        bytes: &[u8],
+    ) -> Result<PluginApplyReport> {
         let plugin_slot = self.loaded_plugins.len().min(254) as u8;
-        let mut masters: Vec<String> = Vec::new();
+        let plugin_idx = self.plugin_paths.len().min(254) as u8;
+        let mut header_info = PluginHeaderInfo::default();
         let mut pos = 0usize;
 
-        // 1. Parse leading TES4 header to extract MAST master list.
+        // 1. Parse leading TES4 header to extract flags, MAST master list, and ONAM overrides.
         if bytes.len() >= 24 && &bytes[0..4] == b"TES4" {
             let data_size = u32_le(&bytes[4..8]) as usize;
             let flags = u32_le(&bytes[8..12]);
@@ -6731,38 +7696,60 @@ impl EsmIndex {
                     "truncated TES4 header in plugin '{plugin_name}'"
                 )));
             }
-            let body = maybe_decompress(flags, &bytes[24..24 + data_size])?;
-            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-                if &sub_sig == b"MAST" {
-                    let m = read_cstr(sub_data);
-                    if !m.is_empty() {
-                        masters.push(m);
-                    }
-                }
-            }
+            header_info = parse_tes4_header_body(flags, &bytes[24..24 + data_size])?;
             pos = 24 + data_size;
         }
 
-        let mut master_map = Vec::with_capacity(masters.len());
-        for m in &masters {
-            let resolved = self
+        let mut master_map = Vec::with_capacity(header_info.masters.len());
+        let mut missing_masters = Vec::new();
+        for m in &header_info.masters {
+            if let Some(idx) = self
                 .loaded_plugins
                 .iter()
                 .position(|loaded| loaded.eq_ignore_ascii_case(m))
-                .map(|idx| idx.min(254) as u8)
-                .unwrap_or(0);
-            master_map.push(resolved);
+            {
+                master_map.push(idx.min(254) as u8);
+            } else {
+                eprintln!(
+                    "WARNING: plugin '{plugin_name}' declares missing master '{m}' (loaded: {:?})",
+                    self.loaded_plugins
+                );
+                missing_masters.push(m.clone());
+                // Map unresolved master to sentinel 0xFF so it never silently aliases slot 0 records.
+                master_map.push(0xFF);
+            }
         }
 
         let remapper = FormIdRemapper {
             master_map,
             plugin_slot,
         };
+        let remapped_onam: Vec<u32> = header_info
+            .overridden_forms
+            .iter()
+            .map(|&raw| remapper.remap(raw))
+            .collect();
+
+        // Register backing storage + remapper for this plugin slot so lazy cell/world spans resolve.
+        match disk_path {
+            Some(p) => {
+                self.plugin_paths.push(p);
+                self.plugin_memory_blobs.push(None);
+            }
+            None => {
+                self.plugin_paths.push(PathBuf::new());
+                self.plugin_memory_blobs.push(Some(bytes.to_vec()));
+            }
+        }
+        self.plugin_remappers.push(remapper.clone());
 
         let mut report = PluginApplyReport {
             plugin_name: plugin_name.to_string(),
             plugin_slot,
-            masters,
+            is_master: header_info.is_master,
+            masters: header_info.masters,
+            missing_masters,
+            overridden_forms: remapped_onam,
             ..Default::default()
         };
 
@@ -6777,6 +7764,7 @@ impl EsmIndex {
                     )));
                 }
                 let label: [u8; 4] = bytes[pos + 8..pos + 12].try_into().unwrap();
+                let data_file_offset = (pos + 24) as u64;
                 let data = &bytes[pos + 24..pos + group_size];
 
                 if BASE_OBJECT_TYPES.contains(&label) {
@@ -6787,6 +7775,25 @@ impl EsmIndex {
                     apply_npcs_plugin(data, &remapper, &mut self.npcs, &mut report)?;
                 } else if &label == b"CREA" {
                     apply_creatures_plugin(data, &remapper, &mut self.creatures, &mut report)?;
+                } else if &label == b"RACE" {
+                    apply_races_plugin(data, &remapper, &mut self.races, &mut report)?;
+                } else if &label == b"HAIR" {
+                    apply_hairs_plugin(data, &remapper, &mut self.hairs, &mut report)?;
+                } else if &label == b"HDPT" {
+                    apply_head_parts_plugin(data, &remapper, &mut self.head_parts, &mut report)?;
+                } else if &label == b"EYES" {
+                    apply_eyes_plugin(data, &remapper, &mut self.eyes, &mut report)?;
+                } else if &label == b"FLST" {
+                    apply_form_lists_plugin(data, &remapper, &mut self.form_lists, &mut report)?;
+                } else if &label == b"LVLI" {
+                    apply_leveled_items_plugin(data, &remapper, &mut self.leveled_items, &mut report)?;
+                } else if &label == b"LVLC" {
+                    apply_leveled_creatures_plugin(
+                        data,
+                        &remapper,
+                        &mut self.leveled_creatures,
+                        &mut report,
+                    )?;
                 } else if &label == b"QUST" {
                     apply_quests_plugin(data, &remapper, &mut self.quests, &mut report)?;
                 } else if &label == b"DIAL" {
@@ -6812,20 +7819,15 @@ impl EsmIndex {
                         &mut report,
                     )?;
                 } else if &label == b"AMEF" {
-                    parse_amefs_buf(data, &mut self.ammo_effects)?;
-                    report.records_applied += 1;
+                    apply_amefs_plugin(data, &remapper, &mut self.ammo_effects, &mut report)?;
                 } else if &label == b"CSNO" {
-                    parse_csnos_buf(data, &mut self.casinos)?;
-                    report.records_applied += 1;
+                    apply_csnos_plugin(data, &remapper, &mut self.casinos, &mut report)?;
                 } else if &label == b"CCRD" {
-                    parse_ccrds_buf(data, &mut self.caravan_cards)?;
-                    report.records_applied += 1;
+                    apply_ccrds_plugin(data, &remapper, &mut self.caravan_cards, &mut report)?;
                 } else if &label == b"CDCK" {
-                    parse_cdcks_buf(data, &mut self.caravan_decks)?;
-                    report.records_applied += 1;
+                    apply_cdcks_plugin(data, &remapper, &mut self.caravan_decks, &mut report)?;
                 } else if &label == b"CMNY" {
-                    parse_cmnys_buf(data, &mut self.currencies)?;
-                    report.records_applied += 1;
+                    apply_cmnys_plugin(data, &remapper, &mut self.currencies, &mut report)?;
                 } else if &label == b"REPU" {
                     apply_reputations_plugin(data, &remapper, &mut self.reputations, &mut report)?;
                 } else if &label == b"GLOB" {
@@ -6838,52 +7840,55 @@ impl EsmIndex {
                     apply_voice_types_plugin(data, &remapper, &mut self.voice_types, &mut report)?;
                 } else if &label == b"SOUN" {
                     apply_sounds_plugin(data, &remapper, &mut self.sounds, &mut report)?;
+                } else if &label == b"MGEF" {
+                    apply_magic_effects_plugin(
+                        data,
+                        &remapper,
+                        &mut self.magic_effects,
+                        &mut report,
+                    )?;
+                } else if &label == b"SPEL" {
+                    apply_spells_plugin(data, &remapper, &mut self.spells, &mut report)?;
+                } else if &label == b"IMAD" {
+                    apply_imads_plugin(data, &remapper, &mut self.imads, &mut report)?;
+                } else if &label == b"IMGS" {
+                    apply_imgs_plugin(data, &remapper, &mut self.imgs, &mut report)?;
+                } else if &label == b"IDLE" {
+                    apply_idles_plugin(data, &remapper, &mut self.idles, &mut report)?;
+                } else if &label == b"MUSC" {
+                    apply_muscs_plugin(data, &remapper, &mut self.musics, &mut report)?;
                 } else if &label == b"GMST" {
-                    let before = self.gmsts.len();
-                    parse_gmsts_buf(data, &mut self.gmsts)?;
-                    for rec in self.gmsts.values() {
-                        if !rec.edid.is_empty() {
-                            self.gmst_by_name
-                                .insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
-                        }
-                    }
-                    report.records_applied += self.gmsts.len().saturating_sub(before).max(1);
+                    apply_gmsts_plugin(
+                        data,
+                        &remapper,
+                        &mut self.gmsts,
+                        &mut self.gmst_by_name,
+                        &mut report,
+                    )?;
                 } else if &label == b"PERK" {
-                    parse_perks_buf(data, &mut self.perks)?;
-                    report.records_applied += 1;
+                    apply_perks_plugin(data, &remapper, &mut self.perks, &mut report)?;
                 } else if &label == b"ENCH" {
-                    parse_enchs_buf(data, &mut self.enchantments)?;
-                    report.records_applied += 1;
+                    apply_enchs_plugin(data, &remapper, &mut self.enchantments, &mut report)?;
                 } else if &label == b"PROJ" {
-                    parse_projs_buf(data, &mut self.projectiles)?;
-                    report.records_applied += 1;
+                    apply_projs_plugin(data, &remapper, &mut self.projectiles, &mut report)?;
                 } else if &label == b"EXPL" {
-                    parse_expls_buf(data, &mut self.explosions)?;
-                    report.records_applied += 1;
+                    apply_expls_plugin(data, &remapper, &mut self.explosions, &mut report)?;
                 } else if &label == b"BPTD" {
-                    parse_bptds_buf(data, &mut self.body_part_datas)?;
-                    report.records_applied += 1;
+                    apply_bptds_plugin(data, &remapper, &mut self.body_part_datas, &mut report)?;
                 } else if &label == b"CSTY" {
-                    parse_cstys_buf(data, &mut self.combat_styles)?;
-                    report.records_applied += 1;
+                    apply_cstys_plugin(data, &remapper, &mut self.combat_styles, &mut report)?;
                 } else if &label == b"RCCT" {
-                    parse_rccts_buf(data, &mut self.recipe_categories)?;
-                    report.records_applied += 1;
+                    apply_rccts_plugin(data, &remapper, &mut self.recipe_categories, &mut report)?;
                 } else if &label == b"RCPE" {
-                    parse_rcpes_buf(data, &mut self.recipes)?;
-                    report.records_applied += 1;
+                    apply_rcpes_plugin(data, &remapper, &mut self.recipes, &mut report)?;
                 } else if &label == b"IMOD" {
-                    parse_imods_buf(data, &mut self.item_mods)?;
-                    report.records_applied += 1;
+                    apply_imods_plugin(data, &remapper, &mut self.item_mods, &mut report)?;
                 } else if &label == b"WTHR" {
-                    parse_wthrs_buf(data, &mut self.weathers)?;
-                    report.records_applied += 1;
+                    apply_wthrs_plugin(data, &remapper, &mut self.weathers, &mut report)?;
                 } else if &label == b"CLMT" {
-                    parse_clmts_buf(data, &mut self.climates)?;
-                    report.records_applied += 1;
+                    apply_clmts_plugin(data, &remapper, &mut self.climates, &mut report)?;
                 } else if &label == b"LVLN" {
-                    parse_leveled_npcs_buf(data, &mut self.leveled_npcs)?;
-                    report.records_applied += 1;
+                    apply_leveled_npcs_plugin(data, &remapper, &mut self.leveled_npcs, &mut report)?;
                 } else if &label == b"REGN" {
                     apply_regns_plugin(data, &remapper, &mut self.regions, &mut report)?;
                 } else if &label == b"NAVI" {
@@ -6927,15 +7932,80 @@ impl EsmIndex {
                 } else if &label == b"LSCT" {
                     parse_lsct_buf(data, Some(&remapper), &mut self.loading_screen_types)?;
                     report.records_applied += 1;
-                } else if &label == b"TXST" {
-                    parse_txst_buf(data, &mut self.texture_sets)?;
+                } else if &label == b"HUNG" {
+                    apply_need_stages_plugin(
+                        data,
+                        *b"HUNG",
+                        &remapper,
+                        &mut self.hunger_stages,
+                        &mut report,
+                    )?;
+                } else if &label == b"DEHY" {
+                    apply_need_stages_plugin(
+                        data,
+                        *b"DEHY",
+                        &remapper,
+                        &mut self.dehydration_stages,
+                        &mut report,
+                    )?;
+                } else if &label == b"SLPD" {
+                    apply_need_stages_plugin(
+                        data,
+                        *b"SLPD",
+                        &remapper,
+                        &mut self.sleep_stages,
+                        &mut report,
+                    )?;
+                } else if &label == b"RADS" {
+                    apply_need_stages_plugin(
+                        data,
+                        *b"RADS",
+                        &remapper,
+                        &mut self.radiation_stages,
+                        &mut report,
+                    )?;
+                } else if &label == b"ECZN" {
+                    apply_eczns_plugin(data, &remapper, &mut self.encounter_zones, &mut report)?;
+                } else if &label == b"DOBJ" {
+                    parse_dobj_buf(data, Some(&remapper), &mut self.default_objects)?;
                     report.records_applied += 1;
+                } else if &label == b"DEBR" {
+                    apply_debrs_plugin(data, &remapper, &mut self.debris, &mut report)?;
+                } else if &label == b"MSET" {
+                    apply_msets_plugin(data, &remapper, &mut self.media_sets, &mut report)?;
+                } else if &label == b"ALOC" {
+                    apply_alocs_plugin(
+                        data,
+                        &remapper,
+                        &mut self.media_location_controllers,
+                        &mut report,
+                    )?;
+                } else if &label == b"ASPC" {
+                    apply_aspcs_plugin(data, &remapper, &mut self.acoustic_spaces, &mut report)?;
+                } else if &label == b"ANIO" {
+                    apply_anios_plugin(data, &remapper, &mut self.anim_objects, &mut report)?;
+                } else if &label == b"TXST" {
+                    apply_txsts_plugin(data, &remapper, &mut self.texture_sets, &mut report)?;
                 } else if &label == b"LTEX" {
                     apply_ltex_plugin(data, &remapper, &mut self.land_textures, &mut report)?;
                 } else if &label == b"CELL" {
-                    apply_cells_plugin(data, &remapper, self, &mut report)?;
+                    apply_cells_plugin(
+                        data,
+                        data_file_offset,
+                        plugin_idx,
+                        &remapper,
+                        self,
+                        &mut report,
+                    )?;
                 } else if &label == b"WRLD" {
-                    apply_worlds_plugin(data, &remapper, self, &mut report)?;
+                    apply_worlds_plugin(
+                        data,
+                        data_file_offset,
+                        plugin_idx,
+                        &remapper,
+                        self,
+                        &mut report,
+                    )?;
                 }
                 pos += group_size;
             } else {
@@ -6968,6 +8038,13 @@ struct FormIdRemapper {
 }
 
 impl FormIdRemapper {
+    fn identity() -> Self {
+        Self {
+            master_map: vec![0],
+            plugin_slot: 0,
+        }
+    }
+
     #[inline]
     fn remap(&self, raw_id: u32) -> u32 {
         if raw_id < 0x0000_0800 {
@@ -6995,6 +8072,7 @@ impl FormIdRemapper {
     fn remap_condition(&self, mut c: Condition) -> Condition {
         match c.func_id {
             CTDA_GET_DISTANCE
+            | CTDA_GET_FACTION_REACTION
             | CTDA_GET_IN_SAME_CELL
             | CTDA_GET_DISABLED
             | CTDA_GET_DEAD
@@ -7003,6 +8081,7 @@ impl FormIdRemapper {
             | CTDA_GET_QUEST_RUNNING
             | CTDA_GET_STAGE
             | CTDA_GET_STAGE_DONE
+            | CTDA_GET_FACTION_RANK_DIFFERENCE
             | CTDA_GET_IN_CELL
             | CTDA_GET_IS_CLASS
             | CTDA_GET_IS_RACE
@@ -7018,6 +8097,7 @@ impl FormIdRemapper {
             | CTDA_GET_IN_WORLDSPACE
             | CTDA_IS_IN_LIST
             | CTDA_GET_HAS_NOTE
+            | CTDA_GET_FACTION_COMBAT_REACTION
             | CTDA_GET_OBJECTIVE_COMPLETED
             | CTDA_GET_OBJECTIVE_DISPLAYED
             | CTDA_GET_IS_VOICE_TYPE
@@ -7027,6 +8107,16 @@ impl FormIdRemapper {
             | CTDA_GET_REPUTATION_THRESHOLD => {
                 if c.param1 != 0 {
                     c.param1 = self.remap(c.param1);
+                }
+            }
+            _ => {}
+        }
+        match c.func_id {
+            CTDA_GET_FACTION_REACTION
+            | CTDA_GET_FACTION_RANK_DIFFERENCE
+            | CTDA_GET_FACTION_COMBAT_REACTION => {
+                if c.param2 != 0 {
+                    c.param2 = self.remap(c.param2);
                 }
             }
             _ => {}
@@ -7065,6 +8155,8 @@ fn apply_base_objects_plugin(
             esm.placeable_waters.remove(&form_id);
             esm.talking_activators.remove(&form_id);
             esm.idle_markers.remove(&form_id);
+            esm.notes.remove(&form_id);
+            esm.ingredients.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
@@ -7180,7 +8272,7 @@ fn apply_base_objects_plugin(
             b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
             b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
             b"NOTE" => {
-                let rec = parse_note_single(form_id, &body);
+                let rec = parse_note_single(form_id, &body, Some(remapper));
                 esm.notes.insert(form_id, rec);
             }
             b"PWAT" => {
@@ -7195,12 +8287,17 @@ fn apply_base_objects_plugin(
                 let rec = parse_tact_single(form_id, &body, Some(remapper));
                 esm.talking_activators.insert(form_id, rec);
             }
+            b"INGR" => {
+                let rec = parse_ingr_single(form_id, &body, Some(remapper));
+                esm.ingredients.insert(form_id, rec);
+            }
             _ => {}
         }
         report.records_applied += 1;
         Ok(())
     })
 }
+
 
 fn apply_armors_plugin(
     buf: &[u8],
@@ -7224,6 +8321,7 @@ fn apply_armors_plugin(
         Ok(())
     })
 }
+
 
 fn merge_light_record(form_id: u32, body: &[u8], out: &mut HashMap<u32, LightRecord>) {
     let mut edid = String::new();
@@ -8423,6 +9521,7 @@ fn apply_npcs_plugin(
     })
 }
 
+
 fn apply_creatures_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -8631,6 +9730,7 @@ fn apply_creatures_plugin(
     })
 }
 
+
 fn apply_quests_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -8810,6 +9910,7 @@ fn apply_quests_plugin(
                     if !st.log_entry.is_empty() {
                         ex.log_entry = st.log_entry;
                     }
+                    ex.flags |= st.flags;
                     if !st.result_scripts.is_empty() {
                         ex.result_scripts = st.result_scripts;
                     }
@@ -8855,6 +9956,7 @@ fn apply_quests_plugin(
         Ok(())
     })
 }
+
 
 fn apply_dialogue_plugin(
     buf: &[u8],
@@ -9214,7 +10316,13 @@ fn apply_topic_info_children_plugin(
             }
             report.dialogue_infos_applied += 1;
             report.records_applied += 1;
-        } else if !responses.is_empty() {
+        } else if !responses.is_empty()
+            || !result_scripts.is_empty()
+            || !end_scripts.is_empty()
+            || !linked_topics.is_empty()
+            || !follow_up_infos.is_empty()
+            || !add_topics.is_empty()
+        {
             let primary_speaker = speaker_ids.first().copied();
             let idx = db.infos.len();
             db.infos.push(DialogueInfo {
@@ -9244,7 +10352,76 @@ fn apply_topic_info_children_plugin(
             report.records_applied += 1;
         }
         Ok(())
-    })
+    })?;
+    reorder_topic_infos_by_pnam(dial_id, db);
+    Ok(())
+}
+
+/// Topologically order a topic's `INFO` list according to Bethesda `PNAM` (`prev_info_id`) links.
+/// Roots (`prev_info_id == None` or referencing an info absent from this topic) keep their relative
+/// order, while each `INFO` with `prev_info_id == Some(p)` is placed immediately after `p`.
+fn reorder_topic_infos_by_pnam(dial_id: u32, db: &mut DialogueDatabase) {
+    let Some(list) = db.topic_infos.get(&dial_id) else {
+        return;
+    };
+    if list.len() <= 1 {
+        return;
+    }
+    let has_any_pnam = list.iter().any(|&idx| {
+        db.infos
+            .get(idx)
+            .and_then(|i| i.prev_info_id)
+            .is_some()
+    });
+    if !has_any_pnam {
+        return;
+    }
+
+    let id_in_topic: HashSet<u32> = list
+        .iter()
+        .filter_map(|&idx| db.infos.get(idx).map(|i| i.form_id))
+        .collect();
+    let mut children_after: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for &idx in list {
+        let prev = db.infos.get(idx).and_then(|i| i.prev_info_id);
+        match prev {
+            Some(pid) if pid != 0 && id_in_topic.contains(&pid) => {
+                children_after.entry(pid).or_default().push(idx);
+            }
+            _ => roots.push(idx),
+        }
+    }
+
+    let mut ordered: Vec<usize> = Vec::with_capacity(list.len());
+    let mut visited: HashSet<usize> = HashSet::with_capacity(list.len());
+    let mut stack: Vec<usize> = Vec::new();
+    for root in roots {
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            ordered.push(cur);
+            if let Some(fid) = db.infos.get(cur).map(|i| i.form_id) {
+                if let Some(nexts) = children_after.get(&fid) {
+                    // Push in reverse so earlier siblings pop first (preserving deterministic order).
+                    for &nxt in nexts.iter().rev() {
+                        if visited.insert(nxt) {
+                            stack.push(nxt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Append any cycle members cleanly in original order.
+    for &idx in list {
+        if visited.insert(idx) {
+            ordered.push(idx);
+        }
+    }
+    db.topic_infos.insert(dial_id, ordered);
 }
 
 fn apply_messages_plugin(
@@ -9334,6 +10511,7 @@ fn apply_messages_plugin(
         Ok(())
     })
 }
+
 
 fn apply_loading_screens_plugin(
     buf: &[u8],
@@ -9464,6 +10642,7 @@ fn apply_factions_plugin(
     })
 }
 
+
 fn apply_reputations_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -9537,6 +10716,7 @@ fn apply_reputations_plugin(
     })
 }
 
+
 fn apply_globals_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -9595,6 +10775,7 @@ fn apply_globals_plugin(
         Ok(())
     })
 }
+
 
 fn apply_packages_plugin(
     buf: &[u8],
@@ -9736,6 +10917,7 @@ fn apply_packages_plugin(
     })
 }
 
+
 fn apply_scripts_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -9814,6 +10996,7 @@ fn apply_scripts_plugin(
     })
 }
 
+
 fn apply_voice_types_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -9844,6 +11027,7 @@ fn apply_voice_types_plugin(
         Ok(())
     })
 }
+
 
 fn apply_sounds_plugin(
     buf: &[u8],
@@ -9921,169 +11105,484 @@ fn apply_sounds_plugin(
     })
 }
 
-fn apply_cells_plugin(
-    buf: &[u8],
-    remapper: &FormIdRemapper,
-    esm: &mut EsmIndex,
-    report: &mut PluginApplyReport,
-) -> Result<()> {
-    walk_records(buf, |sig, flags, raw_id, raw| {
-        if &sig != b"CELL" {
-            return Ok(());
-        }
-        let form_id = remapper.remap(raw_id);
-        if (flags & REC_FLAG_DELETED) != 0 {
-            let before = esm.interior_cells.len();
-            esm.interior_cells.retain(|c| c.form_id != form_id);
-            if esm.interior_cells.len() < before {
-                report.records_deleted += 1;
-            }
-            for w in &mut esm.worlds {
-                let wb = w.cells.len();
-                w.cells.retain(|c| c.form_id != form_id);
-                if w.cells.len() < wb {
-                    w.grid_index.clear();
-                    for (idx, c) in w.cells.iter().enumerate() {
-                        if let Some(g) = c.grid {
-                            w.grid_index.insert(g, idx);
-                        }
-                    }
-                    report.records_deleted += 1;
-                }
-            }
-            return Ok(());
-        }
-        let body = maybe_decompress(flags, raw)?;
-        let parsed = parse_cell_meta(form_id, None, &body);
-        let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
-        let ltmp_remapped = parsed.lighting_template_id.map(|id| remapper.remap(id));
-        let xcwt_remapped = parsed.water_id.map(|id| remapper.remap(id));
-        let xcim_remapped = parsed.image_space_id.map(|id| remapper.remap(id));
-        let xclr_remapped: Vec<u32> = parsed.region_ids.iter().map(|&id| remapper.remap(id)).collect();
 
-        let mut updated = false;
-        let apply_one = |c: &mut CellMeta| {
-            if !parsed.edid.is_empty() {
-                c.edid = parsed.edid.clone();
-            }
-            if !parsed.full_name.is_empty() {
-                c.full_name = parsed.full_name.clone();
-            }
-            if owner_remapped.is_some() {
-                c.owner_id = owner_remapped;
-            }
-            if parsed.lighting.is_some() {
-                c.lighting = parsed.lighting;
-            }
-            if ltmp_remapped.is_some() {
-                c.lighting_template_id = ltmp_remapped;
-            }
-            if parsed.inherit_flags != 0 {
-                c.inherit_flags = parsed.inherit_flags;
-            }
-            if xcwt_remapped.is_some() {
-                c.water_id = xcwt_remapped;
-            }
-            if !xclr_remapped.is_empty() {
-                c.region_ids = xclr_remapped.clone();
-            }
-            if xcim_remapped.is_some() {
-                c.image_space_id = xcim_remapped;
-            }
-            if parsed.water_height.is_some() {
-                c.water_height = parsed.water_height;
-            }
-        };
-        for c in &mut esm.interior_cells {
-            if c.form_id == form_id {
-                apply_one(c);
-                updated = true;
-            }
-        }
-        for w in &mut esm.worlds {
-            for c in &mut w.cells {
-                if c.form_id == form_id {
-                    apply_one(c);
-                    updated = true;
-                }
-            }
-        }
-        if updated {
-            report.cells_updated += 1;
-            report.records_applied += 1;
-        }
-        Ok(())
-    })
+fn remap_cell_meta(mut cell: CellMeta, remapper: &FormIdRemapper) -> CellMeta {
+    cell.owner_id = cell.owner_id.map(|id| remapper.remap(id));
+    cell.music_type_id = cell.music_type_id.map(|id| remapper.remap(id));
+    cell.lighting_template_id = cell.lighting_template_id.map(|id| remapper.remap(id));
+    cell.water_id = cell.water_id.map(|id| remapper.remap(id));
+    cell.image_space_id = cell.image_space_id.map(|id| remapper.remap(id));
+    cell.encounter_zone_id = cell.encounter_zone_id.map(|id| remapper.remap(id));
+    cell.acoustic_space_id = cell.acoustic_space_id.map(|id| remapper.remap(id));
+    for rid in &mut cell.region_ids {
+        *rid = remapper.remap(*rid);
+    }
+    cell
 }
 
-fn apply_worlds_plugin(
+fn merge_cell_meta(dst: &mut CellMeta, src: &CellMeta) {
+    if !src.edid.is_empty() {
+        dst.edid = src.edid.clone();
+    }
+    if !src.full_name.is_empty() {
+        dst.full_name = src.full_name.clone();
+    }
+    if src.owner_id.is_some() {
+        dst.owner_id = src.owner_id;
+    }
+    if src.owner_rank.is_some() {
+        dst.owner_rank = src.owner_rank;
+    }
+    if src.music_type_id.is_some() {
+        dst.music_type_id = src.music_type_id;
+    }
+    if src.lighting.is_some() {
+        dst.lighting = src.lighting;
+    }
+    if src.lighting_template_id.is_some() {
+        dst.lighting_template_id = src.lighting_template_id;
+    }
+    if src.inherit_flags != 0 {
+        dst.inherit_flags = src.inherit_flags;
+    }
+    if src.water_id.is_some() {
+        dst.water_id = src.water_id;
+    }
+    if !src.region_ids.is_empty() {
+        dst.region_ids = src.region_ids.clone();
+    }
+    if src.image_space_id.is_some() {
+        dst.image_space_id = src.image_space_id;
+    }
+    if src.encounter_zone_id.is_some() {
+        dst.encounter_zone_id = src.encounter_zone_id;
+    }
+    if src.acoustic_space_id.is_some() {
+        dst.acoustic_space_id = src.acoustic_space_id;
+    }
+    if src.water_height.is_some() {
+        dst.water_height = src.water_height;
+    }
+}
+
+/// Index persistent/temporary child `REFR`/`ACHR`/`ACRE`/`PGRE` records inside a plugin's cell
+/// child `GRUP`, remapping all FormIDs and upserting into `esm`'s global door/actor/marker/radio/XESP maps.
+#[allow(clippy::too_many_arguments)]
+fn index_plugin_cell_children_buf(
     buf: &[u8],
+    owner: DoorOwner,
+    world_form_id: Option<u32>,
+    world_edid: Option<&str>,
+    in_persistent: bool,
     remapper: &FormIdRemapper,
     esm: &mut EsmIndex,
+    mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
     report: &mut PluginApplyReport,
-) -> Result<()> {
-    walk_records(buf, |sig, flags, raw_id, raw| {
-        if &sig == b"WRLD" && (flags & REC_FLAG_DELETED) == 0 {
-            let form_id = remapper.remap(raw_id);
-            let body = maybe_decompress(flags, raw)?;
-            let mut edid = String::new();
-            let mut full_name = String::new();
-            let mut default_land_height = None;
-            let mut default_water_height = None;
-            let mut lod_water_id = None;
-            let mut lod_water_height = None;
-            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-                match &sub_sig {
-                    b"EDID" => edid = read_cstr(sub_data),
-                    b"FULL" => full_name = read_cstr(sub_data),
-                    b"DNAM" if sub_data.len() >= 8 => {
-                        let lh = f32_le(&sub_data[0..4]);
-                        let wh = f32_le(&sub_data[4..8]);
-                        if lh.is_finite() {
-                            default_land_height = Some(lh);
-                        }
-                        if wh.is_finite() && wh.abs() < 1e9 {
-                            default_water_height = Some(wh);
-                        }
-                    }
-                    b"NAM3" if sub_data.len() >= 4 => {
-                        lod_water_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
-                    }
-                    b"NAM4" if sub_data.len() >= 4 => {
-                        let h = f32_le(&sub_data[0..4]);
-                        if h.is_finite() && h.abs() < 1e9 {
-                            lod_water_height = Some(h);
-                        }
-                    }
-                    _ => {}
-                }
+) -> u32 {
+    let mut pos = 0usize;
+    let mut count = 0u32;
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
             }
-            for w in &mut esm.worlds {
-                if w.form_id == form_id {
-                    if !edid.is_empty() {
-                        w.edid = edid.clone();
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            let child_persistent = in_persistent || gtype == 8;
+            count = count.saturating_add(index_plugin_cell_children_buf(
+                &buf[pos + 24..pos + size],
+                owner,
+                world_form_id,
+                world_edid,
+                child_persistent,
+                remapper,
+                esm,
+                persistent_grid_counts.as_deref_mut(),
+                report,
+            ));
+            pos += size;
+            continue;
+        }
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        let is_ref_like = &sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE" || &sig == b"PGRE";
+        if is_ref_like {
+            let form_id = remapper.remap(raw_id);
+            if (flags & REC_FLAG_DELETED) != 0 {
+                esm.door_portals.retain(|d| d.door_ref_id != form_id);
+                esm.map_markers.retain(|m| m.form_id != form_id);
+                esm.radio_transmitters.retain(|r| r.refr_id != form_id);
+                esm.persistent_actors.remove(&form_id);
+                esm.enable_parents.remove(&form_id);
+                esm.initially_disabled_refs.remove(&form_id);
+                report.records_deleted += 1;
+                pos += 24 + size;
+                continue;
+            }
+            count = count.saturating_add(1);
+            let init_disabled = (flags & REC_FLAG_INITIALLY_DISABLED) != 0;
+            if init_disabled {
+                esm.initially_disabled_refs.insert(form_id);
+            } else {
+                esm.initially_disabled_refs.remove(&form_id);
+            }
+            let is_actor = &sig == b"ACHR" || &sig == b"ACRE";
+            let is_creature = &sig == b"ACRE";
+            let raw = &buf[pos + 24..pos + 24 + size];
+            if let Ok(body) = maybe_decompress(flags, raw) {
+                let mut ref_pos: Option<[f32; 3]> = None;
+                let mut ref_rot_z: f32 = 0.0;
+                let mut xtel: Option<DoorTeleport> = None;
+                let mut base_id: u32 = 0;
+                let mut edid = String::new();
+                let mut is_map_marker = false;
+                let mut marker_name = String::new();
+                let mut marker_flags: Option<u8> = None;
+                let mut marker_type: Option<u16> = None;
+                let mut xrdo: Option<(f32, u8, f32)> = None;
+                for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                    match &sub_sig {
+                        b"EDID" => edid = read_cstr(sub_data),
+                        b"NAME" if sub_data.len() >= 4 => {
+                            base_id = remapper.remap(u32_le(&sub_data[0..4]));
+                        }
+                        b"XESP" if sub_data.len() >= 4 => {
+                            if let Some(parent) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                                let opposite =
+                                    sub_data.len() >= 5 && (sub_data[4] & XESP_FLAG_OPPOSITE) != 0;
+                                esm.enable_parents.insert(form_id, (parent, opposite));
+                            }
+                        }
+                        b"XMRK" if !is_actor => is_map_marker = true,
+                        b"FULL" if !is_actor => marker_name = read_cstr(sub_data),
+                        b"FNAM" if !is_actor && !sub_data.is_empty() => {
+                            marker_flags = Some(sub_data[0]);
+                        }
+                        b"TNAM" if !is_actor && sub_data.len() >= 2 => {
+                            marker_type = Some(u16::from_le_bytes([sub_data[0], sub_data[1]]));
+                        }
+                        b"XRDO" if !is_actor && sub_data.len() >= 12 => {
+                            let radius = f32_le(&sub_data[0..4]);
+                            let btype = u32_le(&sub_data[4..8]).min(255) as u8;
+                            let static_pct = f32_le(&sub_data[8..12]);
+                            if radius.is_finite() && static_pct.is_finite() {
+                                xrdo = Some((radius.max(0.0), btype, static_pct.max(0.0)));
+                            }
+                        }
+                        b"DATA" if sub_data.len() >= 12 => {
+                            let p = [
+                                f32_le(&sub_data[0..4]),
+                                f32_le(&sub_data[4..8]),
+                                f32_le(&sub_data[8..12]),
+                            ];
+                            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                                ref_pos = Some(p);
+                            }
+                            if sub_data.len() >= 24 {
+                                let rz = f32_le(&sub_data[20..24]);
+                                if rz.is_finite() {
+                                    ref_rot_z = rz;
+                                }
+                            }
+                        }
+                        b"XTEL" if !is_actor && sub_data.len() >= 28 => {
+                            if let Some(dest_door) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                                let dp = [
+                                    f32_le(&sub_data[4..8]),
+                                    f32_le(&sub_data[8..12]),
+                                    f32_le(&sub_data[12..16]),
+                                ];
+                                let dr = [
+                                    f32_le(&sub_data[16..20]),
+                                    f32_le(&sub_data[20..24]),
+                                    f32_le(&sub_data[24..28]),
+                                ];
+                                let dflags = if sub_data.len() >= 32 {
+                                    u32_le(&sub_data[28..32])
+                                } else {
+                                    0
+                                };
+                                if dp.iter().all(|v| v.is_finite()) {
+                                    xtel = Some(DoorTeleport {
+                                        dest_door_ref_id: dest_door,
+                                        dest_pos: dp,
+                                        dest_rot: dr,
+                                        flags: dflags,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    if !full_name.is_empty() {
-                        w.full_name = full_name.clone();
+                }
+
+                if in_persistent || xtel.is_some() || is_map_marker || xrdo.is_some() {
+                    esm.door_owners.insert(form_id, owner);
+                    if let Some(sp) = ref_pos {
+                        esm.persistent_positions.insert(form_id, sp);
                     }
-                    if default_land_height.is_some() {
-                        w.default_land_height = default_land_height;
+                }
+                if let (Some(counts), Some(sp)) = (persistent_grid_counts.as_deref_mut(), ref_pos) {
+                    let g = (
+                        (sp[0] / 4096.0).floor() as i32,
+                        (sp[1] / 4096.0).floor() as i32,
+                    );
+                    let entry = counts.entry(g).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                if let (Some(xt), Some(sp)) = (xtel, ref_pos) {
+                    let portal = DoorPortalRecord {
+                        door_ref_id: form_id,
+                        source_owner: owner,
+                        source_pos: sp,
+                        dest_door_ref_id: xt.dest_door_ref_id,
+                        dest_pos: xt.dest_pos,
+                        dest_rot: xt.dest_rot,
+                        flags: xt.flags,
+                    };
+                    if let Some(ex) = esm
+                        .door_portals
+                        .iter_mut()
+                        .find(|p| p.door_ref_id == form_id)
+                    {
+                        *ex = portal;
+                    } else {
+                        esm.door_portals.push(portal);
                     }
-                    if default_water_height.is_some() {
-                        w.default_water_height = default_water_height;
-                    }
-                    if lod_water_id.is_some() {
-                        w.lod_water_id = lod_water_id;
-                    }
-                    if lod_water_height.is_some() {
-                        w.lod_water_height = lod_water_height;
+                }
+                if !is_actor && (is_map_marker || base_id == FORM_ID_MAP_MARKER_BASE) {
+                    if let Some(existing) =
+                        esm.map_markers.iter_mut().find(|m| m.form_id == form_id)
+                    {
+                        if !edid.is_empty() {
+                            existing.edid = edid.clone();
+                        }
+                        if !marker_name.is_empty() {
+                            existing.full_name = marker_name;
+                        }
+                        if let Some(f) = marker_flags {
+                            existing.flags = f;
+                        }
+                        if let Some(t) = marker_type {
+                            existing.marker_type = t;
+                        }
+                        if let Some(sp) = ref_pos {
+                            existing.pos = sp;
+                            existing.rot_z = ref_rot_z;
+                        }
+                    } else if let Some(sp) = ref_pos {
+                        esm.map_markers.push(MapMarkerRecord {
+                            form_id,
+                            edid: edid.clone(),
+                            full_name: marker_name,
+                            world_id: world_form_id.unwrap_or(0),
+                            world_edid: world_edid.unwrap_or_default().to_string(),
+                            pos: sp,
+                            rot_z: ref_rot_z,
+                            flags: marker_flags.unwrap_or(0),
+                            marker_type: marker_type.unwrap_or(0),
+                        });
                     }
                     report.records_applied += 1;
                 }
+                if !is_actor && base_id != 0 {
+                    if let Some((radius, broadcast_type, static_pct)) = xrdo {
+                        let world_or_cell_id = match owner {
+                            DoorOwner::Interior { cell_idx } => esm
+                                .interior_cells
+                                .get(cell_idx)
+                                .map(|c| c.form_id)
+                                .unwrap_or(0),
+                            DoorOwner::World { world_idx } => {
+                                esm.worlds.get(world_idx).map(|w| w.form_id).unwrap_or(0)
+                            }
+                        };
+                        let tact = esm.talking_activators.get(&base_id);
+                        let name = tact
+                            .map(|t| {
+                                if !t.name.is_empty() {
+                                    t.name.clone()
+                                } else {
+                                    t.edid.clone()
+                                }
+                            })
+                            .or_else(|| {
+                                esm.base_objects.get(&base_id).map(|b| {
+                                    if !b.full_name.is_empty() {
+                                        b.full_name.clone()
+                                    } else {
+                                        b.edid.clone()
+                                    }
+                                })
+                            })
+                            .unwrap_or_default();
+                        let voice_type_id = tact.and_then(|t| t.voice_type_id);
+                        let tx = RadioTransmitter {
+                            refr_id: form_id,
+                            base_id,
+                            world_or_cell_id,
+                            pos: ref_pos.unwrap_or([0.0; 3]),
+                            radius,
+                            broadcast_type,
+                            static_pct,
+                            name,
+                            voice_type_id,
+                            initially_disabled: init_disabled,
+                        };
+                        if let Some(ex) = esm
+                            .radio_transmitters
+                            .iter_mut()
+                            .find(|r| r.refr_id == form_id)
+                        {
+                            *ex = tx;
+                        } else {
+                            esm.radio_transmitters.push(tx);
+                            esm.radio_transmitters.sort_by_key(|r| r.refr_id);
+                        }
+                    }
+                }
+                if is_actor && in_persistent && base_id != 0 {
+                    if let Some(sp) = ref_pos {
+                        esm.persistent_actors.insert(
+                            form_id,
+                            PersistentActorMeta {
+                                ref_id: form_id,
+                                base_id,
+                                is_creature,
+                                edid,
+                                home_owner: owner,
+                                home_pos: sp,
+                                home_rot_z: ref_rot_z,
+                            },
+                        );
+                    }
+                }
             }
-        } else if &sig == b"CELL" {
+        }
+        pos += 24 + size;
+    }
+    count
+}
+
+fn apply_cells_plugin(
+    buf: &[u8],
+    base_file_offset: u64,
+    plugin_idx: u8,
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum LastCellTarget {
+        Interior(usize),
+        World(usize, usize),
+    }
+
+    let mut pos = 0usize;
+    let mut last_target: Option<LastCellTarget> = None;
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            let child_off = base_file_offset + (pos as u64) + 24;
+            let child_buf = &buf[pos + 24..pos + size];
+            match gtype {
+                2 | 3 | 4 | 5 => {
+                    apply_cells_plugin(child_buf, child_off, plugin_idx, remapper, esm, report)?;
+                }
+                6 => {
+                    let span = PluginSpan {
+                        plugin_idx,
+                        offset: child_off,
+                        len: (size - 24) as u64,
+                    };
+                    if let Some(tgt) = last_target {
+                        match tgt {
+                            LastCellTarget::Interior(ci) => {
+                                if let Some(c) = esm.interior_cells.get_mut(ci) {
+                                    c.overlay_child_grups.push(span);
+                                }
+                                let added = index_plugin_cell_children_buf(
+                                    child_buf,
+                                    DoorOwner::Interior { cell_idx: ci },
+                                    None,
+                                    None,
+                                    false,
+                                    remapper,
+                                    esm,
+                                    None,
+                                    report,
+                                );
+                                if let Some(c) = esm.interior_cells.get_mut(ci) {
+                                    if c.ref_count == CELL_REF_COUNT_UNKNOWN {
+                                        c.ref_count = added;
+                                    } else {
+                                        c.ref_count = c.ref_count.saturating_add(added);
+                                    }
+                                }
+                            }
+                            LastCellTarget::World(wi, ci) => {
+                                let (wid, wedid) = match esm.worlds.get(wi) {
+                                    Some(w) => (w.form_id, w.edid.clone()),
+                                    None => (0, String::new()),
+                                };
+                                if let Some(c) =
+                                    esm.worlds.get_mut(wi).and_then(|w| w.cells.get_mut(ci))
+                                {
+                                    c.overlay_child_grups.push(span);
+                                }
+                                let added = index_plugin_cell_children_buf(
+                                    child_buf,
+                                    DoorOwner::World { world_idx: wi },
+                                    Some(wid),
+                                    Some(&wedid),
+                                    false,
+                                    remapper,
+                                    esm,
+                                    None,
+                                    report,
+                                );
+                                if let Some(c) =
+                                    esm.worlds.get_mut(wi).and_then(|w| w.cells.get_mut(ci))
+                                {
+                                    if c.ref_count == CELL_REF_COUNT_UNKNOWN {
+                                        c.ref_count = added;
+                                    } else {
+                                        c.ref_count = c.ref_count.saturating_add(added);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    last_target = None;
+                }
+                _ => {}
+            }
+            pos += size;
+            continue;
+        }
+
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"CELL" {
             let form_id = remapper.remap(raw_id);
             if (flags & REC_FLAG_DELETED) != 0 {
+                let before = esm.interior_cells.len();
+                esm.interior_cells.retain(|c| c.form_id != form_id);
+                if esm.interior_cells.len() < before {
+                    report.records_deleted += 1;
+                }
                 for w in &mut esm.worlds {
                     let wb = w.cells.len();
                     w.cells.retain(|c| c.form_id != form_id);
@@ -10097,119 +11596,412 @@ fn apply_worlds_plugin(
                         report.records_deleted += 1;
                     }
                 }
-                return Ok(());
+                last_target = None;
+                pos += 24 + size;
+                continue;
             }
-            let body = maybe_decompress(flags, raw)?;
-            let parsed = parse_cell_meta(form_id, None, &body);
-            let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
-            let ltmp_remapped = parsed.lighting_template_id.map(|id| remapper.remap(id));
-            let xcwt_remapped = parsed.water_id.map(|id| remapper.remap(id));
-            let xcim_remapped = parsed.image_space_id.map(|id| remapper.remap(id));
-            let xclr_remapped: Vec<u32> =
-                parsed.region_ids.iter().map(|&id| remapper.remap(id)).collect();
-            for w in &mut esm.worlds {
-                for c in &mut w.cells {
-                    if c.form_id == form_id {
-                        if !parsed.edid.is_empty() {
-                            c.edid = parsed.edid.clone();
+            let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+            let parsed = remap_cell_meta(parse_cell_meta(form_id, None, &body), remapper);
+            if let Some(ci) = esm.interior_cells.iter().position(|c| c.form_id == form_id) {
+                merge_cell_meta(&mut esm.interior_cells[ci], &parsed);
+                last_target = Some(LastCellTarget::Interior(ci));
+                report.cells_updated += 1;
+                report.records_applied += 1;
+            } else if let Some((wi, ci)) = esm.worlds.iter().enumerate().find_map(|(wi, w)| {
+                w.cells
+                    .iter()
+                    .position(|c| c.form_id == form_id)
+                    .map(|ci| (wi, ci))
+            }) {
+                merge_cell_meta(&mut esm.worlds[wi].cells[ci], &parsed);
+                last_target = Some(LastCellTarget::World(wi, ci));
+                report.cells_updated += 1;
+                report.records_applied += 1;
+            } else {
+                let new_ci = esm.interior_cells.len();
+                esm.interior_cells.push(parsed);
+                last_target = Some(LastCellTarget::Interior(new_ci));
+                report.cells_added += 1;
+                report.records_applied += 1;
+            }
+        }
+        pos += 24 + size;
+    }
+    Ok(())
+}
+
+fn parse_world_meta_body(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> WorldMeta {
+    let mut w = WorldMeta {
+        form_id,
+        ..WorldMeta::default()
+    };
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => w.edid = read_cstr(sub_data),
+            b"FULL" => w.full_name = read_cstr(sub_data),
+            b"ZNAM" if sub_data.len() >= 4 => {
+                w.music_type_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"WNAM" if sub_data.len() >= 4 => {
+                w.parent_world_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"PNAM" if sub_data.len() >= 2 => {
+                w.parent_use_flags = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+            }
+            b"CNAM" if sub_data.len() >= 4 => {
+                w.climate_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"INAM" if sub_data.len() >= 4 => {
+                w.image_space_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"NAM2" if sub_data.len() >= 4 => {
+                w.water_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"DATA" if !sub_data.is_empty() => {
+                w.flags = sub_data[0];
+            }
+            b"NAM0" if sub_data.len() >= 8 => {
+                w.object_bounds_min = Some([f32_le(&sub_data[0..4]), f32_le(&sub_data[4..8])]);
+            }
+            b"NAM9" if sub_data.len() >= 8 => {
+                w.object_bounds_max = Some([f32_le(&sub_data[0..4]), f32_le(&sub_data[4..8])]);
+            }
+            b"ONAM" if sub_data.len() >= 12 => {
+                w.parent_map_scale = f32_le(&sub_data[0..4]);
+                w.parent_map_offset = [f32_le(&sub_data[4..8]), f32_le(&sub_data[8..12])];
+            }
+            b"DNAM" if sub_data.len() >= 8 => {
+                let lh = f32_le(&sub_data[0..4]);
+                let wh = f32_le(&sub_data[4..8]);
+                if lh.is_finite() {
+                    w.default_land_height = Some(lh);
+                }
+                if wh.is_finite() && wh.abs() < 1e9 {
+                    w.default_water_height = Some(wh);
+                }
+            }
+            b"NAM3" if sub_data.len() >= 4 => {
+                w.lod_water_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"NAM4" if sub_data.len() >= 4 => {
+                let h = f32_le(&sub_data[0..4]);
+                if h.is_finite() && h.abs() < 1e9 {
+                    w.lod_water_height = Some(h);
+                }
+            }
+            _ => {}
+        }
+    }
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_world_children_plugin(
+    buf: &[u8],
+    base_file_offset: u64,
+    plugin_idx: u8,
+    world_idx: usize,
+    is_world_root: bool,
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    persistent_grid_counts: &mut HashMap<(i32, i32), u32>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let mut last_cell_was_persistent = false;
+    let mut last_cell_idx: Option<usize> = None;
+
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            let child_off = base_file_offset + (pos as u64) + 24;
+            let child_buf = &buf[pos + 24..pos + size];
+            match gtype {
+                2 | 3 | 4 | 5 => {
+                    apply_world_children_plugin(
+                        child_buf,
+                        child_off,
+                        plugin_idx,
+                        world_idx,
+                        false,
+                        remapper,
+                        esm,
+                        persistent_grid_counts,
+                        report,
+                    )?;
+                }
+                6 => {
+                    let span = PluginSpan {
+                        plugin_idx,
+                        offset: child_off,
+                        len: (size - 24) as u64,
+                    };
+                    let (wid, wedid) = match esm.worlds.get(world_idx) {
+                        Some(w) => (w.form_id, w.edid.clone()),
+                        None => (0, String::new()),
+                    };
+                    if last_cell_was_persistent {
+                        if let Some(w) = esm.worlds.get_mut(world_idx) {
+                            w.overlay_persistent_grups.push(span);
                         }
-                        if !parsed.full_name.is_empty() {
-                            c.full_name = parsed.full_name.clone();
+                        let _ = index_plugin_cell_children_buf(
+                            child_buf,
+                            DoorOwner::World { world_idx },
+                            Some(wid),
+                            Some(&wedid),
+                            true,
+                            remapper,
+                            esm,
+                            Some(persistent_grid_counts),
+                            report,
+                        );
+                    } else if let Some(ci) = last_cell_idx {
+                        if let Some(c) = esm
+                            .worlds
+                            .get_mut(world_idx)
+                            .and_then(|w| w.cells.get_mut(ci))
+                        {
+                            c.overlay_child_grups.push(span);
                         }
-                        if owner_remapped.is_some() {
-                            c.owner_id = owner_remapped;
+                        let added = index_plugin_cell_children_buf(
+                            child_buf,
+                            DoorOwner::World { world_idx },
+                            Some(wid),
+                            Some(&wedid),
+                            false,
+                            remapper,
+                            esm,
+                            None,
+                            report,
+                        );
+                        if let Some(c) = esm
+                            .worlds
+                            .get_mut(world_idx)
+                            .and_then(|w| w.cells.get_mut(ci))
+                        {
+                            if c.ref_count == CELL_REF_COUNT_UNKNOWN {
+                                c.ref_count = added;
+                            } else {
+                                c.ref_count = c.ref_count.saturating_add(added);
+                            }
                         }
-                        if parsed.lighting.is_some() {
-                            c.lighting = parsed.lighting;
+                    }
+                    last_cell_was_persistent = false;
+                    last_cell_idx = None;
+                }
+                _ => {}
+            }
+            pos += size;
+            continue;
+        }
+
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"CELL" {
+            let form_id = remapper.remap(raw_id);
+            if (flags & REC_FLAG_DELETED) != 0 {
+                if let Some(w) = esm.worlds.get_mut(world_idx) {
+                    let wb = w.cells.len();
+                    w.cells.retain(|c| c.form_id != form_id);
+                    if w.cells.len() < wb {
+                        w.grid_index.clear();
+                        for (idx, c) in w.cells.iter().enumerate() {
+                            if let Some(g) = c.grid {
+                                w.grid_index.insert(g, idx);
+                            }
                         }
-                        if ltmp_remapped.is_some() {
-                            c.lighting_template_id = ltmp_remapped;
-                        }
-                        if parsed.inherit_flags != 0 {
-                            c.inherit_flags = parsed.inherit_flags;
-                        }
-                        if xcwt_remapped.is_some() {
-                            c.water_id = xcwt_remapped;
-                        }
-                        if !xclr_remapped.is_empty() {
-                            c.region_ids = xclr_remapped.clone();
-                        }
-                        if xcim_remapped.is_some() {
-                            c.image_space_id = xcim_remapped;
-                        }
-                        if parsed.water_height.is_some() {
-                            c.water_height = parsed.water_height;
-                        }
+                        report.records_deleted += 1;
+                    }
+                }
+                last_cell_was_persistent = false;
+                last_cell_idx = None;
+                pos += 24 + size;
+                continue;
+            }
+            let wid = esm.worlds.get(world_idx).map(|w| w.form_id);
+            let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+            let parsed = remap_cell_meta(parse_cell_meta(form_id, wid, &body), remapper);
+            if is_world_root && parsed.grid.is_none() {
+                last_cell_was_persistent = true;
+                last_cell_idx = None;
+            } else {
+                last_cell_was_persistent = false;
+                if let Some(w) = esm.worlds.get_mut(world_idx) {
+                    let existing_ci = w
+                        .cells
+                        .iter()
+                        .position(|c| c.form_id == form_id)
+                        .or_else(|| parsed.grid.and_then(|g| w.grid_index.get(&g).copied()));
+                    if let Some(ci) = existing_ci {
+                        merge_cell_meta(&mut w.cells[ci], &parsed);
+                        last_cell_idx = Some(ci);
                         report.cells_updated += 1;
+                        report.records_applied += 1;
+                    } else {
+                        let new_ci = w.cells.len();
+                        let grid = parsed.grid;
+                        w.cells.push(parsed);
+                        if let Some(g) = grid {
+                            w.grid_index.insert(g, new_ci);
+                        }
+                        last_cell_idx = Some(new_ci);
+                        report.cells_added += 1;
                         report.records_applied += 1;
                     }
                 }
             }
-        } else if &sig == b"REFR" && (flags & REC_FLAG_DELETED) == 0 {
-            let form_id = remapper.remap(raw_id);
-            let body = maybe_decompress(flags, raw)?;
-            let mut is_marker = false;
-            let mut base_id = 0u32;
-            let mut edid = String::new();
-            let mut full_name = String::new();
-            let mut fnam: Option<u8> = None;
-            let mut tnam: Option<u16> = None;
-            let mut pos_rot: Option<([f32; 3], f32)> = None;
-            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-                match &sub_sig {
-                    b"EDID" => edid = read_cstr(sub_data),
-                    b"NAME" if sub_data.len() >= 4 => {
-                        base_id = remapper.remap(u32_le(&sub_data[0..4]));
-                    }
-                    b"XMRK" => is_marker = true,
-                    b"FULL" => full_name = read_cstr(sub_data),
-                    b"FNAM" if !sub_data.is_empty() => fnam = Some(sub_data[0]),
-                    b"TNAM" if sub_data.len() >= 2 => {
-                        tnam = Some(u16::from_le_bytes([sub_data[0], sub_data[1]]));
-                    }
-                    b"DATA" if sub_data.len() >= 12 => {
-                        let p = [
-                            f32_le(&sub_data[0..4]),
-                            f32_le(&sub_data[4..8]),
-                            f32_le(&sub_data[8..12]),
-                        ];
-                        let rz = if sub_data.len() >= 24 {
-                            f32_le(&sub_data[20..24])
-                        } else {
-                            0.0
-                        };
-                        if p.iter().all(|v| v.is_finite()) {
-                            pos_rot = Some((p, if rz.is_finite() { rz } else { 0.0 }));
+        }
+        pos += 24 + size;
+    }
+    Ok(())
+}
+
+fn apply_worlds_plugin(
+    buf: &[u8],
+    base_file_offset: u64,
+    plugin_idx: u8,
+    remapper: &FormIdRemapper,
+    esm: &mut EsmIndex,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let mut last_world_idx: Option<usize> = None;
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            let gtype = u32_le(&buf[pos + 12..pos + 16]);
+            if gtype == 1 {
+                let raw_wid = u32_le(&buf[pos + 8..pos + 12]);
+                let target_wi = last_world_idx.or_else(|| {
+                    let wid = remapper.remap(raw_wid);
+                    esm.worlds.iter().position(|w| w.form_id == wid)
+                });
+                if let Some(wi) = target_wi {
+                    let mut persistent_grid_counts: HashMap<(i32, i32), u32> = HashMap::new();
+                    apply_world_children_plugin(
+                        &buf[pos + 24..pos + size],
+                        base_file_offset + (pos as u64) + 24,
+                        plugin_idx,
+                        wi,
+                        true,
+                        remapper,
+                        esm,
+                        &mut persistent_grid_counts,
+                        report,
+                    )?;
+                    if let Some(w) = esm.worlds.get_mut(wi) {
+                        for (g, cnt) in persistent_grid_counts {
+                            if let Some(&ci) = w.grid_index.get(&g) {
+                                if w.cells[ci].ref_count == CELL_REF_COUNT_UNKNOWN {
+                                    w.cells[ci].ref_count = cnt;
+                                } else {
+                                    w.cells[ci].ref_count =
+                                        w.cells[ci].ref_count.saturating_add(cnt);
+                                }
+                            }
                         }
                     }
-                    _ => {}
                 }
             }
-            if is_marker || base_id == FORM_ID_MAP_MARKER_BASE {
-                if let Some(existing) = esm.map_markers.iter_mut().find(|m| m.form_id == form_id) {
-                    if !edid.is_empty() {
-                        existing.edid = edid;
-                    }
-                    if !full_name.is_empty() {
-                        existing.full_name = full_name;
-                    }
-                    if let Some(f) = fnam {
-                        existing.flags = f;
-                    }
-                    if let Some(t) = tnam {
-                        existing.marker_type = t;
-                    }
-                    if let Some((p, rz)) = pos_rot {
-                        existing.pos = p;
-                        existing.rot_z = rz;
-                        esm.persistent_positions.insert(form_id, p);
-                    }
-                    report.records_applied += 1;
+            pos += size;
+            continue;
+        }
+
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"WRLD" {
+            let form_id = remapper.remap(raw_id);
+            if (flags & REC_FLAG_DELETED) != 0 {
+                let before = esm.worlds.len();
+                esm.worlds.retain(|w| w.form_id != form_id);
+                if esm.worlds.len() < before {
+                    report.records_deleted += 1;
                 }
+                last_world_idx = None;
+                pos += 24 + size;
+                continue;
+            }
+            let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+            let parsed = parse_world_meta_body(form_id, &body, Some(remapper));
+            if let Some(wi) = esm.worlds.iter().position(|w| w.form_id == form_id) {
+                let w = &mut esm.worlds[wi];
+                if !parsed.edid.is_empty() {
+                    w.edid = parsed.edid;
+                }
+                if !parsed.full_name.is_empty() {
+                    w.full_name = parsed.full_name;
+                }
+                if parsed.music_type_id.is_some() {
+                    w.music_type_id = parsed.music_type_id;
+                }
+                if parsed.parent_world_id.is_some() {
+                    w.parent_world_id = parsed.parent_world_id;
+                }
+                if parsed.parent_use_flags != 0 {
+                    w.parent_use_flags = parsed.parent_use_flags;
+                }
+                if parsed.climate_id.is_some() {
+                    w.climate_id = parsed.climate_id;
+                }
+                if parsed.image_space_id.is_some() {
+                    w.image_space_id = parsed.image_space_id;
+                }
+                if parsed.water_id.is_some() {
+                    w.water_id = parsed.water_id;
+                }
+                if parsed.flags != 0 {
+                    w.flags = parsed.flags;
+                }
+                if parsed.object_bounds_min.is_some() {
+                    w.object_bounds_min = parsed.object_bounds_min;
+                }
+                if parsed.object_bounds_max.is_some() {
+                    w.object_bounds_max = parsed.object_bounds_max;
+                }
+                if parsed.default_land_height.is_some() {
+                    w.default_land_height = parsed.default_land_height;
+                }
+                if parsed.default_water_height.is_some() {
+                    w.default_water_height = parsed.default_water_height;
+                }
+                if parsed.lod_water_id.is_some() {
+                    w.lod_water_id = parsed.lod_water_id;
+                }
+                if parsed.lod_water_height.is_some() {
+                    w.lod_water_height = parsed.lod_water_height;
+                }
+                last_world_idx = Some(wi);
+                report.records_applied += 1;
+            } else {
+                let new_wi = esm.worlds.len();
+                esm.worlds.push(parsed);
+                last_world_idx = Some(new_wi);
+                report.worlds_added += 1;
+                report.records_applied += 1;
             }
         }
-        Ok(())
-    })
+        pos += 24 + size;
+    }
+    Ok(())
 }
 
 /// Forward-friendly buffered reader that uses `seek_relative` on small forward skips so the
@@ -11006,6 +12798,7 @@ fn index_wrld_group(
                     lod_water_id,
                     lod_water_height,
                     persistent_grup: None,
+                    overlay_persistent_grups: Vec::new(),
                     cells: Vec::new(),
                     grid_index: HashMap::new(),
                 });
@@ -11032,6 +12825,8 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
     let mut water_id = None;
     let mut region_ids = Vec::new();
     let mut image_space_id = None;
+    let mut encounter_zone_id = None;
+    let mut acoustic_space_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -11085,6 +12880,18 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
                     image_space_id = Some(id);
                 }
             }
+            b"XEZN" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    encounter_zone_id = Some(id);
+                }
+            }
+            b"XCAS" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    acoustic_space_id = Some(id);
+                }
+            }
             b"XCLW" if data.len() >= 4 => {
                 let h = f32_le(&data[0..4]);
                 if h.is_finite() && h.abs() < 1e9 && h > -1e9 {
@@ -11120,6 +12927,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         lighting,
         world_form_id,
         child_grup: None,
+        overlay_child_grups: Vec::new(),
         owner_id,
         owner_rank,
         music_type_id,
@@ -11128,6 +12936,8 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         water_id,
         region_ids,
         image_space_id,
+        encounter_zone_id,
+        acoustic_space_id,
         ref_count: 0,
     }
 }
@@ -12820,71 +14630,178 @@ fn parse_expls_buf(buf: &[u8], out: &mut HashMap<u32, ExplRecord>) -> Result<()>
     })
 }
 
+fn parse_bptd_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> BptdRecord {
+    let mut edid = String::new();
+    let mut model = None;
+    let mut parts: Vec<BodyPartEntry> = Vec::new();
+    let mut ragdoll_id = None;
+    let mut cur_name = String::new();
+    let mut cur_node = String::new();
+    let mut cur_vats = String::new();
+    let mut cur_ik = String::new();
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"BPTN" => {
+                cur_name = read_cstr(sub_data);
+                cur_node.clear();
+                cur_vats.clear();
+                cur_ik.clear();
+            }
+            b"BPNN" => cur_node = read_cstr(sub_data),
+            b"BPNT" => cur_vats = read_cstr(sub_data),
+            b"BPNI" => cur_ik = read_cstr(sub_data),
+            b"BPND" if sub_data.len() >= 9 => {
+                let dm = f32_le(&sub_data[0..4]);
+                let damage_mult = if dm.is_finite() && dm > 0.0 { dm } else { 1.0 };
+                let bp_flags = sub_data[4];
+                let part_type = sub_data[5];
+                let health_percent = sub_data[6];
+                let actor_value = sub_data[7];
+                let to_hit_chance = sub_data[8];
+                let mut entry = BodyPartEntry {
+                    name: std::mem::take(&mut cur_name),
+                    node_name: std::mem::take(&mut cur_node),
+                    vats_target: std::mem::take(&mut cur_vats),
+                    ik_data_start: std::mem::take(&mut cur_ik),
+                    damage_mult,
+                    flags: bp_flags,
+                    part_type,
+                    health_percent,
+                    actor_value,
+                    to_hit_chance,
+                    ..BodyPartEntry::default()
+                };
+                if sub_data.len() >= 10 {
+                    entry.explodable_chance = sub_data[9];
+                }
+                if sub_data.len() >= 12 {
+                    entry.explodable_debris_count = u16::from_le_bytes([sub_data[10], sub_data[11]]);
+                }
+                if sub_data.len() >= 16 {
+                    entry.explodable_debris_id = remap_opt_nz(u32_le(&sub_data[12..16]), remapper);
+                }
+                if sub_data.len() >= 20 {
+                    entry.explodable_explosion_id =
+                        remap_opt_nz(u32_le(&sub_data[16..20]), remapper);
+                }
+                if sub_data.len() >= 24 {
+                    let v = f32_le(&sub_data[20..24]);
+                    if v.is_finite() {
+                        entry.tracking_max_angle = v;
+                    }
+                }
+                if sub_data.len() >= 28 {
+                    let v = f32_le(&sub_data[24..28]);
+                    if v.is_finite() && v > 0.0 {
+                        entry.explodable_debris_scale = v;
+                    }
+                }
+                if sub_data.len() >= 32 {
+                    entry.severable_debris_count = i32_le(&sub_data[28..32]);
+                }
+                if sub_data.len() >= 36 {
+                    entry.severable_debris_id = remap_opt_nz(u32_le(&sub_data[32..36]), remapper);
+                }
+                if sub_data.len() >= 40 {
+                    entry.severable_explosion_id =
+                        remap_opt_nz(u32_le(&sub_data[36..40]), remapper);
+                }
+                if sub_data.len() >= 44 {
+                    let v = f32_le(&sub_data[40..44]);
+                    if v.is_finite() && v > 0.0 {
+                        entry.severable_debris_scale = v;
+                    }
+                }
+                if sub_data.len() >= 56 {
+                    let gt = [
+                        f32_le(&sub_data[44..48]),
+                        f32_le(&sub_data[48..52]),
+                        f32_le(&sub_data[52..56]),
+                    ];
+                    if gt.iter().all(|v| v.is_finite()) {
+                        entry.gore_translate = gt;
+                    }
+                }
+                if sub_data.len() >= 68 {
+                    let gr = [
+                        f32_le(&sub_data[56..60]),
+                        f32_le(&sub_data[60..64]),
+                        f32_le(&sub_data[64..68]),
+                    ];
+                    if gr.iter().all(|v| v.is_finite()) {
+                        entry.gore_rotate = gr;
+                    }
+                }
+                if sub_data.len() >= 72 {
+                    entry.severable_impact_dataset_id =
+                        remap_opt_nz(u32_le(&sub_data[68..72]), remapper);
+                }
+                if sub_data.len() >= 76 {
+                    entry.explodable_impact_dataset_id =
+                        remap_opt_nz(u32_le(&sub_data[72..76]), remapper);
+                }
+                if sub_data.len() >= 78 {
+                    entry.severable_decal_count = sub_data[76];
+                    entry.explodable_decal_count = sub_data[77];
+                }
+                if sub_data.len() >= 84 {
+                    let v = f32_le(&sub_data[80..84]);
+                    if v.is_finite() && v > 0.0 {
+                        entry.limb_replacement_scale = v;
+                    }
+                }
+                parts.push(entry);
+            }
+            b"NAM1" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    if let Some(last) = parts.last_mut() {
+                        last.replacement_model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+            }
+            b"NAM4" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    if let Some(last) = parts.last_mut() {
+                        last.gore_target_bone = s;
+                    }
+                }
+            }
+            b"RAGA" if sub_data.len() >= 4 => {
+                ragdoll_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    BptdRecord {
+        form_id,
+        edid,
+        model,
+        parts,
+        ragdoll_id,
+    }
+}
+
 fn parse_bptds_buf(buf: &[u8], out: &mut HashMap<u32, BptdRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"BPTD" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
-        let mut edid = String::new();
-        let mut model = None;
-        let mut parts = Vec::new();
-        let mut cur_name = String::new();
-        let mut cur_node = String::new();
-        let mut cur_vats = String::new();
-        let mut cur_ik = String::new();
-
-        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            match &sub_sig {
-                b"EDID" => edid = read_cstr(sub_data),
-                b"MODL" if model.is_none() => {
-                    let s = read_cstr(sub_data);
-                    if !s.is_empty() {
-                        model = Some(ensure_meshes_prefix(&s));
-                    }
-                }
-                b"BPTN" => {
-                    cur_name = read_cstr(sub_data);
-                    cur_node.clear();
-                    cur_vats.clear();
-                    cur_ik.clear();
-                }
-                b"BPNN" => cur_node = read_cstr(sub_data),
-                b"BPNT" => cur_vats = read_cstr(sub_data),
-                b"BPNI" => cur_ik = read_cstr(sub_data),
-                b"BPND" if sub_data.len() >= 9 => {
-                    let dm = f32_le(&sub_data[0..4]);
-                    let damage_mult = if dm.is_finite() && dm > 0.0 { dm } else { 1.0 };
-                    let bp_flags = sub_data[4];
-                    let part_type = sub_data[5];
-                    let health_percent = sub_data[6];
-                    let actor_value = sub_data[7];
-                    let to_hit_chance = sub_data[8];
-                    parts.push(BodyPartEntry {
-                        name: std::mem::take(&mut cur_name),
-                        node_name: std::mem::take(&mut cur_node),
-                        vats_target: std::mem::take(&mut cur_vats),
-                        ik_data_start: std::mem::take(&mut cur_ik),
-                        damage_mult,
-                        flags: bp_flags,
-                        part_type,
-                        health_percent,
-                        actor_value,
-                        to_hit_chance,
-                    });
-                }
-                _ => {}
-            }
-        }
-        out.insert(
-            form_id,
-            BptdRecord {
-                form_id,
-                edid,
-                model,
-                parts,
-            },
-        );
+        out.insert(form_id, parse_bptd_single(form_id, &body, None));
         Ok(())
     })
 }
@@ -13783,13 +15700,16 @@ fn parse_leveled_creatures_buf(
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut entries = Vec::new();
+        let mut entry_levels = Vec::new();
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"LVLO" if sub_data.len() >= 8 => {
+                    let lvl = u16_le(&sub_data[0..2]);
                     let id = u32_le(&sub_data[4..8]);
                     if id != 0 {
                         entries.push(id);
+                        entry_levels.push(lvl);
                     }
                 }
                 _ => {}
@@ -13801,6 +15721,7 @@ fn parse_leveled_creatures_buf(
                 form_id,
                 edid,
                 entries,
+                entry_levels,
             },
         );
         Ok(())
@@ -15208,15 +17129,25 @@ fn parse_leveled_items_buf(buf: &[u8], out: &mut HashMap<u32, LeveledItemRecord>
         }
         let body = maybe_decompress(flags, raw)?;
         let mut entries = Vec::new();
+        let mut entry_levels = Vec::new();
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             if &sub_sig == b"LVLO" && sub_data.len() >= 8 {
+                let lvl = u16_le(&sub_data[0..2]);
                 let item_id = u32_le(&sub_data[4..8]);
                 if item_id != 0 {
                     entries.push(item_id);
+                    entry_levels.push(lvl);
                 }
             }
         }
-        out.insert(form_id, LeveledItemRecord { form_id, entries });
+        out.insert(
+            form_id,
+            LeveledItemRecord {
+                form_id,
+                entries,
+                entry_levels,
+            },
+        );
         Ok(())
     })
 }
@@ -15921,6 +17852,7 @@ fn parse_cell_children_buf(
     buf: &[u8],
     out: &mut CellContents,
     xy_bounds: Option<(f32, f32, f32, f32)>,
+    remapper: Option<&FormIdRemapper>,
 ) -> Result<()> {
     let mut pos = 0usize;
     while pos + 24 <= buf.len() {
@@ -15930,88 +17862,249 @@ fn parse_cell_children_buf(
             if size < 24 || pos + size > buf.len() {
                 break;
             }
-            parse_cell_children_buf(&buf[pos + 24..pos + size], out, xy_bounds)?;
+            parse_cell_children_buf(&buf[pos + 24..pos + size], out, xy_bounds, remapper)?;
             pos += size;
             continue;
         }
         let flags = u32_le(&buf[pos + 8..pos + 12]);
-        let form_id = u32_le(&buf[pos + 12..pos + 16]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
         if pos + 24 + size > buf.len() {
             break;
         }
-        if (flags & REC_FLAG_DELETED) == 0 {
-            let init_disabled = (flags & REC_FLAG_INITIALLY_DISABLED) != 0;
-            match &sig {
-                b"REFR" => {
-                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(refr) = parse_refr(form_id, init_disabled, &body) {
-                        // Skip initially-disabled static clutter that has no primitive trigger
-                        // and no XESP enable parent. Preserve XPRM trigger volumes and XESP-linked
-                        // references (which callers filter via `is_ref_enabled`).
-                        if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none() {
-                            pos += 24 + size;
-                            continue;
+        let form_id = remap_opt_id(raw_id, remapper);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            if remapper.is_some() {
+                match &sig {
+                    b"REFR" => out.refrs.retain(|r| r.form_id != form_id),
+                    b"ACHR" | b"ACRE" => out.actors.retain(|a| a.form_id != form_id),
+                    b"PGRE" => out.placed_grenades.retain(|g| g.form_id != form_id),
+                    b"NAVM" => out.navmeshes.retain(|n| n.form_id != form_id),
+                    b"LAND" => {
+                        if out.land.as_ref().is_some_and(|l| l.form_id == form_id) {
+                            out.land = None;
                         }
-                        let in_bounds = match xy_bounds {
-                            Some((min_x, max_x, min_y, max_y)) => {
-                                refr.pos[0] >= min_x
-                                    && refr.pos[0] <= max_x
-                                    && refr.pos[1] >= min_y
-                                    && refr.pos[1] <= max_y
+                    }
+                    _ => {}
+                }
+            }
+            pos += 24 + size;
+            continue;
+        }
+
+        let init_disabled = (flags & REC_FLAG_INITIALLY_DISABLED) != 0;
+        let is_overlay = remapper.is_some();
+        match &sig {
+            b"REFR" => {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                if let Some(refr) = parse_refr(form_id, init_disabled, &body, remapper) {
+                    if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none() {
+                        if is_overlay {
+                            out.refrs.retain(|r| r.form_id != form_id);
+                        }
+                        pos += 24 + size;
+                        continue;
+                    }
+                    let in_bounds = match xy_bounds {
+                        Some((min_x, max_x, min_y, max_y)) => {
+                            refr.pos[0] >= min_x
+                                && refr.pos[0] <= max_x
+                                && refr.pos[1] >= min_y
+                                && refr.pos[1] <= max_y
+                        }
+                        None => true,
+                    };
+                    if in_bounds {
+                        if is_overlay {
+                            if let Some(ex) = out.refrs.iter_mut().find(|r| r.form_id == form_id) {
+                                *ex = refr;
+                            } else {
+                                out.refrs.push(refr);
                             }
-                            None => true,
-                        };
-                        if in_bounds {
+                        } else {
                             out.refrs.push(refr);
                         }
+                    } else if is_overlay {
+                        out.refrs.retain(|r| r.form_id != form_id);
                     }
                 }
-                b"ACHR" | b"ACRE" => {
-                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(mut actor) = parse_actor_ref(form_id, &sig == b"ACRE", init_disabled, &body) {
-                        if (flags & REC_FLAG_STARTS_DEAD) != 0 {
-                            actor.starts_dead = true;
+            }
+            b"ACHR" | b"ACRE" => {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                if let Some(mut actor) =
+                    parse_actor_ref(form_id, &sig == b"ACRE", init_disabled, &body, remapper)
+                {
+                    if (flags & REC_FLAG_STARTS_DEAD) != 0 {
+                        actor.starts_dead = true;
+                    }
+                    if init_disabled && (xy_bounds.is_some() || actor.edid.is_empty()) {
+                        if is_overlay {
+                            out.actors.retain(|a| a.form_id != form_id);
                         }
-                        // Preserve named interior actors enabled post-clinic (TrudyRef & GSJoeCobbRef
-                        // in GSProspectorSaloonInterior) while keeping anonymous initially-disabled
-                        // post-takeover spawns hidden.
-                        if init_disabled && (xy_bounds.is_some() || actor.edid.is_empty()) {
-                            pos += 24 + size;
-                            continue;
+                        pos += 24 + size;
+                        continue;
+                    }
+                    let in_bounds = match xy_bounds {
+                        Some((min_x, max_x, min_y, max_y)) => {
+                            actor.pos[0] >= min_x
+                                && actor.pos[0] <= max_x
+                                && actor.pos[1] >= min_y
+                                && actor.pos[1] <= max_y
                         }
-                        let in_bounds = match xy_bounds {
-                            Some((min_x, max_x, min_y, max_y)) => {
-                                actor.pos[0] >= min_x
-                                    && actor.pos[0] <= max_x
-                                    && actor.pos[1] >= min_y
-                                    && actor.pos[1] <= max_y
+                        None => true,
+                    };
+                    if in_bounds {
+                        if is_overlay {
+                            if let Some(ex) = out.actors.iter_mut().find(|a| a.form_id == form_id) {
+                                *ex = actor;
+                            } else {
+                                out.actors.push(actor);
                             }
-                            None => true,
-                        };
-                        if in_bounds {
+                        } else {
                             out.actors.push(actor);
                         }
+                    } else if is_overlay {
+                        out.actors.retain(|a| a.form_id != form_id);
                     }
                 }
-                b"LAND" if !init_disabled && xy_bounds.is_none() => {
-                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    out.land = Some(parse_land(form_id, &body));
+            }
+            b"PGRE" => {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                if let Some(pgre) = parse_pgre_ref(form_id, init_disabled, &body, remapper) {
+                    if init_disabled && pgre.enable_parent_id.is_none() {
+                        if is_overlay {
+                            out.placed_grenades.retain(|g| g.form_id != form_id);
+                        }
+                        pos += 24 + size;
+                        continue;
+                    }
+                    let in_bounds = match xy_bounds {
+                        Some((min_x, max_x, min_y, max_y)) => {
+                            pgre.pos[0] >= min_x
+                                && pgre.pos[0] <= max_x
+                                && pgre.pos[1] >= min_y
+                                && pgre.pos[1] <= max_y
+                        }
+                        None => true,
+                    };
+                    if in_bounds {
+                        if is_overlay {
+                            if let Some(ex) = out
+                                .placed_grenades
+                                .iter_mut()
+                                .find(|g| g.form_id == form_id)
+                            {
+                                *ex = pgre;
+                            } else {
+                                out.placed_grenades.push(pgre);
+                            }
+                        } else {
+                            out.placed_grenades.push(pgre);
+                        }
+                    } else if is_overlay {
+                        out.placed_grenades.retain(|g| g.form_id != form_id);
+                    }
                 }
-                b"NAVM" if !init_disabled && xy_bounds.is_none() => {
-                    let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(navm) = parse_navm(form_id, &body) {
+            }
+            b"LAND" if !init_disabled && xy_bounds.is_none() => {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                out.land = Some(parse_land(form_id, &body));
+            }
+            b"NAVM" if !init_disabled && xy_bounds.is_none() => {
+                let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+                if let Some(navm) = parse_navm(form_id, &body, remapper) {
+                    if is_overlay {
+                        if let Some(ex) = out.navmeshes.iter_mut().find(|n| n.form_id == form_id) {
+                            *ex = navm;
+                        } else {
+                            out.navmeshes.push(navm);
+                        }
+                    } else {
                         out.navmeshes.push(navm);
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
         pos += 24 + size;
     }
     Ok(())
 }
 
-fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<PlacedRef> {
+fn parse_pgre_ref(
+    form_id: u32,
+    initially_disabled: bool,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> Option<PlacedGrenadeRef> {
+    let mut edid = String::new();
+    let mut base_id = None;
+    let mut pos_rot = None;
+    let mut scale = 1.0f32;
+    let mut owner_id = None;
+    let mut enable_parent_id = None;
+    let mut enable_parent_flags = 0u8;
+
+    for (sig, data) in SubrecordIter::new(body) {
+        match &sig {
+            b"EDID" => edid = read_cstr(data),
+            b"NAME" if data.len() >= 4 => {
+                base_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
+            }
+            b"DATA" if data.len() >= 24 => {
+                let p = [
+                    f32_le(&data[0..4]),
+                    f32_le(&data[4..8]),
+                    f32_le(&data[8..12]),
+                ];
+                let r = [
+                    f32_le(&data[12..16]),
+                    f32_le(&data[16..20]),
+                    f32_le(&data[20..24]),
+                ];
+                if p.iter().all(|v| v.is_finite()) && r.iter().all(|v| v.is_finite()) {
+                    pos_rot = Some((p, r));
+                }
+            }
+            b"XSCL" if data.len() >= 4 => {
+                let s = f32_le(&data[0..4]);
+                if s.is_finite() && s > 1e-4 {
+                    scale = s;
+                }
+            }
+            b"XOWN" if data.len() >= 4 => {
+                owner_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
+            }
+            b"XESP" if data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&data[0..4]), remapper) {
+                    enable_parent_id = Some(id);
+                    enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
+                }
+            }
+            _ => {}
+        }
+    }
+    let base_id = base_id?;
+    let (pos, rot) = pos_rot?;
+    Some(PlacedGrenadeRef {
+        form_id,
+        edid,
+        base_id,
+        pos,
+        rot,
+        scale,
+        owner_id,
+        enable_parent_id,
+        enable_parent_flags,
+        initially_disabled,
+    })
+}
+
+fn parse_refr(
+    form_id: u32,
+    initially_disabled: bool,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> Option<PlacedRef> {
     let mut edid = String::new();
     let mut base_id = None;
     let mut pos_rot = None;
@@ -16030,11 +18123,14 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
     let mut primitive = None;
     let mut radio_radius = None;
     let mut radio_range = None;
+    let mut encounter_zone_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
             b"EDID" => edid = read_cstr(data),
-            b"NAME" if data.len() >= 4 => base_id = Some(u32_le(&data[0..4])),
+            b"NAME" if data.len() >= 4 => {
+                base_id = Some(remap_opt_id(u32_le(&data[0..4]), remapper));
+            }
             b"DATA" if data.len() >= 24 => {
                 pos_rot = Some((
                     [
@@ -16059,8 +18155,7 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
             b"XLOC" if !data.is_empty() => {
                 let level = data[0];
                 let key_form_id = if data.len() >= 8 {
-                    let k = u32_le(&data[4..8]);
-                    if k != 0 { Some(k) } else { None }
+                    remap_opt_nz(u32_le(&data[4..8]), remapper)
                 } else {
                     None
                 };
@@ -16072,19 +18167,16 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
                 });
             }
             b"XOWN" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
-                    owner_id = Some(id);
-                }
+                owner_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
             }
             b"XRNK" if data.len() >= 4 => {
                 owner_rank = Some(i32_le(&data[0..4]));
             }
             b"XLKR" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
-                    linked_ref_id = Some(id);
-                }
+                linked_ref_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
+            }
+            b"XEZN" if data.len() >= 4 => {
+                encounter_zone_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
             }
             b"XPRD" if data.len() >= 4 => {
                 let s = f32_le(&data[0..4]);
@@ -16109,14 +18201,10 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
                 is_patrol_point = true;
             }
             b"INAM" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
-                    patrol_idle_id = Some(id);
-                }
+                patrol_idle_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
             }
             b"XESP" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
+                if let Some(id) = remap_opt_nz(u32_le(&data[0..4]), remapper) {
                     enable_parent_id = Some(id);
                     enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
                 }
@@ -16134,32 +18222,32 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
                 }
             }
             b"XTEL" if data.len() >= 28 => {
-                let dest_door_ref_id = u32_le(&data[0..4]);
-                let dest_pos = [
-                    f32_le(&data[4..8]),
-                    f32_le(&data[8..12]),
-                    f32_le(&data[12..16]),
-                ];
-                let dest_rot = [
-                    f32_le(&data[16..20]),
-                    f32_le(&data[20..24]),
-                    f32_le(&data[24..28]),
-                ];
-                let flags = if data.len() >= 32 {
-                    u32_le(&data[28..32])
-                } else {
-                    0
-                };
-                if dest_door_ref_id != 0
-                    && dest_pos.iter().all(|v| v.is_finite())
-                    && dest_rot.iter().all(|v| v.is_finite())
-                {
-                    xtel = Some(DoorTeleport {
-                        dest_door_ref_id,
-                        dest_pos,
-                        dest_rot,
-                        flags,
-                    });
+                if let Some(dest_door_ref_id) = remap_opt_nz(u32_le(&data[0..4]), remapper) {
+                    let dest_pos = [
+                        f32_le(&data[4..8]),
+                        f32_le(&data[8..12]),
+                        f32_le(&data[12..16]),
+                    ];
+                    let dest_rot = [
+                        f32_le(&data[16..20]),
+                        f32_le(&data[20..24]),
+                        f32_le(&data[24..28]),
+                    ];
+                    let flags = if data.len() >= 32 {
+                        u32_le(&data[28..32])
+                    } else {
+                        0
+                    };
+                    if dest_pos.iter().all(|v| v.is_finite())
+                        && dest_rot.iter().all(|v| v.is_finite())
+                    {
+                        xtel = Some(DoorTeleport {
+                            dest_door_ref_id,
+                            dest_pos,
+                            dest_rot,
+                            flags,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -16190,6 +18278,7 @@ fn parse_refr(form_id: u32, initially_disabled: bool, body: &[u8]) -> Option<Pla
         primitive,
         radio_radius,
         radio_range,
+        encounter_zone_id,
     })
 }
 
@@ -16198,6 +18287,7 @@ fn parse_actor_ref(
     is_creature: bool,
     initially_disabled: bool,
     body: &[u8],
+    remapper: Option<&FormIdRemapper>,
 ) -> Option<PlacedActor> {
     let mut edid = String::new();
     let mut base_id = None;
@@ -16212,7 +18302,9 @@ fn parse_actor_ref(
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
             b"EDID" => edid = read_cstr(data),
-            b"NAME" if data.len() >= 4 => base_id = Some(u32_le(&data[0..4])),
+            b"NAME" if data.len() >= 4 => {
+                base_id = Some(remap_opt_id(u32_le(&data[0..4]), remapper));
+            }
             b"DATA" if data.len() >= 24 => {
                 pos_rot = Some((
                     [
@@ -16234,10 +18326,7 @@ fn parse_actor_ref(
                 }
             }
             b"XLKR" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
-                    linked_ref_id = Some(id);
-                }
+                linked_ref_id = remap_opt_nz(u32_le(&data[0..4]), remapper);
             }
             b"XPRD" if data.len() >= 4 => {
                 let s = f32_le(&data[0..4]);
@@ -16246,8 +18335,7 @@ fn parse_actor_ref(
                 }
             }
             b"XESP" if data.len() >= 4 => {
-                let id = u32_le(&data[0..4]);
-                if id != 0 {
+                if let Some(id) = remap_opt_nz(u32_le(&data[0..4]), remapper) {
                     enable_parent_id = Some(id);
                     enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
                 }
@@ -16280,7 +18368,11 @@ fn parse_actor_ref(
 
 /// Parse a Bethesda `NAVM` record (supports both native Fallout 3/NV split `NVER`/`DATA`/`NVVX`/`NVTR`/`NVEX`
 /// subrecords and monolithic `NVNM` format).
-fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
+fn parse_navm(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> Option<NavMeshRecord> {
     let mut version = 11u32;
     let mut cell_id = 0u32;
     let mut vertices: Vec<[f32; 3]> = Vec::new();
@@ -16294,7 +18386,7 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
                 version = u32_le(&data[0..4]);
             }
             b"DATA" if data.len() >= 12 => {
-                cell_id = u32_le(&data[0..4]);
+                cell_id = remap_opt_id(u32_le(&data[0..4]), remapper);
             }
             b"NVVX" => {
                 vertices.reserve(data.len() / 12);
@@ -16330,7 +18422,7 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
                 external_conns.reserve(data.len() / 10);
                 for chunk in data.chunks_exact(10) {
                     let flags = u32_le(&chunk[0..4]);
-                    let target_navm_id = u32_le(&chunk[4..8]);
+                    let target_navm_id = remap_opt_id(u32_le(&chunk[4..8]), remapper);
                     let target_tri = u16::from_le_bytes([chunk[8], chunk[9]]);
                     external_conns.push(NavMeshExtConn {
                         flags,
@@ -16342,7 +18434,7 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
             b"NVDP" => {
                 door_portals.reserve(data.len() / 8);
                 for chunk in data.chunks_exact(8) {
-                    let door_ref_id = u32_le(&chunk[0..4]);
+                    let door_ref_id = remap_opt_id(u32_le(&chunk[0..4]), remapper);
                     let tri_idx = u16::from_le_bytes([chunk[4], chunk[5]]);
                     if door_ref_id != 0 {
                         door_portals.push(NavMeshDoorPortal { door_ref_id, tri_idx });
@@ -17347,7 +19439,11 @@ fn parse_chips_buf(
     })
 }
 
-fn parse_note_single(form_id: u32, body: &[u8]) -> NoteRecord {
+fn parse_note_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> NoteRecord {
     let mut edid = String::new();
     let mut full_name = String::new();
     let mut note_type = 1u8;
@@ -17361,16 +19457,24 @@ fn parse_note_single(form_id: u32, body: &[u8]) -> NoteRecord {
             _ => {}
         }
     }
-    let text = match (note_type, raw_tnam) {
-        (1, Some(sd)) => read_cstr(sd).replace("\r\n", "\n"),
-        _ => String::new(),
-    };
+    let mut text = String::new();
+    let mut tnam_form_id = None;
+    match (note_type, raw_tnam) {
+        (1, Some(sd)) | (2, Some(sd)) => {
+            text = read_cstr(sd).replace("\r\n", "\n");
+        }
+        (0 | 3, Some(sd)) if sd.len() >= 4 => {
+            tnam_form_id = remap_opt_nz(u32_le(&sd[0..4]), remapper);
+        }
+        _ => {}
+    }
     NoteRecord {
         form_id,
         edid,
         full_name,
         note_type,
         text,
+        tnam_form_id,
     }
 }
 
@@ -17385,7 +19489,7 @@ fn parse_notes_buf(
         }
         let form_id = remap_opt_id(raw_id, remapper);
         let body = maybe_decompress(flags, raw)?;
-        out.insert(form_id, parse_note_single(form_id, &body));
+        out.insert(form_id, parse_note_single(form_id, &body, remapper));
         Ok(())
     })
 }
@@ -17688,6 +19792,7 @@ where
         Ok(())
     })
 }
+
 
 fn apply_regns_plugin(
     buf: &[u8],
@@ -18109,6 +20214,1294 @@ fn apply_ltex_plugin(
             );
         }
         report.records_applied += 1;
+        Ok(())
+    })
+}
+
+/// Generic plugin-overlay adapter that reuses a base `parse_*_buf` parser on each non-deleted
+/// record, handles `REC_FLAG_DELETED` removals, remaps the record's own FormID, and runs
+/// `remap_fields` on all embedded FormIDs.
+fn apply_via_base_parser<T, P, R>(
+    buf: &[u8],
+    wanted_sig: [u8; 4],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, T>,
+    report: &mut PluginApplyReport,
+    mut parse_buf: P,
+    mut remap_fields: R,
+) -> Result<()>
+where
+    P: FnMut(&[u8], &mut HashMap<u32, T>) -> Result<()>,
+    R: FnMut(&mut T, &FormIdRemapper),
+{
+    let mut one_rec: Vec<u8> = Vec::new();
+    let mut tmp: HashMap<u32, T> = HashMap::with_capacity(1);
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if sig != wanted_sig {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        one_rec.clear();
+        one_rec.reserve(24 + body.len());
+        one_rec.extend_from_slice(&sig);
+        one_rec.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        one_rec.extend_from_slice(&0u32.to_le_bytes());
+        one_rec.extend_from_slice(&form_id.to_le_bytes());
+        one_rec.extend_from_slice(&0u64.to_le_bytes());
+        one_rec.extend_from_slice(&body);
+        tmp.clear();
+        parse_buf(&one_rec, &mut tmp)?;
+        if let Some(mut rec) = tmp.remove(&form_id) {
+            remap_fields(&mut rec, remapper);
+            out.insert(form_id, rec);
+            report.records_applied += 1;
+        }
+        Ok(())
+    })
+}
+
+fn apply_races_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, RaceRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"RACE", remapper, out, report, parse_races_buf, |_, _| {})
+}
+
+fn apply_hairs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, HairRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"HAIR", remapper, out, report, parse_hairs_buf, |_, _| {})
+}
+
+fn apply_head_parts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, HeadPartRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"HDPT",
+        remapper,
+        out,
+        report,
+        parse_head_parts_buf,
+        |_, _| {},
+    )
+}
+
+fn apply_eyes_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, EyesRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"EYES", remapper, out, report, parse_eyes_buf, |_, _| {})
+}
+
+/// Merge `FLST` FormLists using union-append semantics so multiple DLCs / GRA / mods injecting
+/// entries into the same vanilla list preserve each other's additions, while respecting `REC_FLAG_DELETED`.
+fn apply_form_lists_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, FormListRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"FLST" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut entries = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"LNAM" if sub_data.len() >= 4 => {
+                    if let Some(id) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        entries.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            for id in entries {
+                if !existing.entries.contains(&id) {
+                    existing.entries.push(id);
+                }
+            }
+        } else {
+            out.insert(
+                form_id,
+                FormListRecord {
+                    form_id,
+                    edid,
+                    entries,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_leveled_items_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, LeveledItemRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"LVLI",
+        remapper,
+        out,
+        report,
+        parse_leveled_items_buf,
+        |rec, rm| {
+            for id in &mut rec.entries {
+                *id = rm.remap(*id);
+            }
+        },
+    )
+}
+
+fn apply_leveled_creatures_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, LeveledCreatureRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"LVLC",
+        remapper,
+        out,
+        report,
+        parse_leveled_creatures_buf,
+        |rec, rm| {
+            for id in &mut rec.entries {
+                *id = rm.remap(*id);
+            }
+        },
+    )
+}
+
+fn apply_magic_effects_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, MagicEffectRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"MGEF",
+        remapper,
+        out,
+        report,
+        parse_magic_effects_buf,
+        |rec, rm| {
+            if rec.associated_item != 0 {
+                rec.associated_item = rm.remap(rec.associated_item);
+            }
+            rec.script_id = rec.script_id.map(|id| rm.remap(id));
+        },
+    )
+}
+
+fn apply_spells_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, SpellRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"SPEL",
+        remapper,
+        out,
+        report,
+        parse_spells_buf,
+        |rec, rm| {
+            for ef in &mut rec.effects {
+                ef.mgef_id = rm.remap(ef.mgef_id);
+            }
+        },
+    )
+}
+
+fn apply_imads_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ImadRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"IMAD", remapper, out, report, parse_imads_buf, |_, _| {})
+}
+
+fn apply_imgs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ImgsRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"IMGS", remapper, out, report, parse_imgs_buf, |_, _| {})
+}
+
+fn apply_idles_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, IdleRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"IDLE",
+        remapper,
+        out,
+        report,
+        parse_idles_buf,
+        |rec, rm| {
+            rec.parent_id = rec.parent_id.map(|id| rm.remap(id));
+            rec.prev_sibling_id = rec.prev_sibling_id.map(|id| rm.remap(id));
+        },
+    )
+}
+
+fn apply_muscs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, MuscRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"MUSC", remapper, out, report, parse_muscs_buf, |_, _| {})
+}
+
+fn apply_txsts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, TextureSet>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"TXST", remapper, out, report, parse_txst_buf, |_, _| {})
+}
+
+fn apply_amefs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AmmoEffectRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"AMEF", remapper, out, report, parse_amefs_buf, |_, _| {})
+}
+
+fn apply_csnos_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CsnoRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"CSNO",
+        remapper,
+        out,
+        report,
+        parse_csnos_buf,
+        |rec, rm| {
+            rec.chip_form_id = rec.chip_form_id.map(|id| rm.remap(id));
+            rec.winnings_quest_id = rec.winnings_quest_id.map(|id| rm.remap(id));
+        },
+    )
+}
+
+fn apply_ccrds_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CcrdRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"CCRD", remapper, out, report, parse_ccrds_buf, |_, _| {})
+}
+
+fn apply_cdcks_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CdckRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"CDCK",
+        remapper,
+        out,
+        report,
+        parse_cdcks_buf,
+        |rec, rm| {
+            for cid in &mut rec.card_ids {
+                *cid = rm.remap(*cid);
+            }
+        },
+    )
+}
+
+fn apply_cmnys_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CmnyRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"CMNY", remapper, out, report, parse_cmnys_buf, |_, _| {})
+}
+
+fn apply_gmsts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, GmstRecord>,
+    by_name: &mut HashMap<String, GmstValue>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"GMST", remapper, out, report, parse_gmsts_buf, |_, _| {})?;
+    by_name.clear();
+    for rec in out.values() {
+        if !rec.edid.is_empty() {
+            by_name.insert(rec.edid.to_ascii_lowercase(), rec.value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn apply_perks_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, PerkRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"PERK",
+        remapper,
+        out,
+        report,
+        parse_perks_buf,
+        |rec, rm| {
+            for c in &mut rec.conditions {
+                *c = rm.remap_condition(*c);
+            }
+            for e in &mut rec.entries {
+                match &mut e.kind {
+                    PerkEntryKind::Quest { quest_id, .. } if *quest_id != 0 => {
+                        *quest_id = rm.remap(*quest_id);
+                    }
+                    PerkEntryKind::Ability { spell_id } if *spell_id != 0 => {
+                        *spell_id = rm.remap(*spell_id);
+                    }
+                    _ => {}
+                }
+                for c in &mut e.conditions {
+                    *c = rm.remap_condition(*c);
+                }
+            }
+        },
+    )
+}
+
+fn apply_enchs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, EnchRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"ENCH",
+        remapper,
+        out,
+        report,
+        parse_enchs_buf,
+        |rec, rm| {
+            for ef in &mut rec.effects {
+                ef.mgef_id = rm.remap(ef.mgef_id);
+            }
+        },
+    )
+}
+
+fn apply_projs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ProjRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"PROJ",
+        remapper,
+        out,
+        report,
+        parse_projs_buf,
+        |rec, rm| {
+            rec.light_id = rec.light_id.map(|id| rm.remap(id));
+            rec.explosion_id = rec.explosion_id.map(|id| rm.remap(id));
+        },
+    )
+}
+
+fn apply_expls_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ExplRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"EXPL",
+        remapper,
+        out,
+        report,
+        parse_expls_buf,
+        |rec, rm| {
+            rec.light_id = rec.light_id.map(|id| rm.remap(id));
+            rec.sound_id = rec.sound_id.map(|id| rm.remap(id));
+        },
+    )
+}
+
+fn apply_bptds_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, BptdRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"BPTD", remapper, out, report, |id, body| {
+        parse_bptd_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_cstys_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, CstyRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"CSTY", remapper, out, report, parse_cstys_buf, |_, _| {})
+}
+
+fn apply_rccts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, RcctRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"RCCT", remapper, out, report, parse_rccts_buf, |_, _| {})
+}
+
+fn apply_rcpes_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, RcpeRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"RCPE",
+        remapper,
+        out,
+        report,
+        parse_rcpes_buf,
+        |rec, rm| {
+            if rec.category_id != 0 {
+                rec.category_id = rm.remap(rec.category_id);
+            }
+            if rec.subcategory_id != 0 {
+                rec.subcategory_id = rm.remap(rec.subcategory_id);
+            }
+            for c in &mut rec.conditions {
+                *c = rm.remap_condition(*c);
+            }
+            for (id, _) in &mut rec.inputs {
+                *id = rm.remap(*id);
+            }
+            for (id, _) in &mut rec.outputs {
+                *id = rm.remap(*id);
+            }
+        },
+    )
+}
+
+fn apply_imods_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ImodRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"IMOD", remapper, out, report, parse_imods_buf, |_, _| {})
+}
+
+fn apply_wthrs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, WthrRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(buf, *b"WTHR", remapper, out, report, parse_wthrs_buf, |_, _| {})
+}
+
+fn apply_clmts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ClmtRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"CLMT",
+        remapper,
+        out,
+        report,
+        parse_clmts_buf,
+        |rec, rm| {
+            for (wid, _) in &mut rec.weather_chances {
+                *wid = rm.remap(*wid);
+            }
+        },
+    )
+}
+
+fn apply_leveled_npcs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, LeveledNpcRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_via_base_parser(
+        buf,
+        *b"LVLN",
+        remapper,
+        out,
+        report,
+        parse_leveled_npcs_buf,
+        |rec, rm| {
+            for entry in &mut rec.entries {
+                entry.npc_id = rm.remap(entry.npc_id);
+            }
+        },
+    )
+}
+
+// ---- Milestone M11: Remaining 12 top-level ESM record parsers (completing 108/108 = 100%) ----
+
+fn parse_need_stage_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> NeedStageRecord {
+    let mut edid = String::new();
+    let mut trigger_threshold = 0u32;
+    let mut effect_spell_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 4 => {
+                trigger_threshold = u32_le(&sub_data[0..4]);
+                if sub_data.len() >= 8 {
+                    effect_spell_id = remap_opt_nz(u32_le(&sub_data[4..8]), remapper);
+                }
+            }
+            b"INAM" if sub_data.len() >= 4 && effect_spell_id.is_none() => {
+                effect_spell_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    NeedStageRecord {
+        form_id,
+        edid,
+        trigger_threshold,
+        effect_spell_id,
+    }
+}
+
+fn parse_need_stages_buf(
+    buf: &[u8],
+    wanted_sig: [u8; 4],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, NeedStageRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if sig != wanted_sig || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_need_stage_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_need_stages_plugin(
+    buf: &[u8],
+    wanted_sig: [u8; 4],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, NeedStageRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, wanted_sig, remapper, out, report, |id, body| {
+        parse_need_stage_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_eczn_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> EcznRecord {
+    let mut edid = String::new();
+    let mut owner_id = None;
+    let mut rank = 0i8;
+    let mut min_level = 0i8;
+    let mut flags = 0u8;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 7 => {
+                owner_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+                rank = sub_data[4] as i8;
+                min_level = sub_data[5] as i8;
+                flags = sub_data[6];
+            }
+            _ => {}
+        }
+    }
+    EcznRecord {
+        form_id,
+        edid,
+        owner_id,
+        rank,
+        min_level,
+        flags,
+    }
+}
+
+fn parse_eczns_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, EcznRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ECZN" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_eczn_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_eczns_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, EcznRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"ECZN", remapper, out, report, |id, body| {
+        parse_eczn_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_dobj_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut Option<DefaultObjectsRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"DOBJ" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut slots = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DATA" => {
+                    for chunk in sub_data.chunks_exact(4) {
+                        let raw_slot = u32_le(chunk);
+                        slots.push(if raw_slot == 0 {
+                            0
+                        } else {
+                            remap_opt_id(raw_slot, remapper)
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        *out = Some(DefaultObjectsRecord {
+            form_id,
+            edid,
+            slots,
+        });
+        Ok(())
+    })
+}
+
+fn parse_debr_single(form_id: u32, body: &[u8]) -> DebrRecord {
+    let mut edid = String::new();
+    let mut models = Vec::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 3 => {
+                let pct = sub_data[0];
+                let rest = &sub_data[1..];
+                let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                let raw_path = decode_esm_text(&rest[..nul]);
+                let flags = rest.get(nul + 1).copied().unwrap_or(0);
+                if !raw_path.is_empty() {
+                    models.push(DebrModelEntry {
+                        pct,
+                        model: ensure_meshes_prefix(&raw_path),
+                        has_collision: (flags & 0x01) != 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    DebrRecord {
+        form_id,
+        edid,
+        models,
+    }
+}
+
+fn parse_debrs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, DebrRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"DEBR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_debr_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn apply_debrs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, DebrRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"DEBR", remapper, out, report, parse_debr_single)
+}
+
+fn parse_mset_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> MsetRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut set_type = 1u32;
+    let mut tracks: [Option<String>; 6] = [None, None, None, None, None, None];
+    let mut track_db = [0.0f32; 6];
+    let mut flags = 0u8;
+    let mut min_time = 0.0f32;
+    let mut max_time = 0.0f32;
+    let mut fade_time = 0.0f32;
+    let mut intro_sound_id = None;
+    let mut outro_sound_id = None;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"NAM1" if sub_data.len() >= 4 => set_type = u32_le(&sub_data[0..4]),
+            b"NAM2" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[0] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM3" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[1] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM4" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[2] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM5" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[3] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM6" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[4] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM7" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    tracks[5] = Some(normalize_vfs_path(&s));
+                }
+            }
+            b"NAM8" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[0] = v;
+                }
+            }
+            b"NAM9" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[1] = v;
+                }
+            }
+            b"NAM0" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[2] = v;
+                }
+            }
+            b"ANAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[3] = v;
+                }
+            }
+            b"BNAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[4] = v;
+                }
+            }
+            b"CNAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    track_db[5] = v;
+                }
+            }
+            b"PNAM" if !sub_data.is_empty() => flags = sub_data[0],
+            b"DNAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    min_time = v;
+                }
+            }
+            b"ENAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    max_time = v;
+                }
+            }
+            b"FNAM" if sub_data.len() >= 4 => {
+                let v = f32_le(&sub_data[0..4]);
+                if v.is_finite() {
+                    fade_time = v;
+                }
+            }
+            b"HNAM" if sub_data.len() >= 4 => {
+                intro_sound_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"INAM" if sub_data.len() >= 4 => {
+                outro_sound_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    MsetRecord {
+        form_id,
+        edid,
+        full_name,
+        set_type,
+        tracks,
+        track_db,
+        flags,
+        min_time,
+        max_time,
+        fade_time,
+        intro_sound_id,
+        outro_sound_id,
+    }
+}
+
+fn parse_msets_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, MsetRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"MSET" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_mset_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_msets_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, MsetRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"MSET", remapper, out, report, |id, body| {
+        parse_mset_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_aloc_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> AlocRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut flags = 0u32;
+    let mut neutral_sets = Vec::new();
+    let mut ally_sets = Vec::new();
+    let mut friend_sets = Vec::new();
+    let mut enemy_sets = Vec::new();
+    let mut location_sets = Vec::new();
+    let mut battle_sets = Vec::new();
+    let mut conditional_factions = Vec::new();
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"NAM1" if sub_data.len() >= 4 => flags = u32_le(&sub_data[0..4]),
+            b"HNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    neutral_sets.push(id);
+                }
+            }
+            b"ZNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    ally_sets.push(id);
+                }
+            }
+            b"XNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    friend_sets.push(id);
+                }
+            }
+            b"YNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    enemy_sets.push(id);
+                }
+            }
+            b"LNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    location_sets.push(id);
+                }
+            }
+            b"GNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    battle_sets.push(id);
+                }
+            }
+            b"RNAM" if sub_data.len() >= 4 => {
+                if let Some(id) = remap_opt_nz(u32_le(&sub_data[0..4]), remapper) {
+                    conditional_factions.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    AlocRecord {
+        form_id,
+        edid,
+        full_name,
+        flags,
+        neutral_sets,
+        ally_sets,
+        friend_sets,
+        enemy_sets,
+        location_sets,
+        battle_sets,
+        conditional_factions,
+    }
+}
+
+fn parse_alocs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, AlocRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ALOC" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_aloc_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_alocs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AlocRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"ALOC", remapper, out, report, |id, body| {
+        parse_aloc_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_aspc_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> AspcRecord {
+    let mut edid = String::new();
+    let mut snams: [Option<u32>; 5] = [None; 5];
+    let mut snam_idx = 0usize;
+    let mut walla_trigger_count = 0u32;
+    let mut region_id = None;
+    let mut env_type = 0u32;
+    let mut is_interior = false;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"SNAM" if sub_data.len() >= 4 => {
+                if snam_idx < 5 {
+                    snams[snam_idx] = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+                    snam_idx += 1;
+                }
+            }
+            b"WNAM" if sub_data.len() >= 4 => walla_trigger_count = u32_le(&sub_data[0..4]),
+            b"RDAT" if sub_data.len() >= 4 => {
+                region_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"ANAM" if sub_data.len() >= 4 => env_type = u32_le(&sub_data[0..4]),
+            b"INAM" if sub_data.len() >= 4 => is_interior = u32_le(&sub_data[0..4]) != 0,
+            _ => {}
+        }
+    }
+    AspcRecord {
+        form_id,
+        edid,
+        dawn_sound_id: snams[0],
+        afternoon_sound_id: snams[1],
+        dusk_sound_id: snams[2],
+        night_sound_id: snams[3],
+        walla_sound_id: snams[4],
+        walla_trigger_count,
+        region_id,
+        env_type,
+        is_interior,
+    }
+}
+
+fn parse_aspcs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, AspcRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ASPC" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_aspc_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_aspcs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AspcRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"ASPC", remapper, out, report, |id, body| {
+        parse_aspc_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_anio_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> AnioRecord {
+    let mut edid = String::new();
+    let mut model = None;
+    let mut idle_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 4 => {
+                idle_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    AnioRecord {
+        form_id,
+        edid,
+        model,
+        idle_id,
+    }
+}
+
+fn parse_anios_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, AnioRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ANIO" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_anio_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_anios_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AnioRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"ANIO", remapper, out, report, |id, body| {
+        parse_anio_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_ingr_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> IngrRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut model = None;
+    let mut weight = 0.0f32;
+    let mut value = 0u32;
+    let mut flags = 0u8;
+    let mut cur_efid = 0u32;
+    let mut effects = Vec::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 4 => {
+                let w = f32_le(&sub_data[0..4]);
+                if w.is_finite() && w >= 0.0 {
+                    weight = w;
+                }
+            }
+            b"ENIT" if sub_data.len() >= 5 => {
+                value = u32_le(&sub_data[0..4]);
+                flags = sub_data[4];
+            }
+            b"EFID" if sub_data.len() >= 4 => {
+                cur_efid = remap_opt_id(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"EFIT" if sub_data.len() >= 12 => {
+                let mag = u32_le(&sub_data[0..4]);
+                let area = u32_le(&sub_data[4..8]);
+                let dur = u32_le(&sub_data[8..12]);
+                let actor_value = if sub_data.len() >= 20 {
+                    i32_le(&sub_data[16..20])
+                } else {
+                    -1
+                };
+                if cur_efid != 0 {
+                    effects.push(SpellEffectEntry {
+                        mgef_id: cur_efid,
+                        magnitude: mag as f32,
+                        area,
+                        duration: dur,
+                        actor_value,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    IngrRecord {
+        form_id,
+        edid,
+        full_name,
+        model,
+        weight,
+        value,
+        flags,
+        effects,
+    }
+}
+
+fn parse_ingrs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, IngrRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"INGR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_ingr_single(form_id, &body, remapper));
         Ok(())
     })
 }
@@ -21123,7 +24516,7 @@ mod tests {
         achr_body.extend_from_slice(&sub(b"NAME", &0x0000_0007u32.to_le_bytes()));
         achr_body.extend_from_slice(&sub(b"DATA", &[0u8; 24]));
         achr_body.extend_from_slice(&sub(b"XESP", &[0x01, 0x00, 0x00, 0x00, 0x03, 0, 0, 0]));
-        let actor = parse_actor_ref(0x0050_0002, false, true, &achr_body).unwrap();
+        let actor = parse_actor_ref(0x0050_0002, false, true, &achr_body, None).unwrap();
         assert!(actor.initially_disabled);
         assert_eq!(actor.enable_parent_id, Some(1));
         assert!(actor.xesp_opposite());

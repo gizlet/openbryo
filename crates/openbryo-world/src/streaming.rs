@@ -16,6 +16,7 @@ use openbryo_formats::{FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
 use crate::effects::SceneParticleEmitter;
+use crate::gameplay::PlacedExplosive;
 use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
@@ -211,6 +212,8 @@ impl StreamingMemoryBudget {
 pub struct CellChunk {
     pub grid: (i32, i32),
     pub cell_form_id: Option<u32>,
+    pub encounter_zone_id: Option<u32>,
+    pub acoustic_space_id: Option<u32>,
     pub label: String,
     pub water_height: Option<f32>,
     pub water_id: Option<u32>,
@@ -235,6 +238,7 @@ pub struct CellChunk {
     pub sound_emitters: Vec<SceneSoundEmitter>,
     pub grass_patches: Vec<GrassPatch>,
     pub particle_emitters: Vec<SceneParticleEmitter>,
+    pub placed_explosives: Vec<PlacedExplosive>,
     pub building_footprints: Vec<[f32; 4]>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
@@ -258,6 +262,8 @@ impl CellChunk {
         Self {
             grid,
             cell_form_id: scene.cell_form_id,
+            encounter_zone_id: scene.encounter_zone_id,
+            acoustic_space_id: scene.acoustic_space_id,
             label,
             water_height: scene.water.map(|w| w.height),
             water_id: scene.water.and_then(|w| w.water_id),
@@ -281,6 +287,7 @@ impl CellChunk {
             sound_emitters: scene.sound_emitters,
             grass_patches: scene.grass_patches,
             particle_emitters: scene.particle_emitters,
+            placed_explosives: scene.placed_explosives,
             building_footprints: scene.building_footprints,
             refrs_total: scene.stats.refrs_total,
             refrs_rendered: scene.stats.refrs_rendered,
@@ -985,12 +992,14 @@ impl WorldStreamer {
         let mut all_refrs: Vec<PlacedRef> = Vec::new();
         let mut all_actors: Vec<PlacedActor> = Vec::new();
         let mut navmeshes: Vec<NavMeshRecord> = Vec::new();
+        let mut placed_explosives: Vec<PlacedExplosive> = Vec::new();
         let mut seen_refrs: HashSet<u32> = HashSet::new();
         let mut seen_actors: HashSet<u32> = HashSet::new();
+        let mut seen_pgres: HashSet<u32> = HashSet::new();
         let mut terrain_heights = None;
 
-        if let Some(span) = cell.child_grup {
-            if let Ok(contents) = esm.load_cell_contents(span) {
+        if cell.child_grup.is_some() || !cell.overlay_child_grups.is_empty() {
+            if let Ok(contents) = esm.load_cell_meta_contents(cell) {
                 if let Some(land) = contents.land.as_ref() {
                     if let Some(h) = &land.heights {
                         terrain_heights = Some(h.clone());
@@ -1007,6 +1016,11 @@ impl WorldStreamer {
                 for actor in contents.actors {
                     if seen_actors.insert(actor.form_id) {
                         all_actors.push(actor);
+                    }
+                }
+                for pgre in contents.placed_grenades {
+                    if !pgre.initially_disabled && seen_pgres.insert(pgre.form_id) {
+                        placed_explosives.push(PlacedExplosive::from_pgre(esm, &pgre));
                     }
                 }
                 navmeshes.extend(contents.navmeshes);
@@ -1163,6 +1177,8 @@ impl WorldStreamer {
         Ok(Some(CellChunk {
             grid: (gx, gy),
             cell_form_id: Some(cell.form_id),
+            encounter_zone_id: cell.encounter_zone_id,
+            acoustic_space_id: cell.acoustic_space_id,
             label,
             water_height: esm.resolve_cell_water_height(cell, Some(world)),
             water_id: esm.resolve_cell_water_id(cell, Some(world)),
@@ -1186,6 +1202,7 @@ impl WorldStreamer {
             sound_emitters,
             grass_patches,
             particle_emitters,
+            placed_explosives,
             building_footprints,
             refrs_total,
             refrs_rendered,
@@ -1232,6 +1249,8 @@ impl WorldStreamer {
         let mut sound_emitters = Vec::new();
         let mut grass_merged: HashMap<u32, GrassPatch> = HashMap::new();
         let mut particle_emitters = Vec::new();
+        let mut placed_explosives = Vec::new();
+        let mut seen_explosives: HashSet<u32> = HashSet::new();
         let mut building_footprints = Vec::new();
         let mut water_height = None;
         let mut water_id = None;
@@ -1354,6 +1373,11 @@ impl WorldStreamer {
                     .or_insert_with(|| gp.clone());
             }
             particle_emitters.extend(ch.particle_emitters.iter().cloned());
+            for pe in &ch.placed_explosives {
+                if pe.ref_form_id.map(|id| seen_explosives.insert(id)).unwrap_or(true) {
+                    placed_explosives.push(pe.clone());
+                }
+            }
             building_footprints.extend(ch.building_footprints.iter().copied());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
@@ -1372,6 +1396,8 @@ impl WorldStreamer {
             .and_then(|c| c.cell_form_id)
             .or_else(|| self.chunks.values().find_map(|c| c.cell_form_id))
             .or(self.world_form_id);
+        let encounter_zone_id = center_chunk.and_then(|c| c.encounter_zone_id);
+        let acoustic_space_id = center_chunk.and_then(|c| c.acoustic_space_id);
 
         let dummy_cache = NifCache::new();
         finalize_stats(
@@ -1428,6 +1454,8 @@ impl WorldStreamer {
             display_name: format!("{label} ({cx},{cy})"),
             cell_form_id,
             cell_owner_id: None,
+            encounter_zone_id,
+            acoustic_space_id,
             is_interior: false,
             sun_dir: Vec3::new(0.42, -0.52, 0.74).normalize_or_z(),
             sun_color: [1.05, 0.96, 0.82],
@@ -1454,6 +1482,7 @@ impl WorldStreamer {
             sound_emitters,
             grass_patches,
             particle_emitters,
+            placed_explosives,
             building_footprints: compact_building_footprints(building_footprints),
             water,
             extra_water_planes,
@@ -1483,6 +1512,8 @@ mod tests {
         CellChunk {
             grid: (gx, gy),
             cell_form_id: Some(((gx + 100) as u32) << 8 | ((gy + 100) as u32)),
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             label: format!("Tile_{gx}_{gy}"),
             water_height: None,
             water_id: None,
@@ -1517,6 +1548,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             refrs_total: 10,
             refrs_rendered: 10,

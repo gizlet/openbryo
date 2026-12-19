@@ -690,6 +690,90 @@ impl ParticlePool {
         }
     }
 
+    /// Milestone M11: Emit a visceral arterial blood-mist burst + flying `DEBR` gore gib chunks
+    /// on `BPTD` limb sever / head explosion / Bloody Mess!
+    pub fn spawn_gore_burst(
+        &mut self,
+        pos: Vec3,
+        normal: Vec3,
+        debris_count: u16,
+        is_explosion: bool,
+        max_particles: usize,
+    ) {
+        let n = if normal.length_sq() > 1e-6 {
+            normal.normalize_or_z()
+        } else {
+            Vec3::Z
+        };
+        let mist_n = if is_explosion { 18 } else { 12 };
+        for _ in 0..mist_n {
+            let jitter = Vec3::new(
+                self.next_signed() * 0.95,
+                self.next_signed() * 0.95,
+                self.next_signed() * 0.65 + 0.45,
+            );
+            let dir = n.scale(0.65).add(jitter).normalize_or_z();
+            let spd = if is_explosion {
+                95.0 + self.next_unit() * 145.0
+            } else {
+                65.0 + self.next_unit() * 110.0
+            };
+            let base_size = 2.6 + self.next_unit() * if is_explosion { 3.8 } else { 2.8 };
+            let max_age = 0.45 + self.next_unit() * 0.40;
+            let p = SimParticle {
+                pos: pos.add(n.scale(2.5)),
+                vel: dir.scale(spd),
+                gravity: Vec3::new(0.0, 0.0, -340.0),
+                base_size,
+                grow_time: 0.04,
+                fade_time: 0.28,
+                age: 0.0,
+                max_age,
+                color_start: [0.74, 0.04, 0.03, 0.88],
+                color_mid: [0.48, 0.02, 0.02, 0.72],
+                color_end: [0.22, 0.01, 0.01, 0.0],
+                color_mid_t: 0.45,
+                texture_path: None,
+                additive: false,
+            };
+            self.push_capped(p, max_particles);
+        }
+        // Dense ballistic `DEBR` gib debris chunks arcing outward with stronger gravity.
+        let gib_n = (debris_count as usize).clamp(4, 14);
+        for _ in 0..gib_n {
+            let jitter = Vec3::new(
+                self.next_signed() * 1.15,
+                self.next_signed() * 1.15,
+                0.45 + self.next_unit() * 0.95,
+            );
+            let dir = n.scale(0.45).add(jitter).normalize_or_z();
+            let spd = 115.0 + self.next_unit() * 155.0;
+            let base_size = 1.9 + self.next_unit() * 2.2;
+            let max_age = 0.65 + self.next_unit() * 0.45;
+            let p = SimParticle {
+                pos: pos.add(Vec3::new(
+                    self.next_signed() * 4.0,
+                    self.next_signed() * 4.0,
+                    self.next_signed() * 4.0,
+                )),
+                vel: dir.scale(spd),
+                gravity: Vec3::new(0.0, 0.0, -520.0),
+                base_size,
+                grow_time: 0.02,
+                fade_time: 0.25,
+                age: 0.0,
+                max_age,
+                color_start: [0.42, 0.03, 0.03, 0.98],
+                color_mid: [0.30, 0.02, 0.02, 0.92],
+                color_end: [0.16, 0.01, 0.01, 0.0],
+                color_mid_t: 0.55,
+                texture_path: None,
+                additive: false,
+            };
+            self.push_capped(p, max_particles);
+        }
+    }
+
     /// Emit a fiery explosion fireball + rising dark smoke plume.
     pub fn spawn_explosion_burst(&mut self, pos: Vec3, radius: f32, max_particles: usize) {
         let scale = (radius / 180.0).clamp(0.5, 2.5);

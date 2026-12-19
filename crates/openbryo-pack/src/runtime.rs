@@ -1237,6 +1237,7 @@ mod tests {
             raw_input_bytes: 0,
             packed_output_bytes: 0,
             worlds: Vec::new(),
+            loaded_plugins: vec!["Test.esm".into()],
             cells: Vec::new(),
         };
         manifest.write_to_file(core_pack.join("pack.json")).unwrap();
