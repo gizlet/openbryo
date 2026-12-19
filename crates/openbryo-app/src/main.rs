@@ -625,7 +625,7 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-fn is_known_screenshot_ui_mode(mode: &str) -> bool {
+pub(crate) fn is_known_screenshot_ui_mode(mode: &str) -> bool {
     matches!(
         mode,
         "main-menu"
@@ -6245,6 +6245,19 @@ fn find_ambient_music_mp3_in_roots<P: AsRef<Path>>(roots: &[P]) -> Option<PathBu
         }
         None
     }
+    fn same_dir(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+                return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+            }
+        }
+        false
+    }
     let canon_roots: Vec<PathBuf> = roots
         .iter()
         .map(|r| std::fs::canonicalize(r.as_ref()).unwrap_or_else(|_| r.as_ref().to_path_buf()))
@@ -6255,7 +6268,7 @@ fn find_ambient_music_mp3_in_roots<P: AsRef<Path>>(roots: &[P]) -> Option<PathBu
         if canon_roots
             .iter()
             .enumerate()
-            .any(|(oi, cr)| oi != ri && cr == &music_canon)
+            .any(|(oi, cr)| oi != ri && same_dir(cr, &music_canon))
         {
             continue;
         }

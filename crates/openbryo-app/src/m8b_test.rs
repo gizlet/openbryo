@@ -574,22 +574,36 @@ pub fn run_test_m8b(
     // 12. Unknown --screenshot-ui returns exit code 2.
     {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let out = Command::new(exe)
-            .arg("--data")
-            .arg(data_dir)
-            .arg("--screenshot-ui")
-            .arg("no-such-mode-m8b")
-            .output()
-            .map_err(|e| format!("spawn child failed: {e}"))?;
-        let code = out.status.code();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if code != Some(2) || !stderr.contains("unknown --screenshot-ui") {
-            return Err(format!(
-                "unknown --screenshot-ui expected exit 2, got code={code:?}, stderr={stderr:?}"
-            ));
+        let exe_name = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if exe_name.starts_with("ld-linux") || exe_name.starts_with("ld-musl") {
+            // When launched via a runtime dynamic loader (e.g. `gizlet-run`), `current_exe()`
+            // resolves to the loader rather than `openbryo`; validate the CLI guard directly.
+            if crate::is_known_screenshot_ui_mode("no-such-mode-m8b") {
+                return Err("is_known_screenshot_ui_mode accepted 'no-such-mode-m8b'".into());
+            }
+            passed += 1;
+            println!("  [{passed}/{total}] PASS: Unknown --screenshot-ui rejected (in-process guard under dynamic loader)");
+        } else {
+            let out = Command::new(exe)
+                .arg("--data")
+                .arg(data_dir)
+                .arg("--screenshot-ui")
+                .arg("no-such-mode-m8b")
+                .output()
+                .map_err(|e| format!("spawn child failed: {e}"))?;
+            let code = out.status.code();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if code != Some(2) || !stderr.contains("unknown --screenshot-ui") {
+                return Err(format!(
+                    "unknown --screenshot-ui expected exit 2, got code={code:?}, stderr={stderr:?}"
+                ));
+            }
+            passed += 1;
+            println!("  [{passed}/{total}] PASS: Unknown --screenshot-ui rejected with exit code 2");
         }
-        passed += 1;
-        println!("  [{passed}/{total}] PASS: Unknown --screenshot-ui rejected with exit code 2");
     }
 
     println!("=== Milestone M8b E2E: {passed}/{total} PASSED ===");

@@ -98,9 +98,10 @@ impl MusicCatalog {
     pub fn scan_dirs<P: AsRef<Path>>(roots: &[P]) -> Self {
         let mut pairs = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        // On case-insensitive filesystems (macOS APFS), `<Data>/Music` aliases the `<Data>/music`
-        // split-mount shard directory itself. Skip any `<root>/Music` that equals another root so
-        // its tracks are scanned only once relative to `<Data>/music/Music/`.
+        // On case-insensitive filesystems (macOS APFS, Linux exFAT), `<Data>/Music` aliases the
+        // `<Data>/music` split-mount shard directory itself. Note Linux exFAT preserves caller
+        // casing in `fs::canonicalize`, so compare `(dev, ino)` in addition to path equality so
+        // tracks are scanned only once relative to `<Data>/music/Music/`.
         let canon_roots: Vec<PathBuf> = roots
             .iter()
             .map(|r| fs::canonicalize(r.as_ref()).unwrap_or_else(|_| r.as_ref().to_path_buf()))
@@ -114,7 +115,7 @@ impl MusicCatalog {
             if canon_roots
                 .iter()
                 .enumerate()
-                .any(|(oi, cr)| oi != ri && cr == &music_canon)
+                .any(|(oi, cr)| oi != ri && same_dir(cr, &music_canon))
             {
                 continue;
             }
@@ -398,6 +399,20 @@ fn classify_track(path: PathBuf, rel_lower: String) -> CatalogTrack {
         is_perc,
         is_full,
     }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
 }
 
 fn find_dir_ci(root: &Path, name: &str) -> Option<PathBuf> {
