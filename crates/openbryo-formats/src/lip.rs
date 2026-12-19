@@ -138,23 +138,39 @@ pub struct LipTrack {
     pub samples: Vec<LipFrame>,
 }
 
-/// Compute a natural periodic idle eye-blink envelope (`0.0..=1.0`) for an actor at `clock_s`.
-/// Blinks roughly every ~3.7–4.9 seconds with a crisp ~160 ms close/open pulse.
+#[inline]
+fn organic_blink_envelope(t: f32) -> f32 {
+    // Asymmetric eyelid pulse (~210 ms): 60 ms brisk smoothstep close, 30 ms hold, 120 ms gentle open.
+    if !(0.0..0.21).contains(&t) {
+        return 0.0;
+    }
+    if t < 0.06 {
+        let u = (t / 0.06).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    } else if t < 0.09 {
+        1.0
+    } else {
+        let u = ((0.21 - t) / 0.12).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    }
+}
+
+/// Compute an organic periodic idle eye-blink envelope (`0.0..=1.0`) for an actor at `clock_s`.
+/// Blinks roughly every ~3.9–4.9 seconds with an asymmetric 210 ms eyelid curve (60 ms close,
+/// 30 ms hold, 120 ms open) and a natural double-blink (+380 ms) every 5th cycle.
 pub fn periodic_eye_blink(clock_s: f32, phase_seed: f32) -> f32 {
     if !clock_s.is_finite() {
         return 0.0;
     }
-    let period = 4.1 + (phase_seed.sin().abs() * 0.9);
-    let t = (clock_s + phase_seed * 1.73).rem_euclid(period);
-    const BLINK_DUR: f32 = 0.16;
-    if t >= BLINK_DUR {
-        return 0.0;
-    }
-    let half = BLINK_DUR * 0.5;
-    if t <= half {
-        (t / half).clamp(0.0, 1.0)
+    let period = 3.9 + (phase_seed.sin().abs() * 1.0);
+    let shifted = clock_s + phase_seed * 1.73;
+    let cycle = (shifted / period).floor() as i64;
+    let t = shifted.rem_euclid(period);
+    let primary = organic_blink_envelope(t);
+    if cycle.rem_euclid(5) == 4 {
+        primary.max(organic_blink_envelope(t - 0.38))
     } else {
-        ((BLINK_DUR - t) / half).clamp(0.0, 1.0)
+        primary
     }
 }
 
@@ -773,5 +789,28 @@ mod tests {
             assert!((rt.duration - tr.duration).abs() < 0.02);
         }
         assert!(dynamic >= 80, "dynamic={dynamic}/{}", paths.len());
+    }
+
+    #[test]
+    fn periodic_eye_blink_is_asymmetric_and_double_blinks_every_fifth_cycle() {
+        // phase_seed = 0 -> period = 3.9s, shifted = clock_s
+        // Close (0..0.06s), hold (0.06..0.09s), slower open (0.09..0.21s).
+        let b_mid_close = periodic_eye_blink(0.03, 0.0);
+        let b_hold = periodic_eye_blink(0.075, 0.0);
+        let b_early_open = periodic_eye_blink(0.15, 0.0);
+        let b_after = periodic_eye_blink(0.23, 0.0);
+        assert!((b_mid_close - 0.5).abs() < 0.05, "mid-close={b_mid_close}");
+        assert!((b_hold - 1.0).abs() < 1e-4, "hold={b_hold}");
+        assert!((b_early_open - 0.5).abs() < 0.05, "mid-open at 0.15s={b_early_open}");
+        assert_eq!(b_after, 0.0);
+        // Normal cycle 0 has NO second blink at +0.38s.
+        assert_eq!(periodic_eye_blink(0.455, 0.0), 0.0);
+        // 5th cycle (cycle index 4 -> t_start = 4 * 3.9 = 15.6s) fires double-blink at +0.38s (+0.075s hold)!
+        let fifth_base = 4.0 * 3.9;
+        assert!((periodic_eye_blink(fifth_base + 0.075, 0.0) - 1.0).abs() < 1e-4);
+        assert!(
+            (periodic_eye_blink(fifth_base + 0.38 + 0.075, 0.0) - 1.0).abs() < 1e-4,
+            "every 5th cycle must emit natural double-blink at +0.38s"
+        );
     }
 }

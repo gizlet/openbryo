@@ -502,11 +502,20 @@ pub fn run_test_m9a(
                 }
             }
         }
-        // Combat target facing uses actor_facing_yaw_rad for humanoids
+        // Combat target facing uses smooth `slerp_yaw_rad` toward `actor_facing_yaw_rad` for humanoids
         let hostile_npc = make_test_actor(10, Vec3::new(0.0, 0.0, 0.0), false, true);
         let rpg0 = RpgState::default();
         let mut rts = ActorRuntime::from_scene_actors(&[hostile_npc.clone()], &rpg0);
-        let _ = step_actors_ai(0.05, Vec3::new(0.0, 200.0, 0.0), 0.0, &[hostile_npc.clone()], &mut rts, &SpatialCollider::default());
+        for _ in 0..6 {
+            let _ = step_actors_ai(
+                0.05,
+                Vec3::new(0.0, 200.0, 0.0),
+                0.0,
+                &[hostile_npc.clone()],
+                &mut rts,
+                &SpatialCollider::default(),
+            );
+        }
         let expected_yaw = actor_facing_yaw_rad(0.0, 200.0, false);
         if wrap_angle_rad(rts[0].yaw_rad - expected_yaw).abs() > 1e-3 {
             return Err(format!("combat humanoid yaw mismatch: got {}, expected {}", rts[0].yaw_rad, expected_yaw));

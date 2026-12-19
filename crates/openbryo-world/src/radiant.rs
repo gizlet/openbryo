@@ -1633,7 +1633,7 @@ impl RadiantAiState {
                 self.actors[actor_idx].seated_furniture_ref_id = Some(m.form_id);
                 let (fpos, frot, fkind) = resolve_furniture_slot(scene, &self.marker_by_id, m.form_id, m.pos);
                 rt.pos = fpos;
-                rt.yaw_rad = frot.unwrap_or(m.rot_z);
+                rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, frot.unwrap_or(m.rot_z), (dt * 6.0).max(0.18));
                 rt.state = if fkind.is_bed() {
                     ActorAiState::Sleep
                 } else if fkind == FurnitureKind::Other {

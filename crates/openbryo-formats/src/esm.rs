@@ -333,6 +333,18 @@ pub struct RadioTransmitter {
     pub initially_disabled: bool,
 }
 
+/// FNV `LIGH::DATA` bitflags.
+pub const LIGH_FLAG_DYNAMIC: u32 = 0x0001;
+pub const LIGH_FLAG_CAN_CARRY: u32 = 0x0002;
+pub const LIGH_FLAG_NEGATIVE: u32 = 0x0004;
+pub const LIGH_FLAG_FLICKER: u32 = 0x0008;
+pub const LIGH_FLAG_OFF_BY_DEFAULT: u32 = 0x0020;
+pub const LIGH_FLAG_FLICKER_SLOW: u32 = 0x0040;
+pub const LIGH_FLAG_PULSE: u32 = 0x0080;
+pub const LIGH_FLAG_PULSE_SLOW: u32 = 0x0100;
+pub const LIGH_FLAG_SPOT_LIGHT: u32 = 0x0200;
+pub const LIGH_FLAG_SPOT_SHADOW: u32 = 0x0400;
+
 #[derive(Clone, Debug)]
 pub struct LightRecord {
     pub form_id: u32,
@@ -346,11 +358,40 @@ pub struct LightRecord {
 
 impl LightRecord {
     pub fn is_off_by_default(&self) -> bool {
-        (self.flags & 0x0020) != 0
+        (self.flags & LIGH_FLAG_OFF_BY_DEFAULT) != 0
+    }
+
+    pub fn is_negative(&self) -> bool {
+        (self.flags & LIGH_FLAG_NEGATIVE) != 0
+    }
+
+    pub fn is_flicker_fast(&self) -> bool {
+        (self.flags & LIGH_FLAG_FLICKER) != 0
+    }
+
+    pub fn is_flicker_slow(&self) -> bool {
+        (self.flags & LIGH_FLAG_FLICKER_SLOW) != 0
+    }
+
+    pub fn is_pulse_fast(&self) -> bool {
+        (self.flags & LIGH_FLAG_PULSE) != 0
+    }
+
+    pub fn is_pulse_slow(&self) -> bool {
+        (self.flags & LIGH_FLAG_PULSE_SLOW) != 0
+    }
+
+    pub fn is_spot_light(&self) -> bool {
+        (self.flags & (LIGH_FLAG_SPOT_LIGHT | LIGH_FLAG_SPOT_SHADOW)) != 0
     }
 
     pub fn is_flicker(&self) -> bool {
-        (self.flags & (0x0008 | 0x0040 | 0x0080)) != 0
+        (self.flags
+            & (LIGH_FLAG_FLICKER
+                | LIGH_FLAG_FLICKER_SLOW
+                | LIGH_FLAG_PULSE
+                | LIGH_FLAG_PULSE_SLOW))
+            != 0
     }
 }
 

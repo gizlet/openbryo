@@ -8,7 +8,7 @@ use openbryo_formats::esm::{
     DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedGrenadeRef,
     PlacedRef,
 };
-use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
+use openbryo_formats::math::{Aabb, Mat3, Quat, Transform, Vec3};
 use openbryo_formats::nif::{
     is_solid_world_layer, parse_nif, parse_nif_door_parts, NifAlphaMode, NifDoorModel, NifFile,
 };
@@ -436,6 +436,8 @@ pub struct PointLight {
     pub falloff: f32,
     pub flicker: bool,
     pub phase: f32,
+    /// Raw `LIGH::DATA` bitflags (Pack v31+; synthesized from `flicker` on v13–v30).
+    pub flags: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -524,7 +526,83 @@ pub struct SwingDoorInstance {
     pub parts: Vec<SwingDoorPart>,
 }
 
+/// Smoothstep + SLERP interpolation between two local transforms (shared by swing door rendering & AABBs).
+#[inline]
+pub fn lerp_transform_smooth(a: &Transform, b: &Transform, progress: f32) -> Transform {
+    let s = progress.clamp(0.0, 1.0);
+    let u = s * s * (3.0 - 2.0 * s);
+    let q0 = Quat::from_mat3(&a.rotation);
+    let q1 = Quat::from_mat3(&b.rotation);
+    Transform {
+        translation: a.translation.lerp(b.translation, u),
+        rotation: q0.slerp(q1, u).to_mat3(),
+        scale: a.scale + (b.scale - a.scale) * u,
+    }
+}
+
 impl SwingDoorInstance {
+    /// Evaluate the door's world-space AABB at an arbitrary `progress` in `0.0..=1.0`,
+    /// using the exact smoothstep + SLERP leaf transform as the renderer.
+    pub fn world_aabb_at(&self, progress: f32) -> Aabb {
+        if self.parts.is_empty() {
+            return self.aabb;
+        }
+        let base_xform = refr_transform(self.pos.to_array(), self.rot, self.scale);
+        let mut out = Aabb::EMPTY;
+        for part in &self.parts {
+            let local_xf = lerp_transform_smooth(&part.closed_local, &part.open_local, progress);
+            let world_xf = base_xform
+                .combine(&part.parent_xform)
+                .combine(&local_xf);
+            for batch in &part.batches {
+                if !batch.aabb.is_valid() {
+                    continue;
+                }
+                let mn = batch.aabb.min;
+                let mx = batch.aabb.max;
+                let corners = [
+                    Vec3::new(mn.x, mn.y, mn.z),
+                    Vec3::new(mx.x, mn.y, mn.z),
+                    Vec3::new(mn.x, mx.y, mn.z),
+                    Vec3::new(mx.x, mx.y, mn.z),
+                    Vec3::new(mn.x, mn.y, mx.z),
+                    Vec3::new(mx.x, mn.y, mx.z),
+                    Vec3::new(mn.x, mx.y, mx.z),
+                    Vec3::new(mx.x, mx.y, mx.z),
+                ];
+                for c in corners {
+                    out.expand(world_xf.transform_point(c));
+                }
+            }
+        }
+        if out.is_valid() {
+            out
+        } else {
+            self.aabb
+        }
+    }
+
+    /// World-space AABB at the door's current `self.open_progress`.
+    pub fn current_world_aabb(&self) -> Aabb {
+        self.world_aabb_at(self.open_progress)
+    }
+
+    /// Conservative swept world-space AABB covering closed (`0.0`), mid-swing (`0.5`), and open (`1.0`) poses.
+    pub fn swept_world_aabb(&self) -> Aabb {
+        if self.parts.is_empty() {
+            return self.aabb;
+        }
+        let mut out = self.aabb;
+        for prog in [0.0f32, 0.5, 1.0] {
+            let b = self.world_aabb_at(prog);
+            if b.is_valid() {
+                out.expand(b.min);
+                out.expand(b.max);
+            }
+        }
+        out
+    }
+
     pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
         if !unlocked && !self.is_open {
             if let Some(lock) = self.lock {
@@ -1954,17 +2032,20 @@ pub(crate) fn try_extract_sound_emitter(esm: &EsmIndex, refr: &PlacedRef) -> Opt
 
 pub(crate) fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usize) -> Option<PointLight> {
     let lrec = esm.lights.get(&refr.base_id)?;
-    if lrec.is_off_by_default() || lrec.radius < 16.0 {
+    if lrec.is_off_by_default() || lrec.is_negative() || lrec.radius < 16.0 {
         return None;
     }
     // Scale radius & intensity so warm Fallout interior lamp pools match Gamebryo's cozy fill feel.
     let radius = (lrec.radius * 2.5 * refr.scale).clamp(110.0, 2600.0);
     let intensity = (lrec.fade * 1.08).clamp(0.35, 2.4);
-    let falloff = if lrec.falloff.is_finite() && lrec.falloff > 0.05 {
+    let mut falloff = if lrec.falloff.is_finite() && lrec.falloff > 0.05 {
         lrec.falloff.clamp(0.25, 4.0)
     } else {
         1.0
     };
+    if lrec.is_spot_light() {
+        falloff = falloff.max(1.6);
+    }
     Some(PointLight {
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
         color: lrec.color,
@@ -1973,6 +2054,7 @@ pub(crate) fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usi
         falloff,
         flicker: lrec.is_flicker(),
         phase: (idx as f32) * 2.13,
+        flags: lrec.flags,
     })
 }
 
@@ -3571,4 +3653,191 @@ pub(crate) fn try_extract_trigger_volume(esm: &EsmIndex, refr: &PlacedRef) -> Op
         half_extents: prim.bounds,
         prim_type: if prim.prim_type == 2 { 2 } else { 1 },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbryo_formats::esm::{
+        LightRecord, LIGH_FLAG_FLICKER, LIGH_FLAG_NEGATIVE, LIGH_FLAG_PULSE_SLOW,
+        LIGH_FLAG_SPOT_LIGHT,
+    };
+    use std::path::PathBuf;
+
+    fn minimal_esm_with_light(light: LightRecord) -> EsmIndex {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        esm.lights.insert(light.form_id, light);
+        esm
+    }
+
+    fn placed_ref(base_id: u32) -> PlacedRef {
+        PlacedRef {
+            form_id: 0x2001,
+            base_id,
+            edid: String::new(),
+            pos: [10.0, 20.0, 30.0],
+            rot: [0.0; 3],
+            scale: 1.0,
+            is_map_marker: false,
+            xtel: None,
+            lock: None,
+            owner_id: None,
+            owner_rank: None,
+            linked_ref_id: None,
+            patrol_idle_secs: None,
+            is_patrol_point: false,
+            patrol_idle_id: None,
+            enable_parent_id: None,
+            enable_parent_flags: 0,
+            initially_disabled: false,
+            primitive: None,
+            radio_radius: None,
+            radio_range: None,
+            encounter_zone_id: None,
+        }
+    }
+
+    #[test]
+    fn negative_light_is_excluded_and_spot_light_tightens_falloff() {
+        let neg_rec = LightRecord {
+            form_id: 0x10,
+            edid: "DarkShadowCarver".into(),
+            radius: 256.0,
+            color: [1.0, 1.0, 1.0],
+            flags: LIGH_FLAG_NEGATIVE,
+            falloff: 1.0,
+            fade: 1.0,
+        };
+        assert!(neg_rec.is_negative());
+        let esm_neg = minimal_esm_with_light(neg_rec);
+        assert!(
+            try_extract_point_light(&esm_neg, &placed_ref(0x10), 0).is_none(),
+            "Negative lights must never emit additive point lights"
+        );
+
+        let spot_rec = LightRecord {
+            form_id: 0x11,
+            edid: "SpotPulseLamp".into(),
+            radius: 256.0,
+            color: [1.0, 0.9, 0.7],
+            flags: LIGH_FLAG_SPOT_LIGHT | LIGH_FLAG_PULSE_SLOW,
+            falloff: 1.0,
+            fade: 1.0,
+        };
+        assert!(spot_rec.is_spot_light());
+        assert!(spot_rec.is_pulse_slow());
+        assert!(spot_rec.is_flicker());
+        let esm_spot = minimal_esm_with_light(spot_rec);
+        let pl = try_extract_point_light(&esm_spot, &placed_ref(0x11), 3).expect("spot light");
+        assert!(pl.falloff >= 1.6, "SpotLight must tighten falloff >= 1.6, got {}", pl.falloff);
+        assert_eq!(pl.flags, LIGH_FLAG_SPOT_LIGHT | LIGH_FLAG_PULSE_SLOW);
+        assert!(pl.flicker);
+
+        let fire_rec = LightRecord {
+            form_id: 0x12,
+            edid: "CampfireLight".into(),
+            radius: 256.0,
+            color: [1.0, 0.6, 0.2],
+            flags: LIGH_FLAG_FLICKER,
+            falloff: 1.0,
+            fade: 1.2,
+        };
+        assert!(fire_rec.is_flicker_fast());
+    }
+
+    #[test]
+    fn swing_door_current_and_swept_world_aabb_track_leaf_rotation() {
+        let leaf_batch = MeshBatch {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            texture_path: None,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            unlit: false,
+            layer: 0,
+            aabb: Aabb {
+                min: Vec3::new(0.0, -4.0, 0.0),
+                max: Vec3::new(90.0, 4.0, 150.0),
+            },
+            max_draw_dist: 0.0,
+            material: MaterialProps::default(),
+        };
+        let mut sd = SwingDoorInstance {
+            refr_form_id: 0x300,
+            base_id: 0x301,
+            name: "Clinic Door".into(),
+            pos: Vec3::new(100.0, 200.0, 0.0),
+            rot: [0.0; 3],
+            rot_z: 0.0,
+            scale: 1.0,
+            open_duration: 0.85,
+            aabb: Aabb {
+                min: Vec3::new(100.0, 196.0, 0.0),
+                max: Vec3::new(190.0, 204.0, 150.0),
+            },
+            open_sound_path: None,
+            close_sound_path: None,
+            lock: None,
+            owner_id: None,
+            is_open: false,
+            open_progress: 0.0,
+            parts: vec![SwingDoorPart {
+                parent_xform: Transform::IDENTITY,
+                closed_local: Transform::IDENTITY,
+                open_local: Transform {
+                    translation: Vec3::ZERO,
+                    rotation: Mat3::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2),
+                    scale: 1.0,
+                },
+                batches: vec![leaf_batch],
+            }],
+        };
+
+        let closed = sd.current_world_aabb();
+        assert!((closed.max.x - 190.0).abs() < 1e-3);
+        assert!((closed.max.y - 204.0).abs() < 1e-3);
+
+        sd.open_progress = 1.0;
+        let open = sd.current_world_aabb();
+        // Rotated +90 deg around Z: local +X (90) maps to world +Y (290).
+        assert!((open.max.x - 104.0).abs() < 1e-2, "open max.x={}", open.max.x);
+        assert!((open.max.y - 290.0).abs() < 1e-2, "open max.y={}", open.max.y);
+
+        let swept = sd.swept_world_aabb();
+        assert!(swept.max.x >= 189.9 && swept.max.y >= 289.9);
+        // Mid-swing (45 deg) covers diagonal apex cleanly inside swept AABB.
+        let mid = sd.world_aabb_at(0.5);
+        assert!(swept.min.x <= mid.min.x + 1e-3 && swept.max.x >= mid.max.x - 1e-3);
+        assert!(swept.min.y <= mid.min.y + 1e-3 && swept.max.y >= mid.max.y - 1e-3);
+    }
 }

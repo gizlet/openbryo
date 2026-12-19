@@ -288,6 +288,8 @@ pub struct NifFile {
     pub sighting_node: Option<Vec3>,
     /// Optional weapon muzzle/projectile spawn node (`ProjectileNode`) in NIF root local space.
     pub projectile_node: Option<Vec3>,
+    /// Optional weapon brass ejection port node (`ShellCasingNode`) in NIF root local space.
+    pub shell_casing_node: Option<Vec3>,
     /// True when the NIF contains at least one active Havok `bhk*` collision rigid body.
     /// When `true` and no solid-world-layer triangles exist, callers must NOT fall back to visual mesh.
     pub has_bhk: bool,
@@ -1789,10 +1791,11 @@ pub fn parse_nif_with_skeleton(
         }
     }
 
-    // Extract optional weapon sighting & projectile helper node translations in NIF root space.
+    // Extract optional weapon sighting, projectile & shell-casing helper node translations in NIF root space.
     let mut sighting_node: Option<Vec3> = None;
     let mut sighting_fallback: Option<Vec3> = None;
     let mut projectile_node: Option<Vec3> = None;
+    let mut shell_casing_node: Option<Vec3> = None;
     for (name, xf) in nif_node_info.values() {
         if sighting_node.is_none() && name.eq_ignore_ascii_case("##sightingnode") {
             sighting_node = Some(xf.translation);
@@ -1800,6 +1803,8 @@ pub fn parse_nif_with_skeleton(
             sighting_fallback = Some(xf.translation);
         } else if projectile_node.is_none() && name.eq_ignore_ascii_case("projectilenode") {
             projectile_node = Some(xf.translation);
+        } else if shell_casing_node.is_none() && name.eq_ignore_ascii_case("shellcasingnode") {
+            shell_casing_node = Some(xf.translation);
         }
     }
     let sighting_node = sighting_node.or(sighting_fallback);
@@ -1820,6 +1825,7 @@ pub fn parse_nif_with_skeleton(
         prn_bone,
         sighting_node,
         projectile_node,
+        shell_casing_node,
         has_bhk,
         collisions,
         furniture_markers,

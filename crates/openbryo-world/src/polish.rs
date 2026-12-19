@@ -14,7 +14,7 @@ use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID, REPU_POWDER_GA
 use crate::gameplay::PlacedExplosive;
 use crate::layer3::GmstRules;
 use crate::physics::{PlayerController, PLAYER_STAND_EYE};
-use crate::radiant::{actor_facing_yaw_rad, RadiantAiState};
+use crate::radiant::{actor_facing_yaw_rad, slerp_yaw_rad, RadiantAiState};
 use crate::rpg::{
     actor_perception, compute_stealth_state, ActorAiState, ActorRuntime, InventoryItem, RpgState,
     Skill, StealthState,
@@ -705,12 +705,13 @@ pub fn commit_theft(
     let widx = nearest_witness.unwrap();
     let witness_name = scene.actors[widx].name.clone();
     let rt = &mut runtimes[widx];
-    // Turn witness cleanly toward the thief!
-    rt.yaw_rad = actor_facing_yaw_rad(
+    // Turn witness smoothly toward the thief (startle turn + gaze follow-through)!
+    let desired_yaw = actor_facing_yaw_rad(
         player_foot_pos.x - rt.pos.x,
         player_foot_pos.y - rt.pos.y,
         scene.actors[widx].is_creature,
     );
+    rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, 0.78);
     rt.update_aabb_public(&scene.actors[widx]);
 
     rpg.local_theft_count = rpg.local_theft_count.saturating_add(1);
@@ -1246,11 +1247,12 @@ fn trigger_pickpocket_caught(
     rpg.local_theft_count = rpg.local_theft_count.saturating_add(1);
 
     let rt = &mut runtimes[target_idx];
-    rt.yaw_rad = actor_facing_yaw_rad(
+    let desired_yaw = actor_facing_yaw_rad(
         player_foot_pos.x - rt.pos.x,
         player_foot_pos.y - rt.pos.y,
         actor.is_creature,
     );
+    rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, 0.78);
     rt.update_aabb_public(actor);
 
     // Emit witness alert noise & faction infamy (Powder Gangers vs Goodsprings / local town)

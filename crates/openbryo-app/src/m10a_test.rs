@@ -413,6 +413,8 @@ pub fn run_test_m10a(
         hud: None,
         weather_env: None,
         post_fx: Some(PostFxParams::default()),
+        pipboy_light_on: false,
+        dynamic_props: &[],
     };
     let hh_stats = renderer.render(&cam, 320, 240, &params);
     if renderer.has_desktop_fbo_targets() {
@@ -557,6 +559,7 @@ pub fn run_test_m10a(
         falloff: 2.5,
         flicker: false,
         phase: 0.0,
+        flags: 0,
     });
     let obcell_bytes = encode_scene_with_statics(&cell_test_scene, &[], None, &[]);
     let rt_scene = decode_scene_with_statics(&obcell_bytes, None)

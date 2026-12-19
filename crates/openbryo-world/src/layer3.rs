@@ -1493,23 +1493,28 @@ pub enum DismemberOutcome {
         decal_count: u8,
         debris_id: Option<u32>,
         debris_count: u16,
+        debris_scale: f32,
         impact_dataset_id: Option<u32>,
         explosion_id: Option<u32>,
         replacement_model: Option<String>,
+        replacement_scale: f32,
     },
     Exploded {
         limb: Limb,
         decal_count: u8,
         debris_id: Option<u32>,
         debris_count: u16,
+        debris_scale: f32,
         impact_dataset_id: Option<u32>,
         explosion_id: Option<u32>,
         replacement_model: Option<String>,
+        replacement_scale: f32,
     },
     BloodyMessFull {
         decal_count: u8,
         debris_id: Option<u32>,
         debris_count: u16,
+        debris_scale: f32,
         impact_dataset_id: Option<u32>,
         explosion_id: Option<u32>,
     },
@@ -1573,6 +1578,99 @@ impl DismemberOutcome {
             } => impact_dataset_id,
         }
     }
+
+    #[inline]
+    pub fn debris_scale(&self) -> f32 {
+        match *self {
+            Self::None => 1.0,
+            Self::Severed { debris_scale, .. }
+            | Self::Exploded { debris_scale, .. }
+            | Self::BloodyMessFull { debris_scale, .. } => debris_scale,
+        }
+    }
+
+    #[inline]
+    pub fn replacement_model(&self) -> Option<(&str, f32)> {
+        match self {
+            Self::Severed {
+                replacement_model: Some(m),
+                replacement_scale,
+                ..
+            }
+            | Self::Exploded {
+                replacement_model: Some(m),
+                replacement_scale,
+                ..
+            } => Some((m.as_str(), *replacement_scale)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn debris_count(&self) -> u16 {
+        match *self {
+            Self::None => 0,
+            Self::Severed { debris_count, .. }
+            | Self::Exploded { debris_count, .. }
+            | Self::BloodyMessFull { debris_count, .. } => debris_count,
+        }
+    }
+}
+
+/// Resolve physical gore gib `(model_path, scale)` pairs from a [`DismemberOutcome`]:
+/// picks `BPTD::NAM1` (`replacement_model`) first, then weighted `DEBR::models` entries by `pct`.
+/// Falls back to empty-path entries (procedural crimson meat chunks) when ESM lacks `DEBR` models.
+pub fn resolve_gib_models(
+    esm: &EsmIndex,
+    outcome: &DismemberOutcome,
+    rng: &mut u32,
+) -> Vec<(String, f32)> {
+    if !outcome.is_dismembered() {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, f32)> = Vec::new();
+    if let Some((rep_path, rep_scale)) = outcome.replacement_model() {
+        if !rep_path.is_empty() {
+            out.push((rep_path.to_string(), rep_scale.clamp(0.45, 2.5)));
+        }
+    }
+    let desired = (outcome.debris_count() as usize).clamp(2, 7);
+    let d_scale = outcome.debris_scale().clamp(0.45, 2.5);
+    let debr_models = outcome
+        .debris_id()
+        .and_then(|id| esm.debris.get(&id))
+        .map(|d| d.models.as_slice())
+        .filter(|m| !m.is_empty());
+
+    if let Some(entries) = debr_models {
+        let total_weight: u32 = entries.iter().map(|e| (e.pct.max(1)) as u32).sum::<u32>().max(1);
+        for _ in 0..desired {
+            let mut x = *rng;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if x == 0 {
+                x = 0x6D2B_79F5;
+            }
+            *rng = x;
+            let mut pick = x % total_weight;
+            let mut chosen = &entries[0];
+            for e in entries {
+                let w = (e.pct.max(1)) as u32;
+                if pick < w {
+                    chosen = e;
+                    break;
+                }
+                pick -= w;
+            }
+            out.push((chosen.model.clone(), d_scale));
+        }
+    } else {
+        while out.len() < desired {
+            out.push((String::new(), d_scale));
+        }
+    }
+    out
 }
 
 /// Evaluate authentic `BPTD::BPND` limb severing, limb explosion, or `BloodyMess` full-body
@@ -1613,6 +1711,10 @@ pub fn resolve_dismemberment(
                 debris_count: part
                     .map(|p| p.explodable_debris_count.max(5))
                     .unwrap_or(5),
+                debris_scale: part
+                    .map(|p| p.explodable_debris_scale)
+                    .filter(|s| s.is_finite() && *s > 0.1)
+                    .unwrap_or(1.0),
                 impact_dataset_id: part.and_then(|p| {
                     p.explodable_impact_dataset_id
                         .or(p.severable_impact_dataset_id)
@@ -1631,16 +1733,23 @@ pub fn resolve_dismemberment(
                 || overkill_ratio >= 1.15
                 || (overkill_ratio >= 0.35 && roll_100 < eff_chance);
             if triggers {
+                let d_scale = if p.explodable_debris_scale.is_finite() && p.explodable_debris_scale > 0.1 {
+                    p.explodable_debris_scale
+                } else {
+                    1.0
+                };
                 return DismemberOutcome::Exploded {
                     limb,
                     decal_count: p.explodable_decal_count.max(4),
                     debris_id: p.explodable_debris_id.or(p.severable_debris_id),
                     debris_count: p.explodable_debris_count.max(3),
+                    debris_scale: d_scale,
                     impact_dataset_id: p
                         .explodable_impact_dataset_id
                         .or(p.severable_impact_dataset_id),
                     explosion_id: p.explodable_explosion_id,
                     replacement_model: p.replacement_model.clone(),
+                    replacement_scale: d_scale,
                 };
             }
         }
@@ -1651,17 +1760,24 @@ pub fn resolve_dismemberment(
                 || (limb == Limb::Head && overkill_ratio >= 0.30)
                 || roll_100 < 35;
             if triggers {
+                let d_scale = if p.severable_debris_scale.is_finite() && p.severable_debris_scale > 0.1 {
+                    p.severable_debris_scale
+                } else {
+                    1.0
+                };
                 return DismemberOutcome::Severed {
                     limb,
                     decal_count: p.severable_decal_count.max(3),
                     debris_id: p.severable_debris_id.or(p.explodable_debris_id),
                     debris_count: (p.severable_debris_count.max(1) as u16)
                         .max(p.explodable_debris_count.min(2)),
+                    debris_scale: d_scale,
                     impact_dataset_id: p
                         .severable_impact_dataset_id
                         .or(p.explodable_impact_dataset_id),
                     explosion_id: p.severable_explosion_id,
                     replacement_model: p.replacement_model.clone(),
+                    replacement_scale: 1.0,
                 };
             }
         }
@@ -1675,9 +1791,11 @@ pub fn resolve_dismemberment(
             decal_count: 5,
             debris_id: None,
             debris_count: 3,
+            debris_scale: 1.0,
             impact_dataset_id: None,
             explosion_id: None,
             replacement_model: None,
+            replacement_scale: 1.0,
         }
     } else if limb != Limb::Torso && (is_crit || overkill_ratio >= 0.55) {
         DismemberOutcome::Severed {
@@ -1685,9 +1803,11 @@ pub fn resolve_dismemberment(
             decal_count: 3,
             debris_id: None,
             debris_count: 1,
+            debris_scale: 1.0,
             impact_dataset_id: None,
             explosion_id: None,
             replacement_model: None,
+            replacement_scale: 1.0,
         }
     } else {
         DismemberOutcome::None

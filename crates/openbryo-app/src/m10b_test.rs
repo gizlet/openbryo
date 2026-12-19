@@ -782,6 +782,8 @@ fn capture_m10b_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let out = shot_dir.join("grass_goodsprings_desktop.ppm");
         let st = renderer.render_to_ppm(&cam, 640, 480, &params, &out)?;
@@ -922,6 +924,8 @@ fn capture_m10b_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let out = shot_dir.join("particles_campfire_desktop.ppm");
         let st = renderer.render_to_ppm(&cam, 640, 480, &params, &out)?;
@@ -1062,6 +1066,8 @@ fn capture_m10b_screenshots(
                 hud: None,
                 weather_env: None,
                 post_fx: Some(PostFxParams::default()),
+                pipboy_light_on: false,
+                dynamic_props: &[],
             };
             let out = shot_dir.join("killcam_vats_desktop.ppm");
             let st = renderer.render_to_ppm(&cam, 640, 480, &params, &out)?;
@@ -1282,6 +1288,8 @@ fn capture_m10b_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let out = shot_dir.join("decals_combat_desktop.ppm");
         let st = renderer.render_to_ppm(&cam, 640, 480, &params, &out)?;
@@ -1386,6 +1394,8 @@ fn capture_m10b_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let out = shot_dir.join("facegen_npcs_desktop.ppm");
         let st = renderer.render_to_ppm(&cam, 640, 480, &params, &out)?;

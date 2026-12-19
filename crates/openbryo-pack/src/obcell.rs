@@ -15,6 +15,7 @@ use flate2::{Compression, Decompress, FlushDecompress};
 
 use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
+    LIGH_FLAG_FLICKER,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{
@@ -164,6 +165,8 @@ pub fn encode_scene_raw_v17(
         w.write_f32(pl.phase);
         // Pack v27+: `LIGH::DATA.falloff`
         w.write_f32(pl.falloff);
+        // Pack v31+: `LIGH::DATA.flags`
+        w.write_u32(pl.flags);
     }
 
     // Interactive XTEL doors
@@ -772,14 +775,29 @@ fn decode_scene_raw(
     let pl_len = r.read_u32()? as usize;
     let mut point_lights = Vec::with_capacity(pl_len);
     for _ in 0..pl_len {
+        let pos = r.read_vec3()?;
+        let color = r.read_f32x3()?;
+        let radius = r.read_f32()?;
+        let intensity = r.read_f32()?;
+        let flicker = r.read_bool()?;
+        let phase = r.read_f32()?;
+        let falloff = if version >= 27 { r.read_f32()? } else { 1.0 };
+        let flags = if version >= 31 {
+            r.read_u32()?
+        } else if flicker {
+            LIGH_FLAG_FLICKER
+        } else {
+            0
+        };
         point_lights.push(PointLight {
-            pos: r.read_vec3()?,
-            color: r.read_f32x3()?,
-            radius: r.read_f32()?,
-            intensity: r.read_f32()?,
-            flicker: r.read_bool()?,
-            phase: r.read_f32()?,
-            falloff: if version >= 27 { r.read_f32()? } else { 1.0 },
+            pos,
+            color,
+            radius,
+            intensity,
+            flicker,
+            phase,
+            falloff,
+            flags,
         });
     }
 
@@ -3144,6 +3162,7 @@ mod tests {
                 falloff: 1.0,
                 flicker: false,
                 phase: 0.5,
+                flags: 0,
             }],
             doors: vec![DoorInstance {
                 form_id: 0x555,

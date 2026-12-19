@@ -2039,6 +2039,8 @@ fn render_m11_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let ppm = shot_dir.join("gore_dismemberment_desktop.ppm");
         let png = shot_dir.join("gore_dismemberment_desktop.png");
@@ -2175,6 +2177,8 @@ fn render_m11_screenshots(
             hud: None,
             weather_env: None,
             post_fx: Some(PostFxParams::default()),
+            pipboy_light_on: false,
+            dynamic_props: &[],
         };
         let ppm = shot_dir.join("mine_pgre_desktop.ppm");
         let png = shot_dir.join("mine_pgre_desktop.png");
