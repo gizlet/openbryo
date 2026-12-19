@@ -55,6 +55,8 @@ pub struct MaterialProps {
     pub spec_strength: f32,
     pub glossiness: f32,
     pub env_scale: f32,
+    /// True for actor skin / FaceGen meshes (`SHADER_TYPE_SKIN` or `SF_FACEGEN`).
+    pub is_skin: bool,
 }
 
 impl Default for MaterialProps {
@@ -67,6 +69,7 @@ impl Default for MaterialProps {
             spec_strength: 0.0,
             glossiness: 16.0,
             env_scale: 0.0,
+            is_skin: false,
         }
     }
 }
@@ -82,14 +85,22 @@ pub struct MaterialKey {
     pub spec_q: u8,
     pub gloss_q: u8,
     pub env_q: u8,
+    pub is_skin: bool,
 }
 
 impl MaterialProps {
-    /// Returns `true` when all material properties match [`MaterialProps::default`], allowing
-    /// Pack v27 to omit the optional material payload (`0` extra bytes).
+    /// Returns `true` when all material properties match [`MaterialProps::default`].
     #[inline]
     pub fn is_default(&self) -> bool {
-        self.normal_map.is_none()
+        !self.has_material_payload() && !self.is_skin
+    }
+
+    /// Returns `true` when any of the serialized variable-length PBR payload fields
+    /// (maps, emissive, specular, glossiness, env_scale) differ from defaults.
+    /// (`is_skin` is stored directly in batch flag bit `0x80` with 0 payload bytes.)
+    #[inline]
+    pub fn has_material_payload(&self) -> bool {
+        !(self.normal_map.is_none()
             && self.glow_map.is_none()
             && self.env_mask.is_none()
             && self.emissive_color[0] <= 0.002
@@ -97,7 +108,7 @@ impl MaterialProps {
             && self.emissive_color[2] <= 0.002
             && self.spec_strength <= 0.002
             && self.env_scale <= 0.002
-            && (self.glossiness - 16.0).abs() <= 0.5
+            && (self.glossiness - 16.0).abs() <= 0.5)
     }
 
     pub fn from_nif_mesh(mesh: &openbryo_formats::nif::NifMesh) -> Self {
@@ -137,6 +148,7 @@ impl MaterialProps {
                 16.0
             },
             env_scale,
+            is_skin: mesh.is_skin,
         }
     }
 
@@ -156,6 +168,7 @@ impl MaterialProps {
             spec_q: q(self.spec_strength, 1.0),
             gloss_q: q(self.glossiness, 128.0),
             env_q: q(self.env_scale, 2.0),
+            is_skin: self.is_skin,
         }
     }
 }

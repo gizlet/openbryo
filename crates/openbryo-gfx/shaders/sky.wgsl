@@ -1,4 +1,5 @@
 struct SkyUniforms {
+    // (.xyz = cam_forward, .w = is_desktop: 0|1)
     cam_forward: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
@@ -81,17 +82,35 @@ fn fs_main(inp: SkyOut) -> @location(0) vec4<f32> {
     let low = mix(u_sky.sky_horizon.xyz, u_sky.sky_mid.xyz, smoothstep(0.0, 0.24, h));
     var col = mix(low, u_sky.sky_top.xyz, smoothstep(0.18, 0.88, h));
 
-    // Sun disc + warm atmospheric Mie scattering near horizon
+    // Crisp solar limb + Henyey-Greenstein Mie golden-hour scatter (g = 0.78).
     let sun_vis = smoothstep(-0.10, 0.08, u_sky.sun_dir.z);
-    let sun_amt = max(dot(dir, u_sky.sun_dir.xyz), 1e-4);
+    let sun_cos = dot(dir, u_sky.sun_dir.xyz);
+    let sun_amt = max(sun_cos, 1e-4);
+    let sun_disc = smoothstep(0.9990, 0.9996, sun_cos) * 2.4;
+    let g = 0.78;
+    let g2 = g * g;
+    let hg_denom = max(1.0 + g2 - 2.0 * g * sun_cos, 0.04);
+    let hg_mie = min((1.0 - g2) / (12.56637 * pow(hg_denom, 1.5)), 5.5);
+    let golden = smoothstep(0.55, 0.02, abs(u_sky.sun_dir.z));
+    let mie_glow = hg_mie * (0.14 + 0.24 * golden) * exp(-h * 2.2);
     let horizon_warm = exp(-h * 4.2) * pow(sun_amt, 3.0);
     col = col + u_sky.sun_color.xyz * sun_vis * (
-        pow(sun_amt, 240.0) * 1.45
-        + pow(sun_amt, 28.0) * 0.38
-        + horizon_warm * 0.42
+        sun_disc
+        + pow(sun_amt, 260.0) * 1.15
+        + mie_glow
+        + horizon_warm * 0.34
     );
 
-    // Desert night stars and moon
+    // Volumetric horizon aerial-perspective haze band.
+    let haze_band = exp(-abs(dir.z) * 11.0);
+    let haze_col = mix(
+        u_sky.sky_horizon.xyz,
+        u_sky.sun_color.xyz * 0.75 + u_sky.sky_horizon.xyz * 0.35,
+        pow(sun_amt, 2.0) * sun_vis * 0.45,
+    );
+    col = mix(col, haze_col, haze_band * 0.36);
+
+    // Desert night stars and moon.
     let night_factor = u_sky.proj_night.z;
     if (night_factor > 0.01 && dir.z > 0.02) {
         let moon_amt = max(dot(dir, u_sky.moon_dir.xyz), 1e-4);
@@ -107,7 +126,7 @@ fn fs_main(inp: SkyOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Animated layered Mojave clouds driven by WTHR clouds_lower / clouds_upper / cloud_speed.
+    // Animated layered Mojave clouds with Desktop-gated 1-tap sun-offset cloud self-shadowing.
     let cloud_cov = u_sky.clouds_upper.w;
     if (dir.z > 0.015 && cloud_cov > 0.01) {
         let t = u_sky.proj_night.w;
@@ -116,15 +135,24 @@ fn fs_main(inp: SkyOut) -> @location(0) vec4<f32> {
         let drift_lo = vec2<f32>(t * speed, t * speed * 0.37);
         let drift_hi = vec2<f32>(-t * speed * 0.55, t * speed * 0.65);
 
-        let n_lo = cloud_fbm(plane * 1.25 + drift_lo);
+        let uv_lo = plane * 1.25 + drift_lo;
+        let n_lo = cloud_fbm(uv_lo);
         let n_hi = cloud_fbm(plane * 2.35 + drift_hi + vec2<f32>(19.4, 4.1));
         let lo_mask = smoothstep(0.46, 0.78, n_lo) * cloud_cov;
         let hi_mask = smoothstep(0.52, 0.84, n_hi) * (cloud_cov * 0.65);
 
         let horizon_fade = smoothstep(0.02, 0.22, dir.z);
         let silver = pow(sun_amt, 8.0) * sun_vis * 0.45;
-        let lo_col = mix(u_sky.clouds_lower.rgb, u_sky.clouds_upper.rgb, clamp(n_lo * 0.85, 0.0, 1.0))
-            + u_sky.sun_color.rgb * silver;
+        var cloud_lit = clamp(n_lo * 0.85, 0.0, 1.0);
+        if (u_sky.cam_forward.w > 0.5) {
+            let sun_xy_len = length(u_sky.sun_dir.xy);
+            let sun_proj = select(vec2<f32>(0.7, 0.3), u_sky.sun_dir.xy / max(sun_xy_len, 1e-3), sun_xy_len > 0.08);
+            let n_sun = cloud_fbm(uv_lo + sun_proj * 0.18);
+            let self_sh = clamp((n_lo - n_sun) * 2.4 + 0.55, 0.16, 1.0);
+            cloud_lit = mix(cloud_lit * 0.42, 1.0, self_sh);
+        }
+        let lo_col = mix(u_sky.clouds_lower.rgb * 0.80, u_sky.clouds_upper.rgb * 1.06, cloud_lit)
+            + u_sky.sun_color.rgb * (silver * (0.45 + 0.55 * cloud_lit));
         let hi_col = u_sky.clouds_upper.rgb + u_sky.sun_color.rgb * (silver * 0.65);
 
         col = mix(col, hi_col, clamp(hi_mask * horizon_fade * 0.52, 0.0, 0.65));

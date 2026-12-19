@@ -497,9 +497,11 @@ impl PackedDataset {
             })
         };
 
-        let textures = match locate("textures.obtex") {
-            Some(p) => Some(TexturePack::open(&p)?),
-            None => None,
+        let tex_paths = collect_sharded_archives(&pack_file_map, "textures", "obtex");
+        let textures = if tex_paths.is_empty() {
+            None
+        } else {
+            Some(TexturePack::open_many(&tex_paths)?)
         };
         let meshes_path = locate("meshes.obmsh");
         let fp_nifs_path = locate("fp_nifs.obfp");
@@ -563,32 +565,24 @@ impl PackedDataset {
         }))
     }
 
-    /// Lightweight helper that opens only `textures.obtex` (header + TOC) without loading
+    /// Lightweight helper that opens only `textures*.obtex` (header + TOC) without loading
     /// `pack.json`, `index.obidx`, or any companion archive, enabling instant splash artwork.
     pub fn try_open_textures<P: AsRef<Path>>(data_dir: P) -> Option<TexturePack> {
         let data_dir = data_dir.as_ref();
-        let primary = data_dir.join(PACK_DIR_NAME).join("textures.obtex");
-        if primary.is_file() {
-            if let Ok(tp) = TexturePack::open(&primary) {
-                return Some(tp);
-            }
+        let mut pack_file_map: HashMap<String, PathBuf> = HashMap::new();
+        let primary_pack = data_dir.join(PACK_DIR_NAME);
+        if primary_pack.is_dir() {
+            scan_pack_dir_into(&primary_pack, &mut pack_file_map);
         }
-        let mut subdirs: Vec<PathBuf> = fs::read_dir(data_dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        subdirs.sort();
-        for sub in subdirs {
-            let cand = sub.join(PACK_DIR_NAME).join("textures.obtex");
-            if cand.is_file() {
-                if let Ok(tp) = TexturePack::open(&cand) {
-                    return Some(tp);
-                }
-            }
+        let (extra_pack_dirs, _) = discover_split_dirs(data_dir);
+        for d in &extra_pack_dirs {
+            scan_pack_dir_into(d, &mut pack_file_map);
         }
-        None
+        let tex_paths = collect_sharded_archives(&pack_file_map, "textures", "obtex");
+        if tex_paths.is_empty() {
+            return None;
+        }
+        TexturePack::open_many(&tex_paths).ok()
     }
 
     /// Resolve a relative file path inside `.openbryo/` in O(1) across the primary pack dir and any

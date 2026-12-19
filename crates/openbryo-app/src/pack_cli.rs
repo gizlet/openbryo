@@ -210,6 +210,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut extra_cells: Vec<String> = Vec::new();
     let mut radius = 1i32;
     let mut max_tex = 512u32;
+    let mut max_pbr_tex: Option<u32> = None;
     let mut lod_ratio = 0.65f32;
     let mut mode = PackMode::Hybrid;
     let mut include_bsa = false;
@@ -333,6 +334,17 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                 i += 1;
                 let v = args.get(i).ok_or("--max-tex requires an integer")?;
                 max_tex = v.parse().map_err(|_| format!("invalid --max-tex: {v}"))?;
+            }
+            "--max-pbr-tex" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-pbr-tex requires an integer")?;
+                let dim: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-pbr-tex: {v}"))?;
+                if dim == 0 {
+                    return Err("--max-pbr-tex must be > 0".into());
+                }
+                max_pbr_tex = Some(dim);
             }
             "--lod-ratio" => {
                 i += 1;
@@ -490,6 +502,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         pack_sfx,
         max_archive_mb,
         pbr_maps,
+        max_pbr_tex,
     })
 }
 
@@ -555,6 +568,7 @@ fn print_pack_usage() {
            --extra-cells <LIST>   Comma-separated extra cells/interiors appended to the preset plan\n\
            --radius <N>           Exterior cell grid radius (default: 1)\n\
            --max-tex <DIM>        Max texture dimension before ETC2 encode (default: 512)\n\
+           --max-pbr-tex <DIM>    Max dimension for world aux PBR maps (_n/_g/_m, default: 512; hero assets use --max-tex)\n\
            --lod-ratio <0.15..1>  Exterior static LOD triangle target ratio (default: 0.65)\n\
            --mode <MODE>          hybrid (default, links ESM+Sound.bsa) or standalone (no BSAs/ESM)\n\
            --include-bsa          In hybrid mode, also link remaining .bsa files for full fallback\n\

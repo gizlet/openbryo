@@ -58,7 +58,7 @@ pub struct WorldFrameUniforms {
     pub fog_color: [f32; 4],
     /// `(fog_near, fog_far, num_lights, 0.0)`
     pub fog_params: [f32; 4],
-    /// `(shadow_mode: 0=off 1=GL 2=VK_flipY, shadow_bias, shadow_fade_dist, inv_shadow_res)`
+    /// `(shadow_mode: 0=off 1=ext_GL 2=ext_VK 3=int_GL 4=int_VK, shadow_bias, shadow_fade_dist, inv_shadow_res)`
     pub shadow_params: [f32; 4],
     pub light_rel_rad: [[f32; 4]; MAX_POINT_LIGHTS],
     pub light_col_int: [[f32; 4]; MAX_POINT_LIGHTS],
@@ -69,7 +69,7 @@ pub struct WorldFrameUniforms {
 #[derive(Clone, Copy)]
 pub struct WorldDrawUniforms {
     pub model: [f32; 16],
-    /// `(alpha_ref, unlit, efsh_edge_falloff, 0.0)`
+    /// `(alpha_ref, unlit, efsh_edge_falloff, flags: bit0=is_skin bit1=has_env_mask)`
     pub params: [f32; 4],
     /// `(emissive_r, emissive_g, emissive_b, spec_strength)`
     pub emissive_spec: [f32; 4],
@@ -93,6 +93,36 @@ impl WorldDrawUniforms {
             efsh_edge: [0.0; 4],
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DepthFrameUniforms {
+    pub view_proj: [f32; 16],
+    pub view: [f32; 16],
+    /// `(max_depth = 2400.0, 0.0, 0.0, 0.0)`
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DepthDrawUniforms {
+    pub model: [f32; 16],
+    /// `(sentinel_override: 0.0 normal | 1.0 viewmodel d=0, 0.0, 0.0, 0.0)`
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SsaoUniforms {
+    /// `(proj_scale_x, proj_scale_y, origin_top_left, max_depth = 2400.0)`
+    pub proj_flags: [f32; 4],
+    /// `(inv_w, inv_h, radius_world = 26.0, strength = 1.25)`
+    pub params: [f32; 4],
+    /// `(dir_x, dir_y, depth_reject = 18.0, fade_start = 1400.0)`
+    pub blur_fade: [f32; 4],
+    /// `(fade_end = 2200.0, bias = 1.2, 0.0, 0.0)`
+    pub extra: [f32; 4],
 }
 
 #[repr(C)]
@@ -168,6 +198,8 @@ pub struct WaterUniforms {
     pub deep_color: [f32; 4],
     /// `(refl_r, refl_g, refl_b, has_noise_tex)`
     pub reflection_color: [f32; 4],
+    /// `(has_depth: 0|1, origin_top_left: 0|1, max_depth = 2400.0, 0.0)`
+    pub depth_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -225,6 +257,9 @@ impl_gfx_pod!(
     SkinBonesUniforms,
     WorldFrameUniforms,
     WorldDrawUniforms,
+    DepthFrameUniforms,
+    DepthDrawUniforms,
+    SsaoUniforms,
     ShadowUniforms,
     BloomUniforms,
     PostFxUniforms,
@@ -243,11 +278,14 @@ const _: () = {
     assert!(size_of::<SkinBonesUniforms>() == 4608);
     assert!(size_of::<WorldFrameUniforms>() == 560);
     assert!(size_of::<WorldDrawUniforms>() == 144);
+    assert!(size_of::<DepthFrameUniforms>() == 144);
+    assert!(size_of::<DepthDrawUniforms>() == 80);
+    assert!(size_of::<SsaoUniforms>() == 64);
     assert!(size_of::<ShadowUniforms>() == 144);
     assert!(size_of::<BloomUniforms>() == 32);
     assert!(size_of::<PostFxUniforms>() == 96);
     assert!(size_of::<SkyUniforms>() == 192);
-    assert!(size_of::<WaterUniforms>() == 208);
+    assert!(size_of::<WaterUniforms>() == 224);
     assert!(size_of::<HudUniforms>() == 16);
     assert!(size_of::<BlitUniforms>() == 16);
     assert!(size_of::<BackdropUniforms>() == 32);

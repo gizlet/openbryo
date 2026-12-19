@@ -70,9 +70,9 @@ pub fn run_test_m10a(
     let t0 = Instant::now();
     println!("=== Milestone M10a E2E Verification ===");
 
-    if PACK_SCHEMA_VERSION < 27 {
+    if PACK_SCHEMA_VERSION < 30 {
         return Err(format!(
-            "expected PACK_SCHEMA_VERSION >= 27, got {PACK_SCHEMA_VERSION}"
+            "expected PACK_SCHEMA_VERSION >= 30, got {PACK_SCHEMA_VERSION}"
         ));
     }
     if MIN_COMPAT_PACK_SCHEMA_VERSION != 13 {
@@ -188,8 +188,40 @@ pub fn run_test_m10a(
                 "{armor_path}: skin subsurface map *_sk.dds was misclassified as glow_map!"
             ));
         }
+
+        // Verify `is_skin` extraction on real FaceGen head / skin NIF AND `env_mask` (`*_m.dds`) on weapon/metal NIF.
+        let head_path = find_vfs_nif(vfs, "headhuman.nif")
+            .ok_or("headhuman.nif not found in BSA VFS")?;
+        let head_bytes = vfs
+            .read(&head_path)
+            .map_err(|e| format!("read {head_path}: {e}"))?;
+        let head_nif = parse_nif(&head_bytes).map_err(|e| format!("parse {head_path}: {e}"))?;
+        let skin_meshes = head_nif.meshes.iter().filter(|m| m.is_skin).count();
+        if skin_meshes == 0 {
+            return Err(format!("{head_path}: expected >= 1 is_skin mesh from SHADER_SKIN / SF_FACEGEN"));
+        }
+
+        let pistol_path = find_vfs_nif(vfs, "9mmpistol.nif")
+            .or_else(|| find_vfs_nif(vfs, "10mmpistol.nif"))
+            .ok_or("9mmpistol.nif / 10mmpistol.nif not found in BSA VFS")?;
+        let pistol_bytes = vfs
+            .read(&pistol_path)
+            .map_err(|e| format!("read {pistol_path}: {e}"))?;
+        let pistol_nif = parse_nif(&pistol_bytes).map_err(|e| format!("parse {pistol_path}: {e}"))?;
+        let env_mask_meshes = pistol_nif
+            .meshes
+            .iter()
+            .filter(|m| {
+                m.env_mask
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().ends_with("_m.dds"))
+            })
+            .count();
+        if env_mask_meshes == 0 {
+            return Err(format!("{pistol_path}: expected >= 1 *_m.dds env_mask mesh"));
+        }
         println!(
-            "[PASS] 2. BSA NIF materials: {neon_path} (glow_meshes={neon_glow_meshes}, emissive={neon_emissive_meshes}), {armor_path} (normal_meshes={armor_normal_meshes}, sk_not_glow=true)"
+            "[PASS] 2. BSA NIF materials: {neon_path} (glow={neon_glow_meshes}, emissive={neon_emissive_meshes}), {armor_path} (normal={armor_normal_meshes}, sk_not_glow=true), {head_path} (is_skin={skin_meshes}), {pistol_path} (env_mask={env_mask_meshes})"
         );
     } else {
         println!("[PASS] 2. BSA NIF materials: skipped raw BSA scan in packed mode");
@@ -396,8 +428,8 @@ pub fn run_test_m10a(
     renderer.upload_scene(&doc_scene, vfs, tex_pack, 256, true);
     let dt_tex_count = renderer.mem_stats.texture_count;
     let dt_stats = renderer.render(&cam, 320, 240, &params);
-    if !renderer.has_desktop_fbo_targets() {
-        return Err("Desktop tier did not allocate scene/bloom/shadow FBOs!".into());
+    if !renderer.has_desktop_fbo_targets() || !renderer.has_desktop_ssao_targets() {
+        return Err("Desktop tier did not allocate scene/bloom/shadow/SSAO FBOs!".into());
     }
     if is_raw && dt_tex_count <= hh_tex_count {
         return Err(format!(
@@ -408,8 +440,8 @@ pub fn run_test_m10a(
     let switched_back = renderer
         .set_render_tier(RenderTier::Handheld)
         .map_err(|e| format!("set_render_tier(Handheld) failed: {e}"))?;
-    if !switched_back || renderer.has_desktop_fbo_targets() {
-        return Err("switching Desktop -> Handheld failed to release Desktop FBOs!".into());
+    if !switched_back || renderer.has_desktop_fbo_targets() || renderer.has_desktop_ssao_targets() {
+        return Err("switching Desktop -> Handheld failed to release Desktop/SSAO FBOs!".into());
     }
     println!(
         "[PASS] 5. Runtime RenderTier switch: Handheld (0 FBOs, {hh_tex_count} tex, {} DC) <-> Desktop (FBOs active, {dt_tex_count} tex, {} DC) -> Handheld (FBOs freed)",
@@ -489,7 +521,7 @@ pub fn run_test_m10a(
         ));
     }
 
-    // Roundtrip a synthetic scene batch with non-default MaterialProps + PointLight::falloff
+    // Roundtrip a synthetic scene batch with non-default MaterialProps (incl. is_skin) + PointLight::falloff
     let mut cell_test_scene = doc_scene.clone();
     let mat_test = MaterialProps {
         normal_map: Some("textures\\architecture\\strip\\neon_n.dds".into()),
@@ -499,6 +531,7 @@ pub fn run_test_m10a(
         spec_strength: 0.85,
         glossiness: 48.0,
         env_scale: 0.65,
+        is_skin: true,
     };
     cell_test_scene.batches.push(MeshBatch {
         texture_path: Some("textures\\architecture\\strip\\neon.dds".into()),
@@ -540,8 +573,9 @@ pub fn run_test_m10a(
         || (rt_mat.spec_strength - 0.85).abs() > 1e-3
         || (rt_mat.glossiness - 48.0).abs() > 1e-2
         || (rt_mat.env_scale - 0.65).abs() > 1e-3
+        || !rt_mat.is_skin
     {
-        return Err(format!("v27 obcell MaterialProps mismatch: {rt_mat:?}"));
+        return Err(format!("v30 obcell MaterialProps mismatch: {rt_mat:?}"));
     }
     let rt_light = rt_scene
         .point_lights
@@ -551,36 +585,50 @@ pub fn run_test_m10a(
         return Err(format!("v27 obcell PointLight::falloff mismatch: {}", rt_light.falloff));
     }
 
-    // Verify backward compatibility with existing Pack v25 full-map pack if present on disk!
-    let v25_path = Path::new(
-        "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
-    );
-    let mut v25_msg = "not present locally".to_string();
-    if v25_path.is_dir() {
-        let ds = PackedDataset::try_open(v25_path)
-            .map_err(|e| format!("v25 try_open failed: {e}"))?
-            .ok_or("v25 path did not detect as PackedDataset")?;
-        let v25_ver = ds.manifest().version;
-        let _v25_esm = ds
-            .load_esm_index()
-            .map_err(|e| format!("v25 load_esm_index failed: {e}"))?;
-        let v25_doc = ds
-            .try_load_scene("WastelandNV", &CellTarget::Name("GSDocMitchellHouse".into()))
-            .map_err(|e| format!("v25 try_load_scene GSDocMitchellHouse failed: {e}"))?
-            .ok_or("v25 GSDocMitchellHouse cell not found in pack")?;
-        if v25_doc.batches.is_empty() {
-            return Err("v25 GSDocMitchellHouse decoded 0 batches".into());
+    // Verify backward compatibility with existing Pack v25 (m7b) AND Pack v29 (m11) full packs!
+    let mut compat_msgs = Vec::new();
+    for (label, raw_path) in [
+        (
+            "v25",
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
+        ),
+        (
+            "v29",
+            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m11-fullpack/data",
+        ),
+    ] {
+        let p = Path::new(raw_path);
+        if p.is_dir() {
+            let ds = PackedDataset::try_open(p)
+                .map_err(|e| format!("{label} try_open failed: {e}"))?
+                .ok_or_else(|| format!("{label} path did not detect as PackedDataset"))?;
+            let ver = ds.manifest().version;
+            let _esm = ds
+                .load_esm_index()
+                .map_err(|e| format!("{label} load_esm_index failed: {e}"))?;
+            let doc = ds
+                .try_load_scene("WastelandNV", &CellTarget::Name("GSDocMitchellHouse".into()))
+                .map_err(|e| format!("{label} try_load_scene GSDocMitchellHouse failed: {e}"))?
+                .ok_or_else(|| format!("{label} GSDocMitchellHouse cell not found in pack"))?;
+            if doc.batches.is_empty() {
+                return Err(format!("{label} GSDocMitchellHouse decoded 0 batches"));
+            }
+            let vm_count = ds.meshes().map(|m| m.len()).unwrap_or(0);
+            compat_msgs.push(format!(
+                "v{ver} OK ({} batches, {} lights, {} obmsh)",
+                doc.batches.len(),
+                doc.point_lights.len(),
+                vm_count,
+            ));
+        } else {
+            compat_msgs.push(format!("{label}: not present locally"));
         }
-        v25_msg = format!(
-            "v{v25_ver} OK ({} batches, {} lights)",
-            v25_doc.batches.len(),
-            v25_doc.point_lights.len()
-        );
     }
 
     println!(
-        "[PASS] 7. Pack v27 roundtrip (obidx EFSH={}, TX01={rt_tx01}, TX03={rt_tx03}; obcell MaterialProps + falloff) & Pack v25 compat ({v25_msg})",
-        rt_esm.effect_shaders.len()
+        "[PASS] 7. Pack v30 roundtrip (obidx EFSH={}, TX01={rt_tx01}, TX03={rt_tx03}; obcell MaterialProps+is_skin+falloff) & backward compat [{}]",
+        rt_esm.effect_shaders.len(),
+        compat_msgs.join("; ")
     );
     println!(
         "=== Milestone M10a PASSED in {:.2}s ===",

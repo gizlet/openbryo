@@ -34,7 +34,7 @@ use crate::obmsh::{write_mesh_pack, PackedMesh};
 use crate::obstm::{
     StaticCollisionTri, StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef,
 };
-use crate::obtex::write_texture_pack;
+use crate::obtex::{write_texture_pack_sharded, DEFAULT_TEX_SHARD_BYTES};
 use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video};
 use crate::obvox::{make_voice_pack_key, LipPackWriter, VoiceFormat, VoicePackWriter};
 use crate::optimize::{
@@ -810,10 +810,13 @@ pub struct PackConfig {
     /// Optional standalone SFX archive mode: `Some(true)` writes `.openbryo/sfx.obvox`,
     /// `Some(false)` extracts loose WAVs, `None` defaults to `true` for `mojave-all`/`all-worlds`.
     pub pack_sfx: Option<bool>,
-    /// Optional max byte size (MiB) per `voices*.obvox` / `voices*.oblip` shard before rotating.
+    /// Optional max byte size (MiB) per `voices*.obvox` / `voices*.oblip` / `textures*.obtex` shard.
     pub max_archive_mb: Option<u32>,
     /// Optional auxiliary PBR map packing mode (`--pbr-maps none|glow|all`, default `glow`).
     pub pbr_maps: PbrMapsMode,
+    /// Optional max dimension for world auxiliary PBR maps (`_n/_g/_m`, `--max-pbr-tex`, default `512`).
+    /// Close-up weapons, actors, and 1st-person hands/Pip-Boy retain full `max_tex`.
+    pub max_pbr_tex: Option<u32>,
 }
 
 impl PackConfig {
@@ -850,6 +853,7 @@ impl PackConfig {
             pack_sfx: None,
             max_archive_mb: None,
             pbr_maps: PbrMapsMode::Glow,
+            max_pbr_tex: None,
         }
     }
 }
@@ -1681,6 +1685,21 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
                 needed_textures.insert(normalize_vfs_path(&resolved));
             }
+            if let Some(txst) = esm.texture_sets.get(&alt.txst_id) {
+                if matches!(cfg.pbr_maps, PbrMapsMode::Glow | PbrMapsMode::All) {
+                    if let Some(g) = txst.glow_map.as_deref() {
+                        needed_textures.insert(normalize_vfs_path(g));
+                    }
+                }
+                if matches!(cfg.pbr_maps, PbrMapsMode::All) {
+                    if let Some(n) = txst.normal_map.as_deref() {
+                        needed_textures.insert(normalize_vfs_path(n));
+                    }
+                    if let Some(m) = txst.env_mask.as_deref() {
+                        needed_textures.insert(normalize_vfs_path(m));
+                    }
+                }
+            }
         }
     }
     let mut fp_nif_entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1696,6 +1715,11 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                     if let Some(tp) = m.diffuse_texture.as_deref() {
                         needed_textures.insert(normalize_vfs_path(tp));
                     }
+                    collect_material_textures(
+                        &MaterialProps::from_nif_mesh(m),
+                        cfg.pbr_maps,
+                        &mut needed_textures,
+                    );
                 }
             }
         }
@@ -2042,6 +2066,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         encoded: Option<EncodedEtc2Texture>,
     }
 
+    let world_pbr_cap = cfg.max_pbr_tex.unwrap_or(512).min(cfg.max_tex);
     let process_one = |p: &str| -> TexJobOut {
         let Ok(raw) = vfs.read(p) else {
             return TexJobOut {
@@ -2055,6 +2080,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         let is_backdrop = is_fullscreen_backdrop_tex(p);
         let eff_max_tex = if is_backdrop {
             cfg.max_tex.max(1024)
+        } else if is_world_aux_pbr_tex(p) {
+            world_pbr_cap
         } else {
             cfg.max_tex
         };
@@ -2124,8 +2151,13 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
 
     let texture_count = encoded_entries.len();
-    let textures_bytes =
-        write_texture_pack(pack_dir.join("textures.obtex"), encoded_entries)? as u64;
+    let tex_shard_limit = max_archive_bytes.unwrap_or(DEFAULT_TEX_SHARD_BYTES);
+    let (textures_bytes_sz, _tex_shards) = write_texture_pack_sharded(
+        pack_dir.join("textures.obtex"),
+        encoded_entries,
+        Some(tex_shard_limit),
+    )?;
+    let textures_bytes = textures_bytes_sz as u64;
     let textures_secs = t_tex.elapsed().as_secs_f64();
 
     // 5. Copy/hardlink runtime audio (ambient + front-end themes + Mojave Music Radio) and optional hybrid fallback files.
@@ -2847,6 +2879,25 @@ fn sanitize_key(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Returns `true` for world-space auxiliary PBR maps (`_n/_g/_m/_e`) that can safely be capped at
+/// `--max-pbr-tex` (default `512`) while hero close-up assets (weapons, characters, armor, Pip-Boy)
+/// keep full `--max-tex` resolution.
+fn is_world_aux_pbr_tex(norm_path: &str) -> bool {
+    let low = norm_path.to_ascii_lowercase();
+    let is_aux = low.ends_with("_n.dds")
+        || low.ends_with("_g.dds")
+        || low.ends_with("_m.dds")
+        || low.ends_with("_e.dds");
+    if !is_aux {
+        return false;
+    }
+    let is_hero = low.starts_with("textures\\weapons\\")
+        || low.starts_with("textures\\characters\\")
+        || low.starts_with("textures\\armor\\")
+        || low.starts_with("textures\\pipboy3000\\");
+    !is_hero
 }
 
 fn collect_material_textures(

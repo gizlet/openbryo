@@ -892,8 +892,8 @@ fn verify_pillar_2_all_108_signatures(
     esm: &EsmIndex,
     data_dir: &Path,
 ) -> Result<(), String> {
-    if PACK_SCHEMA_VERSION != 29 {
-        return Err(format!("expected PACK_SCHEMA_VERSION == 29, got {PACK_SCHEMA_VERSION}"));
+    if PACK_SCHEMA_VERSION < 29 {
+        return Err(format!("expected PACK_SCHEMA_VERSION >= 29, got {PACK_SCHEMA_VERSION}"));
     }
     if MIN_COMPAT_PACK_SCHEMA_VERSION != 13 {
         return Err(format!(

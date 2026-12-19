@@ -228,7 +228,9 @@ struct CliArgs {
     world: String,
     radius: i32,
     max_tex: u32,
+    max_tex_explicit: bool,
     compact_tex: bool,
+    compact_tex_explicit: bool,
     width: i32,
     height: i32,
     hour: f32,
@@ -299,6 +301,29 @@ struct CliArgs {
     cam_override: Option<(Vec3, f32, f32)>,
 }
 
+#[inline]
+fn effective_tex_opts(
+    max_tex: u32,
+    max_tex_explicit: bool,
+    compact_tex: bool,
+    compact_tex_explicit: bool,
+    tier: RenderTier,
+) -> (u32, bool) {
+    let eff_max = if max_tex_explicit {
+        max_tex
+    } else if tier.is_desktop() {
+        1024
+    } else {
+        512
+    };
+    let eff_compact = if compact_tex_explicit {
+        compact_tex
+    } else {
+        !tier.is_desktop()
+    };
+    (eff_max, eff_compact)
+}
+
 impl CliArgs {
     fn is_cli_only(&self) -> bool {
         self.headless_stats
@@ -348,7 +373,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut world = String::new();
     let mut radius = 1i32;
     let mut max_tex = 512u32;
+    let mut max_tex_explicit = false;
     let mut compact_tex = true;
+    let mut compact_tex_explicit = false;
     let mut width = 1280i32;
     let mut height = 720i32;
     let mut hour = 15.5f32;
@@ -442,9 +469,16 @@ fn parse_args() -> Result<CliArgs, String> {
             "--max-tex" => {
                 let v = args.next().ok_or("--max-tex requires an integer")?;
                 max_tex = v.parse().map_err(|_| format!("invalid --max-tex: {v}"))?;
+                max_tex_explicit = true;
             }
-            "--compact-tex" => compact_tex = true,
-            "--no-compact-tex" => compact_tex = false,
+            "--compact-tex" => {
+                compact_tex = true;
+                compact_tex_explicit = true;
+            }
+            "--no-compact-tex" => {
+                compact_tex = false;
+                compact_tex_explicit = true;
+            }
             "--width" => {
                 let v = args.next().ok_or("--width requires an integer")?;
                 width = v.parse().map_err(|_| format!("invalid --width: {v}"))?;
@@ -592,7 +626,9 @@ fn parse_args() -> Result<CliArgs, String> {
         world,
         radius,
         max_tex,
+        max_tex_explicit,
         compact_tex,
+        compact_tex_explicit,
         width,
         height,
         hour: hour.rem_euclid(24.0),
@@ -8288,11 +8324,21 @@ fn main() {
             pipes_ms = t_pipes.elapsed().as_secs_f64() * 1000.0;
             (w, r, None, None)
         };
+    if renderer.render_tier().is_desktop() {
+        if !args.max_tex_explicit {
+            args.max_tex = 1024;
+        }
+        if !args.compact_tex_explicit {
+            args.compact_tex = false;
+        }
+    }
     let (gl_renderer, gl_version) = renderer.gl_info();
     let backend = renderer.gfx_caps().backend;
     println!(
-        "GFX: [{backend:?}] {gl_renderer} | {gl_version} | Tier: {} | Font: {} | Lang: {}",
+        "GFX: [{backend:?}] {gl_renderer} | {gl_version} | Tier: {} | Tex: {}px{} | Font: {} | Lang: {}",
         renderer.render_tier().as_str(),
+        args.max_tex,
+        if args.compact_tex { " RGB565" } else { " RGBA8" },
         renderer.hud_font_name(),
         lang.code()
     );
@@ -8618,22 +8664,29 @@ fn main() {
 
         skin_bufs_ref.clear();
         let t_up = Instant::now();
+        let (eff_max_tex, eff_compact_tex) = effective_tex_opts(
+            args.max_tex,
+            args.max_tex_explicit,
+            args.compact_tex,
+            args.compact_tex_explicit,
+            renderer_ref.render_tier(),
+        );
         upload_scene_and_water(
             renderer_ref,
             &scene,
             &esm,
             &vfs,
             tex_pack,
-            args.max_tex,
-            args.compact_tex,
+            eff_max_tex,
+            eff_compact_tex,
         );
         renderer_ref.set_viewmodel_weapon(
             &vfs,
             tex_pack,
             mesh_pack,
             active_viewmodel_model(&esm, rpg_st),
-            args.max_tex,
-            args.compact_tex,
+            eff_max_tex,
+            eff_compact_tex,
         );
         println!(
             "Uploaded GPU resources in {:.1} ms: {} textures, {:.2} MiB VRAM",
@@ -17537,6 +17590,13 @@ fn main() {
                             match renderer.set_render_tier(new_tier) {
                                 Ok(tier_changed) => {
                                     if tier_changed {
+                                        let (eff_max_tex, eff_compact_tex) = effective_tex_opts(
+                                            args.max_tex,
+                                            args.max_tex_explicit,
+                                            args.compact_tex,
+                                            args.compact_tex_explicit,
+                                            renderer.render_tier(),
+                                        );
                                         actor_skin_bufs.clear();
                                         upload_scene_and_water(
                                             &mut renderer,
@@ -17544,16 +17604,16 @@ fn main() {
                                             &esm,
                                             &vfs,
                                             tex_pack,
-                                            args.max_tex,
-                                            args.compact_tex,
+                                            eff_max_tex,
+                                            eff_compact_tex,
                                         );
                                         if let Some(pa) = player_actor.as_ref() {
                                             renderer.set_player_actor(
                                                 &vfs,
                                                 tex_pack,
                                                 Some(pa),
-                                                args.max_tex,
-                                                args.compact_tex,
+                                                eff_max_tex,
+                                                eff_compact_tex,
                                             );
                                         }
                                     }

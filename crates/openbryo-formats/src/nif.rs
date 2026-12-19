@@ -175,6 +175,7 @@ pub struct NifMesh {
     pub envmap_scale: f32,
     pub shader_flags: u32,
     pub has_glow_map: bool,
+    pub is_skin: bool,
     pub alpha_mode: NifAlphaMode,
     pub double_sided: bool,
     pub use_vertex_colors: bool,
@@ -1391,6 +1392,7 @@ struct ParsedShaderProp {
     envmap_scale: f32,
     shader_flags: u32,
     has_glow_map: bool,
+    is_skin: bool,
     double_sided: bool,
     use_vertex_colors: bool,
     is_water_or_emissive_skip: bool,
@@ -2466,6 +2468,7 @@ impl<'a> NifContext<'a> {
                 let mut envmap_scale = 0.0f32;
                 let mut shader_flags = 0u32;
                 let mut has_glow_map = false;
+                let mut is_skin = false;
                 let mut alpha_mode = NifAlphaMode::Opaque;
                 let mut double_sided = false;
                 let mut use_vertex_colors = false;
@@ -2502,6 +2505,7 @@ impl<'a> NifContext<'a> {
                                 envmap_scale = envmap_scale.max(sp.envmap_scale);
                                 shader_flags |= sp.shader_flags;
                                 has_glow_map |= sp.has_glow_map;
+                                is_skin |= sp.is_skin;
                                 double_sided |= sp.double_sided;
                                 use_vertex_colors |= sp.use_vertex_colors;
                                 skip_mesh |= sp.is_water_or_emissive_skip;
@@ -2678,6 +2682,7 @@ impl<'a> NifContext<'a> {
                     envmap_scale,
                     shader_flags,
                     has_glow_map,
+                    is_skin,
                     alpha_mode,
                     double_sided,
                     use_vertex_colors: use_vertex_colors && gdata.has_vcolors,
@@ -3774,6 +3779,7 @@ impl<'a> NifContext<'a> {
             envmap_scale,
             shader_flags,
             has_glow_map,
+            is_skin: is_skin_shader,
             double_sided: (shader_flags_2 & SF2_DOUBLE_SIDED) != 0,
             use_vertex_colors: (shader_flags_2 & SF2_VERTEX_COLORS) != 0
                 || (shader_flags & SF_VERTEX_COLORS) != 0,

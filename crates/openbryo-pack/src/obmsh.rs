@@ -10,7 +10,9 @@ use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use openbryo_world::MeshBatch;
 
 use crate::binio::{BinReader, BinWriter};
-use crate::obcell::{read_mesh_batches, write_mesh_batches};
+use crate::obcell::{
+    read_mesh_batches, read_mesh_batches_quantized, write_mesh_batches_quantized,
+};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBMSH_MAGIC: &[u8; 8] = b"OBMSH01\0";
@@ -53,7 +55,11 @@ impl MeshPack {
         for _ in 0..count {
             let norm = r.read_str()?;
             let aabb = r.read_aabb()?;
-            let batches = read_mesh_batches(&mut r)?;
+            let batches = if version >= 30 {
+                read_mesh_batches_quantized(&mut r)?
+            } else {
+                read_mesh_batches(&mut r)?
+            };
             let sighting_node = if version >= 26 && r.remaining() >= 1 {
                 if r.read_bool()? {
                     Some(r.read_vec3()?)
@@ -104,7 +110,7 @@ pub fn write_mesh_pack<P: AsRef<Path>>(path: P, mut meshes: Vec<PackedMesh>) -> 
     for m in &meshes {
         w.write_str(&m.path);
         w.write_aabb(&m.aabb);
-        write_mesh_batches(&mut w, &m.batches);
+        write_mesh_batches_quantized(&mut w, &m.batches);
         w.write_bool(m.sighting_node.is_some());
         if let Some(sn) = m.sighting_node {
             w.write_vec3(sn);
@@ -116,4 +122,85 @@ pub fn write_mesh_pack<P: AsRef<Path>>(path: P, mut meshes: Vec<PackedMesh>) -> 
     }
     fs::write(path.as_ref(), &bytes)?;
     Ok(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obcell::write_mesh_batches;
+    use openbryo_world::{AlphaMode, MaterialProps, Vertex};
+
+    fn sample_batch(mat: MaterialProps) -> MeshBatch {
+        MeshBatch {
+            vertices: vec![
+                Vertex { pos: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], color: [255; 4] },
+                Vertex { pos: [8.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], color: [255; 4] },
+                Vertex { pos: [0.0, 8.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], color: [255; 4] },
+            ],
+            indices: vec![0, 1, 2],
+            texture_path: Some("textures\\weapons\\1handpistol\\9mmpistol.dds".into()),
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            unlit: false,
+            layer: 0,
+            aabb: Aabb { min: Vec3::ZERO, max: Vec3::new(8.0, 8.0, 1.0) },
+            max_draw_dist: 0.0,
+            material: mat,
+        }
+    }
+
+    #[test]
+    fn obmsh_v30_preserves_viewmodel_material_props_and_reads_legacy_v29() {
+        let dir = std::env::temp_dir().join(format!("openbryo_obmsh_v30_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mat = MaterialProps {
+            normal_map: Some("textures\\weapons\\1handpistol\\9mmpistol_n.dds".into()),
+            glow_map: None,
+            env_mask: Some("textures\\weapons\\1handpistol\\9mmpistol_m.dds".into()),
+            emissive_color: [0.15, 0.45, 0.20],
+            spec_strength: 0.78,
+            glossiness: 52.0,
+            env_scale: 0.90,
+            is_skin: true,
+        };
+        let mesh = PackedMesh {
+            path: "meshes\\weapons\\1handpistol\\9mmpistol.nif".into(),
+            aabb: Aabb { min: Vec3::ZERO, max: Vec3::new(8.0, 8.0, 1.0) },
+            batches: vec![sample_batch(mat.clone())],
+            sighting_node: Some(Vec3::new(1.5, 2.5, 3.5)),
+        };
+
+        let p30 = dir.join("meshes_v30.obmsh");
+        write_mesh_pack(&p30, vec![mesh.clone()]).unwrap();
+        let loaded = MeshPack::open(&p30).unwrap();
+        let got = loaded.get("meshes/weapons/1handpistol/9mmpistol.nif").unwrap();
+        assert_eq!(got.sighting_node, Some(Vec3::new(1.5, 2.5, 3.5)));
+        let got_mat = &got.batches[0].material;
+        assert_eq!(got_mat.normal_map, mat.normal_map);
+        assert_eq!(got_mat.env_mask, mat.env_mask);
+        assert!((got_mat.spec_strength - 0.78).abs() < 1e-4);
+        assert!((got_mat.glossiness - 52.0).abs() < 1e-3);
+        assert!((got_mat.env_scale - 0.90).abs() < 1e-4);
+        assert!(got_mat.is_skin);
+
+        // Synthesize a legacy v29 .obmsh payload using unquantized write_mesh_batches and verify decode.
+        let mut w29 = BinWriter::with_capacity(4096);
+        w29.write_bytes(OBMSH_MAGIC);
+        w29.write_u32(29);
+        w29.write_u32(1);
+        w29.write_str(&mesh.path);
+        w29.write_aabb(&mesh.aabb);
+        write_mesh_batches(&mut w29, &mesh.batches);
+        w29.write_bool(true);
+        w29.write_vec3(Vec3::new(1.5, 2.5, 3.5));
+        let legacy = MeshPack::decode(&w29.into_bytes()).unwrap();
+        let legacy_got = legacy.get(&mesh.path).unwrap();
+        assert_eq!(legacy_got.batches.len(), 1);
+        assert_eq!(legacy_got.sighting_node, Some(Vec3::new(1.5, 2.5, 3.5)));
+        assert!(!legacy_got.batches[0].material.is_skin);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

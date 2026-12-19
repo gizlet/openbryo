@@ -14,29 +14,37 @@ struct WaterUniforms {
     deep_color: vec4<f32>,
     // (refl_r, refl_g, refl_b, has_noise_tex)
     reflection_color: vec4<f32>,
+    // (has_depth: 0|1, origin_top_left: 0|1, max_depth = 2400.0, 0.0)
+    depth_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_water: WaterUniforms;
 @group(1) @binding(0) var u_noise_tex: texture_2d<f32>;
 @group(1) @binding(1) var u_noise_smp: sampler;
+@group(1) @binding(2) var u_depth_tex: texture_2d<f32>;
+@group(1) @binding(3) var u_depth_smp: sampler;
 
 struct WaterOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_xy: vec2<f32>,
     @location(1) rel_pos: vec3<f32>,
     @location(2) dist: f32,
+    @location(3) clip_xyw: vec3<f32>,
 };
 
 @vertex
 fn vs_main(@location(0) pos: vec3<f32>) -> WaterOut {
     let rel = pos - u_water.cam_pos_time.xyz;
-    var clip = u_water.view_proj * vec4<f32>(pos, 1.0);
+    let raw_clip = u_water.view_proj * vec4<f32>(pos, 1.0);
+    var clip = raw_clip;
     clip.z = clip.z * 0.5 + clip.w * 0.5;
     var out: WaterOut;
     out.clip_pos = clip;
     out.world_xy = pos.xy * 0.0022;
     out.rel_pos = rel;
     out.dist = length(rel);
+    // Perspective clip.w == linear eye_z for Mat4::perspective.
+    out.clip_xyw = vec3<f32>(raw_clip.x, raw_clip.y, raw_clip.w);
     return out;
 }
 
@@ -57,34 +65,78 @@ fn fs_main(inp: WaterOut) -> @location(0) vec4<f32> {
     let grad_xy = vec2<f32>((s1.r - s1x) + (s2.r - s2x), (s1.r - s1y) + (s2.r - s2y)) * 2.6;
     let norm_xy = ((s1.xy * 2.0 - vec2<f32>(1.0)) + (s2.xy * 2.0 - vec2<f32>(1.0))) * 0.22;
 
-    // Subtle analytical long-wave swell combined with dual-scrolling WATR noise ripples.
-    let swell_x = sin(inp.world_xy.x * 14.0 + t * 1.3 + sin(inp.world_xy.y * 9.0 - t * 0.7)) * 0.065;
-    let swell_y = cos(inp.world_xy.y * 16.0 - t * 1.5 + cos(inp.world_xy.x * 11.0 + t * 0.9)) * 0.065;
-    let ripple_xy = mix(grad_xy, norm_xy, is_normal) + vec2<f32>(swell_x, swell_y);
+    // Distance-attenuated ripples suppress horizon aliasing and shimmer cleanly on both tiers.
+    let ripple_fade = 1.0 - smoothstep(1400.0, 5200.0, inp.dist);
+    let swell_x = sin(inp.world_xy.x * 14.0 + t * 1.3 + sin(inp.world_xy.y * 9.0 - t * 0.7)) * 0.075;
+    let swell_y = cos(inp.world_xy.y * 16.0 - t * 1.5 + cos(inp.world_xy.x * 11.0 + t * 0.9)) * 0.075;
+    let ripple_xy = (mix(grad_xy, norm_xy, is_normal) + vec2<f32>(swell_x, swell_y)) * mix(0.20, 1.0, ripple_fade);
     let n = normalize(vec3<f32>(ripple_xy.x, ripple_xy.y, 1.0));
 
     let v = normalize(-inp.rel_pos);
-    let ndv = max(dot(n, v), 0.0);
-    let fresnel = pow(max(1.0 - ndv, 1e-4), 3.0);
+    let ndv = clamp(dot(n, v), 0.0, 1.0);
+    // Physically accurate water Schlick Fresnel (F0 = 0.02).
+    let fresnel = 0.02 + 0.98 * pow(max(1.0 - ndv, 1e-4), 5.0);
 
-    // Data-driven WATR underwater fog/depth absorption transitioning shallow -> deep color.
     let wf_near = u_water.fog_range.z;
     let wf_far = max(u_water.fog_range.w, wf_near + 80.0);
     let depth_proxy = clamp((inp.dist * 0.55 - wf_near) / (wf_far - wf_near), 0.0, 1.0);
     let height_h = (s1.r + s2.r) * 0.5;
-    let wave_mix = clamp(depth_proxy * 0.60 + height_h * 0.40, 0.0, 1.0);
-    let water_body = mix(u_water.shallow_color.rgb, u_water.deep_color.rgb, wave_mix);
+
+    // Desktop depth-softened shoreline, Beer-Lambert absorption, and animated lapping foam.
+    var shore_alpha = 1.0;
+    var foam = 0.0;
+    var body_mix = clamp(depth_proxy * 0.60 + height_h * 0.40, 0.0, 1.0);
+    if (u_water.depth_params.x > 0.5 && inp.clip_xyw.z > 0.5) {
+        let ndc_xy = inp.clip_xyw.xy / inp.clip_xyw.z;
+        let otl = u_water.depth_params.y;
+        let d_uv = clamp(
+            vec2<f32>(
+                ndc_xy.x * 0.5 + 0.5,
+                select(ndc_xy.y * 0.5 + 0.5, 0.5 - ndc_xy.y * 0.5, otl > 0.5),
+            ),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
+        let dn = textureSampleLevel(u_depth_tex, u_depth_smp, d_uv, 0.0);
+        let hi = floor(dn.r * 255.0 + 0.5);
+        let lo = floor(dn.g * 255.0 + 0.5);
+        let sd = (hi * 256.0 + lo) / 65535.0;
+        let max_d = u_water.depth_params.z;
+        // Guard against sky sentinel (`>= 0.990`), viewmodel sentinel (`<= 0.0005`), and water beyond depth prepass range!
+        if (sd > 0.0005 && sd < 0.990 && inp.clip_xyw.z < max_d * 0.97) {
+            let scene_ez = sd * max_d;
+            let depth_valid = 1.0 - smoothstep(max_d * 0.84, max_d * 0.97, inp.clip_xyw.z);
+            let water_depth = max(scene_ez - inp.clip_xyw.z, 0.0);
+            shore_alpha = mix(1.0, smoothstep(0.0, 24.0, water_depth), depth_valid);
+            let beer_lambert = 1.0 - exp(-water_depth * 0.012);
+            let depth_body = clamp(beer_lambert * 0.85 + height_h * 0.15, 0.0, 1.0);
+            body_mix = mix(body_mix, depth_body, depth_valid);
+            let lap_wave = sin(water_depth * 0.36 - t * 2.6 + height_h * 5.0) * 0.5 + 0.5;
+            let foam_band = smoothstep(34.0, 2.5, water_depth) * smoothstep(0.0, 3.0, water_depth);
+            foam = foam_band * smoothstep(0.28, 0.74, height_h * 0.58 + lap_wave * 0.52) * 0.85 * depth_valid;
+        } else {
+            body_mix = clamp(max(depth_proxy, 0.72) * 0.78 + height_h * 0.22, 0.0, 1.0);
+        }
+    }
+
+    let water_body = mix(u_water.shallow_color.rgb, u_water.deep_color.rgb, body_mix);
 
     // Fresnel sky + WATR reflection tint.
-    let refl_sky = mix(u_water.sky_color.rgb, u_water.reflection_color.rgb, 0.35) * 0.95;
-    let refl_amt = clamp((0.16 + fresnel * 0.74) * mix(0.45, 1.0, u_water.deep_color.w), 0.0, 0.88);
+    let refl_sky = mix(u_water.sky_color.rgb, u_water.reflection_color.rgb, 0.35) * 0.98;
+    let refl_amt = clamp((0.08 + fresnel * 0.84) * mix(0.45, 1.0, u_water.deep_color.w), 0.0, 0.90);
     let base = mix(water_body, refl_sky, refl_amt);
 
-    // Crisp sun specular sparkle across ripple facets.
+    // Crisp dual-lobe sun specular glitter across ripple facets.
     let h = normalize(u_water.sun_dir.xyz + v);
-    let spec_broad = pow(max(dot(n, h), 1e-4), 32.0) * 0.40;
-    let spec_sharp = pow(max(dot(n, h), 1e-4), 140.0) * 1.35;
-    let lit = base + u_water.sun_color.rgb * (spec_broad + spec_sharp);
+    let ndh = max(dot(n, h), 1e-4);
+    let spec_broad = pow(ndh, 36.0) * 0.35;
+    let spec_glitter = pow(ndh, 320.0) * 2.2 * mix(0.30, 1.0, ripple_fade);
+    var lit = base + u_water.sun_color.rgb * (spec_broad + spec_glitter);
+
+    if (foam > 0.005) {
+        let foam_col = vec3<f32>(0.90, 0.93, 0.91) * (u_water.sun_color.rgb * 0.52 + u_water.sky_color.rgb * 0.28 + vec3<f32>(0.28));
+        lit = mix(lit, foam_col, foam);
+    }
 
     let fog = clamp(
         (inp.dist - u_water.fog_range.x) / max(u_water.fog_range.y - u_water.fog_range.x, 1.0),
@@ -93,6 +145,7 @@ fn fs_main(inp: WaterOut) -> @location(0) vec4<f32> {
     );
     let final_rgb = mix(lit, u_water.fog_color.rgb, fog);
     let base_op = clamp(u_water.shallow_color.w, 0.35, 0.96);
-    let final_alpha = clamp(mix(base_op, 0.96, fresnel * 0.65 + fog * 0.35), 0.45, 0.96);
+    let body_alpha = clamp(mix(base_op, 0.96, fresnel * 0.65 + fog * 0.35), 0.45, 0.96);
+    let final_alpha = clamp(max(body_alpha * shore_alpha, foam * 0.85), 0.0, 0.96);
     return vec4<f32>(final_rgb, final_alpha);
 }
