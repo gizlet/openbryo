@@ -16,7 +16,7 @@ use flate2::{Compression, Decompress, FlushDecompress};
 use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
 };
-use openbryo_formats::math::{Aabb, Vec3};
+use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{NifFurnitureMarker, NifSkeleton, SkeletonNode};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
@@ -26,8 +26,8 @@ use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
     DoorInstance, FurnitureInstance, PointLight, Scene, SceneMarker, SceneSoundEmitter, SceneStats,
-    SwingDoorInstance, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
-    WorldItemInstance,
+    SwingDoorInstance, SwingDoorPart, TargetBottleInstance, TerminalInstance, TriggerVolume,
+    WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -448,6 +448,21 @@ pub fn encode_scene_raw_v17(
         w.write_bool(em.radius_override.is_some());
         if let Some(rad) = em.radius_override {
             w.write_f32(rad);
+        }
+    }
+
+    // Pack v26+ trailing animated swinging/sliding door parts (`rot`, `scale`, `open_duration`, `parts`)
+    w.write_u32(scene.swing_doors.len() as u32);
+    for sd in &scene.swing_doors {
+        w.write_f32x3(sd.rot);
+        w.write_f32(sd.scale);
+        w.write_f32(sd.open_duration);
+        w.write_u16(sd.parts.len().min(u16::MAX as usize) as u16);
+        for part in sd.parts.iter().take(u16::MAX as usize) {
+            w.write_transform(&part.parent_xform);
+            w.write_transform(&part.closed_local);
+            w.write_transform(&part.open_local);
+            write_mesh_batches(&mut w, &part.batches);
         }
     }
 
@@ -1057,8 +1072,160 @@ fn decode_scene_raw(
         building_footprints.push([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]);
     }
 
-    let (batches, collider) = if is_v17 {
-        let (terrain, mut collider_tris) = read_collider_v17(&mut r)?;
+    let collider_v17_raw = if is_v17 {
+        Some(read_collider_v17(&mut r)?)
+    } else {
+        None
+    };
+    let legacy_collider = if !is_v17 {
+        Some(read_collider(&mut r)?)
+    } else {
+        None
+    };
+    let mut stats = read_stats(&mut r)?;
+    let extra_water_planes = if version >= 21 && r.remaining() >= 5 {
+        let primary_water_id = r.read_opt_u32()?;
+        if let Some(wp) = water.as_mut() {
+            wp.water_id = primary_water_id;
+        }
+        let ew_len = r.read_u32()? as usize;
+        let mut ews = Vec::with_capacity(ew_len);
+        for _ in 0..ew_len {
+            ews.push(WaterPlane {
+                height: r.read_f32()?,
+                min_x: r.read_f32()?,
+                max_x: r.read_f32()?,
+                min_y: r.read_f32()?,
+                max_y: r.read_f32()?,
+                water_id: r.read_opt_u32()?,
+            });
+        }
+        ews
+    } else {
+        Vec::new()
+    };
+    let mut swing_doors = if version >= 22 && r.remaining() >= 4 {
+        let sd_len = r.read_u32()? as usize;
+        let mut sds = Vec::with_capacity(sd_len.min(4096));
+        for _ in 0..sd_len {
+            let refr_form_id = r.read_u32()?;
+            let base_id = r.read_u32()?;
+            let name = r.read_str()?;
+            let pos = r.read_vec3()?;
+            let rot_z = r.read_f32()?;
+            let aabb = r.read_aabb()?;
+            let open_sound_path = r.read_opt_str()?;
+            let close_sound_path = r.read_opt_str()?;
+            let lock = read_opt_lock(&mut r)?;
+            let owner_id = r.read_opt_u32()?;
+            sds.push(SwingDoorInstance {
+                refr_form_id,
+                base_id,
+                name,
+                pos,
+                rot: [0.0, 0.0, rot_z],
+                rot_z,
+                scale: 1.0,
+                open_duration: 0.85,
+                aabb,
+                open_sound_path,
+                close_sound_path,
+                lock,
+                owner_id,
+                is_open: false,
+                open_progress: 0.0,
+                parts: Vec::new(),
+            });
+        }
+        sds
+    } else {
+        Vec::new()
+    };
+    if version >= 23 && r.remaining() >= 4 {
+        let an = r.read_u32()? as usize;
+        for i in 0..an {
+            let dead = r.read_u8()? != 0;
+            let wid = r.read_opt_u32()?;
+            if let Some(a) = actors.get_mut(i) {
+                a.initially_dead = dead;
+                a.equipped_weapon_id = wid;
+            }
+        }
+        if r.remaining() >= 4 {
+            let fn_cnt = r.read_u32()? as usize;
+            for i in 0..fn_cnt {
+                let mn = r.read_u16()? as usize;
+                let mut mlist = Vec::with_capacity(mn.min(64));
+                for _ in 0..mn {
+                    mlist.push(NifFurnitureMarker {
+                        offset: r.read_vec3()?,
+                        orientation_rad: r.read_f32()?,
+                        pos_ref_1: r.read_u8()?,
+                        pos_ref_2: r.read_u8()?,
+                    });
+                }
+                if let Some(f) = furniture.get_mut(i) {
+                    f.markers = mlist;
+                }
+            }
+        }
+    }
+    let mut sound_emitters = Vec::new();
+    if version >= 24 && r.remaining() >= 4 {
+        let en = r.read_u32()? as usize;
+        sound_emitters.reserve(en.min(4096));
+        for _ in 0..en {
+            let refr_form_id = r.read_u32()?;
+            let sound_id = r.read_u32()?;
+            let pos = r.read_f32x3()?;
+            let has_rad = r.read_bool()?;
+            let radius_override = if has_rad { Some(r.read_f32()?) } else { None };
+            sound_emitters.push(SceneSoundEmitter {
+                refr_form_id,
+                sound_id,
+                pos,
+                radius_override,
+            });
+        }
+    }
+    if version >= 26 && r.remaining() >= 4 {
+        let sd_cnt = r.read_u32()? as usize;
+        for i in 0..sd_cnt {
+            let rot = r.read_f32x3()?;
+            let scale = r.read_f32()?;
+            let open_duration = r.read_f32()?;
+            let pcnt = r.read_u16()? as usize;
+            let mut parts = Vec::with_capacity(pcnt.min(32));
+            for _ in 0..pcnt {
+                let parent_xform = r.read_transform()?;
+                let closed_local = r.read_transform()?;
+                let open_local = r.read_transform()?;
+                let p_batches = read_mesh_batches(&mut r)?;
+                parts.push(SwingDoorPart {
+                    parent_xform,
+                    closed_local,
+                    open_local,
+                    batches: p_batches,
+                });
+            }
+            if let Some(sd) = swing_doors.get_mut(i) {
+                sd.rot = rot;
+                sd.scale = if scale.is_finite() && scale > 0.01 {
+                    scale
+                } else {
+                    1.0
+                };
+                sd.open_duration = if open_duration.is_finite() && open_duration > 0.05 {
+                    open_duration.clamp(0.25, 4.0)
+                } else {
+                    0.85
+                };
+                sd.parts = parts;
+            }
+        }
+    }
+
+    let (batches, collider) = if let Some((terrain, mut collider_tris)) = collider_v17_raw {
         let batches = if static_instances.is_empty() {
             unique_batches
         } else {
@@ -1080,6 +1247,14 @@ fn decode_scene_raw(
                 .filter_map(|inst| sp.meta(inst.mesh_id).map(|m| m.opaque_triangle_count as usize))
                 .sum();
             collider_tris.reserve(est_col_tris);
+
+            let mut swing_door_by_ref: HashMap<u32, usize> =
+                HashMap::with_capacity(swing_doors.len());
+            for (idx, sd) in swing_doors.iter().enumerate() {
+                if sd.refr_form_id != 0 {
+                    swing_door_by_ref.insert(sd.refr_form_id, idx);
+                }
+            }
 
             let mut batch_map: HashMap<RebatchKey, MeshBatch> =
                 HashMap::with_capacity(unique_batches.len() + 64);
@@ -1157,6 +1332,116 @@ fn decode_scene_raw(
                         }
                     }
                 }
+
+                // Exclude swinging door instances from static batch_map (both v26 where animated
+                // parts live in `swing_doors[i].parts`, and legacy v22..v25 where we synthesize
+                // an edge-hinged SwingDoorPart directly from `statics.obstm`).
+                if let Some(&sd_idx) = swing_door_by_ref.get(&inst.refr_form_id) {
+                    if use_visual_collider {
+                        for sb in &mesh.batches {
+                            if !matches!(sb.alpha_mode, AlphaMode::Opaque) {
+                                continue;
+                            }
+                            for tri in sb.indices.chunks_exact(3) {
+                                let i0 = tri[0] as usize;
+                                let i1 = tri[1] as usize;
+                                let i2 = tri[2] as usize;
+                                if i0 < sb.vertices.len()
+                                    && i1 < sb.vertices.len()
+                                    && i2 < sb.vertices.len()
+                                {
+                                    let v0 = xf.transform_point(Vec3::from_array(sb.vertices[i0].pos));
+                                    let v1 = xf.transform_point(Vec3::from_array(sb.vertices[i1].pos));
+                                    let v2 = xf.transform_point(Vec3::from_array(sb.vertices[i2].pos));
+                                    let cross = v1.sub(v0).cross(v2.sub(v0));
+                                    let area2 = cross.length();
+                                    if area2.is_finite() && area2 >= 1e-2 {
+                                        collider_tris.push(ColliderTri {
+                                            v0,
+                                            v1,
+                                            v2,
+                                            normal: cross.scale(1.0 / area2),
+                                            min_x: v0.x.min(v1.x).min(v2.x),
+                                            max_x: v0.x.max(v1.x).max(v2.x),
+                                            min_y: v0.y.min(v1.y).min(v2.y),
+                                            max_y: v0.y.max(v1.y).max(v2.y),
+                                            min_z: v0.z.min(v1.z).min(v2.z),
+                                            max_z: v0.z.max(v1.z).max(v2.z),
+                                            havok_material: 0,
+                                            refr_form_id: inst.refr_form_id,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if swing_doors[sd_idx].parts.is_empty() {
+                        swing_doors[sd_idx].rot = inst.rot;
+                        swing_doors[sd_idx].scale = if inst.scale.is_finite() && inst.scale > 0.01 {
+                            inst.scale
+                        } else {
+                            1.0
+                        };
+                        let mut local_aabb = Aabb::EMPTY;
+                        for sb in &mesh.batches {
+                            for v in &sb.vertices {
+                                local_aabb.expand(Vec3::from_array(v.pos));
+                            }
+                        }
+                        if local_aabb.is_valid() {
+                            let dx = local_aabb.max.x - local_aabb.min.x;
+                            let dy = local_aabb.max.y - local_aabb.min.y;
+                            let hinge = if dx >= dy {
+                                Vec3::new(
+                                    local_aabb.min.x,
+                                    0.5 * (local_aabb.min.y + local_aabb.max.y),
+                                    0.0,
+                                )
+                            } else {
+                                Vec3::new(
+                                    0.5 * (local_aabb.min.x + local_aabb.max.x),
+                                    local_aabb.min.y,
+                                    0.0,
+                                )
+                            };
+                            let mut part_batches = Vec::with_capacity(mesh.batches.len());
+                            for sb in &mesh.batches {
+                                if sb.vertices.is_empty() || sb.indices.is_empty() {
+                                    continue;
+                                }
+                                let mut pb = sb.clone();
+                                pb.aabb = Aabb::EMPTY;
+                                for v in &mut pb.vertices {
+                                    let shifted = Vec3::from_array(v.pos).sub(hinge);
+                                    pb.aabb.expand(shifted);
+                                    v.pos = shifted.to_array();
+                                }
+                                part_batches.push(pb);
+                            }
+                            if !part_batches.is_empty() {
+                                swing_doors[sd_idx].parts.push(SwingDoorPart {
+                                    parent_xform: Transform::IDENTITY,
+                                    closed_local: Transform {
+                                        translation: hinge,
+                                        rotation: Mat3::IDENTITY,
+                                        scale: 1.0,
+                                    },
+                                    open_local: Transform {
+                                        translation: hinge,
+                                        rotation: Mat3::from_axis_angle(
+                                            Vec3::Z,
+                                            95.0_f32.to_radians(),
+                                        ),
+                                        scale: 1.0,
+                                    },
+                                    batches: part_batches,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 let is_prop_tier = !is_interior && inst.lod_tier > 0;
                 let max_draw_dist = if is_prop_tier {
                     UNIFIED_PROP_DRAW_DIST
@@ -1255,100 +1540,8 @@ fn decode_scene_raw(
         let collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
         (batches, collider)
     } else {
-        (unique_batches, read_collider(&mut r)?)
+        (unique_batches, legacy_collider.unwrap_or_default())
     };
-    let mut stats = read_stats(&mut r)?;
-    let extra_water_planes = if version >= 21 && r.remaining() >= 5 {
-        let primary_water_id = r.read_opt_u32()?;
-        if let Some(wp) = water.as_mut() {
-            wp.water_id = primary_water_id;
-        }
-        let ew_len = r.read_u32()? as usize;
-        let mut ews = Vec::with_capacity(ew_len);
-        for _ in 0..ew_len {
-            ews.push(WaterPlane {
-                height: r.read_f32()?,
-                min_x: r.read_f32()?,
-                max_x: r.read_f32()?,
-                min_y: r.read_f32()?,
-                max_y: r.read_f32()?,
-                water_id: r.read_opt_u32()?,
-            });
-        }
-        ews
-    } else {
-        Vec::new()
-    };
-    let swing_doors = if version >= 22 && r.remaining() >= 4 {
-        let sd_len = r.read_u32()? as usize;
-        let mut sds = Vec::with_capacity(sd_len.min(4096));
-        for _ in 0..sd_len {
-            sds.push(SwingDoorInstance {
-                refr_form_id: r.read_u32()?,
-                base_id: r.read_u32()?,
-                name: r.read_str()?,
-                pos: r.read_vec3()?,
-                rot_z: r.read_f32()?,
-                aabb: r.read_aabb()?,
-                open_sound_path: r.read_opt_str()?,
-                close_sound_path: r.read_opt_str()?,
-                lock: read_opt_lock(&mut r)?,
-                owner_id: r.read_opt_u32()?,
-                is_open: false,
-                open_progress: 0.0,
-            });
-        }
-        sds
-    } else {
-        Vec::new()
-    };
-    if version >= 23 && r.remaining() >= 4 {
-        let an = r.read_u32()? as usize;
-        for i in 0..an {
-            let dead = r.read_u8()? != 0;
-            let wid = r.read_opt_u32()?;
-            if let Some(a) = actors.get_mut(i) {
-                a.initially_dead = dead;
-                a.equipped_weapon_id = wid;
-            }
-        }
-        if r.remaining() >= 4 {
-            let fn_cnt = r.read_u32()? as usize;
-            for i in 0..fn_cnt {
-                let mn = r.read_u16()? as usize;
-                let mut mlist = Vec::with_capacity(mn.min(64));
-                for _ in 0..mn {
-                    mlist.push(NifFurnitureMarker {
-                        offset: r.read_vec3()?,
-                        orientation_rad: r.read_f32()?,
-                        pos_ref_1: r.read_u8()?,
-                        pos_ref_2: r.read_u8()?,
-                    });
-                }
-                if let Some(f) = furniture.get_mut(i) {
-                    f.markers = mlist;
-                }
-            }
-        }
-    }
-    let mut sound_emitters = Vec::new();
-    if version >= 24 && r.remaining() >= 4 {
-        let en = r.read_u32()? as usize;
-        sound_emitters.reserve(en.min(4096));
-        for _ in 0..en {
-            let refr_form_id = r.read_u32()?;
-            let sound_id = r.read_u32()?;
-            let pos = r.read_f32x3()?;
-            let has_rad = r.read_bool()?;
-            let radius_override = if has_rad { Some(r.read_f32()?) } else { None };
-            sound_emitters.push(SceneSoundEmitter {
-                refr_form_id,
-                sound_id,
-                pos,
-                radius_override,
-            });
-        }
-    }
     if is_v17 && !static_instances.is_empty() {
         let mut unique_tex: HashSet<&str> = HashSet::new();
         let mut total_verts = 0usize;

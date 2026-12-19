@@ -16,6 +16,7 @@ mod m7_test;
 mod m7b_test;
 mod m8a_test;
 mod m8b_test;
+mod m9_1_test;
 mod m9a_test;
 mod m9b_test;
 mod media_audio;
@@ -279,6 +280,7 @@ struct CliArgs {
     test_m8b: bool,
     test_m9a: bool,
     test_m9b: bool,
+    test_m9_1: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -321,6 +323,7 @@ impl CliArgs {
             || self.test_m8b
             || self.test_m9a
             || self.test_m9b
+            || self.test_m9_1
     }
 }
 
@@ -390,6 +393,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m8b = false;
     let mut test_m9a = false;
     let mut test_m9b = false;
+    let mut test_m9_1 = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -540,6 +544,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m8b" => test_m8b = true,
             "--test-m9a" => test_m9a = true,
             "--test-m9b" => test_m9b = true,
+            "--test-m9-1" => test_m9_1 = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -618,6 +623,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m8b,
         test_m9a,
         test_m9b,
+        test_m9_1,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -668,6 +674,11 @@ pub(crate) fn is_known_screenshot_ui_mode(mode: &str) -> bool {
             | "dynamite-boom"
             | "evil-route-joe-cobb"
             | "first-person-weapon"
+            | "first-person-ads"
+            | "first-person-rifle-leather"
+            | "first-person-unarmed-bare"
+            | "swing-door-closed"
+            | "swing-door-open"
             | "gunfight-polished"
             | "gunfight-sneak"
             | "hardcore-ammo-hud"
@@ -5355,6 +5366,28 @@ fn active_viewmodel_model<'a>(esm: &'a EsmIndex, rpg: &RpgState) -> Option<&'a s
     equipped_weapon_model(esm, rpg)
 }
 
+fn build_fp_rig_for_player(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    is_female: bool,
+    equipped_armor: Option<u32>,
+    has_pipboy: bool,
+) -> Option<FirstPersonRig> {
+    FirstPersonRig::build_with_reader(
+        |path| {
+            packed
+                .and_then(|pk| pk.read_fp_nif(path))
+                .or_else(|| vfs.read(path).ok())
+        },
+        esm,
+        is_female,
+        None,
+        equipped_armor,
+        has_pipboy,
+    )
+}
+
 fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, rpg: &RpgState) -> String {
     if let Some(wid) = rpg.equipped_weapon {
         if let Some(weap) = esm.weapons.get(&wid) {
@@ -7903,6 +7936,14 @@ fn main() {
     if args.test_m9b {
         if let Err(e) = m9b_test::run_test_m9b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M9b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_m9_1 {
+        if let Err(e) = m9_1_test::run_test_m9_1(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M9.1 E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -11167,16 +11208,67 @@ fn main() {
                     cashier_selected: 0,
                 }
             }
-            Some("first-person-weapon") => {
-                // Stage 1st-person weapon viewmodel (9mm pistol or varmint rifle) in viewport.
-                if let Some(w) = esm
-                    .find_weapon_by_edid("WeapNV9mmPistol")
-                    .or_else(|| esm.find_weapon_by_edid("WeapNVVarmintRifle"))
-                {
-                    rpg.add_item(&esm, w.form_id, 1);
-                    rpg.equipped_weapon = Some(w.form_id);
+            Some(
+                mode @ ("first-person-weapon"
+                | "first-person-ads"
+                | "first-person-rifle-leather"
+                | "first-person-unarmed-bare"),
+            ) => {
+                // Stage 1st-person skinned arms + armor sleeves + Pip-Boy 3000 + bone-aligned weapon!
+                let is_ads = mode == "first-person-ads";
+                let is_rifle_leather = mode == "first-person-rifle-leather";
+                let is_unarmed_bare = mode == "first-person-unarmed-bare";
+
+                if is_unarmed_bare {
+                    rpg.equipped_weapon = None;
+                    rpg.equipped_armor = None;
+                    rpg.has_pipboy = false;
                     rpg.weapon_holstered = false;
+                } else if is_rifle_leather {
+                    rpg.has_pipboy = true;
+                    if let Some(w) = esm
+                        .find_weapon_by_edid("WeapNVVarmintRifle")
+                        .or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol"))
+                    {
+                        rpg.add_item(&esm, w.form_id, 1);
+                        rpg.equipped_weapon = Some(w.form_id);
+                        rpg.weapon_holstered = false;
+                    }
+                    if let Some(a) = esm
+                        .find_armor_by_edid("ArmorLeather")
+                        .or_else(|| {
+                            esm.armors
+                                .values()
+                                .find(|a| a.edid.to_ascii_lowercase().contains("leather"))
+                        })
+                    {
+                        rpg.add_item(&esm, a.form_id, 1);
+                        rpg.equipped_armor = Some(a.form_id);
+                    }
+                } else {
+                    rpg.has_pipboy = true;
+                    if let Some(w) = esm
+                        .find_weapon_by_edid("WeapNV9mmPistol")
+                        .or_else(|| esm.find_weapon_by_edid("WeapNVVarmintRifle"))
+                    {
+                        rpg.add_item(&esm, w.form_id, 1);
+                        rpg.equipped_weapon = Some(w.form_id);
+                        rpg.weapon_holstered = false;
+                    }
+                    if let Some(a) = esm
+                        .find_armor_by_edid("VaultSuit21")
+                        .or_else(|| esm.find_armor_by_edid("MS03VaultSuit21Armored"))
+                        .or_else(|| {
+                            esm.armors
+                                .values()
+                                .find(|a| a.edid.to_ascii_lowercase().contains("vaultsuit21"))
+                        })
+                    {
+                        rpg.add_item(&esm, a.form_id, 1);
+                        rpg.equipped_armor = Some(a.form_id);
+                    }
                 }
+
                 renderer.set_viewmodel_weapon(
                     &vfs,
                     tex_pack,
@@ -11185,21 +11277,93 @@ fn main() {
                     args.max_tex,
                     args.compact_tex,
                 );
-                if let Some(mut rig) = FirstPersonRig::load(&vfs, rpg.player_is_female) {
+                if let Some(mut rig) = build_fp_rig_for_player(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    rpg.player_is_female,
+                    rpg.equipped_armor,
+                    rpg.has_pipboy,
+                ) {
+                    renderer.set_viewmodel_hands(
+                        &vfs,
+                        tex_pack,
+                        Some(&rig.hands_batches),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
                     let pfx = rpg
                         .equipped_weapon
                         .map(|id| esm.weapon_anim_prefix(id))
-                        .unwrap_or("1hp");
-                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", 'a', &mut anim_lib, &vfs) {
+                        .unwrap_or("h2h");
+                    let clip_slot = if is_ads { "aim" } else { "idle" };
+                    if let Some(k) =
+                        FirstPersonRig::resolve_clip(pfx, clip_slot, 'a', &mut anim_lib, &vfs)
+                    {
                         rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
                     }
-                    let _ = rig.evaluate_weapon_rel_camera(0.05, &anim_lib);
+                    let mut fp_bufs = Vec::new();
+                    let pose = rig.step_and_skin(0.05, &anim_lib, &mut fp_bufs);
+                    renderer.update_viewmodel_hands_vertices(&fp_bufs);
+                    if pose.valid {
+                        shot_viewmodel.rig_cam_inv = Some(pose.cam_skel.inverse());
+                        shot_viewmodel.rig_weapon_world = Some(pose.weapon_skel);
+                        shot_viewmodel.draw_hands = true;
+                    }
                 }
                 renderer.set_player_actor_pose(None);
+                if args.cam_override.is_none() && !scene.is_interior {
+                    // Step slightly forward/right of the Goodsprings spawn trailer planter for a clean sunlit background.
+                    let yr = player.yaw_deg.to_radians();
+                    let fwd = Vec3::new(yr.sin(), yr.cos(), 0.0);
+                    let right = Vec3::new(yr.cos(), -yr.sin(), 0.0);
+                    let cand = player.foot_pos.add(fwd.scale(140.0)).add(right.scale(40.0));
+                    if let Some((gz, _)) =
+                        scene.collider.ground_height_below(cand.x, cand.y, cand.z + 180.0, 360.0)
+                    {
+                        player.foot_pos = Vec3::new(cand.x, cand.y, gz);
+                        camera = camera_from_player(player, scene, if is_ads { 52.0 } else { 68.0 });
+                    }
+                } else if is_ads {
+                    camera.fov_y_deg = 52.0;
+                }
                 shot_viewmodel.hidden = false;
                 shot_viewmodel.equip_dip = 0.0;
+                shot_viewmodel.aim_blend = if is_ads { 1.0 } else { 0.0 };
                 hour = 13.0;
                 shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some(mode @ ("swing-door-closed" | "swing-door-open")) => {
+                // Stage an in-cell non-XTEL swinging door closed vs swung open, facing its center cleanly.
+                let want_open = mode == "swing-door-open";
+                if let Some(sd) = scene.swing_doors.first_mut() {
+                    sd.is_open = want_open;
+                    sd.open_progress = if want_open { 1.0 } else { 0.0 };
+                    let target = sd.aabb.center();
+                    if args.cam_override.is_none() {
+                        // Stand ~130 units along the door's normal facing its front panel at eye height.
+                        let ext = sd.aabb.max.sub(sd.aabb.min);
+                        let (nx, ny) = if ext.x >= ext.y {
+                            (0.0f32, -1.0f32)
+                        } else {
+                            (-1.0f32, 0.0f32)
+                        };
+                        let eye = Vec3::new(target.x + nx * 135.0, target.y + ny * 135.0, target.z + 8.0);
+                        let to_door = target.sub(eye);
+                        let yaw_deg = to_door.x.atan2(to_door.y).to_degrees();
+                        let horiz = (to_door.x * to_door.x + to_door.y * to_door.y).sqrt().max(1.0);
+                        let pitch_deg = to_door.z.atan2(horiz).to_degrees().clamp(-30.0, 20.0);
+                        camera.pos = eye;
+                        camera.yaw_deg = yaw_deg;
+                        camera.pitch_deg = pitch_deg;
+                    }
+                }
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(&vfs, tex_pack, mesh_pack, None, args.max_tex, args.compact_tex);
+                shot_viewmodel.hidden = true;
+                shot_hide_telemetry = true;
+                look_hit = LookHit::None;
                 AppOverlay::None
             }
             Some("third-person") => {
@@ -11213,8 +11377,9 @@ fn main() {
                     rpg.weapon_holstered = false;
                 }
                 if let Some(a) = esm
-                    .find_armor_by_edid("ArmorVault21Jumpsuit")
-                    .or_else(|| esm.armors.values().find(|a| a.edid.to_ascii_lowercase().contains("vault21")))
+                    .find_armor_by_edid("VaultSuit21")
+                    .or_else(|| esm.find_armor_by_edid("ArmorVault21Jumpsuit"))
+                    .or_else(|| esm.armors.values().find(|a| a.edid.to_ascii_lowercase().contains("vaultsuit21")))
                     .or_else(|| esm.armors.values().find(|a| a.edid.to_ascii_lowercase().contains("outfit") && a.male_model.is_some()))
                 {
                     rpg.add_item(&esm, a.form_id, 1);
@@ -11610,6 +11775,7 @@ fn main() {
         }
         let poses: Vec<ActorRenderPose> = runtimes.iter().map(ActorRuntime::to_render_pose).collect();
         let shot_hidden = combined_hidden_refs(&rpg, &esm, scene);
+        let shot_swing_doors: Vec<f32> = scene.swing_doors.iter().map(|sd| sd.open_progress).collect();
         let has_shot_vfx = !shot_vfx.tracers.is_empty()
             || !shot_vfx.dynamites.is_empty()
             || !shot_vfx.explosions.is_empty()
@@ -11621,6 +11787,7 @@ fn main() {
             render_scale,
             actor_poses: &poses,
             hidden_refs: &shot_hidden,
+            swing_door_progress: &shot_swing_doors,
             viewmodel: shot_viewmodel,
             vfx: if has_shot_vfx { Some(&shot_vfx) } else { None },
             hud: hud_state.as_ref(),
@@ -12069,11 +12236,45 @@ fn main() {
     let mut reload_duration = 1.1f32;
     let mut equip_timer = 0.0f32;
     let mut melee_swing_timer = 0.0f32;
-    let mut fp_rig: Option<FirstPersonRig> = FirstPersonRig::load(&vfs, rpg.player_is_female);
-    let mut fp_rest_weapon_rel: Option<Vec3> = None;
+    let mut fp_rig_key: (bool, Option<u32>, bool) =
+        (rpg.player_is_female, rpg.equipped_armor, rpg.has_pipboy);
+    let mut fp_rig: Option<FirstPersonRig> = build_fp_rig_for_player(
+        packed.as_ref(),
+        &vfs,
+        &esm,
+        rpg.player_is_female,
+        rpg.equipped_armor,
+        rpg.has_pipboy,
+    );
+    let mut fp_skin_bufs: Vec<Vec<openbryo_world::Vertex>> = Vec::new();
+    let mut last_fp_aim_clip = false;
     if let Some(ref mut rig) = fp_rig {
-        if let (Some(rel), _) = rig.evaluate_weapon_rel_camera(0.0, &anim_lib) {
-            fp_rest_weapon_rel = Some(rel.translation);
+        renderer.set_viewmodel_hands(
+            &vfs,
+            tex_pack,
+            Some(&rig.hands_batches),
+            args.max_tex,
+            args.compact_tex,
+        );
+        let pfx = rpg
+            .equipped_weapon
+            .map(|id| esm.weapon_anim_prefix(id))
+            .unwrap_or("h2h");
+        let rlet = rpg
+            .equipped_weapon
+            .and_then(|id| esm.weapons.get(&id))
+            .map(|w| w.reload_anim_letter())
+            .unwrap_or('a');
+        rig.weapon_prefix = pfx.to_string();
+        if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", rlet, &mut anim_lib, &vfs) {
+            rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
+        }
+        let pose = rig.step_and_skin(0.0, &anim_lib, &mut fp_skin_bufs);
+        renderer.update_viewmodel_hands_vertices(&fp_skin_bufs);
+        if pose.valid && !rpg.weapon_holstered {
+            vm_anim.rig_cam_inv = Some(pose.cam_skel.inverse());
+            vm_anim.rig_weapon_world = Some(pose.weapon_skel);
+            vm_anim.draw_hands = true;
         }
     }
     let mut last_vm_weapon = rpg.equipped_weapon;
@@ -13293,6 +13494,8 @@ fn main() {
                         args.max_tex,
                         args.compact_tex,
                     );
+                } else if rpg.equipped_weapon.is_none() && rpg.weapon_holstered {
+                    rpg.weapon_holstered = false;
                 }
                 saved_capture_before_modal = mouse_captured;
                 mouse_captured = false;
@@ -16193,12 +16396,9 @@ fn main() {
                                 LockpickTargetKind::SwingDoor(sidx) => {
                                     if let Some(sd) = scene.swing_doors.get_mut(sidx) {
                                         sd.is_open = true;
-                                        sd.open_progress = 1.0;
-                                        let rid = sd.refr_form_id;
                                         if let Some(sfx) = sd.open_sound_path.as_deref() {
                                             audio.play_vfs_wav(&vfs, sfx, 0.72);
                                         }
-                                        scene.collider.set_ref_disabled(rid, true);
                                     }
                                     close_overlay = true;
                                 }
@@ -18563,10 +18763,51 @@ fn main() {
             } else {
                 vm_anim.melee_swing = 0.0;
             }
-            if rpg.equipped_weapon != last_vm_weapon || rpg.weapon_holstered != last_vm_holstered {
+            let desired_fp_key = (rpg.player_is_female, rpg.equipped_armor, rpg.has_pipboy);
+            if desired_fp_key != fp_rig_key {
+                fp_rig_key = desired_fp_key;
+                fp_rig = build_fp_rig_for_player(
+                    packed.as_ref(),
+                    &vfs,
+                    &esm,
+                    rpg.player_is_female,
+                    rpg.equipped_armor,
+                    rpg.has_pipboy,
+                );
+                fp_skin_bufs.clear();
+                renderer.set_viewmodel_hands(
+                    &vfs,
+                    tex_pack,
+                    fp_rig.as_ref().map(|r| r.hands_batches.as_slice()),
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                if let Some(ref mut rig) = fp_rig {
+                    let pfx = rpg
+                        .equipped_weapon
+                        .map(|id| esm.weapon_anim_prefix(id))
+                        .unwrap_or("h2h");
+                    let rlet = rpg
+                        .equipped_weapon
+                        .and_then(|id| esm.weapons.get(&id))
+                        .map(|w| w.reload_anim_letter())
+                        .unwrap_or('a');
+                    let slot = if last_fp_aim_clip { "aim" } else { "idle" };
+                    rig.weapon_prefix = pfx.to_string();
+                    rig.reload_duration = reload_duration;
+                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, slot, rlet, &mut anim_lib, &vfs) {
+                        rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
+                    }
+                }
+            }
+            let weapon_changed =
+                rpg.equipped_weapon != last_vm_weapon || rpg.weapon_holstered != last_vm_holstered;
+            let aiming_fp = vm_anim.aim_blend > 0.25 && rpg.equipped_weapon.is_some();
+            if weapon_changed {
                 let was_holstered = last_vm_holstered;
                 last_vm_weapon = rpg.equipped_weapon;
                 last_vm_holstered = rpg.weapon_holstered;
+                last_fp_aim_clip = aiming_fp;
                 equip_timer = 0.32;
                 reload_duration = weapon_reload_duration(&esm, &rpg, &mut anim_lib, &vfs);
                 if let Some(ref mut rig) = fp_rig {
@@ -18581,31 +18822,75 @@ fn main() {
                         .unwrap_or('a');
                     rig.weapon_prefix = pfx.to_string();
                     rig.reload_duration = reload_duration;
-                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", rlet, &mut anim_lib, &vfs) {
+                    let base_slot = if aiming_fp { "aim" } else { "idle" };
+                    if let Some(k) =
+                        FirstPersonRig::resolve_clip(pfx, base_slot, rlet, &mut anim_lib, &vfs)
+                    {
                         rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.14);
                     }
-                    let slot = if rpg.weapon_holstered { "unequip" } else if was_holstered || rpg.equipped_weapon.is_some() { "equip" } else { "equip" };
+                    let slot = if rpg.weapon_holstered {
+                        "holster"
+                    } else if was_holstered || rpg.equipped_weapon.is_some() {
+                        "equip"
+                    } else {
+                        "equip"
+                    };
                     if let Some(k) = FirstPersonRig::resolve_clip(pfx, slot, rlet, &mut anim_lib, &vfs) {
                         rig.anim_state.trigger_upper(&k, false);
+                    }
+                }
+            } else if aiming_fp != last_fp_aim_clip {
+                last_fp_aim_clip = aiming_fp;
+                if let Some(ref mut rig) = fp_rig {
+                    let pfx = rpg
+                        .equipped_weapon
+                        .map(|id| esm.weapon_anim_prefix(id))
+                        .unwrap_or("h2h");
+                    let rlet = rpg
+                        .equipped_weapon
+                        .and_then(|id| esm.weapons.get(&id))
+                        .map(|w| w.reload_anim_letter())
+                        .unwrap_or('a');
+                    let base_slot = if aiming_fp { "aim" } else { "idle" };
+                    if let Some(k) =
+                        FirstPersonRig::resolve_clip(pfx, base_slot, rlet, &mut anim_lib, &vfs)
+                    {
+                        rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.12);
                     }
                 }
             }
             if let Some(ref mut rig) = fp_rig {
                 if !*third_person && !rpg.weapon_holstered {
-                    if let (Some(rel), n) = rig.evaluate_weapon_rel_camera(dt, &anim_lib) {
-                        if n > 0 {
-                            let rest = fp_rest_weapon_rel.unwrap_or(rel.translation);
-                            let d = rel.translation.sub(rest);
-                            vm_anim.rig_offset = [
-                                (d.x * 0.25).clamp(-3.5, 3.5),
-                                (d.y * 0.25).clamp(-3.5, 3.5),
-                                (d.z * 0.25).clamp(-3.5, 3.5),
-                            ];
+                    if rig.anim_state.base_clip_key.is_empty() {
+                        let pfx = rpg
+                            .equipped_weapon
+                            .map(|id| esm.weapon_anim_prefix(id))
+                            .unwrap_or("h2h");
+                        if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", 'a', &mut anim_lib, &vfs) {
+                            rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
                         }
+                    }
+                    let pose = rig.step_and_skin(dt, &anim_lib, &mut fp_skin_bufs);
+                    renderer.update_viewmodel_hands_vertices(&fp_skin_bufs);
+                    if pose.valid {
+                        vm_anim.rig_cam_inv = Some(pose.cam_skel.inverse());
+                        vm_anim.rig_weapon_world = Some(pose.weapon_skel);
+                        vm_anim.draw_hands = true;
+                    } else {
+                        vm_anim.rig_cam_inv = None;
+                        vm_anim.rig_weapon_world = None;
+                        vm_anim.draw_hands = false;
                     }
                 } else {
                     vm_anim.rig_offset = [0.0; 3];
+                    vm_anim.rig_cam_inv = None;
+                    vm_anim.rig_weapon_world = None;
+                    vm_anim.draw_hands = false;
                 }
+            } else {
+                vm_anim.rig_cam_inv = None;
+                vm_anim.rig_weapon_world = None;
+                vm_anim.draw_hands = false;
             }
             // Regenerate AP smoothly when not sprinting
             if !last_frame_sprinting {
@@ -18853,6 +19138,8 @@ fn main() {
                         args.max_tex,
                         args.compact_tex,
                     );
+                } else if rpg.equipped_weapon.is_none() && rpg.weapon_holstered {
+                    rpg.weapon_holstered = false;
                 }
                 let (base_dmg, cooldown, max_range, is_melee, is_explosive, proj_speed_mult) = rpg
                     .equipped_weapon
@@ -19728,9 +20015,7 @@ fn main() {
                             let new_open = !sd.is_open;
                             if let Some(slot) = scene.swing_doors.get_mut(sd_idx) {
                                 slot.is_open = new_open;
-                                slot.open_progress = if new_open { 1.0 } else { 0.0 };
                             }
-                            scene.collider.set_ref_disabled(sd.refr_form_id, new_open);
                             let sfx_opt = if new_open {
                                 sd.open_sound_path.as_deref()
                             } else {
@@ -22108,6 +22393,25 @@ fn main() {
                     streamer.record_index_bytes(ds.manifest().index_bytes as usize);
                 }
             }
+            // Smoothly advance animated non-XTEL swinging/sliding doors & toggle tagged collision at 0.35.
+            let mut swing_door_progress: Vec<f32> = Vec::with_capacity(scene.swing_doors.len());
+            for sd in &mut scene.swing_doors {
+                let target = if sd.is_open { 1.0f32 } else { 0.0f32 };
+                let prev_col_open = sd.open_progress > 0.35;
+                if (sd.open_progress - target).abs() > 1e-4 {
+                    let step = dt / sd.open_duration.max(0.25);
+                    if sd.open_progress < target {
+                        sd.open_progress = (sd.open_progress + step).min(target);
+                    } else {
+                        sd.open_progress = (sd.open_progress - step).max(target);
+                    }
+                    let now_col_open = sd.open_progress > 0.35;
+                    if now_col_open != prev_col_open {
+                        scene.collider.set_ref_disabled(sd.refr_form_id, now_col_open);
+                    }
+                }
+                swing_door_progress.push(sd.open_progress);
+            }
             let imad = director.sample_imad(&esm);
             let mut camera = if *third_person && dialogue_cam.is_none() && !wakeup_active {
                 compute_third_person_camera(player, scene, *third_person_dist, aim_fov)
@@ -22549,6 +22853,7 @@ fn main() {
                 render_scale,
                 actor_poses: &poses,
                 hidden_refs: &hidden_refs,
+                swing_door_progress: &swing_door_progress,
                 viewmodel: vm_anim,
                 vfx: if has_vfx { Some(&vfx_frame) } else { None },
                 hud: hud_state.as_ref(),

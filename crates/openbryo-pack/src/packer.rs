@@ -27,6 +27,7 @@ use crate::etc2::{encode_etc2_mipchain, EncodedEtc2Texture, Etc2Format};
 use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::write_anim_pack;
 use crate::obcell::write_scene_file_with_statics;
+use crate::obfp::write_fp_nif_pack;
 use crate::obidx::write_esm_index_file;
 use crate::oblod::{write_lod_pack, LodPackWorldInput};
 use crate::obmsh::{write_mesh_pack, PackedMesh};
@@ -1197,6 +1198,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut needed_textures: HashSet<String> = HashSet::new();
     let mut needed_sfx: HashSet<String> = HashSet::new();
     let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
+    let mut needed_armor_ids: HashSet<u32> = HashSet::new();
     let mut needed_kf_paths: HashSet<String> = HashSet::new();
     let mut packed_speakers: HashSet<(u32, bool)> = HashSet::new();
     let mut actor_cell_entries: Vec<(u32, u32, String)> = Vec::new();
@@ -1268,6 +1270,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             &mut needed_textures,
             &mut needed_sfx,
             &mut needed_weapon_ids,
+            &mut needed_armor_ids,
             &mut needed_kf_paths,
             &mut packed_speakers,
             &cell_file,
@@ -1379,6 +1382,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 &mut needed_textures,
                 &mut needed_sfx,
                 &mut needed_weapon_ids,
+                &mut needed_armor_ids,
                 &mut needed_kf_paths,
                 &mut packed_speakers,
                 &cell_file,
@@ -1549,6 +1553,117 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mesh_count = packed_meshes.len();
     let meshes_bytes = write_mesh_pack(pack_dir.join("meshes.obmsh"), packed_meshes)? as u64;
 
+    // 3a-fp. Pack compact zlib-compressed 1st-person raw NIF archive (`fp_nifs.obfp`) containing
+    // `_1stperson/skeleton.nif`, male/female hands + Pip-Boy glove, `pipboyarm{,female}.nif`,
+    // bare upperbody, and referenced `ARMO`/`ARMA` 1st-person outfit/glove NIFs (+ their textures).
+    for a in esm.armors.values() {
+        let low = a.edid.to_ascii_lowercase();
+        if cfg.all_worlds
+            || cfg.preset == PackPreset::AllWorlds
+            || low.contains("vault21")
+            || low.contains("vaultsuit")
+            || low == "armorleather"
+            || low.contains("leatherarmor")
+        {
+            if (a.biped_flags & ((1 << 2) | (1 << 3) | (1 << 4))) != 0 {
+                needed_armor_ids.insert(a.form_id);
+            }
+        }
+    }
+    if let Some(player_npc) = esm.npcs.get(&0x0000_0007) {
+        for &iid in &player_npc.inventory {
+            if esm.armors.contains_key(&iid) {
+                needed_armor_ids.insert(iid);
+            }
+        }
+    }
+    // Expand referenced armors with their `BIPL` `ARMA` glove entries.
+    let mut expanded_armor_ids: Vec<u32> = needed_armor_ids.iter().copied().collect();
+    for aid in &needed_armor_ids {
+        if let Some(bipl_id) = esm.armors.get(aid).and_then(|a| a.biped_model_list_id) {
+            if let Some(fl) = esm.form_lists.get(&bipl_id) {
+                for &entry_id in &fl.entries {
+                    if esm.armors.contains_key(&entry_id) {
+                        expanded_armor_ids.push(entry_id);
+                    }
+                }
+            }
+        }
+    }
+    expanded_armor_ids.sort_unstable();
+    expanded_armor_ids.dedup();
+
+    let mut fp_nif_paths: HashSet<String> = [
+        "meshes\\characters\\_1stperson\\skeleton.nif",
+        "meshes\\characters\\_male\\lefthand1st.nif",
+        "meshes\\characters\\_male\\righthand1st.nif",
+        "meshes\\characters\\_male\\femalelefthand1st.nif",
+        "meshes\\characters\\_male\\femalerighthand1st.nif",
+        "meshes\\characters\\_male\\lefthandpipboyglove1st.nif",
+        "meshes\\characters\\_male\\femalelefthandpipboyglove1st.nif",
+        "meshes\\pipboy3000\\pipboyarm.nif",
+        "meshes\\pipboy3000\\pipboyarmfemale.nif",
+        "meshes\\characters\\_male\\upperbody.nif",
+        "meshes\\characters\\_male\\femaleupperbody.nif",
+    ]
+    .into_iter()
+    .map(normalize_vfs_path)
+    .collect();
+    for race in esm.races.values() {
+        for parts in [&race.male, &race.female] {
+            if let Some(m) = parts.upper_body_model.as_deref() {
+                fp_nif_paths.insert(normalize_vfs_path(m));
+            }
+            if let Some(t) = parts.upper_body_tex.as_deref() {
+                needed_textures.insert(normalize_vfs_path(t));
+            }
+            if let Some(t) = parts.hand_tex.as_deref() {
+                needed_textures.insert(normalize_vfs_path(t));
+            }
+        }
+    }
+    for aid in &expanded_armor_ids {
+        let Some(armor) = esm.armors.get(aid) else {
+            continue;
+        };
+        if let Some(m) = armor.male_model.as_deref() {
+            fp_nif_paths.insert(normalize_vfs_path(m));
+        }
+        if let Some(m) = armor.female_model.as_deref() {
+            fp_nif_paths.insert(normalize_vfs_path(m));
+        }
+        for alt in armor
+            .male_alt_textures
+            .iter()
+            .chain(armor.female_alt_textures.iter())
+        {
+            if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                needed_textures.insert(normalize_vfs_path(&resolved));
+            }
+        }
+    }
+    let mut fp_nif_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut sorted_fp_paths: Vec<String> = fp_nif_paths.into_iter().collect();
+    sorted_fp_paths.sort_unstable();
+    for norm in sorted_fp_paths {
+        let Ok(raw) = vfs.read(&norm) else {
+            continue;
+        };
+        if !norm.ends_with("skeleton.nif") {
+            if let Ok(parsed) = parse_nif_with_skeleton(&raw, None, NifLoadOptions::default()) {
+                for m in &parsed.meshes {
+                    if let Some(tp) = m.diffuse_texture.as_deref() {
+                        needed_textures.insert(normalize_vfs_path(tp));
+                    }
+                }
+            }
+        }
+        fp_nif_entries.push((norm, raw));
+    }
+    if !fp_nif_entries.is_empty() {
+        let _fp_bytes = write_fp_nif_pack(pack_dir.join("fp_nifs.obfp"), fp_nif_entries)?;
+    }
+
     // 3b. Bake referenced `.kf` skeletal animation clips into `anims.obanim`.
     // Humanoid locomotion, sit/sleep/work, swim, sneak, combat, and core 1st-person weapon clips.
     for baseline in [
@@ -1590,8 +1705,31 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         "meshes\\characters\\_male\\idleanims\\mt_hithead.kf",
         "meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf",
         "meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf",
-        "meshes\\characters\\_1stperson\\h2hidle.kf",
-        "meshes\\characters\\_1stperson\\1hmidle.kf",
+        "meshes\\characters\\_1stperson\\h2haim.kf",
+        "meshes\\characters\\_1stperson\\h2hequip.kf",
+        "meshes\\characters\\_1stperson\\h2hholster.kf",
+        "meshes\\characters\\_1stperson\\h2hattackright.kf",
+        "meshes\\characters\\_1stperson\\h2hattackleft.kf",
+        "meshes\\characters\\_1stperson\\1hmaim.kf",
+        "meshes\\characters\\_1stperson\\1hmequip.kf",
+        "meshes\\characters\\_1stperson\\1hmholster.kf",
+        "meshes\\characters\\_1stperson\\1hmattackright.kf",
+        "meshes\\characters\\_1stperson\\1hmattackleft.kf",
+        "meshes\\characters\\_1stperson\\locomotion\\1hmforward.kf",
+        "meshes\\characters\\_1stperson\\2hmaim.kf",
+        "meshes\\characters\\_1stperson\\2hmequip.kf",
+        "meshes\\characters\\_1stperson\\2hmholster.kf",
+        "meshes\\characters\\_1stperson\\2hmattackright.kf",
+        "meshes\\characters\\_1stperson\\2haaim.kf",
+        "meshes\\characters\\_1stperson\\2haaimis.kf",
+        "meshes\\characters\\_1stperson\\2haequip.kf",
+        "meshes\\characters\\_1stperson\\2haholster.kf",
+        "meshes\\characters\\_1stperson\\2haattackright.kf",
+        "meshes\\characters\\_1stperson\\2hareloada.kf",
+        "meshes\\characters\\_1stperson\\1gtaim.kf",
+        "meshes\\characters\\_1stperson\\1gtequip.kf",
+        "meshes\\characters\\_1stperson\\1gtholster.kf",
+        "meshes\\characters\\_1stperson\\1gtattackthrow.kf",
         "meshes\\characters\\_1stperson\\1hpaim.kf",
         "meshes\\characters\\_1stperson\\1hpaimis.kf",
         "meshes\\characters\\_1stperson\\1hpequip.kf",
@@ -1599,15 +1737,20 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         "meshes\\characters\\_1stperson\\1hpattackright.kf",
         "meshes\\characters\\_1stperson\\1hpreloada.kf",
         "meshes\\characters\\_1stperson\\1hpreloadl.kf",
+        "meshes\\characters\\_1stperson\\locomotion\\1hpforward.kf",
         "meshes\\characters\\_1stperson\\2hraim.kf",
         "meshes\\characters\\_1stperson\\2hraimis.kf",
         "meshes\\characters\\_1stperson\\2hrequip.kf",
         "meshes\\characters\\_1stperson\\2hrholster.kf",
         "meshes\\characters\\_1stperson\\2hrattackright.kf",
         "meshes\\characters\\_1stperson\\2hrreloada.kf",
-        "meshes\\characters\\_1stperson\\2haattackright.kf",
-        "meshes\\characters\\_1stperson\\1hmattackright.kf",
-        "meshes\\characters\\_1stperson\\h2hattackright.kf",
+        "meshes\\characters\\_1stperson\\2hhaim.kf",
+        "meshes\\characters\\_1stperson\\2hhequip.kf",
+        "meshes\\characters\\_1stperson\\2hhholster.kf",
+        "meshes\\characters\\_1stperson\\2hlaim.kf",
+        "meshes\\characters\\_1stperson\\2hlequip.kf",
+        "meshes\\characters\\_1stperson\\2hlholster.kf",
+        "meshes\\characters\\_1stperson\\locomotion\\mtforward.kf",
     ] {
         let norm = normalize_vfs_path(baseline);
         if vfs.exists(&norm) {
@@ -2399,6 +2542,7 @@ fn bake_and_write_instanced_cell(
     needed_textures: &mut HashSet<String>,
     needed_sfx: &mut HashSet<String>,
     needed_weapon_ids: &mut HashSet<u32>,
+    needed_armor_ids: &mut HashSet<u32>,
     needed_kf_paths: &mut HashSet<String>,
     packed_speakers: &mut HashSet<(u32, bool)>,
     cell_file: &Path,
@@ -2517,6 +2661,7 @@ fn bake_and_write_instanced_cell(
         needed_textures,
         needed_sfx,
         needed_weapon_ids,
+        needed_armor_ids,
         needed_kf_paths,
         packed_speakers,
     );
@@ -2613,6 +2758,7 @@ fn sanitize_key(s: &str) -> String {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_scene_assets(
     scene: &Scene,
     esm: &EsmIndex,
@@ -2620,12 +2766,28 @@ fn collect_scene_assets(
     textures: &mut HashSet<String>,
     sfx: &mut HashSet<String>,
     weapon_ids: &mut HashSet<u32>,
+    armor_ids: &mut HashSet<u32>,
     kf_paths: &mut HashSet<String>,
     speakers: &mut HashSet<(u32, bool)>,
 ) {
     for b in &scene.batches {
         if let Some(p) = &b.texture_path {
             textures.insert(normalize_vfs_path(p));
+        }
+    }
+    for sd in &scene.swing_doors {
+        if let Some(p) = &sd.open_sound_path {
+            sfx.insert(normalize_vfs_path(p));
+        }
+        if let Some(p) = &sd.close_sound_path {
+            sfx.insert(normalize_vfs_path(p));
+        }
+        for part in &sd.parts {
+            for b in &part.batches {
+                if let Some(p) = &b.texture_path {
+                    textures.insert(normalize_vfs_path(p));
+                }
+            }
         }
     }
     for a in &scene.actors {
@@ -2659,12 +2821,16 @@ fn collect_scene_assets(
         for &(fid, _) in &a.loot_items {
             if esm.weapons.contains_key(&fid) {
                 weapon_ids.insert(fid);
+            } else if esm.armors.contains_key(&fid) {
+                armor_ids.insert(fid);
             }
         }
     }
     for it in &scene.world_items {
         if esm.weapons.contains_key(&it.base_id) {
             weapon_ids.insert(it.base_id);
+        } else if esm.armors.contains_key(&it.base_id) {
+            armor_ids.insert(it.base_id);
         }
         for b in &it.batches {
             if let Some(p) = &b.texture_path {
@@ -2691,6 +2857,8 @@ fn collect_scene_assets(
         for &(fid, _) in &c.initial_items {
             if esm.weapons.contains_key(&fid) {
                 weapon_ids.insert(fid);
+            } else if esm.armors.contains_key(&fid) {
+                armor_ids.insert(fid);
             }
         }
     }
@@ -2765,6 +2933,7 @@ fn bake_viewmodel_mesh(
         path: norm_path.to_string(),
         aabb,
         batches,
+        sighting_node: nif.sighting_node,
     })
 }
 

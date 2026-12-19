@@ -2464,7 +2464,7 @@ mod tests {
         esm.alchs.insert(0x202, AlchRecord { form_id: 0x202, edid: "RadAway".into(), full_name: "RadAway".into(), model: None, weight: 0.1, value: 20, heal_hp: 0.0, rad_delta: -150.0, enit_flags: 0, addiction_id: None, addiction_chance: 0.0, withdrawal_effect_id: None });
         esm.alch_effects.insert(0x202, vec![SpellEffectEntry { mgef_id: 0x102, magnitude: 150.0, area: 0, duration: 1, actor_value: 54 }]);
         esm.enchantments.insert(0x301, EnchRecord { form_id: 0x301, edid: "EnchSpeech".into(), full_name: "Speech+5".into(), ench_type: 3, effects: vec![SpellEffectEntry { mgef_id: 0, magnitude: 5.0, area: 0, duration: 0, actor_value: 43 }] });
-        esm.armors.insert(0x401, ArmorRecord { form_id: 0x401, edid: "VaultSuit".into(), full_name: "Vault Suit".into(), biped_flags: 4, male_model: None, female_model: None, world_model: None, male_alt_textures: Vec::new(), female_alt_textures: Vec::new(), value: 50, health: 100, weight: 2.0, ar: 4, dt: 4.0, enchantment_id: Some(0x301), repair_list_id: None, script_id: None });
+        esm.armors.insert(0x401, ArmorRecord { form_id: 0x401, edid: "VaultSuit".into(), full_name: "Vault Suit".into(), biped_flags: 4, male_model: None, female_model: None, world_model: None, male_alt_textures: Vec::new(), female_alt_textures: Vec::new(), value: 50, health: 100, weight: 2.0, ar: 4, dt: 4.0, enchantment_id: Some(0x301), repair_list_id: None, script_id: None, biped_model_list_id: None });
 
         let mut rpg = RpgState::new_game(&esm);
         let str0 = rpg.effective_special()[0];

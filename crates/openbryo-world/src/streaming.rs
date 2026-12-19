@@ -1136,7 +1136,8 @@ impl WorldStreamer {
         }
 
         let doors = build_door_instances(vfs, esm, &door_refrs, None);
-        let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, None);
+        let swing_doors =
+            build_swing_door_instances(vfs, esm, nif_cache, &swing_door_refrs, None);
         let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
         let batches = finalize_batches(builders, terrain_batches);
         let collider_tris: Vec<([Vec3; 3], u8, u32)> = chunk_collider
