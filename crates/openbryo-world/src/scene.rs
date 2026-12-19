@@ -16,7 +16,7 @@ use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use crate::actors::{build_actor_instances, ActorInstance};
 use crate::physics::{SpatialCollider, PLAYER_STAND_EYE};
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
-use crate::{AlphaMode, MeshBatch, Vertex};
+use crate::{AlphaMode, MaterialKey, MaterialProps, MeshBatch, Vertex};
 
 const BATCH_CHUNK_SIZE: f32 = 2048.0;
 const NIF_CACHE_MAX_ENTRIES: usize = 512;
@@ -428,6 +428,7 @@ pub struct PointLight {
     pub color: [f32; 3],
     pub radius: f32,
     pub intensity: f32,
+    pub falloff: f32,
     pub flicker: bool,
     pub phase: f32,
 }
@@ -726,20 +727,23 @@ pub(crate) struct BatchKey {
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub unlit: bool,
+    pub material_key: MaterialKey,
 }
 
 pub(crate) struct BatchBuilder {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub aabb: Aabb,
+    pub material: MaterialProps,
 }
 
 impl BatchBuilder {
-    pub fn new() -> Self {
+    pub fn new(material: MaterialProps) -> Self {
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
             aabb: Aabb::EMPTY,
+            material,
         }
     }
 }
@@ -816,6 +820,7 @@ pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) ->
         alpha_mode: AlphaMode,
         double_sided: bool,
         unlit: bool,
+        material_key: MaterialKey,
     }
 
     let mut grouped: HashMap<LocalKey, BatchBuilder> = HashMap::new();
@@ -837,14 +842,16 @@ pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) ->
             NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
             NifAlphaMode::Additive => AlphaMode::Additive,
         };
+        let material = MaterialProps::from_nif_mesh(mesh);
 
         let key = LocalKey {
             texture: tex_path,
             alpha_mode,
             double_sided: mesh.double_sided,
             unlit: mesh.unlit,
+            material_key: material.key(),
         };
-        let b = grouped.entry(key).or_insert_with(BatchBuilder::new);
+        let b = grouped.entry(key).or_insert_with(|| BatchBuilder::new(material));
         let base_vert = b.vertices.len() as u32;
         b.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
@@ -878,6 +885,7 @@ pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) ->
             layer: 0,
             aabb: b.aabb,
             max_draw_dist: 0.0,
+            material: b.material,
         })
         .collect();
 
@@ -1280,6 +1288,34 @@ fn load_interior_scene(
     });
 
     let lighting = esm.resolve_cell_lighting(cell);
+    // Compute authentic interior directional light direction from `CellLighting::dir_rot_xy` /
+    // `dir_rot_z` (in degrees from `CELL::XCLL` / `LGTM::DATA`), falling back to `(0.35, 0.25, 0.90)`
+    // only when both rotation fields are zero.
+    let sun_dir = if lighting.dir_rot_xy != 0 || lighting.dir_rot_z != 0 {
+        let az = (lighting.dir_rot_xy as f32).to_radians();
+        let el = (lighting.dir_rot_z as f32).to_radians();
+        // GECK `dir_rot_z` is pitch around X/Y where 270 deg points light downward (-Z -> +Z to light).
+        let horiz = el.cos();
+        let up = -el.sin();
+        Vec3::new(
+            az.cos() * horiz,
+            az.sin() * horiz,
+            if up.abs() < 0.12 { 0.35 } else { up },
+        )
+        .normalize_or_z()
+    } else {
+        Vec3::new(0.35, 0.25, 0.90).normalize_or_z()
+    };
+    let dir_fade = if lighting.dir_fade.is_finite() && lighting.dir_fade > 0.0 {
+        lighting.dir_fade.clamp(0.20, 1.80)
+    } else {
+        1.0
+    };
+    let fog_power = if lighting.fog_power.is_finite() && lighting.fog_power > 0.05 {
+        lighting.fog_power.clamp(0.35, 3.0)
+    } else {
+        1.0
+    };
     // With real interior LIGH point lights now illuminating rooms, keep ambient & directional
     // fill moderate and warm so lamps create genuine warm Fallout light pools and shadows.
     let has_lights = !point_lights.is_empty();
@@ -1298,22 +1334,26 @@ fn load_interior_scene(
     };
     let sun = if has_lights {
         [
-            (lighting.directional[0] * 0.35 + 0.22).min(0.55),
-            (lighting.directional[1] * 0.35 + 0.20).min(0.50),
-            (lighting.directional[2] * 0.35 + 0.16).min(0.45),
+            ((lighting.directional[0] * 0.35 + 0.22) * dir_fade).min(0.65),
+            ((lighting.directional[1] * 0.35 + 0.20) * dir_fade).min(0.60),
+            ((lighting.directional[2] * 0.35 + 0.16) * dir_fade).min(0.55),
         ]
     } else {
         [
-            (lighting.directional[0] * 0.55 + 0.58).min(0.95),
-            (lighting.directional[1] * 0.55 + 0.52).min(0.90),
-            (lighting.directional[2] * 0.55 + 0.44).min(0.82),
+            ((lighting.directional[0] * 0.55 + 0.58) * dir_fade).min(1.05),
+            ((lighting.directional[1] * 0.55 + 0.52) * dir_fade).min(0.98),
+            ((lighting.directional[2] * 0.55 + 0.44) * dir_fade).min(0.90),
         ]
     };
-    let fog_far = if lighting.fog_far > 400.0 {
+    let base_fog_far = if lighting.fog_far > 400.0 {
         lighting.fog_far.max(3500.0)
     } else {
         5000.0
     };
+    // Apply `fog_power` cleanly into the effective linear ramp (`fog_power > 1` delays fog onset;
+    // `fog_power < 1` pulls fog denser).
+    let fog_far = (base_fog_far * fog_power.powf(0.45)).clamp(2200.0, 12000.0);
+    let fog_near = (lighting.fog_near.max(600.0) * fog_power.powf(0.30)).min(fog_far * 0.65);
 
     let display_name = if !cell.full_name.is_empty() {
         cell.full_name.clone()
@@ -1327,7 +1367,7 @@ fn load_interior_scene(
         cell_form_id: Some(cell.form_id),
         cell_owner_id: cell.owner_id,
         is_interior: true,
-        sun_dir: Vec3::new(0.35, 0.25, 0.90).normalize_or_z(),
+        sun_dir,
         sun_color: sun,
         ambient_color: ambient,
         sky_color: [0.92, 0.84, 0.72],
@@ -1337,7 +1377,7 @@ fn load_interior_scene(
             (lighting.fog_color[1] * 0.45 + 0.05).min(0.25),
             (lighting.fog_color[2] * 0.45 + 0.04).min(0.22),
         ],
-        fog_near: lighting.fog_near.max(600.0).min(fog_far * 0.5),
+        fog_near,
         fog_far,
         batches,
         point_lights,
@@ -1863,11 +1903,17 @@ pub(crate) fn try_extract_point_light(esm: &EsmIndex, refr: &PlacedRef, idx: usi
     // Scale radius & intensity so warm Fallout interior lamp pools match Gamebryo's cozy fill feel.
     let radius = (lrec.radius * 2.5 * refr.scale).clamp(110.0, 2600.0);
     let intensity = (lrec.fade * 1.08).clamp(0.35, 2.4);
+    let falloff = if lrec.falloff.is_finite() && lrec.falloff > 0.05 {
+        lrec.falloff.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
     Some(PointLight {
         pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
         color: lrec.color,
         radius,
         intensity,
+        falloff,
         flicker: lrec.is_flicker(),
         phase: (idx as f32) * 2.13,
     })
@@ -2066,6 +2112,7 @@ pub(crate) fn build_swing_door_instances(
                             layer: 0,
                             aabb: sub_aabb,
                             max_draw_dist: 0.0,
+                            material: MaterialProps::from_nif_mesh(mesh),
                         });
                     }
                     if !p_batches.is_empty() {
@@ -2532,14 +2579,26 @@ pub(crate) fn emit_refr(
                         continue;
                     }
                     let mut tex_path = mesh.diffuse_texture.clone();
+                    let mut material = MaterialProps::from_nif_mesh(mesh);
                     if !base.alt_textures.is_empty() {
                         if let Some(alt) = base.alt_textures.iter().find(|a| {
                             (!mesh.node_name.is_empty()
                                 && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
                                 || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
                         }) {
-                            if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
-                                tex_path = Some(resolved);
+                            if let Some((diff, norm, glow, mask)) = esm.resolve_txst_maps(alt.txst_id) {
+                                if diff.is_some() {
+                                    tex_path = diff;
+                                }
+                                if norm.is_some() {
+                                    material.normal_map = norm;
+                                }
+                                if glow.is_some() {
+                                    material.glow_map = glow;
+                                }
+                                if mask.is_some() {
+                                    material.env_mask = mask;
+                                }
                             }
                         }
                     }
@@ -2557,10 +2616,13 @@ pub(crate) fn emit_refr(
                         alpha_mode,
                         double_sided: mesh.double_sided,
                         unlit: mesh.unlit,
+                        material_key: material.key(),
                     };
                     let mesh_collidable =
                         use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
-                    let builder = builders.entry(key).or_insert_with(BatchBuilder::new);
+                    let builder = builders
+                        .entry(key)
+                        .or_insert_with(|| BatchBuilder::new(material));
                     let base_vert = builder.vertices.len() as u32;
                     builder.vertices.reserve(mesh.positions.len());
                     let mut transformed_pts = if mesh_collidable {
@@ -2723,16 +2785,28 @@ pub(crate) fn emit_refr(
                 continue;
             }
             let mut tex_path = mesh.diffuse_texture.clone();
+            let mut material = MaterialProps::from_nif_mesh(mesh);
             if !base.alt_textures.is_empty() {
                 if let Some(alt) = base.alt_textures.iter().find(|a| {
                     (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
                         || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
                 }) {
-                    if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
-                        if static_sink.is_some() && mesh_idx <= u16::MAX as usize {
-                            resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                    if let Some((diff, norm, glow, mask)) = esm.resolve_txst_maps(alt.txst_id) {
+                        if let Some(resolved) = diff {
+                            if static_sink.is_some() && mesh_idx <= u16::MAX as usize {
+                                resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                            }
+                            tex_path = Some(resolved);
                         }
-                        tex_path = Some(resolved);
+                        if norm.is_some() {
+                            material.normal_map = norm;
+                        }
+                        if glow.is_some() {
+                            material.glow_map = glow;
+                        }
+                        if mask.is_some() {
+                            material.env_mask = mask;
+                        }
                     }
                 }
             }
@@ -2767,6 +2841,7 @@ pub(crate) fn emit_refr(
                 layer: 0,
                 aabb: sub_aabb,
                 max_draw_dist: item_draw_dist,
+                material,
             });
         }
         if !item_batches.is_empty() && item_aabb.is_valid() {
@@ -2890,16 +2965,28 @@ pub(crate) fn emit_refr(
         }
         // Apply ESM MODS alternate texture override if present.
         let mut tex_path = mesh.diffuse_texture.clone();
+        let mut material = MaterialProps::from_nif_mesh(mesh);
         if !base.alt_textures.is_empty() {
             if let Some(alt) = base.alt_textures.iter().find(|a| {
                 (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
                     || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
             }) {
-                if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
-                    if can_instance {
-                        resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                if let Some((diff, norm, glow, mask)) = esm.resolve_txst_maps(alt.txst_id) {
+                    if let Some(resolved) = diff {
+                        if can_instance {
+                            resolved_alts.push((mesh_idx as u16, resolved.clone()));
+                        }
+                        tex_path = Some(resolved);
                     }
-                    tex_path = Some(resolved);
+                    if norm.is_some() {
+                        material.normal_map = norm;
+                    }
+                    if glow.is_some() {
+                        material.glow_map = glow;
+                    }
+                    if mask.is_some() {
+                        material.env_mask = mask;
+                    }
                 }
             }
         }
@@ -2919,6 +3006,7 @@ pub(crate) fn emit_refr(
             alpha_mode,
             double_sided: mesh.double_sided,
             unlit: mesh.unlit,
+            material_key: material.key(),
         };
 
         let mesh_collidable = use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
@@ -2950,7 +3038,7 @@ pub(crate) fn emit_refr(
                 }
             }
         } else {
-            let builder = builders.entry(key).or_insert_with(BatchBuilder::new);
+            let builder = builders.entry(key).or_insert_with(|| BatchBuilder::new(material));
             let base_vert = builder.vertices.len() as u32;
             builder.vertices.reserve(mesh.positions.len());
 
@@ -3108,6 +3196,7 @@ pub(crate) fn finalize_batches(
             layer: 0,
             aabb: b.aabb,
             max_draw_dist,
+            material: b.material,
         });
     }
     // Sort deterministically: Opaque -> TerrainSplat (by layer) -> AlphaTest -> AlphaBlend.

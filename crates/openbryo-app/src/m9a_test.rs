@@ -197,6 +197,7 @@ pub fn run_test_m9a(
             layer: 0,
             aabb: vis_aabb,
             max_draw_dist: 0.0,
+            material: openbryo_world::MaterialProps::default(),
         };
         let sm = StaticMesh {
             aabb: vis_aabb,

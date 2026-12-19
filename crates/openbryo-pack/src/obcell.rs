@@ -30,7 +30,7 @@ use openbryo_world::scene::{
     WaterPlane, WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
-use openbryo_world::{AlphaMode, MeshBatch, Vertex};
+use openbryo_world::{AlphaMode, MaterialProps, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::obstm::{StaticMeshInstance, StaticMeshPack, WorldItemMeshRef};
@@ -158,6 +158,8 @@ pub fn encode_scene_raw_v17(
         w.write_f32(pl.intensity);
         w.write_bool(pl.flicker);
         w.write_f32(pl.phase);
+        // Pack v27+: `LIGH::DATA.falloff`
+        w.write_f32(pl.falloff);
     }
 
     // Interactive XTEL doors
@@ -680,6 +682,7 @@ fn decode_scene_raw(
             intensity: r.read_f32()?,
             flicker: r.read_bool()?,
             phase: r.read_f32()?,
+            falloff: if version >= 27 { r.read_f32()? } else { 1.0 },
         });
     }
 
@@ -838,6 +841,7 @@ fn decode_scene_raw(
                         layer: 0,
                         aabb: sub_aabb,
                         max_draw_dist,
+                        material: sb.material.clone(),
                     });
                 }
                 out
@@ -1282,6 +1286,7 @@ fn decode_scene_raw(
                     double_sided: b.double_sided,
                     unlit: b.unlit,
                     layer: b.layer,
+                    material_key: b.material.key(),
                 };
                 match batch_map.get_mut(&key) {
                     Some(dst) => {
@@ -1468,6 +1473,7 @@ fn decode_scene_raw(
                         double_sided: sb.double_sided,
                         unlit: sb.unlit,
                         layer: sb.layer,
+                        material_key: sb.material.key(),
                     };
                     let dst = batch_map.entry(key).or_insert_with(|| MeshBatch {
                         vertices: Vec::with_capacity(sb.vertices.len()),
@@ -1479,6 +1485,7 @@ fn decode_scene_raw(
                         layer: sb.layer,
                         aabb: Aabb::EMPTY,
                         max_draw_dist,
+                        material: sb.material.clone(),
                     });
                     let base = dst.vertices.len();
                     let base_u32 = base as u32;
@@ -2190,6 +2197,7 @@ pub(crate) fn read_mesh_batches(r: &mut BinReader<'_>) -> Result<Vec<MeshBatch>>
             layer,
             aabb,
             max_draw_dist,
+            material: MaterialProps::default(),
         });
     }
     Ok(out)
@@ -2268,16 +2276,27 @@ pub(crate) fn write_mesh_batches_quantized(w: &mut BinWriter, batches: &[MeshBat
             && uspan.iter().all(|&s| s.is_finite() && s <= UV_QUANT_MAX_SPAN);
         let use_u16_idx = b.vertices.len() <= 65535;
 
+        let has_material = !b.material.is_default();
         let flags = u8::from(b.double_sided)
             | (u8::from(b.unlit) << 1)
             | (u8::from(pos_u16) << 2)
             | (u8::from(uv_u16) << 3)
             | (u8::from(use_u16_idx) << 4)
-            | (u8::from(all_white) << 5);
+            | (u8::from(all_white) << 5)
+            | (u8::from(has_material) << 6);
         w.write_u8(flags);
         w.write_i16(b.layer);
         w.write_aabb(&b.aabb);
         w.write_f32(b.max_draw_dist);
+        if has_material {
+            w.write_opt_str(b.material.normal_map.as_deref());
+            w.write_opt_str(b.material.glow_map.as_deref());
+            w.write_opt_str(b.material.env_mask.as_deref());
+            w.write_f32x3(b.material.emissive_color);
+            w.write_f32(b.material.spec_strength);
+            w.write_f32(b.material.glossiness);
+            w.write_f32(b.material.env_scale);
+        }
 
         w.write_u32(b.vertices.len() as u32);
         if !b.vertices.is_empty() {
@@ -2364,10 +2383,24 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
         let uv_u16 = (flags & 0x08) != 0;
         let use_u16_idx = (flags & 0x10) != 0;
         let all_white = (flags & 0x20) != 0;
+        let has_material = (flags & 0x40) != 0;
 
         let layer = r.read_i16()?;
         let aabb = r.read_aabb()?;
         let max_draw_dist = r.read_f32()?;
+        let material = if has_material {
+            MaterialProps {
+                normal_map: r.read_opt_str()?,
+                glow_map: r.read_opt_str()?,
+                env_mask: r.read_opt_str()?,
+                emissive_color: r.read_f32x3()?,
+                spec_strength: r.read_f32()?,
+                glossiness: r.read_f32()?,
+                env_scale: r.read_f32()?,
+            }
+        } else {
+            MaterialProps::default()
+        };
 
         let vn = r.read_u32()? as usize;
         let mut vertices = Vec::with_capacity(vn);
@@ -2504,6 +2537,7 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
             layer,
             aabb,
             max_draw_dist,
+            material,
         });
     }
     Ok(out)
@@ -2813,6 +2847,7 @@ mod tests {
                 max: Vec3::new(100.0, 100.0, 10.0),
             },
             max_draw_dist: 0.0,
+            material: MaterialProps::default(),
         };
         let scene = Scene {
             name: "TestCell".into(),
@@ -2834,6 +2869,7 @@ mod tests {
                 color: [1.0, 0.8, 0.5],
                 radius: 400.0,
                 intensity: 1.2,
+                falloff: 1.0,
                 flicker: false,
                 phase: 0.5,
             }],
@@ -3072,6 +3108,7 @@ mod tests {
                     max: Vec3::new(1024.0, 1024.0, 10.0),
                 },
                 max_draw_dist: 0.0,
+                material: MaterialProps::default(),
             }],
             point_lights: Vec::new(),
             doors: Vec::new(),
@@ -3224,6 +3261,7 @@ mod tests {
                 layer: 0,
                 aabb: local_aabb,
                 max_draw_dist: 0.0,
+                material: MaterialProps::default(),
             }],
             has_bhk: false,
             collision_tris: Vec::new(),
@@ -3334,6 +3372,7 @@ mod tests {
                 layer: 0,
                 aabb: local_aabb,
                 max_draw_dist: 0.0,
+                material: MaterialProps::default(),
             }],
             owner_id: None,
         };
@@ -3389,6 +3428,7 @@ mod tests {
                 layer: 0,
                 aabb: direct_aabb,
                 max_draw_dist: 0.0,
+                material: MaterialProps::default(),
             }],
             direct_col,
         );

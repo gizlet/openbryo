@@ -19,6 +19,7 @@ mod m8b_test;
 mod m9_1_test;
 mod m9a_test;
 mod m9b_test;
+mod m10a_test;
 mod media_audio;
 mod pack_cli;
 mod phase_a_test;
@@ -42,8 +43,8 @@ use std::time::Instant;
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::esm::{
-    discover_plugins_txt, EsmIndex, FurnitureKind, IMPACT_MAT_GLASS, IMPACT_MAT_ORGANIC,
-    IMPACT_MAT_STONE,
+    discover_plugins_txt, EsmIndex, FurnitureKind, EFSH_FLAG_NO_MEMBRANE, IMPACT_MAT_GLASS,
+    IMPACT_MAT_ORGANIC, IMPACT_MAT_STONE,
 };
 use openbryo_formats::lip::{parse_fnv_lip, periodic_eye_blink, LipPose, LipTrack};
 use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
@@ -76,8 +77,8 @@ use openbryo_gfx::hud::{
 use openbryo_gfx::i18n::{lock_difficulty_label_localized, UiLang};
 use openbryo_gfx::renderer::{
     compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamiteVfx,
-    ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment, RenderParams, Renderer, TracerVfx,
-    ViewmodelAnim, WorldVfxFrame,
+    EfshDrawOverlay, ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment, PostFxParams,
+    RenderParams, RenderTier, Renderer, TracerVfx, ViewmodelAnim, WaterStyle, WorldVfxFrame,
 };
 use openbryo_gfx::sdl::{
     scancode_to_ascii, SdlEvent, SdlWindow, WindowConfig, CONTROLLER_AXIS_LEFTX, CONTROLLER_AXIS_LEFTY, CONTROLLER_AXIS_RIGHTX,
@@ -103,7 +104,8 @@ use openbryo_pack::oblod::LodPack;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
-    build_player_actor, compute_corpse_slope_angles, map_play_group_id_to_kind,
+    actor_supports_gpu_skinning, build_player_actor, compute_actor_bone_palettes,
+    compute_corpse_slope_angles, evaluate_actor_pose_blended, map_play_group_id_to_kind,
     reskin_actor_blended, reskin_actor_with_world_slice, ActorAnimKind, ActorAnimState,
     ActorInstance, AnimLibrary, FirstPersonRig,
 };
@@ -227,6 +229,7 @@ struct CliArgs {
     draw_dist: f32,
     render_scale: f32,
     render_scale_explicit: bool,
+    tier: Option<RenderTier>,
     walk_mode: bool,
     show_hud: bool,
     enable_audio: bool,
@@ -281,6 +284,7 @@ struct CliArgs {
     test_m9a: bool,
     test_m9b: bool,
     test_m9_1: bool,
+    test_m10a: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -324,6 +328,7 @@ impl CliArgs {
             || self.test_m9a
             || self.test_m9b
             || self.test_m9_1
+            || self.test_m10a
     }
 }
 
@@ -340,6 +345,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut draw_dist = 1.0f32;
     let mut render_scale = 1.0f32;
     let mut render_scale_explicit = false;
+    let mut tier: Option<RenderTier> = None;
     let mut walk_mode = true;
     let mut show_hud = true;
     let mut enable_audio = true;
@@ -394,6 +400,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m9a = false;
     let mut test_m9b = false;
     let mut test_m9_1 = false;
+    let mut test_m10a = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -449,6 +456,13 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --render-scale: {v}"))?;
                 render_scale = parsed.clamp(0.5, 1.0);
                 render_scale_explicit = true;
+            }
+            "--tier" => {
+                let v = args.next().ok_or("--tier requires auto|handheld|desktop")?;
+                tier = Some(
+                    RenderTier::parse(&v)
+                        .ok_or_else(|| format!("invalid --tier '{v}' (expected auto|handheld|desktop)"))?,
+                );
             }
             "--save" => {
                 let v = args.next().ok_or("--save requires a file path")?;
@@ -545,6 +559,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m9a" => test_m9a = true,
             "--test-m9b" => test_m9b = true,
             "--test-m9-1" => test_m9_1 = true,
+            "--test-m10a" => test_m10a = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -570,6 +585,7 @@ fn parse_args() -> Result<CliArgs, String> {
         draw_dist,
         render_scale,
         render_scale_explicit,
+        tier,
         walk_mode,
         show_hud,
         enable_audio,
@@ -624,6 +640,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m9a,
         test_m9b,
         test_m9_1,
+        test_m10a,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -769,6 +786,7 @@ fn print_usage() {
            --hour <0.0..24.0>      Time of day in hours (default: 15.5 Mojave afternoon)\n\
            --draw-dist <MULT>      Prop distance-culling multiplier (default: 1.0, 0=off)\n\
            --render-scale <0.5..1> Internal 3D FBO render scale with native HUD (default: 1.0)\n\
+           --tier <auto|handheld|desktop> Runtime rendering tier (default: auto)\n\
            --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
            --save-dir <DIR>        Multi-slot saves & settings.json dir (default: $GIZLET_SAVE_DIR or ./saves)\n\
            --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
@@ -2912,9 +2930,15 @@ fn apply_kf_animations_full(
             }
 
             if bones > 0 {
-                let _ = reskin_actor_with_world_slice(actor, rig, &rt.anim.pose_buf, &mut skin_bufs[i]);
-                rt.kf_animated = true;
-                renderer.update_actor_vertices(i, &skin_bufs[i]);
+                if actor_supports_gpu_skinning(actor) {
+                    let palettes = compute_actor_bone_palettes(actor, rig, &rt.anim.pose_buf);
+                    rt.kf_animated = true;
+                    renderer.update_actor_bone_palettes(i, &palettes);
+                } else {
+                    let _ = reskin_actor_with_world_slice(actor, rig, &rt.anim.pose_buf, &mut skin_bufs[i]);
+                    rt.kf_animated = true;
+                    renderer.update_actor_vertices(i, &skin_bufs[i]);
+                }
             }
             continue;
         }
@@ -3079,14 +3103,123 @@ fn apply_kf_animations_full(
             openbryo_formats::nif::HeadGazePose::default()
         };
 
-        let (bones, _) =
-            reskin_actor_blended(actor, &mut rt.anim, anim_lib, gaze, rt.lip_pose, &mut skin_bufs[i]);
-        if bones > 0 {
-            rt.kf_animated = true;
-            renderer.update_actor_vertices(i, &skin_bufs[i]);
+        let needs_cpu_lip = !actor.is_creature
+            && (rt.lip_pose.jaw_open > 0.015
+                || rt.lip_pose.lip_round > 0.015
+                || rt.lip_pose.lip_wide > 0.015
+                || rt.lip_pose.blink > 0.05);
+        if !needs_cpu_lip && actor_supports_gpu_skinning(actor) {
+            let bones = evaluate_actor_pose_blended(actor, &mut rt.anim, anim_lib, gaze);
+            if bones > 0 {
+                if let Some(rig) = actor.skin_rig.as_ref() {
+                    let palettes = compute_actor_bone_palettes(actor, rig, &rt.anim.pose_buf);
+                    rt.kf_animated = true;
+                    renderer.update_actor_bone_palettes(i, &palettes);
+                }
+            }
+        } else {
+            let (bones, _) =
+                reskin_actor_blended(actor, &mut rt.anim, anim_lib, gaze, rt.lip_pose, &mut skin_bufs[i]);
+            if bones > 0 {
+                rt.kf_animated = true;
+                renderer.update_actor_vertices(i, &skin_bufs[i]);
+            }
         }
     }
     footstep_events
+}
+
+fn sync_scene_water_style(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    esm: &EsmIndex,
+    vfs: &Vfs,
+    tex_pack: Option<&openbryo_pack::obtex::TexturePack>,
+    max_tex: u32,
+    compact_tex: bool,
+) {
+    let water_id = scene
+        .water
+        .and_then(|w| w.water_id)
+        .or_else(|| scene.extra_water_planes.iter().find_map(|w| w.water_id));
+    let style = water_id
+        .and_then(|wid| esm.waters.get(&wid))
+        .map(WaterStyle::from_watr)
+        .unwrap_or_default();
+    renderer.set_water_style(style, vfs, tex_pack, max_tex, compact_tex);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_scene_and_water(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    esm: &EsmIndex,
+    vfs: &Vfs,
+    tex_pack: Option<&openbryo_pack::obtex::TexturePack>,
+    max_tex: u32,
+    compact_tex: bool,
+) {
+    renderer.upload_scene(scene, vfs, tex_pack, max_tex, compact_tex);
+    sync_scene_water_style(renderer, scene, esm, vfs, tex_pack, max_tex, compact_tex);
+}
+
+fn build_actor_efsh_overlays(
+    scene: &Scene,
+    imad_state: &openbryo_world::director::ImageSpaceModifierState,
+    esm: &EsmIndex,
+    time_sec: f32,
+) -> (Vec<EfshDrawOverlay>, Option<EfshDrawOverlay>) {
+    if imad_state.active_magic_shaders.is_empty() {
+        return (Vec::new(), None);
+    }
+    let eval_efsh = |shader_id: u32| -> Option<EfshDrawOverlay> {
+        let ef = esm.effect_shaders.get(&shader_id)?;
+        if (ef.flags & EFSH_FLAG_NO_MEMBRANE) != 0 {
+            return None;
+        }
+        let pulse = if ef.pulse_freq > 0.01 {
+            0.65 + 0.35 * (time_sec * ef.pulse_freq * std::f32::consts::TAU).sin()
+        } else {
+            1.0
+        };
+        let fill_a = (ef.fill_alpha_ratio * pulse).clamp(0.0, 1.0);
+        let edge_a = (ef.edge_alpha_ratio * pulse).clamp(0.0, 1.0);
+        if fill_a <= 0.005 && edge_a <= 0.005 {
+            return None;
+        }
+        Some(EfshDrawOverlay {
+            fill_rgba: [
+                ef.fill_color[0] as f32 / 255.0,
+                ef.fill_color[1] as f32 / 255.0,
+                ef.fill_color[2] as f32 / 255.0,
+                fill_a,
+            ],
+            edge_rgba: [
+                ef.edge_color[0] as f32 / 255.0,
+                ef.edge_color[1] as f32 / 255.0,
+                ef.edge_color[2] as f32 / 255.0,
+                edge_a,
+            ],
+            edge_falloff: ef.edge_falloff.clamp(0.25, 8.0),
+        })
+    };
+
+    let mut player_efsh: Option<EfshDrawOverlay> = None;
+    let mut actor_efsh: Vec<EfshDrawOverlay> = Vec::new();
+    for &(target_ref, shader_id) in imad_state.active_magic_shaders.keys() {
+        let Some(ov) = eval_efsh(shader_id) else {
+            continue;
+        };
+        if target_ref == PLAYER_REF_ID {
+            player_efsh = Some(ov);
+        } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == target_ref) {
+            if actor_efsh.is_empty() {
+                actor_efsh.resize(scene.actors.len(), EfshDrawOverlay::default());
+            }
+            actor_efsh[idx] = ov;
+        }
+    }
+    (actor_efsh, player_efsh)
 }
 
 /// Smoothly slew `current` yaw/pitch angle toward `target` (handling 360-degree wraparound).
@@ -7329,6 +7462,12 @@ fn main() {
         settings.render_scale
     };
     settings.render_scale = render_scale;
+    let initial_render_tier = args
+        .tier
+        .unwrap_or_else(|| RenderTier::from_graphics_tier(settings.graphics_tier));
+    if let Some(t) = args.tier {
+        settings.graphics_tier = t.to_graphics_tier();
+    }
 
     // Kick off pure-CPU CJK font parsing on a background thread at t=0 whenever a GUI/screenshot
     // will use TTF typography so it overlaps with packed-dataset loading and window/shader init.
@@ -7382,7 +7521,8 @@ fn main() {
         win_ms = t_win.elapsed().as_secs_f64() * 1000.0;
 
         let t_pipes = Instant::now();
-        let mut renderer = match Renderer::new_with_atlas(gpu, FontAtlas::bitmap_only()) {
+        let mut renderer =
+            match Renderer::new_with_atlas_and_tier(gpu, FontAtlas::bitmap_only(), initial_render_tier) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("error initializing renderer: {e}");
@@ -7949,6 +8089,14 @@ fn main() {
         return;
     }
 
+    if args.test_m10a {
+        if let Err(e) = m10a_test::run_test_m10a(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M10a E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_playthrough {
         if let Err(e) = playthrough_test::run_test_playthrough(
             packed.as_ref(),
@@ -8041,7 +8189,7 @@ fn main() {
                     Err(_) => (FontAtlas::bitmap_only(), 0.0),
                 };
                 font_ms = fms;
-                Renderer::new_with_atlas(gpu, atlas)
+                Renderer::new_with_atlas_and_tier(gpu, atlas, initial_render_tier)
             } else {
                 let font_cfg = FontConfig {
                     explicit_path: args.font_path.clone(),
@@ -8050,7 +8198,7 @@ fn main() {
                 let tf = Instant::now();
                 let atlas = FontAtlas::from_config(&font_cfg);
                 font_ms = tf.elapsed().as_secs_f64() * 1000.0;
-                Renderer::new_with_atlas(gpu, atlas)
+                Renderer::new_with_atlas_and_tier(gpu, atlas, initial_render_tier)
             };
             let r = match r {
                 Ok(r) => r,
@@ -8065,7 +8213,8 @@ fn main() {
     let (gl_renderer, gl_version) = renderer.gl_info();
     let backend = renderer.gfx_caps().backend;
     println!(
-        "GFX: [{backend:?}] {gl_renderer} | {gl_version} | Font: {} | Lang: {}",
+        "GFX: [{backend:?}] {gl_renderer} | {gl_version} | Tier: {} | Font: {} | Lang: {}",
+        renderer.render_tier().as_str(),
         renderer.hud_font_name(),
         lang.code()
     );
@@ -8391,7 +8540,15 @@ fn main() {
 
         skin_bufs_ref.clear();
         let t_up = Instant::now();
-        renderer_ref.upload_scene(&scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+        upload_scene_and_water(
+            renderer_ref,
+            &scene,
+            &esm,
+            &vfs,
+            tex_pack,
+            args.max_tex,
+            args.compact_tex,
+        );
         renderer_ref.set_viewmodel_weapon(
             &vfs,
             tex_pack,
@@ -9230,7 +9387,7 @@ fn main() {
                 ) {
                     Ok(st) => {
                         actor_skin_bufs.clear();
-                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                         *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                         let mut gs_rad = RadiantAiState::new_with_portal_graph(
                             scene,
@@ -9320,7 +9477,7 @@ fn main() {
                         *scene = fst.dest_scene;
                         *runtimes = fst.dest_runtimes;
                         actor_skin_bufs.clear();
-                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                         if args.cam_override.is_none() {
                             let sunny_pos = runtimes[fst.sunny_idx].pos;
                             let look_target = if let Some(cidx) = fst.cheyenne_idx {
@@ -11416,15 +11573,30 @@ fn main() {
                     };
                     if let Some(k) = anim_lib.resolve_for_actor_key(&pa, pose_kind, Some(&esm), &vfs) {
                         p_anim.set_base_clip(pose_kind, &k, true, 0.0);
-                        let _ = reskin_actor_blended(
-                            &pa,
-                            &mut p_anim,
-                            &anim_lib,
-                            openbryo_formats::nif::HeadGazePose::default(),
-                            openbryo_formats::lip::LipPose::default(),
-                            &mut p_bufs,
-                        );
-                        renderer.update_player_actor_vertices(&p_bufs);
+                        if actor_supports_gpu_skinning(&pa) {
+                            let bones = evaluate_actor_pose_blended(
+                                &pa,
+                                &mut p_anim,
+                                &anim_lib,
+                                openbryo_formats::nif::HeadGazePose::default(),
+                            );
+                            if bones > 0 {
+                                if let Some(rig) = pa.skin_rig.as_ref() {
+                                    let palettes = compute_actor_bone_palettes(&pa, rig, &p_anim.pose_buf);
+                                    renderer.update_player_actor_bone_palettes(&palettes);
+                                }
+                            }
+                        } else {
+                            let _ = reskin_actor_blended(
+                                &pa,
+                                &mut p_anim,
+                                &anim_lib,
+                                openbryo_formats::nif::HeadGazePose::default(),
+                                openbryo_formats::lip::LipPose::default(),
+                                &mut p_bufs,
+                            );
+                            renderer.update_player_actor_vertices(&p_bufs);
+                        }
                     }
                     let yr = player.yaw_deg.to_radians();
                     let yaw_rad = openbryo_world::radiant::actor_facing_yaw_rad(yr.sin(), yr.cos(), false);
@@ -11780,18 +11952,22 @@ fn main() {
             || !shot_vfx.dynamites.is_empty()
             || !shot_vfx.explosions.is_empty()
             || !shot_vfx.impacts.is_empty();
+        let shot_post_fx = PostFxParams::from_imad_composite(&shot_imad, 0.45);
         let params = RenderParams {
-            time_sec: 0.0,
+            time_sec: args.anim_time.unwrap_or(0.0),
             hour,
             draw_dist_scale: args.draw_dist,
             render_scale,
             actor_poses: &poses,
+            actor_efsh: &[],
+            player_efsh: None,
             hidden_refs: &shot_hidden,
             swing_door_progress: &shot_swing_doors,
             viewmodel: shot_viewmodel,
             vfx: if has_shot_vfx { Some(&shot_vfx) } else { None },
             hud: hud_state.as_ref(),
             weather_env: shot_weather_env,
+            post_fx: Some(shot_post_fx),
         };
         // Sync real 2-pass World LOD for exterior screenshots (graceful no-op on Pack v13 / interiors).
         let mut shot_world_lod: Option<WorldLodManager> = None;
@@ -12883,6 +13059,14 @@ fn main() {
                                 render_scale = settings.render_scale;
                                 changed = true;
                             }
+                            SettingsRow::GraphicsTier if delta != 0 || nav_accept => {
+                                settings.step_graphics_tier(if delta != 0 { delta } else { 1 });
+                                let new_tier = RenderTier::from_graphics_tier(settings.graphics_tier);
+                                if let Err(e) = renderer.set_render_tier(new_tier) {
+                                    eprintln!("warning: failed to switch render tier: {e}");
+                                }
+                                changed = true;
+                            }
                             SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
                                 rpg.is_hardcore = !rpg.is_hardcore;
                                 rpg.refresh_modifiers(&esm);
@@ -13103,8 +13287,10 @@ fn main() {
                                     },
                                 );
                                 actor_skin_bufs.clear();
-                                renderer.upload_scene(
+                                upload_scene_and_water(
+                                    &mut renderer,
                                     &next_scene,
+                                    &esm,
                                     &vfs,
                                     tex_pack,
                                     args.max_tex,
@@ -15447,8 +15633,10 @@ fn main() {
                         );
                         if suppressed > 0 || spawned > 0 {
                             actor_skin_bufs.clear();
-                            renderer.upload_scene(
+                            upload_scene_and_water(
+                                &mut renderer,
                                 scene,
+                                &esm,
                                 &vfs,
                                 tex_pack,
                                 args.max_tex,
@@ -17134,6 +17322,37 @@ fn main() {
                             render_scale = settings.render_scale;
                             changed = true;
                         }
+                        SettingsRow::GraphicsTier if delta != 0 || nav_accept => {
+                            settings.step_graphics_tier(if delta != 0 { delta } else { 1 });
+                            let new_tier = RenderTier::from_graphics_tier(settings.graphics_tier);
+                            match renderer.set_render_tier(new_tier) {
+                                Ok(tier_changed) => {
+                                    if tier_changed {
+                                        actor_skin_bufs.clear();
+                                        upload_scene_and_water(
+                                            &mut renderer,
+                                            scene,
+                                            &esm,
+                                            &vfs,
+                                            tex_pack,
+                                            args.max_tex,
+                                            args.compact_tex,
+                                        );
+                                        if let Some(pa) = player_actor.as_ref() {
+                                            renderer.set_player_actor(
+                                                &vfs,
+                                                tex_pack,
+                                                Some(pa),
+                                                args.max_tex,
+                                                args.compact_tex,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("warning: failed to switch render tier: {e}"),
+                            }
+                            changed = true;
+                        }
                         SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
                             rpg.is_hardcore = !rpg.is_hardcore;
                             rpg.refresh_modifiers(&esm);
@@ -17989,8 +18208,10 @@ fn main() {
                     *radiant =
                         RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                     actor_skin_bufs.clear();
-                    renderer.upload_scene(
+                    upload_scene_and_water(
+                        &mut renderer,
                         scene,
+                        &esm,
                         &vfs,
                         tex_pack,
                         args.max_tex,
@@ -18134,7 +18355,7 @@ fn main() {
                     RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                 actor_skin_bufs.clear();
                 *current_cell = "GSDocMitchellHouse".to_string();
-                renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                 *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
                 sync_reconciled_runtimes(scene, &rpg, runtimes, radiant);
                 *player = PlayerController::spawn_grounded(
@@ -18268,7 +18489,7 @@ fn main() {
                             Some(portal_graph.clone()),
                         );
                         actor_skin_bufs.clear();
-                        renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                        upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                         let _ = renderer.evict_unreferenced_textures(true);
                         if let Some(st) = next_streamer.as_mut() {
                             st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
@@ -18422,7 +18643,7 @@ fn main() {
                     scene_fade_timer = 0.35;
                     scene_fade_duration = 0.35;
                     scene_fade_warm = false;
-                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     let _ = renderer.evict_unreferenced_textures(true);
                     if let Some(st) = next_streamer.as_mut() {
                         st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
@@ -18566,7 +18787,7 @@ fn main() {
                     scene_fade_timer = 0.35;
                     scene_fade_duration = 0.35;
                     scene_fade_warm = false;
-                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     renderer.set_viewmodel_weapon(
                         &vfs,
                         tex_pack,
@@ -19832,8 +20053,10 @@ fn main() {
                                         scene_fade_timer = 0.35;
                                         scene_fade_duration = 0.35;
                                         scene_fade_warm = false;
-                                        renderer.upload_scene(
+                                        upload_scene_and_water(
+                                            &mut renderer,
                                             scene,
+                                            &esm,
                                             &vfs,
                                             tex_pack,
                                             args.max_tex,
@@ -21016,8 +21239,10 @@ fn main() {
                                 Some(portal_graph.clone()),
                             );
                             actor_skin_bufs.clear();
-                            renderer.upload_scene(
+                            upload_scene_and_water(
+                                &mut renderer,
                                 scene,
+                                &esm,
                                 &vfs,
                                 tex_pack,
                                 args.max_tex,
@@ -21062,8 +21287,10 @@ fn main() {
                             *world_streamer = Some(streamer);
                             *radiant = RadiantAiState::new(scene, &esm);
                             actor_skin_bufs.clear();
-                            renderer.upload_scene(
+                            upload_scene_and_water(
+                                &mut renderer,
                                 scene,
+                                &esm,
                                 &vfs,
                                 tex_pack,
                                 args.max_tex,
@@ -21265,7 +21492,7 @@ fn main() {
                     *radiant =
                         RadiantAiState::new_with_portal_graph(scene, Some(portal_graph.clone()));
                     actor_skin_bufs.clear();
-                    renderer.upload_scene(scene, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                    upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
                     let _ = renderer.evict_unreferenced_textures(true);
                     if let Some(st) = next_streamer.as_mut() {
                         st.record_gpu_tex_bytes(renderer.texture_cache_bytes());
@@ -22509,9 +22736,27 @@ fn main() {
                             player_anim.base_time = (player_anim.base_time + dt).min(2.0);
                         }
                         let prog = (player_anim.base_time / 0.72).clamp(0.0, 1.0);
-                        openbryo_world::actors::reskin_actor_death_collapse(pa, prog, player_skin_bufs).0
+                        let b = openbryo_world::actors::reskin_actor_death_collapse(pa, prog, player_skin_bufs).0;
+                        if b > 0 {
+                            renderer.update_player_actor_vertices(player_skin_bufs);
+                        }
+                        b
+                    } else if actor_supports_gpu_skinning(pa) {
+                        let b = evaluate_actor_pose_blended(
+                            pa,
+                            player_anim,
+                            &anim_lib,
+                            openbryo_formats::nif::HeadGazePose::default(),
+                        );
+                        if b > 0 {
+                            if let Some(rig) = pa.skin_rig.as_ref() {
+                                let palettes = compute_actor_bone_palettes(pa, rig, &player_anim.pose_buf);
+                                renderer.update_player_actor_bone_palettes(&palettes);
+                            }
+                        }
+                        b
                     } else {
-                        reskin_actor_blended(
+                        let b = reskin_actor_blended(
                             pa,
                             player_anim,
                             &anim_lib,
@@ -22519,11 +22764,12 @@ fn main() {
                             openbryo_formats::lip::LipPose::default(),
                             player_skin_bufs,
                         )
-                        .0
+                        .0;
+                        if b > 0 {
+                            renderer.update_player_actor_vertices(player_skin_bufs);
+                        }
+                        b
                     };
-                    if pbones > 0 {
-                        renderer.update_player_actor_vertices(player_skin_bufs);
-                    }
                     let pa_aabb = openbryo_formats::math::Aabb {
                         min: player.foot_pos.add(pa.local_aabb.min),
                         max: player.foot_pos.add(pa.local_aabb.max),
@@ -22846,18 +23092,24 @@ fn main() {
                 || !vfx_frame.dynamites.is_empty()
                 || !vfx_frame.explosions.is_empty()
                 || !vfx_frame.impacts.is_empty();
+            let (actor_efsh, player_efsh) =
+                build_actor_efsh_overlays(scene, &director.imad_state, &esm, elapsed);
+            let live_post_fx = PostFxParams::from_imad_composite(&imad, 0.45);
             let params = RenderParams {
                 time_sec: elapsed,
                 hour,
                 draw_dist_scale: args.draw_dist,
                 render_scale,
                 actor_poses: &poses,
+                actor_efsh: &actor_efsh,
+                player_efsh,
                 hidden_refs: &hidden_refs,
                 swing_door_progress: &swing_door_progress,
                 viewmodel: vm_anim,
                 vfx: if has_vfx { Some(&vfx_frame) } else { None },
                 hud: hud_state.as_ref(),
                 weather_env: live_weather_env,
+                post_fx: Some(live_post_fx),
             };
 
             let fstats = renderer.render(&camera, dw, dh, &params);

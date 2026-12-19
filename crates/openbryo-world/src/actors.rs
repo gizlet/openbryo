@@ -16,7 +16,158 @@ use openbryo_formats::nif::{
 use openbryo_formats::normalize_vfs_path;
 
 use crate::terrain::TerrainHeightMap;
-use crate::{AlphaMode, MeshBatch, Vertex};
+use crate::{AlphaMode, MaterialKey, MaterialProps, MeshBatch, Vertex};
+
+/// Maximum bone palette entries per GPU-skinned mesh batch (`96` `mat3x4` = `4,608` B UBO).
+pub const MAX_GPU_SKIN_BONES: usize = 96;
+
+/// Convert a similarity `Transform` into 3 row-major `vec4`s (`mat3x4`) for GPU vertex skinning.
+#[inline]
+pub fn transform_to_mat3x4(xf: &Transform) -> [[f32; 4]; 3] {
+    let m = &xf.rotation.m;
+    let s = xf.scale;
+    let t = xf.translation;
+    [
+        [m[0] * s, m[1] * s, m[2] * s, t.x],
+        [m[3] * s, m[4] * s, m[5] * s, t.y],
+        [m[6] * s, m[7] * s, m[8] * s, t.z],
+    ]
+}
+
+/// Compute per-batch GPU bone palettes from an already-evaluated flat `posed_world` node slice.
+/// Returns `None` for any batch that is unskinned (`bones.is_empty()`) or exceeds
+/// [`MAX_GPU_SKIN_BONES`].
+pub fn compute_actor_bone_palettes(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_world: &[Transform],
+) -> Vec<Option<Vec<[[f32; 4]; 3]>>> {
+    let mut out = Vec::with_capacity(actor.batches.len());
+    for (batch, brig) in actor.batches.iter().zip(rig.batch_rigs.iter()) {
+        if brig.bones.is_empty()
+            || brig.bones.len() > MAX_GPU_SKIN_BONES
+            || brig.src_positions.len() != batch.vertices.len()
+        {
+            out.push(None);
+            continue;
+        }
+        let mut pal = Vec::with_capacity(brig.bones.len());
+        let has_idx = brig.bone_node_indices.len() == brig.bones.len();
+        for (k, (bname, inv_bind)) in brig.bones.iter().enumerate() {
+            let bw = if has_idx {
+                brig.bone_node_indices[k]
+                    .and_then(|ni| posed_world.get(ni).copied())
+            } else {
+                rig.skeleton
+                    .find_node_index(bname)
+                    .and_then(|ni| posed_world.get(ni).copied())
+            }
+            .or_else(|| rig.skeleton.bones.get(bname).copied())
+            .unwrap_or(Transform::IDENTITY);
+            pal.push(transform_to_mat3x4(&bw.combine(inv_bind)));
+        }
+        out.push(Some(pal));
+    }
+    out
+}
+
+/// Evaluate `actor`'s blended `.kf` animation directly into `state.pose_buf` and return the
+/// number of animated bones (without touching any vertex buffers!). Callers can then either
+/// extract compact GPU bone palettes via [`compute_actor_bone_palettes`] or fall back to CPU
+/// skinning when lip-sync morphing is active or a batch exceeds `MAX_GPU_SKIN_BONES`.
+pub fn evaluate_actor_pose_blended(
+    actor: &ActorInstance,
+    state: &mut ActorAnimState,
+    lib: &AnimLibrary,
+    gaze: HeadGazePose,
+) -> usize {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return 0;
+    };
+    let (active_base_key, active_base_time, active_base_loop) =
+        if let Some(ref ikey) = state.oneshot_idle_key {
+            (ikey.as_str(), state.oneshot_idle_time, state.oneshot_idle_loop)
+        } else {
+            (state.base_clip_key.as_str(), state.base_time, state.base_looping)
+        };
+    let base_layer = lib.peek_by_key(active_base_key).map(|clip| ClipLayer {
+        clip,
+        time: active_base_time,
+        looping: active_base_loop,
+        weight: if state.prev_base_clip_key.is_some() {
+            state.blend_alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
+    });
+    let prev_layer = if state.blend_alpha < 0.999 {
+        state
+            .prev_base_clip_key
+            .as_deref()
+            .and_then(|k| lib.peek_by_key(k))
+            .map(|clip| ClipLayer {
+                clip,
+                time: state.prev_base_time,
+                looping: state.prev_base_looping,
+                weight: 1.0,
+            })
+    } else {
+        None
+    };
+    let upper_layer = if state.upper_blend > 1e-4 {
+        state
+            .upper_clip_key
+            .as_deref()
+            .and_then(|k| lib.peek_by_key(k))
+            .map(|clip| ClipLayer {
+                clip,
+                time: state.upper_time,
+                looping: state.upper_looping,
+                weight: state.upper_blend,
+            })
+    } else {
+        None
+    };
+    let mask_opt = if rig.upper_body_mask.len() == rig.skeleton.nodes.len() {
+        Some(rig.upper_body_mask.as_slice())
+    } else {
+        None
+    };
+    let animated = rig.skeleton.evaluate_blended_into(
+        base_layer,
+        prev_layer,
+        upper_layer,
+        mask_opt,
+        gaze,
+        &mut state.pose_buf,
+    );
+    if animated == 0 && base_layer.is_none() && upper_layer.is_none() {
+        return 0;
+    }
+    animated.max(1)
+}
+
+/// Returns `true` when every skinned batch in `actor` can be hardware-skinned on the GPU
+/// (i.e. at least one skinned batch and all skinned batches have `<= MAX_GPU_SKIN_BONES` bones).
+pub fn actor_supports_gpu_skinning(actor: &ActorInstance) -> bool {
+    let Some(rig) = actor.skin_rig.as_ref() else {
+        return false;
+    };
+    if rig.batch_rigs.len() != actor.batches.len() {
+        return false;
+    }
+    let mut any_skinned = false;
+    for (batch, brig) in actor.batches.iter().zip(rig.batch_rigs.iter()) {
+        if brig.bones.is_empty() {
+            continue;
+        }
+        if brig.bones.len() > MAX_GPU_SKIN_BONES || brig.src_positions.len() != batch.vertices.len() {
+            return false;
+        }
+        any_skinned = true;
+    }
+    any_skinned
+}
 
 /// Biped slot bits from `ARMO`/`ARMA` `BMDT` subrecord.
 const BMDT_HEAD: u32 = 1 << 0;
@@ -3827,14 +3978,15 @@ fn append_nif_meshes(
                 layer: 0,
                 aabb,
                 max_draw_dist: 0.0,
+                material: MaterialProps::from_nif_mesh(mesh),
             },
             mesh.skin_binding.clone(),
         ));
     }
 }
 
-/// Merge actor submeshes sharing identical texture + alpha mode + double_sided + unlit to minimize draw calls,
-/// preserving per-vertex CPU skinning weights & bone palettes in lockstep.
+/// Merge actor submeshes sharing identical texture + alpha mode + double_sided + unlit + material
+/// to minimize draw calls, preserving per-vertex CPU/GPU skinning weights & bone palettes in lockstep.
 fn merge_actor_batches(
     batches: Vec<(MeshBatch, Option<NifSkinBinding>)>,
 ) -> (Vec<MeshBatch>, Vec<SkinBatchRig>) {
@@ -3844,6 +3996,7 @@ fn merge_actor_batches(
         alpha: AlphaMode,
         ds: bool,
         unlit: bool,
+        mat: MaterialKey,
     }
 
     let make_rig = |b: &MeshBatch, bind: Option<NifSkinBinding>| -> SkinBatchRig {
@@ -3883,6 +4036,7 @@ fn merge_actor_batches(
             alpha: b.alpha_mode,
             ds: b.double_sided,
             unlit: b.unlit,
+            mat: b.material.key(),
         };
         let rig = make_rig(&b, bind);
         if let Some((existing, ex_rig)) = map.get_mut(&key) {

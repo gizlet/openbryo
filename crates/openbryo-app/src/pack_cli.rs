@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::process;
 
 use openbryo_pack::packer::{
-    run_pack, LodPackMode, MusicPackMode, PackConfig, PackMode, PackPreset, RadioPackMode,
-    VideoPackMode, DEFAULT_PACK_CELLS,
+    run_pack, LodPackMode, MusicPackMode, PackConfig, PackMode, PackPreset, PbrMapsMode,
+    RadioPackMode, VideoPackMode, DEFAULT_PACK_CELLS,
 };
 
 pub fn run_pack_subcommand(args: &[String]) {
@@ -219,6 +219,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
     let mut include_videos: Option<VideoPackMode> = None;
     let mut voice_budget_mb: Option<u32> = None;
     let mut radio_mode = RadioPackMode::Compact;
+    let mut pbr_maps = PbrMapsMode::Glow;
     let mut esm_override: Option<PathBuf> = None;
     let mut plugins: Vec<PathBuf> = Vec::new();
     let mut preset = PackPreset::Goodsprings;
@@ -427,6 +428,15 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
                     format!("invalid --radio-mode '{v}' (expected compact or all)")
                 })?;
             }
+            "--pbr-maps" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--pbr-maps requires none|glow|all")?;
+                pbr_maps = PbrMapsMode::parse(v).ok_or_else(|| {
+                    format!("invalid --pbr-maps '{v}' (expected none, glow, or all)")
+                })?;
+            }
             "--esm" => {
                 i += 1;
                 let v = args.get(i).ok_or("--esm requires a master .esm file path")?;
@@ -479,6 +489,7 @@ fn parse_pack_args(args: &[String]) -> Result<PackConfig, String> {
         continue_on_cell_error,
         pack_sfx,
         max_archive_mb,
+        pbr_maps,
     })
 }
 
@@ -558,6 +569,7 @@ fn print_pack_usage() {
            --include-videos <M>   Transcode Data/Video/: none, intro (default if present), or all\n\
            --voice-budget-mb <N>  Voice pack budget in MiB (0 = unlimited up to 1.5 GiB guard)\n\
            --radio-mode <MODE>    Radio tracks: compact (default, 3 tracks) or all (_mono.mp3)\n\
+           --pbr-maps <MODE>      Auxiliary PBR maps: none, glow (default), or all (+ normal/env masks)\n\
            --esm <FILE.esm>       Override master ESM path while reading BSAs/Sound/Music from --input\n\
            --plugin <FILE.esp>    Apply a Bethesda .esp/.esm plugin override in load order (repeatable)"
     );

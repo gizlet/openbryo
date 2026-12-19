@@ -801,12 +801,13 @@ pub enum SettingsRow {
     RadioVolume,
     LookSensitivity,
     RenderScale,
+    GraphicsTier,
     HardcoreMode,
     ControlsGuide,
 }
 
 impl SettingsRow {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Language,
         Self::MasterVolume,
         Self::MusicVolume,
@@ -815,6 +816,7 @@ impl SettingsRow {
         Self::RadioVolume,
         Self::LookSensitivity,
         Self::RenderScale,
+        Self::GraphicsTier,
         Self::HardcoreMode,
         Self::ControlsGuide,
     ];
@@ -830,6 +832,7 @@ pub struct SettingsUiState {
     pub radio_volume: u8,
     pub look_sensitivity: f32,
     pub render_scale: f32,
+    pub graphics_tier: openbryo_world::save::GraphicsTier,
     pub hardcore_mode: bool,
     pub show_controls: bool,
     pub status_line: String,
@@ -1617,6 +1620,20 @@ impl HudRenderer {
     /// Build HUD vertices, flush dirty glyph atlas rows, and upload the vertex buffer.
     /// Must be called outside an active [`Pass`]; follow with [`Self::draw_prepared`] inside the pass.
     pub fn prepare(&mut self, gpu: &mut GfxDevice, width: i32, height: i32, state: &HudState) -> u32 {
+        self.prepare_ex(gpu, width, height, state, false)
+    }
+
+    /// Build 2D HUD geometry; when `skip_imad_2d` is `true` (Desktop offscreen `POSTFX` already
+    /// applied `IMGS`/`IMAD` grading, fade, tint, blur, vignette & splatter), skip the 2D HUD
+    /// `IMAD` overlay quads so effects are never double-applied.
+    pub fn prepare_ex(
+        &mut self,
+        gpu: &mut GfxDevice,
+        width: i32,
+        height: i32,
+        state: &HudState,
+        skip_imad_2d: bool,
+    ) -> u32 {
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
         let s = if h >= 640.0 && w >= 1000.0 { 2.0 } else { 1.0 };
@@ -1839,7 +1856,8 @@ impl HudRenderer {
                 // 3b. Generic zero-FBO `IMAD` ImageSpace Modifier overlay (fade/tint/vignette/splatter)
                 //     Rendered ABOVE the 3D scene & base HUD (crosshair/HP/AP/compass) and BELOW
                 //     subtitles, welcome card, notifications, and modal overlays (Dialogue/Pause/CharGen).
-                if state.imad_vignette_alpha > 0.005 {
+                //     Skipped when Desktop offscreen `POSTFX` already applied `IMGS`/`IMAD`.
+                if !skip_imad_2d && state.imad_vignette_alpha > 0.005 {
                     let va = state.imad_vignette_alpha.clamp(0.0, 1.0);
                     let band_x = (w * 0.065 * va.sqrt()).max(1.0);
                     let band_y = (h * 0.075 * va.sqrt()).max(1.0);
@@ -1861,21 +1879,21 @@ impl HudRenderer {
                     cv.rect(w - band_x * 2.0, 0.0, band_x, h, [14, 11, 7, a2]);
                     cv.rect(w - band_x * 3.0, 0.0, band_x, h, [18, 14, 9, a3]);
                 }
-                if state.imad_tint_rgba[3] > 0.005 {
+                if !skip_imad_2d && state.imad_tint_rgba[3] > 0.005 {
                     let tr = (state.imad_tint_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
                     let tg = (state.imad_tint_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
                     let tb = (state.imad_tint_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
                     let ta = (state.imad_tint_rgba[3].clamp(0.0, 0.72) * 255.0) as u8;
                     cv.rect(0.0, 0.0, w, h, [tr, tg, tb, ta]);
                 }
-                if state.imad_fade_rgba[3] > 0.005 {
+                if !skip_imad_2d && state.imad_fade_rgba[3] > 0.005 {
                     let fr = (state.imad_fade_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
                     let fg = (state.imad_fade_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
                     let fb = (state.imad_fade_rgba[2].clamp(0.0, 1.0) * 255.0) as u8;
                     let fa = (state.imad_fade_rgba[3].clamp(0.0, 1.0) * 255.0) as u8;
                     cv.rect(0.0, 0.0, w, h, [fr, fg, fb, fa]);
                 }
-                if state.imad_splatter_alpha > 0.005 {
+                if !skip_imad_2d && state.imad_splatter_alpha > 0.005 {
                     let sa = (state.imad_splatter_alpha.clamp(0.0, 0.85) * 145.0) as u8;
                     let rim = (h * 0.07).max(6.0);
                     cv.rect(0.0, 0.0, w, rim, [135, 16, 12, sa]);
@@ -8733,8 +8751,9 @@ fn draw_settings_overlay(
     } else {
         pw - pad * 2.0
     };
-    let row_h = (th + 9.0 * s).round();
-    let start_y = content_top + 6.0 * s;
+    let max_row_h = ((footer_y - content_top - 16.0 * s) / (SettingsRow::ALL.len() as f32)).floor();
+    let row_h = (th + 9.0 * s).round().min(max_row_h.max(th + 4.0 * s));
+    let start_y = content_top + 4.0 * s;
 
     let lang_val = match lang {
         UiLang::Zh => "简体中文",
@@ -8746,6 +8765,11 @@ fn draw_settings_overlay(
         lang.pick("85% (Balanced)", "85% (均衡)")
     } else {
         lang.pick("75% (Performance)", "75% (性能)")
+    };
+    let tier_val = match st.graphics_tier {
+        openbryo_world::save::GraphicsTier::Auto => lang.pick("Auto", "自动"),
+        openbryo_world::save::GraphicsTier::Handheld => lang.pick("Handheld", "掌机"),
+        openbryo_world::save::GraphicsTier::Desktop => lang.pick("Desktop", "桌面"),
     };
     let hc_val = if st.hardcore_mode {
         lang.pick("ON", "开启")
@@ -8770,6 +8794,7 @@ fn draw_settings_overlay(
             SettingsRow::RadioVolume => lang.pick("Radio Volume", "电台音量"),
             SettingsRow::LookSensitivity => lang.pick("Look Sensitivity", "视角灵敏度"),
             SettingsRow::RenderScale => lang.pick("3D Render Scale", "3D 渲染分辨率"),
+            SettingsRow::GraphicsTier => lang.pick("Graphics Tier", "画质档位"),
             SettingsRow::HardcoreMode => lang.pick("Hardcore Mode", "硬核生存模式"),
             SettingsRow::ControlsGuide => lang.pick("Controls Guide", "按键操作说明"),
         };
@@ -8783,6 +8808,7 @@ fn draw_settings_overlay(
             SettingsRow::RadioVolume => format!("{}%", st.radio_volume),
             SettingsRow::LookSensitivity => format!("{:.2}x", st.look_sensitivity),
             SettingsRow::RenderScale => format!("< {scale_val} >"),
+            SettingsRow::GraphicsTier => format!("< {tier_val} >"),
             SettingsRow::HardcoreMode => format!("< {hc_val} >"),
             SettingsRow::ControlsGuide => format!("[ {ctrl_val} ]"),
         };
@@ -8882,6 +8908,10 @@ fn draw_settings_overlay(
             SettingsRow::RenderScale => lang.pick(
                 "Internal 3D resolution (2D HUD & text always stay razor-sharp native).",
                 "调节 3D 场景内部渲染比例（文字与 HUD 始终保持原生高清）。",
+            ),
+            SettingsRow::GraphicsTier => lang.pick(
+                "Auto picks Desktop on macOS/PC and Handheld on ARM64 GLES. Desktop enables normal maps, shadows, bloom & Post-FX; Handheld uses zero-FBO Early-Z.",
+                "自动在桌面端启用高清渲染、在掌机端启用零 FBO 早深度通道。桌面档开启法线、阴影、泛光与后处理。",
             ),
             SettingsRow::HardcoreMode => lang.pick(
                 "Enables Dehydration/Starvation/Sleep needs, ammo weight, and gradual Stimpaks.",
@@ -10238,6 +10268,7 @@ mod tests {
                 radio_volume: 80,
                 look_sensitivity: 1.25,
                 render_scale: 0.85,
+                graphics_tier: openbryo_world::save::GraphicsTier::Auto,
                 hardcore_mode: true,
                 show_controls: false,
                 status_line: String::new(),

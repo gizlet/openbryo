@@ -9,7 +9,7 @@ use game_kit_pack::meshopt::{
 };
 use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_world::scene::Scene;
-use openbryo_world::{AlphaMode, MeshBatch, Vertex};
+use openbryo_world::{AlphaMode, MaterialKey, MeshBatch, Vertex};
 
 /// Spatial bucket size for terrain base & splat layers (2×2 cells).
 pub(crate) const TERRAIN_BUCKET_SIZE: f32 = 8192.0;
@@ -147,6 +147,7 @@ pub(crate) struct RebatchKey {
     pub(crate) double_sided: bool,
     pub(crate) unlit: bool,
     pub(crate) layer: i16,
+    pub(crate) material_key: MaterialKey,
 }
 
 #[inline]
@@ -216,6 +217,7 @@ fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> 
             double_sided: b.double_sided,
             unlit: b.unlit,
             layer: b.layer,
+            material_key: b.material.key(),
         };
 
         match map.get_mut(&key) {
@@ -451,6 +453,7 @@ mod tests {
             layer: 0,
             aabb,
             max_draw_dist: 0.0,
+            material: openbryo_world::MaterialProps::default(),
         }
     }
 

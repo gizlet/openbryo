@@ -16,6 +16,7 @@ use game_kit_gfx::{
 };
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
+use openbryo_formats::esm::WatrRecord;
 use openbryo_formats::lod::{LodTileKey, LodTileKind};
 use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Quat, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
@@ -23,18 +24,230 @@ use openbryo_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
 use openbryo_pack::oblod::LodPack;
 use openbryo_pack::obmsh::MeshPack;
 use openbryo_pack::obtex::TexturePack;
+use openbryo_world::actors::SkinBatchRig;
+use openbryo_world::director::ImadComposite;
 use openbryo_world::lod::{WorldLodManager, LOD_MAX_ACTIVE_TILES, LOD_MAX_MEMORY_BYTES};
 use openbryo_world::rpg::ActorRenderPose;
+use openbryo_world::save::GraphicsTier;
 use openbryo_world::scene::{refr_transform, PointLight, Scene, WaterPlane};
-use openbryo_world::{AlphaMode, Vertex};
+use openbryo_world::{AlphaMode, MaterialProps, Vertex};
 
 use crate::font::{FontAtlas, FontConfig};
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
 use crate::i18n::UiLang;
 use crate::shader::{
-    self, BackdropUniforms, BlitUniforms, SkyUniforms, WaterUniforms, WorldDrawUniforms,
-    WorldFrameUniforms, MAX_POINT_LIGHTS,
+    self, BackdropUniforms, BlitUniforms, BloomUniforms, PostFxUniforms, ShadowUniforms,
+    SkinBonesUniforms, SkinVertex, SkyUniforms, WaterUniforms, WorldDrawUniforms,
+    WorldFrameUniforms, MAX_POINT_LIGHTS, MAX_SKIN_BONES,
 };
+
+/// Runtime rendering quality tier (`Auto` resolves to `Desktop` on macOS/desktop and `Handheld`
+/// on Linux ARM64 / OpenGL ES handhelds).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RenderTier {
+    #[default]
+    Auto,
+    Handheld,
+    Desktop,
+}
+
+impl RenderTier {
+    /// Resolve `Auto` to a concrete runtime tier (`Desktop` or `Handheld`).
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto => {
+                if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                    Self::Handheld
+                } else if cfg!(any(target_os = "macos", target_os = "windows", target_arch = "x86_64")) {
+                    Self::Desktop
+                } else {
+                    Self::Handheld
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Resolve `Auto` taking GPU caps (`is_gles`) into account.
+    pub fn resolve_for_caps(self, is_gles: bool) -> Self {
+        match self {
+            Self::Auto if is_gles => Self::Handheld,
+            other => other.resolve(),
+        }
+    }
+
+    #[inline]
+    pub fn is_desktop(self) -> bool {
+        self.resolve() == Self::Desktop
+    }
+
+    #[inline]
+    pub const fn from_graphics_tier(g: GraphicsTier) -> Self {
+        match g {
+            GraphicsTier::Auto => Self::Auto,
+            GraphicsTier::Handheld => Self::Handheld,
+            GraphicsTier::Desktop => Self::Desktop,
+        }
+    }
+
+    #[inline]
+    pub const fn to_graphics_tier(self) -> GraphicsTier {
+        match self {
+            Self::Auto => GraphicsTier::Auto,
+            Self::Handheld => GraphicsTier::Handheld,
+            Self::Desktop => GraphicsTier::Desktop,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        GraphicsTier::from_str_lossy(raw).map(Self::from_graphics_tier)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Handheld => "handheld",
+            Self::Desktop => "desktop",
+        }
+    }
+}
+
+/// Per-actor `EFSH` membrane fill + rim-edge glow overlay passed into world shaders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EfshDrawOverlay {
+    pub fill_rgba: [f32; 4],
+    pub edge_rgba: [f32; 4],
+    pub edge_falloff: f32,
+}
+
+impl EfshDrawOverlay {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.fill_rgba[3] > 0.005 || self.edge_rgba[3] > 0.005
+    }
+}
+
+/// Desktop offscreen `POSTFX` + bloom parameters (authentic `IMGS` grading + `IMAD` overlays/blur).
+#[derive(Clone, Copy, Debug)]
+pub struct PostFxParams {
+    pub bloom_strength: f32,
+    pub imgs_saturation: f32,
+    pub imgs_brightness: f32,
+    pub imgs_contrast: f32,
+    pub imgs_tint_color: [f32; 3],
+    pub imgs_tint_amount: f32,
+    pub imad_fade_rgba: [f32; 4],
+    pub imad_tint_rgba: [f32; 4],
+    pub blur_strength: f32,
+    pub vignette_strength: f32,
+    pub splatter_alpha: f32,
+}
+
+impl Default for PostFxParams {
+    fn default() -> Self {
+        Self {
+            bloom_strength: 0.45,
+            imgs_saturation: 1.0,
+            imgs_brightness: 1.0,
+            imgs_contrast: 1.0,
+            imgs_tint_color: [0.0; 3],
+            imgs_tint_amount: 0.0,
+            imad_fade_rgba: [0.0; 4],
+            imad_tint_rgba: [0.0; 4],
+            blur_strength: 0.0,
+            vignette_strength: 0.0,
+            splatter_alpha: 0.0,
+        }
+    }
+}
+
+impl PostFxParams {
+    pub fn from_imad_composite(comp: &ImadComposite, bloom_strength: f32) -> Self {
+        Self {
+            bloom_strength,
+            imgs_saturation: comp.imgs_saturation.clamp(0.0, 2.5),
+            imgs_brightness: comp.imgs_brightness.clamp(0.25, 2.5),
+            imgs_contrast: comp.imgs_contrast.clamp(0.25, 2.5),
+            imgs_tint_color: comp.imgs_tint_color,
+            imgs_tint_amount: comp.imgs_tint_amount.clamp(0.0, 1.0),
+            imad_fade_rgba: comp.imad_only_fade_rgba,
+            imad_tint_rgba: comp.imad_only_tint_rgba,
+            blur_strength: comp.blur_strength.clamp(0.0, 1.0),
+            vignette_strength: comp.vignette_strength.clamp(0.0, 1.0),
+            splatter_alpha: comp.splatter_alpha.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Data-driven water surface styling derived from Bethesda `WATR` records.
+#[derive(Clone, Debug)]
+pub struct WaterStyle {
+    pub shallow_color: [f32; 3],
+    pub deep_color: [f32; 3],
+    pub reflection_color: [f32; 3],
+    pub opacity: f32,
+    pub reflective: bool,
+    pub fog_near: f32,
+    pub fog_far: f32,
+    pub noise_tex: Option<String>,
+}
+
+impl Default for WaterStyle {
+    fn default() -> Self {
+        Self {
+            shallow_color: [0.18, 0.36, 0.36],
+            deep_color: [0.07, 0.20, 0.24],
+            reflection_color: [0.58, 0.72, 0.84],
+            opacity: 0.74,
+            reflective: true,
+            fog_near: 40.0,
+            fog_far: 950.0,
+            noise_tex: None,
+        }
+    }
+}
+
+impl WaterStyle {
+    pub fn from_watr(w: &WatrRecord) -> Self {
+        let refl = [
+            w.reflection_color[0] as f32 / 255.0,
+            w.reflection_color[1] as f32 / 255.0,
+            w.reflection_color[2] as f32 / 255.0,
+        ];
+        let noise_tex = if !w.noise_tex.trim().is_empty() {
+            let norm = openbryo_formats::normalize_vfs_path(&w.noise_tex);
+            if norm.starts_with("textures\\") {
+                Some(norm)
+            } else {
+                Some(format!("textures\\{norm}"))
+            }
+        } else {
+            None
+        };
+        Self {
+            shallow_color: w.shallow_rgb(),
+            deep_color: w.deep_rgb(),
+            reflection_color: if refl[0] + refl[1] + refl[2] > 0.02 {
+                refl
+            } else {
+                [0.58, 0.72, 0.84]
+            },
+            opacity: w.opacity_f32().clamp(0.35, 0.96),
+            reflective: w.is_reflective(),
+            fog_near: if w.fog_near.is_finite() && w.fog_near >= 0.0 {
+                w.fog_near
+            } else {
+                40.0
+            },
+            fog_far: if w.fog_far.is_finite() && w.fog_far > 40.0 {
+                w.fog_far
+            } else {
+                950.0
+            },
+            noise_tex,
+        }
+    }
+}
 
 /// Cap persistent cross-cell GPU texture cache strictly (`<= 64 MiB` on Linux handhelds,
 /// `<= 96 MiB` on macOS) with real `glDeleteTextures` eviction on tile/cell transitions.
@@ -87,6 +300,10 @@ pub struct MojaveEnvironment {
     pub sky_top: [f32; 3],
     pub sky_mid: [f32; 3],
     pub sky_horizon: [f32; 3],
+    pub clouds_lower: [f32; 3],
+    pub clouds_upper: [f32; 3],
+    pub cloud_speed: f32,
+    pub cloud_coverage: f32,
     pub ground_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub fog_near: f32,
@@ -257,15 +474,34 @@ impl MojaveEnvironment {
             moon_dir
         };
 
+        let sky_top = lerp3(a.top, b.top);
+        let sky_mid = lerp3(a.mid, b.mid);
+        let sky_horizon = lerp3(a.hor, b.hor);
+        let sun_color = lerp3(a.sun, b.sun);
+        let clouds_lower = [
+            (sky_horizon[0] * 0.55 + sun_color[0] * 0.35 + 0.10 * (1.0 - night_factor)).min(1.0),
+            (sky_horizon[1] * 0.55 + sun_color[1] * 0.32 + 0.09 * (1.0 - night_factor)).min(1.0),
+            (sky_horizon[2] * 0.55 + sun_color[2] * 0.28 + 0.12 * (1.0 - night_factor)).min(1.0),
+        ];
+        let clouds_upper = [
+            (sun_color[0] * 0.72 + sky_mid[0] * 0.28 + 0.16 * (1.0 - night_factor)).min(1.0),
+            (sun_color[1] * 0.70 + sky_mid[1] * 0.28 + 0.16 * (1.0 - night_factor)).min(1.0),
+            (sun_color[2] * 0.65 + sky_mid[2] * 0.32 + 0.18 * (1.0 - night_factor)).min(1.0),
+        ];
+
         Self {
             sun_dir,
             light_dir,
             moon_dir,
-            sun_color: lerp3(a.sun, b.sun),
+            sun_color,
             ambient_color: lerp3(a.amb, b.amb),
-            sky_top: lerp3(a.top, b.top),
-            sky_mid: lerp3(a.mid, b.mid),
-            sky_horizon: lerp3(a.hor, b.hor),
+            sky_top,
+            sky_mid,
+            sky_horizon,
+            clouds_lower,
+            clouds_upper,
+            cloud_speed: 0.24,
+            cloud_coverage: 0.72 - night_factor * 0.38,
             ground_color: lerp3(a.gnd, b.gnd),
             fog_color: lerp3(a.fog, b.fog),
             fog_near: 4500.0,
@@ -278,6 +514,16 @@ impl MojaveEnvironment {
     /// `WeatherAtmosphere` blended with authentic solar/lunar direction for `hour`.
     pub fn from_weather(hour: f32, w: &openbryo_world::layer3::WeatherAtmosphere) -> Self {
         let base = Self::from_hour(hour);
+        let clouds_lower = if w.clouds_lower[0] + w.clouds_lower[1] + w.clouds_lower[2] > 0.04 {
+            w.clouds_lower
+        } else {
+            base.clouds_lower
+        };
+        let clouds_upper = if w.clouds_upper[0] + w.clouds_upper[1] + w.clouds_upper[2] > 0.04 {
+            w.clouds_upper
+        } else {
+            base.clouds_upper
+        };
         Self {
             sun_dir: base.sun_dir,
             light_dir: base.light_dir,
@@ -287,6 +533,14 @@ impl MojaveEnvironment {
             sky_top: w.sky_top,
             sky_mid: w.sky_mid,
             sky_horizon: w.sky_horizon,
+            clouds_lower,
+            clouds_upper,
+            cloud_speed: w.cloud_speed.max(0.06),
+            cloud_coverage: if w.is_dust_storm {
+                0.85
+            } else {
+                0.76 - w.night_factor * 0.40
+            },
             ground_color: w.ground_color,
             fog_color: w.fog_color,
             fog_near: w.fog_near,
@@ -1245,6 +1499,10 @@ pub struct RenderParams<'a> {
     pub draw_dist_scale: f32,
     pub render_scale: f32,
     pub actor_poses: &'a [ActorRenderPose],
+    /// Optional per-actor `EFSH` membrane/rim glow overlays aligned 1:1 with `scene.actors`.
+    pub actor_efsh: &'a [EfshDrawOverlay],
+    /// Optional 3rd-person player `EFSH` overlay.
+    pub player_efsh: Option<EfshDrawOverlay>,
     pub hidden_refs: &'a HashSet<u32>,
     /// Per-door open progress (`0.0` = closed .. `1.0` = open), 1:1 indexed with `scene.swing_doors`.
     pub swing_door_progress: &'a [f32],
@@ -1252,6 +1510,8 @@ pub struct RenderParams<'a> {
     pub vfx: Option<&'a WorldVfxFrame>,
     pub hud: Option<&'a HudState>,
     pub weather_env: Option<MojaveEnvironment>,
+    /// Optional Desktop `POSTFX` + bloom parameters (derived from `IMGS`/`IMAD`).
+    pub post_fx: Option<PostFxParams>,
 }
 
 /// Pure distance check against an AABB; returns `true` when the batch should be distance-culled.
@@ -1309,9 +1569,21 @@ impl GpuMemoryStats {
 struct GpuBatch {
     vbo: BufferId,
     ebo: BufferId,
+    /// Optional immutable unskinned bind-space vertex stream (`slot 0`) for GPU hardware skinning.
+    skin_src_vbo: BufferId,
+    /// Optional immutable 8 B/vert `[u8; 4] bone_indices + [u8; 4] bone_weights` (`slot 1`).
+    skin_weights_vbo: BufferId,
     vertex_count: usize,
     index_count: u32,
     texture: TextureId,
+    normal_texture: TextureId,
+    glow_texture: TextureId,
+    has_normal_map: bool,
+    has_glow_map: bool,
+    emissive_color: [f32; 3],
+    spec_strength: f32,
+    glossiness: f32,
+    env_scale: f32,
     alpha_mode: AlphaMode,
     double_sided: bool,
     unlit: bool,
@@ -1324,6 +1596,10 @@ struct GpuActorGroup {
     aabb: Aabb,
     phase: f32,
     batches: Vec<GpuBatch>,
+    /// Active per-batch GPU hardware skinning bone palettes (`Some` => draw via GPU-skinned pipeline).
+    bone_palettes: Vec<Option<SkinBonesUniforms>>,
+    /// True when CPU-skinned vertices were uploaded for this frame (e.g. lip-sync morph or > 96 bones).
+    use_cpu_skin: bool,
 }
 
 struct GpuWorldItem {
@@ -1451,6 +1727,18 @@ struct ScaleTarget {
     height: i32,
 }
 
+struct PostFxTargets {
+    scene_rt: RenderTargetId,
+    bloom_a_rt: RenderTargetId,
+    bloom_b_rt: RenderTargetId,
+    scene_w: i32,
+    scene_h: i32,
+    bloom_w: i32,
+    bloom_h: i32,
+}
+
+const SHADOW_MAP_RES: u32 = 2048;
+
 struct GpuWater {
     vbo: BufferId,
     vertex_count: u32,
@@ -1474,9 +1762,151 @@ struct GpuLodTexture {
 }
 
 #[derive(Clone, Copy)]
+struct DesktopPipelines {
+    shadow_opaque_sh: ShaderId,
+    shadow_alpha_sh: ShaderId,
+    shadow_skinned_sh: ShaderId,
+    bloom_extract_sh: ShaderId,
+    bloom_blur_sh: ShaderId,
+    postfx_sh: ShaderId,
+    shadow_opaque: PipelineId,
+    shadow_alpha: PipelineId,
+    shadow_skinned: PipelineId,
+    bloom_extract: PipelineId,
+    bloom_blur: PipelineId,
+    postfx: PipelineId,
+}
+
+impl DesktopPipelines {
+    fn create(
+        gpu: &mut GfxDevice,
+        world_layout: &[VertexBufferLayout<'_>],
+        skinned_layout: &[VertexBufferLayout<'_>],
+    ) -> Result<Self, String> {
+        let shadow_opaque_sh = gpu.create_shader(&shader::SHADOW_OPAQUE)?;
+        let shadow_alpha_sh = gpu.create_shader(&shader::SHADOW_ALPHA)?;
+        let shadow_skinned_sh = gpu.create_shader(&shader::SHADOW_SKINNED_OPAQUE)?;
+        let bloom_extract_sh = gpu.create_shader(&shader::BLOOM_EXTRACT)?;
+        let bloom_blur_sh = gpu.create_shader(&shader::BLOOM_BLUR)?;
+        let postfx_sh = gpu.create_shader(&shader::POSTFX)?;
+
+        let shadow_bias = Some(PolygonOffset {
+            factor: 2.0,
+            units: 4.0,
+        });
+        let shadow_opaque = gpu.create_pipeline(&PipelineDesc {
+            shader: shadow_opaque_sh,
+            vertex_buffers: world_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            polygon_offset: shadow_bias,
+            has_depth_attachment: true,
+            label: "shadow_opaque",
+            ..Default::default()
+        })?;
+        let shadow_alpha = gpu.create_pipeline(&PipelineDesc {
+            shader: shadow_alpha_sh,
+            vertex_buffers: world_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            polygon_offset: shadow_bias,
+            has_depth_attachment: true,
+            label: "shadow_alpha",
+            ..Default::default()
+        })?;
+        let shadow_skinned = gpu.create_pipeline(&PipelineDesc {
+            shader: shadow_skinned_sh,
+            vertex_buffers: skinned_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            polygon_offset: shadow_bias,
+            has_depth_attachment: true,
+            label: "shadow_skinned",
+            ..Default::default()
+        })?;
+        let bloom_extract = gpu.create_pipeline(&PipelineDesc {
+            shader: bloom_extract_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: false,
+            label: "bloom_extract",
+            ..Default::default()
+        })?;
+        let bloom_blur = gpu.create_pipeline(&PipelineDesc {
+            shader: bloom_blur_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: false,
+            label: "bloom_blur",
+            ..Default::default()
+        })?;
+        let postfx = gpu.create_pipeline(&PipelineDesc {
+            shader: postfx_sh,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: None,
+            has_depth_attachment: true,
+            label: "postfx",
+            ..Default::default()
+        })?;
+
+        Ok(Self {
+            shadow_opaque_sh,
+            shadow_alpha_sh,
+            shadow_skinned_sh,
+            bloom_extract_sh,
+            bloom_blur_sh,
+            postfx_sh,
+            shadow_opaque,
+            shadow_alpha,
+            shadow_skinned,
+            bloom_extract,
+            bloom_blur,
+            postfx,
+        })
+    }
+
+    fn destroy(&self, gpu: &mut GfxDevice) {
+        for p in [
+            self.shadow_opaque,
+            self.shadow_alpha,
+            self.shadow_skinned,
+            self.bloom_extract,
+            self.bloom_blur,
+            self.postfx,
+        ] {
+            gpu.destroy_pipeline(p);
+        }
+        for s in [
+            self.shadow_opaque_sh,
+            self.shadow_alpha_sh,
+            self.shadow_skinned_sh,
+            self.bloom_extract_sh,
+            self.bloom_blur_sh,
+            self.postfx_sh,
+        ] {
+            gpu.destroy_shader(s);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Pipelines {
     world_opaque_sh: ShaderId,
     world_alpha_sh: ShaderId,
+    world_skinned_opaque_sh: ShaderId,
+    world_skinned_alpha_sh: ShaderId,
     sky_sh: ShaderId,
     water_sh: ShaderId,
     blit_sh: ShaderId,
@@ -1487,26 +1917,43 @@ struct Pipelines {
     alpha_test: [PipelineId; 2],
     alpha_blend: [PipelineId; 2],
     additive: [PipelineId; 2],
+    /// GPU hardware-skinned actor pipelines `[single_sided, double_sided]`
+    skinned_opaque: [PipelineId; 2],
+    skinned_alpha_test: [PipelineId; 2],
+    skinned_alpha_blend: [PipelineId; 2],
+    skinned_additive: [PipelineId; 2],
     skyline: PipelineId,
     sky: PipelineId,
     water: PipelineId,
     blit: PipelineId,
     backdrop: PipelineId,
+    /// Desktop-only shadow + bloom + post-FX pipelines (`None` on `RenderTier::Handheld`).
+    desktop: Option<DesktopPipelines>,
 }
 
 impl Pipelines {
-    fn create(gpu: &mut GfxDevice) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
-        let (opaque_desc, alpha_desc) =
-            (&shader::WORLD_DESKTOP_OPAQUE, &shader::WORLD_DESKTOP_ALPHA);
-        #[cfg(not(target_os = "macos"))]
-        let (opaque_desc, alpha_desc) = (
-            &shader::WORLD_HANDHELD_OPAQUE,
-            &shader::WORLD_HANDHELD_ALPHA,
-        );
+    fn create(gpu: &mut GfxDevice, tier: RenderTier) -> Result<Self, String> {
+        let is_desktop = tier == RenderTier::Desktop;
+        let (opaque_desc, alpha_desc, skin_opaque_desc, skin_alpha_desc) = if is_desktop {
+            (
+                &shader::WORLD_DESKTOP_OPAQUE,
+                &shader::WORLD_DESKTOP_ALPHA,
+                &shader::WORLD_DESKTOP_SKINNED_OPAQUE,
+                &shader::WORLD_DESKTOP_SKINNED_ALPHA,
+            )
+        } else {
+            (
+                &shader::WORLD_HANDHELD_OPAQUE,
+                &shader::WORLD_HANDHELD_ALPHA,
+                &shader::WORLD_HANDHELD_SKINNED_OPAQUE,
+                &shader::WORLD_HANDHELD_SKINNED_ALPHA,
+            )
+        };
 
         let world_opaque_sh = gpu.create_shader(opaque_desc)?;
         let world_alpha_sh = gpu.create_shader(alpha_desc)?;
+        let world_skinned_opaque_sh = gpu.create_shader(skin_opaque_desc)?;
+        let world_skinned_alpha_sh = gpu.create_shader(skin_alpha_desc)?;
         let sky_sh = gpu.create_shader(&shader::SKY)?;
         let water_sh = gpu.create_shader(&shader::WATER)?;
         let blit_sh = gpu.create_shader(&shader::BLIT)?;
@@ -1534,11 +1981,35 @@ impl Pipelines {
                 format: VertexFormat::UByte4Norm,
             },
         ];
+        const SKIN_ATTRS: [VertexAttr; 2] = [
+            VertexAttr {
+                location: 4,
+                offset: 0,
+                format: VertexFormat::UByte4,
+            },
+            VertexAttr {
+                location: 5,
+                offset: 4,
+                format: VertexFormat::UByte4Norm,
+            },
+        ];
         let world_layout = [VertexBufferLayout {
             stride: size_of::<Vertex>() as u32,
             step: VertexStep::PerVertex,
             attrs: &WORLD_ATTRS,
         }];
+        let skinned_layout = [
+            VertexBufferLayout {
+                stride: size_of::<Vertex>() as u32,
+                step: VertexStep::PerVertex,
+                attrs: &WORLD_ATTRS,
+            },
+            VertexBufferLayout {
+                stride: size_of::<SkinVertex>() as u32,
+                step: VertexStep::PerVertex,
+                attrs: &SKIN_ATTRS,
+            },
+        ];
         const WATER_ATTRS: [VertexAttr; 1] = [VertexAttr {
             location: 0,
             offset: 0,
@@ -1551,6 +2022,7 @@ impl Pipelines {
         }];
 
         let mut make_pair = |sh: ShaderId,
+                             layout: &[VertexBufferLayout<'_>],
                              depth: DepthState,
                              blend: Option<BlendState>,
                              polygon_offset: Option<PolygonOffset>,
@@ -1558,7 +2030,7 @@ impl Pipelines {
          -> Result<[PipelineId; 2], String> {
             let mut base = PipelineDesc {
                 shader: sh,
-                vertex_buffers: &world_layout,
+                vertex_buffers: layout,
                 primitive: Primitive::Triangles,
                 cull: CullMode::Back,
                 front_face: FrontFace::Ccw,
@@ -1575,9 +2047,17 @@ impl Pipelines {
             Ok([single, double])
         };
 
-        let opaque = make_pair(world_opaque_sh, DepthState::LESS_WRITE, None, None, "opaque")?;
+        let opaque = make_pair(
+            world_opaque_sh,
+            &world_layout,
+            DepthState::LESS_WRITE,
+            None,
+            None,
+            "opaque",
+        )?;
         let splat = make_pair(
             world_alpha_sh,
+            &world_layout,
             DepthState::LEQUAL_READ,
             Some(BlendState::ALPHA),
             Some(PolygonOffset {
@@ -1588,6 +2068,7 @@ impl Pipelines {
         )?;
         let alpha_test = make_pair(
             world_alpha_sh,
+            &world_layout,
             DepthState::LESS_WRITE,
             None,
             None,
@@ -1595,6 +2076,7 @@ impl Pipelines {
         )?;
         let alpha_blend = make_pair(
             world_alpha_sh,
+            &world_layout,
             DepthState::LESS_READ,
             Some(BlendState::ALPHA),
             None,
@@ -1602,10 +2084,43 @@ impl Pipelines {
         )?;
         let additive = make_pair(
             world_alpha_sh,
+            &world_layout,
             DepthState::LESS_READ,
             Some(BlendState::ADDITIVE),
             None,
             "additive",
+        )?;
+        let skinned_opaque = make_pair(
+            world_skinned_opaque_sh,
+            &skinned_layout,
+            DepthState::LESS_WRITE,
+            None,
+            None,
+            "skinned_opaque",
+        )?;
+        let skinned_alpha_test = make_pair(
+            world_skinned_alpha_sh,
+            &skinned_layout,
+            DepthState::LESS_WRITE,
+            None,
+            None,
+            "skinned_alpha_test",
+        )?;
+        let skinned_alpha_blend = make_pair(
+            world_skinned_alpha_sh,
+            &skinned_layout,
+            DepthState::LESS_READ,
+            Some(BlendState::ALPHA),
+            None,
+            "skinned_alpha_blend",
+        )?;
+        let skinned_additive = make_pair(
+            world_skinned_alpha_sh,
+            &skinned_layout,
+            DepthState::LESS_READ,
+            Some(BlendState::ADDITIVE),
+            None,
+            "skinned_additive",
         )?;
         let skyline = gpu.create_pipeline(&PipelineDesc {
             shader: world_opaque_sh,
@@ -1654,10 +2169,17 @@ impl Pipelines {
             label: "backdrop",
             ..Default::default()
         })?;
+        let desktop = if is_desktop {
+            Some(DesktopPipelines::create(gpu, &world_layout, &skinned_layout)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             world_opaque_sh,
             world_alpha_sh,
+            world_skinned_opaque_sh,
+            world_skinned_alpha_sh,
             sky_sh,
             water_sh,
             blit_sh,
@@ -1667,15 +2189,23 @@ impl Pipelines {
             alpha_test,
             alpha_blend,
             additive,
+            skinned_opaque,
+            skinned_alpha_test,
+            skinned_alpha_blend,
+            skinned_additive,
             skyline,
             sky,
             water,
             blit,
             backdrop,
+            desktop,
         })
     }
 
     fn destroy(&self, gpu: &mut GfxDevice) {
+        if let Some(d) = &self.desktop {
+            d.destroy(gpu);
+        }
         for p in [
             self.opaque[0],
             self.opaque[1],
@@ -1687,6 +2217,14 @@ impl Pipelines {
             self.alpha_blend[1],
             self.additive[0],
             self.additive[1],
+            self.skinned_opaque[0],
+            self.skinned_opaque[1],
+            self.skinned_alpha_test[0],
+            self.skinned_alpha_test[1],
+            self.skinned_alpha_blend[0],
+            self.skinned_alpha_blend[1],
+            self.skinned_additive[0],
+            self.skinned_additive[1],
             self.skyline,
             self.sky,
             self.water,
@@ -1698,6 +2236,8 @@ impl Pipelines {
         for s in [
             self.world_opaque_sh,
             self.world_alpha_sh,
+            self.world_skinned_opaque_sh,
+            self.world_skinned_alpha_sh,
             self.sky_sh,
             self.water_sh,
             self.blit_sh,
@@ -1728,6 +2268,8 @@ struct SceneLightingState {
 
 pub struct Renderer {
     gpu: GfxDevice,
+    requested_tier: RenderTier,
+    active_tier: RenderTier,
     pipelines: Pipelines,
     hud: HudRenderer,
     vfx_vbo: BufferId,
@@ -1736,6 +2278,12 @@ pub struct Renderer {
     skyline_cache: (u32, f32, f32),
     white_tex: TextureId,
     missing_tex: TextureId,
+    flat_normal_tex: TextureId,
+    black_tex: TextureId,
+    white_shadow_tex: TextureId,
+    procedural_water_noise_tex: TextureId,
+    water_noise_tex: TextureId,
+    water_style: WaterStyle,
     video_tex: TextureId,
     video_tex_size: (u32, u32),
     textures: HashMap<String, CachedTexture>,
@@ -1750,6 +2298,8 @@ pub struct Renderer {
     viewmodel: Option<GpuViewmodel>,
     viewmodel_hands: Option<Vec<GpuBatch>>,
     scale_target: Option<ScaleTarget>,
+    shadow_rt: Option<RenderTargetId>,
+    postfx_targets: Option<PostFxTargets>,
     point_lights: Vec<PointLight>,
     water: Option<GpuWater>,
     lod_tiles: HashMap<LodTileKey, GpuLodTile>,
@@ -1769,11 +2319,20 @@ impl Renderer {
 
     pub fn new_with_font(gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
         let font = FontAtlas::from_config(font_cfg);
-        Self::new_with_atlas(gpu, font)
+        Self::new_with_atlas_and_tier(gpu, font, RenderTier::Auto)
     }
 
-    pub fn new_with_atlas(mut gpu: GfxDevice, font: FontAtlas) -> Result<Self, String> {
-        let pipelines = Pipelines::create(&mut gpu)?;
+    pub fn new_with_atlas(gpu: GfxDevice, font: FontAtlas) -> Result<Self, String> {
+        Self::new_with_atlas_and_tier(gpu, font, RenderTier::Auto)
+    }
+
+    pub fn new_with_atlas_and_tier(
+        mut gpu: GfxDevice,
+        font: FontAtlas,
+        requested_tier: RenderTier,
+    ) -> Result<Self, String> {
+        let active_tier = requested_tier.resolve_for_caps(gpu.caps().is_gles);
+        let pipelines = Pipelines::create(&mut gpu, active_tier)?;
         let hud = HudRenderer::new_with_atlas(&mut gpu, font)?;
         let vfx_vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
@@ -1784,9 +2343,15 @@ impl Renderer {
         })?;
         let white_tex = upload_solid_rgba(&mut gpu, [255, 255, 255, 255])?;
         let missing_tex = upload_solid_rgba(&mut gpu, [185, 175, 160, 255])?;
+        let flat_normal_tex = upload_solid_rgba(&mut gpu, [128, 128, 255, 64])?;
+        let black_tex = upload_solid_rgba(&mut gpu, [0, 0, 0, 255])?;
+        let white_shadow_tex = upload_solid_rgba_nearest(&mut gpu, [255, 255, 255, 255])?;
+        let procedural_water_noise_tex = upload_procedural_water_noise(&mut gpu)?;
 
         Ok(Self {
             gpu,
+            requested_tier,
+            active_tier,
             pipelines,
             hud,
             vfx_vbo,
@@ -1795,6 +2360,12 @@ impl Renderer {
             skyline_cache: (0, -100.0, -1000.0),
             white_tex,
             missing_tex,
+            flat_normal_tex,
+            black_tex,
+            white_shadow_tex,
+            procedural_water_noise_tex,
+            water_noise_tex: procedural_water_noise_tex,
+            water_style: WaterStyle::default(),
             video_tex: TextureId::INVALID,
             video_tex_size: (0, 0),
             textures: HashMap::new(),
@@ -1809,6 +2380,8 @@ impl Renderer {
             viewmodel: None,
             viewmodel_hands: None,
             scale_target: None,
+            shadow_rt: None,
+            postfx_targets: None,
             point_lights: Vec::new(),
             water: None,
             lod_tiles: HashMap::new(),
@@ -1830,6 +2403,62 @@ impl Renderer {
             },
             mem_stats: GpuMemoryStats::default(),
         })
+    }
+
+    /// Active resolved render tier (`RenderTier::Desktop` or `RenderTier::Handheld`).
+    #[inline]
+    pub fn render_tier(&self) -> RenderTier {
+        self.active_tier
+    }
+
+    /// Requested render tier (`Auto`, `Handheld`, or `Desktop`).
+    #[inline]
+    pub fn requested_render_tier(&self) -> RenderTier {
+        self.requested_tier
+    }
+
+    /// Returns `true` when any Desktop-only offscreen FBO (`shadow_rt` or `postfx_targets`) is
+    /// currently allocated. Always `false` on `RenderTier::Handheld`.
+    #[inline]
+    pub fn has_desktop_fbo_targets(&self) -> bool {
+        self.shadow_rt.is_some() || self.postfx_targets.is_some()
+    }
+
+    /// Switch the runtime rendering tier (`Auto` / `Handheld` / `Desktop`), cleanly recreating
+    /// shader pipelines and releasing Desktop-only FBOs when switching to `Handheld`.
+    /// Returns `Ok(true)` if the resolved active tier changed.
+    pub fn set_render_tier(&mut self, tier: RenderTier) -> Result<bool, String> {
+        self.requested_tier = tier;
+        let resolved = tier.resolve_for_caps(self.gpu.caps().is_gles);
+        if resolved == self.active_tier {
+            return Ok(false);
+        }
+        let new_pipes = Pipelines::create(&mut self.gpu, resolved)?;
+        self.pipelines.destroy(&mut self.gpu);
+        self.pipelines = new_pipes;
+        self.active_tier = resolved;
+        if resolved == RenderTier::Handheld {
+            self.destroy_desktop_targets();
+        }
+        Ok(true)
+    }
+
+    /// Configure data-driven `WATR` surface colors, opacity, underwater fog, and optional noise map.
+    pub fn set_water_style(
+        &mut self,
+        style: WaterStyle,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        let noise_tex = style
+            .noise_tex
+            .as_deref()
+            .and_then(|p| self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(256), compact_tex))
+            .unwrap_or(self.procedural_water_noise_tex);
+        self.water_noise_tex = noise_tex;
+        self.water_style = style;
     }
 
     pub fn gl_info(&self) -> (String, String) {
@@ -2177,110 +2806,102 @@ impl Renderer {
         };
         self.point_lights = scene.point_lights.clone();
 
+        let load_pbr = self.active_tier == RenderTier::Desktop;
         // 1. Collect all unique texture paths for this scene and parallel-load cache misses across CPU cores.
+        //    STRICT MALI-G31 / HANDHELD INVARIANT: never preload or upload `_n.dds` normal maps on Handheld!
         let mut needed: HashSet<String> = HashSet::new();
-        for b in &scene.batches {
+        let mut needed_rgba8: HashSet<String> = HashSet::new();
+        let mut collect_batch_tex = |b: &openbryo_world::MeshBatch| {
             if let Some(p) = &b.texture_path {
                 needed.insert(p.clone());
             }
+            if load_pbr {
+                if let Some(np) = &b.material.normal_map {
+                    needed_rgba8.insert(np.clone());
+                }
+                if let Some(gp) = &b.material.glow_map {
+                    needed_rgba8.insert(gp.clone());
+                }
+            }
+        };
+        for b in &scene.batches {
+            collect_batch_tex(b);
         }
         for a in &scene.actors {
             for b in &a.batches {
-                if let Some(p) = &b.texture_path {
-                    needed.insert(p.clone());
-                }
+                collect_batch_tex(b);
             }
         }
         for item in &scene.world_items {
             for b in &item.batches {
-                if let Some(p) = &b.texture_path {
-                    needed.insert(p.clone());
-                }
+                collect_batch_tex(b);
             }
         }
         for tb in &scene.target_bottles {
             for b in &tb.batches {
-                if let Some(p) = &b.texture_path {
-                    needed.insert(p.clone());
-                }
+                collect_batch_tex(b);
             }
         }
         for sd in &scene.swing_doors {
             for part in &sd.parts {
                 for b in &part.batches {
-                    if let Some(p) = &b.texture_path {
-                        needed.insert(p.clone());
-                    }
+                    collect_batch_tex(b);
                 }
             }
         }
         self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
+        if load_pbr && !needed_rgba8.is_empty() {
+            // Normal maps carry tangent XY in RG and specular mask in Alpha -> always RGBA8 (non-compact).
+            self.preload_textures_parallel(&needed_rgba8, vfs, tex_pack, max_tex.min(512), false);
+        }
 
         // 2. Upload static world batches
         for batch in &scene.batches {
             if batch.indices.is_empty() || batch.vertices.is_empty() {
                 continue;
             }
-            let texture = match batch.texture_path.as_deref() {
-                Some(path) => self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex),
-                None => self.white_tex,
-            };
-
-            let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
-            self.mem_stats.geometry_vram_bytes +=
-                batch.vertices.len() * size_of::<Vertex>() + batch.indices.len() * size_of::<u32>();
-
-            self.batches.push(GpuBatch {
-                vbo,
-                ebo,
-                vertex_count: batch.vertices.len(),
-                index_count: batch.indices.len() as u32,
-                texture,
-                alpha_mode: batch.alpha_mode,
-                double_sided: batch.double_sided,
-                unlit: batch.unlit,
-                aabb: batch.aabb,
-                max_draw_dist: batch.max_draw_dist,
-            });
+            let gb = self.upload_mesh_batch(
+                batch,
+                None,
+                BufferUsage::Immutable,
+                vfs,
+                tex_pack,
+                max_tex,
+                compact_tex,
+                true,
+            );
+            self.batches.push(gb);
         }
 
-        // 3. Upload actor groups (1:1 aligned with `scene.actors` & `actor.batches`, dynamic VBO
-        //    so `.kf` skeletal re-skinning updates vertices without GPU pipeline stalls)
+        // 3. Upload actor groups (1:1 aligned with `scene.actors` & `actor.batches`).
+        //    Skinned batches with `<= MAX_SKIN_BONES` also upload immutable `skin_src_vbo` +
+        //    8 B/vert `skin_weights_vbo` for GPU hardware skinning!
         for actor in &scene.actors {
             let mut gpu_batches = Vec::with_capacity(actor.batches.len());
-            for batch in &actor.batches {
-                let texture = match batch.texture_path.as_deref() {
-                    Some(path) => {
-                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                    }
-                    None => self.white_tex,
-                };
-                let (vbo, ebo) = upload_mesh_usage(
-                    &mut self.gpu,
-                    &batch.vertices,
-                    &batch.indices,
+            let mut bone_palettes = Vec::with_capacity(actor.batches.len());
+            let batch_rigs = actor.skin_rig.as_ref().map(|r| r.batch_rigs.as_slice());
+            for (bi, batch) in actor.batches.iter().enumerate() {
+                let brig = batch_rigs.and_then(|s| s.get(bi));
+                let gb = self.upload_mesh_batch(
+                    batch,
+                    brig,
                     BufferUsage::Dynamic,
+                    vfs,
+                    tex_pack,
+                    max_tex,
+                    compact_tex,
+                    true,
                 );
-                self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
-                    + batch.indices.len() * size_of::<u32>();
-                gpu_batches.push(GpuBatch {
-                    vbo,
-                    ebo,
-                    vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as u32,
-                    texture,
-                    alpha_mode: batch.alpha_mode,
-                    double_sided: batch.double_sided,
-                    unlit: batch.unlit,
-                    aabb: batch.aabb,
-                    max_draw_dist: batch.max_draw_dist,
-                });
+                bone_palettes.push(None);
+                gpu_batches.push(gb);
             }
             self.actors.push(GpuActorGroup {
                 transform: actor.transform,
                 aabb: actor.aabb,
                 phase: actor.phase,
                 batches: gpu_batches,
+                bone_palettes,
+                use_cpu_skin: false,
             });
         }
 
@@ -2291,27 +2912,16 @@ impl Renderer {
                 if batch.indices.is_empty() || batch.vertices.is_empty() {
                     continue;
                 }
-                let texture = match batch.texture_path.as_deref() {
-                    Some(path) => {
-                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                    }
-                    None => self.white_tex,
-                };
-                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
-                self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
-                    + batch.indices.len() * size_of::<u32>();
-                gpu_batches.push(GpuBatch {
-                    vbo,
-                    ebo,
-                    vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as u32,
-                    texture,
-                    alpha_mode: batch.alpha_mode,
-                    double_sided: batch.double_sided,
-                    unlit: batch.unlit,
-                    aabb: batch.aabb,
-                    max_draw_dist: batch.max_draw_dist,
-                });
+                gpu_batches.push(self.upload_mesh_batch(
+                    batch,
+                    None,
+                    BufferUsage::Immutable,
+                    vfs,
+                    tex_pack,
+                    max_tex,
+                    compact_tex,
+                    true,
+                ));
             }
             if !gpu_batches.is_empty() {
                 self.world_items.push(GpuWorldItem {
@@ -2328,27 +2938,16 @@ impl Renderer {
                 if batch.indices.is_empty() || batch.vertices.is_empty() {
                     continue;
                 }
-                let texture = match batch.texture_path.as_deref() {
-                    Some(path) => {
-                        self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                    }
-                    None => self.white_tex,
-                };
-                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
-                self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
-                    + batch.indices.len() * size_of::<u32>();
-                gpu_batches.push(GpuBatch {
-                    vbo,
-                    ebo,
-                    vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as u32,
-                    texture,
-                    alpha_mode: batch.alpha_mode,
-                    double_sided: batch.double_sided,
-                    unlit: batch.unlit,
-                    aabb: batch.aabb,
-                    max_draw_dist: batch.max_draw_dist,
-                });
+                gpu_batches.push(self.upload_mesh_batch(
+                    batch,
+                    None,
+                    BufferUsage::Immutable,
+                    vfs,
+                    tex_pack,
+                    max_tex,
+                    compact_tex,
+                    true,
+                ));
             }
             if !gpu_batches.is_empty() {
                 self.world_items.push(GpuWorldItem {
@@ -2369,27 +2968,18 @@ impl Renderer {
                     if batch.indices.is_empty() || batch.vertices.is_empty() {
                         continue;
                     }
-                    let texture = match batch.texture_path.as_deref() {
-                        Some(path) => {
-                            self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                        }
-                        None => self.white_tex,
-                    };
-                    let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
-                    self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
-                        + batch.indices.len() * size_of::<u32>();
-                    p_batches.push(GpuBatch {
-                        vbo,
-                        ebo,
-                        vertex_count: batch.vertices.len(),
-                        index_count: batch.indices.len() as u32,
-                        texture,
-                        alpha_mode: batch.alpha_mode,
-                        double_sided: batch.double_sided,
-                        unlit: batch.unlit,
-                        aabb: batch.aabb,
-                        max_draw_dist: 0.0,
-                    });
+                    let mut gb = self.upload_mesh_batch(
+                        batch,
+                        None,
+                        BufferUsage::Immutable,
+                        vfs,
+                        tex_pack,
+                        max_tex,
+                        compact_tex,
+                        true,
+                    );
+                    gb.max_draw_dist = 0.0;
+                    p_batches.push(gb);
                 }
                 if !p_batches.is_empty() {
                     gpu_parts.push(GpuSwingDoorPart {
@@ -2454,25 +3044,18 @@ impl Renderer {
                 if batch.vertices.is_empty() || batch.indices.is_empty() {
                     continue;
                 }
-                let texture = match batch.texture_path.as_deref() {
-                    Some(tp) => {
-                        self.get_or_upload_texture(tp, vfs, tex_pack, max_tex, compact_tex)
-                    }
-                    None => self.white_tex,
-                };
-                let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
-                vm_batches.push(GpuBatch {
-                    vbo,
-                    ebo,
-                    vertex_count: batch.vertices.len(),
-                    index_count: batch.indices.len() as u32,
-                    texture,
-                    alpha_mode: batch.alpha_mode,
-                    double_sided: batch.double_sided,
-                    unlit: batch.unlit,
-                    aabb: batch.aabb,
-                    max_draw_dist: 0.0,
-                });
+                let mut gb = self.upload_mesh_batch(
+                    batch,
+                    None,
+                    BufferUsage::Immutable,
+                    vfs,
+                    tex_pack,
+                    max_tex,
+                    compact_tex,
+                    false,
+                );
+                gb.max_draw_dist = 0.0;
+                vm_batches.push(gb);
             }
         } else {
             let Ok(bytes) = vfs.read(path) else {
@@ -2502,12 +3085,6 @@ impl Renderer {
                 {
                     continue;
                 }
-                let texture = match mesh.diffuse_texture.as_deref() {
-                    Some(tp) => {
-                        self.get_or_upload_texture(tp, vfs, tex_pack, max_tex, compact_tex)
-                    }
-                    None => self.white_tex,
-                };
                 let alpha_mode = match mesh.alpha_mode {
                     NifAlphaMode::Opaque => AlphaMode::Opaque,
                     NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
@@ -2527,19 +3104,28 @@ impl Renderer {
                         color: mesh.colors[i],
                     });
                 }
-                let (vbo, ebo) = upload_mesh(&mut self.gpu, &verts, &mesh.indices);
-                vm_batches.push(GpuBatch {
-                    vbo,
-                    ebo,
-                    vertex_count: verts.len(),
-                    index_count: mesh.indices.len() as u32,
-                    texture,
+                let tmp_batch = openbryo_world::MeshBatch {
+                    vertices: verts,
+                    indices: mesh.indices.clone(),
+                    texture_path: mesh.diffuse_texture.clone(),
                     alpha_mode,
                     double_sided: mesh.double_sided,
                     unlit: mesh.unlit,
+                    layer: 0,
                     aabb: sub_aabb,
                     max_draw_dist: 0.0,
-                });
+                    material: MaterialProps::from_nif_mesh(mesh),
+                };
+                vm_batches.push(self.upload_mesh_batch(
+                    &tmp_batch,
+                    None,
+                    BufferUsage::Immutable,
+                    vfs,
+                    tex_pack,
+                    max_tex,
+                    compact_tex,
+                    false,
+                ));
             }
         }
 
@@ -2597,40 +3183,31 @@ impl Renderer {
             return;
         };
         let mut gpu_batches = Vec::with_capacity(actor.batches.len());
-        for batch in &actor.batches {
-            if batch.vertices.is_empty() || batch.indices.is_empty() {
-                continue;
-            }
-            let texture = match batch.texture_path.as_deref() {
-                Some(path) => {
-                    self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                }
-                None => self.white_tex,
-            };
-            let (vbo, ebo) = upload_mesh_usage(
-                &mut self.gpu,
-                &batch.vertices,
-                &batch.indices,
+        let mut bone_palettes = Vec::with_capacity(actor.batches.len());
+        let batch_rigs = actor.skin_rig.as_ref().map(|r| r.batch_rigs.as_slice());
+        for (bi, batch) in actor.batches.iter().enumerate() {
+            let brig = batch_rigs.and_then(|s| s.get(bi));
+            let mut gb = self.upload_mesh_batch(
+                batch,
+                brig,
                 BufferUsage::Dynamic,
+                vfs,
+                tex_pack,
+                max_tex,
+                compact_tex,
+                false,
             );
-            gpu_batches.push(GpuBatch {
-                vbo,
-                ebo,
-                vertex_count: batch.vertices.len(),
-                index_count: batch.indices.len() as u32,
-                texture,
-                alpha_mode: batch.alpha_mode,
-                double_sided: batch.double_sided,
-                unlit: batch.unlit,
-                aabb: batch.aabb,
-                max_draw_dist: 0.0,
-            });
+            gb.max_draw_dist = 0.0;
+            gpu_batches.push(gb);
+            bone_palettes.push(None);
         }
         self.player_actor = Some(GpuActorGroup {
             transform: actor.transform,
             aabb: actor.aabb,
             phase: 0.0,
             batches: gpu_batches,
+            bone_palettes,
+            use_cpu_skin: false,
         });
         self.recompute_texture_stats();
     }
@@ -2640,15 +3217,24 @@ impl Renderer {
     }
 
     pub fn update_player_actor_vertices(&mut self, batches: &[Vec<Vertex>]) {
-        let Some(actor) = self.player_actor.as_ref() else {
+        let Some(actor) = self.player_actor.as_mut() else {
             return;
         };
+        actor.use_cpu_skin = true;
         for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
             if verts.is_empty() || verts.len() != gb.vertex_count || !gb.vbo.is_valid() {
                 continue;
             }
             self.gpu.update_buffer(gb.vbo, vertex_slice_bytes(verts));
         }
+    }
+
+    /// Update compact GPU hardware-skinning bone palettes for the 3rd-person player actor.
+    pub fn update_player_actor_bone_palettes(&mut self, palettes: &[Option<Vec<[[f32; 4]; 3]>>]) {
+        let Some(actor) = self.player_actor.as_mut() else {
+            return;
+        };
+        apply_actor_bone_palettes(actor, palettes);
     }
 
     pub fn set_viewmodel_hands(
@@ -2672,30 +3258,18 @@ impl Renderer {
             if batch.vertices.is_empty() || batch.indices.is_empty() {
                 continue;
             }
-            let texture = match batch.texture_path.as_deref() {
-                Some(path) => {
-                    self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
-                }
-                None => self.white_tex,
-            };
-            let (vbo, ebo) = upload_mesh_usage(
-                &mut self.gpu,
-                &batch.vertices,
-                &batch.indices,
+            let mut gb = self.upload_mesh_batch(
+                batch,
+                None,
                 BufferUsage::Dynamic,
+                vfs,
+                tex_pack,
+                max_tex,
+                compact_tex,
+                false,
             );
-            gpu_batches.push(GpuBatch {
-                vbo,
-                ebo,
-                vertex_count: batch.vertices.len(),
-                index_count: batch.indices.len() as u32,
-                texture,
-                alpha_mode: batch.alpha_mode,
-                double_sided: batch.double_sided,
-                unlit: batch.unlit,
-                aabb: batch.aabb,
-                max_draw_dist: 0.0,
-            });
+            gb.max_draw_dist = 0.0;
+            gpu_batches.push(gb);
         }
         if !gpu_batches.is_empty() {
             self.viewmodel_hands = Some(gpu_batches);
@@ -2715,16 +3289,159 @@ impl Renderer {
     }
 
     /// Update dynamic vertex buffers for an animated actor via the RHI's ring/orphaned upload path,
-    /// avoiding synchronous GPU pipeline stalls on Mali-G31 Panfrost and Vulkan.
+    /// switching that actor onto its CPU-skinned VBO (used for lip-sync head morphs or > 96 bones).
     pub fn update_actor_vertices(&mut self, actor_idx: usize, batches: &[Vec<Vertex>]) {
-        let Some(actor) = self.actors.get(actor_idx) else {
+        let Some(actor) = self.actors.get_mut(actor_idx) else {
             return;
         };
+        actor.use_cpu_skin = true;
         for (gb, verts) in actor.batches.iter().zip(batches.iter()) {
             if verts.is_empty() || verts.len() != gb.vertex_count || !gb.vbo.is_valid() {
                 continue;
             }
             self.gpu.update_buffer(gb.vbo, vertex_slice_bytes(verts));
+        }
+    }
+
+    /// Update compact per-batch GPU hardware-skinning bone palettes (`<= 96` `mat3x4` = `4,608` B)
+    /// for `actor_idx`, bypassing per-vertex CPU skinning & dynamic VBO uploads!
+    pub fn update_actor_bone_palettes(
+        &mut self,
+        actor_idx: usize,
+        palettes: &[Option<Vec<[[f32; 4]; 3]>>],
+    ) {
+        let Some(actor) = self.actors.get_mut(actor_idx) else {
+            return;
+        };
+        apply_actor_bone_palettes(actor, palettes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_mesh_batch(
+        &mut self,
+        batch: &openbryo_world::MeshBatch,
+        skin_rig: Option<&SkinBatchRig>,
+        vbo_usage: BufferUsage,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+        track_vram: bool,
+    ) -> GpuBatch {
+        let texture = match batch.texture_path.as_deref() {
+            Some(path) => self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex),
+            None => self.white_tex,
+        };
+        let load_pbr = self.active_tier == RenderTier::Desktop;
+        let (normal_texture, has_normal_map) = if load_pbr {
+            match batch.material.normal_map.as_deref().and_then(|p| {
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(512), false)
+            }) {
+                Some(tid) => (tid, true),
+                None => (self.flat_normal_tex, false),
+            }
+        } else {
+            (self.flat_normal_tex, false)
+        };
+        let (glow_texture, has_glow_map) = if load_pbr {
+            match batch.material.glow_map.as_deref().and_then(|p| {
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(512), false)
+            }) {
+                Some(tid) => (tid, true),
+                None => (self.black_tex, false),
+            }
+        } else {
+            (self.black_tex, false)
+        };
+
+        let (vbo, ebo) = upload_mesh_usage(&mut self.gpu, &batch.vertices, &batch.indices, vbo_usage);
+        if track_vram {
+            self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
+                + batch.indices.len() * size_of::<u32>();
+        }
+
+        let (skin_src_vbo, skin_weights_vbo) = if let Some(brig) = skin_rig {
+            if !brig.bones.is_empty()
+                && brig.bones.len() <= MAX_SKIN_BONES
+                && brig.src_positions.len() == batch.vertices.len()
+                && brig.bone_indices.len() == batch.vertices.len()
+                && !batch.vertices.is_empty()
+            {
+                let mut src_verts = Vec::with_capacity(batch.vertices.len());
+                let mut skin_verts = Vec::with_capacity(batch.vertices.len());
+                for i in 0..batch.vertices.len() {
+                    let v = batch.vertices[i];
+                    src_verts.push(Vertex {
+                        pos: brig.src_positions[i],
+                        normal: brig.src_normals[i],
+                        uv: v.uv,
+                        color: v.color,
+                    });
+                    let bi = brig.bone_indices[i];
+                    let bw = brig.bone_weights[i];
+                    skin_verts.push(SkinVertex {
+                        bone_indices: [
+                            bi[0].min((MAX_SKIN_BONES - 1) as u16) as u8,
+                            bi[1].min((MAX_SKIN_BONES - 1) as u16) as u8,
+                            bi[2].min((MAX_SKIN_BONES - 1) as u16) as u8,
+                            bi[3].min((MAX_SKIN_BONES - 1) as u16) as u8,
+                        ],
+                        bone_weights: bw,
+                    });
+                }
+                let svbo = self
+                    .gpu
+                    .create_buffer(&BufferDesc {
+                        kind: BufferKind::Vertex,
+                        usage: BufferUsage::Immutable,
+                        size: 0,
+                        data: Some(vertex_slice_bytes(&src_verts)),
+                        label: "skin_src_vbo",
+                    })
+                    .unwrap_or(BufferId::INVALID);
+                let wvbo = self
+                    .gpu
+                    .create_buffer(&BufferDesc {
+                        kind: BufferKind::Vertex,
+                        usage: BufferUsage::Immutable,
+                        size: 0,
+                        data: Some(slice_as_bytes(&skin_verts)),
+                        label: "skin_weights_vbo",
+                    })
+                    .unwrap_or(BufferId::INVALID);
+                if track_vram && svbo.is_valid() && wvbo.is_valid() {
+                    self.mem_stats.geometry_vram_bytes +=
+                        src_verts.len() * (size_of::<Vertex>() + size_of::<SkinVertex>());
+                }
+                (svbo, wvbo)
+            } else {
+                (BufferId::INVALID, BufferId::INVALID)
+            }
+        } else {
+            (BufferId::INVALID, BufferId::INVALID)
+        };
+
+        GpuBatch {
+            vbo,
+            ebo,
+            skin_src_vbo,
+            skin_weights_vbo,
+            vertex_count: batch.vertices.len(),
+            index_count: batch.indices.len() as u32,
+            texture,
+            normal_texture,
+            glow_texture,
+            has_normal_map,
+            has_glow_map,
+            emissive_color: batch.material.emissive_color,
+            spec_strength: batch.material.spec_strength,
+            glossiness: batch.material.glossiness,
+            env_scale: batch.material.env_scale,
+            alpha_mode: batch.alpha_mode,
+            double_sided: batch.double_sided,
+            unlit: batch.unlit,
+            aabb: batch.aabb,
+            max_draw_dist: batch.max_draw_dist,
         }
     }
 
@@ -3308,6 +4025,34 @@ impl Renderer {
         self.upload_decoded_texture(path.to_string(), payload, false)
     }
 
+    fn try_get_or_upload_aux_texture(
+        &mut self,
+        path: &str,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) -> Option<TextureId> {
+        let cur_gen = self.cache_gen;
+        if let Some(entry) = self.textures.get_mut(path) {
+            entry.last_used_gen = cur_gen;
+            return if entry.kind == TexStorageKind::Missing || entry.id == self.missing_tex {
+                None
+            } else {
+                Some(entry.id)
+            };
+        }
+        let supports_etc2 = self.gpu.caps().supports_etc2;
+        let payload =
+            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex, supports_etc2);
+        let id = self.upload_decoded_texture(path.to_string(), payload, false);
+        if id == self.missing_tex {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
     fn get_or_upload_backdrop_texture(
         &mut self,
         path: &str,
@@ -3466,6 +4211,98 @@ impl Renderer {
         }
     }
 
+    fn ensure_shadow_target(&mut self) -> Option<RenderTargetId> {
+        if let Some(rt) = self.shadow_rt {
+            return Some(rt);
+        }
+        let rt = self
+            .gpu
+            .create_render_target(&RenderTargetDesc {
+                width: SHADOW_MAP_RES,
+                height: SHADOW_MAP_RES,
+                with_depth: true,
+                // Nearest filter is mandatory so 24-bit RGB packed depth never corrupts across carry bits.
+                sampler: SamplerDesc::nearest_clamp(),
+                label: "sun_shadow_rt",
+            })
+            .ok()?;
+        self.shadow_rt = Some(rt);
+        Some(rt)
+    }
+
+    fn ensure_postfx_targets(&mut self, w: i32, h: i32) -> Option<(RenderTargetId, RenderTargetId, RenderTargetId, i32, i32)> {
+        if let Some(pt) = &self.postfx_targets {
+            if pt.scene_w == w && pt.scene_h == h {
+                return Some((pt.scene_rt, pt.bloom_a_rt, pt.bloom_b_rt, pt.bloom_w, pt.bloom_h));
+            }
+        }
+        if let Some(old) = self.postfx_targets.take() {
+            self.gpu.destroy_render_target(old.scene_rt);
+            self.gpu.destroy_render_target(old.bloom_a_rt);
+            self.gpu.destroy_render_target(old.bloom_b_rt);
+        }
+        let bw = (w / 4).max(32);
+        let bh = (h / 4).max(32);
+        let scene_rt = self
+            .gpu
+            .create_render_target(&RenderTargetDesc {
+                width: w as u32,
+                height: h as u32,
+                with_depth: true,
+                sampler: SamplerDesc::linear_clamp(),
+                label: "desktop_scene_rt",
+            })
+            .ok()?;
+        let bloom_a_rt = match self.gpu.create_render_target(&RenderTargetDesc {
+            width: bw as u32,
+            height: bh as u32,
+            with_depth: false,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "desktop_bloom_a",
+        }) {
+            Ok(rt) => rt,
+            Err(_) => {
+                self.gpu.destroy_render_target(scene_rt);
+                return None;
+            }
+        };
+        let bloom_b_rt = match self.gpu.create_render_target(&RenderTargetDesc {
+            width: bw as u32,
+            height: bh as u32,
+            with_depth: false,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "desktop_bloom_b",
+        }) {
+            Ok(rt) => rt,
+            Err(_) => {
+                self.gpu.destroy_render_target(scene_rt);
+                self.gpu.destroy_render_target(bloom_a_rt);
+                return None;
+            }
+        };
+        self.postfx_targets = Some(PostFxTargets {
+            scene_rt,
+            bloom_a_rt,
+            bloom_b_rt,
+            scene_w: w,
+            scene_h: h,
+            bloom_w: bw,
+            bloom_h: bh,
+        });
+        Some((scene_rt, bloom_a_rt, bloom_b_rt, bw, bh))
+    }
+
+    fn destroy_desktop_targets(&mut self) {
+        if let Some(rt) = self.shadow_rt.take() {
+            self.gpu.destroy_render_target(rt);
+        }
+        if let Some(pt) = self.postfx_targets.take() {
+            self.gpu.destroy_render_target(pt.scene_rt);
+            self.gpu.destroy_render_target(pt.bloom_a_rt);
+            self.gpu.destroy_render_target(pt.bloom_b_rt);
+        }
+    }
+
     fn ensure_skyline_mesh(&mut self, camera: &Camera, hour: f32, env: &MojaveEnvironment) {
         let bearing = compute_lucky38_bearing_deg(camera.pos.x, camera.pos.y);
         let hour_norm = hour.rem_euclid(24.0);
@@ -3509,18 +4346,33 @@ impl Renderer {
         let out_h = height.max(1);
         let scale = params.render_scale.clamp(0.5, 1.0);
         let use_scaled = scale < 0.995;
+        let is_desktop = self.active_tier == RenderTier::Desktop && self.pipelines.desktop.is_some();
 
-        let (world_target, world_w, world_h) = if use_scaled {
-            let sw = ((out_w as f32 * scale).round() as i32).max(64);
-            let sh = ((out_h as f32 * scale).round() as i32).max(64);
-            if let Some(srt) = self.ensure_scale_target(sw, sh) {
-                (Some(srt), sw, sh)
-            } else {
-                (dest, out_w, out_h)
-            }
+        let (world_w, world_h) = if use_scaled {
+            (
+                ((out_w as f32 * scale).round() as i32).max(64),
+                ((out_h as f32 * scale).round() as i32).max(64),
+            )
         } else {
-            (dest, out_w, out_h)
+            (out_w, out_h)
         };
+
+        // Desktop tier renders 3D world to offscreen `scene_rt` for Bloom + `POSTFX` (`IMGS`/`IMAD`).
+        // Handheld tier allocates ZERO extra FBOs when `render_scale >= 0.995`!
+        let (world_target, postfx_rts) = if is_desktop {
+            if let Some(rts) = self.ensure_postfx_targets(world_w, world_h) {
+                (Some(rts.0), Some(rts))
+            } else if use_scaled {
+                (self.ensure_scale_target(world_w, world_h).or(dest), None)
+            } else {
+                (dest, None)
+            }
+        } else if use_scaled {
+            (self.ensure_scale_target(world_w, world_h).or(dest), None)
+        } else {
+            (dest, None)
+        };
+        let use_desktop_postfx = postfx_rts.is_some();
 
         let time_sec = params.time_sec;
         let hour = params.hour;
@@ -3548,8 +4400,6 @@ impl Renderer {
                 )
             } else {
                 let (fn_, ff_) = if self.has_world_lod() {
-                    // Match the 2-pass World LOD horizon fog range so the 3×3 foreground blends
-                    // seamlessly into distant Mojave mountains with zero abrupt fog-wall cutoff.
                     (14_000.0, 260_000.0)
                 } else if params.weather_env.is_some() {
                     (env.fog_near, env.fog_far)
@@ -3570,11 +4420,13 @@ impl Renderer {
 
         let mut light_rel_rad = [[0.0f32; 4]; MAX_POINT_LIGHTS];
         let mut light_col_int = [[0.0f32; 4]; MAX_POINT_LIGHTS];
+        let mut light_falloff = [[1.0f32; 4]; 2];
         let mut active_lights = self.select_active_lights(
             camera.pos,
             time_sec,
             &mut light_rel_rad,
             &mut light_col_int,
+            &mut light_falloff,
         );
         // Inject transient warm muzzle-flash & active Dynamite explosion dynamic point lights!
         if params.viewmodel.muzzle_flash > 0.02 {
@@ -3593,6 +4445,7 @@ impl Renderer {
                 0.30,
                 2.6 * params.viewmodel.muzzle_flash.clamp(0.0, 1.0),
             ];
+            light_falloff[slot / 4][slot % 4] = 1.0;
         }
         if let Some(vfx) = params.vfx {
             for exp in &vfx.explosions {
@@ -3609,10 +4462,11 @@ impl Renderer {
                 let rel = exp.pos.sub(camera.pos);
                 light_rel_rad[slot] = [rel.x, rel.y, rel.z, (exp.radius * 2.6).max(650.0)];
                 light_col_int[slot] = [1.0, 0.56, 0.14, 3.8 * exp.alpha.clamp(0.0, 1.0)];
+                light_falloff[slot / 4][slot % 4] = 1.0;
             }
         }
 
-        // Perform all dynamic buffer uploads BEFORE opening a render pass.
+        // Perform all dynamic buffer uploads BEFORE opening any render pass.
         if !self.lighting.is_interior && !self.has_world_lod() {
             self.ensure_skyline_mesh(camera, params.hour, &env);
         }
@@ -3634,8 +4488,10 @@ impl Renderer {
         } else {
             0
         };
+        // Skip 2D HUD `IMAD` quads when Desktop `POSTFX` already applies `IMGS`/`IMAD` offscreen.
         let hud_verts = if let Some(hud_state) = params.hud {
-            self.hud.prepare(&mut self.gpu, out_w, out_h, hud_state)
+            self.hud
+                .prepare_ex(&mut self.gpu, out_w, out_h, hud_state, use_desktop_postfx)
         } else {
             0
         };
@@ -3643,6 +4499,25 @@ impl Renderer {
         if dest.is_none() {
             self.gpu.resize(out_w as u32, out_h as u32);
         }
+
+        let origin_top_left = self.gpu.caps().origin_top_left;
+        let shadows_active = is_desktop && !self.lighting.is_interior && env.sun_dir.z >= 0.08;
+        let shadow_rt_id = if shadows_active {
+            self.ensure_shadow_target()
+        } else {
+            None
+        };
+        let (light_vp, shadow_tex, shadow_params) = if let Some(srt) = shadow_rt_id {
+            let lvp = compute_sun_shadow_matrix(camera.pos, env.sun_dir, 1750.0, SHADOW_MAP_RES);
+            let mode = if origin_top_left { 2.0 } else { 1.0 };
+            (
+                lvp,
+                self.gpu.render_target_texture(srt),
+                [mode, 0.0008, 1700.0, 1.0 / (SHADOW_MAP_RES as f32)],
+            )
+        } else {
+            (Mat4::IDENTITY, self.white_shadow_tex, [0.0; 4])
+        };
 
         let clear_color = if self.lighting.is_interior {
             [fog_color[0], fog_color[1], fog_color[2], 1.0]
@@ -3652,6 +4527,7 @@ impl Renderer {
 
         let world_frame = WorldFrameUniforms {
             view_proj: vp.c,
+            light_view_proj: light_vp.c,
             cam_pos: vec3_pad(camera.pos),
             sun_dir: vec3_pad(sun_dir),
             sun_color: rgb_pad(sun_color),
@@ -3660,8 +4536,10 @@ impl Renderer {
             ground_color: rgb_pad(ground_color),
             fog_color: rgb_pad(fog_color),
             fog_params: [fog_near, fog_far, active_lights as f32, 0.0],
+            shadow_params,
             light_rel_rad,
             light_col_int,
+            light_falloff,
         };
 
         let mut stats = FrameStats {
@@ -3691,8 +4569,7 @@ impl Renderer {
                     | UiOverlay::Loading(_)
             )
         );
-        let origin_top_left = self.gpu.caps().origin_top_left;
-        let scaled_blit = world_target != dest;
+        let scaled_blit = !use_desktop_postfx && world_target != dest;
         let scale_tex = if scaled_blit {
             self.scale_target
                 .as_ref()
@@ -3701,17 +4578,99 @@ impl Renderer {
             None
         };
 
-        // Pass 1: 3D world (plus native-res HUD in the same pass when render_scale == 1.0).
+        // Pass 0 (Desktop-only, sunlit exteriors): texel-snapped sun shadow depth map.
+        if let (Some(srt), Some(dp)) = (shadow_rt_id, self.pipelines.desktop) {
+            let shadow_frustum = Frustum::from_view_proj(&light_vp);
+            let batches = &self.batches;
+            let actors = &self.actors;
+            let player_actor = self.player_actor.as_ref();
+            let player_pose = self.player_actor_pose.as_ref();
+            let world_items = &self.world_items;
+            let swing_doors = &self.swing_doors;
+
+            let mut pass = self
+                .gpu
+                .begin_pass(Some(srt), PassAction::clear([1.0, 1.0, 1.0, 1.0]));
+            pass.set_viewport(0, 0, SHADOW_MAP_RES as i32, SHADOW_MAP_RES as i32);
+
+            for b in batches {
+                if !shadow_frustum.intersects_aabb(&b.aabb) {
+                    continue;
+                }
+                match b.alpha_mode {
+                    AlphaMode::Opaque => {
+                        record_shadow_batch(&mut pass, dp.shadow_opaque, b, &light_vp, Mat4::IDENTITY.c, 0.0, false);
+                    }
+                    AlphaMode::AlphaTest(t) => {
+                        record_shadow_batch(&mut pass, dp.shadow_alpha, b, &light_vp, Mat4::IDENTITY.c, t as f32 / 255.0, true);
+                    }
+                    _ => {}
+                }
+            }
+            for it in world_items {
+                if params.hidden_refs.contains(&it.form_id) || !shadow_frustum.intersects_aabb(&it.aabb) {
+                    continue;
+                }
+                for b in &it.batches {
+                    if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                        record_shadow_batch(&mut pass, dp.shadow_opaque, b, &light_vp, Mat4::IDENTITY.c, 0.0, false);
+                    }
+                }
+            }
+            for (di, door) in swing_doors.iter().enumerate() {
+                if door.parts.is_empty() || !shadow_frustum.intersects_aabb(&door.aabb) {
+                    continue;
+                }
+                let prog = params.swing_door_progress.get(di).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                for part in &door.parts {
+                    let local_xf = lerp_transform_smooth(&part.closed_local, &part.open_local, prog);
+                    let world_xf = door.base_xform.combine(&part.parent_xform).combine(&local_xf);
+                    let m = Mat4::from_transform(&world_xf);
+                    for b in &part.batches {
+                        if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                            record_shadow_batch(&mut pass, dp.shadow_opaque, b, &light_vp, m.c, 0.0, false);
+                        }
+                    }
+                }
+            }
+            for (i, a) in actors.iter().enumerate() {
+                let (model, aabb) = if let Some(pose) = params.actor_poses.get(i) {
+                    if !pose.visible {
+                        continue;
+                    }
+                    (actor_pose_model_matrix(a, pose, time_sec), pose.world_aabb)
+                } else {
+                    (actor_idle_model_matrix(a, time_sec), a.aabb)
+                };
+                if !shadow_frustum.intersects_aabb(&aabb) {
+                    continue;
+                }
+                record_actor_shadow(&mut pass, dp, a, &light_vp, model.c);
+            }
+            if let (Some(pa), Some(ppose)) = (player_actor, player_pose) {
+                if ppose.visible && shadow_frustum.intersects_aabb(&ppose.world_aabb) {
+                    let m = actor_pose_model_matrix(pa, ppose, time_sec);
+                    record_actor_shadow(&mut pass, dp, pa, &light_vp, m.c);
+                }
+            }
+        }
+
+        // Pass 1: 3D world (plus native-res HUD in the same pass on Handheld when render_scale == 1.0).
         {
             let pipelines = self.pipelines;
             let white_tex = self.white_tex;
             let missing_tex = self.missing_tex;
+            let flat_normal_tex = self.flat_normal_tex;
+            let black_tex = self.black_tex;
+            let white_shadow_tex = self.white_shadow_tex;
+            let water_noise_tex = self.water_noise_tex;
+            let water_style = &self.water_style;
             let vfx_vbo = self.vfx_vbo;
             let skyline_vbo = self.skyline_vbo;
             let skyline_ebo = self.skyline_ebo;
             let skyline_indices = self.skyline_cache.0;
             let is_interior = self.lighting.is_interior;
-            let water_fog = (self.lighting.fog_near, self.lighting.fog_far);
+            let water_fog = (fog_near, fog_far);
             let batches = &self.batches;
             let actors = &self.actors;
             let world_items = &self.world_items;
@@ -3724,7 +4683,7 @@ impl Renderer {
             let lod_textures = &self.lod_textures;
             let hud = &self.hud;
 
-            let mut visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb)> = actors
+            let mut visible_actors: Vec<(&GpuActorGroup, Mat4, Aabb, EfshDrawOverlay)> = actors
                 .iter()
                 .enumerate()
                 .filter_map(|(i, a)| {
@@ -3737,7 +4696,8 @@ impl Renderer {
                         (actor_idle_model_matrix(a, time_sec), a.aabb)
                     };
                     if frustum.intersects_aabb(&aabb) {
-                        Some((a, model, aabb))
+                        let efsh = params.actor_efsh.get(i).copied().unwrap_or_default();
+                        Some((a, model, aabb, efsh))
                     } else {
                         None
                     }
@@ -3745,7 +4705,12 @@ impl Renderer {
                 .collect();
             if let (Some(pa), Some(ppose)) = (self.player_actor.as_ref(), self.player_actor_pose.as_ref()) {
                 if ppose.visible {
-                    visible_actors.push((pa, actor_pose_model_matrix(pa, ppose, time_sec), ppose.world_aabb));
+                    visible_actors.push((
+                        pa,
+                        actor_pose_model_matrix(pa, ppose, time_sec),
+                        ppose.world_aabb,
+                        params.player_efsh.unwrap_or_default(),
+                    ));
                 }
             }
 
@@ -3813,7 +4778,7 @@ impl Renderer {
 
             // Sky pass + Real 2-pass World LOD (or procedural Mojave horizon skyline fallback).
             if !is_interior {
-                record_sky(&mut pass, pipelines.sky, camera, aspect, &env);
+                record_sky(&mut pass, pipelines.sky, camera, aspect, &env, time_sec);
                 if !lod_tiles.is_empty() {
                     record_world_lod(
                         &mut pass,
@@ -3826,6 +4791,10 @@ impl Renderer {
                         lod_order,
                         lod_textures,
                         missing_tex,
+                        flat_normal_tex,
+                        black_tex,
+                        white_shadow_tex,
+                        is_desktop,
                         &mut stats,
                     );
                 } else if skyline_indices > 0 {
@@ -3836,6 +4805,10 @@ impl Renderer {
                         skyline_ebo,
                         skyline_indices,
                         white_tex,
+                        flat_normal_tex,
+                        black_tex,
+                        white_shadow_tex,
+                        is_desktop,
                         camera,
                         aspect,
                         &mut stats,
@@ -3843,8 +4816,10 @@ impl Renderer {
                 }
             }
 
-            // Shared per-frame lighting/fog UBO for Passes 1-3 (both opaque and alpha pipelines).
+            // Shared per-frame lighting/fog/shadow UBO for Passes 1-3 (opaque, alpha, & skinned).
             pass.set_uniform(0, &world_frame);
+
+            let no_efsh = EfshDrawOverlay::default();
 
             // Pass 1: Opaque world + loose items + opaque actors (zero `discard` -> Early-Z).
             for b in batches {
@@ -3865,6 +4840,9 @@ impl Renderer {
                     b,
                     Mat4::IDENTITY.c,
                     0.0,
+                    shadow_tex,
+                    is_desktop,
+                    no_efsh,
                     &mut stats,
                 );
             }
@@ -3877,20 +4855,28 @@ impl Renderer {
                             b,
                             Mat4::IDENTITY.c,
                             0.0,
+                            shadow_tex,
+                            is_desktop,
+                            no_efsh,
                             &mut stats,
                         );
                     }
                 }
             }
-            for (actor, model, _) in &visible_actors {
-                for b in &actor.batches {
+            for (actor, model, _, efsh) in &visible_actors {
+                for (bi, b) in actor.batches.iter().enumerate() {
                     if matches!(b.alpha_mode, AlphaMode::Opaque) {
-                        record_batch(
+                        record_actor_batch(
                             &mut pass,
-                            pipelines.opaque[b.double_sided as usize],
+                            pipelines,
+                            actor,
+                            bi,
                             b,
                             model.c,
                             0.0,
+                            shadow_tex,
+                            is_desktop,
+                            *efsh,
                             &mut stats,
                         );
                     }
@@ -3905,6 +4891,9 @@ impl Renderer {
                             b,
                             model.c,
                             0.0,
+                            shadow_tex,
+                            is_desktop,
+                            no_efsh,
                             &mut stats,
                         );
                     }
@@ -3926,6 +4915,9 @@ impl Renderer {
                     b,
                     Mat4::IDENTITY.c,
                     0.004,
+                    shadow_tex,
+                    is_desktop,
+                    no_efsh,
                     &mut stats,
                 );
             }
@@ -3949,6 +4941,9 @@ impl Renderer {
                     b,
                     Mat4::IDENTITY.c,
                     thresh as f32 / 255.0,
+                    shadow_tex,
+                    is_desktop,
+                    no_efsh,
                     &mut stats,
                 );
             }
@@ -3963,21 +4958,29 @@ impl Renderer {
                         b,
                         Mat4::IDENTITY.c,
                         thresh as f32 / 255.0,
+                        shadow_tex,
+                        is_desktop,
+                        no_efsh,
                         &mut stats,
                     );
                 }
             }
-            for (actor, model, _) in &visible_actors {
-                for b in &actor.batches {
+            for (actor, model, _, efsh) in &visible_actors {
+                for (bi, b) in actor.batches.iter().enumerate() {
                     let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                         continue;
                     };
-                    record_batch(
+                    record_actor_batch(
                         &mut pass,
-                        pipelines.alpha_test[b.double_sided as usize],
+                        pipelines,
+                        actor,
+                        bi,
                         b,
                         model.c,
                         thresh as f32 / 255.0,
+                        shadow_tex,
+                        is_desktop,
+                        *efsh,
                         &mut stats,
                     );
                 }
@@ -3993,17 +4996,22 @@ impl Renderer {
                         b,
                         model.c,
                         thresh as f32 / 255.0,
+                        shadow_tex,
+                        is_desktop,
+                        no_efsh,
                         &mut stats,
                     );
                 }
             }
 
-            // Pass 4: Water surface (if cell has valid XCLW water plane)
+            // Pass 4: Data-driven WATR water surface
             if let Some(w) = water {
                 record_water(
                     &mut pass,
                     pipelines.water,
                     w,
+                    water_noise_tex,
+                    water_style,
                     &vp,
                     camera.pos,
                     time_sec,
@@ -4018,7 +5026,11 @@ impl Renderer {
             }
 
             // Pass 5: Alpha-blended & additive transparent geometry (sorted back-to-front)
-            let mut blended: Vec<(f32, &GpuBatch, Option<Mat4>)> = Vec::new();
+            enum BlendItem<'b> {
+                Static(&'b GpuBatch, Option<Mat4>),
+                Actor(&'b GpuActorGroup, usize, &'b GpuBatch, Mat4, EfshDrawOverlay),
+            }
+            let mut blended: Vec<(f32, BlendItem<'_>)> = Vec::new();
             for b in batches {
                 if !matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
                     continue;
@@ -4032,21 +5044,21 @@ impl Renderer {
                     continue;
                 }
                 let d2 = b.aabb.center().sub(camera.pos).length_sq();
-                blended.push((d2, b, None));
+                blended.push((d2, BlendItem::Static(b, None)));
             }
             for item in &visible_items {
                 let d2 = item.aabb.center().sub(camera.pos).length_sq();
                 for b in &item.batches {
                     if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
-                        blended.push((d2, b, None));
+                        blended.push((d2, BlendItem::Static(b, None)));
                     }
                 }
             }
-            for (actor, model, aabb) in &visible_actors {
+            for (actor, model, aabb, efsh) in &visible_actors {
                 let d2 = aabb.center().sub(camera.pos).length_sq();
-                for b in &actor.batches {
+                for (bi, b) in actor.batches.iter().enumerate() {
                     if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
-                        blended.push((d2, b, Some(*model)));
+                        blended.push((d2, BlendItem::Actor(actor, bi, b, *model, *efsh)));
                     }
                 }
             }
@@ -4054,33 +5066,64 @@ impl Renderer {
                 let d2 = aabb.center().sub(camera.pos).length_sq();
                 for b in *door_batches {
                     if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
-                        blended.push((d2, b, Some(*model)));
+                        blended.push((d2, BlendItem::Static(b, Some(*model))));
                     }
                 }
             }
             blended.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-            for (_, b, model_opt) in blended {
-                let pipe = if matches!(b.alpha_mode, AlphaMode::Additive) {
-                    pipelines.additive[b.double_sided as usize]
-                } else {
-                    pipelines.alpha_blend[b.double_sided as usize]
-                };
-                let m = model_opt.unwrap_or(Mat4::IDENTITY);
-                record_batch(&mut pass, pipe, b, m.c, 0.01, &mut stats);
+            for (_, item) in blended {
+                match item {
+                    BlendItem::Static(b, model_opt) => {
+                        let pipe = if matches!(b.alpha_mode, AlphaMode::Additive) {
+                            pipelines.additive[b.double_sided as usize]
+                        } else {
+                            pipelines.alpha_blend[b.double_sided as usize]
+                        };
+                        let m = model_opt.unwrap_or(Mat4::IDENTITY);
+                        record_batch(
+                            &mut pass,
+                            pipe,
+                            b,
+                            m.c,
+                            0.01,
+                            shadow_tex,
+                            is_desktop,
+                            no_efsh,
+                            &mut stats,
+                        );
+                    }
+                    BlendItem::Actor(actor, bi, b, model, efsh) => {
+                        record_actor_batch(
+                            &mut pass,
+                            pipelines,
+                            actor,
+                            bi,
+                            b,
+                            model.c,
+                            0.01,
+                            shadow_tex,
+                            is_desktop,
+                            efsh,
+                            &mut stats,
+                        );
+                    }
+                }
             }
 
             // Pass 5b: Single-draw-call 3D World VFX (tracers, muzzle flashes, dynamite, fireballs)
             if vfx_vert_count > 0 {
-                let draw_u = WorldDrawUniforms {
-                    model: Mat4::IDENTITY.c,
-                    params: [0.0, 1.0, 0.0, 0.0],
+                let draw_u = WorldDrawUniforms::simple(Mat4::IDENTITY.c, 0.0, true);
+                let tex_slots: &[TextureId] = if is_desktop {
+                    &[white_tex, flat_normal_tex, black_tex, white_shadow_tex]
+                } else {
+                    &[white_tex]
                 };
                 pass.set_pipeline(pipelines.alpha_blend[1]);
                 pass.set_uniform(1, &draw_u);
                 pass.set_bindings(&Bindings {
                     vertex_buffers: &[vfx_vbo],
-                    textures: &[white_tex],
+                    textures: tex_slots,
                     ..Default::default()
                 });
                 pass.draw(0, vfx_vert_count, 1);
@@ -4107,19 +5150,159 @@ impl Renderer {
                     aspect,
                     params.viewmodel,
                     &world_frame,
+                    white_shadow_tex,
+                    is_desktop,
                     &mut stats,
                 );
             }
 
-            if !scaled_blit && hud_verts > 0 {
+            if !use_desktop_postfx && !scaled_blit && hud_verts > 0 {
                 pass.set_viewport(0, 0, out_w, out_h);
                 hud.draw_prepared(&mut pass, hud_verts, out_w, out_h);
                 stats.draw_calls += 1;
             }
         }
 
-        // Pass 2 (only when render_scale < 1.0): bilinear upscale blit + native-res 2D HUD.
-        if scaled_blit {
+        // Desktop-only offscreen Bloom + Post-FX (`IMGS`/`IMAD` + ACES) + native-res HUD.
+        if let (Some((scene_rt, bloom_a_rt, bloom_b_rt, bw, bh)), Some(dp)) =
+            (postfx_rts, self.pipelines.desktop)
+        {
+            let scene_tex = self.gpu.render_target_texture(scene_rt);
+            let bloom_a_tex = self.gpu.render_target_texture(bloom_a_rt);
+            let bloom_b_tex = self.gpu.render_target_texture(bloom_b_rt);
+            let otl = if origin_top_left { 1.0 } else { 0.0 };
+
+            let pfx = params.post_fx.unwrap_or_else(|| {
+                let mut d = PostFxParams::default();
+                if let Some(hs) = params.hud {
+                    d.imad_fade_rgba = hs.imad_fade_rgba;
+                    d.imad_tint_rgba = hs.imad_tint_rgba;
+                    d.vignette_strength = hs.imad_vignette_alpha;
+                    d.splatter_alpha = hs.imad_splatter_alpha;
+                }
+                d
+            });
+            // Strip neon & lamps pop vibrantly at night; daytime desert gets subtle specular/sky bloom.
+            let bloom_threshold = if !self.lighting.is_interior && env.night_factor > 0.45 {
+                0.50
+            } else {
+                0.78
+            };
+            let bloom_intensity = if !self.lighting.is_interior && env.night_factor > 0.45 {
+                1.85
+            } else {
+                0.95
+            };
+
+            let dont_care_color = PassAction {
+                color_load: LoadOp::DontCare,
+                color_store: StoreOp::Store,
+                depth_load: LoadOp::DontCare,
+                depth_store: StoreOp::DontCare,
+            };
+
+            // Pass 2a: Quarter-res bright extract (`scene_rt -> bloom_a_rt`)
+            {
+                let u = BloomUniforms {
+                    params: [
+                        1.0 / (world_w as f32),
+                        1.0 / (world_h as f32),
+                        bloom_threshold,
+                        0.18,
+                    ],
+                    dir_flags: [0.0, 0.0, otl, bloom_intensity],
+                };
+                let mut pass = self.gpu.begin_pass(Some(bloom_a_rt), dont_care_color);
+                pass.set_viewport(0, 0, bw, bh);
+                pass.set_pipeline(dp.bloom_extract);
+                pass.set_uniform(0, &u);
+                pass.set_bindings(&Bindings {
+                    textures: &[scene_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+            }
+
+            // Pass 2b/2c: Two-stage separable Gaussian blur (`bloom_a_rt <-> bloom_b_rt`) for wide soft neon halo.
+            for radius in [1.15f32, 2.35f32] {
+                let u_h = BloomUniforms {
+                    params: [1.0 / (bw as f32), 1.0 / (bh as f32), 0.0, 0.0],
+                    dir_flags: [radius, 0.0, otl, 1.0],
+                };
+                {
+                    let mut pass = self.gpu.begin_pass(Some(bloom_b_rt), dont_care_color);
+                    pass.set_viewport(0, 0, bw, bh);
+                    pass.set_pipeline(dp.bloom_blur);
+                    pass.set_uniform(0, &u_h);
+                    pass.set_bindings(&Bindings {
+                        textures: &[bloom_a_tex],
+                        ..Default::default()
+                    });
+                    pass.draw(0, 3, 1);
+                }
+                let u_v = BloomUniforms {
+                    params: [1.0 / (bw as f32), 1.0 / (bh as f32), 0.0, 0.0],
+                    dir_flags: [0.0, radius, otl, 1.0],
+                };
+                {
+                    let mut pass = self.gpu.begin_pass(Some(bloom_a_rt), dont_care_color);
+                    pass.set_viewport(0, 0, bw, bh);
+                    pass.set_pipeline(dp.bloom_blur);
+                    pass.set_uniform(0, &u_v);
+                    pass.set_bindings(&Bindings {
+                        textures: &[bloom_b_tex],
+                        ..Default::default()
+                    });
+                    pass.draw(0, 3, 1);
+                }
+            }
+
+            // Pass 3: Final composite (`scene_rt + bloom_a_rt` -> `dest`) + native-res 2D HUD.
+            {
+                let night_boost = if !self.lighting.is_interior && env.night_factor > 0.45 {
+                    1.75
+                } else {
+                    0.92
+                };
+                let post_u = PostFxUniforms {
+                    flags: [
+                        otl,
+                        (pfx.bloom_strength * night_boost).clamp(0.0, 1.5),
+                        pfx.blur_strength.clamp(0.0, 1.0),
+                        pfx.vignette_strength.clamp(0.0, 1.0),
+                    ],
+                    imgs_grade: [
+                        pfx.imgs_saturation,
+                        pfx.imgs_brightness,
+                        pfx.imgs_contrast,
+                        pfx.imgs_tint_amount,
+                    ],
+                    imgs_tint: [
+                        pfx.imgs_tint_color[0],
+                        pfx.imgs_tint_color[1],
+                        pfx.imgs_tint_color[2],
+                        pfx.splatter_alpha,
+                    ],
+                    imad_fade: pfx.imad_fade_rgba,
+                    imad_tint: pfx.imad_tint_rgba,
+                    texel: [1.0 / (world_w as f32), 1.0 / (world_h as f32), 0.0, 0.0],
+                };
+                let mut pass = self.gpu.begin_pass(dest, dont_care_color);
+                pass.set_viewport(0, 0, out_w, out_h);
+                pass.set_pipeline(dp.postfx);
+                pass.set_uniform(0, &post_u);
+                pass.set_bindings(&Bindings {
+                    textures: &[scene_tex, bloom_a_tex],
+                    ..Default::default()
+                });
+                pass.draw(0, 3, 1);
+                if hud_verts > 0 {
+                    self.hud.draw_prepared(&mut pass, hud_verts, out_w, out_h);
+                    stats.draw_calls += 1;
+                }
+            }
+        } else if scaled_blit {
+            // Handheld scaled pass (only when render_scale < 0.995): bilinear upscale + native-res HUD.
             let blit_pipe = self.pipelines.blit;
             let blit_u = BlitUniforms {
                 flags: [if origin_top_left { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
@@ -4158,6 +5341,7 @@ impl Renderer {
         time_sec: f32,
         out_rel_rad: &mut [[f32; 4]; MAX_POINT_LIGHTS],
         out_col_int: &mut [[f32; 4]; MAX_POINT_LIGHTS],
+        out_falloff: &mut [[f32; 4]; 2],
     ) -> usize {
         if self.point_lights.is_empty() {
             return 0;
@@ -4185,6 +5369,11 @@ impl Renderer {
             }
             out_rel_rad[i] = [rel.x, rel.y, rel.z, l.radius];
             out_col_int[i] = [l.color[0], l.color[1], l.color[2], intensity];
+            out_falloff[i / 4][i % 4] = if l.falloff.is_finite() && l.falloff > 0.05 {
+                l.falloff.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
         }
         count
     }
@@ -4242,32 +5431,209 @@ fn record_backdrop(
     pass.draw(0, 3, 1);
 }
 
+#[inline]
+fn build_draw_uniforms(b: &GpuBatch, model: [f32; 16], alpha_ref: f32, efsh: EfshDrawOverlay) -> WorldDrawUniforms {
+    WorldDrawUniforms {
+        model,
+        params: [
+            alpha_ref,
+            if b.unlit { 1.0 } else { 0.0 },
+            if efsh.edge_falloff > 0.05 { efsh.edge_falloff } else { 1.5 },
+            0.0,
+        ],
+        emissive_spec: [
+            b.emissive_color[0],
+            b.emissive_color[1],
+            b.emissive_color[2],
+            b.spec_strength,
+        ],
+        mat_params: [
+            b.glossiness,
+            if b.has_normal_map { 1.0 } else { 0.0 },
+            if b.has_glow_map { 1.0 } else { 0.0 },
+            b.env_scale,
+        ],
+        efsh_fill: efsh.fill_rgba,
+        efsh_edge: efsh.edge_rgba,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_batch(
     pass: &mut Pass<'_>,
     pipeline: PipelineId,
     b: &GpuBatch,
     model: [f32; 16],
     alpha_ref: f32,
+    shadow_tex: TextureId,
+    is_desktop: bool,
+    efsh: EfshDrawOverlay,
     stats: &mut FrameStats,
 ) {
     if b.index_count == 0 {
         return;
     }
-    let draw_u = WorldDrawUniforms {
-        model,
-        params: [alpha_ref, if b.unlit { 1.0 } else { 0.0 }, 0.0, 0.0],
+    let draw_u = build_draw_uniforms(b, model, alpha_ref, efsh);
+    let tex_slots: &[TextureId] = if is_desktop {
+        &[b.texture, b.normal_texture, b.glow_texture, shadow_tex]
+    } else {
+        &[b.texture]
     };
     pass.set_pipeline(pipeline);
     pass.set_uniform(1, &draw_u);
     pass.set_bindings(&Bindings {
         vertex_buffers: &[b.vbo],
         index_buffer: Some((b.ebo, IndexType::U32, 0)),
-        textures: &[b.texture],
+        textures: tex_slots,
         ..Default::default()
     });
     pass.draw_indexed(0, b.index_count, 1);
     stats.draw_calls += 1;
     stats.triangles += (b.index_count as usize) / 3;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_actor_batch(
+    pass: &mut Pass<'_>,
+    pipelines: Pipelines,
+    actor: &GpuActorGroup,
+    batch_idx: usize,
+    b: &GpuBatch,
+    model: [f32; 16],
+    alpha_ref: f32,
+    shadow_tex: TextureId,
+    is_desktop: bool,
+    efsh: EfshDrawOverlay,
+    stats: &mut FrameStats,
+) {
+    if b.index_count == 0 {
+        return;
+    }
+    let ds = b.double_sided as usize;
+    let use_gpu_skin = !actor.use_cpu_skin
+        && b.skin_src_vbo.is_valid()
+        && b.skin_weights_vbo.is_valid()
+        && actor.bone_palettes.get(batch_idx).and_then(|o| o.as_ref()).is_some();
+
+    if use_gpu_skin {
+        if let Some(bones) = actor.bone_palettes.get(batch_idx).and_then(|o| o.as_ref()) {
+            let pipe = match b.alpha_mode {
+                AlphaMode::Opaque | AlphaMode::TerrainSplat => pipelines.skinned_opaque[ds],
+                AlphaMode::AlphaTest(_) => pipelines.skinned_alpha_test[ds],
+                AlphaMode::AlphaBlend => pipelines.skinned_alpha_blend[ds],
+                AlphaMode::Additive => pipelines.skinned_additive[ds],
+            };
+            let draw_u = build_draw_uniforms(b, model, alpha_ref, efsh);
+            let tex_slots: &[TextureId] = if is_desktop {
+                &[b.texture, b.normal_texture, b.glow_texture, shadow_tex]
+            } else {
+                &[b.texture]
+            };
+            pass.set_pipeline(pipe);
+            pass.set_uniform(1, &draw_u);
+            pass.set_uniform(2, bones);
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[b.skin_src_vbo, b.skin_weights_vbo],
+                index_buffer: Some((b.ebo, IndexType::U32, 0)),
+                textures: tex_slots,
+                ..Default::default()
+            });
+            pass.draw_indexed(0, b.index_count, 1);
+            stats.draw_calls += 1;
+            stats.triangles += (b.index_count as usize) / 3;
+            return;
+        }
+    }
+
+    let pipe = match b.alpha_mode {
+        AlphaMode::Opaque | AlphaMode::TerrainSplat => pipelines.opaque[ds],
+        AlphaMode::AlphaTest(_) => pipelines.alpha_test[ds],
+        AlphaMode::AlphaBlend => pipelines.alpha_blend[ds],
+        AlphaMode::Additive => pipelines.additive[ds],
+    };
+    record_batch(pass, pipe, b, model, alpha_ref, shadow_tex, is_desktop, efsh, stats);
+}
+
+fn record_shadow_batch(
+    pass: &mut Pass<'_>,
+    pipeline: PipelineId,
+    b: &GpuBatch,
+    light_vp: &Mat4,
+    model: [f32; 16],
+    alpha_ref: f32,
+    bind_tex: bool,
+) {
+    if b.index_count == 0 {
+        return;
+    }
+    let su = ShadowUniforms {
+        light_view_proj: light_vp.c,
+        model,
+        params: [alpha_ref, 0.0, 0.0, 0.0],
+    };
+    pass.set_pipeline(pipeline);
+    pass.set_uniform(0, &su);
+    if bind_tex {
+        pass.set_bindings(&Bindings {
+            vertex_buffers: &[b.vbo],
+            index_buffer: Some((b.ebo, IndexType::U32, 0)),
+            textures: &[b.texture],
+            ..Default::default()
+        });
+    } else {
+        pass.set_bindings(&Bindings {
+            vertex_buffers: &[b.vbo],
+            index_buffer: Some((b.ebo, IndexType::U32, 0)),
+            ..Default::default()
+        });
+    }
+    pass.draw_indexed(0, b.index_count, 1);
+}
+
+fn record_actor_shadow(
+    pass: &mut Pass<'_>,
+    dp: DesktopPipelines,
+    actor: &GpuActorGroup,
+    light_vp: &Mat4,
+    model: [f32; 16],
+) {
+    for (bi, b) in actor.batches.iter().enumerate() {
+        if b.index_count == 0 || !matches!(b.alpha_mode, AlphaMode::Opaque | AlphaMode::AlphaTest(_)) {
+            continue;
+        }
+        let use_gpu_skin = !actor.use_cpu_skin
+            && b.skin_src_vbo.is_valid()
+            && b.skin_weights_vbo.is_valid()
+            && actor.bone_palettes.get(bi).and_then(|o| o.as_ref()).is_some();
+        if use_gpu_skin && matches!(b.alpha_mode, AlphaMode::Opaque) {
+            if let Some(bones) = actor.bone_palettes.get(bi).and_then(|o| o.as_ref()) {
+                let su = ShadowUniforms {
+                    light_view_proj: light_vp.c,
+                    model,
+                    params: [0.0; 4],
+                };
+                pass.set_pipeline(dp.shadow_skinned);
+                pass.set_uniform(0, &su);
+                pass.set_uniform(2, bones);
+                pass.set_bindings(&Bindings {
+                    vertex_buffers: &[b.skin_src_vbo, b.skin_weights_vbo],
+                    index_buffer: Some((b.ebo, IndexType::U32, 0)),
+                    ..Default::default()
+                });
+                pass.draw_indexed(0, b.index_count, 1);
+                continue;
+            }
+        }
+        match b.alpha_mode {
+            AlphaMode::Opaque => {
+                record_shadow_batch(pass, dp.shadow_opaque, b, light_vp, model, 0.0, false);
+            }
+            AlphaMode::AlphaTest(t) => {
+                record_shadow_batch(pass, dp.shadow_alpha, b, light_vp, model, t as f32 / 255.0, true);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn record_sky(
@@ -4276,19 +5642,32 @@ fn record_sky(
     camera: &Camera,
     aspect: f32,
     env: &MojaveEnvironment,
+    time_sec: f32,
 ) {
     let tan_half = (0.5 * camera.fov_y_deg.to_radians()).tan();
     let u = SkyUniforms {
         cam_forward: vec3_pad(camera.forward()),
         cam_right: vec3_pad(camera.right()),
         cam_up: vec3_pad(camera.up()),
-        proj_night: [tan_half * aspect, tan_half, env.night_factor, 0.0],
+        proj_night: [tan_half * aspect, tan_half, env.night_factor, time_sec],
         sun_dir: vec3_pad(env.sun_dir),
         sun_color: rgb_pad(env.sun_color),
         moon_dir: vec3_pad(env.moon_dir),
         sky_top: rgb_pad(env.sky_top),
         sky_mid: rgb_pad(env.sky_mid),
         sky_horizon: rgb_pad(env.sky_horizon),
+        clouds_lower: [
+            env.clouds_lower[0],
+            env.clouds_lower[1],
+            env.clouds_lower[2],
+            env.cloud_speed,
+        ],
+        clouds_upper: [
+            env.clouds_upper[0],
+            env.clouds_upper[1],
+            env.clouds_upper[2],
+            env.cloud_coverage,
+        ],
     };
     pass.set_pipeline(pipeline);
     pass.set_uniform(0, &u);
@@ -4304,6 +5683,10 @@ fn record_mojave_skyline(
     ebo: BufferId,
     index_count: u32,
     white_tex: TextureId,
+    flat_normal_tex: TextureId,
+    black_tex: TextureId,
+    white_shadow_tex: TextureId,
+    is_desktop: bool,
     camera: &Camera,
     aspect: f32,
     stats: &mut FrameStats,
@@ -4313,6 +5696,7 @@ fn record_mojave_skyline(
     let sky_vp = sky_proj.mul(&sky_view);
     let frame_u = WorldFrameUniforms {
         view_proj: sky_vp.c,
+        light_view_proj: Mat4::IDENTITY.c,
         cam_pos: [0.0; 4],
         sun_dir: [0.0, 0.0, 1.0, 0.0],
         sun_color: [0.0; 4],
@@ -4321,12 +5705,16 @@ fn record_mojave_skyline(
         ground_color: [0.0; 4],
         fog_color: [0.0; 4],
         fog_params: [1.0e9, 2.0e9, 0.0, 0.0],
+        shadow_params: [0.0; 4],
         light_rel_rad: [[0.0; 4]; MAX_POINT_LIGHTS],
         light_col_int: [[0.0; 4]; MAX_POINT_LIGHTS],
+        light_falloff: [[1.0; 4]; 2],
     };
-    let draw_u = WorldDrawUniforms {
-        model: Mat4::IDENTITY.c,
-        params: [0.0, 1.0, 0.0, 0.0],
+    let draw_u = WorldDrawUniforms::simple(Mat4::IDENTITY.c, 0.0, true);
+    let tex_slots: &[TextureId] = if is_desktop {
+        &[white_tex, flat_normal_tex, black_tex, white_shadow_tex]
+    } else {
+        &[white_tex]
     };
     pass.set_pipeline(pipeline);
     pass.set_uniform(0, &frame_u);
@@ -4334,7 +5722,7 @@ fn record_mojave_skyline(
     pass.set_bindings(&Bindings {
         vertex_buffers: &[vbo],
         index_buffer: Some((ebo, IndexType::U32, 0)),
-        textures: &[white_tex],
+        textures: tex_slots,
         ..Default::default()
     });
     pass.draw_indexed(0, index_count, 1);
@@ -4357,6 +5745,10 @@ fn record_world_lod(
     lod_order: &[LodTileKey],
     lod_textures: &HashMap<String, GpuLodTexture>,
     missing_tex: TextureId,
+    flat_normal_tex: TextureId,
+    black_tex: TextureId,
+    white_shadow_tex: TextureId,
+    is_desktop: bool,
     stats: &mut FrameStats,
 ) {
     let lod_view = camera.view_matrix();
@@ -4370,6 +5762,7 @@ fn record_world_lod(
     ];
     let frame_u = WorldFrameUniforms {
         view_proj: lod_vp.c,
+        light_view_proj: Mat4::IDENTITY.c,
         cam_pos: vec3_pad(camera.pos),
         sun_dir: vec3_pad(env.light_dir),
         sun_color: rgb_pad(env.sun_color),
@@ -4378,8 +5771,10 @@ fn record_world_lod(
         ground_color: rgb_pad(env.ground_color),
         fog_color: rgb_pad(lod_fog),
         fog_params: [14_000.0, 260_000.0, 0.0, 0.0],
+        shadow_params: [0.0; 4],
         light_rel_rad: [[0.0; 4]; MAX_POINT_LIGHTS],
         light_col_int: [[0.0; 4]; MAX_POINT_LIGHTS],
+        light_falloff: [[1.0; 4]; 2],
     };
 
     pass.clear_depth(1.0);
@@ -4404,15 +5799,17 @@ fn record_world_lod(
             .map(|t| t.id)
             .unwrap_or(missing_tex);
         let _ = tile.is_terrain;
-        let draw_u = WorldDrawUniforms {
-            model: tile.model.c,
-            params: [0.0; 4],
+        let draw_u = WorldDrawUniforms::simple(tile.model.c, 0.0, false);
+        let tex_slots: &[TextureId] = if is_desktop {
+            &[tex_id, flat_normal_tex, black_tex, white_shadow_tex]
+        } else {
+            &[tex_id]
         };
         pass.set_uniform(1, &draw_u);
         pass.set_bindings(&Bindings {
             vertex_buffers: &[tile.vbo],
             index_buffer: Some((tile.ebo, IndexType::U32, 0)),
-            textures: &[tex_id],
+            textures: tex_slots,
             ..Default::default()
         });
         pass.draw_indexed(0, tile.index_count, 1);
@@ -4430,6 +5827,8 @@ fn record_water(
     pass: &mut Pass<'_>,
     pipeline: PipelineId,
     water: &GpuWater,
+    noise_tex: TextureId,
+    style: &WaterStyle,
     vp: &Mat4,
     cam_pos: Vec3,
     time_sec: f32,
@@ -4447,12 +5846,31 @@ fn record_water(
         sun_color: rgb_pad(sun_color),
         sky_color: rgb_pad(sky_color),
         fog_color: rgb_pad(fog_color),
-        fog_range: [fog_range.0, fog_range.1, 0.0, 0.0],
+        fog_range: [fog_range.0, fog_range.1, style.fog_near, style.fog_far],
+        shallow_color: [
+            style.shallow_color[0],
+            style.shallow_color[1],
+            style.shallow_color[2],
+            style.opacity,
+        ],
+        deep_color: [
+            style.deep_color[0],
+            style.deep_color[1],
+            style.deep_color[2],
+            if style.reflective { 1.0 } else { 0.0 },
+        ],
+        reflection_color: [
+            style.reflection_color[0],
+            style.reflection_color[1],
+            style.reflection_color[2],
+            1.0,
+        ],
     };
     pass.set_pipeline(pipeline);
     pass.set_uniform(0, &u);
     pass.set_bindings(&Bindings {
         vertex_buffers: &[water.vbo],
+        textures: &[noise_tex],
         ..Default::default()
     });
     pass.draw(0, water.vertex_count, 1);
@@ -4484,6 +5902,8 @@ fn record_viewmodel(
     aspect: f32,
     anim: ViewmodelAnim,
     base_frame: &WorldFrameUniforms,
+    white_shadow_tex: TextureId,
+    is_desktop: bool,
     stats: &mut FrameStats,
 ) {
     pass.clear_depth(1.0);
@@ -4494,7 +5914,10 @@ fn record_viewmodel(
 
     let mut vm_frame = *base_frame;
     vm_frame.view_proj = vm_vp.c;
+    // Viewmodel uses unshadowed direct lighting so near-camera shadow frustum acne never affects arms/weapon.
+    vm_frame.shadow_params = [0.0; 4];
     pass.set_uniform(0, &vm_frame);
+    let no_efsh = EfshDrawOverlay::default();
 
     let fwd = camera.forward();
     let right = camera.right();
@@ -4574,6 +5997,9 @@ fn record_viewmodel(
                                 b,
                                 model_c,
                                 0.0,
+                                white_shadow_tex,
+                                is_desktop,
+                                no_efsh,
                                 stats,
                             );
                         }
@@ -4584,6 +6010,9 @@ fn record_viewmodel(
                                 b,
                                 model_c,
                                 thresh as f32 / 255.0,
+                                white_shadow_tex,
+                                is_desktop,
+                                no_efsh,
                                 stats,
                             );
                         }
@@ -4594,6 +6023,9 @@ fn record_viewmodel(
                                 b,
                                 model_c,
                                 0.01,
+                                white_shadow_tex,
+                                is_desktop,
+                                no_efsh,
                                 stats,
                             );
                         }
@@ -4604,6 +6036,9 @@ fn record_viewmodel(
                                 b,
                                 model_c,
                                 0.01,
+                                white_shadow_tex,
+                                is_desktop,
+                                no_efsh,
                                 stats,
                             );
                         }
@@ -4675,7 +6110,17 @@ fn record_viewmodel(
             AlphaMode::Additive => (pipelines.additive[b.double_sided as usize], 0.01),
             AlphaMode::TerrainSplat => (pipelines.opaque[b.double_sided as usize], 0.0),
         };
-        record_batch(pass, pipe, b, model.c, alpha_ref, stats);
+        record_batch(
+            pass,
+            pipe,
+            b,
+            model.c,
+            alpha_ref,
+            white_shadow_tex,
+            is_desktop,
+            no_efsh,
+            stats,
+        );
     }
 }
 
@@ -4684,6 +6129,7 @@ impl Drop for Renderer {
         self.clear_world_lod();
         self.clear_scene();
         self.destroy_scale_target();
+        self.destroy_desktop_targets();
         if let Some(vm) = self.viewmodel.take() {
             for b in &vm.batches {
                 delete_gpu_batch(&mut self.gpu, b);
@@ -4708,6 +6154,10 @@ impl Drop for Renderer {
         self.gpu.destroy_texture(self.video_tex);
         self.gpu.destroy_texture(self.white_tex);
         self.gpu.destroy_texture(self.missing_tex);
+        self.gpu.destroy_texture(self.flat_normal_tex);
+        self.gpu.destroy_texture(self.black_tex);
+        self.gpu.destroy_texture(self.white_shadow_tex);
+        self.gpu.destroy_texture(self.procedural_water_noise_tex);
         self.gpu.destroy_buffer(self.vfx_vbo);
         self.gpu.destroy_buffer(self.skyline_vbo);
         self.gpu.destroy_buffer(self.skyline_ebo);
@@ -4855,6 +6305,128 @@ const fn trilinear_sampler(clamp_edge: bool) -> SamplerDesc {
 fn delete_gpu_batch(gpu: &mut GfxDevice, b: &GpuBatch) {
     gpu.destroy_buffer(b.ebo);
     gpu.destroy_buffer(b.vbo);
+    if b.skin_src_vbo.is_valid() {
+        gpu.destroy_buffer(b.skin_src_vbo);
+    }
+    if b.skin_weights_vbo.is_valid() {
+        gpu.destroy_buffer(b.skin_weights_vbo);
+    }
+}
+
+fn apply_actor_bone_palettes(
+    actor: &mut GpuActorGroup,
+    palettes: &[Option<Vec<[[f32; 4]; 3]>>],
+) {
+    actor.use_cpu_skin = false;
+    if actor.bone_palettes.len() != actor.batches.len() {
+        actor.bone_palettes.resize(actor.batches.len(), None);
+    }
+    for (bi, pal_opt) in palettes.iter().enumerate() {
+        if bi >= actor.bone_palettes.len() {
+            break;
+        }
+        let Some(bones) = pal_opt else {
+            actor.bone_palettes[bi] = None;
+            continue;
+        };
+        if bones.is_empty() || bones.len() > MAX_SKIN_BONES {
+            actor.bone_palettes[bi] = None;
+            continue;
+        }
+        let mut u = SkinBonesUniforms::default();
+        for (k, mat) in bones.iter().take(MAX_SKIN_BONES).enumerate() {
+            u.mats[k * 3] = mat[0];
+            u.mats[k * 3 + 1] = mat[1];
+            u.mats[k * 3 + 2] = mat[2];
+        }
+        actor.bone_palettes[bi] = Some(u);
+    }
+}
+
+/// Build a texel-snapped orthographic sun shadow view-projection matrix centered on `cam_pos`
+/// so shadow edges stay rock-steady with zero shimmering during camera movement.
+fn compute_sun_shadow_matrix(cam_pos: Vec3, sun_dir: Vec3, half_extent: f32, res: u32) -> Mat4 {
+    let dir = sun_dir.normalize_or_z();
+    let up = if dir.z.abs() > 0.96 { Vec3::Y } else { Vec3::Z };
+    // Light looks from `center + dir * 4000` toward `center`, so forward = -dir.
+    let f = dir.scale(-1.0).normalize_or_z();
+    let s = f.cross(up).normalize_or_z();
+    let u = s.cross(f);
+    let texel_world = (2.0 * half_extent) / (res.max(1) as f32);
+    let sx = (s.dot(cam_pos) / texel_world).floor() * texel_world;
+    let sy = (u.dot(cam_pos) / texel_world).floor() * texel_world;
+    let sz = f.dot(cam_pos);
+    let snapped_center = s.scale(sx).add(u.scale(sy)).add(f.scale(sz));
+    let eye = snapped_center.add(dir.scale(4000.0));
+    let view = Mat4::look_at(eye, snapped_center, up);
+    let proj = Mat4::ortho(-half_extent, half_extent, -half_extent, half_extent, 100.0, 8100.0);
+    proj.mul(&view)
+}
+
+fn upload_solid_rgba_nearest(gpu: &mut GfxDevice, rgba: [u8; 4]) -> Result<TextureId, String> {
+    gpu.create_texture(&TextureDesc {
+        width: 1,
+        height: 1,
+        format: TextureFormat::Rgba8,
+        sampler: SamplerDesc::nearest_clamp(),
+        mips: &[TextureMip {
+            width: 1,
+            height: 1,
+            data: &rgba,
+        }],
+        generate_mipmaps: false,
+        label: "solid_rgba_nearest",
+    })
+}
+
+/// Generate a seamless tileable `128×128` procedural tangent-space water ripple normal texture
+/// used as the automatic fallback whenever a `WATR` record's `noise_tex` is absent.
+fn upload_procedural_water_noise(gpu: &mut GfxDevice) -> Result<TextureId, String> {
+    const N: usize = 128;
+    let tau = std::f32::consts::TAU;
+    let mut heights = vec![0.0f32; N * N];
+    for y in 0..N {
+        let v = (y as f32) / (N as f32) * tau;
+        for x in 0..N {
+            let u = (x as f32) / (N as f32) * tau;
+            let h = (u * 2.0 + v).sin() * 0.35
+                + (u * 3.0 - v * 2.0).cos() * 0.28
+                + (u * 5.0 + v * 4.0).sin() * 0.18
+                + (u * 7.0 - v * 6.0).cos() * 0.12
+                + (u * 11.0 + v * 9.0).sin() * 0.07;
+            heights[y * N + x] = h;
+        }
+    }
+    let mut rgba = vec![0u8; N * N * 4];
+    for y in 0..N {
+        let ym = (y + N - 1) % N;
+        let yp = (y + 1) % N;
+        for x in 0..N {
+            let xm = (x + N - 1) % N;
+            let xp = (x + 1) % N;
+            let dx = (heights[y * N + xp] - heights[y * N + xm]) * 1.65;
+            let dy = (heights[yp * N + x] - heights[ym * N + x]) * 1.65;
+            let n = Vec3::new(-dx, -dy, 1.0).normalize_or_z();
+            let off = (y * N + x) * 4;
+            rgba[off] = ((n.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[off + 1] = ((n.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[off + 2] = ((n.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[off + 3] = 255;
+        }
+    }
+    gpu.create_texture(&TextureDesc {
+        width: N as u32,
+        height: N as u32,
+        format: TextureFormat::Rgba8,
+        sampler: SamplerDesc::linear_repeat_mips(),
+        mips: &[TextureMip {
+            width: N as u32,
+            height: N as u32,
+            data: &rgba,
+        }],
+        generate_mipmaps: true,
+        label: "procedural_water_noise",
+    })
 }
 
 fn upload_water_planes(

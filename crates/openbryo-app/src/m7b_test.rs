@@ -904,12 +904,12 @@ pub fn run_test_m7b(
     // -------------------------------------------------------------------------
     // 8. Pack v25 schema header & in-memory roundtrip
     // -------------------------------------------------------------------------
-    if PACK_SCHEMA_VERSION != 25 {
-        return Err(format!("expected PACK_SCHEMA_VERSION == 25, got {PACK_SCHEMA_VERSION}"));
+    if PACK_SCHEMA_VERSION < 25 {
+        return Err(format!("expected PACK_SCHEMA_VERSION >= 25, got {PACK_SCHEMA_VERSION}"));
     }
     if let Some(ds) = packed {
-        if ds.manifest().version != 25 {
-            return Err(format!("expected packed manifest version 25, got {}", ds.manifest().version));
+        if ds.manifest().version < 25 {
+            return Err(format!("expected packed manifest version >= 25, got {}", ds.manifest().version));
         }
     }
     let mut synth = EsmIndex::from_parts(

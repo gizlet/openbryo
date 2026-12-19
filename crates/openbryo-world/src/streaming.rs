@@ -1468,6 +1468,7 @@ mod tests {
                 layer: 0,
                 aabb: Aabb::EMPTY,
                 max_draw_dist: 0.0,
+                material: crate::MaterialProps::default(),
             }],
             collider_tris: Vec::new(),
             point_lights: Vec::new(),

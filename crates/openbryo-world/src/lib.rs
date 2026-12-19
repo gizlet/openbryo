@@ -43,6 +43,122 @@ pub enum AlphaMode {
     Additive,
 }
 
+/// Compact per-batch surface material properties extracted from NIF `BSShaderPPLightingProperty`
+/// / `BSShaderTextureSet` / `NiMaterialProperty` and ESM `TXST` overrides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialProps {
+    pub normal_map: Option<String>,
+    pub glow_map: Option<String>,
+    pub env_mask: Option<String>,
+    pub emissive_color: [f32; 3],
+    pub spec_strength: f32,
+    pub glossiness: f32,
+    pub env_scale: f32,
+}
+
+impl Default for MaterialProps {
+    fn default() -> Self {
+        Self {
+            normal_map: None,
+            glow_map: None,
+            env_mask: None,
+            emissive_color: [0.0; 3],
+            spec_strength: 0.0,
+            glossiness: 16.0,
+            env_scale: 0.0,
+        }
+    }
+}
+
+/// Quantized hashable key matching [`MaterialProps`] for batching & rebatching without splitting
+/// identical materials.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct MaterialKey {
+    pub normal_map: Option<String>,
+    pub glow_map: Option<String>,
+    pub env_mask: Option<String>,
+    pub emissive_q: [u8; 3],
+    pub spec_q: u8,
+    pub gloss_q: u8,
+    pub env_q: u8,
+}
+
+impl MaterialProps {
+    /// Returns `true` when all material properties match [`MaterialProps::default`], allowing
+    /// Pack v27 to omit the optional material payload (`0` extra bytes).
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        self.normal_map.is_none()
+            && self.glow_map.is_none()
+            && self.env_mask.is_none()
+            && self.emissive_color[0] <= 0.002
+            && self.emissive_color[1] <= 0.002
+            && self.emissive_color[2] <= 0.002
+            && self.spec_strength <= 0.002
+            && self.env_scale <= 0.002
+            && (self.glossiness - 16.0).abs() <= 0.5
+    }
+
+    pub fn from_nif_mesh(mesh: &openbryo_formats::nif::NifMesh) -> Self {
+        let has_spec = (mesh.shader_flags & openbryo_formats::nif::SF_SPECULAR) != 0;
+        let spec_strength = if has_spec {
+            let max_c = mesh.specular_color[0]
+                .max(mesh.specular_color[1])
+                .max(mesh.specular_color[2]);
+            if max_c > 0.01 {
+                max_c.clamp(0.0, 1.0)
+            } else {
+                // Bethesda FNV NIFs frequently leave NiMaterialProperty.specular at (0,0,0) and
+                // drive specular mask from `_n.dds` alpha whenever `SF_SPECULAR` is enabled.
+                0.55
+            }
+        } else {
+            0.0
+        };
+        let env_scale = if mesh.envmap_scale.is_finite() && mesh.envmap_scale > 0.01 {
+            mesh.envmap_scale.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        Self {
+            normal_map: mesh.normal_map.clone(),
+            glow_map: mesh.glow_map.clone(),
+            env_mask: mesh.env_mask.clone(),
+            emissive_color: [
+                mesh.emissive_color[0].clamp(0.0, 2.0),
+                mesh.emissive_color[1].clamp(0.0, 2.0),
+                mesh.emissive_color[2].clamp(0.0, 2.0),
+            ],
+            spec_strength,
+            glossiness: if mesh.glossiness.is_finite() {
+                mesh.glossiness.clamp(2.0, 128.0)
+            } else {
+                16.0
+            },
+            env_scale,
+        }
+    }
+
+    pub fn key(&self) -> MaterialKey {
+        let q = |v: f32, max_v: f32| -> u8 {
+            ((v / max_v).clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        MaterialKey {
+            normal_map: self.normal_map.clone(),
+            glow_map: self.glow_map.clone(),
+            env_mask: self.env_mask.clone(),
+            emissive_q: [
+                q(self.emissive_color[0], 2.0),
+                q(self.emissive_color[1], 2.0),
+                q(self.emissive_color[2], 2.0),
+            ],
+            spec_q: q(self.spec_strength, 1.0),
+            gloss_q: q(self.glossiness, 128.0),
+            env_q: q(self.env_scale, 2.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MeshBatch {
     pub vertices: Vec<Vertex>,
@@ -55,4 +171,5 @@ pub struct MeshBatch {
     pub aabb: Aabb,
     /// Maximum distance (world units) from camera at which this batch draws; `0.0` means unlimited.
     pub max_draw_dist: f32,
+    pub material: MaterialProps,
 }

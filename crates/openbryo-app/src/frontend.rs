@@ -755,6 +755,7 @@ impl SettingsOverlayState {
             radio_volume: settings.radio_volume,
             look_sensitivity: settings.look_sensitivity,
             render_scale: settings.render_scale,
+            graphics_tier: settings.graphics_tier,
             hardcore_mode,
             show_controls: self.show_controls,
             status_line: self.status.clone(),
