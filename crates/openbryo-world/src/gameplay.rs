@@ -4,7 +4,7 @@
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
 use openbryo_formats::esm::{
-    eval_conditions_with_esm, EsmIndex, LockData, RcpeRecord, TerminalRecord,
+    eval_conditions_with_esm, EsmIndex, LockData, RcpeRecord, TerminalRecord, AIDT_SERVICE_REPAIR,
 };
 use openbryo_formats::math::Vec3;
 
@@ -730,6 +730,17 @@ impl BarterSession {
 
     /// Execute one buy or sell transaction on the currently highlighted row.
     pub fn trade_selected(&mut self, esm: &EsmIndex, rpg: &mut RpgState) -> BarterActionOutcome {
+        self.trade_selected_qty(esm, rpg, 1)
+    }
+
+    /// Execute up to `qty` buy/sell units on the currently highlighted row.
+    pub fn trade_selected_qty(
+        &mut self,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        qty: u32,
+    ) -> BarterActionOutcome {
+        let req_qty = qty.max(1);
         match self.active_pane {
             BarterPane::Merchant => {
                 let stock_len = self.merchant_stock(rpg).len();
@@ -739,8 +750,12 @@ impl BarterSession {
                 if self.merchant_selected >= stock_len {
                     self.merchant_selected = stock_len - 1;
                 }
-                let form_id = self.merchant_stock(rpg)[self.merchant_selected].form_id;
-                let price = self.buy_price(esm, rpg, form_id);
+                let row = &self.merchant_stock(rpg)[self.merchant_selected];
+                let form_id = row.form_id;
+                let avail = row.count.max(1);
+                let count = req_qty.min(avail);
+                let unit_price = self.buy_price(esm, rpg, form_id);
+                let price = unit_price.saturating_mul(count);
                 if rpg.caps < price {
                     return BarterActionOutcome::InsufficientPlayerCaps {
                         needed: price,
@@ -751,7 +766,7 @@ impl BarterSession {
                 *rpg.merchant_caps.entry(self.merchant_base_id).or_insert(0) += price;
                 if let Some(list) = rpg.merchant_stock.get_mut(&self.merchant_base_id) {
                     if let Some(entry) = list.get_mut(self.merchant_selected) {
-                        entry.count = entry.count.saturating_sub(1);
+                        entry.count = entry.count.saturating_sub(count);
                         if entry.count == 0 {
                             list.remove(self.merchant_selected);
                             if !list.is_empty() && self.merchant_selected >= list.len() {
@@ -760,11 +775,14 @@ impl BarterSession {
                         }
                     }
                 }
-                rpg.add_item(esm, form_id, 1);
-                BarterActionOutcome::Bought {
-                    item_name: esm.item_display_name(form_id),
-                    price,
-                }
+                rpg.add_item(esm, form_id, count);
+                let base_name = esm.item_display_name(form_id);
+                let item_name = if count > 1 {
+                    format!("{base_name} x{count}")
+                } else {
+                    base_name
+                };
+                BarterActionOutcome::Bought { item_name, price }
             }
             BarterPane::Player => {
                 if rpg.inventory.is_empty() {
@@ -773,8 +791,12 @@ impl BarterSession {
                 if self.player_selected >= rpg.inventory.len() {
                     self.player_selected = rpg.inventory.len() - 1;
                 }
-                let form_id = rpg.inventory[self.player_selected].form_id;
-                let price = self.sell_price(esm, rpg, form_id);
+                let row = &rpg.inventory[self.player_selected];
+                let form_id = row.form_id;
+                let avail = row.count.max(1);
+                let count = req_qty.min(avail);
+                let unit_price = self.sell_price(esm, rpg, form_id);
+                let price = unit_price.saturating_mul(count);
                 let mcaps = self.merchant_caps(rpg);
                 if mcaps < price {
                     return BarterActionOutcome::InsufficientMerchantCaps {
@@ -782,7 +804,7 @@ impl BarterSession {
                         have: mcaps,
                     };
                 }
-                if !rpg.remove_item(form_id, 1) {
+                if !rpg.remove_item(form_id, count) {
                     return BarterActionOutcome::Empty;
                 }
                 if !rpg.inventory.is_empty() && self.player_selected >= rpg.inventory.len() {
@@ -793,15 +815,215 @@ impl BarterSession {
                     mcaps.saturating_sub(price);
                 let list = rpg.merchant_stock.entry(self.merchant_base_id).or_default();
                 if let Some(ex) = list.iter_mut().find(|it| it.form_id == form_id) {
-                    ex.count = ex.count.saturating_add(1);
+                    ex.count = ex.count.saturating_add(count);
                 } else {
-                    list.push(InventoryItem::new(form_id, 1));
+                    list.push(InventoryItem::new(form_id, count));
                 }
-                BarterActionOutcome::Sold {
-                    item_name: esm.item_display_name(form_id),
-                    price,
-                }
+                let base_name = esm.item_display_name(form_id);
+                let item_name = if count > 1 {
+                    format!("{base_name} x{count}")
+                } else {
+                    base_name
+                };
+                BarterActionOutcome::Sold { item_name, price }
             }
+        }
+    }
+}
+
+/// True when `npc_id` (or its `CLAS` class record) advertises the `AIDT` Repair service flag (`0x0002_0000`).
+pub fn npc_offers_repair(esm: &EsmIndex, npc_id: u32) -> bool {
+    let Some(npc) = esm.npcs.get(&npc_id) else {
+        return false;
+    };
+    if npc.offers_repair() {
+        return true;
+    }
+    npc.class_id
+        .and_then(|cid| esm.classes.get(&cid))
+        .map(|c| (c.services & AIDT_SERVICE_REPAIR) != 0)
+        .unwrap_or(false)
+}
+
+/// Resolve an NPC's effective Repair skill cap (`10..=100`), reading parsed `DNAM` (`base + offset`)
+/// when present and falling back to class tag / level-scaled defaults (`50..=100`) on Pack v24 / auto-calc NPCs.
+pub fn npc_repair_skill(esm: &EsmIndex, npc_id: u32) -> u8 {
+    let Some(npc) = esm.npcs.get(&npc_id) else {
+        return 60;
+    };
+    if npc.repair_skill >= 20 {
+        return npc.repair_skill.clamp(10, 100);
+    }
+    let repair_tagged = npc
+        .class_id
+        .and_then(|cid| esm.classes.get(&cid))
+        .map(|c| c.tag_skills.iter().any(|&av| av == 7 || av == 39))
+        .unwrap_or(false);
+    let base: i32 = if repair_tagged { 75 } else { 60 };
+    let bonus = (npc.level.max(0) as i32) / 2;
+    (base + bonus).clamp(50, 100) as u8
+}
+
+/// Compute FNV-style NPC repair fee proportional to base value × condition delta, discounted up to 25% by Barter.
+pub fn npc_repair_cost(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    form_id: u32,
+    cur_cond: f32,
+    target_cond: f32,
+) -> u32 {
+    let delta = ((target_cond - cur_cond) / 100.0).clamp(0.0, 1.0);
+    if delta <= 0.001 {
+        return 0;
+    }
+    let base = esm.item_value(form_id).max(10) as f32;
+    let barter = rpg.skill(Skill::Barter) as f32;
+    let barter_disc = (1.0 - (barter / 100.0) * 0.25).clamp(0.75, 1.0);
+    (base * delta * 1.15 * barter_disc).round().max(1.0) as u32
+}
+
+#[derive(Clone, Debug)]
+pub struct NpcRepairEntry {
+    pub form_id: u32,
+    pub name: String,
+    pub equipped: bool,
+    pub cur_cond: f32,
+    pub target_cond: f32,
+    pub cost: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NpcRepairOutcome {
+    Repaired {
+        item_name: String,
+        old_cond: f32,
+        new_cond: f32,
+        cost: u32,
+    },
+    InsufficientCaps {
+        needed: u32,
+        have: u32,
+    },
+    AlreadyAtMax {
+        item_name: String,
+        cap: u8,
+    },
+    Empty,
+}
+
+/// Paid NPC Repair Service session (`FN_SHOW_REPAIR_MENU` `0x117A` / Barter repair shortcut, `MenuMode 1034`).
+#[derive(Clone, Debug)]
+pub struct NpcRepairSession {
+    pub merchant_base_id: u32,
+    pub merchant_name: String,
+    pub repair_cap: u8,
+    pub selected: usize,
+    pub status: String,
+}
+
+impl NpcRepairSession {
+    pub fn open(esm: &EsmIndex, merchant_base_id: u32, merchant_name: &str) -> Self {
+        let cap = npc_repair_skill(esm, merchant_base_id).clamp(10, 100);
+        Self {
+            merchant_base_id,
+            merchant_name: merchant_name.to_string(),
+            repair_cap: cap,
+            selected: 0,
+            status: String::new(),
+        }
+    }
+
+    pub fn open_with_cap(merchant_base_id: u32, merchant_name: &str, repair_cap: u8) -> Self {
+        Self {
+            merchant_base_id,
+            merchant_name: merchant_name.to_string(),
+            repair_cap: repair_cap.clamp(10, 100),
+            selected: 0,
+            status: String::new(),
+        }
+    }
+
+    /// Return all player weapons/armor whose current condition is below `self.repair_cap`.
+    pub fn repairable_items(&self, esm: &EsmIndex, rpg: &RpgState) -> Vec<NpcRepairEntry> {
+        let cap_f = self.repair_cap as f32;
+        let mut out: Vec<NpcRepairEntry> = rpg
+            .inventory
+            .iter()
+            .filter(|it| {
+                (esm.weapons.contains_key(&it.form_id) || esm.armors.contains_key(&it.form_id))
+                    && it.condition + 0.5 < cap_f
+            })
+            .map(|it| {
+                let cur = it.condition.clamp(0.0, 100.0);
+                let target = cap_f.min(100.0);
+                let cost = npc_repair_cost(esm, rpg, it.form_id, cur, target);
+                NpcRepairEntry {
+                    form_id: it.form_id,
+                    name: esm.item_display_name(it.form_id),
+                    equipped: rpg.equipped_weapon == Some(it.form_id)
+                        || rpg.equipped_armor == Some(it.form_id),
+                    cur_cond: cur,
+                    target_cond: target,
+                    cost,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.equipped
+                .cmp(&a.equipped)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.form_id.cmp(&b.form_id))
+        });
+        out
+    }
+
+    pub fn move_selection(&mut self, delta: i32, esm: &EsmIndex, rpg: &RpgState) {
+        let len = self.repairable_items(esm, rpg).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let cur = self.selected.min(len - 1);
+        self.selected = (cur as i32 + delta).rem_euclid(len as i32) as usize;
+    }
+
+    pub fn repair_selected(&mut self, esm: &EsmIndex, rpg: &mut RpgState) -> NpcRepairOutcome {
+        let entries = self.repairable_items(esm, rpg);
+        if entries.is_empty() {
+            self.selected = 0;
+            return NpcRepairOutcome::Empty;
+        }
+        let idx = self.selected.min(entries.len() - 1);
+        let entry = &entries[idx];
+        if entry.cur_cond + 0.5 >= entry.target_cond {
+            return NpcRepairOutcome::AlreadyAtMax {
+                item_name: entry.name.clone(),
+                cap: self.repair_cap,
+            };
+        }
+        if rpg.caps < entry.cost {
+            return NpcRepairOutcome::InsufficientCaps {
+                needed: entry.cost,
+                have: rpg.caps,
+            };
+        }
+        rpg.caps -= entry.cost;
+        *rpg.merchant_caps.entry(self.merchant_base_id).or_insert(0) += entry.cost;
+        if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == entry.form_id) {
+            it.condition = entry.target_cond;
+        }
+        rpg.item_conditions.insert(entry.form_id, entry.target_cond);
+        let remaining = entries.len().saturating_sub(1);
+        if remaining == 0 {
+            self.selected = 0;
+        } else if self.selected >= remaining {
+            self.selected = remaining - 1;
+        }
+        NpcRepairOutcome::Repaired {
+            item_name: entry.name.clone(),
+            old_cond: entry.cur_cond,
+            new_cond: entry.target_cond,
+            cost: entry.cost,
         }
     }
 }
@@ -1003,6 +1225,17 @@ impl LockpickSession {
         lock: LockData,
         lockpick_skill: u8,
     ) -> Self {
+        Self::open_with_skill_localized(target, ref_id, target_name, lock, lockpick_skill, false)
+    }
+
+    pub fn open_with_skill_localized(
+        target: LockpickTargetKind,
+        ref_id: u32,
+        target_name: &str,
+        lock: LockData,
+        lockpick_skill: u8,
+        is_zh: bool,
+    ) -> Self {
         let sweet_spot_deg = deterministic_sweet_spot(ref_id);
         let base_width = match lock.level {
             0..=25 => 20.0,
@@ -1025,7 +1258,11 @@ impl LockpickSession {
             pin_stress: 0.0,
             shake: 0.0,
             is_binding: false,
-            status_hint: "Rotate pin [A/D], turn lock [W/Space/A]".to_string(),
+            status_hint: if is_zh {
+                "调整发卡 [A/D/左摇杆]，转动锁芯 [A/R2/W/Space]".to_string()
+            } else {
+                "Rotate pin [A/D], turn lock [A/R2/W/Space]".to_string()
+            },
         }
     }
 
@@ -1051,9 +1288,25 @@ impl LockpickSession {
         esm: &EsmIndex,
         rpg: &mut RpgState,
     ) -> LockpickOutcome {
+        self.step_localized(dt, rotate_axis, turning, esm, rpg, false)
+    }
+
+    pub fn step_localized(
+        &mut self,
+        dt: f32,
+        rotate_axis: f32,
+        turning: bool,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        is_zh: bool,
+    ) -> LockpickOutcome {
         let dt = dt.clamp(0.001, 0.05);
         if rpg.bobby_pin_count(esm) == 0 {
-            self.status_hint = "No Bobby Pins remaining!".to_string();
+            self.status_hint = if is_zh {
+                "发卡已用尽！".to_string()
+            } else {
+                "No Bobby Pins remaining!".to_string()
+            };
             return LockpickOutcome::OutOfPins;
         }
 
@@ -1064,7 +1317,13 @@ impl LockpickSession {
                 self.is_binding = false;
                 self.shake = (self.shake - dt * 5.0).max(0.0);
                 self.status_hint = if max_turn >= 0.99 {
-                    "Almost there - keep turning!".to_string()
+                    if is_zh {
+                        "快开了——继续转动！".to_string()
+                    } else {
+                        "Almost there - keep turning!".to_string()
+                    }
+                } else if is_zh {
+                    "正在转动锁芯……".to_string()
                 } else {
                     "Cylinder turning...".to_string()
                 };
@@ -1073,7 +1332,11 @@ impl LockpickSession {
             if self.cylinder_turn >= 0.995 {
                 rpg.unlocked_refs.insert(self.ref_id);
                 let _ = rpg.award_xp(15);
-                self.status_hint = "UNLOCKED! (+15 XP)".to_string();
+                self.status_hint = if is_zh {
+                    "开锁成功！(+15 经验)".to_string()
+                } else {
+                    "UNLOCKED! (+15 XP)".to_string()
+                };
                 return LockpickOutcome::Unlocked { xp_awarded: 15 };
             }
 
@@ -1081,7 +1344,11 @@ impl LockpickSession {
                 self.is_binding = true;
                 self.shake = 1.0;
                 self.pin_stress += dt * 1.15;
-                self.status_hint = "Binding! Release and adjust bobby pin!".to_string();
+                self.status_hint = if is_zh {
+                    "卡住了！松开并调整发卡角度！".to_string()
+                } else {
+                    "Binding! Release and adjust bobby pin!".to_string()
+                };
                 if self.pin_stress >= 1.0 {
                     let _ = rpg.consume_bobby_pin(esm);
                     self.pin_stress = 0.0;
@@ -1089,7 +1356,11 @@ impl LockpickSession {
                     self.is_binding = false;
                     self.shake = 1.0;
                     let left = rpg.bobby_pin_count(esm);
-                    self.status_hint = format!("Bobby Pin snapped! ({left} left)");
+                    self.status_hint = if is_zh {
+                        format!("发卡折断！(剩余 {left} 根)")
+                    } else {
+                        format!("Bobby Pin snapped! ({left} left)")
+                    };
                     return if left == 0 {
                         LockpickOutcome::OutOfPins
                     } else {
@@ -1104,7 +1375,11 @@ impl LockpickSession {
             self.shake = (self.shake - dt * 6.0).max(0.0);
             if rotate_axis.abs() > 0.05 {
                 self.pin_angle_deg = (self.pin_angle_deg + rotate_axis * 105.0 * dt).clamp(-90.0, 90.0);
-                self.status_hint = "Rotate pin [A/D], test lock [W/Space]".to_string();
+                self.status_hint = if is_zh {
+                    "调整发卡 [A/D/左摇杆]，测试锁芯 [A/R2/W/Space]".to_string()
+                } else {
+                    "Rotate pin [A/D], test lock [A/R2/W/Space]".to_string()
+                };
             }
         }
 
@@ -1164,6 +1439,19 @@ pub enum TerminalGuessOutcome {
     AlreadyUnlocked,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TerminalEntryMeta {
+    pub flags: u8,
+    pub item_id: Option<u32>,
+    pub sub_menu_id: Option<u32>,
+    pub result_script: Vec<u8>,
+}
+
+fn bytecode_contains_unlock(scda: &[u8]) -> bool {
+    const FN_UNLOCK_BYTES: [u8; 2] = crate::script::FN_UNLOCK.to_le_bytes();
+    scda.windows(2).any(|w| w == FN_UNLOCK_BYTES)
+}
+
 #[derive(Clone, Debug)]
 pub struct TerminalHackSession {
     pub terminal_ref_id: u32,
@@ -1185,8 +1473,10 @@ pub struct TerminalHackSession {
     pub locked_out: bool,
     pub header_desc: String,
     pub entries: Vec<(String, String)>,
+    pub entry_meta: Vec<TerminalEntryMeta>,
     pub selected_entry: usize,
     pub active_entry_body: Option<String>,
+    pub body_scroll: usize,
     pub safe_unlocked: bool,
     pub status_line: String,
 }
@@ -1242,33 +1532,37 @@ impl TerminalHackSession {
                 "ROBCO INDUSTRIES UNIFIED OPERATING SYSTEM\nCOPYRIGHT 2075-2077 ROBCO INDUSTRIES"
                     .to_string()
             });
-        let mut entries: Vec<(String, String)> = term_rec
-            .map(|r| {
-                r.items
-                    .iter()
-                    .filter(|it| !it.label.trim().is_empty())
-                    .map(|it| {
-                        let body = if !it.result_text.trim().is_empty() {
-                            it.result_text.trim().to_string()
-                        } else {
-                            "Command executed successfully.".to_string()
-                        };
-                        (it.label.trim().to_string(), body)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut entry_meta: Vec<TerminalEntryMeta> = Vec::new();
+        if let Some(r) = term_rec {
+            for it in r.items.iter().filter(|it| !it.label.trim().is_empty()) {
+                let body = if !it.result_text.trim().is_empty() {
+                    it.result_text.trim().to_string()
+                } else {
+                    "Command executed successfully.".to_string()
+                };
+                entries.push((it.label.trim().to_string(), body));
+                entry_meta.push(TerminalEntryMeta {
+                    flags: it.flags,
+                    item_id: it.item_id.or(it.note_id),
+                    sub_menu_id: it.sub_menu_id,
+                    result_script: it.result_script.clone(),
+                });
+            }
+        }
         if entries.is_empty() {
             if term_inst.linked_ref_id.is_some() {
                 entries.push((
                     "Disengage Safe Lock".to_string(),
                     "Clearance granted. Linked security safe unlocked!".to_string(),
                 ));
+                entry_meta.push(TerminalEntryMeta::default());
             }
             entries.push((
                 "System Status Log".to_string(),
-                "Goodsprings Schoolhouse Terminal — All subsystems nominal.".to_string(),
+                "Terminal subsystems nominal.".to_string(),
             ));
+            entry_meta.push(TerminalEntryMeta::default());
         }
 
         let safe_unlocked = term_inst
@@ -1302,8 +1596,10 @@ impl TerminalHackSession {
             locked_out: false,
             header_desc,
             entries,
+            entry_meta,
             selected_entry: 0,
             active_entry_body: None,
+            body_scroll: 0,
             safe_unlocked,
             status_line: if already_unlocked {
                 "ACCESS GRANTED — Select a terminal command.".to_string()
@@ -1398,26 +1694,58 @@ impl TerminalHackSession {
 
     /// Execute the selected menu entry once the terminal is unlocked (e.g. Disengage Safe Lock).
     pub fn activate_entry(&mut self, rpg: &mut RpgState) -> Option<String> {
+        self.activate_entry_localized(rpg, false)
+    }
+
+    pub fn activate_entry_localized(&mut self, rpg: &mut RpgState, is_zh: bool) -> Option<String> {
         if !self.unlocked || self.entries.is_empty() {
             return None;
         }
         let sel_idx = self.selected_entry.min(self.entries.len() - 1);
         let (label, body) = self.entries[sel_idx].clone();
         self.active_entry_body = Some(body.clone());
+        self.body_scroll = 0;
+
+        let meta = self.entry_meta.get(sel_idx);
+        let has_unlock_scda = meta
+            .map(|m| bytecode_contains_unlock(&m.result_script))
+            .unwrap_or(false);
+        if let Some(m) = meta {
+            if (m.flags & 0x01) != 0 {
+                if let Some(nid) = m.item_id {
+                    rpg.notes.insert(nid);
+                }
+            }
+        }
         let is_unlock_term_edid = crate::identity::contains_ascii_ci(&self.terminal_edid, "unlock")
             || crate::identity::contains_ascii_ci(&self.terminal_edid, "safe");
+        const ZH_UNLOCK_KEYWORDS: &[&str] = &[
+            "解锁", "打开", "开启", "保险箱", "解除", "门锁", "开锁", "释放",
+        ];
+        let has_zh_unlock = ZH_UNLOCK_KEYWORDS
+            .iter()
+            .any(|kw| label.contains(kw) || body.contains(kw));
         let is_unlock_text = crate::identity::contains_ascii_ci(&label, "unlock")
             || crate::identity::contains_ascii_ci(&label, "disengage")
             || crate::identity::contains_ascii_ci(&label, "safe")
-            || crate::identity::contains_ascii_ci(&body, "unlock");
+            || crate::identity::contains_ascii_ci(&body, "unlock")
+            || has_zh_unlock;
         if self.linked_ref_id.is_some()
-            && (is_unlock_term_edid || is_unlock_text || (self.entries.len() == 1 && sel_idx == 0))
+            && (has_unlock_scda
+                || is_unlock_term_edid
+                || is_unlock_text
+                || (self.entries.len() == 1 && sel_idx == 0))
         {
             if let Some(lid) = self.linked_ref_id {
                 rpg.unlocked_refs.insert(lid);
                 self.safe_unlocked = true;
-                self.status_line = "Linked Safe Unlocked!".to_string();
-                return Some("Linked Safe Unlocked!".to_string());
+                let msg = if is_zh {
+                    "关联保险箱已解锁！".to_string()
+                } else {
+                    "Linked Safe Unlocked!".to_string()
+                };
+                self.status_line = msg.clone();
+                return Some(msg);
             }
         }
         self.status_line = label;
@@ -1691,9 +2019,22 @@ impl CampfireCraftSession {
     }
 
     pub fn craft_selected(&mut self, esm: &EsmIndex, rpg: &mut RpgState) -> CraftOutcome {
+        self.craft_selected_localized(esm, rpg, false)
+    }
+
+    pub fn craft_selected_localized(
+        &mut self,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        is_zh: bool,
+    ) -> CraftOutcome {
         self.ensure_loaded(esm, rpg);
         if self.recipes.is_empty() {
-            let msg = "No recipes available".to_string();
+            let msg = if is_zh {
+                "暂无可用配方".to_string()
+            } else {
+                "No recipes available".to_string()
+            };
             self.status_line = msg.clone();
             return CraftOutcome::MissingIngredients(msg);
         }
@@ -1701,7 +2042,11 @@ impl CampfireCraftSession {
         if let Some((sk, req)) = recipe.required_skill() {
             let cur = rpg.skill(sk);
             if cur < req {
-                let msg = format!("Requires {} {} (current: {cur})", sk.name(), req);
+                let msg = if is_zh {
+                    format!("需要 {} {}（当前：{cur}）", sk.name_zh(), req)
+                } else {
+                    format!("Requires {} {} (current: {cur})", sk.name(), req)
+                };
                 self.status_line = msg;
                 return CraftOutcome::SurvivalTooLow {
                     required: req,
@@ -1713,7 +2058,11 @@ impl CampfireCraftSession {
             let have = rpg.item_count(ing.form_id);
             if have < ing.qty {
                 let ing_name = esm.item_display_name(ing.form_id);
-                let msg = format!("Need {}x {ing_name} (have {have})", ing.qty);
+                let msg = if is_zh {
+                    format!("需要 {}x {ing_name}（当前：{have}）", ing.qty)
+                } else {
+                    format!("Need {}x {ing_name} (have {have})", ing.qty)
+                };
                 self.status_line = msg.clone();
                 return CraftOutcome::MissingIngredients(msg);
             }
@@ -1725,9 +2074,9 @@ impl CampfireCraftSession {
         for &(out_id, qty) in &recipe.outputs {
             rpg.add_item(esm, out_id, qty);
         }
-        let crafted_name = recipe.display_name(esm, false);
+        let crafted_name = recipe.display_name(esm, is_zh);
         let was_crafted = rpg.campfire_crafted;
-        let toast = rpg.on_campfire_crafted(esm, &crafted_name);
+        let toast = rpg.on_campfire_crafted_localized(esm, &crafted_name, is_zh);
         self.status_line = toast.clone();
         CraftOutcome::Crafted {
             item_name: crafted_name,
@@ -2731,6 +3080,7 @@ mod tests {
                 label: "Disengage Lock".into(),
                 result_text: "Clearance granted, Unlocking...".into(),
                 note_id: None,
+                ..Default::default()
             }],
         };
 

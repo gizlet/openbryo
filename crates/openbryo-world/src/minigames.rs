@@ -17,6 +17,19 @@ use openbryo_formats::esm::{CcrdRecord, CsnoRecord, EsmIndex};
 
 use crate::rpg::RpgState;
 
+/// Localize fallback Caravan/Casino default labels when the ESM record/opponent has no localized name.
+pub fn localized_minigame_default(name: &str, is_zh: bool) -> String {
+    if !is_zh {
+        return name.to_string();
+    }
+    match name.trim() {
+        "Mojave Starter Deck" => "莫哈韦新手牌组".to_string(),
+        "Caravan Player" => "大篷车牌手".to_string(),
+        "Mojave Casino" => "莫哈韦赌场".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Compact deterministic 64-bit PRNG (SplitMix64, zero external dependencies).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitMix64 {
@@ -1832,13 +1845,13 @@ impl CasinoSession {
             if dt == 21 {
                 self.standing_mut(rpg).chips += stake;
                 self.status_en = "Push! Both have Blackjack.".into();
-                self.status_zh = "平局！双方皆为黑杰克。".into();
+                self.status_zh = "平局！双方皆为二十一点。".into();
                 self.last_delta = 0;
             } else {
                 let profit = ((stake as f32) * self.blackjack_payout).round() as u32;
                 self.standing_mut(rpg).chips += stake + profit;
                 self.status_en = format!("BLACKJACK! Won +{profit} chips!");
-                self.status_zh = format!("黑杰克！赢得 +{profit} 筹码！");
+                self.status_zh = format!("二十一点！赢得 +{profit} 筹码！");
                 self.record_net_delta(rpg, esm, i64::from(profit));
             }
         } else {

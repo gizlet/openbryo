@@ -213,12 +213,20 @@ impl UiLang {
             (Self::En, 3) => "Good Natured",
             (Self::En, 4) => "Heavy Handed",
             (Self::En, 5) => "Small Frame",
+            (Self::En, 6) => "Fast Shot",
+            (Self::En, 7) => "Built to Destroy",
+            (Self::En, 8) => "Kamikaze",
+            (Self::En, 9) => "Loose Cannon",
             (Self::Zh, 0) => "狂野废土",
-            (Self::Zh, 1) => "神枪手",
+            (Self::Zh, 1) => "严控扳机",
             (Self::Zh, 2) => "四眼",
-            (Self::Zh, 3) => "心灵手巧",
+            (Self::Zh, 3) => "天性善良",
             (Self::Zh, 4) => "重手",
-            (Self::Zh, 5) => "轻巧身手",
+            (Self::Zh, 5) => "娇小体型",
+            (Self::Zh, 6) => "快枪手",
+            (Self::Zh, 7) => "为毁而生",
+            (Self::Zh, 8) => "神风特攻",
+            (Self::Zh, 9) => "火药桶",
             _ => "?",
         }
     }
@@ -231,12 +239,20 @@ impl UiLang {
             (Self::En, 3) => "+5 Civic / -5 Combat",
             (Self::En, 4) => "+20% Melee/Expl / -20% Crit",
             (Self::En, 5) => "+1 AGI / -15 Carry Wt",
+            (Self::En, 6) => "+20% Fire Rate / -20% Acc",
+            (Self::En, 7) => "+3% Crit / +15% Wear",
+            (Self::En, 8) => "+10 Max AP / -2 DT",
+            (Self::En, 9) => "+30% Throw Spd / -25% Range",
             (Self::Zh, 0) => "解锁莫哈韦彩蛋与彩蛋台词",
-            (Self::Zh, 1) => "+20% 枪械命中 / -15% 射速",
+            (Self::Zh, 1) => "+20% 枪械命中 / -20% 射速",
             (Self::Zh, 2) => "穿戴护具 +1 感知 / 基础 -1 感知",
             (Self::Zh, 3) => "+5 辅助技能 / -5 战斗技能",
             (Self::Zh, 4) => "+20% 近战爆炸 / -20% 暴击加成",
             (Self::Zh, 5) => "+1 敏捷 / -15 最大负重",
+            (Self::Zh, 6) => "+20% 射速 / -20% 命中",
+            (Self::Zh, 7) => "+3% 暴击率 / +15% 损耗",
+            (Self::Zh, 8) => "+10 最大 AP / -2 护甲 (DT)",
+            (Self::Zh, 9) => "+30% 投掷速度 / -25% 射程",
             _ => "",
         }
     }
@@ -249,12 +265,20 @@ impl UiLang {
             (Self::En, 3) => "+5 to Speech, Medicine, Repair, Science & Barter; -5 to Guns, Explosives, Melee, Unarmed & Energy.",
             (Self::En, 4) => "+20% melee and explosive damage, but critical & headshot bonus multipliers are reduced by 20%.",
             (Self::En, 5) => "Nimble frame grants +1 Agility (+Max AP & Guns/Sneak), but reduces max carry weight by 15 lbs.",
+            (Self::En, 6) => "Firearms and energy weapons fire 20% faster, but are 20% less accurate.",
+            (Self::En, 7) => "All weapons gain +3% critical hit chance, but degrade 15% faster.",
+            (Self::En, 8) => "+10 Action Points in V.A.T.S., but your reckless nature lowers Damage Threshold (DT) by 2.",
+            (Self::En, 9) => "Thrown weapons are launched 30% faster, at the cost of 25% less range.",
             (Self::Zh, 0) => "解锁莫哈韦荒原的奇特彩蛋事件、隐藏提示与经典荒诞风味台词。",
-            (Self::Zh, 1) => "稳健控枪：V.A.T.S. 与枪械命中率 +20%，但枪械射速降低 15%。",
+            (Self::Zh, 1) => "稳健控枪：V.A.T.S. 与枪械命中率 +20%，但枪械射速降低 20%。",
             (Self::Zh, 2) => "佩戴眼镜或护甲时感知 +1，但未穿戴护具时基础感知 -1。",
             (Self::Zh, 3) => "口才/医疗/修理/科学/交易各 +5，但枪械/爆炸/近战/徒手/能量各 -5。",
             (Self::Zh, 4) => "近战与爆炸伤害 +20%，但暴击与爆头额外伤害倍率降低 20%。",
             (Self::Zh, 5) => "身手敏捷：敏捷 +1（提升最大 AP 与枪械/潜行），但最大负重上限 -15。",
+            (Self::Zh, 6) => "使用枪械与能量武器时射速提高 20%，但精准度降低 20%。",
+            (Self::Zh, 7) => "所有武器暴击率 +3%，但装备耐久损耗加快 15%。",
+            (Self::Zh, 8) => "最大行动点 (AP) +10，但鲁莽的风格使伤害阈值 (DT) -2。",
+            (Self::Zh, 9) => "投掷武器速度提高 30%，但投掷射程缩短 25%。",
             _ => "",
         }
     }
@@ -310,5 +334,18 @@ impl UiLang {
                 (315.0, "西北", false),
             ],
         }
+    }
+}
+
+/// Localized FNV lock difficulty label for `XLOC.level` (`0..=255`).
+pub fn lock_difficulty_label_localized(level: u8, lang: UiLang) -> &'static str {
+    match level {
+        0 => lang.pick("Unlocked", "已解锁"),
+        1..=25 => lang.pick("Very Easy", "非常简单"),
+        26..=50 => lang.pick("Easy", "简单"),
+        51..=75 => lang.pick("Average", "中等"),
+        76..=99 => lang.pick("Hard", "困难"),
+        100..=249 => lang.pick("Very Hard", "非常困难"),
+        _ => lang.pick("Requires Key", "需要钥匙"),
     }
 }

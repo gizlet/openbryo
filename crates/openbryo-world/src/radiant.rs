@@ -2193,7 +2193,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0050_0001],
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
 

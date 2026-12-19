@@ -1733,6 +1733,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 combat_style_id,
                 class_id,
                 starts_dead,
+                repair_skill: 0,
             },
         );
     }
@@ -2519,6 +2520,10 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 label: r.read_str()?,
                 result_text: r.read_str()?,
                 note_id: r.read_opt_u32()?,
+                flags: 0,
+                item_id: None,
+                sub_menu_id: None,
+                result_script: Vec::new(),
             });
         }
         terminals.insert(
@@ -4769,7 +4774,7 @@ mod tests {
                 packages: vec![0x0016_8fac],
                 script_id: Some(0x4001),
                 combat_style_id: Some(0x0000_003d),
-                class_id: None, starts_dead: false,
+                class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         let mut globals = HashMap::new();
@@ -4905,6 +4910,7 @@ mod tests {
                     label: "Disengage Lock".into(),
                     result_text: "Unlocking...".into(),
                     note_id: None,
+                    ..Default::default()
                 }],
             },
         )]))
@@ -5799,7 +5805,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         esm.creatures.insert(
