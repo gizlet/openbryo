@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -34,10 +35,11 @@ use crate::obstm::{
 };
 use crate::obtex::write_texture_pack;
 use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video};
-use crate::obvox::{make_voice_pack_key, write_lip_pack, write_voice_pack, VoiceFormat};
+use crate::obvox::{make_voice_pack_key, LipPackWriter, VoiceFormat, VoicePackWriter};
 use crate::optimize::{
     compute_rebatch_bucket, optimize_local_static_batch, optimize_scene, OptimizeConfig, RebatchKey,
 };
+use crate::runtime::write_actor_cell_index;
 use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
 
 pub const DEFAULT_PACK_CELLS: &[&str] = &[
@@ -769,6 +771,15 @@ pub struct PackConfig {
     pub bounds: Option<(i32, i32, i32, i32)>,
     /// Enumerate preset plan and print counts without writing packed output files.
     pub dry_run: bool,
+    /// Optional override for per-world LOD `level4` block tile cap (`--max-lod-blocks`).
+    pub max_lod_blocks: Option<usize>,
+    /// Continue packing remaining cells when an individual cell fails instead of aborting.
+    pub continue_on_cell_error: bool,
+    /// Optional standalone SFX archive mode: `Some(true)` writes `.openbryo/sfx.obvox`,
+    /// `Some(false)` extracts loose WAVs, `None` defaults to `true` for `mojave-all`/`all-worlds`.
+    pub pack_sfx: Option<bool>,
+    /// Optional max byte size (MiB) per `voices*.obvox` / `voices*.oblip` shard before rotating.
+    pub max_archive_mb: Option<u32>,
 }
 
 impl PackConfig {
@@ -800,6 +811,10 @@ impl PackConfig {
             populated_only: None,
             bounds: None,
             dry_run: false,
+            max_lod_blocks: None,
+            continue_on_cell_error: false,
+            pack_sfx: None,
+            max_archive_mb: None,
         }
     }
 }
@@ -813,6 +828,9 @@ pub struct PackReport {
     pub etc2_rgba8_count: usize,
     pub textures_missing: usize,
     pub sfx_extracted: usize,
+    pub sfx_packed: bool,
+    pub sfx_bytes: u64,
+    pub failed_cells: Vec<String>,
     pub elapsed_secs: f64,
     pub esm_index_secs: f64,
     pub cells_secs: f64,
@@ -1056,6 +1074,26 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 );
             }
         }
+        if cfg.all_worlds || cfg.preset == PackPreset::AllWorlds {
+            println!("  All ESM worldspaces ({}):", esm.worlds.len());
+            let mut all_w: Vec<_> = esm.worlds.iter().collect();
+            all_w.sort_by(|a, b| a.edid.cmp(&b.edid));
+            for w in all_w {
+                let pop = w
+                    .cells
+                    .iter()
+                    .filter(|c| c.grid.is_some() && c.is_populated_or_unknown())
+                    .count();
+                println!(
+                    "    {:<24} playable={:<5} cells={:>5} populated={:>4} parent={:?}",
+                    w.edid,
+                    w.is_playable_worldspace(),
+                    w.cells.len(),
+                    pop,
+                    w.parent_world_id.map(|id| format!("0x{id:08X}")),
+                );
+            }
+        }
         // Empirical Pack v17/v18 estimates calibrated on mojave-route (shared statics.obstm + ETC2).
         let cell_total = plan.interior_cells.len() + total_ext_tiles;
         let est_cells_mib = plan.interior_cells.len() as f64 * 0.50
@@ -1133,6 +1171,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             etc2_rgba8_count: 0,
             textures_missing: 0,
             sfx_extracted: 0,
+            sfx_packed: false,
+            sfx_bytes: 0,
+            failed_cells: Vec::new(),
             elapsed_secs: t_total.elapsed().as_secs_f64(),
             esm_index_secs: t_idx.elapsed().as_secs_f64(),
             cells_secs: 0.0,
@@ -1158,40 +1199,71 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut needed_weapon_ids: HashSet<u32> = HashSet::new();
     let mut needed_kf_paths: HashSet<String> = HashSet::new();
     let mut packed_speakers: HashSet<(u32, bool)> = HashSet::new();
+    let mut actor_cell_entries: Vec<(u32, u32, String)> = Vec::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
+    let mut failed_cells: Vec<String> = Vec::new();
     let mut static_registry = StaticMeshRegistry::create(pack_dir.join("statics.obstm"))?;
     let mut total_static_instances = 0usize;
+    let verbose_progress = total_planned >= 25;
+    let trim_nif_cache = |cache: &mut NifCache| {
+        if cache.approx_bytes() > 64 * 1024 * 1024 {
+            cache.enforce_byte_budget(32 * 1024 * 1024);
+        }
+    };
 
-    // 2a. Bake interior cells & legacy cell specs
-    for spec in plan
+    // 2a. Bake interior cells & legacy cell specs (reusing a bounded NifCache across cells)
+    let int_specs: Vec<&String> = plan
         .interior_cells
         .iter()
         .chain(plan.legacy_exterior_specs.iter())
-    {
+        .collect();
+    let int_total = int_specs.len();
+    let mut shared_nif_cache = NifCache::new();
+    for (int_idx, spec) in int_specs.into_iter().enumerate() {
         let target = CellTarget::parse(spec);
         let (cell_key, edid, is_interior, resolved_world, grid) =
-            resolve_cell_identity(&esm, &primary_world, &target)?;
+            match resolve_cell_identity(&esm, &primary_world, &target) {
+                Ok(v) => v,
+                Err(e) if cfg.continue_on_cell_error => {
+                    eprintln!("warning: skipping unresolved cell '{spec}': {e}");
+                    failed_cells.push(format!("{spec}: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
         if !seen_cell_keys.insert(cell_key.clone()) {
             continue;
         }
 
-        // Fresh NifCache per cell guarantees order-independent packing with zero mid-cell LRU eviction.
-        let mut nif_cache = NifCache::new();
-        let built = load_scene_for_packing(
+        trim_nif_cache(&mut shared_nif_cache);
+        let built = match load_scene_for_packing(
             &vfs,
             &esm,
             &resolved_world,
             &target,
             cfg.radius,
-            &mut nif_cache,
-        )?;
+            &mut shared_nif_cache,
+        ) {
+            Ok(b) => b,
+            Err(e) if cfg.continue_on_cell_error => {
+                eprintln!("warning: skipping failed cell '{cell_key}': {e}");
+                failed_cells.push(format!("{cell_key}: {e}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for a in &built.scene.actors {
+            if a.form_id != 0 || a.base_id != 0 {
+                actor_cell_entries.push((a.form_id, a.base_id, cell_key.clone()));
+            }
+        }
         let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
-        let baked = bake_and_write_instanced_cell(
+        let baked = match bake_and_write_instanced_cell(
             built,
             cfg.lod_ratio,
             &vfs,
             &esm,
-            &mut nif_cache,
+            &mut shared_nif_cache,
             &mut static_registry,
             &mut needed_textures,
             &mut needed_sfx,
@@ -1199,7 +1271,15 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             &mut needed_kf_paths,
             &mut packed_speakers,
             &cell_file,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(e) if cfg.continue_on_cell_error => {
+                eprintln!("warning: skipping failed bake '{cell_key}': {e}");
+                failed_cells.push(format!("{cell_key}: {e}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         total_static_instances += baked.instance_count;
 
         packed_cells.push(PackedCellEntry {
@@ -1220,18 +1300,36 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             triangles_after: baked.triangles_after,
             byte_len: baked.byte_len,
         });
+        let done = int_idx + 1;
+        if verbose_progress && (done % 25 == 0 || done == int_total) {
+            let elapsed = t_cells.elapsed().as_secs_f64();
+            let eta = if done > 0 {
+                elapsed * (int_total.saturating_sub(done) as f64) / (done as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "  [interiors {done}/{int_total}] elapsed={elapsed:.1}s eta={eta:.1}s statics={} tex={}",
+                static_registry.writer.len(),
+                needed_textures.len(),
+            );
+            let _ = std::io::stdout().flush();
+        }
     }
 
     // 2b. Bake individual 1×1 exterior streaming tiles (`tile_<world>_<gx>_<gy>.obcell`, radius=0)
     //     across ALL planned worldspaces, sharing one `static_registry` (`statics.obstm`), one
     //     texture/mesh/voice/lip set, and a bounded `NifCache` so shared NIFs parse & deduplicate once!
-    let mut shared_nif_cache = NifCache::new();
+    let ext_total = plan.total_exterior_tiles();
+    let mut ext_done = 0usize;
+    let t_ext = Instant::now();
     for wp in &plan.world_plans {
         if wp.exterior_tiles.is_empty() {
             continue;
         }
         let world_key = sanitize_key(&wp.world_edid);
         for &(gx, gy) in &wp.exterior_tiles {
+            ext_done += 1;
             let cell_key = format!("tile_{}_{}_{}", world_key, gx, gy);
             if !seen_cell_keys.insert(cell_key.clone()) {
                 continue;
@@ -1248,16 +1346,30 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 })
                 .unwrap_or_else(|| format!("{gx},{gy}"));
 
-            let built = load_scene_for_packing(
+            trim_nif_cache(&mut shared_nif_cache);
+            let built = match load_scene_for_packing(
                 &vfs,
                 &esm,
                 &wp.world_edid,
                 &target,
                 0,
                 &mut shared_nif_cache,
-            )?;
+            ) {
+                Ok(b) => b,
+                Err(e) if cfg.continue_on_cell_error => {
+                    eprintln!("warning: skipping failed tile '{cell_key}': {e}");
+                    failed_cells.push(format!("{cell_key}: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for a in &built.scene.actors {
+                if a.form_id != 0 || a.base_id != 0 {
+                    actor_cell_entries.push((a.form_id, a.base_id, cell_key.clone()));
+                }
+            }
             let cell_file = cells_dir.join(format!("{cell_key}.obcell"));
-            let baked = bake_and_write_instanced_cell(
+            let baked = match bake_and_write_instanced_cell(
                 built,
                 cfg.lod_ratio,
                 &vfs,
@@ -1270,7 +1382,15 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 &mut needed_kf_paths,
                 &mut packed_speakers,
                 &cell_file,
-            )?;
+            ) {
+                Ok(b) => b,
+                Err(e) if cfg.continue_on_cell_error => {
+                    eprintln!("warning: skipping failed tile bake '{cell_key}': {e}");
+                    failed_cells.push(format!("{cell_key}: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             total_static_instances += baked.instance_count;
 
             packed_cells.push(PackedCellEntry {
@@ -1287,8 +1407,26 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 triangles_after: baked.triangles_after,
                 byte_len: baked.byte_len,
             });
+            if verbose_progress && (ext_done % 200 == 0 || ext_done == ext_total) {
+                let elapsed = t_ext.elapsed().as_secs_f64();
+                let eta = if ext_done > 0 {
+                    elapsed * (ext_total.saturating_sub(ext_done) as f64) / (ext_done as f64)
+                } else {
+                    0.0
+                };
+                println!(
+                    "  [exteriors {ext_done}/{ext_total}] world={} elapsed={elapsed:.1}s eta={eta:.1}s statics={} tex={}",
+                    wp.world_edid,
+                    static_registry.writer.len(),
+                    needed_textures.len(),
+                );
+                let _ = std::io::stdout().flush();
+            }
         }
     }
+    drop(shared_nif_cache);
+    let _actor_idx_bytes =
+        write_actor_cell_index(pack_dir.join("actor_cells.bin"), &actor_cell_entries)?;
     let (static_mesh_count, statics_bytes) = static_registry.finish()?;
     let cells_secs = t_cells.elapsed().as_secs_f64();
 
@@ -1612,6 +1750,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
         }
     };
+    let max_archive_bytes = cfg
+        .max_archive_mb
+        .filter(|&mb| mb > 0)
+        .map(|mb| (mb as u64).saturating_mul(1024 * 1024));
     let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
         &vfs,
         &esm,
@@ -1619,6 +1761,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         &pack_dir.join("voices.obvox"),
         &pack_dir.join("voices.oblip"),
         voice_budget,
+        max_archive_bytes,
+        verbose_progress,
     )?;
 
     // 3c2. Optionally bake quantized multi-world exterior World LOD archive (`world_lod.oblod`).
@@ -1649,6 +1793,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             &packed_world_names,
             &anchors_by_world,
             cfg.include_lod,
+            cfg.max_lod_blocks,
             &pack_dir.join("world_lod.oblod"),
         )?
     } else {
@@ -1789,8 +1934,16 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let radio_count = copy_mojave_radio_tracks(&cfg.input, &cfg.output, cfg.radio_mode)?;
 
     let mut sfx_extracted = 0usize;
+    let mut sfx_packed = false;
+    let mut sfx_bytes = 0u64;
     match cfg.mode {
         PackMode::Standalone => {
+            // Copy Credits.txt (and CreditsWacky.txt when present) for Ending/Credits overlay parity.
+            for cred in ["Credits.txt", "CreditsWacky.txt"] {
+                if let Some(src) = find_case_insensitive_file(&cfg.input, cred) {
+                    hardlink_or_copy(&src, &cfg.output.join(cred))?;
+                }
+            }
             // Add standard UI/Pip-Boy/V.A.T.S./Level-Up/footstep/combat/weapon SFX used by openbryo-app.
             for sfx_spec in [
                 "sound\\fx\\drs\\drs_woodlight_01_open.wav",
@@ -1844,15 +1997,36 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
             let mut sfx_list: Vec<String> = needed_sfx.into_iter().collect();
             sfx_list.sort_unstable();
-            for rel in sfx_list {
-                if let Ok(bytes) = vfs.read(&rel) {
-                    let fs_rel = rel.replace('\\', "/");
-                    let dest = cfg.output.join(fs_rel);
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
+            let use_pack_sfx = cfg.pack_sfx.unwrap_or_else(|| {
+                cfg.all_worlds
+                    || matches!(cfg.preset, PackPreset::MojaveAll | PackPreset::AllWorlds)
+            });
+            if use_pack_sfx {
+                let sfx_path = pack_dir.join("sfx.obvox");
+                let mut sw = VoicePackWriter::create(&sfx_path)?;
+                for rel in sfx_list {
+                    if let Ok(bytes) = vfs.read(&rel) {
+                        let norm = normalize_vfs_path(&rel);
+                        let fmt = VoiceFormat::from_path(&norm);
+                        if sw.push(&norm, fmt, &bytes)? {
+                            sfx_extracted += 1;
+                        }
                     }
-                    fs::write(&dest, bytes)?;
-                    sfx_extracted += 1;
+                }
+                let (_, written) = sw.finish()?;
+                sfx_packed = true;
+                sfx_bytes = written;
+            } else {
+                for rel in sfx_list {
+                    if let Ok(bytes) = vfs.read(&rel) {
+                        let fs_rel = rel.replace('\\', "/");
+                        let dest = cfg.output.join(fs_rel);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&dest, bytes)?;
+                        sfx_extracted += 1;
+                    }
                 }
             }
         }
@@ -2044,6 +2218,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         etc2_rgba8_count,
         textures_missing,
         sfx_extracted,
+        sfx_packed,
+        sfx_bytes,
+        failed_cells,
         elapsed_secs: t_total.elapsed().as_secs_f64(),
         esm_index_secs,
         cells_secs,
@@ -2841,6 +3018,24 @@ fn find_case_insensitive_file(root: &Path, rel: &str) -> Option<PathBuf> {
 /// Selectively pack matched voice-acting clips for NPCs present in the packed cells into `voices.obvox`.
 /// Prioritizes Goodsprings/Chapter 1 quests & greetings first and caps total voice payload at 26 MiB
 /// so `--mode standalone` stays lean (`< 165 MiB`).
+fn shard_archive_path(base_path: &Path, shard_idx: usize) -> PathBuf {
+    if shard_idx == 0 {
+        return base_path.to_path_buf();
+    }
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("voices");
+    let ext = base_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("obvox");
+    // Use `voices.2.obvox` dot notation so `game-kit-pack`'s `.openbryo/voices.` prefix routes all
+    // shards into the `voices` .gzla bucket.
+    base_path.with_file_name(format!("{stem}.{}.{ext}", shard_idx + 1))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack_scene_voices(
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -2848,6 +3043,8 @@ fn pack_scene_voices(
     out_path: &Path,
     lip_out_path: &Path,
     voice_budget_bytes: usize,
+    max_archive_bytes: Option<u64>,
+    verbose_progress: bool,
 ) -> Result<(usize, u64, usize, u64)> {
     let dialogue = esm.dialogue();
 
@@ -2877,14 +3074,14 @@ fn pack_scene_voices(
         }
     }
     if vt_set.is_empty() {
-        let bytes = write_voice_pack(out_path, Vec::new())? as u64;
+        let (_, bytes) = VoicePackWriter::create(out_path)?.finish()?;
         return Ok((0, bytes, 0, 0));
     }
 
     // Build single-pass O(1) voice lookup map across Fallout - Voices*.bsa for active voice types.
     let voice_map = vfs.build_voice_lookup_map(&vt_set);
     if voice_map.is_empty() {
-        let bytes = write_voice_pack(out_path, Vec::new())? as u64;
+        let (_, bytes) = VoicePackWriter::create(out_path)?.finish()?;
         return Ok((0, bytes, 0, 0));
     }
 
@@ -3063,36 +3260,102 @@ fn pack_scene_voices(
         .collect();
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut entries: Vec<(String, VoiceFormat, Vec<u8>)> = Vec::new();
-    let mut lip_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut total_bytes = 0usize;
-    for (_prio, key, vfs_path) in candidates {
+    let total_candidates = candidates.len();
+    let t_vox = Instant::now();
+    if verbose_progress {
+        println!(
+            "  [voices] streaming up to {total_candidates} candidates (budget={:.1} MiB)...",
+            voice_budget_bytes as f64 / (1024.0 * 1024.0),
+        );
+        let _ = std::io::stdout().flush();
+    }
+
+    let mut vox_shard_idx = 0usize;
+    let mut vox_writer = VoicePackWriter::create(shard_archive_path(out_path, vox_shard_idx))?;
+    let mut vox_count = 0usize;
+    let mut vox_bytes_written = 0u64;
+    let mut total_payload_bytes = 0usize;
+
+    let mut lip_shard_idx = 0usize;
+    let mut lip_writer: Option<LipPackWriter> = None;
+    let mut lip_count = 0usize;
+    let mut lips_bytes_written = 0u64;
+
+    for (idx, (_prio, key, vfs_path)) in candidates.into_iter().enumerate() {
         if let Ok(raw) = vfs.read(&vfs_path) {
-            if total_bytes + raw.len() > voice_budget_bytes && !entries.is_empty() {
+            if total_payload_bytes + raw.len() > voice_budget_bytes && vox_count > 0 {
                 continue;
             }
-            total_bytes += raw.len();
-            if let Some(lip_path) = vfs.find_paired_lip(&vfs_path) {
-                if let Ok(lip_raw) = vfs.read(&lip_path) {
-                    if let Ok(track) = parse_fnv_lip(&lip_raw) {
-                        lip_entries.push((key.clone(), track.encode_compact()));
-                    }
+            if let Some(cap) = max_archive_bytes {
+                let est_table = (vox_writer.len() as u64 + 1) * 64 + 64 * 1024;
+                if !vox_writer.is_empty()
+                    && vox_writer.payload_bytes() + raw.len() as u64 + est_table > cap
+                {
+                    let (_, b) = vox_writer.finish()?;
+                    vox_bytes_written += b;
+                    vox_shard_idx += 1;
+                    vox_writer =
+                        VoicePackWriter::create(shard_archive_path(out_path, vox_shard_idx))?;
                 }
             }
             let fmt = VoiceFormat::from_path(&vfs_path);
-            entries.push((key, fmt, raw));
+            if vox_writer.push(&key, fmt, &raw)? {
+                total_payload_bytes += raw.len();
+                vox_count += 1;
+                if let Some(lip_path) = vfs.find_paired_lip(&vfs_path) {
+                    if let Ok(lip_raw) = vfs.read(&lip_path) {
+                        if let Ok(track) = parse_fnv_lip(&lip_raw) {
+                            let encoded = track.encode_compact();
+                            if let Some(cap) = max_archive_bytes {
+                                if let Some(ref lw) = lip_writer {
+                                    let est_table = (lw.len() as u64 + 1) * 56 + 64 * 1024;
+                                    if !lw.is_empty()
+                                        && lw.payload_bytes() + encoded.len() as u64 + est_table
+                                            > cap
+                                    {
+                                        let (_, lb) = lip_writer.take().unwrap().finish()?;
+                                        lips_bytes_written += lb;
+                                        lip_shard_idx += 1;
+                                    }
+                                }
+                            }
+                            let lw = match lip_writer.as_mut() {
+                                Some(w) => w,
+                                None => {
+                                    let w = LipPackWriter::create(shard_archive_path(
+                                        lip_out_path,
+                                        lip_shard_idx,
+                                    ))?;
+                                    lip_writer = Some(w);
+                                    lip_writer.as_mut().unwrap()
+                                }
+                            };
+                            if lw.push(&key, &encoded)? {
+                                lip_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if verbose_progress && ((idx + 1) % 5000 == 0 || idx + 1 == total_candidates) {
+            println!(
+                "  [voices {}/{total_candidates}] kept={vox_count} ({:.1} MiB) lips={lip_count} elapsed={:.1}s",
+                idx + 1,
+                total_payload_bytes as f64 / (1024.0 * 1024.0),
+                t_vox.elapsed().as_secs_f64(),
+            );
+            let _ = std::io::stdout().flush();
         }
     }
 
-    let count = entries.len();
-    let written = write_voice_pack(out_path, entries)? as u64;
-    let lip_count = lip_entries.len();
-    let lips_bytes = if lip_count > 0 {
-        write_lip_pack(lip_out_path, lip_entries)? as u64
-    } else {
-        0
-    };
-    Ok((count, written, lip_count, lips_bytes))
+    let (_, last_vb) = vox_writer.finish()?;
+    vox_bytes_written += last_vb;
+    if let Some(lw) = lip_writer {
+        let (_, last_lb) = lw.finish()?;
+        lips_bytes_written += last_lb;
+    }
+    Ok((vox_count, vox_bytes_written, lip_count, lips_bytes_written))
 }
 
 fn pack_multi_world_lod(
@@ -3101,6 +3364,7 @@ fn pack_multi_world_lod(
     world_edids: &[String],
     anchors_by_world: &HashMap<String, Vec<(i32, i32)>>,
     mode: LodPackMode,
+    max_lod_blocks_override: Option<usize>,
     out_path: &Path,
 ) -> Result<(usize, u64)> {
     if mode == LodPackMode::None || world_edids.is_empty() {
@@ -3201,13 +3465,15 @@ fn pack_multi_world_lod(
                 .unwrap_or(i32::MAX)
         };
 
-        let (l4_radius, block_radius, max_blocks, tex_dim_far, tex_dim_near) = match (mode, is_small) {
-            (LodPackMode::None, _) => continue,
-            (LodPackMode::Standard, false) => (20i32, 10i32, 16usize, 128u32, 64u32),
-            (LodPackMode::Standard, true) => (8i32, 6i32, 8usize, 64u32, 64u32),
-            (LodPackMode::High, false) => (i32::MAX, 32i32, 64usize, 128u32, 128u32),
-            (LodPackMode::High, true) => (i32::MAX, 16i32, 24usize, 128u32, 64u32),
-        };
+        let (l4_radius, block_radius, default_max_blocks, tex_dim_far, tex_dim_near) =
+            match (mode, is_small) {
+                (LodPackMode::None, _) => continue,
+                (LodPackMode::Standard, false) => (20i32, 10i32, 16usize, 128u32, 64u32),
+                (LodPackMode::Standard, true) => (8i32, 6i32, 8usize, 64u32, 64u32),
+                (LodPackMode::High, false) => (i32::MAX, 32i32, 64usize, 128u32, 128u32),
+                (LodPackMode::High, true) => (i32::MAX, 16i32, 24usize, 128u32, 64u32),
+            };
+        let max_blocks = max_lod_blocks_override.unwrap_or(default_max_blocks);
 
         let mut chosen_entries: Vec<&openbryo_formats::lod::LodTileEntry> = Vec::new();
         let mut block_candidates: Vec<(i32, &openbryo_formats::lod::LodTileEntry)> = Vec::new();

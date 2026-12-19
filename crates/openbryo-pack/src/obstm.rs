@@ -509,6 +509,14 @@ impl StaticMeshPack {
         }
     }
 
+    /// Current live bytes held in the decoded static-mesh LRU cache.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .map(|g| g.cached_bytes)
+            .unwrap_or_else(|e| e.into_inner().cached_bytes)
+    }
+
     /// Return current LRU cache statistics and peak memory usage.
     pub fn cache_stats(&self) -> StaticMeshCacheStats {
         let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());

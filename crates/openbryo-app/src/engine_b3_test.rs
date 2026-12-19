@@ -925,7 +925,15 @@ pub fn run_test_engine_b3(
         ));
         let out_dir = tmp_root.join("gzla");
         let app_root = tmp_root.join("app");
-        let budget_mb = 80u64;
+        let input_bytes = packed
+            .map(|d| d.manifest().packed_output_bytes)
+            .filter(|&b| b > 0)
+            .unwrap_or(0);
+        let budget_mb: u64 = if input_bytes <= 400 * 1024 * 1024 {
+            80
+        } else {
+            ((input_bytes / (1024 * 1024)).div_ceil(4)).clamp(256, 1400)
+        };
         let rep = split_packed_assets(&SplitAssetsConfig {
             input_dir: data_dir.to_path_buf(),
             output_dir: out_dir.clone(),
@@ -984,7 +992,9 @@ pub fn run_test_engine_b3(
             let _ = fs::remove_dir_all(&tmp_root);
             return Err("split-mount EsmIndex base_objects count mismatch".into());
         }
-        let split_vfs = Vfs::open(&split_data).map_err(|e| e.to_string())?;
+        let mut split_vfs = Vfs::open_with_extra_roots(&split_data, split_ds.extra_data_dirs())
+            .map_err(|e| e.to_string())?;
+        split_ds.attach_to_vfs(&mut split_vfs);
         let mut cache = NifCache::new();
         let doc_sc = load_scene_any(
             Some(&split_ds),

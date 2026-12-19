@@ -89,6 +89,8 @@ pub struct StreamingBudgetStats {
     pub nif_cache_bytes: usize,
     pub gpu_tex_bytes: usize,
     pub lod_bytes: usize,
+    pub statics_lru_bytes: usize,
+    pub index_bytes: usize,
     pub active_tiles: usize,
     pub cached_tiles: usize,
     pub evicted_tiles: usize,
@@ -102,6 +104,8 @@ impl StreamingBudgetStats {
         self.cpu_bytes
             .saturating_add(self.gpu_tex_bytes)
             .saturating_add(self.lod_bytes)
+            .saturating_add(self.statics_lru_bytes)
+            .saturating_add(self.index_bytes)
     }
 
     #[inline]
@@ -155,7 +159,9 @@ impl StreamingMemoryBudget {
             .saturating_add(nif_cache_bytes);
         let total = cpu_bytes
             .saturating_add(gpu_tex_bytes)
-            .saturating_add(self.stats.lod_bytes);
+            .saturating_add(self.stats.lod_bytes)
+            .saturating_add(self.stats.statics_lru_bytes)
+            .saturating_add(self.stats.index_bytes);
         self.stats.cpu_bytes = cpu_bytes;
         self.stats.cached_tiles_bytes = cached_tiles_bytes;
         self.stats.active_scene_bytes = active_scene_bytes;
@@ -171,6 +177,24 @@ impl StreamingMemoryBudget {
     /// Record live World LOD CPU+VRAM bytes and refresh `peak_total_bytes`.
     pub fn set_lod_bytes(&mut self, lod_bytes: usize) {
         self.stats.lod_bytes = lod_bytes;
+        let total = self.stats.total_bytes();
+        if total > self.stats.peak_total_bytes {
+            self.stats.peak_total_bytes = total;
+        }
+    }
+
+    /// Record live `StaticMeshPack` decoded LRU cache bytes and refresh `peak_total_bytes`.
+    pub fn set_statics_lru_bytes(&mut self, statics_lru_bytes: usize) {
+        self.stats.statics_lru_bytes = statics_lru_bytes;
+        let total = self.stats.total_bytes();
+        if total > self.stats.peak_total_bytes {
+            self.stats.peak_total_bytes = total;
+        }
+    }
+
+    /// Record resident `index.obidx` / ESM index size (bytes) and refresh `peak_total_bytes`.
+    pub fn set_index_bytes(&mut self, index_bytes: usize) {
+        self.stats.index_bytes = index_bytes;
         let total = self.stats.total_bytes();
         if total > self.stats.peak_total_bytes {
             self.stats.peak_total_bytes = total;
@@ -614,6 +638,16 @@ impl WorldStreamer {
         self.budget.set_lod_bytes(lod_bytes);
     }
 
+    /// Update tracked `StaticMeshPack` LRU cache bytes in the `< 256 MiB` total streaming budget.
+    pub fn record_statics_lru_bytes(&mut self, statics_lru_bytes: usize) {
+        self.budget.set_statics_lru_bytes(statics_lru_bytes);
+    }
+
+    /// Update tracked resident index size (bytes) in the `< 256 MiB` total streaming budget.
+    pub fn record_index_bytes(&mut self, index_bytes: usize) {
+        self.budget.set_index_bytes(index_bytes);
+    }
+
     /// Check the player's current world XY position (Raw ESM/BSA mode); if they stepped into a new
     /// exterior cell, load ONLY newly entered edge chunks, evict stale LRU tiles to honor `< 256 MiB`,
     /// and rebuild `Scene`.
@@ -805,12 +839,19 @@ impl WorldStreamer {
 
         let mut cached_tiles_bytes: usize = self.chunks.values().map(|c| c.approx_bytes()).sum();
         let mut nif_bytes = nif_cache.approx_bytes();
+        let fixed_overhead_bytes = self
+            .budget
+            .stats
+            .lod_bytes
+            .saturating_add(self.budget.stats.statics_lru_bytes)
+            .saturating_add(self.budget.stats.index_bytes);
 
         for (_, key, sz) in inactive {
             let total = cached_tiles_bytes
                 .saturating_add(active_scene_bytes)
                 .saturating_add(nif_bytes)
-                .saturating_add(gpu_tex_bytes);
+                .saturating_add(gpu_tex_bytes)
+                .saturating_add(fixed_overhead_bytes);
             if self.chunks.len() <= self.budget.max_cached_tiles
                 && total <= self.budget.max_total_bytes
             {
@@ -827,7 +868,8 @@ impl WorldStreamer {
         let total = cached_tiles_bytes
             .saturating_add(active_scene_bytes)
             .saturating_add(nif_bytes)
-            .saturating_add(gpu_tex_bytes);
+            .saturating_add(gpu_tex_bytes)
+            .saturating_add(fixed_overhead_bytes);
         if total > self.budget.max_total_bytes {
             let extra = nif_cache.enforce_byte_budget(8 * 1024 * 1024);
             self.budget.stats.evicted_nifs += extra;

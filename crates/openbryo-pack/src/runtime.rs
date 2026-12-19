@@ -1,14 +1,17 @@
 //! Runtime auto-detection and zero-overhead loader for packed `.openbryo/` datasets.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
-use openbryo_formats::Result;
+use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::AnimLibrary;
 use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
 
+use crate::binio::{BinReader, BinWriter};
 use crate::manifest::{PackManifest, PackedCellEntry};
 use crate::obanim::AnimPack;
 use crate::obcell::{
@@ -87,6 +90,231 @@ pub fn normalize_video_stem(filename: &str) -> String {
         .to_string()
 }
 
+const ACTOR_CELLS_MAGIC: &[u8; 8] = b"OBACM01\0";
+const ACTOR_CELLS_VERSION: u32 = 1;
+const LEGACY_ACTOR_SCAN_LIMIT: usize = 16;
+
+/// Write `.openbryo/actor_cells.bin` mapping `(ref_id, base_id) -> cell_key` for O(1) standalone
+/// cross-cell actor spawning without scanning thousands of `.obcell` files.
+pub fn write_actor_cell_index<P: AsRef<Path>>(
+    path: P,
+    entries: &[(u32, u32, String)],
+) -> Result<usize> {
+    let mut key_to_idx: HashMap<&str, u32> = HashMap::new();
+    let mut cell_keys: Vec<&str> = Vec::new();
+    let mut rows: Vec<(u32, u32, u32)> = Vec::with_capacity(entries.len());
+    for (ref_id, base_id, cell_key) in entries {
+        let idx = if let Some(&i) = key_to_idx.get(cell_key.as_str()) {
+            i
+        } else {
+            let i = cell_keys.len() as u32;
+            key_to_idx.insert(cell_key.as_str(), i);
+            cell_keys.push(cell_key.as_str());
+            i
+        };
+        rows.push((*ref_id, *base_id, idx));
+    }
+    rows.sort_unstable();
+    rows.dedup();
+
+    let mut w = BinWriter::with_capacity(16 + cell_keys.len() * 32 + rows.len() * 12);
+    w.write_bytes(ACTOR_CELLS_MAGIC);
+    w.write_u32(ACTOR_CELLS_VERSION);
+    w.write_u32(cell_keys.len() as u32);
+    for k in &cell_keys {
+        let b = k.as_bytes();
+        let len = b.len().min(u16::MAX as usize);
+        w.write_u16(len as u16);
+        w.write_bytes(&b[..len]);
+    }
+    w.write_u32(rows.len() as u32);
+    for (ref_id, base_id, cell_idx) in &rows {
+        w.write_u32(*ref_id);
+        w.write_u32(*base_id);
+        w.write_u32(*cell_idx);
+    }
+    let bytes = w.into_bytes();
+    if let Some(parent) = path.as_ref().parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path.as_ref(), &bytes)?;
+    Ok(bytes.len())
+}
+
+fn read_actor_cell_index(
+    path: &Path,
+    cell_by_key_lower: &HashMap<String, usize>,
+) -> Result<(HashMap<u32, usize>, HashMap<u32, Vec<usize>>)> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < 16 {
+        return Err(FormatError::InvalidData("truncated actor_cells.bin".into()));
+    }
+    let mut r = BinReader::new(&bytes);
+    let magic = r.read_array::<8>()?;
+    if &magic != ACTOR_CELLS_MAGIC {
+        return Err(FormatError::InvalidData("bad actor_cells.bin magic".into()));
+    }
+    let version = r.read_u32()?;
+    if version != ACTOR_CELLS_VERSION {
+        return Err(FormatError::Unsupported(format!(
+            "unsupported actor_cells.bin version {version}"
+        )));
+    }
+    let key_count = r.read_u32()? as usize;
+    let mut resolved_keys: Vec<Option<usize>> = Vec::with_capacity(key_count.min(65_536));
+    for _ in 0..key_count {
+        let klen = r.read_u16()? as usize;
+        let kb = r.read_slice(klen)?;
+        let ks = std::str::from_utf8(kb)
+            .map_err(|_| FormatError::InvalidData("non-utf8 key in actor_cells.bin".into()))?;
+        resolved_keys.push(cell_by_key_lower.get(&ks.to_ascii_lowercase()).copied());
+    }
+    let row_count = r.read_u32()? as usize;
+    let mut ref_to_cell: HashMap<u32, usize> = HashMap::with_capacity(row_count.min(65_536));
+    let mut base_to_cells: HashMap<u32, Vec<usize>> = HashMap::new();
+    for _ in 0..row_count {
+        let ref_id = r.read_u32()?;
+        let base_id = r.read_u32()?;
+        let kidx = r.read_u32()? as usize;
+        let Some(Some(manifest_idx)) = resolved_keys.get(kidx).copied() else {
+            continue;
+        };
+        if ref_id != 0 {
+            ref_to_cell.entry(ref_id).or_insert(manifest_idx);
+        }
+        if base_id != 0 {
+            let list = base_to_cells.entry(base_id).or_default();
+            if !list.contains(&manifest_idx) {
+                list.push(manifest_idx);
+            }
+        }
+    }
+    Ok((ref_to_cell, base_to_cells))
+}
+
+fn has_child_entry_ci(dir: &Path, names: &[&str], want_dir: bool) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if (want_dir && !p.is_dir()) || (!want_dir && !p.is_file()) {
+            continue;
+        }
+        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+            if names.iter().any(|cand| n.eq_ignore_ascii_case(cand)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect 1-level split-mount `.gzla` shard directories beneath `data_dir`.
+/// Returns `(extra_pack_dirs, extra_data_dirs)` in deterministic sorted order.
+pub fn discover_split_dirs(data_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let primary_pack_dir = data_dir.join(PACK_DIR_NAME);
+    let mut extra_pack_dirs = Vec::new();
+    let mut extra_data_dirs = Vec::new();
+    let Ok(rd) = fs::read_dir(data_dir) else {
+        return (extra_pack_dirs, extra_data_dirs);
+    };
+    let mut subdirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        let Some(name) = sub.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let candidate_pack = sub.join(PACK_DIR_NAME);
+        if candidate_pack.is_dir() && candidate_pack != primary_pack_dir {
+            extra_pack_dirs.push(candidate_pack);
+            extra_data_dirs.push(sub);
+        } else if sub.join("asset.json").is_file()
+            || has_child_entry_ci(
+                &sub,
+                &["Music", "Sound", "Video", "Textures", "Meshes"],
+                true,
+            )
+            || has_child_entry_ci(&sub, &["Credits.txt", "CreditsWacky.txt"], false)
+        {
+            extra_data_dirs.push(sub);
+        }
+    }
+    (extra_pack_dirs, extra_data_dirs)
+}
+
+fn scan_pack_dir_into(root: &Path, map: &mut HashMap<String, PathBuf>) {
+    for sub in ["", "cells", "videos"] {
+        let dir = if sub.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(sub)
+        };
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel = if sub.is_empty() {
+                fname.to_ascii_lowercase()
+            } else {
+                format!("{sub}/{}", fname.to_ascii_lowercase())
+            };
+            map.entry(rel).or_insert(p);
+        }
+    }
+}
+
+fn collect_sharded_archives(
+    pack_file_map: &HashMap<String, PathBuf>,
+    stem: &str,
+    ext: &str,
+) -> Vec<PathBuf> {
+    let exact = format!("{stem}.{ext}");
+    let mut numbered: Vec<(u32, String, PathBuf)> = Vec::new();
+    let mut primary: Option<PathBuf> = None;
+    for (rel, path) in pack_file_map {
+        if rel.contains('/') {
+            continue;
+        }
+        if rel == &exact {
+            primary = Some(path.clone());
+            continue;
+        }
+        let Some(without_ext) = rel.strip_suffix(&format!(".{ext}")) else {
+            continue;
+        };
+        let suffix = without_ext
+            .strip_prefix(&format!("{stem}-"))
+            .or_else(|| without_ext.strip_prefix(&format!("{stem}.")));
+        if let Some(suf) = suffix {
+            if let Ok(num) = suf.parse::<u32>() {
+                numbered.push((num, rel.clone(), path.clone()));
+            }
+        }
+    }
+    numbered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(usize::from(primary.is_some()) + numbered.len());
+    if let Some(p) = primary {
+        out.push(p);
+    }
+    out.extend(numbered.into_iter().map(|(_, _, p)| p));
+    out
+}
+
 /// Handle to an opened `<data_dir>/.openbryo/` packed dataset (including Gizlet Schema 4
 /// split-mount layouts where parts live under `<data_dir>/<part>/.openbryo/`).
 pub struct PackedDataset {
@@ -95,6 +323,19 @@ pub struct PackedDataset {
     extra_pack_dirs: Vec<PathBuf>,
     extra_data_dirs: Vec<PathBuf>,
     manifest: PackManifest,
+    pack_file_map: HashMap<String, PathBuf>,
+    interior_by_edid_lower: HashMap<String, usize>,
+    interior_by_name_lower: HashMap<String, usize>,
+    cell_by_key_lower: HashMap<String, usize>,
+    exterior_by_world_name_lower: HashMap<(String, String), usize>,
+    any_by_name_lower: HashMap<String, usize>,
+    exterior_by_coord: HashMap<(String, i32, i32), usize>,
+    exterior_tile_by_coord: HashMap<(String, i32, i32), usize>,
+    legacy_exterior_indices: Vec<usize>,
+    has_tiles_worlds: HashSet<String>,
+    has_actor_cell_index: bool,
+    actor_ref_to_cell: HashMap<u32, usize>,
+    actor_base_to_cells: HashMap<u32, Vec<usize>>,
     textures: Option<TexturePack>,
     meshes_path: Option<PathBuf>,
     meshes: OnceLock<Option<MeshPack>>,
@@ -103,35 +344,29 @@ pub struct PackedDataset {
     anims: OnceLock<Option<AnimPack>>,
     voices: Option<VoicePack>,
     lips: Option<LipPack>,
+    sfx: Option<Arc<VoicePack>>,
     world_lod: Option<LodPack>,
 }
 
 impl PackedDataset {
+    /// Lightweight 1-level scan returning `[data_dir, ...split_mount_shard_dirs]` without opening
+    /// any archives (useful during pre-boot splash music discovery or test harnesses).
+    pub fn discover_data_roots<P: AsRef<Path>>(data_dir: P) -> Vec<PathBuf> {
+        let root = data_dir.as_ref().to_path_buf();
+        let (_, extras) = discover_split_dirs(&root);
+        let mut out = Vec::with_capacity(1 + extras.len());
+        out.push(root);
+        out.extend(extras);
+        out
+    }
+
     /// Automatically detect and open `<data_dir>/.openbryo/pack.json` (or a split-mount
     /// `<data_dir>/<part>/.openbryo/pack.json` produced by `openbryo split-assets`).
     /// Returns `Ok(None)` when `<data_dir>` is a standard raw Bethesda `Data/` directory.
     pub fn try_open<P: AsRef<Path>>(data_dir: P) -> Result<Option<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let primary_pack_dir = data_dir.join(PACK_DIR_NAME);
-        let mut extra_pack_dirs: Vec<PathBuf> = Vec::new();
-        let mut extra_data_dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&data_dir) {
-            let mut subdirs: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for sub in subdirs {
-                let candidate_pack = sub.join(PACK_DIR_NAME);
-                if candidate_pack.is_dir() && candidate_pack != primary_pack_dir {
-                    extra_pack_dirs.push(candidate_pack);
-                    extra_data_dirs.push(sub);
-                } else if sub.join("Music").is_dir() || sub.join("Sound").is_dir() {
-                    extra_data_dirs.push(sub);
-                }
-            }
-        }
+        let (mut extra_pack_dirs, extra_data_dirs) = discover_split_dirs(&data_dir);
 
         let pack_dir = if primary_pack_dir.join("pack.json").is_file() {
             primary_pack_dir
@@ -145,15 +380,118 @@ impl PackedDataset {
         };
         let manifest = PackManifest::read_from_file(pack_dir.join("pack.json"))?;
 
-        let locate = |rel: &str| -> Option<PathBuf> {
-            let p = pack_dir.join(rel);
-            if p.is_file() {
-                return Some(p);
+        // Pre-scan `.openbryo/`, `.openbryo/cells/`, `.openbryo/videos/` across all pack dirs once.
+        let mut pack_file_map: HashMap<String, PathBuf> = HashMap::new();
+        scan_pack_dir_into(&pack_dir, &mut pack_file_map);
+        for d in &extra_pack_dirs {
+            scan_pack_dir_into(d, &mut pack_file_map);
+        }
+
+        // Build O(1) cell lookup indices from manifest.
+        let cell_n = manifest.cells.len();
+        let mut interior_by_edid_lower = HashMap::with_capacity(cell_n / 8 + 16);
+        let mut interior_by_name_lower = HashMap::with_capacity(cell_n / 4 + 32);
+        let mut cell_by_key_lower = HashMap::with_capacity(cell_n);
+        let mut exterior_by_world_name_lower = HashMap::with_capacity(cell_n / 4 + 32);
+        let mut any_by_name_lower = HashMap::with_capacity(cell_n * 2);
+        let mut exterior_by_coord: HashMap<(String, i32, i32), usize> =
+            HashMap::with_capacity(cell_n);
+        let mut exterior_tile_by_coord: HashMap<(String, i32, i32), usize> =
+            HashMap::with_capacity(cell_n);
+        let mut legacy_exterior_indices = Vec::new();
+        let mut has_tiles_worlds = HashSet::new();
+
+        for (idx, c) in manifest.cells.iter().enumerate() {
+            let key_low = c.key.to_ascii_lowercase();
+            let edid_low = c.edid.to_ascii_lowercase();
+            let disp_low = c.display_name.to_ascii_lowercase();
+            cell_by_key_lower.entry(key_low.clone()).or_insert(idx);
+            if !edid_low.is_empty() {
+                any_by_name_lower.entry(edid_low.clone()).or_insert(idx);
             }
-            extra_pack_dirs
-                .iter()
-                .map(|d| d.join(rel))
-                .find(|c| c.is_file())
+            if !key_low.is_empty() {
+                any_by_name_lower.entry(key_low.clone()).or_insert(idx);
+            }
+            if !disp_low.is_empty() {
+                any_by_name_lower.entry(disp_low.clone()).or_insert(idx);
+            }
+            if c.is_interior {
+                if !edid_low.is_empty() {
+                    interior_by_edid_lower.entry(edid_low.clone()).or_insert(idx);
+                    interior_by_name_lower.entry(edid_low).or_insert(idx);
+                }
+                if !key_low.is_empty() {
+                    interior_by_name_lower.entry(key_low).or_insert(idx);
+                }
+                if !disp_low.is_empty() {
+                    interior_by_name_lower.entry(disp_low).or_insert(idx);
+                }
+            } else {
+                let w_low = c.world_edid.to_ascii_lowercase();
+                if !w_low.is_empty() {
+                    if !edid_low.is_empty() {
+                        exterior_by_world_name_lower
+                            .entry((w_low.clone(), edid_low))
+                            .or_insert(idx);
+                    }
+                    if !key_low.is_empty() {
+                        exterior_by_world_name_lower
+                            .entry((w_low.clone(), key_low))
+                            .or_insert(idx);
+                    }
+                    if !disp_low.is_empty() {
+                        exterior_by_world_name_lower
+                            .entry((w_low.clone(), disp_low))
+                            .or_insert(idx);
+                    }
+                }
+                if let Some((gx, gy)) = c.grid {
+                    let coord_key = (w_low.clone(), gx, gy);
+                    if c.radius == 0 {
+                        exterior_tile_by_coord.entry(coord_key.clone()).or_insert(idx);
+                        // Prefer 1×1 tile over legacy radius>0 entry on exact coordinate match.
+                        exterior_by_coord
+                            .entry(coord_key)
+                            .and_modify(|existing| {
+                                if manifest.cells[*existing].radius != 0 {
+                                    *existing = idx;
+                                }
+                            })
+                            .or_insert(idx);
+                        if !w_low.is_empty() {
+                            has_tiles_worlds.insert(w_low);
+                        }
+                    } else {
+                        exterior_by_coord.entry(coord_key).or_insert(idx);
+                        legacy_exterior_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        let (has_actor_cell_index, actor_ref_to_cell, actor_base_to_cells) =
+            if let Some(p) = pack_file_map.get("actor_cells.bin") {
+                match read_actor_cell_index(p, &cell_by_key_lower) {
+                    Ok((rm, bm)) => (true, rm, bm),
+                    Err(e) => {
+                        eprintln!("warning: ignoring invalid {}: {e}", p.display());
+                        (false, HashMap::new(), HashMap::new())
+                    }
+                }
+            } else {
+                (false, HashMap::new(), HashMap::new())
+            };
+
+        let locate = |rel: &str| -> Option<PathBuf> {
+            let norm = rel.replace('\\', "/").to_ascii_lowercase();
+            pack_file_map.get(&norm).cloned().or_else(|| {
+                let p = pack_dir.join(rel);
+                if p.is_file() {
+                    Some(p)
+                } else {
+                    extra_pack_dirs.iter().map(|d| d.join(rel)).find(|c| c.is_file())
+                }
+            })
         };
 
         let textures = match locate("textures.obtex") {
@@ -166,12 +504,20 @@ impl PackedDataset {
             None => None,
         };
         let anims_path = locate("anims.obanim");
-        let voices = match locate("voices.obvox") {
-            Some(p) => Some(VoicePack::open(&p)?),
-            None => None,
+        let voice_paths = collect_sharded_archives(&pack_file_map, "voices", "obvox");
+        let voices = if voice_paths.is_empty() {
+            None
+        } else {
+            Some(VoicePack::open_many(&voice_paths)?)
         };
-        let lips = match locate("voices.oblip") {
-            Some(p) => Some(LipPack::open(&p)?),
+        let lip_paths = collect_sharded_archives(&pack_file_map, "voices", "oblip");
+        let lips = if lip_paths.is_empty() {
+            None
+        } else {
+            Some(LipPack::open_many(&lip_paths)?)
+        };
+        let sfx = match locate("sfx.obvox").or_else(|| locate("voices.sfx.obvox")) {
+            Some(p) => Some(Arc::new(VoicePack::open(&p)?)),
             None => None,
         };
         let world_lod = match locate("world_lod.oblod") {
@@ -185,6 +531,19 @@ impl PackedDataset {
             extra_pack_dirs,
             extra_data_dirs,
             manifest,
+            pack_file_map,
+            interior_by_edid_lower,
+            interior_by_name_lower,
+            cell_by_key_lower,
+            exterior_by_world_name_lower,
+            any_by_name_lower,
+            exterior_by_coord,
+            exterior_tile_by_coord,
+            legacy_exterior_indices,
+            has_tiles_worlds,
+            has_actor_cell_index,
+            actor_ref_to_cell,
+            actor_base_to_cells,
             textures,
             meshes_path,
             meshes: OnceLock::new(),
@@ -193,6 +552,7 @@ impl PackedDataset {
             anims: OnceLock::new(),
             voices,
             lips,
+            sfx,
             world_lod,
         }))
     }
@@ -225,20 +585,14 @@ impl PackedDataset {
         None
     }
 
-    /// Resolve a relative file path inside `.openbryo/` across the primary pack dir and any
-    /// mounted split-asset companion directories.
+    /// Resolve a relative file path inside `.openbryo/` in O(1) across the primary pack dir and any
+    /// mounted split-asset companion directories using the pre-scanned `pack_file_map`.
     pub fn resolve_pack_file(&self, rel: &str) -> PathBuf {
-        let primary = self.pack_dir.join(rel);
-        if primary.is_file() {
-            return primary;
+        let norm = rel.replace('\\', "/").to_ascii_lowercase();
+        if let Some(found) = self.pack_file_map.get(&norm) {
+            return found.clone();
         }
-        for d in &self.extra_pack_dirs {
-            let cand = d.join(rel);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-        primary
+        self.pack_dir.join(rel)
     }
 
     /// Resolve a data-root relative file/directory (e.g. `Music`, `Sound`) across `data_dir`
@@ -252,6 +606,11 @@ impl PackedDataset {
             .iter()
             .map(|d| d.join(rel))
             .find(|c| c.exists())
+    }
+
+    /// Extra 1-level split-mount companion data directories discovered beneath `data_dir`.
+    pub fn extra_data_dirs(&self) -> &[PathBuf] {
+        &self.extra_data_dirs
     }
 
     pub fn manifest(&self) -> &PackManifest {
@@ -323,6 +682,23 @@ impl PackedDataset {
         self.lips.as_ref()
     }
 
+    pub fn sfx(&self) -> Option<&VoicePack> {
+        self.sfx.as_deref()
+    }
+
+    /// Attach optional packed SFX archive (`.openbryo/sfx.obvox`) into a `Vfs` instance so all
+    /// standard `vfs.exists` / `vfs.read` / `vfs.list_with_prefix` calls resolve packed SFX.
+    pub fn attach_to_vfs(&self, vfs: &mut Vfs) {
+        if let Some(sfx) = &self.sfx {
+            let cloned: Arc<VoicePack> = Arc::clone(sfx);
+            vfs.push_extra_archive(cloned);
+        }
+    }
+
+    pub fn has_actor_cell_index(&self) -> bool {
+        self.has_actor_cell_index
+    }
+
     pub fn world_lod(&self) -> Option<&LodPack> {
         self.world_lod.as_ref()
     }
@@ -381,7 +757,7 @@ impl PackedDataset {
         read_esm_index_file(&idx_path, fallback_esm)
     }
 
-    /// Look up a pre-baked cell entry matching `target` in `world_edid`.
+    /// Look up a pre-baked cell entry matching `target` in `world_edid` in O(1).
     pub fn find_cell_for_target(
         &self,
         world_edid: &str,
@@ -389,47 +765,51 @@ impl PackedDataset {
     ) -> Option<&PackedCellEntry> {
         match target {
             CellTarget::Name(name) => {
-                let alias = if name.eq_ignore_ascii_case("GSVictorsShack") {
-                    "GSShackVictorInt"
+                let name_low = name.to_ascii_lowercase();
+                let alias_low = if name_low == "gsvictorsshack" {
+                    Some("gsshackvictorint")
                 } else {
-                    name.as_str()
+                    None
                 };
-                let matches_name = |c: &&PackedCellEntry| {
-                    c.edid.eq_ignore_ascii_case(name)
-                        || c.edid.eq_ignore_ascii_case(alias)
-                        || c.key.eq_ignore_ascii_case(name)
-                        || c.key.eq_ignore_ascii_case(alias)
-                        || c.display_name.eq_ignore_ascii_case(name)
-                };
-                self.manifest
-                    .cells
-                    .iter()
-                    .find(|c| c.is_interior && matches_name(c))
-                    .or_else(|| {
-                        if !world_edid.is_empty() {
-                            self.manifest.cells.iter().find(|c| {
-                                !c.is_interior
-                                    && c.world_edid.eq_ignore_ascii_case(world_edid)
-                                    && matches_name(c)
+                if let Some(&idx) = self
+                    .interior_by_name_lower
+                    .get(&name_low)
+                    .or_else(|| alias_low.and_then(|a| self.interior_by_name_lower.get(a)))
+                {
+                    return Some(&self.manifest.cells[idx]);
+                }
+                if !world_edid.is_empty() {
+                    let w_low = world_edid.to_ascii_lowercase();
+                    if let Some(&idx) = self
+                        .exterior_by_world_name_lower
+                        .get(&(w_low.clone(), name_low.clone()))
+                        .or_else(|| {
+                            alias_low.and_then(|a| {
+                                self.exterior_by_world_name_lower
+                                    .get(&(w_low, a.to_string()))
                             })
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| self.manifest.cells.iter().find(matches_name))
+                        })
+                    {
+                        return Some(&self.manifest.cells[idx]);
+                    }
+                }
+                self.any_by_name_lower
+                    .get(&name_low)
+                    .or_else(|| alias_low.and_then(|a| self.any_by_name_lower.get(a)))
+                    .or_else(|| self.cell_by_key_lower.get(&name_low))
+                    .map(|&idx| &self.manifest.cells[idx])
             }
             CellTarget::Grid(gx, gy) => self.find_exterior_cell(world_edid, *gx, *gy),
         }
     }
 
-    /// Look up a pre-baked cell entry matching a `DoorCellTarget`.
+    /// Look up a pre-baked cell entry matching a `DoorCellTarget` in O(1).
     pub fn find_cell_for_door(&self, target: &DoorCellTarget) -> Option<&PackedCellEntry> {
         match target {
             DoorCellTarget::Interior { edid } => self
-                .manifest
-                .cells
-                .iter()
-                .find(|c| c.is_interior && c.edid.eq_ignore_ascii_case(edid)),
+                .interior_by_edid_lower
+                .get(&edid.to_ascii_lowercase())
+                .map(|&idx| &self.manifest.cells[idx]),
             DoorCellTarget::Exterior { world_edid, gx, gy } => {
                 self.find_exterior_cell(world_edid, *gx, *gy)
             }
@@ -439,12 +819,8 @@ impl PackedDataset {
     /// Returns `true` when this packed dataset contains individual 1×1 exterior tiles
     /// (`tile_<world>_<gx>_<gy>.obcell`, `radius == 0`) suitable for dynamic `WorldStreamer` streaming.
     pub fn has_individual_tiles(&self, world_edid: &str) -> bool {
-        self.manifest.cells.iter().any(|c| {
-            !c.is_interior
-                && c.radius == 0
-                && c.grid.is_some()
-                && c.world_edid.eq_ignore_ascii_case(world_edid)
-        })
+        self.has_tiles_worlds
+            .contains(&world_edid.to_ascii_lowercase())
     }
 
     /// Return all individual 1×1 exterior tile grid coordinates packed for `world_edid`.
@@ -469,14 +845,11 @@ impl PackedDataset {
         out
     }
 
-    /// Look up an exact individual 1×1 exterior tile (`tile_<world>_<gx>_<gy>.obcell`) for streaming.
+    /// Look up an exact individual 1×1 exterior tile (`tile_<world>_<gx>_<gy>.obcell`) in O(1).
     pub fn find_exterior_tile(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
-        self.manifest.cells.iter().find(|c| {
-            !c.is_interior
-                && c.radius == 0
-                && c.world_edid.eq_ignore_ascii_case(world_edid)
-                && c.grid == Some((gx, gy))
-        })
+        self.exterior_tile_by_coord
+            .get(&(world_edid.to_ascii_lowercase(), gx, gy))
+            .map(|&idx| &self.manifest.cells[idx])
     }
 
     /// Load a single 1×1 exterior tile `Scene` (`tile_<world>_<gx>_<gy>.obcell`), returning
@@ -503,19 +876,16 @@ impl PackedDataset {
     }
 
     fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
-        // 1. Exact center-grid match (preferring 1×1 tile if exact match exists)
-        if let Some(exact) = self.manifest.cells.iter().find(|c| {
-            !c.is_interior
-                && c.world_edid.eq_ignore_ascii_case(world_edid)
-                && c.grid == Some((gx, gy))
-        }) {
-            return Some(exact);
+        let w_low = world_edid.to_ascii_lowercase();
+        // 1. O(1) exact center-grid match (preferring 1×1 tile if both exact and legacy exist).
+        if let Some(&idx) = self.exterior_by_coord.get(&(w_low.clone(), gx, gy)) {
+            return Some(&self.manifest.cells[idx]);
         }
-        // 2. Covered within an already-packed exterior region's loaded radius (e.g. door exits on
-        //    adjacent grid cell within a packed town's legacy 3×3 neighborhood).
+        // 2. Covered within an already-packed legacy radius>0 exterior region (O(0) on 1×1 tile packs).
         let mut best: Option<(i32, &PackedCellEntry)> = None;
-        for c in &self.manifest.cells {
-            if c.is_interior || !c.world_edid.eq_ignore_ascii_case(world_edid) {
+        for &idx in &self.legacy_exterior_indices {
+            let c = &self.manifest.cells[idx];
+            if !c.world_edid.eq_ignore_ascii_case(&w_low) {
                 continue;
             }
             if let Some((cx, cy)) = c.grid {
@@ -577,22 +947,35 @@ impl PackedDataset {
     }
 
     /// Find and extract a pre-baked `ActorInstance` by `actor_ref_id` (or `base_id` fallback)
-    /// from its home packed `.obcell` (or any packed cell) for standalone cross-cell spawning!
+    /// using the O(1) `actor_cells.bin` index (never scanning all manifest cells on full-map packs).
+    /// On legacy packs lacking `actor_cells.bin`, checks `home_owner` plus at most 16 nearest cells.
     pub fn find_actor_instance_in_packed_cells(
         &self,
         esm: &EsmIndex,
         actor_ref_id: u32,
         base_id: u32,
     ) -> Option<openbryo_world::actors::ActorInstance> {
-        let mut preferred_keys: Vec<&PackedCellEntry> = Vec::new();
+        let mut ref_candidates: Vec<usize> = Vec::new();
+        let push_unique = |list: &mut Vec<usize>, idx: usize| {
+            if !list.contains(&idx) {
+                list.push(idx);
+            }
+        };
+
+        if let Some(&idx) = self.actor_ref_to_cell.get(&actor_ref_id) {
+            push_unique(&mut ref_candidates, idx);
+        }
+
+        let mut home_ext_hint: Option<(String, i32, i32)> = None;
         if let Some(meta) = esm.persistent_actors.get(&actor_ref_id) {
             match meta.home_owner {
                 openbryo_formats::esm::DoorOwner::Interior { cell_idx } => {
                     if let Some(cm) = esm.interior_cells.get(cell_idx) {
-                        if let Some(e) = self.manifest.cells.iter().find(|c| {
-                            c.is_interior && c.edid.eq_ignore_ascii_case(&cm.edid)
-                        }) {
-                            preferred_keys.push(e);
+                        if let Some(&idx) = self
+                            .interior_by_edid_lower
+                            .get(&cm.edid.to_ascii_lowercase())
+                        {
+                            push_unique(&mut ref_candidates, idx);
                         }
                     }
                 }
@@ -600,70 +983,174 @@ impl PackedDataset {
                     if let Some(wm) = esm.worlds.get(world_idx) {
                         let gx = (meta.home_pos[0] / 4096.0).floor() as i32;
                         let gy = (meta.home_pos[1] / 4096.0).floor() as i32;
+                        home_ext_hint = Some((wm.edid.to_ascii_lowercase(), gx, gy));
                         if let Some(e) = self.find_exterior_cell(&wm.edid, gx, gy) {
-                            preferred_keys.push(e);
-                        }
-                    }
-                }
-            }
-        }
-        // Check preferred home cell first, then scan remaining packed cells cleanly.
-        for entry in preferred_keys
-            .into_iter()
-            .chain(self.manifest.cells.iter())
-        {
-            if let Ok(sc) = self.load_scene_entry(entry) {
-                if let Some(a) = sc.actors.into_iter().find(|a| a.form_id == actor_ref_id) {
-                    return Some(a);
-                }
-            }
-        }
-        if base_id != 0 {
-            for entry in &self.manifest.cells {
-                if let Ok(sc) = self.load_scene_entry(entry) {
-                    if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id) {
-                        a.form_id = actor_ref_id;
-                        return Some(a);
-                    }
-                }
-            }
-            // Generic creature-skeleton fallback: if an active variant creature (e.g. repaired
-            // `NVCompanionEdE` whose home is HooverDam) shares the exact same skeleton path as
-            // another packed creature variant (e.g. `NVCompanionEdEDdisabled` in PrimmNashResidence),
-            // clone its rigged visual batches and update identity metadata cleanly!
-            if let Some(crea) = esm.creatures.get(&base_id) {
-                if let Some(target_skel) = crea.skeleton_model.as_deref() {
-                    let target_skel_low = target_skel.replace('/', "\\").to_ascii_lowercase();
-                    for entry in &self.manifest.cells {
-                        if let Ok(sc) = self.load_scene_entry(entry) {
-                            if let Some(mut a) = sc.actors.into_iter().find(|a| {
-                                a.is_creature
-                                    && a.skin_rig
-                                        .as_ref()
-                                        .map(|r| {
-                                            r.skeleton_path
-                                                .replace('/', "\\")
-                                                .to_ascii_lowercase()
-                                                == target_skel_low
-                                        })
-                                        .unwrap_or(false)
-                            }) {
-                                a.form_id = actor_ref_id;
-                                a.base_id = base_id;
-                                if !crea.full_name.is_empty() {
-                                    a.name = crea.full_name.clone();
-                                }
-                                a.edid = crea.edid.clone();
-                                a.max_hp = (crea.health as f32).max(80.0);
-                                a.attack_damage = (crea.attack_damage as f32).max(12.0);
-                                return Some(a);
+                            if let Some(&idx) = self.cell_by_key_lower.get(&e.key.to_ascii_lowercase()) {
+                                push_unique(&mut ref_candidates, idx);
                             }
                         }
                     }
                 }
             }
         }
-        None
+
+        let mut checked_ref: HashSet<usize> = HashSet::new();
+        for idx in ref_candidates {
+            if !checked_ref.insert(idx) {
+                continue;
+            }
+            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
+                if let Some(a) = sc.actors.into_iter().find(|a| a.form_id == actor_ref_id) {
+                    return Some(a);
+                }
+            }
+        }
+
+        if self.has_actor_cell_index {
+            if base_id != 0 {
+                if let Some(cells) = self.actor_base_to_cells.get(&base_id) {
+                    for &idx in cells.iter().take(4) {
+                        if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
+                            if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id)
+                            {
+                                a.form_id = actor_ref_id;
+                                return Some(a);
+                            }
+                        }
+                    }
+                }
+                if let Some(crea) = esm.creatures.get(&base_id) {
+                    if let Some(target_skel) = crea.skeleton_model.as_deref() {
+                        let target_skel_low = target_skel.replace('/', "\\").to_ascii_lowercase();
+                        let mut skel_cells: Vec<usize> = Vec::new();
+                        for (other_id, other_crea) in &esm.creatures {
+                            if *other_id == base_id {
+                                continue;
+                            }
+                            let same = other_crea
+                                .skeleton_model
+                                .as_deref()
+                                .map(|s| s.replace('/', "\\").eq_ignore_ascii_case(&target_skel_low))
+                                .unwrap_or(false);
+                            if same {
+                                if let Some(list) = self.actor_base_to_cells.get(other_id) {
+                                    for &idx in list {
+                                        if !skel_cells.contains(&idx) {
+                                            skel_cells.push(idx);
+                                            if skel_cells.len() >= 4 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if skel_cells.len() >= 4 {
+                                break;
+                            }
+                        }
+                        for idx in skel_cells {
+                            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
+                                if let Some(mut a) = sc.actors.into_iter().find(|a| {
+                                    a.is_creature
+                                        && a.skin_rig
+                                            .as_ref()
+                                            .map(|r| {
+                                                r.skeleton_path
+                                                    .replace('/', "\\")
+                                                    .eq_ignore_ascii_case(&target_skel_low)
+                                            })
+                                            .unwrap_or(false)
+                                }) {
+                                    a.form_id = actor_ref_id;
+                                    a.base_id = base_id;
+                                    if !crea.full_name.is_empty() {
+                                        a.name = crea.full_name.clone();
+                                    }
+                                    a.edid = crea.edid.clone();
+                                    a.max_hp = (crea.health as f32).max(80.0);
+                                    a.attack_damage = (crea.attack_damage as f32).max(12.0);
+                                    return Some(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Legacy fallback (packs without `actor_cells.bin`): inspect at most 16 bounded cells,
+        // prioritizing exterior cells nearest `home_ext_hint` when known.
+        let mut legacy_order: Vec<(i64, usize)> = (0..self.manifest.cells.len())
+            .filter(|i| !checked_ref.contains(i))
+            .map(|i| {
+                let c = &self.manifest.cells[i];
+                let score = match (&home_ext_hint, c.is_interior, c.grid) {
+                    (Some((hw, hgx, hgy)), false, Some((gx, gy)))
+                        if c.world_edid.eq_ignore_ascii_case(hw) =>
+                    {
+                        ((gx - *hgx).abs() as i64) + ((gy - *hgy).abs() as i64)
+                    }
+                    _ => i64::MAX / 2 + i as i64,
+                };
+                (score, i)
+            })
+            .collect();
+        legacy_order.sort_unstable();
+        let remaining_budget = LEGACY_ACTOR_SCAN_LIMIT.saturating_sub(checked_ref.len());
+        let scan_indices: Vec<usize> = legacy_order
+            .into_iter()
+            .take(remaining_budget)
+            .map(|(_, i)| i)
+            .collect();
+
+        let mut base_match: Option<openbryo_world::actors::ActorInstance> = None;
+        let target_skel_low = if base_id != 0 {
+            esm.creatures
+                .get(&base_id)
+                .and_then(|c| c.skeleton_model.as_deref())
+                .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+        } else {
+            None
+        };
+        let mut skel_match: Option<openbryo_world::actors::ActorInstance> = None;
+        for idx in scan_indices {
+            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
+                for a in sc.actors {
+                    if a.form_id == actor_ref_id {
+                        return Some(a);
+                    }
+                    if base_id != 0 && base_match.is_none() && a.base_id == base_id {
+                        let mut m = a.clone();
+                        m.form_id = actor_ref_id;
+                        base_match = Some(m);
+                    }
+                    if let Some(ref ts) = target_skel_low {
+                        if skel_match.is_none()
+                            && a.is_creature
+                            && a.skin_rig
+                                .as_ref()
+                                .map(|r| r.skeleton_path.replace('/', "\\").eq_ignore_ascii_case(ts))
+                                .unwrap_or(false)
+                        {
+                            let mut m = a;
+                            m.form_id = actor_ref_id;
+                            m.base_id = base_id;
+                            if let Some(crea) = esm.creatures.get(&base_id) {
+                                if !crea.full_name.is_empty() {
+                                    m.name = crea.full_name.clone();
+                                }
+                                m.edid = crea.edid.clone();
+                                m.max_hp = (crea.health as f32).max(80.0);
+                                m.attack_damage = (crea.attack_damage as f32).max(12.0);
+                            }
+                            skel_match = Some(m);
+                        }
+                    }
+                }
+            }
+        }
+        base_match.or(skel_match)
     }
 }
 
@@ -771,6 +1258,38 @@ mod tests {
         assert!(ds.resolve_data_path("Music/theme.mp3").is_some());
         let loaded = ds.load_esm_index().expect("load split obidx");
         assert!(loaded.base_objects.is_empty());
+
+        // Verify shard-only Credits.txt + Sound/ + sfx.obvox + sharded voices + actor_cells.bin + VFS key hygiene.
+        let voices_sfx = tmp.join("voices").join("Sound").join("fx").join("ui");
+        fs::create_dir_all(&voices_sfx).unwrap();
+        fs::write(voices_sfx.join("ping.wav"), b"RIFFPING").unwrap();
+        fs::write(tmp.join("core").join("Credits.txt"), b"Staff\n").unwrap();
+        let credits_only = tmp.join("meta_only");
+        fs::create_dir_all(&credits_only).unwrap();
+        fs::write(credits_only.join("asset.json"), b"{}").unwrap();
+        fs::write(credits_only.join("note.txt"), b"ok").unwrap();
+        crate::obvox::write_voice_pack(
+            core_pack.join("sfx.obvox"),
+            vec![("sound\\fx\\ui\\packed.wav".into(), crate::obvox::VoiceFormat::Wav, b"RIFFPK".to_vec())],
+        )
+        .unwrap();
+        write_actor_cell_index(
+            core_pack.join("actor_cells.bin"),
+            &[(0x0010_0001, 0x0010_0002, "tile_demo".into())],
+        )
+        .unwrap();
+
+        let ds2 = PackedDataset::try_open(&tmp).unwrap().unwrap();
+        assert!(ds2.has_actor_cell_index());
+        assert!(ds2.resolve_data_path("Credits.txt").is_some());
+        assert!(ds2.resolve_data_path("note.txt").is_some());
+        let mut vfs = Vfs::open_with_extra_roots(&tmp, ds2.extra_data_dirs()).unwrap();
+        ds2.attach_to_vfs(&mut vfs);
+        assert!(vfs.exists("sound\\fx\\ui\\ping.wav"));
+        assert!(!vfs.exists("voices\\sound\\fx\\ui\\ping.wav"));
+        assert!(vfs.exists("sound\\fx\\ui\\packed.wav"));
+        assert_eq!(vfs.read("sound\\fx\\ui\\packed.wav").unwrap(), b"RIFFPK");
+        assert_eq!(vfs.list_with_prefix("sound\\fx\\ui\\", ".wav").len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

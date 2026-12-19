@@ -29,7 +29,7 @@ use openbryo_world::rpg::{
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
 
-use crate::{find_clean_actor_spawn, find_mojave_radio_mp3s};
+use crate::{effective_data_roots, find_clean_actor_spawn, find_mojave_radio_mp3s_in_roots};
 
 fn load_scene_any(
     packed: Option<&PackedDataset>,
@@ -373,7 +373,8 @@ pub fn run_test_phase_a(
     );
 
     // 6. Mojave Music Radio tracks discoverable
-    let radio_tracks = find_mojave_radio_mp3s(data_dir);
+    let radio_roots = effective_data_roots(data_dir, packed);
+    let radio_tracks = find_mojave_radio_mp3s_in_roots(&radio_roots);
     if radio_tracks.len() < 2 {
         return Err(format!(
             "expected >= 2 Mojave Music Radio tracks in {}, found {}",

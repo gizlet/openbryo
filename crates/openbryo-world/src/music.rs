@@ -90,33 +90,58 @@ impl MusicCatalog {
     /// Recursively scan `<data_dir>/Music/` (case-insensitive) for `.mp3` and `.ogg` tracks.
     /// Returns an empty catalog cleanly when `Music/` does not exist (e.g. minimal Pack v13).
     pub fn scan(data_dir: &Path) -> Self {
-        let Some(music_root) = find_dir_ci(data_dir, "Music") else {
-            return Self::default();
-        };
+        Self::scan_dirs(&[data_dir])
+    }
+
+    /// Recursively scan `<root>/Music/` (case-insensitive) across multiple data roots
+    /// (e.g. primary `Data/` plus split-mount `.gzla` shards), deduplicating by relative path.
+    pub fn scan_dirs<P: AsRef<Path>>(roots: &[P]) -> Self {
         let mut pairs = Vec::new();
-        let mut stack = vec![(music_root, String::new())];
-        while let Some((dir, prefix)) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
+        let mut seen = std::collections::HashSet::new();
+        // On case-insensitive filesystems (macOS APFS), `<Data>/Music` aliases the `<Data>/music`
+        // split-mount shard directory itself. Skip any `<root>/Music` that equals another root so
+        // its tracks are scanned only once relative to `<Data>/music/Music/`.
+        let canon_roots: Vec<PathBuf> = roots
+            .iter()
+            .map(|r| fs::canonicalize(r.as_ref()).unwrap_or_else(|_| r.as_ref().to_path_buf()))
+            .collect();
+        for (ri, root) in roots.iter().enumerate() {
+            let Some(music_root) = find_dir_ci(root.as_ref(), "Music") else {
                 continue;
             };
-            for entry in rd.flatten() {
-                let p = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                let rel = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
+            let music_canon =
+                fs::canonicalize(&music_root).unwrap_or_else(|_| music_root.clone());
+            if canon_roots
+                .iter()
+                .enumerate()
+                .any(|(oi, cr)| oi != ri && cr == &music_canon)
+            {
+                continue;
+            }
+            let mut stack = vec![(music_root, String::new())];
+            while let Some((dir, prefix)) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
                 };
-                if p.is_dir() {
-                    stack.push((p, rel));
-                } else if p.is_file() {
-                    let is_audio = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("mp3") || e.eq_ignore_ascii_case("ogg"))
-                        .unwrap_or(false);
-                    if is_audio {
-                        pairs.push((p, rel));
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let rel = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if p.is_dir() {
+                        stack.push((p, rel));
+                    } else if p.is_file() {
+                        let is_audio = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("mp3") || e.eq_ignore_ascii_case("ogg"))
+                            .unwrap_or(false);
+                        if is_audio && seen.insert(rel.to_ascii_lowercase()) {
+                            pairs.push((p, rel));
+                        }
                     }
                 }
             }
@@ -467,6 +492,10 @@ impl MusicDirector {
 
     pub fn from_data_dir(data_dir: &Path) -> Self {
         Self::new(MusicCatalog::scan(data_dir))
+    }
+
+    pub fn from_data_dirs<P: AsRef<Path>>(roots: &[P]) -> Self {
+        Self::new(MusicCatalog::scan_dirs(roots))
     }
 
     pub fn catalog(&self) -> &MusicCatalog {

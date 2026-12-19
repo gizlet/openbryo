@@ -1,9 +1,10 @@
 //! BSA v104 archive reader and layered Gamebryo Virtual File System (VFS).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 
@@ -230,11 +231,24 @@ impl BsaArchive {
     }
 }
 
-/// Layered VFS: loose files in `Data/` > `Update.bsa` > base `*.bsa` archives.
+/// Read-only indexed overlay archive mounted behind loose files & BSA archives in [`Vfs`]
+/// (e.g. `.openbryo/sfx.obvox` packed SFX archive).
+pub trait ExtraVfsArchive: Send + Sync {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn contains(&self, norm_path: &str) -> bool;
+    fn read_normalized(&self, norm_path: &str) -> Result<Vec<u8>>;
+    fn collect_matching(&self, norm_prefix: &str, ext_lower: &str, out: &mut Vec<String>);
+}
+
+/// Layered VFS: loose files in `Data/` > extra split-mount roots > `Update.bsa` > base `*.bsa` > extra archives.
 pub struct Vfs {
     data_dir: PathBuf,
     loose_files: HashMap<String, PathBuf>,
     archives: Vec<BsaArchive>,
+    extra_archives: Vec<Arc<dyn ExtraVfsArchive>>,
 }
 
 impl Vfs {
@@ -244,10 +258,22 @@ impl Vfs {
             data_dir: PathBuf::new(),
             loose_files: HashMap::new(),
             archives: Vec::new(),
+            extra_archives: Vec::new(),
         }
     }
 
     pub fn open<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
+        Self::open_with_extra_roots(data_dir, &[] as &[&Path])
+    }
+
+    /// Open `data_dir` plus split-mount shard roots (e.g. `Data/core/`, `Data/voices/`, `Data/music/`).
+    /// 1-level subdirectories of `data_dir` matching any entry in `extra_roots` are skipped when
+    /// scanning `data_dir` and indexed relative to their own root instead, preventing bogus keys
+    /// such as `voices\sound\fx\...`. Top-level `*.bsa` files in each `extra_root` are also mounted.
+    pub fn open_with_extra_roots<P: AsRef<Path>, Q: AsRef<Path>>(
+        data_dir: P,
+        extra_roots: &[Q],
+    ) -> Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
         if !data_dir.is_dir() {
             return Err(FormatError::NotFound(format!(
@@ -256,36 +282,66 @@ impl Vfs {
             )));
         }
 
-        // Index loose files recursively so case-insensitive lookups work on Linux & macOS.
-        let mut loose_files = HashMap::new();
-        index_loose_dir(&data_dir, &data_dir, &mut loose_files);
+        let mut skip_top_dirs: HashSet<String> = HashSet::new();
+        let mut unique_extras: Vec<PathBuf> = Vec::new();
+        let mut seen_extra_paths: HashSet<PathBuf> = HashSet::new();
+        for raw in extra_roots {
+            let er = raw.as_ref();
+            if er == data_dir.as_path() || !er.is_dir() {
+                continue;
+            }
+            if let Ok(rel) = er.strip_prefix(&data_dir) {
+                let mut comps = rel.components();
+                if let (Some(first), None) = (comps.next(), comps.next()) {
+                    if let Some(name) = first.as_os_str().to_str() {
+                        skip_top_dirs.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            let owned = er.to_path_buf();
+            if seen_extra_paths.insert(owned.clone()) {
+                unique_extras.push(owned);
+            }
+        }
 
-        // Discover BSA files in data_dir.
+        // Index loose files recursively so case-insensitive lookups work on Linux & macOS.
+        // Primary `data_dir` wins over split-mount shard roots on duplicate keys.
+        let mut loose_files = HashMap::new();
+        index_loose_dir(&data_dir, &data_dir, Some(&skip_top_dirs), &mut loose_files);
+        for extra_root in &unique_extras {
+            index_loose_dir(extra_root, extra_root, None, &mut loose_files);
+        }
+
+        // Discover BSA files in data_dir and each extra_root (Update.bsa first, then sorted).
         let mut update_bsas = Vec::new();
         let mut other_bsas = Vec::new();
-        for entry in fs::read_dir(&data_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
+        for root in std::iter::once(&data_dir).chain(unique_extras.iter()) {
+            let Ok(rd) = fs::read_dir(root) else {
                 continue;
-            }
-            let is_bsa = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("bsa"))
-                .unwrap_or(false);
-            if !is_bsa {
-                continue;
-            }
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if fname == "update.bsa" {
-                update_bsas.push(path);
-            } else {
-                other_bsas.push(path);
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_bsa = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("bsa"))
+                    .unwrap_or(false);
+                if !is_bsa {
+                    continue;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname == "update.bsa" {
+                    update_bsas.push(path);
+                } else {
+                    other_bsas.push(path);
+                }
             }
         }
         other_bsas.sort();
@@ -305,7 +361,13 @@ impl Vfs {
             data_dir,
             loose_files,
             archives,
+            extra_archives: Vec::new(),
         })
+    }
+
+    /// Mount an indexed read-only overlay archive (e.g. `.openbryo/sfx.obvox`) into this VFS.
+    pub fn push_extra_archive(&mut self, archive: Arc<dyn ExtraVfsArchive>) {
+        self.extra_archives.push(archive);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -317,7 +379,8 @@ impl Vfs {
     }
 
     pub fn total_archived_files(&self) -> usize {
-        self.archives.iter().map(BsaArchive::len).sum()
+        self.archives.iter().map(BsaArchive::len).sum::<usize>()
+            + self.extra_archives.iter().map(|a| a.len()).sum::<usize>()
     }
 
     pub fn exists(&self, rel_path: &str) -> bool {
@@ -325,7 +388,10 @@ impl Vfs {
         if self.loose_files.contains_key(&norm) {
             return true;
         }
-        self.archives.iter().any(|a| a.contains(&norm))
+        if self.archives.iter().any(|a| a.contains(&norm)) {
+            return true;
+        }
+        self.extra_archives.iter().any(|a| a.contains(&norm))
     }
 
     pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
@@ -334,6 +400,11 @@ impl Vfs {
             return Ok(fs::read(loose)?);
         }
         for archive in &self.archives {
+            if archive.contains(&norm) {
+                return archive.read_normalized(&norm);
+            }
+        }
+        for archive in &self.extra_archives {
             if archive.contains(&norm) {
                 return archive.read_normalized(&norm);
             }
@@ -376,6 +447,14 @@ impl Vfs {
                 return Some(matches[0].to_string());
             }
         }
+        for archive in &self.extra_archives {
+            let mut matches = Vec::new();
+            archive.collect_matching(&norm_prefix, &ext_lower, &mut matches);
+            if !matches.is_empty() {
+                matches.sort_unstable();
+                return Some(matches.swap_remove(0));
+            }
+        }
         None
     }
 
@@ -383,7 +462,7 @@ impl Vfs {
     pub fn list_with_prefix(&self, prefix: &str, ext: &str) -> Vec<String> {
         let norm_prefix = normalize_vfs_path(prefix);
         let ext_lower = ext.to_ascii_lowercase();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for k in self.loose_files.keys() {
             if k.starts_with(&norm_prefix) && k.ends_with(&ext_lower) {
                 seen.insert(k.clone());
@@ -394,6 +473,14 @@ impl Vfs {
                 if k.starts_with(&norm_prefix) && k.ends_with(&ext_lower) {
                     seen.insert(k.to_string());
                 }
+            }
+        }
+        let mut extra_buf = Vec::new();
+        for archive in &self.extra_archives {
+            extra_buf.clear();
+            archive.collect_matching(&norm_prefix, &ext_lower, &mut extra_buf);
+            for k in extra_buf.drain(..) {
+                seen.insert(k);
             }
         }
         let mut out: Vec<String> = seen.into_iter().collect();
@@ -593,6 +680,16 @@ impl Vfs {
                 }
             }
         }
+        for archive in &self.extra_archives {
+            let mut extra_buf = Vec::new();
+            archive.collect_matching(&pref, &suf, &mut extra_buf);
+            for k in extra_buf {
+                out.push(k);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
         out
     }
 
@@ -656,26 +753,46 @@ impl Vfs {
     }
 }
 
-fn index_loose_dir(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) {
+fn index_loose_dir(
+    root: &Path,
+    dir: &Path,
+    skip_top_dirs: Option<&HashSet<String>>,
+    out: &mut HashMap<String, PathBuf>,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
+    let is_root = root == dir;
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == ".openbryo")
-                .unwrap_or(false)
-            {
-                continue;
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name == ".openbryo" || name == ".gizlet" {
+                    continue;
+                }
+                if is_root {
+                    if let Some(skip) = skip_top_dirs {
+                        if skip.contains(&name.to_ascii_lowercase()) {
+                            continue;
+                        }
+                    }
+                }
             }
-            index_loose_dir(root, &path, out);
+            index_loose_dir(root, &path, None, out);
         } else if path.is_file() {
+            if is_root {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case("asset.json")
+                        || name.eq_ignore_ascii_case("CHECKSUMS")
+                        || name == ".DS_Store"
+                    {
+                        continue;
+                    }
+                }
+            }
             if let Ok(rel) = path.strip_prefix(root) {
                 if let Some(s) = rel.to_str() {
-                    out.insert(normalize_vfs_path(s), path);
+                    out.entry(normalize_vfs_path(s)).or_insert(path);
                 }
             }
         }

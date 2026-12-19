@@ -13,6 +13,7 @@ mod living_world_test;
 mod m4_test;
 mod m5_test;
 mod m7_test;
+mod m7b_test;
 mod m8a_test;
 mod m8b_test;
 mod m9a_test;
@@ -34,6 +35,7 @@ use std::env;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use openbryo_formats::bsa::Vfs;
@@ -192,9 +194,9 @@ use openbryo_world::worldmap::{
 use openbryo_world::Vertex;
 
 use crate::frontend::{
-    find_special_music_mp3, resolve_main_backdrop_path, DeathOverlayState, EndingOverlayState,
-    IntroCinematicState, IntroVideoState, LoadingScreenPicker, MainMenuState, OverlayOrigin,
-    SaveLoadOverlayState, SettingsOverlayState,
+    find_special_music_mp3_in_roots, resolve_main_backdrop_path, DeathOverlayState,
+    EndingOverlayState, IntroCinematicState, IntroVideoState, LoadingScreenPicker, MainMenuState,
+    OverlayOrigin, SaveLoadOverlayState, SettingsOverlayState,
 };
 use crate::media_audio::{
     apply_settings_volumes, build_ending_state, build_scene_speech_hint,
@@ -272,6 +274,7 @@ struct CliArgs {
     test_engine_b3: bool,
     test_playthrough: bool,
     test_m7: bool,
+    test_m7b: bool,
     test_m8a: bool,
     test_m8b: bool,
     test_m9a: bool,
@@ -313,6 +316,7 @@ impl CliArgs {
             || self.test_engine_b3
             || self.test_playthrough
             || self.test_m7
+            || self.test_m7b
             || self.test_m8a
             || self.test_m8b
             || self.test_m9a
@@ -381,6 +385,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_b3 = false;
     let mut test_playthrough = false;
     let mut test_m7 = false;
+    let mut test_m7b = false;
     let mut test_m8a = false;
     let mut test_m8b = false;
     let mut test_m9a = false;
@@ -530,6 +535,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-b3" => test_engine_b3 = true,
             "--test-playthrough" => test_playthrough = true,
             "--test-m7" => test_m7 = true,
+            "--test-m7b" => test_m7b = true,
             "--test-m8a" => test_m8a = true,
             "--test-m8b" => test_m8b = true,
             "--test-m9a" => test_m9a = true,
@@ -607,6 +613,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_b3,
         test_playthrough,
         test_m7,
+        test_m7b,
         test_m8a,
         test_m8b,
         test_m9a,
@@ -867,6 +874,19 @@ fn apply_esm_plugin_names_to_scene(scene: &mut Scene, esm: &EsmIndex) {
     }
 }
 
+fn empty_ref_set() -> &'static HashSet<u32> {
+    static EMPTY: OnceLock<HashSet<u32>> = OnceLock::new();
+    EMPTY.get_or_init(HashSet::new)
+}
+
+#[inline]
+fn is_ref_enabled_opt(esm: &EsmIndex, rpg: Option<&RpgState>, rid: u32) -> bool {
+    match rpg {
+        Some(r) => r.is_ref_enabled(esm, rid),
+        None => esm.is_ref_enabled_with_overrides(rid, empty_ref_set(), empty_ref_set()),
+    }
+}
+
 pub(crate) fn load_scene_any(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -875,6 +895,20 @@ pub(crate) fn load_scene_any(
     target: &CellTarget,
     radius: i32,
     nif_cache: &mut NifCache,
+) -> FormatResult<Scene> {
+    load_scene_any_filtered(packed, vfs, esm, world_edid, target, radius, nif_cache, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_scene_any_filtered(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+    rpg: Option<&RpgState>,
 ) -> FormatResult<Scene> {
     let resolved_ext: Option<(&str, i32, i32)> = match target {
         CellTarget::Grid(gx, gy) => {
@@ -904,7 +938,9 @@ pub(crate) fn load_scene_any(
                         0,
                         |tx, ty| {
                             Ok(pack
-                                .load_exterior_tile(w, tx, ty)?
+                                .load_exterior_tile_filtered(w, tx, ty, |rid| {
+                                    is_ref_enabled_opt(esm, rpg, rid)
+                                })?
                                 .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                         },
                     ) {
@@ -932,6 +968,18 @@ pub(crate) fn load_door_destination_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<Scene> {
+    load_door_destination_any_filtered(packed, vfs, esm, target, radius, nif_cache, None)
+}
+
+fn load_door_destination_any_filtered(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    target: &DoorCellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+    rpg: Option<&RpgState>,
+) -> FormatResult<Scene> {
     if let Some(pack) = packed {
         if radius > 0 {
             if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
@@ -946,7 +994,9 @@ pub(crate) fn load_door_destination_any(
                         0,
                         |tx, ty| {
                             Ok(pack
-                                .load_exterior_tile(world_edid, tx, ty)?
+                                .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
+                                    is_ref_enabled_opt(esm, rpg, rid)
+                                })?
                                 .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                         },
                     ) {
@@ -3047,6 +3097,20 @@ pub(crate) fn load_scene_and_streamer(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> FormatResult<(Scene, Option<WorldStreamer>)> {
+    load_scene_and_streamer_filtered(packed, vfs, esm, world_edid, target, radius, nif_cache, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_scene_and_streamer_filtered(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world_edid: &str,
+    target: &CellTarget,
+    radius: i32,
+    nif_cache: &mut NifCache,
+    rpg: Option<&RpgState>,
+) -> FormatResult<(Scene, Option<WorldStreamer>)> {
     let resolved_ext: Option<(&str, i32, i32)> = match target {
         CellTarget::Grid(gx, gy) => {
             let w = esm
@@ -3078,7 +3142,9 @@ pub(crate) fn load_scene_and_streamer(
                     0,
                     |tx, ty| {
                         Ok(ds
-                            .load_exterior_tile(w, tx, ty)?
+                            .load_exterior_tile_filtered(w, tx, ty, |rid| {
+                                is_ref_enabled_opt(esm, rpg, rid)
+                            })?
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
@@ -3094,17 +3160,18 @@ pub(crate) fn load_scene_and_streamer(
             return Ok((scene, Some(streamer)));
         }
     }
-    let scene = load_scene_any(packed, vfs, esm, eff_world, target, radius, nif_cache)?;
+    let scene = load_scene_any_filtered(packed, vfs, esm, eff_world, target, radius, nif_cache, rpg)?;
     Ok((scene, None))
 }
 
-pub(crate) fn load_door_and_streamer(
+fn load_door_and_streamer_filtered(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
     target: &DoorCellTarget,
     radius: i32,
     nif_cache: &mut NifCache,
+    rpg: Option<&RpgState>,
 ) -> FormatResult<(Scene, Option<WorldStreamer>)> {
     if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
         if let Some(ds) = packed {
@@ -3119,7 +3186,9 @@ pub(crate) fn load_door_and_streamer(
                     0,
                     |tx, ty| {
                         Ok(ds
-                            .load_exterior_tile(world_edid, tx, ty)?
+                            .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
+                                is_ref_enabled_opt(esm, rpg, rid)
+                            })?
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
@@ -3133,7 +3202,8 @@ pub(crate) fn load_door_and_streamer(
             return Ok((scene, Some(streamer)));
         }
     }
-    let scene = load_door_destination_any(packed, vfs, esm, target, radius, nif_cache)?;
+    let scene =
+        load_door_destination_any_filtered(packed, vfs, esm, target, radius, nif_cache, rpg)?;
     Ok((scene, None))
 }
 
@@ -6133,10 +6203,21 @@ fn run_bench_pack(
     Ok(())
 }
 
-fn find_ambient_music_mp3(data_dir: &Path) -> Option<PathBuf> {
-    let preferred = data_dir.join("Music/LOC/DesertExploration/mus_LOC_DesExpl_Day_1Low.mp3");
-    if preferred.is_file() {
-        return Some(preferred);
+pub(crate) fn effective_data_roots(data_dir: &Path, packed: Option<&PackedDataset>) -> Vec<PathBuf> {
+    match packed {
+        Some(ds) => ds.data_roots().into_iter().map(Path::to_path_buf).collect(),
+        None => PackedDataset::discover_data_roots(data_dir),
+    }
+}
+
+fn find_ambient_music_mp3_in_roots<P: AsRef<Path>>(roots: &[P]) -> Option<PathBuf> {
+    for root in roots {
+        let preferred = root
+            .as_ref()
+            .join("Music/LOC/DesertExploration/mus_LOC_DesExpl_Day_1Low.mp3");
+        if preferred.is_file() {
+            return Some(preferred);
+        }
     }
     fn scan(dir: &Path) -> Option<PathBuf> {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -6164,12 +6245,34 @@ fn find_ambient_music_mp3(data_dir: &Path) -> Option<PathBuf> {
         }
         None
     }
-    scan(&data_dir.join("Music"))
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| std::fs::canonicalize(r.as_ref()).unwrap_or_else(|_| r.as_ref().to_path_buf()))
+        .collect();
+    for (ri, root) in roots.iter().enumerate() {
+        let music_dir = root.as_ref().join("Music");
+        let music_canon = std::fs::canonicalize(&music_dir).unwrap_or_else(|_| music_dir.clone());
+        if canon_roots
+            .iter()
+            .enumerate()
+            .any(|(oi, cr)| oi != ri && cr == &music_canon)
+        {
+            continue;
+        }
+        if let Some(found) = scan(&music_dir) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Discover Mojave Music Radio MP3 tracks under `Data/Sound/songs/radionv/` (case-insensitive).
 /// Prefers lightweight `_mono.mp3` tracks first (`Big Iron`, `Jingle Jangle Jingle`, `Heartaches...`).
 pub(crate) fn find_mojave_radio_mp3s(data_dir: &Path) -> Vec<PathBuf> {
+    find_mojave_radio_mp3s_in_roots(&[data_dir])
+}
+
+pub(crate) fn find_mojave_radio_mp3s_in_roots<P: AsRef<Path>>(roots: &[P]) -> Vec<PathBuf> {
     fn find_dir_ci(root: &Path, rel: &str) -> Option<PathBuf> {
         let mut cur = root.to_path_buf();
         for seg in rel.split('/') {
@@ -6196,25 +6299,37 @@ pub(crate) fn find_mojave_radio_mp3s(data_dir: &Path) -> Vec<PathBuf> {
         Some(cur)
     }
 
-    let Some(radio_dir) = find_dir_ci(data_dir, "Sound/songs/radionv")
-        .or_else(|| find_dir_ci(data_dir, "Sound/songs/mojave"))
-    else {
-        return Vec::new();
-    };
-
-    let mut mp3s: Vec<PathBuf> = std::fs::read_dir(&radio_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
+    let mut mp3s: Vec<PathBuf> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    for root in roots {
+        let Some(radio_dir) = find_dir_ci(root.as_ref(), "Sound/songs/radionv")
+            .or_else(|| find_dir_ci(root.as_ref(), "Sound/songs/mojave"))
+        else {
+            continue;
+        };
+        for p in std::fs::read_dir(&radio_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if p.is_file()
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case("mp3"))
                     .unwrap_or(false)
-        })
-        .collect();
+            {
+                let key = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if seen_names.insert(key) {
+                    mp3s.push(p);
+                }
+            }
+        }
+    }
 
     mp3s.sort_by_key(|p| {
         let name = p
@@ -6957,11 +7072,16 @@ fn load_boot_data(
         .map_err(|e| format!("error opening packed dataset at {}: {e}", data_dir.display()))?;
     let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
 
+    let extra_vfs_roots: Vec<PathBuf> = packed
+        .as_ref()
+        .map(|p| p.extra_data_dirs().to_vec())
+        .unwrap_or_default();
     let (vfs_res, vfs_ms, lazy_ms, esm_res, esm_ms) = if packed.is_some() && preload_lazy_packs {
         std::thread::scope(|scope| {
-            let h_vfs = scope.spawn(|| {
+            let extra_ref = &extra_vfs_roots;
+            let h_vfs = scope.spawn(move || {
                 let t = Instant::now();
-                let r = Vfs::open(data_dir);
+                let r = Vfs::open_with_extra_roots(data_dir, extra_ref);
                 (r, t.elapsed().as_secs_f64() * 1000.0)
             });
             let packed_ref = packed.as_ref();
@@ -6985,7 +7105,7 @@ fn load_boot_data(
         })
     } else {
         let t_vfs = Instant::now();
-        let vr = Vfs::open(data_dir);
+        let vr = Vfs::open_with_extra_roots(data_dir, &extra_vfs_roots);
         let v_ms = t_vfs.elapsed().as_secs_f64() * 1000.0;
         let t_esm = Instant::now();
         let er = match vr.as_ref() {
@@ -6996,7 +7116,10 @@ fn load_boot_data(
         (vr, v_ms, 0.0, er, e_ms)
     };
 
-    let vfs = vfs_res.map_err(|e| format!("error opening VFS at {}: {e}", data_dir.display()))?;
+    let mut vfs = vfs_res.map_err(|e| format!("error opening VFS at {}: {e}", data_dir.display()))?;
+    if let Some(ds) = packed.as_ref() {
+        ds.attach_to_vfs(&mut vfs);
+    }
     let (mut esm, mut source_label) = esm_res?;
 
     // Standard Bethesda `.esp` plugin load order: auto-discover `Data/plugins.txt` + repeatable `--plugin`.
@@ -7195,7 +7318,8 @@ fn main() {
         }));
 
         let splash_tex = PackedDataset::try_open_textures(&args.data_dir);
-        let main_title_music_path = find_special_music_mp3(&args.data_dir, "MainTitle.mp3");
+        let preboot_roots = PackedDataset::discover_data_roots(&args.data_dir);
+        let main_title_music_path = find_special_music_mp3_in_roots(&preboot_roots, "MainTitle.mp3");
         let empty_vfs = Vfs::empty();
         let splash_bd = resolve_main_backdrop_path(&empty_vfs, splash_tex.as_ref());
 
@@ -7739,6 +7863,14 @@ fn main() {
         return;
     }
 
+    if args.test_m7b {
+        if let Err(e) = m7b_test::run_test_m7b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M7b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_m8b {
         if let Err(e) = m8b_test::run_test_m8b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M8b E2E verification FAILED: {e}");
@@ -8144,7 +8276,7 @@ fn main() {
 
     // Session-scoped generic Mojave `XTEL` portal graph & cross-cell actor mesh cache
     let t_portal = Instant::now();
-    let portal_graph = CellPortalGraph::from_esm(&esm);
+    let portal_graph = Arc::new(CellPortalGraph::from_esm(&esm));
     let portal_ms = t_portal.elapsed().as_secs_f64() * 1000.0;
     let mut actor_templates = ActorTemplateCache::new();
 
@@ -8162,7 +8294,7 @@ fn main() {
      -> Result<ActiveWorld, String> {
         let target = CellTarget::parse(cell_spec);
         let t_scene = Instant::now();
-        let (mut scene, world_streamer) = load_scene_and_streamer(
+        let (mut scene, world_streamer) = load_scene_and_streamer_filtered(
             packed.as_ref(),
             &vfs,
             &esm,
@@ -8170,6 +8302,7 @@ fn main() {
             &target,
             args.radius,
             nif_cache_ref,
+            Some(rpg_st),
         )
         .map_err(|e| format!("error loading cell '{cell_spec}': {e}"))?;
 
@@ -10130,7 +10263,8 @@ fn main() {
             }
             Some("pipboy-radio") => {
                 shot_radio_station = RadioStation::MojaveRadio;
-                let tracks = find_mojave_radio_mp3s(&args.data_dir);
+                let roots = effective_data_roots(&args.data_dir, packed.as_ref());
+                let tracks = find_mojave_radio_mp3s_in_roots(&roots);
                 shot_radio_track = tracks
                     .first()
                     .and_then(|p| p.file_stem())
@@ -11382,7 +11516,8 @@ fn main() {
             args.world.as_str()
         };
         let shot_radio_tracks = if matches!(args.screenshot_ui.as_deref(), Some("pipboy-radio")) {
-            find_mojave_radio_mp3s(&args.data_dir)
+            let roots = effective_data_roots(&args.data_dir, packed.as_ref());
+            find_mojave_radio_mp3s_in_roots(&roots)
         } else {
             Vec::new()
         };
@@ -11519,11 +11654,13 @@ fn main() {
     }
 
     // Initialize non-blocking SDL2 audio (Main Title + Intro Slideshow + Ambient + Mojave Music Radio)
-    let main_title_music_path =
-        preboot_title_music.or_else(|| find_special_music_mp3(&args.data_dir, "MainTitle.mp3"));
-    let intro_music_path = find_special_music_mp3(&args.data_dir, "mus_endgameslideshow.mp3");
-    let ambient_music_path = find_ambient_music_mp3(&args.data_dir);
-    let mojave_radio_tracks = find_mojave_radio_mp3s(&args.data_dir);
+    let data_roots = effective_data_roots(&args.data_dir, packed.as_ref());
+    let main_title_music_path = preboot_title_music
+        .or_else(|| find_special_music_mp3_in_roots(&data_roots, "MainTitle.mp3"));
+    let intro_music_path =
+        find_special_music_mp3_in_roots(&data_roots, "mus_endgameslideshow.mp3");
+    let ambient_music_path = find_ambient_music_mp3_in_roots(&data_roots);
+    let mojave_radio_tracks = find_mojave_radio_mp3s_in_roots(&data_roots);
     let mut radio_mgr = RadioManager::from_esm(&esm, &mojave_radio_tracks);
     let default_radio_station_id = radio_mgr.all_stations().first().map(|s| s.base_id);
     let mut radio_waiting_for_dj = false;
@@ -11940,7 +12077,7 @@ fn main() {
     if let Some(aw) = active_world.as_mut() {
         apply_world_environment(&esm, &aw.scene, &aw.world_edid, &mut weather_engine, &mut aw.director, true);
     }
-    let mut music_director = MusicDirector::from_data_dir(&args.data_dir);
+    let mut music_director = MusicDirector::from_data_dirs(&data_roots);
     let mut active_explosions: Vec<ExplosionEffect> = Vec::new();
     let mut last_npc_gun_sfx = 0.0f64;
     let mut last_script_autosave = -60.0f64;
@@ -12726,7 +12863,8 @@ fn main() {
                         } else {
                             sd.world_edid.clone()
                         };
-                        match load_scene_and_streamer(
+                        let loaded_rpg = sd.into_rpg_state(&esm);
+                        match load_scene_and_streamer_filtered(
                             packed.as_ref(),
                             &vfs,
                             &esm,
@@ -12734,9 +12872,10 @@ fn main() {
                             &target,
                             args.radius,
                             &mut nif_cache,
+                            Some(&loaded_rpg),
                         ) {
                             Ok((mut next_scene, next_streamer)) => {
-                                rpg = sd.into_rpg_state(&esm);
+                                rpg = loaded_rpg;
                                 let _ = reconcile_scene_actors(
                                     &mut next_scene,
                                     &esm,
@@ -17477,7 +17616,7 @@ fn main() {
         if deferred_dir_out.request_exit_game {
             mouse_captured = false;
             window.set_relative_mouse(false);
-            if let Some(p) = find_special_music_mp3(&args.data_dir, "EndCredits.mp3") {
+            if let Some(p) = find_special_music_mp3_in_roots(&data_roots, "EndCredits.mp3") {
                 audio.set_radio_mode(false);
                 audio.start_music_file(&p, 0.42);
             }
@@ -17607,7 +17746,8 @@ fn main() {
             } else {
                 sd.world_edid.clone()
             };
-            match load_scene_and_streamer(
+            let loaded_rpg = sd.into_rpg_state(&esm);
+            match load_scene_and_streamer_filtered(
                 packed.as_ref(),
                 &vfs,
                 &esm,
@@ -17615,9 +17755,10 @@ fn main() {
                 &next_target,
                 args.radius,
                 &mut nif_cache,
+                Some(&loaded_rpg),
             ) {
                 Ok((mut next_scene, next_streamer)) => {
-                    rpg = sd.into_rpg_state(&esm);
+                    rpg = loaded_rpg;
                     let _ = reconcile_scene_actors(
                         &mut next_scene,
                         &esm,
@@ -17865,13 +18006,14 @@ fn main() {
                         &vfs,
                         tex_pack,
                     );
-                    if let Ok((mut next_scene, next_streamer)) = load_door_and_streamer(
+                    if let Ok((mut next_scene, next_streamer)) = load_door_and_streamer_filtered(
                         packed.as_ref(),
                         &vfs,
                         &esm,
                         dest_target,
                         args.radius,
                         &mut nif_cache,
+                        Some(&rpg),
                     ) {
                         let _ = transfer_followers_through_portal(
                             scene,
@@ -17996,7 +18138,7 @@ fn main() {
                 tex_pack,
             );
             let next_target = CellTarget::Grid(ft_dest.grid.0, ft_dest.grid.1);
-            match load_scene_and_streamer(
+            match load_scene_and_streamer_filtered(
                 packed.as_ref(),
                 &vfs,
                 &esm,
@@ -18004,6 +18146,7 @@ fn main() {
                 &next_target,
                 args.radius,
                 &mut nif_cache,
+                Some(&rpg),
             ) {
                 Ok((mut next_scene, mut next_streamer)) => {
                     hour = (hour + ft_dest.travel_hours).rem_euclid(24.0);
@@ -18144,7 +18287,7 @@ fn main() {
                 tex_pack,
             );
             let next_target = CellTarget::parse(&dest_cell);
-            match load_scene_and_streamer(
+            match load_scene_and_streamer_filtered(
                 packed.as_ref(),
                 &vfs,
                 &esm,
@@ -18152,6 +18295,7 @@ fn main() {
                 &next_target,
                 args.radius,
                 &mut nif_cache,
+                Some(&rpg),
             ) {
                 Ok((mut next_scene, next_streamer)) => {
                     let _ = transfer_followers_through_portal(
@@ -19327,13 +19471,14 @@ fn main() {
                                 );
 
                                 let t_door = Instant::now();
-                                match load_door_and_streamer(
+                                match load_door_and_streamer_filtered(
                                     packed.as_ref(),
                                     &vfs,
                                     &esm,
                                     dest_target,
                                     args.radius,
                                     &mut nif_cache,
+                                    Some(&rpg),
                                 ) {
                                     Ok((mut next_scene, next_streamer)) => {
                                         let _ = transfer_followers_through_portal(
@@ -20782,13 +20927,14 @@ fn main() {
                 );
             }
             if let Some((tp_target, tp_pos, tp_yaw_deg, with_fade)) = dir_out.player_teleport {
-                if let Ok((mut next_scene, mut next_streamer)) = load_door_and_streamer(
+                if let Ok((mut next_scene, mut next_streamer)) = load_door_and_streamer_filtered(
                     packed.as_ref(),
                     &vfs,
                     &esm,
                     &tp_target,
                     args.radius,
                     &mut nif_cache,
+                    Some(&rpg),
                 ) {
                     let yaw_deg = tp_yaw_deg.unwrap_or(player.yaw_deg);
                     let _ = transfer_followers_through_portal(
@@ -21184,7 +21330,7 @@ fn main() {
             if dir_out.request_exit_game {
                 mouse_captured = false;
                 window.set_relative_mouse(false);
-                if let Some(p) = find_special_music_mp3(&args.data_dir, "EndCredits.mp3") {
+                if let Some(p) = find_special_music_mp3_in_roots(&data_roots, "EndCredits.mp3") {
                     audio.set_radio_mode(false);
                     audio.start_music_file(&p, 0.42);
                 }
@@ -21938,8 +22084,16 @@ fn main() {
                 packed.as_ref().and_then(PackedDataset::world_lod),
                 packed.is_some(),
             );
-            if let (Some(streamer), Some(mgr)) = (world_streamer.as_mut(), world_lod.as_ref()) {
-                streamer.record_lod_bytes(mgr.stats.memory_bytes.max(renderer.lod_vram_bytes()));
+            if let Some(streamer) = world_streamer.as_mut() {
+                if let Some(mgr) = world_lod.as_ref() {
+                    streamer.record_lod_bytes(mgr.stats.memory_bytes.max(renderer.lod_vram_bytes()));
+                }
+                if let Some(ds) = packed.as_ref() {
+                    if let Some(st) = ds.statics() {
+                        streamer.record_statics_lru_bytes(st.cached_bytes());
+                    }
+                    streamer.record_index_bytes(ds.manifest().index_bytes as usize);
+                }
             }
             let imad = director.sample_imad(&esm);
             let mut camera = if *third_person && dialogue_cam.is_none() && !wakeup_active {
