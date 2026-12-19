@@ -15,11 +15,43 @@ use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
 use crate::navmesh::NavMeshGraph;
-use crate::physics::SpatialCollider;
+use crate::physics::{actor_capsule_dims, SpatialCollider};
 use crate::portal::{CellPortalGraph, PortalHop, PortalNode};
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::{Scene, SceneMarker};
 use crate::script::PLAYER_REF_ID;
+
+/// Wrap an angle in radians to `[-PI, PI]`.
+#[inline]
+pub fn wrap_angle_rad(angle: f32) -> f32 {
+    let mut diff = angle % std::f32::consts::TAU;
+    if diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    } else if diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    diff
+}
+
+/// Canonical unit world XY forward direction `(fx, fy)` for an actor at `yaw_rad`.
+/// Creatures face local `+Y` (`(sin(yaw), cos(yaw))`); humanoid skeletons face local `-X`
+/// (`(-cos(yaw), sin(yaw))`) under `Mat3::from_refr_euler(0, 0, yaw)`.
+#[inline]
+pub fn actor_forward_xy(yaw_rad: f32, is_creature: bool) -> (f32, f32) {
+    let (s, c) = yaw_rad.sin_cos();
+    if is_creature {
+        (s, c)
+    } else {
+        (-c, s)
+    }
+}
+
+/// Canonical unit world XY right direction `(rx, ry)` (`forward x +Z`) for an actor at `yaw_rad`.
+#[inline]
+pub fn actor_right_xy(yaw_rad: f32, is_creature: bool) -> (f32, f32) {
+    let (fx, fy) = actor_forward_xy(yaw_rad, is_creature);
+    (fy, -fx)
+}
 
 /// Compute actor `yaw_rad` so that an actor faces world direction `(dx, dy)`.
 /// Matches `compute_dialogue_camera_target`: creatures face local `+Y` (`dx.atan2(dy)`),
@@ -38,17 +70,72 @@ pub fn actor_facing_yaw_rad(dx: f32, dy: f32, is_creature: bool) -> f32 {
 /// Smoothly rotate `current` yaw toward `target` yaw by at most `max_delta` radians.
 #[inline]
 pub fn slerp_yaw_rad(current: f32, target: f32, max_delta: f32) -> f32 {
-    let mut diff = (target - current) % std::f32::consts::TAU;
-    if diff > std::f32::consts::PI {
-        diff -= std::f32::consts::TAU;
-    } else if diff < -std::f32::consts::PI {
-        diff += std::f32::consts::TAU;
-    }
+    let diff = wrap_angle_rad(target - current);
     if diff.abs() <= max_delta {
         target
     } else {
         current + diff.signum() * max_delta
     }
+}
+
+/// Direct an actor's head (and optionally root body when idle and `|rel_yaw| > 42°`) toward
+/// `target_eye_pos`. Never modifies root `rt.yaw_rad` while dead/inactive or while in
+/// `Walk | Follow | Chase | Attack | Sit`.
+pub fn apply_actor_gaze_toward(
+    rt: &mut ActorRuntime,
+    actor: &ActorInstance,
+    target_eye_pos: Vec3,
+    dt: f32,
+    pivot_rate: f32,
+) {
+    if !rt.is_alive_active() {
+        rt.target_head_yaw_rad = 0.0;
+        rt.target_head_pitch_rad = 0.0;
+        return;
+    }
+    let dx = target_eye_pos.x - rt.pos.x;
+    let dy = target_eye_pos.y - rt.pos.y;
+    let hdist = dx.hypot(dy);
+    if hdist < 1e-2 {
+        return;
+    }
+    let sc = if rt.scale_override.is_finite() && rt.scale_override > 0.1 {
+        rt.scale_override.clamp(0.2, 4.0)
+    } else {
+        1.0
+    };
+    let eye_frac = if actor.is_creature { 0.68 } else { 0.86 };
+    let eye_z = rt.pos.z + (actor.local_height * eye_frac).max(24.0) * sc;
+    let dz = target_eye_pos.z - eye_z;
+
+    let desired_yaw = actor_facing_yaw_rad(dx, dy, actor.is_creature);
+    let mut rel_yaw = wrap_angle_rad(desired_yaw - rt.yaw_rad);
+    let rel_pitch = dz.atan2(hdist);
+
+    const MAX_HEAD_YAW: f32 = 0.96; // ~55 deg
+    const MAX_HEAD_PITCH: f32 = 0.49; // ~28 deg
+    const PIVOT_THRESHOLD: f32 = 0.733; // ~42 deg
+
+    let body_locked = matches!(
+        rt.state,
+        ActorAiState::Walk
+            | ActorAiState::Follow
+            | ActorAiState::Chase
+            | ActorAiState::Attack
+            | ActorAiState::Sit
+    );
+    if !body_locked && rel_yaw.abs() > PIVOT_THRESHOLD && pivot_rate > 0.0 {
+        let step = if dt > 0.0 { dt * pivot_rate } else { std::f32::consts::PI };
+        let prev = rt.yaw_rad;
+        rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, step);
+        if (rt.yaw_rad - prev).abs() > 1e-5 {
+            rt.update_aabb_public(actor);
+        }
+        rel_yaw = wrap_angle_rad(desired_yaw - rt.yaw_rad);
+    }
+
+    rt.target_head_yaw_rad = rel_yaw.clamp(-MAX_HEAD_YAW, MAX_HEAD_YAW);
+    rt.target_head_pitch_rad = rel_pitch.clamp(-MAX_HEAD_PITCH, MAX_HEAD_PITCH);
 }
 
 /// Ambient `HELLO` voice bark emitted when the player approaches a friendly NPC.
@@ -901,21 +988,29 @@ impl RadiantAiState {
                 events.furniture_updates.push((actor.form_id, cur_seated_furn));
             }
 
-            // 4. Continuous gaze tracking (`Look` target takes priority, else near-player head tracking)
+            // 4. Continuous gaze tracking (`Look` target takes priority, else near-player head tracking).
+            // Never twists root body yaw while walking/chasing/seated; tracks via clamped head/neck/spine2 yaw+pitch.
+            rt.target_head_yaw_rad = 0.0;
+            rt.target_head_pitch_rad = 0.0;
+            let player_eye_pos =
+                Vec3::new(player_foot_pos.x, player_foot_pos.y, player_foot_pos.z + 104.0);
             if let Some(look_id) = self.actors[i].look_target_ref_id {
-                let look_pos = if look_id == PLAYER_REF_ID {
-                    Some(player_foot_pos)
+                let look_eye = if look_id == PLAYER_REF_ID {
+                    Some(player_eye_pos)
                 } else {
                     self.resolve_ref_position(Some(look_id), &actor_positions, scene)
+                        .map(|lp| {
+                            let h = scene
+                                .actors
+                                .iter()
+                                .find(|a| a.form_id == look_id)
+                                .map(|a| a.local_height * if a.is_creature { 0.68 } else { 0.86 })
+                                .unwrap_or(64.0);
+                            Vec3::new(lp.x, lp.y, lp.z + h)
+                        })
                 };
-                if let Some(lp) = look_pos {
-                    let target_yaw = actor_facing_yaw_rad(
-                        lp.x - rt.pos.x,
-                        lp.y - rt.pos.y,
-                        actor.is_creature,
-                    );
-                    rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, target_yaw, dt * 5.2);
-                    rt.update_aabb_public(actor);
+                if let Some(lp) = look_eye {
+                    apply_actor_gaze_toward(rt, actor, lp, dt, 5.2);
                 }
             } else if dist_to_player <= 350.0
                 && !matches!(
@@ -926,14 +1021,9 @@ impl RadiantAiState {
                         | ActorAiState::Attack
                 )
             {
-                let target_yaw = actor_facing_yaw_rad(
-                    player_foot_pos.x - rt.pos.x,
-                    player_foot_pos.y - rt.pos.y,
-                    actor.is_creature,
-                );
-                rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, target_yaw, dt * 3.8);
-                rt.update_aabb_public(actor);
+                apply_actor_gaze_toward(rt, actor, player_eye_pos, dt, 3.8);
             }
+            rt.slew_head_gaze(dt);
 
             // 5. Ambient `HELLO` voice bark + subtitle when player approaches (`<= 260u`)
             self.maybe_emit_ambient_bark(
@@ -1612,16 +1702,17 @@ impl RadiantAiState {
 
         // If on a real NavMesh, follow the NavMesh geometry directly (with vertical snap);
         // otherwise use horizontal capsule collision sliding so off-mesh NPCs don't clip walls.
+        let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
         let (final_xy, nav_z) = if let Some((_, proj)) = self.navmesh.find_nearest_triangle(candidate)
         {
             if horiz_dist(candidate, proj) <= 44.0 && (proj.z - rt.pos.z).abs() <= 110.0 {
                 (Vec3::new(candidate.x, candidate.y, proj.z), Some(proj.z))
             } else {
-                let slid = collider.resolve_capsule_horizontal(candidate, 22.0, 90.0, 28.0);
+                let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
                 (slid, None)
             }
         } else {
-            let slid = collider.resolve_capsule_horizontal(candidate, 22.0, 90.0, 28.0);
+            let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
             (slid, None)
         };
 
@@ -1956,7 +2047,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 100.0, 112.0),

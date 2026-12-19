@@ -12,7 +12,9 @@ use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::lip::parse_fnv_lip;
 use openbryo_formats::lod::{load_lod_tile_from_vfs, LodTileKind, WorldLodCatalog};
 use openbryo_formats::math::{Aabb, Vec3};
-use openbryo_formats::nif::{parse_nif, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
+use openbryo_formats::nif::{
+    is_solid_world_layer, parse_nif, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions,
+};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
 use openbryo_world::scene::{
@@ -27,7 +29,9 @@ use crate::obcell::write_scene_file_with_statics;
 use crate::obidx::write_esm_index_file;
 use crate::oblod::{write_lod_pack, LodPackWorldInput};
 use crate::obmsh::{write_mesh_pack, PackedMesh};
-use crate::obstm::{StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef};
+use crate::obstm::{
+    StaticCollisionTri, StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef,
+};
 use crate::obtex::write_texture_pack;
 use crate::obvid::try_transcode_intro_video;
 use crate::obvox::{make_voice_pack_key, write_lip_pack, write_voice_pack, VoiceFormat};
@@ -1815,6 +1819,19 @@ impl StaticMeshRegistry {
                 parsed_fallback.as_ref()
             };
             let entry = if let Some(nif) = nif_opt {
+                let has_bhk = nif.has_bhk;
+                let collision_tris: Vec<StaticCollisionTri> = if has_bhk {
+                    nif.collisions
+                        .iter()
+                        .filter(|c| is_solid_world_layer(c.layer))
+                        .map(|c| StaticCollisionTri {
+                            verts: c.verts,
+                            material: c.material,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let (orig_aabb, mut batches) = build_local_nif_batches(nif, alt_textures);
                 let local_diag = if orig_aabb.is_valid() {
                     orig_aabb.max.sub(orig_aabb.min).length()
@@ -1825,7 +1842,7 @@ impl StaticMeshRegistry {
                     optimize_local_static_batch(b, lod_bucket, lod_ratio, local_diag);
                 }
                 batches.retain(|b| !b.vertices.is_empty() && !b.indices.is_empty());
-                if batches.is_empty() {
+                if batches.is_empty() && collision_tris.is_empty() {
                     None
                 } else {
                     let mut union_aabb = Aabb::EMPTY;
@@ -1845,6 +1862,13 @@ impl StaticMeshRegistry {
                             layer: b.layer,
                         });
                     }
+                    if !union_aabb.is_valid() {
+                        for ct in &collision_tris {
+                            for &v in &ct.verts {
+                                union_aabb.expand(v);
+                            }
+                        }
+                    }
                     let label = if alt_textures.is_empty() {
                         model_path.to_string()
                     } else {
@@ -1856,6 +1880,8 @@ impl StaticMeshRegistry {
                         &StaticMesh {
                             aabb: union_aabb,
                             batches,
+                            has_bhk,
+                            collision_tris,
                         },
                     )?;
                     Some(RegisteredStaticMesh {

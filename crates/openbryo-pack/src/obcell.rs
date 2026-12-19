@@ -26,7 +26,8 @@ use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
     DoorInstance, FurnitureInstance, PointLight, Scene, SceneMarker, SceneStats,
-    TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
+    SwingDoorInstance, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
+    WorldItemInstance,
 };
 use openbryo_world::terrain::TerrainHeightMap;
 use openbryo_world::{AlphaMode, MeshBatch, Vertex};
@@ -404,6 +405,21 @@ pub fn encode_scene_raw_v17(
         w.write_f32(wp.min_y);
         w.write_f32(wp.max_y);
         w.write_opt_u32(wp.water_id);
+    }
+
+    // Pack v22+ trailing non-`XTEL` swinging doors
+    w.write_u32(scene.swing_doors.len() as u32);
+    for sd in &scene.swing_doors {
+        w.write_u32(sd.refr_form_id);
+        w.write_u32(sd.base_id);
+        w.write_str(&sd.name);
+        w.write_vec3(sd.pos);
+        w.write_f32(sd.rot_z);
+        w.write_aabb(&sd.aabb);
+        w.write_opt_str(sd.open_sound_path.as_deref());
+        w.write_opt_str(sd.close_sound_path.as_deref());
+        write_opt_lock(&mut w, sd.lock);
+        w.write_opt_u32(sd.owner_id);
     }
 
     w.into_bytes()
@@ -1082,6 +1098,33 @@ fn decode_scene_raw(
                 }
                 let mesh = sp.get(inst.mesh_id)?;
                 let xf = refr_transform(inst.pos, inst.rot, inst.scale);
+                let use_bhk_collider = inst.collidable && mesh.has_bhk;
+                let use_visual_collider = inst.collidable && !mesh.has_bhk;
+                if use_bhk_collider {
+                    for ct in &mesh.collision_tris {
+                        let v0 = xf.transform_point(ct.verts[0]);
+                        let v1 = xf.transform_point(ct.verts[1]);
+                        let v2 = xf.transform_point(ct.verts[2]);
+                        let cross = v1.sub(v0).cross(v2.sub(v0));
+                        let area2 = cross.length();
+                        if area2.is_finite() && area2 >= 1e-2 {
+                            collider_tris.push(ColliderTri {
+                                v0,
+                                v1,
+                                v2,
+                                normal: cross.scale(1.0 / area2),
+                                min_x: v0.x.min(v1.x).min(v2.x),
+                                max_x: v0.x.max(v1.x).max(v2.x),
+                                min_y: v0.y.min(v1.y).min(v2.y),
+                                max_y: v0.y.max(v1.y).max(v2.y),
+                                min_z: v0.z.min(v1.z).min(v2.z),
+                                max_z: v0.z.max(v1.z).max(v2.z),
+                                havok_material: ct.material,
+                                refr_form_id: inst.refr_form_id,
+                            });
+                        }
+                    }
+                }
                 let is_prop_tier = !is_interior && inst.lod_tier > 0;
                 let max_draw_dist = if is_prop_tier {
                     UNIFIED_PROP_DRAW_DIST
@@ -1138,7 +1181,7 @@ fn decode_scene_raw(
                     for &idx in &sb.indices {
                         dst.indices.push(base_u32 + idx);
                     }
-                    if inst.collidable && matches!(sb.alpha_mode, AlphaMode::Opaque) {
+                    if use_visual_collider && matches!(sb.alpha_mode, AlphaMode::Opaque) {
                         for tri in sb.indices.chunks_exact(3) {
                             let i0 = base + tri[0] as usize;
                             let i1 = base + tri[1] as usize;
@@ -1164,6 +1207,8 @@ fn decode_scene_raw(
                                         max_y: v0.y.max(v1.y).max(v2.y),
                                         min_z: v0.z.min(v1.z).min(v2.z),
                                         max_z: v0.z.max(v1.z).max(v2.z),
+                                        havok_material: 0,
+                                        refr_form_id: inst.refr_form_id,
                                     });
                                 }
                             }
@@ -1199,6 +1244,29 @@ fn decode_scene_raw(
             });
         }
         ews
+    } else {
+        Vec::new()
+    };
+    let swing_doors = if version >= 22 && r.remaining() >= 4 {
+        let sd_len = r.read_u32()? as usize;
+        let mut sds = Vec::with_capacity(sd_len.min(4096));
+        for _ in 0..sd_len {
+            sds.push(SwingDoorInstance {
+                refr_form_id: r.read_u32()?,
+                base_id: r.read_u32()?,
+                name: r.read_str()?,
+                pos: r.read_vec3()?,
+                rot_z: r.read_f32()?,
+                aabb: r.read_aabb()?,
+                open_sound_path: r.read_opt_str()?,
+                close_sound_path: r.read_opt_str()?,
+                lock: read_opt_lock(&mut r)?,
+                owner_id: r.read_opt_u32()?,
+                is_open: false,
+                open_progress: 0.0,
+            });
+        }
+        sds
     } else {
         Vec::new()
     };
@@ -1262,6 +1330,7 @@ fn decode_scene_raw(
         batches,
         point_lights,
         doors,
+        swing_doors,
         actors,
         world_items,
         containers,
@@ -2624,7 +2693,7 @@ mod tests {
             }],
             building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider,
             default_camera: CameraSpawn {
                 pos: Vec3::new(20.0, 20.0, 118.0),
@@ -2740,7 +2809,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 100.0, 80.0),
@@ -2877,6 +2946,8 @@ mod tests {
                 aabb: local_aabb,
                 max_draw_dist: 0.0,
             }],
+            has_bhk: false,
+            collision_tris: Vec::new(),
         };
 
         let obstm_path = std::env::temp_dir().join(format!(
@@ -3017,7 +3088,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
-            extra_water_planes: Vec::new(),
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
             collider,
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 200.0, 150.0),

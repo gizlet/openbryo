@@ -18,16 +18,15 @@ use crate::actors::{build_actor_instances, ActorInstance};
 use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
-    build_door_instances, collect_unique_nif_paths, compact_building_footprints,
-    compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats,
-    is_refr_initially_enabled, try_build_activator,
-    try_build_container, try_build_furniture, try_build_terminal, try_extract_building_footprint,
+    build_door_instances, build_swing_door_instances, collect_unique_nif_paths,
+    compact_building_footprints, compute_exterior_walk_spawn, emit_refr, finalize_batches,
+    finalize_stats, is_refr_initially_enabled, try_build_activator, try_build_container,
+    try_build_furniture, try_build_terminal, try_extract_building_footprint,
     try_extract_point_light, try_extract_pwat_plane, try_extract_scene_marker,
-    try_extract_trigger_volume,
-    try_promote_scripted_target_bottle, ActivatorInstance, BatchBuilder, BatchKey,
-    ContainerInstance, DoorInstance, FurnitureInstance, NifCache, PointLight, Scene, SceneMarker,
-    SceneStats, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
-    WorldItemInstance,
+    try_extract_trigger_volume, try_promote_scripted_target_bottle, ActivatorInstance,
+    BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance, NifCache,
+    PointLight, Scene, SceneMarker, SceneStats, SwingDoorInstance, TargetBottleInstance,
+    TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
 use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
 use crate::{MeshBatch, Vertex};
@@ -190,9 +189,11 @@ pub struct CellChunk {
     pub extra_water_planes: Vec<WaterPlane>,
     pub terrain_heights: Option<Vec<f32>>,
     pub batches: Vec<MeshBatch>,
-    pub collider_tris: Vec<[Vec3; 3]>,
+    /// Tagged collider triangles `(verts, havok_material, refr_form_id)`.
+    pub collider_tris: Vec<([Vec3; 3], u8, u32)>,
     pub point_lights: Vec<PointLight>,
     pub doors: Vec<DoorInstance>,
+    pub swing_doors: Vec<SwingDoorInstance>,
     pub actors: Vec<ActorInstance>,
     pub world_items: Vec<WorldItemInstance>,
     pub containers: Vec<ContainerInstance>,
@@ -216,11 +217,11 @@ impl CellChunk {
     /// Convert a pre-baked 1×1 exterior `.obcell` `Scene` into a streamable `CellChunk`.
     pub fn from_tile_scene(grid: (i32, i32), scene: Scene) -> Self {
         let terrain_heights = scene.collider.terrain().cells().get(&grid).cloned();
-        let collider_tris: Vec<[Vec3; 3]> = scene
+        let collider_tris: Vec<([Vec3; 3], u8, u32)> = scene
             .collider
             .raw_triangles()
             .iter()
-            .map(|t| [t.v0, t.v1, t.v2])
+            .map(|t| ([t.v0, t.v1, t.v2], t.havok_material, t.refr_form_id))
             .collect();
         let label = strip_grid_suffix(&scene.display_name);
         Self {
@@ -235,6 +236,7 @@ impl CellChunk {
             collider_tris,
             point_lights: scene.point_lights,
             doors: scene.doors,
+            swing_doors: scene.swing_doors,
             actors: scene.actors,
             world_items: scene.world_items,
             containers: scene.containers,
@@ -269,7 +271,7 @@ impl CellChunk {
         for b in &self.batches {
             total += batch_bytes(b);
         }
-        total += self.collider_tris.len() * 36;
+        total += self.collider_tris.len() * 44;
         for a in &self.actors {
             total += 256;
             for b in &a.batches {
@@ -982,6 +984,7 @@ impl WorldStreamer {
         let mut world_aabb = Aabb::EMPTY;
         let mut point_lights = Vec::new();
         let mut door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
+        let mut swing_door_refrs: Vec<(&PlacedRef, Aabb)> = Vec::new();
         let mut world_items = Vec::new();
         let mut target_bottles = Vec::new();
         let mut containers = Vec::new();
@@ -1050,6 +1053,13 @@ impl WorldStreamer {
                 );
                 if refr.xtel.is_some() {
                     door_refrs.push((refr, aabb));
+                } else if esm
+                    .base_objects
+                    .get(&refr.base_id)
+                    .map(|b| &b.sig == b"DOOR")
+                    .unwrap_or(false)
+                {
+                    swing_door_refrs.push((refr, aabb));
                 }
                 if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                     containers.push(cont);
@@ -1077,12 +1087,13 @@ impl WorldStreamer {
         }
 
         let doors = build_door_instances(vfs, esm, &door_refrs, None);
+        let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, None);
         let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
         let batches = finalize_batches(builders, terrain_batches);
-        let collider_tris: Vec<[Vec3; 3]> = chunk_collider
+        let collider_tris: Vec<([Vec3; 3], u8, u32)> = chunk_collider
             .raw_triangles()
             .iter()
-            .map(|t| [t.v0, t.v1, t.v2])
+            .map(|t| ([t.v0, t.v1, t.v2], t.havok_material, t.refr_form_id))
             .collect();
 
         Ok(Some(CellChunk {
@@ -1097,6 +1108,7 @@ impl WorldStreamer {
             collider_tris,
             point_lights,
             doors,
+            swing_doors,
             actors,
             world_items,
             containers,
@@ -1139,6 +1151,7 @@ impl WorldStreamer {
         let mut collider = SpatialCollider::default();
         let mut point_lights = Vec::new();
         let mut doors = Vec::new();
+        let mut swing_doors = Vec::new();
         let mut actors = Vec::new();
         let mut world_items = Vec::new();
         let mut target_bottles = Vec::new();
@@ -1156,6 +1169,7 @@ impl WorldStreamer {
         let mut seen_water_planes: HashSet<(u32, u32, u32)> = HashSet::new();
 
         let mut seen_doors: HashSet<u32> = HashSet::new();
+        let mut seen_swing_doors: HashSet<u32> = HashSet::new();
         let mut seen_actors: HashSet<u32> = HashSet::new();
         let mut seen_items: HashSet<u32> = HashSet::new();
         let mut seen_conts: HashSet<u32> = HashSet::new();
@@ -1193,13 +1207,18 @@ impl WorldStreamer {
                 }
             }
             batches.extend(ch.batches.iter().cloned());
-            for &[v0, v1, v2] in &ch.collider_tris {
-                collider.add_triangle(v0, v1, v2);
+            for &([v0, v1, v2], mat, rid) in &ch.collider_tris {
+                collider.add_triangle_tagged(v0, v1, v2, mat, rid);
             }
             point_lights.extend(ch.point_lights.iter().copied());
             for d in &ch.doors {
                 if seen_doors.insert(d.form_id) {
                     doors.push(d.clone());
+                }
+            }
+            for sd in &ch.swing_doors {
+                if seen_swing_doors.insert(sd.refr_form_id) {
+                    swing_doors.push(sd.clone());
                 }
             }
             for a in &ch.actors {
@@ -1288,6 +1307,27 @@ impl WorldStreamer {
         let default_camera =
             compute_exterior_walk_spawn(cx, cy, &[], &[], &doors, &actors, &collider);
 
+        // Emit per-cell WaterPlanes for neighbor tiles whose water height differs from center cell.
+        for k in &keys {
+            let ch = &self.chunks[k];
+            if let (Some(cwh), Some(primary_wh)) = (ch.water_height, water_height) {
+                if (cwh - primary_wh).abs() > 0.5 {
+                    let wp = WaterPlane {
+                        height: cwh,
+                        min_x: k.0 as f32 * CELL_SIZE,
+                        max_x: (k.0 + 1) as f32 * CELL_SIZE,
+                        min_y: k.1 as f32 * CELL_SIZE,
+                        max_y: (k.1 + 1) as f32 * CELL_SIZE,
+                        water_id: ch.water_id,
+                    };
+                    let key = (wp.height.to_bits(), wp.min_x.to_bits(), wp.min_y.to_bits());
+                    if seen_water_planes.insert(key) {
+                        extra_water_planes.push(wp);
+                    }
+                }
+            }
+        }
+
         let water = water_height.map(|wh| WaterPlane {
             height: wh,
             min_x,
@@ -1314,6 +1354,7 @@ impl WorldStreamer {
             batches,
             point_lights,
             doors,
+            swing_doors,
             actors,
             world_items,
             containers,
@@ -1372,6 +1413,7 @@ mod tests {
             collider_tris: Vec::new(),
             point_lights: Vec::new(),
             doors: Vec::new(),
+            swing_doors: Vec::new(),
             actors: Vec::new(),
             world_items: Vec::new(),
             containers: Vec::new(),

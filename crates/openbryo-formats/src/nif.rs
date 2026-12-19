@@ -3,8 +3,13 @@
 use std::collections::HashMap;
 
 use crate::kf::KfClip;
-use crate::math::{Mat3, Transform, Vec2, Vec3};
+use crate::math::{Mat3, Quat, Transform, Vec2, Vec3};
 use crate::{normalize_vfs_path, FormatError, Result};
+
+/// Conversion factor from Fallout: New Vegas Havok physics units to NIF / Gamebryo world units.
+/// Verified against live NIFs (`ball01.nif`, `nv_deathclawsign.nif`, `nvnelliscrate.nif`, `anvil01.nif`).
+/// Distinct from display `UNITS_PER_METER = 70.0`.
+pub const HAVOK_TO_NIF: f32 = 6.999125;
 
 const NODE_FLAG_HIDDEN: u16 = 0x0001;
 const ALPHA_FLAG_BLEND: u16 = 0x0001;
@@ -54,10 +59,65 @@ pub struct NifMesh {
     pub skin_binding: Option<NifSkinBinding>,
 }
 
+/// Single triangle extracted from a Havok `bhk*` collision shape (already scaled to NIF root space).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NifCollisionTri {
+    pub verts: [Vec3; 3],
+    pub layer: u8,
+    pub material: u8,
+}
+
+/// Interactive entry/seat marker parsed from a `BSFurnitureMarker` extra-data block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NifFurnitureMarker {
+    pub offset: Vec3,
+    /// Facing orientation in radians (stored as signed milliradians in NIF `BSFurnitureMarker`).
+    pub orientation_rad: f32,
+    pub pos_ref_1: u8,
+    pub pos_ref_2: u8,
+}
+
+/// Return `true` if a Fallout: New Vegas `Fallout3Layer` (`uv2=34`) code blocks solid world
+/// movement (architecture, animated statics/doors, railings, trees, props, cave terrain, ground,
+/// invisible walls, collision boxes) while excluding clutter, weapons, projectiles, biped ragdolls,
+/// triggers, water, non-collidable helpers, debris, and LOS/pick query layers.
+#[inline]
+pub fn is_solid_world_layer(layer: u8) -> bool {
+    matches!(
+        layer,
+        0      // OL_UNIDENTIFIED (some static fences/signs/reflectors left at default 0)
+        | 1    // OL_STATIC
+        | 2    // OL_ANIM_STATIC (doors, animated structures)
+        | 3    // OL_TRANSPARENT (railings, cages, transparent walls)
+        | 9    // OL_TREES
+        | 10   // OL_PROPS (large crates/rubblepiles; pickable MISC/ALCH/WEAP never enter collider)
+        | 13   // OL_TERRAIN (cave rocks, cliff statics)
+        | 17   // OL_GROUND
+        | 26   // OL_TRANSPARENT_SMALL (wall screens, holding tanks)
+        | 27   // OL_INVISIBLE_WALL
+        | 28   // OL_TRANSPARENT_SMALL_ANIM
+        | 32   // OL_COLLISIONBOX
+    )
+}
+
+/// Map a Fallout: New Vegas `HavokMaterial` byte into `esm::IMPACT_MAT_*` (`0..=11`).
+#[inline]
+pub fn havok_material_to_impact(mat: u8) -> usize {
+    crate::esm::havok_material_to_impact_index(mat)
+}
+
 #[derive(Clone, Debug)]
 pub struct NifFile {
     pub meshes: Vec<NifMesh>,
     pub prn_bone: Option<String>,
+    /// True when the NIF contains at least one active Havok `bhk*` collision rigid body.
+    /// When `true` and no solid-world-layer triangles exist, callers must NOT fall back to visual mesh.
+    pub has_bhk: bool,
+    /// Parsed Havok collision triangles in NIF root space (all layers retained; filter with
+    /// [`is_solid_world_layer`] when inserting into the solid world collider).
+    pub collisions: Vec<NifCollisionTri>,
+    /// Parsed `BSFurnitureMarker` seat/interaction positions in NIF root space.
+    pub furniture_markers: Vec<NifFurnitureMarker>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +269,12 @@ impl NifSkeleton {
             || spine_pitch_rad.abs() > 1e-4
             || jaw_open_rad.abs() > 1e-4;
 
+        let has_bip01_head = self.nodes.iter().any(|n| {
+            matches!(
+                n.name_lower.as_str(),
+                "bip01 head" | "npc head" | "bip01 neck" | "npc neck"
+            )
+        });
         let mut local_xforms: Vec<Transform> = Vec::with_capacity(self.nodes.len());
         let mut animated_bones = 0usize;
 
@@ -245,16 +311,26 @@ impl NifSkeleton {
             }
 
             if apply_speak {
+                // In FNV's `_male/skeleton.nif`, `Bip01 Head`/`Neck`/`Spine2` bind axes satisfy:
+                //   bone +X ~= world +Z (UP), bone +Y ~= world +Y (FWD), bone +Z ~= world -X (LEFT).
+                // Our convention is `head_yaw_rad > 0` => turn RIGHT (CW from above, matching `yaw_rad`),
+                // and `head_pitch_rad > 0` => look UP. Right-handed rotation around bone +X turns CCW
+                // (LEFT) and around bone +Z turns DOWN, so both negate cleanly here.
                 if node.name_lower == "bip01 head" || node.name_lower == "npc head" {
-                    let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad);
-                    let turn = Mat3::from_axis_angle(Vec3::X, head_yaw_rad);
+                    let nod = Mat3::from_axis_angle(Vec3::Z, -head_pitch_rad * 0.70);
+                    let turn = Mat3::from_axis_angle(Vec3::X, -head_yaw_rad * 0.60);
                     let tilt = Mat3::from_axis_angle(Vec3::Y, head_roll_rad);
                     xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn).mul_mat3(&tilt);
                 } else if node.name_lower == "bip01 neck" || node.name_lower == "npc neck" {
-                    let nod = Mat3::from_axis_angle(Vec3::Z, head_pitch_rad * 0.40);
+                    let nod = Mat3::from_axis_angle(Vec3::Z, -head_pitch_rad * 0.30);
+                    let turn = Mat3::from_axis_angle(Vec3::X, -head_yaw_rad * 0.30);
                     let tilt = Mat3::from_axis_angle(Vec3::Y, head_roll_rad * 0.30);
-                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&tilt);
-                } else if node.name_lower == "bip01 spine2" || node.name_lower == "bip01 spine1" {
+                    xf.rotation = xf.rotation.mul_mat3(&nod).mul_mat3(&turn).mul_mat3(&tilt);
+                } else if node.name_lower == "bip01 spine2" {
+                    let lean = Mat3::from_axis_angle(Vec3::Z, spine_pitch_rad * 0.55);
+                    let turn = Mat3::from_axis_angle(Vec3::X, -head_yaw_rad * 0.10);
+                    xf.rotation = xf.rotation.mul_mat3(&lean).mul_mat3(&turn);
+                } else if node.name_lower == "bip01 spine1" {
                     let lean = Mat3::from_axis_angle(Vec3::Z, spine_pitch_rad * 0.55);
                     xf.rotation = xf.rotation.mul_mat3(&lean);
                 } else if jaw_open_rad.abs() > 1e-4
@@ -264,6 +340,24 @@ impl NifSkeleton {
                 {
                     let jaw = Mat3::from_axis_angle(Vec3::Z, jaw_open_rad);
                     xf.rotation = xf.rotation.mul_mat3(&jaw);
+                } else if !has_bip01_head
+                    && is_creature_head_bone(&node.name_lower)
+                    && (head_yaw_rad.abs() > 1e-4 || head_pitch_rad.abs() > 1e-4)
+                {
+                    let (up_axis, left_axis) = self
+                        .bones
+                        .get(&node.name_lower)
+                        .map(|bw| {
+                            let inv = bw.rotation.transpose();
+                            (
+                                inv.mul_vec3(Vec3::Z).normalize_or_z(),
+                                inv.mul_vec3(Vec3::new(-1.0, 0.0, 0.0)).normalize_or_z(),
+                            )
+                        })
+                        .unwrap_or((Vec3::Z, Vec3::X));
+                    let turn = Mat3::from_axis_angle(up_axis, -head_yaw_rad * 0.65);
+                    let nod = Mat3::from_axis_angle(left_axis, -head_pitch_rad * 0.55);
+                    xf.rotation = xf.rotation.mul_mat3(&turn).mul_mat3(&nod);
                 }
             }
             local_xforms.push(xf);
@@ -531,6 +625,11 @@ impl<'a> Reader<'a> {
         Ok(self.read_bytes(1)?[0])
     }
 
+    fn read_i16(&mut self) -> Result<i16> {
+        let b = self.read_bytes(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
     fn read_u16(&mut self) -> Result<u16> {
         let b = self.read_bytes(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
@@ -578,6 +677,7 @@ struct AvObjectHeader {
     flags: u16,
     transform: Transform,
     props: Vec<i32>,
+    collision: i32,
 }
 
 struct ParsedNode {
@@ -806,7 +906,34 @@ pub fn parse_nif_with_skeleton(
         });
     }
 
-    Ok(NifFile { meshes, prn_bone })
+    // Dedicated collision & furniture-marker walk (independent of hidden/marker/shader skips).
+    let mut has_bhk = false;
+    let mut collisions = Vec::new();
+    let mut furniture_markers = Vec::new();
+    if skeleton.is_none() && !options.attach_to_prn && !options.upright_head_frame {
+        let mut col_visited = vec![false; num_blocks];
+        for &root in &parsed.roots {
+            if root >= 0 && (root as usize) < num_blocks {
+                ctx.walk_collision_and_markers(
+                    root as usize,
+                    Transform::IDENTITY,
+                    true,
+                    &mut col_visited,
+                    &mut has_bhk,
+                    &mut collisions,
+                    &mut furniture_markers,
+                );
+            }
+        }
+    }
+
+    Ok(NifFile {
+        meshes,
+        prn_bone,
+        has_bhk,
+        collisions,
+        furniture_markers,
+    })
 }
 
 struct ParsedNifHeader<'a> {
@@ -1521,7 +1648,7 @@ impl<'a> NifContext<'a> {
         for _ in 0..num_props {
             props.push(r.read_i32()?);
         }
-        let _collision = r.read_i32()?;
+        let collision = r.read_i32()?;
         Ok(AvObjectHeader {
             name,
             extra_data,
@@ -1536,6 +1663,7 @@ impl<'a> NifContext<'a> {
                 },
             },
             props,
+            collision,
         })
     }
 
@@ -1947,6 +2075,882 @@ fn is_gore_or_helper_mesh(name: &str) -> bool {
         || lower.contains("meatneck")
         || lower.contains("meathead")
         || lower.starts_with("##")
+}
+
+fn is_creature_head_bone(name_lower: &str) -> bool {
+    let matches_head = name_lower.contains("head")
+        || name_lower.contains("turret")
+        || name_lower == "eye"
+        || name_lower.ends_with(" eye")
+        || name_lower.contains("eyeball");
+    if !matches_head {
+        return false;
+    }
+    !(name_lower.contains("tail")
+        || name_lower.contains("leg")
+        || name_lower.contains("wing")
+        || name_lower.contains("arm")
+        || name_lower.contains("foot")
+        || name_lower.contains("hand")
+        || name_lower.contains("thigh")
+        || name_lower.contains("calf")
+        || name_lower.contains("weapon")
+        || name_lower.contains("camera")
+        || name_lower.contains("projectile")
+        || name_lower.contains("forehead")
+        || name_lower.contains("nonaccum"))
+}
+
+#[derive(Clone, Copy)]
+struct HavokAffine {
+    /// Column-vector linear part (`p' = mat * p + trans`, in Havok units).
+    mat: Mat3,
+    trans: Vec3,
+}
+
+impl HavokAffine {
+    const IDENTITY: Self = Self {
+        mat: Mat3::IDENTITY,
+        trans: Vec3::ZERO,
+    };
+
+    #[inline]
+    fn transform_point(&self, p: Vec3) -> Vec3 {
+        self.mat.mul_vec3(p).add(self.trans)
+    }
+
+    #[inline]
+    fn combine(&self, child: &Self) -> Self {
+        Self {
+            mat: self.mat.mul_mat3(&child.mat),
+            trans: self.mat.mul_vec3(child.trans).add(self.trans),
+        }
+    }
+
+    #[inline]
+    fn det(&self) -> f32 {
+        let m = &self.mat.m;
+        m[0] * (m[4] * m[8] - m[5] * m[7])
+            - m[1] * (m[3] * m[8] - m[5] * m[6])
+            + m[2] * (m[3] * m[7] - m[4] * m[6])
+    }
+}
+
+#[inline]
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+fn push_havok_tri(
+    v0_hk: Vec3,
+    v1_hk: Vec3,
+    v2_hk: Vec3,
+    hk_xf: &HavokAffine,
+    node_xf: &Transform,
+    flip_winding: bool,
+    layer: u8,
+    material: u8,
+    out: &mut Vec<NifCollisionTri>,
+) {
+    let p0 = node_xf.transform_point(hk_xf.transform_point(v0_hk).scale(HAVOK_TO_NIF));
+    let p1 = node_xf.transform_point(hk_xf.transform_point(v1_hk).scale(HAVOK_TO_NIF));
+    let p2 = node_xf.transform_point(hk_xf.transform_point(v2_hk).scale(HAVOK_TO_NIF));
+    if !(vec3_is_finite(p0) && vec3_is_finite(p1) && vec3_is_finite(p2)) {
+        return;
+    }
+    const MAX_COORD: f32 = 1.0e6;
+    if p0.x.abs() > MAX_COORD
+        || p0.y.abs() > MAX_COORD
+        || p0.z.abs() > MAX_COORD
+        || p1.x.abs() > MAX_COORD
+        || p1.y.abs() > MAX_COORD
+        || p1.z.abs() > MAX_COORD
+        || p2.x.abs() > MAX_COORD
+        || p2.y.abs() > MAX_COORD
+        || p2.z.abs() > MAX_COORD
+    {
+        return;
+    }
+    let (a, b, c) = if flip_winding { (p0, p2, p1) } else { (p0, p1, p2) };
+    let cross = b.sub(a).cross(c.sub(a));
+    if !cross.length_sq().is_finite() || cross.length_sq() < 1e-4 {
+        return;
+    }
+    out.push(NifCollisionTri {
+        verts: [a, b, c],
+        layer,
+        material,
+    });
+}
+
+impl<'a> NifContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk_collision_and_markers(
+        &self,
+        idx: usize,
+        parent_xform: Transform,
+        is_root: bool,
+        visited: &mut [bool],
+        has_bhk: &mut bool,
+        out_tris: &mut Vec<NifCollisionTri>,
+        out_markers: &mut Vec<NifFurnitureMarker>,
+    ) {
+        if idx >= self.block_slices.len() || visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        let btype = self.block_type(idx);
+        if is_node_block_type(btype) {
+            let Ok(node) = self.parse_node(
+                idx,
+                matches!(btype, "NiSwitchNode" | "NiLODNode" | "BSRangeNode"),
+            ) else {
+                return;
+            };
+            let world_xform = if is_root {
+                parent_xform
+            } else {
+                parent_xform.combine(&node.header.transform)
+            };
+            self.extract_furniture_markers(&node.header.extra_data, &world_xform, out_markers);
+            if node.header.collision >= 0 {
+                self.parse_collision_object(
+                    node.header.collision as usize,
+                    &world_xform,
+                    has_bhk,
+                    out_tris,
+                );
+            }
+            if node.is_switch_or_lod {
+                if let Some(&child) = node
+                    .children
+                    .iter()
+                    .find(|&&c| c >= 0 && (c as usize) < self.block_slices.len())
+                {
+                    self.walk_collision_and_markers(
+                        child as usize,
+                        world_xform,
+                        false,
+                        visited,
+                        has_bhk,
+                        out_tris,
+                        out_markers,
+                    );
+                }
+            } else {
+                for child in node.children {
+                    if child >= 0 {
+                        self.walk_collision_and_markers(
+                            child as usize,
+                            world_xform,
+                            false,
+                            visited,
+                            has_bhk,
+                            out_tris,
+                            out_markers,
+                        );
+                    }
+                }
+            }
+        } else if matches!(btype, "NiTriStrips" | "NiTriShape" | "BSSegmentedTriShape") {
+            let Ok(geom) = self.parse_geom(idx) else {
+                return;
+            };
+            let world_xform = if is_root {
+                parent_xform
+            } else {
+                parent_xform.combine(&geom.header.transform)
+            };
+            self.extract_furniture_markers(&geom.header.extra_data, &world_xform, out_markers);
+            if geom.header.collision >= 0 {
+                self.parse_collision_object(
+                    geom.header.collision as usize,
+                    &world_xform,
+                    has_bhk,
+                    out_tris,
+                );
+            }
+        }
+    }
+
+    fn extract_furniture_markers(
+        &self,
+        extra_data: &[i32],
+        world_xform: &Transform,
+        out: &mut Vec<NifFurnitureMarker>,
+    ) {
+        for &ex in extra_data {
+            if ex < 0 || (ex as usize) >= self.block_slices.len() {
+                continue;
+            }
+            let eidx = ex as usize;
+            if self.block_type(eidx) != "BSFurnitureMarker" {
+                continue;
+            }
+            let mut r = Reader::new(self.block_slices[eidx]);
+            let Ok(_name_idx) = r.read_i32() else {
+                continue;
+            };
+            let Ok(num_pos) = r.read_u32() else {
+                continue;
+            };
+            for _ in 0..(num_pos as usize).min(64) {
+                let (Ok(ox), Ok(oy), Ok(oz), Ok(ori), Ok(p1), Ok(p2)) = (
+                    r.read_f32(),
+                    r.read_f32(),
+                    r.read_f32(),
+                    r.read_i16(),
+                    r.read_u8(),
+                    r.read_u8(),
+                ) else {
+                    break;
+                };
+                let offset = world_xform.transform_point(Vec3::new(ox, oy, oz));
+                if vec3_is_finite(offset) {
+                    out.push(NifFurnitureMarker {
+                        offset,
+                        orientation_rad: (ori as f32) * 0.001,
+                        pos_ref_1: p1,
+                        pos_ref_2: p2,
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_collision_object(
+        &self,
+        idx: usize,
+        node_xf: &Transform,
+        has_bhk: &mut bool,
+        out: &mut Vec<NifCollisionTri>,
+    ) {
+        if idx >= self.block_slices.len() {
+            return;
+        }
+        let btype = self.block_type(idx);
+        if !matches!(
+            btype,
+            "bhkCollisionObject"
+                | "bhkPCollisionObject"
+                | "bhkSPCollisionObject"
+                | "bhkBlendCollisionObject"
+        ) {
+            return;
+        }
+        let mut r = Reader::new(self.block_slices[idx]);
+        let (Ok(_target), Ok(flags), Ok(body_ref)) = (r.read_i32(), r.read_u16(), r.read_i32())
+        else {
+            return;
+        };
+        if (flags & 0x0001) == 0 || body_ref < 0 {
+            return;
+        }
+        let bidx = body_ref as usize;
+        if bidx >= self.block_slices.len() {
+            return;
+        }
+        let body_type = self.block_type(bidx);
+        let apply_body_xform = match body_type {
+            "bhkRigidBody" => false,
+            "bhkRigidBodyT" => true,
+            _ => return, // Skip bhkSimpleShapePhantom (triggers/volumes)
+        };
+        let buf = self.block_slices[bidx];
+        if buf.len() < 84 {
+            return;
+        }
+        let shape_ref = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let layer = buf[4];
+        if shape_ref < 0 {
+            return;
+        }
+        *has_bhk = true;
+        let hk_xf = if apply_body_xform {
+            let tx = f32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+            let ty = f32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+            let tz = f32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+            // Havok quaternion layout is (x, y, z, w) (distinct from NIF's (w, x, y, z)).
+            let rx = f32::from_le_bytes([buf[68], buf[69], buf[70], buf[71]]);
+            let ry = f32::from_le_bytes([buf[72], buf[73], buf[74], buf[75]]);
+            let rz = f32::from_le_bytes([buf[76], buf[77], buf[78], buf[79]]);
+            let rw = f32::from_le_bytes([buf[80], buf[81], buf[82], buf[83]]);
+            let trans = if tx.is_finite() && ty.is_finite() && tz.is_finite() {
+                Vec3::new(tx, ty, tz)
+            } else {
+                Vec3::ZERO
+            };
+            let mat = Quat::new(rw, rx, ry, rz).normalize().to_mat3();
+            HavokAffine { mat, trans }
+        } else {
+            HavokAffine::IDENTITY
+        };
+        self.emit_bhk_shape(shape_ref as usize, &hk_xf, node_xf, layer, 0, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bhk_shape(
+        &self,
+        idx: usize,
+        hk_xf: &HavokAffine,
+        node_xf: &Transform,
+        default_layer: u8,
+        depth: u8,
+        out: &mut Vec<NifCollisionTri>,
+    ) {
+        if depth > 16 || idx >= self.block_slices.len() {
+            return;
+        }
+        let btype = self.block_type(idx);
+        let buf = self.block_slices[idx];
+        let flip = (hk_xf.det() * node_xf.scale) < 0.0;
+        match btype {
+            "bhkMoppBvTreeShape" => {
+                if buf.len() >= 4 {
+                    let child = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    if child >= 0 {
+                        self.emit_bhk_shape(
+                            child as usize,
+                            hk_xf,
+                            node_xf,
+                            default_layer,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+            "bhkListShape" => {
+                let mut r = Reader::new(buf);
+                let Ok(n) = r.read_u32() else {
+                    return;
+                };
+                for _ in 0..(n as usize).min(256) {
+                    let Ok(child) = r.read_i32() else {
+                        break;
+                    };
+                    if child >= 0 {
+                        self.emit_bhk_shape(
+                            child as usize,
+                            hk_xf,
+                            node_xf,
+                            default_layer,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+            "bhkConvexTransformShape" | "bhkTransformShape" => {
+                if buf.len() < 84 {
+                    return;
+                }
+                let child = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                if child < 0 {
+                    return;
+                }
+                let mut m = [0.0f32; 16];
+                for i in 0..16 {
+                    let o = 20 + i * 4;
+                    m[i] = f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                    if !m[i].is_finite() {
+                        return;
+                    }
+                }
+                // Column-major 4x4 (row-vector p * M): rows 0..2 are basis columns, row 3 is translation.
+                let mut c0 = Vec3::new(m[0], m[1], m[2]);
+                let mut c1 = Vec3::new(m[4], m[5], m[6]);
+                let mut c2 = Vec3::new(m[8], m[9], m[10]);
+                let trans = Vec3::new(m[12], m[13], m[14]);
+                if btype == "bhkTransformShape" {
+                    // Some FNV exports baked a ~1/7 Havok scale into hkpTransformShape's rigid 3x3.
+                    let l0 = c0.length();
+                    let l1 = c1.length();
+                    let l2 = c2.length();
+                    let shrunk = (0.05..=0.25).contains(&l0)
+                        && (0.05..=0.25).contains(&l1)
+                        && (0.05..=0.25).contains(&l2);
+                    if shrunk {
+                        if trans.length() > 500.0 {
+                            // Guard known malformed exporter block (e.g. >3500u offset on shrunk rigid transform).
+                            return;
+                        }
+                        c0 = c0.scale(1.0 / l0);
+                        c1 = c1.scale(1.0 / l1);
+                        c2 = c2.scale(1.0 / l2);
+                    }
+                }
+                let mat = Mat3::from_rows([c0.x, c1.x, c2.x, c0.y, c1.y, c2.y, c0.z, c1.z, c2.z]);
+                let combined = hk_xf.combine(&HavokAffine { mat, trans });
+                self.emit_bhk_shape(
+                    child as usize,
+                    &combined,
+                    node_xf,
+                    default_layer,
+                    depth + 1,
+                    out,
+                );
+            }
+            "bhkBoxShape" => {
+                if buf.len() < 28 {
+                    return;
+                }
+                let mat = (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0xFF) as u8;
+                let hx = f32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                let hy = f32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                let hz = f32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+                if !(hx.is_finite() && hy.is_finite() && hz.is_finite())
+                    || hx <= 0.0
+                    || hy <= 0.0
+                    || hz <= 0.0
+                {
+                    return;
+                }
+                emit_havok_box(
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(hx, hy, hz),
+                    hk_xf,
+                    node_xf,
+                    flip,
+                    default_layer,
+                    mat,
+                    out,
+                );
+            }
+            "bhkSphereShape" => {
+                if buf.len() < 8 {
+                    return;
+                }
+                let mat = (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0xFF) as u8;
+                let rad = f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                if !rad.is_finite() || rad <= 1e-4 {
+                    return;
+                }
+                emit_havok_sphere(Vec3::ZERO, rad, hk_xf, node_xf, flip, default_layer, mat, out);
+            }
+            "bhkCapsuleShape" => {
+                if buf.len() < 44 {
+                    return;
+                }
+                let mat = (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0xFF) as u8;
+                let rad = f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                let p1 = Vec3::new(
+                    f32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+                    f32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+                    f32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+                );
+                let p2 = Vec3::new(
+                    f32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+                    f32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+                    f32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+                );
+                if !rad.is_finite() || rad <= 1e-4 || !vec3_is_finite(p1) || !vec3_is_finite(p2) {
+                    return;
+                }
+                emit_havok_capsule(p1, p2, rad, hk_xf, node_xf, flip, default_layer, mat, out);
+            }
+            "bhkConvexVerticesShape" => {
+                if buf.len() < 36 {
+                    return;
+                }
+                let mat = (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0xFF) as u8;
+                let mut r = Reader::new(&buf[32..]);
+                let Ok(nverts) = r.read_u32() else {
+                    return;
+                };
+                let nverts = (nverts as usize).min(2048);
+                let mut verts = Vec::with_capacity(nverts);
+                let mut vmin = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+                let mut vmax = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for _ in 0..nverts {
+                    let (Ok(x), Ok(y), Ok(z), Ok(_w)) =
+                        (r.read_f32(), r.read_f32(), r.read_f32(), r.read_f32())
+                    else {
+                        return;
+                    };
+                    let v = Vec3::new(x, y, z);
+                    if vec3_is_finite(v) {
+                        vmin = vmin.min(v);
+                        vmax = vmax.max(v);
+                        verts.push(v);
+                    }
+                }
+                if verts.is_empty() {
+                    return;
+                }
+                let mut planes: Vec<(Vec3, f32)> = Vec::new();
+                if let Ok(nnorms) = r.read_u32() {
+                    let nnorms = (nnorms as usize).min(2048);
+                    for _ in 0..nnorms {
+                        let (Ok(nx), Ok(ny), Ok(nz), Ok(d)) =
+                            (r.read_f32(), r.read_f32(), r.read_f32(), r.read_f32())
+                        else {
+                            break;
+                        };
+                        let n = Vec3::new(nx, ny, nz);
+                        let nl = n.length();
+                        if nl > 1e-4 && d.is_finite() {
+                            planes.push((n.scale(1.0 / nl), d / nl));
+                        }
+                    }
+                }
+                let before = out.len();
+                if planes.len() >= 4 {
+                    emit_convex_from_planes(
+                        &planes,
+                        vmin,
+                        vmax,
+                        hk_xf,
+                        node_xf,
+                        flip,
+                        default_layer,
+                        mat,
+                        out,
+                    );
+                }
+                if out.len() == before {
+                    emit_havok_box(vmin, vmax, hk_xf, node_xf, flip, default_layer, mat, out);
+                }
+            }
+            "bhkPackedNiTriStripsShape" => {
+                if buf.len() < 56 {
+                    return;
+                }
+                let sx = f32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                let sy = f32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                let sz = f32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+                let data_ref = i32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+                if data_ref < 0 {
+                    return;
+                }
+                let scale_mat = if sx.is_finite()
+                    && sy.is_finite()
+                    && sz.is_finite()
+                    && sx.abs() > 1e-4
+                    && sy.abs() > 1e-4
+                    && sz.abs() > 1e-4
+                {
+                    Mat3::from_rows([sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, sz])
+                } else {
+                    Mat3::IDENTITY
+                };
+                let combined = hk_xf.combine(&HavokAffine {
+                    mat: scale_mat,
+                    trans: Vec3::ZERO,
+                });
+                self.emit_packed_strips_data(
+                    data_ref as usize,
+                    &combined,
+                    node_xf,
+                    default_layer,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_packed_strips_data(
+        &self,
+        idx: usize,
+        hk_xf: &HavokAffine,
+        node_xf: &Transform,
+        default_layer: u8,
+        out: &mut Vec<NifCollisionTri>,
+    ) {
+        if idx >= self.block_slices.len() || self.block_type(idx) != "hkPackedNiTriStripsData" {
+            return;
+        }
+        let mut r = Reader::new(self.block_slices[idx]);
+        let Ok(ntri) = r.read_u32() else {
+            return;
+        };
+        let ntri = ntri as usize;
+        if ntri == 0 || ntri.saturating_mul(8) > r.remaining() {
+            return;
+        }
+        let mut tris = Vec::with_capacity(ntri);
+        for _ in 0..ntri {
+            let (Ok(v0), Ok(v1), Ok(v2), Ok(_weld)) =
+                (r.read_u16(), r.read_u16(), r.read_u16(), r.read_u16())
+            else {
+                return;
+            };
+            tris.push([v0 as usize, v1 as usize, v2 as usize]);
+        }
+        let (Ok(nvert), Ok(compressed)) = (r.read_u32(), r.read_u8()) else {
+            return;
+        };
+        if compressed != 0 {
+            return;
+        }
+        let nvert = nvert as usize;
+        if nvert == 0 || nvert.saturating_mul(12) > r.remaining() {
+            return;
+        }
+        let mut verts = Vec::with_capacity(nvert);
+        for _ in 0..nvert {
+            let (Ok(x), Ok(y), Ok(z)) = (r.read_f32(), r.read_f32(), r.read_f32()) else {
+                return;
+            };
+            verts.push(Vec3::new(x, y, z));
+        }
+        // Optional per-subshape (cumulative_vert_end, layer, material) ranges.
+        let mut subshapes: Vec<(usize, u8, u8)> = Vec::new();
+        if r.remaining() >= 2 {
+            if let Ok(nsub) = r.read_u16() {
+                let mut accum = 0usize;
+                for _ in 0..(nsub as usize).min(1024) {
+                    if r.remaining() < 12 {
+                        break;
+                    }
+                    let (Ok(sl), Ok(_cf), Ok(_sf), Ok(snv), Ok(smat)) = (
+                        r.read_u8(),
+                        r.read_u8(),
+                        r.read_u16(),
+                        r.read_u32(),
+                        r.read_u32(),
+                    ) else {
+                        break;
+                    };
+                    accum = accum.saturating_add(snv as usize);
+                    subshapes.push((accum, sl, (smat & 0xFF) as u8));
+                }
+            }
+        }
+        let flip = (hk_xf.det() * node_xf.scale) < 0.0;
+        out.reserve(tris.len());
+        for [i0, i1, i2] in tris {
+            if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                continue;
+            }
+            let (layer, mat) = subshapes
+                .iter()
+                .find(|&&(end, _, _)| i0 < end)
+                .map(|&(_, l, m)| (l, m))
+                .unwrap_or((default_layer, 0));
+            push_havok_tri(
+                verts[i0],
+                verts[i1],
+                verts[i2],
+                hk_xf,
+                node_xf,
+                flip,
+                layer,
+                mat,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_havok_box(
+    mn: Vec3,
+    mx: Vec3,
+    hk_xf: &HavokAffine,
+    node_xf: &Transform,
+    flip: bool,
+    layer: u8,
+    mat: u8,
+    out: &mut Vec<NifCollisionTri>,
+) {
+    let c = [
+        Vec3::new(mn.x, mn.y, mn.z), // 0
+        Vec3::new(mx.x, mn.y, mn.z), // 1
+        Vec3::new(mx.x, mx.y, mn.z), // 2
+        Vec3::new(mn.x, mx.y, mn.z), // 3
+        Vec3::new(mn.x, mn.y, mx.z), // 4
+        Vec3::new(mx.x, mn.y, mx.z), // 5
+        Vec3::new(mx.x, mx.y, mx.z), // 6
+        Vec3::new(mn.x, mx.y, mx.z), // 7
+    ];
+    // Outward-facing CCW triangles for each of the 6 faces.
+    const FACES: [[usize; 3]; 12] = [
+        [4, 5, 6], [4, 6, 7], // +Z
+        [0, 2, 1], [0, 3, 2], // -Z
+        [1, 2, 6], [1, 6, 5], // +X
+        [0, 4, 7], [0, 7, 3], // -X
+        [3, 7, 6], [3, 6, 2], // +Y
+        [0, 1, 5], [0, 5, 4], // -Y
+    ];
+    for [a, b, d] in FACES {
+        push_havok_tri(c[a], c[b], c[d], hk_xf, node_xf, flip, layer, mat, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_havok_sphere(
+    center: Vec3,
+    radius: f32,
+    hk_xf: &HavokAffine,
+    node_xf: &Transform,
+    flip: bool,
+    layer: u8,
+    mat: u8,
+    out: &mut Vec<NifCollisionTri>,
+) {
+    // 1-level subdivided octahedron (32 outward CCW tris) with exact ±radius axis extrema.
+    const OCT_V: [Vec3; 6] = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    ];
+    const OCT_F: [[usize; 3]; 8] = [
+        [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
+        [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
+    ];
+    for [ia, ib, ic] in OCT_F {
+        let a = OCT_V[ia];
+        let b = OCT_V[ib];
+        let c = OCT_V[ic];
+        let ab = a.add(b).normalize_or_z();
+        let bc = b.add(c).normalize_or_z();
+        let ca = c.add(a).normalize_or_z();
+        for [u, v, w] in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+            push_havok_tri(
+                center.add(u.scale(radius)),
+                center.add(v.scale(radius)),
+                center.add(w.scale(radius)),
+                hk_xf,
+                node_xf,
+                flip,
+                layer,
+                mat,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_havok_capsule(
+    p1: Vec3,
+    p2: Vec3,
+    radius: f32,
+    hk_xf: &HavokAffine,
+    node_xf: &Transform,
+    flip: bool,
+    layer: u8,
+    mat: u8,
+    out: &mut Vec<NifCollisionTri>,
+) {
+    let axis = p2.sub(p1);
+    let len = axis.length();
+    if len < 1e-4 {
+        emit_havok_sphere(p1, radius, hk_xf, node_xf, flip, layer, mat, out);
+        return;
+    }
+    let dir = axis.scale(1.0 / len);
+    let helper = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let u = helper.cross(dir).normalize_or_z();
+    let v = dir.cross(u).normalize_or_z();
+    const SEGS: usize = 8;
+    let mut ring1 = [Vec3::ZERO; SEGS];
+    let mut ring2 = [Vec3::ZERO; SEGS];
+    for i in 0..SEGS {
+        let ang = (i as f32) * (std::f32::consts::TAU / SEGS as f32);
+        let (s, c) = ang.sin_cos();
+        let radial = u.scale(c * radius).add(v.scale(s * radius));
+        ring1[i] = p1.add(radial);
+        ring2[i] = p2.add(radial);
+    }
+    let tip1 = p1.sub(dir.scale(radius));
+    let tip2 = p2.add(dir.scale(radius));
+    for i in 0..SEGS {
+        let j = (i + 1) % SEGS;
+        push_havok_tri(ring1[i], ring1[j], ring2[j], hk_xf, node_xf, flip, layer, mat, out);
+        push_havok_tri(ring1[i], ring2[j], ring2[i], hk_xf, node_xf, flip, layer, mat, out);
+        push_havok_tri(ring1[j], ring1[i], tip1, hk_xf, node_xf, flip, layer, mat, out);
+        push_havok_tri(ring2[i], ring2[j], tip2, hk_xf, node_xf, flip, layer, mat, out);
+    }
+}
+
+/// Build an exact outward-CCW triangle mesh from convex half-space planes `n.dot(p) + d <= 0`
+/// using 3D Sutherland-Hodgman polygon clipping.
+#[allow(clippy::too_many_arguments)]
+fn emit_convex_from_planes(
+    raw_planes: &[(Vec3, f32)],
+    vmin: Vec3,
+    vmax: Vec3,
+    hk_xf: &HavokAffine,
+    node_xf: &Transform,
+    flip: bool,
+    layer: u8,
+    mat: u8,
+    out: &mut Vec<NifCollisionTri>,
+) {
+    // Deduplicate nearly-identical planes to avoid duplicate coplanar faces.
+    let mut planes: Vec<(Vec3, f32)> = Vec::with_capacity(raw_planes.len().min(64));
+    for &(n, d) in raw_planes {
+        if let Some(existing) = planes
+            .iter_mut()
+            .find(|(en, _)| en.dot(n) > 0.9998)
+        {
+            // Keep the tighter half-space (`n.p + d <= 0` => larger `d` is tighter).
+            if d > existing.1 {
+                *existing = (n, d);
+            }
+        } else {
+            planes.push((n, d));
+            if planes.len() >= 128 {
+                break;
+            }
+        }
+    }
+    let span = vmax.sub(vmin).length().max(1.0) * 4.0;
+    const EPS: f32 = 1e-3;
+    let mut poly: Vec<Vec3> = Vec::with_capacity(16);
+    let mut next: Vec<Vec3> = Vec::with_capacity(16);
+    for (i, &(ni, di)) in planes.iter().enumerate() {
+        let origin = ni.scale(-di);
+        let helper = if ni.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = helper.cross(ni).normalize_or_z().scale(span);
+        let v = ni.cross(u).normalize_or_z().scale(span);
+        poly.clear();
+        poly.push(origin.sub(u).sub(v));
+        poly.push(origin.add(u).sub(v));
+        poly.push(origin.add(u).add(v));
+        poly.push(origin.sub(u).add(v));
+
+        for (j, &(nj, dj)) in planes.iter().enumerate() {
+            if i == j || poly.len() < 3 {
+                continue;
+            }
+            next.clear();
+            let mut prev = *poly.last().unwrap();
+            let mut prev_d = nj.dot(prev) + dj;
+            for &curr in &poly {
+                let curr_d = nj.dot(curr) + dj;
+                let prev_in = prev_d <= EPS;
+                let curr_in = curr_d <= EPS;
+                if prev_in != curr_in {
+                    let denom = prev_d - curr_d;
+                    if denom.abs() > 1e-7 {
+                        let t = (prev_d / denom).clamp(0.0, 1.0);
+                        next.push(prev.lerp(curr, t));
+                    }
+                }
+                if curr_in {
+                    next.push(curr);
+                }
+                prev = curr;
+                prev_d = curr_d;
+            }
+            std::mem::swap(&mut poly, &mut next);
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let v0 = poly[0];
+        for k in 1..poly.len() - 1 {
+            push_havok_tri(v0, poly[k], poly[k + 1], hk_xf, node_xf, flip, layer, mat, out);
+        }
+    }
 }
 
 #[cfg(test)]

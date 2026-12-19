@@ -1338,6 +1338,7 @@ pub fn resolve_hit_limb(
     hit_point: Vec3,
     world_aabb: openbryo_formats::math::Aabb,
     actor_yaw_rad: f32,
+    is_creature: bool,
 ) -> Limb {
     let h = (world_aabb.max.z - world_aabb.min.z).max(16.0);
     let rel_z = ((hit_point.z - world_aabb.min.z) / h).clamp(0.0, 1.0);
@@ -1347,9 +1348,7 @@ pub fn resolve_hit_limb(
         .hypot(world_aabb.max.y - world_aabb.min.y)
         * 0.25)
         .max(6.0);
-    // Actor right vector from yaw (`fwd = (sin, cos)` -> `right = (cos, -sin)`)
-    let rx = actor_yaw_rad.cos();
-    let ry = -actor_yaw_rad.sin();
+    let (rx, ry) = crate::radiant::actor_right_xy(actor_yaw_rad, is_creature);
     let lat = (hit_point.x - center_x) * rx + (hit_point.y - center_y) * ry;
 
     if rel_z >= 0.72 {
@@ -1864,7 +1863,7 @@ fn resolve_projectile_impact(
 
     if let Some(idx) = direct_actor {
         if let (Some(actor), Some(rt)) = (actors.get(idx), runtimes.get_mut(idx)) {
-            let limb = resolve_hit_limb(imp_pos, rt.world_aabb, rt.yaw_rad);
+            let limb = resolve_hit_limb(imp_pos, rt.world_aabb, rt.yaw_rad, actor.is_creature);
             let (part_mult, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
             let sneak_mult = if proj.sneak_crit {
                 rpg.adjust_crit_multiplier(rpg.gmst.sneak_crit_mult)
@@ -2571,7 +2570,7 @@ mod tests {
             fog_color: [0.5; 3], fog_near: 1000.0, fog_far: 5000.0, batches: Vec::new(), point_lights: Vec::new(),
             doors: Vec::new(), actors: vec![raider], world_items: Vec::new(), containers: Vec::new(), activators: Vec::new(),
             terminals: Vec::new(), furniture: Vec::new(), target_bottles: Vec::new(), navmeshes: Vec::new(), markers: Vec::new(),
-            triggers: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), collider,
+            triggers: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), swing_doors: Vec::new(), collider,
             default_camera: CameraSpawn { pos: Vec3::new(0.0, 0.0, 100.0), yaw_deg: 0.0, pitch_deg: 0.0 },
             stats: SceneStats::default(),
         };

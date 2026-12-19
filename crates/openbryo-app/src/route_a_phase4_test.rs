@@ -280,7 +280,7 @@ pub fn run_test_route_a_phase4(
             base_gs.world_items.clear();
             let mut template_chunk = CellChunk::from_tile_scene(gs_mk.grid(), base_gs);
             template_chunk.collider_tris.retain(|t| {
-                t[0].x >= min_x && t[0].x <= max_x && t[0].y >= min_y && t[0].y <= max_y
+                t.0[0].x >= min_x && t.0[0].x <= max_x && t.0[0].y >= min_y && t.0[0].y <= max_y
             });
             template_chunk.navmeshes.truncate(1);
             let start = path_steps[0];

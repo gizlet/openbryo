@@ -13,6 +13,7 @@ mod living_world_test;
 mod m4_test;
 mod m5_test;
 mod m7_test;
+mod m9a_test;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
@@ -117,8 +118,8 @@ use openbryo_world::identity::{
 };
 use openbryo_world::music::{MusicContext, MusicDirector};
 use openbryo_world::physics::{
-    raycast_aabbs, MoveInput, PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE,
-    PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
+    actor_capsule_dims, compute_fall_damage, raycast_aabbs, separate_circles_xy, MoveInput,
+    PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
 use openbryo_world::polish::{
     apply_sleep_or_wait, attempt_pickpocket_plant, attempt_pickpocket_steal, build_pickpocket_rows,
@@ -132,7 +133,9 @@ use openbryo_world::portal::{
     reconcile_scene_actors, simulate_scheduled_portal_transitions, sync_reconciled_runtimes,
     transfer_followers_through_portal, ActorTemplateCache, CellPortalGraph,
 };
-use openbryo_world::radiant::{pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState};
+use openbryo_world::radiant::{
+    apply_actor_gaze_toward, pick_ambient_hello_bark, AmbientBarkEvent, RadiantAiState,
+};
 use openbryo_world::rpg::{
     actor_perception, collect_hostile_compass_bearings, compute_base_skill,
     compute_dialogue_camera_target, compute_stealth_state_full, evaluate_scene_cell_respawn,
@@ -243,6 +246,7 @@ struct CliArgs {
     test_engine_b3: bool,
     test_playthrough: bool,
     test_m7: bool,
+    test_m9a: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -280,6 +284,7 @@ impl CliArgs {
             || self.test_engine_b3
             || self.test_playthrough
             || self.test_m7
+            || self.test_m9a
     }
 }
 
@@ -343,6 +348,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_b3 = false;
     let mut test_playthrough = false;
     let mut test_m7 = false;
+    let mut test_m9a = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -481,6 +487,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-b3" => test_engine_b3 = true,
             "--test-playthrough" => test_playthrough = true,
             "--test-m7" => test_m7 = true,
+            "--test-m9a" => test_m9a = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -553,6 +560,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_b3,
         test_playthrough,
         test_m7,
+        test_m9a,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -826,6 +834,7 @@ fn camera_from_player(player: &PlayerController, scene: &Scene, fov_y_deg: f32) 
 enum LookHit {
     None,
     Door(usize),
+    SwingDoor(usize),
     WorldItem(usize),
     Container(usize),
     Activator(usize),
@@ -866,6 +875,18 @@ fn compute_look_hit_filtered(
     }
     if let Some((slot, dt)) = raycast_aabbs(origin, dir, DOOR_INTERACT_REACH, &door_aabbs, 10.0) {
         best = Some((dt, LookHit::Door(enabled_door_indices[slot])));
+    }
+
+    // 1b. Non-`XTEL` in-cell swinging doors
+    for (idx, sd) in scene.swing_doors.iter().enumerate() {
+        if !is_enabled(sd.refr_form_id) {
+            continue;
+        }
+        if let Some(t) = sd.aabb.expanded(10.0).intersects_ray(origin, dir, DOOR_INTERACT_REACH) {
+            if best.map(|(bt, _)| t < bt).unwrap_or(true) {
+                best = Some((t, LookHit::SwingDoor(idx)));
+            }
+        }
     }
 
     // 2. Loose pickable world items (skipping already picked-up or disabled items)
@@ -2100,6 +2121,53 @@ fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSe
     set
 }
 
+/// Synchronize `SpatialCollider::disabled_refs` with `rpg.disabled_refs` (script `Disable`/`Enable`)
+/// and currently open non-`XTEL` swinging doors in `scene`.
+fn sync_collider_disabled_refs(scene: &mut Scene, rpg: &RpgState) {
+    scene.collider.clear_disabled_refs();
+    for &rid in &rpg.disabled_refs {
+        scene.collider.set_ref_disabled(rid, true);
+    }
+    for sd in &scene.swing_doors {
+        if sd.is_open {
+            scene.collider.set_ref_disabled(sd.refr_form_id, true);
+        }
+    }
+}
+
+/// Pick a material-appropriate footstep WAV path from `HavokMaterial` byte (with dry/interior fallback).
+fn footstep_sfx_for_material(vfs: &Vfs, mat: u8, is_interior: bool, submerged_depth: f32) -> String {
+    use openbryo_formats::esm::{
+        IMPACT_MAT_DIRT, IMPACT_MAT_GRASS, IMPACT_MAT_HOLLOW_METAL, IMPACT_MAT_METAL,
+        IMPACT_MAT_STONE, IMPACT_MAT_WATER, IMPACT_MAT_WOOD,
+    };
+    let prefixes: &[&str] = if submerged_depth > 8.0 {
+        &["sound\\fx\\fst\\water\\"]
+    } else {
+        match openbryo_formats::nif::havok_material_to_impact(mat) {
+            IMPACT_MAT_WOOD => &["sound\\fx\\fst\\wood\\walk\\", "sound\\fx\\fst\\wood\\"],
+            IMPACT_MAT_METAL | IMPACT_MAT_HOLLOW_METAL => {
+                &["sound\\fx\\fst\\metal\\walk\\", "sound\\fx\\fst\\metal\\"]
+            }
+            IMPACT_MAT_STONE => &["sound\\fx\\fst\\stone\\walk\\", "sound\\fx\\fst\\stone\\"],
+            IMPACT_MAT_GRASS => &["sound\\fx\\fst\\grass\\walk\\", "sound\\fx\\fst\\dirt\\walk\\"],
+            IMPACT_MAT_WATER => &["sound\\fx\\fst\\water\\"],
+            IMPACT_MAT_DIRT => &["sound\\fx\\fst\\dirt\\walk\\", "sound\\fx\\fst\\sand\\walk\\"],
+            _ => &[],
+        }
+    };
+    if !prefixes.is_empty() {
+        if let Some(found) = resolve_sfx_fallback(vfs, prefixes) {
+            return found;
+        }
+    }
+    if is_interior {
+        "sound\\fx\\fst\\wood\\run\\left\\fst_wood_run_01.wav".to_string()
+    } else {
+        "sound\\fx\\fst\\dirt\\walk\\left\\fst_dirt_walk_01.wav".to_string()
+    }
+}
+
 fn stealth_to_hud(st: StealthState) -> Option<StealthHudState> {
     match st {
         StealthState::Standing => None,
@@ -2192,6 +2260,8 @@ fn apply_kf_animations_prioritized(
             || rt.speaking_level > 0.05
             || rt.lip_pose.active
             || rt.lip_pose.blink > 0.08
+            || rt.head_yaw_rad.abs() > 0.01
+            || rt.head_pitch_rad.abs() > 0.01
             || matches!(
                 rt.state,
                 ActorAiState::Walk
@@ -2254,9 +2324,11 @@ fn apply_kf_animations_prioritized(
         };
         if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
             let t = anim_time + actor.phase * 0.73;
+            let has_gaze = rt.head_yaw_rad.abs() > 1e-3 || rt.head_pitch_rad.abs() > 1e-3;
             let (bones, _) = if rt.speaking_level > 0.005
                 || rt.lip_pose.active
                 || rt.lip_pose.blink > 0.05
+                || has_gaze
             {
                 let (hp, hy, hr, sp) = if rt.lip_pose.active {
                     let off = speaking_offsets_from_lip(
@@ -2281,13 +2353,15 @@ fn apply_kf_animations_prioritized(
                 } else {
                     (0.0, 0.0, 0.0, 0.0)
                 };
+                let total_hp = (hp + rt.head_pitch_rad).clamp(-0.62, 0.62);
+                let total_hy = (hy + rt.head_yaw_rad).clamp(-1.05, 1.05);
                 reskin_actor_with_kf_lip_pose(
                     actor,
                     clip,
                     t,
                     true,
-                    hp,
-                    hy,
+                    total_hp,
+                    total_hy,
                     hr,
                     sp,
                     rt.lip_pose,
@@ -2307,14 +2381,6 @@ fn apply_kf_animations_prioritized(
 /// Smoothly slew `current` yaw/pitch angle toward `target` (handling 360-degree wraparound).
 fn slew_angle_deg(current: f32, target: f32, alpha: f32) -> f32 {
     let diff = (target - current + 540.0).rem_euclid(360.0) - 180.0;
-    current + diff * alpha.clamp(0.0, 1.0)
-}
-
-/// Smoothly slew `current` angle in radians toward `target` (handling 2*pi wraparound).
-fn slew_angle_rad(current: f32, target: f32, alpha: f32) -> f32 {
-    let tau = std::f32::consts::TAU;
-    let pi = std::f32::consts::PI;
-    let diff = (target - current + pi).rem_euclid(tau) - pi;
     current + diff * alpha.clamp(0.0, 1.0)
 }
 
@@ -3728,6 +3794,26 @@ fn build_hud_state(
             };
             (CrosshairTarget::Door, Some(txt))
         }
+        LookHit::SwingDoor(i) => {
+            let sd = &scene.swing_doors[i];
+            let unlocked = rpg.unlocked_refs.contains(&sd.refr_form_id);
+            let txt = if lang.is_zh() {
+                if !unlocked && !sd.is_open {
+                    if let Some(lock) = sd.lock.filter(|l| l.is_locked()) {
+                        format!("[A/E] 撬锁 {} [{}]", sd.name, lock.difficulty_label())
+                    } else {
+                        format!("[A/E] 打开 {}", sd.name)
+                    }
+                } else if sd.is_open {
+                    format!("[A/E] 关闭 {}", sd.name)
+                } else {
+                    format!("[A/E] 打开 {}", sd.name)
+                }
+            } else {
+                sd.prompt_text_with_lock(unlocked)
+            };
+            (CrosshairTarget::Door, Some(txt))
+        }
         LookHit::WorldItem(i) => {
             let item = &scene.world_items[i];
             if is_item_stealing_with_rpg(item, scene, runtimes, rpg) {
@@ -4138,6 +4224,8 @@ fn build_hud_state(
         enemy_bar,
         hitmarker,
         damage_flash,
+        underwater_tint_rgba: None,
+        breath_fraction: None,
         scene_fade_alpha: 0.0,
         scene_fade_warm: false,
         imad_fade_rgba: [0.0; 4],
@@ -6594,6 +6682,14 @@ fn main() {
     if args.test_m7 {
         if let Err(e) = m7_test::run_test_m7(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M7a E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_m9a {
+        if let Err(e) = m9a_test::run_test_m9a(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M9a E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -11606,7 +11702,8 @@ fn main() {
                             rt.world_aabb,
                             actor.is_creature,
                         );
-                        rt.yaw_rad = slew_angle_rad(rt.yaw_rad, tgt.npc_yaw_rad, dt * 7.5);
+                        apply_actor_gaze_toward(rt, actor, player.eye_pos(), dt, 7.5);
+                        rt.slew_head_gaze(dt);
                         player.yaw_deg = slew_angle_deg(player.yaw_deg, tgt.cam_yaw_deg, dt * 7.5);
                         player.pitch_deg = (player.pitch_deg
                             + (tgt.cam_pitch_deg - player.pitch_deg) * (dt * 7.5).min(1.0))
@@ -13598,6 +13695,18 @@ fn main() {
                                     pending_unlock_door = Some(didx);
                                     close_overlay = true;
                                 }
+                                LockpickTargetKind::SwingDoor(sidx) => {
+                                    if let Some(sd) = scene.swing_doors.get_mut(sidx) {
+                                        sd.is_open = true;
+                                        sd.open_progress = 1.0;
+                                        let rid = sd.refr_form_id;
+                                        if let Some(sfx) = sd.open_sound_path.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                        }
+                                        scene.collider.set_ref_disabled(rid, true);
+                                    }
+                                    close_overlay = true;
+                                }
                             }
                         }
                         LockpickOutcome::PinBroken { pins_left } => {
@@ -15106,6 +15215,7 @@ fn main() {
             );
             rpg.hp = rpg.max_hp;
             rpg.ap = rpg.max_ap;
+            rpg.breath_secs = rpg.max_breath_secs();
             if let Ok(mut doc_scene) = load_scene_any(
                 packed.as_ref(),
                 &vfs,
@@ -16610,6 +16720,78 @@ fn main() {
                             }
                         }
                     }
+                    LookHit::SwingDoor(sd_idx) => {
+                        let sd = scene.swing_doors[sd_idx].clone();
+                        let locked = sd.lock.filter(|l| {
+                            !sd.is_open
+                                && l.is_locked()
+                                && !rpg.unlocked_refs.contains(&sd.refr_form_id)
+                        });
+                        let mut blocked_by_lock = false;
+                        if let Some(lock) = locked {
+                            if let Some(key_id) = lock.key_form_id {
+                                if rpg.item_count(key_id) > 0 {
+                                    rpg.unlocked_refs.insert(sd.refr_form_id);
+                                    toast_msg = Some(("Unlocked with Key".into(), now + 2.2));
+                                }
+                            }
+                            if !rpg.unlocked_refs.contains(&sd.refr_form_id) {
+                                blocked_by_lock = true;
+                                if lock.requires_key() {
+                                    toast_msg = Some((
+                                        format!("{} Requires Key", sd.name),
+                                        now + 2.2,
+                                    ));
+                                } else if rpg.skill(Skill::Lockpick)
+                                    < required_lockpick_skill(lock.level)
+                                {
+                                    let req = required_lockpick_skill(lock.level);
+                                    let cur = rpg.skill(Skill::Lockpick);
+                                    toast_msg = Some((
+                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        now + 2.4,
+                                    ));
+                                } else if rpg.bobby_pin_count(&esm) == 0 {
+                                    toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
+                                } else {
+                                    saved_capture_before_modal = mouse_captured;
+                                    mouse_captured = false;
+                                    window.set_relative_mouse(false);
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
+                                        LockpickTargetKind::SwingDoor(sd_idx),
+                                        sd.refr_form_id,
+                                        &sd.name,
+                                        lock,
+                                        rpg.skill(Skill::Lockpick),
+                                    ));
+                                }
+                            }
+                        }
+                        if !blocked_by_lock {
+                            let new_open = !sd.is_open;
+                            if let Some(slot) = scene.swing_doors.get_mut(sd_idx) {
+                                slot.is_open = new_open;
+                                slot.open_progress = if new_open { 1.0 } else { 0.0 };
+                            }
+                            scene.collider.set_ref_disabled(sd.refr_form_id, new_open);
+                            let sfx_opt = if new_open {
+                                sd.open_sound_path.as_deref()
+                            } else {
+                                sd.close_sound_path.as_deref().or(sd.open_sound_path.as_deref())
+                            };
+                            if let Some(sfx) = sfx_opt {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            toast_msg = Some((
+                                if new_open {
+                                    format!("{} {}", lang.pick("Opened", "已打开"), sd.name)
+                                } else {
+                                    format!("{} {}", lang.pick("Closed", "已关闭"), sd.name)
+                                },
+                                now + 1.4,
+                            ));
+                        }
+                    }
                     LookHit::WorldItem(idx) => {
                         let item = &scene.world_items[idx];
                         let item_base_id = item.base_id;
@@ -17128,7 +17310,7 @@ fn main() {
                 if window.key_down(SCANCODE_A) {
                     strafe_in -= 1.0;
                 }
-                if !player.walk_mode {
+                if !player.walk_mode || player.is_swimming {
                     if window.key_down(SCANCODE_SPACE)
                         || window.controller_button(CONTROLLER_BUTTON_Y)
                         || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
@@ -17248,6 +17430,12 @@ fn main() {
             weather_engine.sync_from_rpg(rpg.forced_weather_id);
             weather_engine.step(dt);
 
+            // Keep collider disabled-ref set aligned with script `Disable`/`Enable` & open swinging doors.
+            sync_collider_disabled_refs(scene, &rpg);
+
+            let water_here = scene.water_at(player.foot_pos.x, player.foot_pos.y);
+            player.set_water_surface(water_here.map(|w| (w.height, w.water_id)));
+
             let leg_speed_mult = if player.walk_mode {
                 rpg.leg_speed_multiplier()
             } else {
@@ -17271,12 +17459,159 @@ fn main() {
                 )
             };
             if step_sfx {
-                let fst = if scene.is_interior {
-                    "sound\\fx\\fst\\wood\\run\\left\\fst_wood_run_01.wav"
+                let fst = footstep_sfx_for_material(
+                    &vfs,
+                    player.ground_material,
+                    scene.is_interior,
+                    player.submerged_depth,
+                );
+                audio.play_vfs_wav(&vfs, &fst, 0.25);
+            }
+
+            // Fall damage on landing outside chargen/godmode/swimming.
+            if !player.is_swimming
+                && player.landed_impact_speed > 550.0
+                && !wakeup_active
+                && !ctrl_flags.movement_disabled
+                && matches!(overlay, AppOverlay::None)
+            {
+                let fdmg = compute_fall_damage(player.landed_impact_speed);
+                if rpg.apply_player_damage(fdmg) > 0.0 {
+                    damage_flash = damage_flash.max((fdmg / 60.0).clamp(0.35, 1.0));
+                }
+            }
+
+            // Underwater breath drain/refill + `WATR` contact damage & radiation.
+            if !wakeup_active && matches!(overlay, AppOverlay::None) {
+                let max_breath = rpg.max_breath_secs();
+                if player.is_underwater {
+                    rpg.breath_secs = (rpg.breath_secs - dt).max(0.0);
+                    if rpg.breath_secs <= 0.0 && rpg.apply_player_damage(8.0 * dt) > 0.0 {
+                        damage_flash = damage_flash.max(0.38);
+                    }
                 } else {
-                    "sound\\fx\\fst\\dirt\\walk\\left\\fst_dirt_walk_01.wav"
-                };
-                audio.play_vfs_wav(&vfs, fst, 0.25);
+                    rpg.breath_secs = (rpg.breath_secs + 12.0 * dt).min(max_breath);
+                }
+                if player.submerged_depth > 12.0 {
+                    if let Some(wid) = player.water_id {
+                        if let Some(watr) = esm.waters.get(&wid) {
+                            if watr.causes_damage()
+                                && watr.damage_per_sec > 0
+                                && rpg.apply_player_damage(watr.damage_per_sec as f32 * dt) > 0.0
+                            {
+                                damage_flash = damage_flash.max(0.28);
+                            }
+                            if let Some(sp_id) = watr.actor_effect_id {
+                                let rad_rate = esm
+                                    .spells
+                                    .get(&sp_id)
+                                    .map(|sp| {
+                                        sp.effects
+                                            .iter()
+                                            .filter(|ef| {
+                                                ef.actor_value == 54
+                                                    || sp.edid.to_ascii_lowercase().contains("rad")
+                                            })
+                                            .map(|ef| ef.magnitude.abs())
+                                            .fold(0.0f32, f32::max)
+                                    })
+                                    .unwrap_or(0.0);
+                                if rad_rate > 0.0 && !rpg.god_mode {
+                                    rpg.add_rads(rad_rate * dt, &esm);
+                                }
+                            }
+                        }
+                    }
+                }
+                if rpg.hp <= 0.0 {
+                    audio.stop_voice();
+                    dialogue_cam = None;
+                    saved_capture_before_modal = false;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Death(DeathOverlayState::open(
+                        &save_dir,
+                        &scene.display_name,
+                    ));
+                }
+            }
+
+            // Lightweight player-vs-actor & actor-vs-actor XZ cylinder separation.
+            if !wakeup_active
+                && !player.is_seated
+                && !ctrl_flags.movement_disabled
+                && matches!(overlay, AppOverlay::None)
+                && dialogue_cam.is_none()
+            {
+                let p_h = player.capsule_height();
+                for (i, actor) in scene.actors.iter().enumerate() {
+                    let Some(rt) = runtimes.get(i) else { continue };
+                    if !rt.is_alive_active() || rt.state == ActorAiState::Sit {
+                        continue;
+                    }
+                    let (ar, ah) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
+                    if player.foot_pos.z + p_h <= rt.pos.z || rt.pos.z + ah <= player.foot_pos.z {
+                        continue;
+                    }
+                    if let Some((px, py)) = separate_circles_xy(player.foot_pos, PLAYER_RADIUS, rt.pos, ar) {
+                        let res = scene.collider.resolve_capsule_horizontal(
+                            Vec3::new(player.foot_pos.x + px, player.foot_pos.y + py, player.foot_pos.z),
+                            PLAYER_RADIUS,
+                            p_h,
+                            PLAYER_STEP_HEIGHT,
+                        );
+                        player.foot_pos.x = res.x;
+                        player.foot_pos.y = res.y;
+                    }
+                }
+                let n_act = scene.actors.len().min(runtimes.len());
+                for i in 0..n_act {
+                    if !runtimes[i].is_alive_active() || runtimes[i].state == ActorAiState::Sit {
+                        continue;
+                    }
+                    let (ri, hi) = actor_capsule_dims(
+                        &scene.actors[i].local_aabb,
+                        runtimes[i].scale_override,
+                        scene.actors[i].is_creature,
+                    );
+                    for j in (i + 1)..n_act {
+                        if !runtimes[j].is_alive_active() || runtimes[j].state == ActorAiState::Sit {
+                            continue;
+                        }
+                        let (rj, hj) = actor_capsule_dims(
+                            &scene.actors[j].local_aabb,
+                            runtimes[j].scale_override,
+                            scene.actors[j].is_creature,
+                        );
+                        if runtimes[i].pos.z + hi <= runtimes[j].pos.z
+                            || runtimes[j].pos.z + hj <= runtimes[i].pos.z
+                        {
+                            continue;
+                        }
+                        if let Some((px, py)) = separate_circles_xy(runtimes[i].pos, ri, runtimes[j].pos, rj) {
+                            let hx = px * 0.5;
+                            let hy = py * 0.5;
+                            let pi = scene.collider.resolve_capsule_horizontal(
+                                Vec3::new(runtimes[i].pos.x + hx, runtimes[i].pos.y + hy, runtimes[i].pos.z),
+                                ri,
+                                hi,
+                                PLAYER_STEP_HEIGHT,
+                            );
+                            let pj = scene.collider.resolve_capsule_horizontal(
+                                Vec3::new(runtimes[j].pos.x - hx, runtimes[j].pos.y - hy, runtimes[j].pos.z),
+                                rj,
+                                hj,
+                                PLAYER_STEP_HEIGHT,
+                            );
+                            runtimes[i].pos.x = pi.x;
+                            runtimes[i].pos.y = pi.y;
+                            runtimes[i].update_aabb_public(&scene.actors[i]);
+                            runtimes[j].pos.x = pj.x;
+                            runtimes[j].pos.y = pj.y;
+                            runtimes[j].update_aabb_public(&scene.actors[j]);
+                        }
+                    }
+                }
             }
 
             // Seamless exterior worldspace streaming across Mojave cell boundaries (Raw & Packed v13 1×1 tiles)!
@@ -18564,6 +18899,18 @@ fn main() {
                     if imad.hit_shader_alpha > 0.005 {
                         hs.damage_flash = hs.damage_flash.max(imad.hit_shader_alpha * 0.72);
                     }
+                }
+                if player.is_underwater {
+                    let tint = player
+                        .water_id
+                        .and_then(|wid| esm.waters.get(&wid))
+                        .map(|w| [w.shallow_color[0], w.shallow_color[1], w.shallow_color[2], 95])
+                        .unwrap_or([22, 68, 72, 95]);
+                    hs.underwater_tint_rgba = Some(tint);
+                }
+                let max_b = rpg.max_breath_secs().max(1.0);
+                if rpg.breath_secs < max_b - 0.05 {
+                    hs.breath_fraction = Some((rpg.breath_secs / max_b).clamp(0.0, 1.0));
                 }
                 if matches!(overlay, AppOverlay::None)
                     && (wakeup_active || director.imad_state.has_animatable_fade(&esm, 0.25))
