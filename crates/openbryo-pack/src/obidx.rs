@@ -212,6 +212,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(r.enchantment_id);
         w.write_opt_u32(r.repair_list_id);
         w.write_opt_u32(r.script_id);
+        // Pack v26+: `ARMO::BIPL` biped model list FormID (ARMA gloves/addons)
+        w.write_opt_u32(r.biped_model_list_id);
     }
 
     // 8. Weapons
@@ -1877,6 +1879,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             base_objects.get(&form_id).and_then(|b| b.script_id)
         };
+        let biped_model_list_id = if version >= 26 {
+            r.read_opt_u32()?
+        } else {
+            None
+        };
         armors.insert(
             form_id,
             ArmorRecord {
@@ -1897,6 +1904,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 enchantment_id,
                 repair_list_id,
                 script_id,
+                biped_model_list_id,
             },
         );
     }
@@ -5517,6 +5525,7 @@ mod tests {
                 enchantment_id: None,
                 repair_list_id: None,
                 script_id: Some(0x7501),
+                biped_model_list_id: Some(0x7601),
             },
         );
         let esm = EsmIndex::from_parts(
@@ -6081,7 +6090,11 @@ mod tests {
         );
 
         let bytes = encode_esm_index(&esm);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 25);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            PACK_SCHEMA_VERSION
+        );
+        assert!(PACK_SCHEMA_VERSION >= 26);
         let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
         assert_eq!(dec.npcs[&0x0010_AA01].repair_skill, 100);
         assert_eq!(dec.npcs[&0x0010_AA01].services, 0x0002_0000);

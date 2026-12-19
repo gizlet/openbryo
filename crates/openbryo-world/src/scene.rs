@@ -8,7 +8,9 @@ use openbryo_formats::esm::{
     DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedRef,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
-use openbryo_formats::nif::{is_solid_world_layer, parse_nif, NifAlphaMode, NifFile};
+use openbryo_formats::nif::{
+    is_solid_world_layer, parse_nif, parse_nif_door_parts, NifAlphaMode, NifDoorModel, NifFile,
+};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
@@ -25,6 +27,7 @@ pub const MEDIUM_PROP_DRAW_DIST: f32 = 3400.0;
 #[derive(Default)]
 pub struct NifCache {
     entries: HashMap<String, (u64, Option<NifFile>)>,
+    door_models: HashMap<String, Option<NifDoorModel>>,
     clock: u64,
 }
 
@@ -55,6 +58,37 @@ impl NifCache {
             }
         }
         None
+    }
+
+    pub fn ensure_door_model(&mut self, vfs: &Vfs, path: &str) {
+        if !self.door_models.contains_key(path) {
+            let parsed = vfs
+                .read(path)
+                .ok()
+                .and_then(|bytes| parse_nif_door_parts(&bytes).ok());
+            self.door_models.insert(path.to_string(), parsed);
+        }
+    }
+
+    pub fn get_with_door_model(
+        &mut self,
+        path: &str,
+    ) -> (Option<&NifFile>, Option<&NifDoorModel>) {
+        if self.entries.contains_key(path) {
+            self.clock += 1;
+            let tick = self.clock;
+            if let Some(entry) = self.entries.get_mut(path) {
+                entry.0 = tick;
+            }
+        }
+        let nif = self.entries.get(path).and_then(|(_, n)| n.as_ref());
+        let dm = self.door_models.get(path).and_then(|d| d.as_ref());
+        (nif, dm)
+    }
+
+    pub fn get_door_model(&mut self, vfs: &Vfs, path: &str) -> Option<&NifDoorModel> {
+        self.ensure_door_model(vfs, path);
+        self.door_models.get(path).and_then(|d| d.as_ref())
     }
 
     pub fn insert(&mut self, path: String, nif: Option<NifFile>) {
@@ -449,14 +483,31 @@ impl DoorInstance {
     }
 }
 
-/// Non-`XTEL` in-cell swinging door whose tagged collider triangles toggle open/closed in O(1).
+/// One animated moving leaf/panel of an in-cell non-`XTEL` swinging/sliding door.
+#[derive(Clone, Debug)]
+pub struct SwingDoorPart {
+    /// Transform from door NIF root space into this animated node's parent space.
+    pub parent_xform: Transform,
+    /// Local transform of this animated node when closed (`progress = 0.0`).
+    pub closed_local: Transform,
+    /// Local transform of this animated node when open (`progress = 1.0`).
+    pub open_local: Transform,
+    /// Visual meshes belonging to this moving door leaf in its local pivot space.
+    pub batches: Vec<MeshBatch>,
+}
+
+/// Non-`XTEL` in-cell swinging/sliding door whose tagged collider triangles toggle open/closed in O(1)
+/// and whose animated leaves interpolate smoothly from `closed_local` to `open_local`.
 #[derive(Clone, Debug)]
 pub struct SwingDoorInstance {
     pub refr_form_id: u32,
     pub base_id: u32,
     pub name: String,
     pub pos: Vec3,
+    pub rot: [f32; 3],
     pub rot_z: f32,
+    pub scale: f32,
+    pub open_duration: f32,
     pub aabb: Aabb,
     pub open_sound_path: Option<String>,
     pub close_sound_path: Option<String>,
@@ -464,6 +515,7 @@ pub struct SwingDoorInstance {
     pub owner_id: Option<u32>,
     pub is_open: bool,
     pub open_progress: f32,
+    pub parts: Vec<SwingDoorPart>,
 }
 
 impl SwingDoorInstance {
@@ -1131,7 +1183,8 @@ fn load_interior_scene(
     }
 
     let doors = build_door_instances(vfs, esm, &door_refrs, cell.owner_id);
-    let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, cell.owner_id);
+    let swing_doors =
+        build_swing_door_instances(vfs, esm, nif_cache, &swing_door_refrs, cell.owner_id);
     let empty_terrain = TerrainHeightMap::default();
     let mut interior_actors = contents.actors;
     // Materialize Trudy behind the Prospector Saloon bar (initially disabled by FNV intro script).
@@ -1594,7 +1647,7 @@ fn load_exterior_scene(
     }
 
     let doors = build_door_instances(vfs, esm, &door_refrs, None);
-    let swing_doors = build_swing_door_instances(vfs, esm, &swing_door_refrs, None);
+    let swing_doors = build_swing_door_instances(vfs, esm, nif_cache, &swing_door_refrs, None);
     let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
 
     collider.set_terrain(height_map.clone());
@@ -1929,6 +1982,7 @@ pub(crate) fn build_door_instances(
 pub(crate) fn build_swing_door_instances(
     vfs: &Vfs,
     esm: &EsmIndex,
+    nif_cache: &mut NifCache,
     door_refrs: &[(&PlacedRef, Aabb)],
     cell_owner_id: Option<u32>,
 ) -> Vec<SwingDoorInstance> {
@@ -1956,12 +2010,89 @@ pub(crate) fn build_swing_door_instances(
             .close_sound_id
             .and_then(|sid| esm.sounds.get(&sid))
             .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+
+        let mut parts = Vec::new();
+        let mut open_duration = 0.85f32;
+        if let Some(model_path) = base.model.as_deref() {
+            if let Some(dm) = nif_cache.get_door_model(vfs, model_path) {
+                if let Some(first) = dm.animated_parts.first() {
+                    if first.duration.is_finite() && first.duration > 0.05 {
+                        open_duration = first.duration.clamp(0.25, 4.0);
+                    }
+                }
+                for ap in &dm.animated_parts {
+                    let mut p_batches = Vec::with_capacity(ap.meshes.len());
+                    for (mesh_idx, mesh) in ap.meshes.iter().enumerate() {
+                        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                            continue;
+                        }
+                        let mut tex_path = mesh.diffuse_texture.clone();
+                        if !base.alt_textures.is_empty() {
+                            if let Some(alt) = base.alt_textures.iter().find(|a| {
+                                (!mesh.node_name.is_empty()
+                                    && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
+                                    || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
+                            }) {
+                                if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                                    tex_path = Some(resolved);
+                                }
+                            }
+                        }
+                        let alpha_mode = match mesh.alpha_mode {
+                            NifAlphaMode::Opaque => AlphaMode::Opaque,
+                            NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                            NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                            NifAlphaMode::Additive => AlphaMode::Additive,
+                        };
+                        let mut verts = Vec::with_capacity(mesh.positions.len());
+                        let mut sub_aabb = Aabb::EMPTY;
+                        for i in 0..mesh.positions.len() {
+                            let p = mesh.positions[i];
+                            sub_aabb.expand(p);
+                            verts.push(Vertex {
+                                pos: p.to_array(),
+                                normal: mesh.normals[i].to_array(),
+                                uv: mesh.uvs[i].to_array(),
+                                color: mesh.colors[i],
+                            });
+                        }
+                        p_batches.push(MeshBatch {
+                            vertices: verts,
+                            indices: mesh.indices.clone(),
+                            texture_path: tex_path,
+                            alpha_mode,
+                            double_sided: mesh.double_sided,
+                            unlit: mesh.unlit,
+                            layer: 0,
+                            aabb: sub_aabb,
+                            max_draw_dist: 0.0,
+                        });
+                    }
+                    if !p_batches.is_empty() {
+                        parts.push(SwingDoorPart {
+                            parent_xform: ap.parent_xform,
+                            closed_local: ap.closed_local,
+                            open_local: ap.open_local,
+                            batches: p_batches,
+                        });
+                    }
+                }
+            }
+        }
+
         out.push(SwingDoorInstance {
             refr_form_id: refr.form_id,
             base_id: refr.base_id,
             name,
             pos: Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]),
+            rot: refr.rot,
             rot_z: refr.rot[2],
+            scale: if refr.scale.is_finite() && refr.scale > 0.01 {
+                refr.scale
+            } else {
+                1.0
+            },
+            open_duration,
             aabb,
             open_sound_path,
             close_sound_path,
@@ -1969,6 +2100,7 @@ pub(crate) fn build_swing_door_instances(
             owner_id: refr.owner_id.or(cell_owner_id),
             is_open: false,
             open_progress: 0.0,
+            parts,
         });
     }
     out
@@ -2329,7 +2461,7 @@ fn is_small_foliage_or_clutter(model_path: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_refr(
-    _vfs: &Vfs,
+    vfs: &Vfs,
     esm: &EsmIndex,
     refr: &PlacedRef,
     cell_owner_id: Option<u32>,
@@ -2357,9 +2489,164 @@ pub(crate) fn emit_refr(
         return None;
     }
 
-    let nif = nif_cache.get(model_path)?.as_ref()?;
+    let is_swing_door = &base.sig == b"DOOR" && refr.xtel.is_none() && initially_enabled;
+    if is_swing_door {
+        nif_cache.ensure_door_model(vfs, model_path);
+    }
+    let (nif_opt, door_model_opt) = nif_cache.get_with_door_model(model_path);
+    let nif = nif_opt?;
     let xform = refr_transform(refr.pos, refr.rot, refr.scale);
     let add_to_collider = should_collide_base(&base.sig, model_path);
+
+    // Non-XTEL swinging/sliding doors: emit Havok collision tagged with `refr.form_id`, emit
+    // stationary frame `static_meshes` into static `builders`, and keep animated door leaves
+    // exclusively in `SwingDoorInstance::parts` (never baked into `scene.batches`).
+    if is_swing_door {
+        if let Some(dm) = door_model_opt {
+            if !dm.animated_parts.is_empty() {
+                let use_bhk_collider = add_to_collider && nif.has_bhk;
+                let use_visual_collider = add_to_collider && !nif.has_bhk;
+                if use_bhk_collider {
+                    for ct in &nif.collisions {
+                        if !is_solid_world_layer(ct.layer) {
+                            continue;
+                        }
+                        let v0 = xform.transform_point(ct.verts[0]);
+                        let v1 = xform.transform_point(ct.verts[1]);
+                        let v2 = xform.transform_point(ct.verts[2]);
+                        collider.add_triangle_tagged(v0, v1, v2, ct.material, refr.form_id);
+                    }
+                }
+                let (chunk_x, chunk_y) = if spatial_chunking {
+                    (
+                        (refr.pos[0] / BATCH_CHUNK_SIZE).floor() as i32,
+                        (refr.pos[1] / BATCH_CHUNK_SIZE).floor() as i32,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let mut refr_aabb = Aabb::EMPTY;
+                // Emit stationary frame meshes into normal static builders (`scene.batches`).
+                for (mesh_idx, mesh) in dm.static_meshes.iter().enumerate() {
+                    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                        continue;
+                    }
+                    let mut tex_path = mesh.diffuse_texture.clone();
+                    if !base.alt_textures.is_empty() {
+                        if let Some(alt) = base.alt_textures.iter().find(|a| {
+                            (!mesh.node_name.is_empty()
+                                && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
+                                || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
+                        }) {
+                            if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
+                                tex_path = Some(resolved);
+                            }
+                        }
+                    }
+                    let alpha_mode = match mesh.alpha_mode {
+                        NifAlphaMode::Opaque => AlphaMode::Opaque,
+                        NifAlphaMode::AlphaTest(t) => AlphaMode::AlphaTest(t),
+                        NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
+                        NifAlphaMode::Additive => AlphaMode::Additive,
+                    };
+                    let key = BatchKey {
+                        chunk_x,
+                        chunk_y,
+                        lod_tier: 0,
+                        texture: tex_path,
+                        alpha_mode,
+                        double_sided: mesh.double_sided,
+                        unlit: mesh.unlit,
+                    };
+                    let mesh_collidable =
+                        use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
+                    let builder = builders.entry(key).or_insert_with(BatchBuilder::new);
+                    let base_vert = builder.vertices.len() as u32;
+                    builder.vertices.reserve(mesh.positions.len());
+                    let mut transformed_pts = if mesh_collidable {
+                        Vec::with_capacity(mesh.positions.len())
+                    } else {
+                        Vec::new()
+                    };
+                    for i in 0..mesh.positions.len() {
+                        let wp = xform.transform_point(mesh.positions[i]);
+                        let wn = xform.transform_normal(mesh.normals[i]);
+                        builder.aabb.expand(wp);
+                        world_aabb.expand(wp);
+                        refr_aabb.expand(wp);
+                        if mesh_collidable {
+                            transformed_pts.push(wp);
+                        }
+                        builder.vertices.push(Vertex {
+                            pos: wp.to_array(),
+                            normal: wn.to_array(),
+                            uv: mesh.uvs[i].to_array(),
+                            color: mesh.colors[i],
+                        });
+                    }
+                    builder.indices.reserve(mesh.indices.len());
+                    for &idx in &mesh.indices {
+                        builder.indices.push(base_vert + idx);
+                    }
+                    if mesh_collidable {
+                        for tri in mesh.indices.chunks_exact(3) {
+                            let v0 = transformed_pts[tri[0] as usize];
+                            let v1 = transformed_pts[tri[1] as usize];
+                            let v2 = transformed_pts[tri[2] as usize];
+                            collider.add_triangle_tagged(v0, v1, v2, 0, refr.form_id);
+                        }
+                    }
+                }
+                // Expand interaction AABB (and visual collider fallback if `!has_bhk`) over closed door leaves.
+                for ap in &dm.animated_parts {
+                    let part_world = xform.combine(&ap.parent_xform).combine(&ap.closed_local);
+                    for mesh in &ap.meshes {
+                        let mesh_collidable =
+                            use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
+                        let mut transformed_pts = if mesh_collidable {
+                            Vec::with_capacity(mesh.positions.len())
+                        } else {
+                            Vec::new()
+                        };
+                        for &lp in &mesh.positions {
+                            let wp = part_world.transform_point(lp);
+                            world_aabb.expand(wp);
+                            refr_aabb.expand(wp);
+                            if mesh_collidable {
+                                transformed_pts.push(wp);
+                            }
+                        }
+                        if mesh_collidable {
+                            for tri in mesh.indices.chunks_exact(3) {
+                                let v0 = transformed_pts[tri[0] as usize];
+                                let v1 = transformed_pts[tri[1] as usize];
+                                let v2 = transformed_pts[tri[2] as usize];
+                                collider.add_triangle_tagged(v0, v1, v2, 0, refr.form_id);
+                            }
+                        }
+                    }
+                }
+                // Record a static placement for the packer so `statics.obstm` preserves exact tagged
+                // Havok `bhk*` collision on Pack v26 load (`obcell.rs` skips visual instancing for swing_doors).
+                if let Some(sink) = static_sink.as_deref_mut() {
+                    sink.static_placements.push(StaticMeshPlacement {
+                        refr_form_id: refr.form_id,
+                        model_path: normalize_vfs_path(model_path),
+                        alt_textures: Vec::new(),
+                        pos: refr.pos,
+                        rot: refr.rot,
+                        scale: refr.scale,
+                        lod_tier: 0,
+                        collidable: add_to_collider,
+                        initially_disabled: false,
+                    });
+                }
+                if refr_aabb.is_valid() {
+                    return Some(refr_aabb);
+                }
+            }
+        }
+    }
 
     // Collision-only NIFs (e.g. `CollisionMarker` invisible walls or NIFs with zero visual meshes)
     // still emit their solid-layer Havok collision geometry into `SpatialCollider` and `static_sink`.

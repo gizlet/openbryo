@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::kf::KfClip;
-use crate::math::{Mat3, Quat, Transform, Vec2, Vec3};
+use crate::kf::{BoneSample, KfClip};
+use crate::math::{Aabb, Mat3, Quat, Transform, Vec2, Vec3};
 use crate::{normalize_vfs_path, FormatError, Result};
 
 /// Conversion factor from Fallout: New Vegas Havok physics units to NIF / Gamebryo world units.
@@ -110,6 +110,10 @@ pub fn havok_material_to_impact(mat: u8) -> usize {
 pub struct NifFile {
     pub meshes: Vec<NifMesh>,
     pub prn_bone: Option<String>,
+    /// Optional weapon iron-sight alignment anchor (`##SightingNode`) in NIF root local space.
+    pub sighting_node: Option<Vec3>,
+    /// Optional weapon muzzle/projectile spawn node (`ProjectileNode`) in NIF root local space.
+    pub projectile_node: Option<Vec3>,
     /// True when the NIF contains at least one active Havok `bhk*` collision rigid body.
     /// When `true` and no solid-world-layer triangles exist, callers must NOT fall back to visual mesh.
     pub has_bhk: bool,
@@ -120,6 +124,29 @@ pub struct NifFile {
     pub furniture_markers: Vec<NifFurnitureMarker>,
 }
 
+/// One independently animated leaf/panel of a `DOOR` NIF.
+#[derive(Clone, Debug)]
+pub struct NifDoorAnimPart {
+    pub node_name: String,
+    /// Transform from NIF root space into this animated node's parent space.
+    pub parent_xform: Transform,
+    /// Local transform of this animated node at `progress = 0.0` (closed).
+    pub closed_local: Transform,
+    /// Local transform of this animated node at `progress = 1.0` (open).
+    pub open_local: Transform,
+    /// Duration of the `'Open'` animation sequence in seconds.
+    pub duration: f32,
+    /// Visual meshes under this animated node, stored in its local pivot space.
+    pub meshes: Vec<NifMesh>,
+}
+
+/// Split representation of a `DOOR` NIF: stationary frame meshes + animated moving door leaves.
+#[derive(Clone, Debug)]
+pub struct NifDoorModel {
+    pub static_meshes: Vec<NifMesh>,
+    pub animated_parts: Vec<NifDoorAnimPart>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NifLoadOptions<'a> {
     pub attach_to_prn: bool,
@@ -127,6 +154,8 @@ pub struct NifLoadOptions<'a> {
     pub upright_head_frame: bool,
     pub skip_gore_caps: bool,
     pub prefer_hat_hair: bool,
+    /// Optional Pip-Boy left-sleeve filter (`Some(true)` skips `PipBoyOff`; `Some(false)` skips `PipBoyOn`).
+    pub pipboy_equipped: Option<bool>,
 }
 
 impl Default for NifLoadOptions<'_> {
@@ -137,7 +166,21 @@ impl Default for NifLoadOptions<'_> {
             upright_head_frame: false,
             skip_gore_caps: true,
             prefer_hat_hair: false,
+            pipboy_equipped: None,
         }
+    }
+}
+
+#[inline]
+fn should_skip_pipboy_part(name: &str, pipboy_equipped: Option<bool>) -> bool {
+    let Some(has_pipboy) = pipboy_equipped else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    if has_pipboy {
+        low.contains("pipboyoff")
+    } else {
+        low.contains("pipboyon")
     }
 }
 
@@ -1538,13 +1581,174 @@ pub fn parse_nif_with_skeleton(
         }
     }
 
+    // Extract optional weapon sighting & projectile helper node translations in NIF root space.
+    let mut sighting_node: Option<Vec3> = None;
+    let mut sighting_fallback: Option<Vec3> = None;
+    let mut projectile_node: Option<Vec3> = None;
+    for (name, xf) in nif_node_info.values() {
+        if sighting_node.is_none() && name.eq_ignore_ascii_case("##sightingnode") {
+            sighting_node = Some(xf.translation);
+        } else if sighting_fallback.is_none() && name.eq_ignore_ascii_case("sightingnode") {
+            sighting_fallback = Some(xf.translation);
+        } else if projectile_node.is_none() && name.eq_ignore_ascii_case("projectilenode") {
+            projectile_node = Some(xf.translation);
+        }
+    }
+    let sighting_node = sighting_node.or(sighting_fallback);
+
     Ok(NifFile {
         meshes,
         prn_bone,
+        sighting_node,
+        projectile_node,
         has_bhk,
         collisions,
         furniture_markers,
     })
+}
+
+/// Split a `DOOR` NIF into stationary frame meshes (`static_meshes`) and animated door leaf parts
+/// (`animated_parts`) driven by the NIF's `'Open'` `NiControllerSequence`.
+///
+/// Falls back to a single edge-hinged swinging leaf (`+95°` around Z over `0.85s`) when the NIF
+/// carries no moving `'Open'` sequence (e.g. `ramshacklescrapdoor01.nif`).
+pub fn parse_nif_door_parts(data: &[u8]) -> Result<NifDoorModel> {
+    let parsed = parse_nif_header(data)?;
+    let ctx = parsed.ctx();
+    let num_blocks = ctx.block_slices.len();
+
+    let mut nif_node_info: HashMap<usize, (String, Transform)> = HashMap::new();
+    let mut node_visited = vec![false; num_blocks];
+    for &root in &parsed.roots {
+        if root >= 0 && (root as usize) < num_blocks {
+            ctx.collect_node_transforms(
+                root as usize,
+                Transform::IDENTITY,
+                true,
+                &mut node_visited,
+                &mut nif_node_info,
+            );
+        }
+    }
+
+    let sequences = crate::kf::parse_controller_sequences_from_nif_blocks(
+        &parsed.type_names,
+        &parsed.block_type_indices,
+        &parsed.block_slices,
+        &parsed.strings,
+    );
+    let open_clip = sequences
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case("open"))
+        .or_else(|| {
+            sequences.iter().find(|s| {
+                let low = s.name.to_ascii_lowercase();
+                low.starts_with("open") && low != "opened"
+            })
+        });
+
+    let mut static_meshes = Vec::new();
+    let mut animated_parts = Vec::new();
+
+    if let Some(clip) = open_clip {
+        let clip_duration = if clip.duration.is_finite() && clip.duration > 0.05 {
+            clip.duration.clamp(0.25, 4.0)
+        } else {
+            0.85
+        };
+        let mut visited = vec![false; num_blocks];
+        for &root in &parsed.roots {
+            if root >= 0 && (root as usize) < num_blocks {
+                ctx.walk_door_split(
+                    root as usize,
+                    Transform::IDENTITY,
+                    true,
+                    clip,
+                    clip_duration,
+                    &nif_node_info,
+                    &mut visited,
+                    &mut static_meshes,
+                    &mut animated_parts,
+                );
+            }
+        }
+    }
+
+    if !animated_parts.is_empty() {
+        return Ok(NifDoorModel {
+            static_meshes,
+            animated_parts,
+        });
+    }
+
+    // Edge-hinge fallback when the DOOR NIF has no animated `'Open'` NiControllerSequence.
+    let nif = parse_nif_with_skeleton(data, None, NifLoadOptions::default())?;
+    let mut aabb = Aabb::EMPTY;
+    for m in &nif.meshes {
+        for &p in &m.positions {
+            aabb.expand(p);
+        }
+    }
+    if nif.meshes.is_empty() || !aabb.is_valid() {
+        return Ok(NifDoorModel {
+            static_meshes: Vec::new(),
+            animated_parts: Vec::new(),
+        });
+    }
+    let dx = aabb.max.x - aabb.min.x;
+    let dy = aabb.max.y - aabb.min.y;
+    let hinge = if dx >= dy {
+        Vec3::new(aabb.min.x, 0.5 * (aabb.min.y + aabb.max.y), 0.0)
+    } else {
+        Vec3::new(0.5 * (aabb.min.x + aabb.max.x), aabb.min.y, 0.0)
+    };
+    let mut part_meshes = nif.meshes;
+    for m in &mut part_meshes {
+        for p in &mut m.positions {
+            *p = p.sub(hinge);
+        }
+    }
+    let closed_local = Transform {
+        translation: hinge,
+        rotation: Mat3::IDENTITY,
+        scale: 1.0,
+    };
+    let open_local = Transform {
+        translation: hinge,
+        rotation: Mat3::from_axis_angle(Vec3::Z, 95.0_f32.to_radians()),
+        scale: 1.0,
+    };
+    Ok(NifDoorModel {
+        static_meshes: Vec::new(),
+        animated_parts: vec![NifDoorAnimPart {
+            node_name: "DoorHingeFallback".to_string(),
+            parent_xform: Transform::IDENTITY,
+            closed_local,
+            open_local,
+            duration: 0.85,
+            meshes: part_meshes,
+        }],
+    })
+}
+
+fn door_sample_to_local(sample: BoneSample, base: Transform) -> Transform {
+    Transform {
+        translation: sample.translation.unwrap_or(base.translation),
+        rotation: sample.rotation.map(Quat::to_mat3).unwrap_or(base.rotation),
+        scale: sample.scale.unwrap_or(base.scale),
+    }
+}
+
+fn door_transforms_differ(a: &Transform, b: &Transform) -> bool {
+    if a.translation.sub(b.translation).length() > 0.05 {
+        return true;
+    }
+    if (a.scale - b.scale).abs() > 1e-3 {
+        return true;
+    }
+    let qa = Quat::from_mat3(&a.rotation);
+    let qb = Quat::from_mat3(&b.rotation);
+    qa.dot(qb).abs() < 0.9998
 }
 
 struct ParsedNifHeader<'a> {
@@ -1755,6 +1959,168 @@ impl<'a> NifContext<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn walk_door_split(
+        &self,
+        idx: usize,
+        parent_xform: Transform,
+        is_root: bool,
+        open_clip: &KfClip,
+        clip_duration: f32,
+        nif_node_info: &HashMap<usize, (String, Transform)>,
+        visited: &mut [bool],
+        static_meshes: &mut Vec<NifMesh>,
+        animated_parts: &mut Vec<NifDoorAnimPart>,
+    ) {
+        if idx >= self.block_slices.len() || visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        let btype = self.block_type(idx);
+        if is_node_block_type(btype) {
+            let Ok(node) = self.parse_node(
+                idx,
+                matches!(btype, "NiSwitchNode" | "NiLODNode" | "BSRangeNode"),
+            ) else {
+                return;
+            };
+            if (node.header.flags & NODE_FLAG_HIDDEN) != 0 || is_editor_marker(&node.header.name) {
+                return;
+            }
+            let name_lower = node.header.name.to_ascii_lowercase();
+            if let Some(track) = open_clip.tracks.get(&name_lower) {
+                let base_local = if is_root {
+                    Transform::IDENTITY
+                } else {
+                    node.header.transform
+                };
+                let closed_local = door_sample_to_local(track.sample(0.0), base_local);
+                let open_local = door_sample_to_local(track.sample(open_clip.duration), base_local);
+                if door_transforms_differ(&closed_local, &open_local) {
+                    let mut part_visited = vec![false; self.block_slices.len()];
+                    let mut part_meshes = Vec::new();
+                    self.walk_block(
+                        idx,
+                        Transform::IDENTITY,
+                        true,
+                        None,
+                        None,
+                        nif_node_info,
+                        NifLoadOptions::default(),
+                        &mut part_visited,
+                        &mut part_meshes,
+                    );
+                    if !part_meshes.is_empty() {
+                        animated_parts.push(NifDoorAnimPart {
+                            node_name: node.header.name,
+                            parent_xform,
+                            closed_local,
+                            open_local,
+                            duration: clip_duration,
+                            meshes: part_meshes,
+                        });
+                        return;
+                    }
+                }
+            }
+            let world_xform = if is_root {
+                parent_xform
+            } else {
+                parent_xform.combine(&node.header.transform)
+            };
+            if node.is_switch_or_lod {
+                if let Some(&child) = node
+                    .children
+                    .iter()
+                    .find(|&&c| c >= 0 && (c as usize) < self.block_slices.len())
+                {
+                    self.walk_door_split(
+                        child as usize,
+                        world_xform,
+                        false,
+                        open_clip,
+                        clip_duration,
+                        nif_node_info,
+                        visited,
+                        static_meshes,
+                        animated_parts,
+                    );
+                }
+            } else {
+                for child in node.children {
+                    if child >= 0 {
+                        self.walk_door_split(
+                            child as usize,
+                            world_xform,
+                            false,
+                            open_clip,
+                            clip_duration,
+                            nif_node_info,
+                            visited,
+                            static_meshes,
+                            animated_parts,
+                        );
+                    }
+                }
+            }
+        } else if matches!(btype, "NiTriStrips" | "NiTriShape" | "BSSegmentedTriShape") {
+            let Ok(geom) = self.parse_geom(idx) else {
+                return;
+            };
+            if (geom.header.flags & NODE_FLAG_HIDDEN) != 0 || is_editor_marker(&geom.header.name) {
+                return;
+            }
+            let name_lower = geom.header.name.to_ascii_lowercase();
+            if let Some(track) = open_clip.tracks.get(&name_lower) {
+                let base_local = if is_root {
+                    Transform::IDENTITY
+                } else {
+                    geom.header.transform
+                };
+                let closed_local = door_sample_to_local(track.sample(0.0), base_local);
+                let open_local = door_sample_to_local(track.sample(open_clip.duration), base_local);
+                if door_transforms_differ(&closed_local, &open_local) {
+                    let mut part_visited = vec![false; self.block_slices.len()];
+                    let mut part_meshes = Vec::new();
+                    self.walk_block(
+                        idx,
+                        Transform::IDENTITY,
+                        true,
+                        None,
+                        None,
+                        nif_node_info,
+                        NifLoadOptions::default(),
+                        &mut part_visited,
+                        &mut part_meshes,
+                    );
+                    if !part_meshes.is_empty() {
+                        animated_parts.push(NifDoorAnimPart {
+                            node_name: geom.header.name,
+                            parent_xform,
+                            closed_local,
+                            open_local,
+                            duration: clip_duration,
+                            meshes: part_meshes,
+                        });
+                        return;
+                    }
+                }
+            }
+            let mut static_visited = vec![false; self.block_slices.len()];
+            self.walk_block(
+                idx,
+                parent_xform,
+                is_root,
+                None,
+                None,
+                nif_node_info,
+                NifLoadOptions::default(),
+                &mut static_visited,
+                static_meshes,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_block(
         &self,
         idx: usize,
@@ -1792,7 +2158,10 @@ impl<'a> NifContext<'a> {
                 ) else {
                     return;
                 };
-                if (node.header.flags & NODE_FLAG_HIDDEN) != 0 || is_editor_marker(&node.header.name) {
+                if (node.header.flags & NODE_FLAG_HIDDEN) != 0
+                    || is_editor_marker(&node.header.name)
+                    || should_skip_pipboy_part(&node.header.name, options.pipboy_equipped)
+                {
                     return;
                 }
                 // Gamebryo replaces the root node's local transform with the placed REFR's transform;
@@ -1846,6 +2215,7 @@ impl<'a> NifContext<'a> {
                 };
                 if (geom.header.flags & NODE_FLAG_HIDDEN) != 0
                     || is_editor_marker(&geom.header.name)
+                    || should_skip_pipboy_part(&geom.header.name, options.pipboy_equipped)
                     || (options.skip_gore_caps && is_gore_or_helper_mesh(&geom.header.name))
                 {
                     return;
@@ -4108,5 +4478,166 @@ mod tests {
         let cutout = parse_nif(&build(ALPHA_FLAG_TEST, 128, 0.0)).unwrap();
         assert_eq!(cutout.meshes.len(), 1);
         assert_eq!(cutout.meshes[0].alpha_mode, NifAlphaMode::AlphaTest(128));
+    }
+
+    #[test]
+    fn pipboy_equipped_filters_on_and_off_variants_and_extracts_sighting_node() {
+        let sized_str = |s: &str| -> Vec<u8> {
+            let mut v = (s.len() as u32).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        let strings = [
+            "Scene Root",
+            "Arms:PipBoyOn",
+            "Arms:PipBoyOff",
+            "##SightingNode",
+            "ProjectileNode",
+        ];
+        let push_av = |buf: &mut Vec<u8>, name_idx: i32, t: [f32; 3], props: &[i32]| {
+            buf.extend_from_slice(&name_idx.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // extra
+            buf.extend_from_slice(&(-1i32).to_le_bytes()); // controller
+            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&0u16.to_le_bytes()); // unk_short (uv2>26)
+            for f in t {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+            buf.extend_from_slice(&1.0f32.to_le_bytes()); // scale
+            buf.extend_from_slice(&(props.len() as u32).to_le_bytes());
+            for &p in props {
+                buf.extend_from_slice(&p.to_le_bytes());
+            }
+            buf.extend_from_slice(&(-1i32).to_le_bytes()); // collision
+        };
+        let mut b0 = Vec::new();
+        push_av(&mut b0, 0, [0.0, 0.0, 0.0], &[]);
+        b0.extend_from_slice(&4u32.to_le_bytes());
+        for c in [1i32, 2, 3, 4] {
+            b0.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut b1 = Vec::new();
+        push_av(&mut b1, 1, [0.0, 0.0, 0.0], &[6]);
+        b1.extend_from_slice(&5i32.to_le_bytes());
+        b1.extend_from_slice(&(-1i32).to_le_bytes());
+        let mut b2 = Vec::new();
+        push_av(&mut b2, 2, [0.0, 0.0, 0.0], &[6]);
+        b2.extend_from_slice(&5i32.to_le_bytes());
+        b2.extend_from_slice(&(-1i32).to_le_bytes());
+        let mut b3 = Vec::new();
+        push_av(&mut b3, 3, [-12.5, 8.2, 0.0], &[]);
+        b3.extend_from_slice(&0u32.to_le_bytes());
+        let mut b4 = Vec::new();
+        push_av(&mut b4, 4, [42.0, 7.0, 0.0], &[]);
+        b4.extend_from_slice(&0u32.to_le_bytes());
+        // Block 5: NiTriShapeData (1 triangle)
+        let mut b5 = Vec::new();
+        b5.extend_from_slice(&0u32.to_le_bytes());
+        b5.extend_from_slice(&3u16.to_le_bytes());
+        b5.push(0);
+        b5.push(0);
+        b5.push(1);
+        for p in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 20.0]] {
+            for f in p {
+                b5.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        b5.extend_from_slice(&0u16.to_le_bytes());
+        b5.push(0);
+        b5.extend_from_slice(&[0u8; 16]);
+        b5.push(0);
+        b5.extend_from_slice(&0u16.to_le_bytes());
+        b5.extend_from_slice(&(-1i32).to_le_bytes());
+        b5.extend_from_slice(&1u16.to_le_bytes());
+        b5.extend_from_slice(&3u32.to_le_bytes());
+        b5.push(1);
+        for i in [0u16, 1, 2] {
+            b5.extend_from_slice(&i.to_le_bytes());
+        }
+        // Block 6: BSShaderNoLightingProperty
+        let mut b6 = Vec::new();
+        b6.extend_from_slice(&(-1i32).to_le_bytes());
+        b6.extend_from_slice(&0u32.to_le_bytes());
+        b6.extend_from_slice(&(-1i32).to_le_bytes());
+        b6.extend_from_slice(&0u16.to_le_bytes());
+        b6.extend_from_slice(&0u32.to_le_bytes());
+        b6.extend_from_slice(&0u32.to_le_bytes());
+        b6.extend_from_slice(&0u32.to_le_bytes());
+        b6.extend_from_slice(&1.0f32.to_le_bytes());
+        b6.extend_from_slice(&sized_str("textures\\test.dds"));
+
+        let types = [
+            "BSFadeNode",
+            "NiTriShape",
+            "NiNode",
+            "NiTriShapeData",
+            "BSShaderNoLightingProperty",
+        ];
+        let block_types = [0u16, 1, 1, 2, 2, 3, 4];
+        let blocks = [b0, b1, b2, b3, b4, b5, b6];
+        let mut nif = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+        nif.extend_from_slice(&0x1402_0007u32.to_le_bytes());
+        nif.push(1);
+        nif.extend_from_slice(&11u32.to_le_bytes());
+        nif.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        nif.extend_from_slice(&34u32.to_le_bytes());
+        nif.extend_from_slice(&[1, 0, 1, 0, 1, 0]);
+        nif.extend_from_slice(&(types.len() as u16).to_le_bytes());
+        for t in types {
+            nif.extend_from_slice(&sized_str(t));
+        }
+        for bt in block_types {
+            nif.extend_from_slice(&bt.to_le_bytes());
+        }
+        for b in &blocks {
+            nif.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        }
+        nif.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        nif.extend_from_slice(&32u32.to_le_bytes());
+        for s in strings {
+            nif.extend_from_slice(&sized_str(s));
+        }
+        nif.extend_from_slice(&0u32.to_le_bytes());
+        for b in blocks {
+            nif.extend_from_slice(&b);
+        }
+
+        let both = parse_nif(&nif).unwrap();
+        assert_eq!(both.meshes.len(), 2);
+        assert_eq!(both.sighting_node, Some(Vec3::new(-12.5, 8.2, 0.0)));
+        assert_eq!(both.projectile_node, Some(Vec3::new(42.0, 7.0, 0.0)));
+
+        let on = parse_nif_with_skeleton(
+            &nif,
+            None,
+            NifLoadOptions {
+                pipboy_equipped: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(on.meshes.len(), 1);
+        assert_eq!(on.meshes[0].node_name, "Arms:PipBoyOn");
+
+        let off = parse_nif_with_skeleton(
+            &nif,
+            None,
+            NifLoadOptions {
+                pipboy_equipped: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(off.meshes.len(), 1);
+        assert_eq!(off.meshes[0].node_name, "Arms:PipBoyOff");
+
+        // Edge-hinge fallback on a NIF without NiControllerSequence
+        let door = parse_nif_door_parts(&nif).unwrap();
+        assert!(door.static_meshes.is_empty());
+        assert_eq!(door.animated_parts.len(), 1);
+        assert!((door.animated_parts[0].duration - 0.85).abs() < 1e-4);
     }
 }

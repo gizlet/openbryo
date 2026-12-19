@@ -18,6 +18,7 @@ use crate::obcell::{
     inspect_scene_instances, read_scene_file_with_statics, read_scene_file_with_statics_filtered,
     SceneInstanceInspection,
 };
+use crate::obfp::FirstPersonNifPack;
 use crate::obidx::read_esm_index_file;
 use crate::oblod::LodPack;
 use crate::obmsh::MeshPack;
@@ -339,6 +340,8 @@ pub struct PackedDataset {
     textures: Option<TexturePack>,
     meshes_path: Option<PathBuf>,
     meshes: OnceLock<Option<MeshPack>>,
+    fp_nifs_path: Option<PathBuf>,
+    fp_nifs: OnceLock<Option<FirstPersonNifPack>>,
     statics: Option<StaticMeshPack>,
     anims_path: Option<PathBuf>,
     anims: OnceLock<Option<AnimPack>>,
@@ -499,6 +502,7 @@ impl PackedDataset {
             None => None,
         };
         let meshes_path = locate("meshes.obmsh");
+        let fp_nifs_path = locate("fp_nifs.obfp");
         let statics = match locate("statics.obstm") {
             Some(p) => Some(StaticMeshPack::open(&p)?),
             None => None,
@@ -547,6 +551,8 @@ impl PackedDataset {
             textures,
             meshes_path,
             meshes: OnceLock::new(),
+            fp_nifs_path,
+            fp_nifs: OnceLock::new(),
             statics,
             anims_path,
             anims: OnceLock::new(),
@@ -653,6 +659,26 @@ impl PackedDataset {
                 }
             })
             .as_ref()
+    }
+
+    pub fn fp_nifs(&self) -> Option<&FirstPersonNifPack> {
+        self.fp_nifs
+            .get_or_init(|| {
+                let p = self.fp_nifs_path.as_ref()?;
+                match FirstPersonNifPack::open(p) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        eprintln!("warning: failed to load {}: {e}", p.display());
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Read a packed 1st-person raw NIF from `fp_nifs.obfp` (if present in this pack).
+    pub fn read_fp_nif(&self, vfs_path: &str) -> Option<Vec<u8>> {
+        self.fp_nifs()?.get_bytes(vfs_path)
     }
 
     pub fn statics(&self) -> Option<&StaticMeshPack> {

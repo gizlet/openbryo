@@ -17,7 +17,7 @@ use game_kit_gfx::{
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
 use openbryo_formats::lod::{LodTileKey, LodTileKind};
-use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Transform, Vec3};
+use openbryo_formats::math::{Aabb, Frustum, Mat3, Mat4, Quat, Transform, Vec3};
 use openbryo_formats::nif::{parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions};
 use openbryo_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
 use openbryo_pack::oblod::LodPack;
@@ -25,7 +25,7 @@ use openbryo_pack::obmsh::MeshPack;
 use openbryo_pack::obtex::TexturePack;
 use openbryo_world::lod::{WorldLodManager, LOD_MAX_ACTIVE_TILES, LOD_MAX_MEMORY_BYTES};
 use openbryo_world::rpg::ActorRenderPose;
-use openbryo_world::scene::{PointLight, Scene, WaterPlane};
+use openbryo_world::scene::{refr_transform, PointLight, Scene, WaterPlane};
 use openbryo_world::{AlphaMode, Vertex};
 
 use crate::font::{FontAtlas, FontConfig};
@@ -333,6 +333,12 @@ pub struct ViewmodelAnim {
     pub hidden: bool,
     /// Optional clamped positional delta (in camera right/fwd/up units) from `_1stperson` `.kf` `Weapon` bone.
     pub rig_offset: [f32; 3],
+    /// Inverse `Camera1st` skeleton transform (`cam_skel.inverse()`) for unified bone-aligned Pass 6.
+    pub rig_cam_inv: Option<Transform>,
+    /// `Weapon` bone world transform in 1st-person skeleton space for 1:1 bone-aligned weapon placement.
+    pub rig_weapon_world: Option<Transform>,
+    /// Draw 1st-person skinned arms/sleeves/gloves/Pip-Boy even when unarmed (`viewmodel == None`).
+    pub draw_hands: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1240,6 +1246,8 @@ pub struct RenderParams<'a> {
     pub render_scale: f32,
     pub actor_poses: &'a [ActorRenderPose],
     pub hidden_refs: &'a HashSet<u32>,
+    /// Per-door open progress (`0.0` = closed .. `1.0` = open), 1:1 indexed with `scene.swing_doors`.
+    pub swing_door_progress: &'a [f32],
     pub viewmodel: ViewmodelAnim,
     pub vfx: Option<&'a WorldVfxFrame>,
     pub hud: Option<&'a HudState>,
@@ -1324,6 +1332,19 @@ struct GpuWorldItem {
     batches: Vec<GpuBatch>,
 }
 
+struct GpuSwingDoorPart {
+    parent_xform: Transform,
+    closed_local: Transform,
+    open_local: Transform,
+    batches: Vec<GpuBatch>,
+}
+
+struct GpuSwingDoor {
+    base_xform: Transform,
+    aabb: Aabb,
+    parts: Vec<GpuSwingDoorPart>,
+}
+
 struct GpuViewmodel {
     model_path: String,
     batches: Vec<GpuBatch>,
@@ -1331,6 +1352,8 @@ struct GpuViewmodel {
     norm_scale: f32,
     /// Rotation aligning the NIF weapon barrel to +Y (camera forward) and top to +Z (camera up).
     align_rot: Mat3,
+    /// Optional iron-sight alignment anchor (`##SightingNode`) in raw local weapon space.
+    sighting_node: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1723,6 +1746,7 @@ pub struct Renderer {
     player_actor: Option<GpuActorGroup>,
     player_actor_pose: Option<ActorRenderPose>,
     world_items: Vec<GpuWorldItem>,
+    swing_doors: Vec<GpuSwingDoor>,
     viewmodel: Option<GpuViewmodel>,
     viewmodel_hands: Option<Vec<GpuBatch>>,
     scale_target: Option<ScaleTarget>,
@@ -1781,6 +1805,7 @@ impl Renderer {
             player_actor: None,
             player_actor_pose: None,
             world_items: Vec::new(),
+            swing_doors: Vec::new(),
             viewmodel: None,
             viewmodel_hands: None,
             scale_target: None,
@@ -1843,6 +1868,13 @@ impl Renderer {
         for item in self.world_items.drain(..) {
             for b in &item.batches {
                 delete_gpu_batch(&mut self.gpu, b);
+            }
+        }
+        for sd in self.swing_doors.drain(..) {
+            for part in &sd.parts {
+                for b in &part.batches {
+                    delete_gpu_batch(&mut self.gpu, b);
+                }
             }
         }
         if let Some(w) = self.water.take() {
@@ -2173,6 +2205,15 @@ impl Renderer {
                 }
             }
         }
+        for sd in &scene.swing_doors {
+            for part in &sd.parts {
+                for b in &part.batches {
+                    if let Some(p) = &b.texture_path {
+                        needed.insert(p.clone());
+                    }
+                }
+            }
+        }
         self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
 
         // 2. Upload static world batches
@@ -2318,6 +2359,55 @@ impl Renderer {
             }
         }
 
+        // 4c. Upload animated swinging/sliding door leaves (1:1 aligned with `scene.swing_doors`)
+        for sd in &scene.swing_doors {
+            let base_xform = refr_transform(sd.pos.to_array(), sd.rot, sd.scale);
+            let mut gpu_parts = Vec::with_capacity(sd.parts.len());
+            for part in &sd.parts {
+                let mut p_batches = Vec::with_capacity(part.batches.len());
+                for batch in &part.batches {
+                    if batch.indices.is_empty() || batch.vertices.is_empty() {
+                        continue;
+                    }
+                    let texture = match batch.texture_path.as_deref() {
+                        Some(path) => {
+                            self.get_or_upload_texture(path, vfs, tex_pack, max_tex, compact_tex)
+                        }
+                        None => self.white_tex,
+                    };
+                    let (vbo, ebo) = upload_mesh(&mut self.gpu, &batch.vertices, &batch.indices);
+                    self.mem_stats.geometry_vram_bytes += batch.vertices.len() * size_of::<Vertex>()
+                        + batch.indices.len() * size_of::<u32>();
+                    p_batches.push(GpuBatch {
+                        vbo,
+                        ebo,
+                        vertex_count: batch.vertices.len(),
+                        index_count: batch.indices.len() as u32,
+                        texture,
+                        alpha_mode: batch.alpha_mode,
+                        double_sided: batch.double_sided,
+                        unlit: batch.unlit,
+                        aabb: batch.aabb,
+                        max_draw_dist: 0.0,
+                    });
+                }
+                if !p_batches.is_empty() {
+                    gpu_parts.push(GpuSwingDoorPart {
+                        parent_xform: part.parent_xform,
+                        closed_local: part.closed_local,
+                        open_local: part.open_local,
+                        batches: p_batches,
+                    });
+                }
+            }
+            self.swing_doors.push(GpuSwingDoor {
+                base_xform,
+                // Expand culling AABB conservatively so swung/slid open door leaves stay visible.
+                aabb: sd.aabb.expanded(180.0),
+                parts: gpu_parts,
+            });
+        }
+
         if scene.water.is_some() || !scene.extra_water_planes.is_empty() {
             self.water = upload_water_planes(&mut self.gpu, scene.water, &scene.extra_water_planes);
         }
@@ -2355,9 +2445,11 @@ impl Renderer {
 
         let mut vm_batches = Vec::new();
         let mut aabb = Aabb::EMPTY;
+        let sighting_node;
 
         if let Some(pm) = mesh_pack.and_then(|mp| mp.get(path)) {
             aabb = pm.aabb;
+            sighting_node = pm.sighting_node;
             for batch in &pm.batches {
                 if batch.vertices.is_empty() || batch.indices.is_empty() {
                     continue;
@@ -2398,6 +2490,7 @@ impl Renderer {
             ) else {
                 return;
             };
+            sighting_node = nif.sighting_node;
 
             for mesh in &nif.meshes {
                 if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -2480,6 +2573,7 @@ impl Renderer {
             local_center: aabb.center(),
             norm_scale,
             align_rot,
+            sighting_node,
         });
         self.recompute_texture_stats();
     }
@@ -3621,7 +3715,9 @@ impl Renderer {
             let batches = &self.batches;
             let actors = &self.actors;
             let world_items = &self.world_items;
+            let swing_doors = &self.swing_doors;
             let viewmodel = self.viewmodel.as_ref();
+            let viewmodel_hands = self.viewmodel_hands.as_deref();
             let water = self.water.as_ref();
             let lod_tiles = &self.lod_tiles;
             let lod_order = &self.lod_order;
@@ -3650,6 +3746,36 @@ impl Renderer {
             if let (Some(pa), Some(ppose)) = (self.player_actor.as_ref(), self.player_actor_pose.as_ref()) {
                 if ppose.visible {
                     visible_actors.push((pa, actor_pose_model_matrix(pa, ppose, time_sec), ppose.world_aabb));
+                }
+            }
+
+            let mut visible_swing_doors: Vec<(&[GpuBatch], Mat4, Aabb)> = Vec::new();
+            for (di, door) in swing_doors.iter().enumerate() {
+                if door.parts.is_empty() {
+                    continue;
+                }
+                if !frustum.intersects_aabb(&door.aabb) {
+                    stats.culled_batches += 1;
+                    continue;
+                }
+                let prog = params
+                    .swing_door_progress
+                    .get(di)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                for part in &door.parts {
+                    let local_xf =
+                        lerp_transform_smooth(&part.closed_local, &part.open_local, prog);
+                    let world_xf = door
+                        .base_xform
+                        .combine(&part.parent_xform)
+                        .combine(&local_xf);
+                    visible_swing_doors.push((
+                        part.batches.as_slice(),
+                        Mat4::from_transform(&world_xf),
+                        door.aabb,
+                    ));
                 }
             }
 
@@ -3770,6 +3896,20 @@ impl Renderer {
                     }
                 }
             }
+            for (door_batches, model, _) in &visible_swing_doors {
+                for b in *door_batches {
+                    if matches!(b.alpha_mode, AlphaMode::Opaque) {
+                        record_batch(
+                            &mut pass,
+                            pipelines.opaque[b.double_sided as usize],
+                            b,
+                            model.c,
+                            0.0,
+                            &mut stats,
+                        );
+                    }
+                }
+            }
 
             // Pass 2: Terrain alpha splats
             for b in batches {
@@ -3842,6 +3982,21 @@ impl Renderer {
                     );
                 }
             }
+            for (door_batches, model, _) in &visible_swing_doors {
+                for b in *door_batches {
+                    let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
+                        continue;
+                    };
+                    record_batch(
+                        &mut pass,
+                        pipelines.alpha_test[b.double_sided as usize],
+                        b,
+                        model.c,
+                        thresh as f32 / 255.0,
+                        &mut stats,
+                    );
+                }
+            }
 
             // Pass 4: Water surface (if cell has valid XCLW water plane)
             if let Some(w) = water {
@@ -3895,6 +4050,14 @@ impl Renderer {
                     }
                 }
             }
+            for (door_batches, model, aabb) in &visible_swing_doors {
+                let d2 = aabb.center().sub(camera.pos).length_sq();
+                for b in *door_batches {
+                    if matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
+                        blended.push((d2, b, Some(*model)));
+                    }
+                }
+            }
             blended.sort_by(|a, b| b.0.total_cmp(&a.0));
 
             for (_, b, model_opt) in blended {
@@ -3925,20 +4088,27 @@ impl Renderer {
                 stats.triangles += (vfx_vert_count as usize) / 3;
             }
 
-            // Pass 6: First-Person Weapon Viewmodel (cleared depth buffer, tight near plane)
-            if !modal_open && !params.viewmodel.hidden {
-                if let Some(vm) = viewmodel {
-                    record_viewmodel(
-                        &mut pass,
-                        pipelines.alpha_test,
-                        vm,
-                        camera,
-                        aspect,
-                        params.viewmodel,
-                        &world_frame,
-                        &mut stats,
-                    );
-                }
+            // Pass 6: First-Person Skinned Arms + Pip-Boy 3000 + Bone-Aligned Weapon Viewmodel
+            if !modal_open
+                && !params.viewmodel.hidden
+                && (viewmodel.is_some()
+                    || (params.viewmodel.draw_hands && viewmodel_hands.is_some()))
+            {
+                record_viewmodel(
+                    &mut pass,
+                    pipelines,
+                    viewmodel,
+                    if params.viewmodel.draw_hands {
+                        viewmodel_hands
+                    } else {
+                        None
+                    },
+                    camera,
+                    aspect,
+                    params.viewmodel,
+                    &world_frame,
+                    &mut stats,
+                );
             }
 
             if !scaled_blit && hud_verts > 0 {
@@ -4290,11 +4460,26 @@ fn record_water(
     stats.triangles += (water.vertex_count as usize) / 3;
 }
 
+/// Smoothstep + SLERP interpolation between two local door leaf transforms.
+#[inline]
+fn lerp_transform_smooth(a: &Transform, b: &Transform, progress: f32) -> Transform {
+    let s = progress.clamp(0.0, 1.0);
+    let u = s * s * (3.0 - 2.0 * s);
+    let q0 = Quat::from_mat3(&a.rotation);
+    let q1 = Quat::from_mat3(&b.rotation);
+    Transform {
+        translation: a.translation.lerp(b.translation, u),
+        rotation: q0.slerp(q1, u).to_mat3(),
+        scale: a.scale + (b.scale - a.scale) * u,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_viewmodel(
     pass: &mut Pass<'_>,
-    alpha_test_pipes: [PipelineId; 2],
-    vm: &GpuViewmodel,
+    pipelines: Pipelines,
+    vm_opt: Option<&GpuViewmodel>,
+    hands_opt: Option<&[GpuBatch]>,
     camera: &Camera,
     aspect: f32,
     anim: ViewmodelAnim,
@@ -4303,21 +4488,150 @@ fn record_viewmodel(
 ) {
     pass.clear_depth(1.0);
 
-    // Tight near-plane viewmodel projection so weapon never clips into near plane or walls
-    let vm_proj = Mat4::perspective(54.0_f32.to_radians(), aspect, 0.5, 250.0);
+    // Tight near-plane viewmodel projection (55° vertical FOV) so arms & weapon never clip walls.
+    let vm_proj = Mat4::perspective(55.0_f32.to_radians(), aspect, 0.5, 250.0);
     let vm_vp = vm_proj.mul(&camera.view_matrix());
+
+    let mut vm_frame = *base_frame;
+    vm_frame.view_proj = vm_vp.c;
+    pass.set_uniform(0, &vm_frame);
 
     let fwd = camera.forward();
     let right = camera.right();
     let up = camera.up();
+    // Camera basis matrix: columns are (right, fwd, up) so Camera1st (+X=right, +Y=forward, +Z=up)
+    // maps directly into world space anchored at `camera.pos`.
+    let cam_basis = Mat3::from_rows([
+        right.x, fwd.x, up.x, //
+        right.y, fwd.y, up.y, //
+        right.z, fwd.z, up.z,
+    ]);
 
-    // Hip vs ADS offset in camera space (right, forward, up)
     let aim = anim.aim_blend.clamp(0.0, 1.0);
+    let recoil = anim.recoil.clamp(0.0, 1.0);
+    let equip = anim.equip_dip.clamp(0.0, 1.0);
+
+    if let Some(cam_inv) = anim.rig_cam_inv {
+        // Unified bone-aligned 1st-person pass: skinned arms/sleeves/gloves/Pip-Boy and raw 1:1
+        // weapon NIF share one `rig_to_world` camera transform so hands & grip lock together.
+        let bob_x = anim.bob_phase.cos() * 0.34 * anim.bob_amount * (1.0 - aim * 0.85);
+        let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.30 * anim.bob_amount * (1.0 - aim * 0.85);
+        let mut nudge_trans = Vec3::new(
+            bob_x,
+            -recoil * 1.6,
+            -bob_z - equip * 10.5 + recoil * 0.3,
+        );
+        let nudge_rot = Mat3::from_axis_angle(
+            Vec3::X,
+            (recoil * 4.5 - equip * 16.0).to_radians(),
+        );
+
+        // ADS iron-sight alignment: smoothly shift `##SightingNode` toward camera eye `(0, 0, 0)`
+        // so iron sights sit dead-center on the crosshair with hands moving in exact lockstep.
+        if aim > 1e-4 {
+            if let (Some(vm), Some(wpn_skel)) = (vm_opt, anim.rig_weapon_world) {
+                if let Some(sight_local) = vm.sighting_node {
+                    let wpn_in_cam = cam_inv.combine(&wpn_skel);
+                    let sight_in_cam = wpn_in_cam.transform_point(sight_local);
+                    let dx = (-sight_in_cam.x).clamp(-24.0, 24.0);
+                    let dy = (-sight_in_cam.y).clamp(-24.0, 24.0);
+                    let dz = (-sight_in_cam.z).clamp(-24.0, 24.0);
+                    nudge_trans = nudge_trans.add(Vec3::new(dx * aim, dy * aim, dz * aim));
+                }
+            }
+        }
+
+        let cam_world = Transform {
+            translation: camera.pos,
+            rotation: cam_basis,
+            scale: 1.0,
+        };
+        let cam_nudge = Transform {
+            translation: nudge_trans,
+            rotation: nudge_rot,
+            scale: 1.0,
+        };
+        let rig_to_world = cam_world.combine(&cam_nudge).combine(&cam_inv);
+        let hands_model = Mat4::from_transform(&rig_to_world);
+        let wpn_model = match (vm_opt, anim.rig_weapon_world) {
+            (Some(_), Some(wpn_skel)) => Some(Mat4::from_transform(&rig_to_world.combine(&wpn_skel))),
+            _ => None,
+        };
+
+        // 3-tier sub-pass order (Opaque -> AlphaTest -> AlphaBlend/Additive) preserves Early-Z
+        // on `WORLD_HANDHELD_OPAQUE` and composites Pip-Boy screen glare/glows cleanly on top.
+        let draw_tier = |pass: &mut Pass<'_>, stats: &mut FrameStats, tier: u8| {
+            let draw_slice = |pass: &mut Pass<'_>,
+                              stats: &mut FrameStats,
+                              slice: &[GpuBatch],
+                              model_c: [f32; 16]| {
+                for b in slice {
+                    match (tier, b.alpha_mode) {
+                        (0, AlphaMode::Opaque) => {
+                            record_batch(
+                                pass,
+                                pipelines.opaque[b.double_sided as usize],
+                                b,
+                                model_c,
+                                0.0,
+                                stats,
+                            );
+                        }
+                        (1, AlphaMode::AlphaTest(thresh)) => {
+                            record_batch(
+                                pass,
+                                pipelines.alpha_test[b.double_sided as usize],
+                                b,
+                                model_c,
+                                thresh as f32 / 255.0,
+                                stats,
+                            );
+                        }
+                        (2, AlphaMode::AlphaBlend) => {
+                            record_batch(
+                                pass,
+                                pipelines.alpha_blend[b.double_sided as usize],
+                                b,
+                                model_c,
+                                0.01,
+                                stats,
+                            );
+                        }
+                        (2, AlphaMode::Additive) => {
+                            record_batch(
+                                pass,
+                                pipelines.additive[b.double_sided as usize],
+                                b,
+                                model_c,
+                                0.01,
+                                stats,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            if let Some(hands) = hands_opt {
+                draw_slice(pass, stats, hands, hands_model.c);
+            }
+            if let (Some(vm), Some(wm)) = (vm_opt, wpn_model) {
+                draw_slice(pass, stats, &vm.batches, wm.c);
+            }
+        };
+
+        draw_tier(pass, stats, 0);
+        draw_tier(pass, stats, 1);
+        draw_tier(pass, stats, 2);
+        return;
+    }
+
+    // Legacy heuristic weapon fallback (used only when 1st-person skeleton rig is unavailable).
+    let Some(vm) = vm_opt else {
+        return;
+    };
     let bob_x = (anim.bob_phase).cos() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
     let bob_z = (anim.bob_phase * 2.0).sin().abs() * 0.42 * anim.bob_amount * (1.0 - aim * 0.7);
-    let recoil = anim.recoil.clamp(0.0, 1.0);
     let reload = anim.reload_dip.clamp(0.0, 1.0);
-    let equip = anim.equip_dip.clamp(0.0, 1.0);
     let swing = anim.melee_swing.clamp(0.0, 1.0);
     let swing_arc = (swing * std::f32::consts::PI).sin();
     let rx_off = anim.rig_offset[0].clamp(-6.0, 6.0);
@@ -4326,7 +4640,9 @@ fn record_viewmodel(
 
     let off_right = 5.8 * (1.0 - aim * 0.88) + bob_x - swing_arc * 6.5 + rx_off;
     let off_fwd = 17.5 - aim * 2.5 - recoil * 2.8 - equip * 4.5 + swing_arc * 2.4 + ry_off;
-    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 - equip * 12.5 + recoil * 0.6 - swing_arc * 2.2 + rz_off;
+    let off_up = -4.0 * (1.0 - aim * 0.48) - bob_z - reload * 7.5 - equip * 12.5 + recoil * 0.6
+        - swing_arc * 2.2
+        + rz_off;
 
     let anchor = camera
         .pos
@@ -4334,15 +4650,10 @@ fn record_viewmodel(
         .add(fwd.scale(off_fwd))
         .add(up.scale(off_up));
 
-    // Camera basis matrix: columns are (right, fwd, up) so weapon +X=right, +Y=forward, +Z=up
-    let cam_basis = Mat3::from_rows([
-        right.x, fwd.x, up.x, //
-        right.y, fwd.y, up.y, //
-        right.z, fwd.z, up.z,
-    ]);
-    // Subtle inward yaw toward crosshair + slight nose-up + recoil kick + reload/equip/swing tilt
     let yaw_in = (7.5_f32 * (1.0 - aim) + swing_arc * 42.0).to_radians();
-    let pitch_kick = (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0 - equip * 36.0 - swing_arc * 24.0).to_radians();
+    let pitch_kick =
+        (1.5 * (1.0 - aim) + recoil * 13.0 - reload * 28.0 - equip * 36.0 - swing_arc * 24.0)
+            .to_radians();
     let roll_tilt = (reload * 18.0 + equip * 22.0 + swing_arc * 32.0).to_radians();
     let local_anim_rot = Mat3::from_axis_angle(Vec3::Z, yaw_in)
         .mul_mat3(&Mat3::from_axis_angle(Vec3::X, pitch_kick))
@@ -4356,23 +4667,15 @@ fn record_viewmodel(
         scale: vm.norm_scale,
     });
 
-    let mut vm_frame = *base_frame;
-    vm_frame.view_proj = vm_vp.c;
-    pass.set_uniform(0, &vm_frame);
-
     for b in &vm.batches {
-        let alpha_ref = match b.alpha_mode {
-            AlphaMode::AlphaTest(t) if t > 0 => t as f32 / 255.0,
-            _ => 0.0,
+        let (pipe, alpha_ref) = match b.alpha_mode {
+            AlphaMode::Opaque => (pipelines.opaque[b.double_sided as usize], 0.0),
+            AlphaMode::AlphaTest(t) => (pipelines.alpha_test[b.double_sided as usize], t as f32 / 255.0),
+            AlphaMode::AlphaBlend => (pipelines.alpha_blend[b.double_sided as usize], 0.01),
+            AlphaMode::Additive => (pipelines.additive[b.double_sided as usize], 0.01),
+            AlphaMode::TerrainSplat => (pipelines.opaque[b.double_sided as usize], 0.0),
         };
-        record_batch(
-            pass,
-            alpha_test_pipes[b.double_sided as usize],
-            b,
-            model.c,
-            alpha_ref,
-            stats,
-        );
+        record_batch(pass, pipe, b, model.c, alpha_ref, stats);
     }
 }
 

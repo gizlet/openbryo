@@ -1600,12 +1600,35 @@ pub fn step_ragdoll_relax(
     }
 }
 
-/// First-person animated arms/hands rig driven by `meshes\characters\_1stperson\skeleton.nif`
-/// and matching `_1stperson\<prefix>*.kf` clips.
+/// Evaluated 1st-person skeleton pose for the unified bone-aligned viewmodel pass.
+#[derive(Clone, Copy, Debug)]
+pub struct FirstPersonPose {
+    /// World transform of `Camera1st` inside the 1st-person skeleton space.
+    pub cam_skel: Transform,
+    /// World transform of `Weapon` inside the 1st-person skeleton space.
+    pub weapon_skel: Transform,
+    /// `true` when `Camera1st` and `Weapon` evaluated cleanly to finite transforms.
+    pub valid: bool,
+}
+
+impl Default for FirstPersonPose {
+    fn default() -> Self {
+        Self {
+            cam_skel: Transform::IDENTITY,
+            weapon_skel: Transform::IDENTITY,
+            valid: false,
+        }
+    }
+}
+
+/// First-person animated arms/hands + armor sleeves + Pip-Boy 3000 rig driven by
+/// `meshes\characters\_1stperson\skeleton.nif` and matching `_1stperson\<prefix>*.kf` clips.
 #[derive(Clone, Debug)]
 pub struct FirstPersonRig {
     pub skeleton: NifSkeleton,
     pub is_female: bool,
+    pub equipped_armor_id: Option<u32>,
+    pub has_pipboy: bool,
     pub weapon_node_idx: Option<usize>,
     pub camera_node_idx: Option<usize>,
     pub hands_batches: Vec<MeshBatch>,
@@ -1615,7 +1638,171 @@ pub struct FirstPersonRig {
     pub reload_duration: f32,
 }
 
+#[inline]
+fn is_first_person_arm_bone(name_lower: &str) -> bool {
+    name_lower.contains("upperarm")
+        || name_lower.contains("uparmtwist")
+        || name_lower.contains("forearm")
+        || name_lower.contains("foretwist")
+        || name_lower.contains("hand")
+        || name_lower.contains("thumb")
+        || name_lower.contains("finger")
+}
+
+#[inline]
+fn is_non_arm_body_bone(name_lower: &str) -> bool {
+    name_lower.contains("pelvis")
+        || name_lower.contains("thigh")
+        || name_lower.contains("calf")
+        || name_lower.contains("foot")
+        || name_lower.contains("toe")
+        || name_lower.contains("head")
+        || name_lower.contains("neck")
+}
+
+/// Filter an upper-body armor/body `NifMesh` down to arm/sleeve triangles only, so torso/chest/pelvis/legs/head
+/// geometry can never clip into the 1st-person camera. Preserves `index_3d` alignment by returning an empty
+/// mesh when no arm triangles survive.
+fn filter_first_person_arm_mesh(mesh: &NifMesh, skeleton: &NifSkeleton) -> NifMesh {
+    let mut empty = mesh.clone();
+    empty.positions.clear();
+    empty.normals.clear();
+    empty.uvs.clear();
+    empty.colors.clear();
+    empty.indices.clear();
+    empty.skin_binding = None;
+
+    let Some(sb) = mesh.skin_binding.as_ref() else {
+        return empty;
+    };
+    let nv = mesh.positions.len();
+    if nv == 0
+        || mesh.indices.len() < 3
+        || sb.weights.len() != nv
+        || sb.src_positions.len() != nv
+        || sb.src_normals.len() != nv
+    {
+        return empty;
+    }
+
+    let bone_is_arm: Vec<bool> = sb
+        .bones
+        .iter()
+        .map(|(n, _)| is_first_person_arm_bone(n))
+        .collect();
+    let bone_is_non_arm: Vec<bool> = sb
+        .bones
+        .iter()
+        .map(|(n, _)| is_non_arm_body_bone(n))
+        .collect();
+    let bone_in_skel: Vec<bool> = sb
+        .bones
+        .iter()
+        .map(|(n, _)| skeleton.find_node_index(n).is_some() || skeleton.bones.contains_key(n))
+        .collect();
+
+    let mut vert_is_arm = vec![false; nv];
+    let mut vert_valid = vec![false; nv];
+    for vi in 0..nv {
+        let (bi4, bw4) = sb.weights[vi];
+        let mut arm_w = 0u32;
+        let mut bad_w = 0u32;
+        let mut skel_w = 0u32;
+        let mut total_w = 0u32;
+        for slot in 0..4 {
+            let w = bw4[slot] as u32;
+            if w == 0 {
+                continue;
+            }
+            let pidx = bi4[slot] as usize;
+            if pidx >= sb.bones.len() {
+                continue;
+            }
+            total_w += w;
+            if bone_is_arm[pidx] {
+                arm_w += w;
+            }
+            if bone_is_non_arm[pidx] {
+                bad_w += w;
+            }
+            if bone_in_skel[pidx] {
+                skel_w += w;
+            }
+        }
+        if total_w > 0 && skel_w > 0 && (bad_w as f32) / (total_w as f32) < 0.50 {
+            vert_valid[vi] = true;
+            if (arm_w as f32) / (total_w as f32) >= 0.45 {
+                vert_is_arm[vi] = true;
+            }
+        }
+    }
+
+    let mut kept_tris: Vec<[usize; 3]> = Vec::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            continue;
+        }
+        if !(vert_valid[i0] && vert_valid[i1] && vert_valid[i2]) {
+            continue;
+        }
+        if vert_is_arm[i0] || vert_is_arm[i1] || vert_is_arm[i2] {
+            kept_tris.push([i0, i1, i2]);
+        }
+    }
+    if kept_tris.is_empty() {
+        return empty;
+    }
+
+    let mut remap: Vec<Option<u32>> = vec![None; nv];
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    let mut src_positions = Vec::new();
+    let mut src_normals = Vec::new();
+    let mut weights = Vec::new();
+    let mut indices = Vec::with_capacity(kept_tris.len() * 3);
+
+    for tri in kept_tris {
+        for old_i in tri {
+            let new_i = if let Some(ni) = remap[old_i] {
+                ni
+            } else {
+                let ni = positions.len() as u32;
+                remap[old_i] = Some(ni);
+                positions.push(mesh.positions[old_i]);
+                normals.push(mesh.normals[old_i]);
+                uvs.push(mesh.uvs[old_i]);
+                colors.push(mesh.colors[old_i]);
+                src_positions.push(sb.src_positions[old_i]);
+                src_normals.push(sb.src_normals[old_i]);
+                weights.push(sb.weights[old_i]);
+                ni
+            };
+            indices.push(new_i);
+        }
+    }
+
+    let mut out = mesh.clone();
+    out.positions = positions;
+    out.normals = normals;
+    out.uvs = uvs;
+    out.colors = colors;
+    out.indices = indices;
+    out.skin_binding = Some(NifSkinBinding {
+        bones: sb.bones.clone(),
+        src_positions,
+        src_normals,
+        weights,
+    });
+    out
+}
+
 impl FirstPersonRig {
+    /// Legacy bare-hands loader retained for tests/fallback callers.
     pub fn load(vfs: &Vfs, is_female: bool) -> Option<Self> {
         let skel_bytes = vfs.read("meshes\\characters\\_1stperson\\skeleton.nif").ok()?;
         let skeleton = parse_nif_skeleton(&skel_bytes).ok()?;
@@ -1665,6 +1852,328 @@ impl FirstPersonRig {
         Some(Self {
             skeleton,
             is_female,
+            equipped_armor_id: None,
+            has_pipboy: false,
+            weapon_node_idx,
+            camera_node_idx,
+            hands_batches,
+            hands_rigs,
+            anim_state: ActorAnimState::default(),
+            weapon_prefix: "h2h".to_string(),
+            reload_duration: 1.1,
+        })
+    }
+
+    /// Build a complete 1st-person rig (arm-filtered armor sleeves or bare arms + `BIPL` gloves
+    /// or `RACE`-textured 1st-person hands + Pip-Boy 3000 cuff on `Bip01 L ForeTwist`).
+    pub fn build(
+        vfs: &Vfs,
+        esm: &EsmIndex,
+        is_female: bool,
+        race_id: Option<u32>,
+        equipped_armor_id: Option<u32>,
+        has_pipboy: bool,
+    ) -> Option<Self> {
+        Self::build_with_reader(
+            |path| vfs.read(path).ok(),
+            esm,
+            is_female,
+            race_id,
+            equipped_armor_id,
+            has_pipboy,
+        )
+    }
+
+    /// Build a complete 1st-person rig using a custom raw-NIF byte reader (supports both raw BSA `Vfs`
+    /// and packed standalone `.openbryo/fp_nifs.obfp` archives).
+    pub fn build_with_reader<F>(
+        read_nif: F,
+        esm: &EsmIndex,
+        is_female: bool,
+        race_id: Option<u32>,
+        equipped_armor_id: Option<u32>,
+        has_pipboy: bool,
+    ) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<Vec<u8>>,
+    {
+        let skel_bytes = read_nif("meshes\\characters\\_1stperson\\skeleton.nif")?;
+        let skeleton = parse_nif_skeleton(&skel_bytes).ok()?;
+        if skeleton.bones.is_empty() {
+            return None;
+        }
+        let weapon_node_idx = skeleton.find_node_index("weapon");
+        let camera_node_idx = skeleton.find_node_index("camera1st");
+
+        let eff_race_id = race_id.or_else(|| esm.npcs.get(&0x0000_0007).and_then(|n| n.race_id));
+        let race_parts = eff_race_id
+            .and_then(|id| esm.races.get(&id))
+            .map(|r| if is_female { &r.female } else { &r.male });
+
+        let equipped_armor = equipped_armor_id.and_then(|id| esm.armors.get(&id));
+        let mut local_batches = Vec::new();
+        let mut local_aabb = Aabb::EMPTY;
+
+        // 1. Upper-body sleeves (equipped armor or bare race upperbody), filtered strictly to arm triangles
+        //    with PipBoyOn/PipBoyOff selection.
+        let (sleeve_path, sleeve_alts) = if let Some(armor) = equipped_armor {
+            if is_female {
+                (
+                    armor.female_model.as_deref().or(armor.male_model.as_deref()),
+                    Some(armor.female_alt_textures.as_slice()),
+                )
+            } else {
+                (
+                    armor.male_model.as_deref().or(armor.female_model.as_deref()),
+                    Some(armor.male_alt_textures.as_slice()),
+                )
+            }
+        } else {
+            (None, None)
+        };
+        let fallback_upper = race_parts
+            .and_then(|p| p.upper_body_model.as_deref())
+            .unwrap_or(if is_female {
+                "meshes\\characters\\_male\\femaleupperbody.nif"
+            } else {
+                "meshes\\characters\\_male\\upperbody.nif"
+            });
+        let (resolved_sleeve_path, resolved_alts) = match sleeve_path {
+            Some(p) => (p, sleeve_alts),
+            None => (fallback_upper, None),
+        };
+        let sleeve_opts = NifLoadOptions {
+            pipboy_equipped: Some(has_pipboy),
+            ..Default::default()
+        };
+        let mut loaded_sleeves = false;
+        if let Some(bytes) = read_nif(resolved_sleeve_path) {
+            if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), sleeve_opts) {
+                let filtered: Vec<NifMesh> = nif
+                    .meshes
+                    .iter()
+                    .map(|m| filter_first_person_arm_mesh(m, &skeleton))
+                    .collect();
+                if filtered.iter().any(|m| !m.indices.is_empty()) {
+                    append_nif_meshes(
+                        &filtered,
+                        resolved_alts.map(|a| (esm, a)),
+                        race_parts,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                    loaded_sleeves = true;
+                }
+            }
+        }
+        // If equipped armor had no loadable sleeves (e.g. missing NIF), fall back to bare race upperbody arms.
+        if !loaded_sleeves && resolved_sleeve_path != fallback_upper {
+            if let Some(bytes) = read_nif(fallback_upper) {
+                if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), sleeve_opts) {
+                    let filtered: Vec<NifMesh> = nif
+                        .meshes
+                        .iter()
+                        .map(|m| filter_first_person_arm_mesh(m, &skeleton))
+                        .collect();
+                    append_nif_meshes(
+                        &filtered,
+                        None,
+                        race_parts,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                }
+            }
+        }
+
+        // 2. Resolve optional `ARMO::BIPL` (`FLST`) -> `ARMA` left/right hand gloves.
+        let mut left_glove_arma: Option<&ArmorRecord> = None;
+        let mut right_glove_arma: Option<&ArmorRecord> = None;
+        if let Some(bipl_id) = equipped_armor.and_then(|a| a.biped_model_list_id) {
+            if let Some(fl) = esm.form_lists.get(&bipl_id) {
+                for &entry_id in &fl.entries {
+                    if let Some(arma) = esm.armors.get(&entry_id) {
+                        if left_glove_arma.is_none() && (arma.biped_flags & BMDT_LEFT_HAND) != 0 {
+                            left_glove_arma = Some(arma);
+                        }
+                        if right_glove_arma.is_none() && (arma.biped_flags & BMDT_RIGHT_HAND) != 0 {
+                            right_glove_arma = Some(arma);
+                        }
+                    }
+                }
+            }
+        }
+        let armor_self_covers_lh =
+            equipped_armor.is_some_and(|a| (a.biped_flags & BMDT_LEFT_HAND) != 0);
+        let armor_self_covers_rh =
+            equipped_armor.is_some_and(|a| (a.biped_flags & BMDT_RIGHT_HAND) != 0);
+
+        let load_arma_glove = |arma: &ArmorRecord,
+                               batches: &mut Vec<(MeshBatch, Option<NifSkinBinding>)>,
+                               aabb: &mut Aabb|
+         -> bool {
+            let (mp, alts) = if is_female {
+                (
+                    arma.female_model.as_deref().or(arma.male_model.as_deref()),
+                    arma.female_alt_textures.as_slice(),
+                )
+            } else {
+                (
+                    arma.male_model.as_deref().or(arma.female_model.as_deref()),
+                    arma.male_alt_textures.as_slice(),
+                )
+            };
+            let Some(path) = mp else { return false };
+            let Some(bytes) = read_nif(path) else {
+                return false;
+            };
+            let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), sleeve_opts) else {
+                return false;
+            };
+            if nif.meshes.is_empty() {
+                return false;
+            }
+            append_nif_meshes(
+                &nif.meshes,
+                Some((esm, alts)),
+                race_parts,
+                None,
+                batches,
+                aabb,
+            );
+            true
+        };
+
+        // 2a. Right hand: BIPL right glove if present, else 1st-person bare right hand (unless armor covers right hand directly).
+        let mut right_loaded = false;
+        if let Some(rg) = right_glove_arma {
+            right_loaded = load_arma_glove(rg, &mut local_batches, &mut local_aabb);
+        }
+        if !right_loaded && !armor_self_covers_rh {
+            let rh = if is_female {
+                "meshes\\characters\\_male\\femalerighthand1st.nif"
+            } else {
+                "meshes\\characters\\_male\\righthand1st.nif"
+            };
+            if let Some(bytes) = read_nif(rh) {
+                if let Ok(nif) =
+                    parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+                {
+                    append_nif_meshes(
+                        &nif.meshes,
+                        None,
+                        race_parts,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                }
+            }
+        }
+
+        // 2b. Left hand: Pip-Boy glove when `has_pipboy` and armor does not directly cover `BMDT_LEFT_HAND`,
+        //     else BIPL left glove if present, else 1st-person bare left hand.
+        let mut left_loaded = false;
+        if has_pipboy && !armor_self_covers_lh {
+            let pb_glove = if is_female {
+                "meshes\\characters\\_male\\femalelefthandpipboyglove1st.nif"
+            } else {
+                "meshes\\characters\\_male\\lefthandpipboyglove1st.nif"
+            };
+            if let Some(bytes) = read_nif(pb_glove) {
+                if let Ok(nif) =
+                    parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+                {
+                    if !nif.meshes.is_empty() {
+                        append_nif_meshes(
+                            &nif.meshes,
+                            None,
+                            race_parts,
+                            None,
+                            &mut local_batches,
+                            &mut local_aabb,
+                        );
+                        left_loaded = true;
+                    }
+                }
+            }
+        }
+        if !left_loaded {
+            if let Some(lg) = left_glove_arma {
+                left_loaded = load_arma_glove(lg, &mut local_batches, &mut local_aabb);
+            }
+        }
+        if !left_loaded && !armor_self_covers_lh {
+            let lh = if is_female {
+                "meshes\\characters\\_male\\femalelefthand1st.nif"
+            } else {
+                "meshes\\characters\\_male\\lefthand1st.nif"
+            };
+            if let Some(bytes) = read_nif(lh) {
+                if let Ok(nif) =
+                    parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+                {
+                    append_nif_meshes(
+                        &nif.meshes,
+                        None,
+                        race_parts,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                }
+            }
+        }
+
+        // 3. Pip-Boy 3000 cuff rigidly attached to `Bip01 L ForeTwist`.
+        if has_pipboy {
+            let primary_pb = if is_female {
+                "meshes\\pipboy3000\\pipboyarmfemale.nif"
+            } else {
+                "meshes\\pipboy3000\\pipboyarm.nif"
+            };
+            let pb_bytes = read_nif(primary_pb)
+                .or_else(|| read_nif("meshes\\pipboy3000\\pipboyarm.nif"));
+            if let Some(bytes) = pb_bytes {
+                let pb_opts = NifLoadOptions {
+                    attach_to_prn: true,
+                    fallback_bone: Some("Bip01 L ForeTwist"),
+                    skip_gore_caps: true,
+                    ..Default::default()
+                };
+                if let Ok(mut nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), pb_opts) {
+                    // Skip flashlight cone effect (`PipboyLightEffect`) and coplanar duplicate (`ScreenLit`).
+                    nif.meshes.retain(|m| {
+                        let low = m.node_name.to_ascii_lowercase();
+                        !low.contains("pipboylighteffect") && !low.starts_with("screenlit")
+                    });
+                    append_nif_meshes(
+                        &nif.meshes,
+                        None,
+                        None,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
+                }
+            }
+        }
+
+        let (hands_batches, mut hands_rigs) = merge_actor_batches(local_batches);
+        for br in &mut hands_rigs {
+            br.bone_node_indices = br
+                .bones
+                .iter()
+                .map(|(n, _)| skeleton.find_node_index(n))
+                .collect();
+        }
+        Some(Self {
+            skeleton,
+            is_female,
+            equipped_armor_id,
+            has_pipboy,
             weapon_node_idx,
             camera_node_idx,
             hands_batches,
@@ -1690,12 +2199,19 @@ impl FirstPersonRig {
             other => other,
         };
         let cands: Vec<String> = match slot {
+            // Check `{p}aim.kf` BEFORE `{p}idle.kf` to avoid 1-track T-pose stubs (`h2hidle.kf` / `1hmidle.kf`).
             "idle" => vec![
-                format!("meshes\\characters\\_1stperson\\{p}idle.kf"),
                 format!("meshes\\characters\\_1stperson\\{p}aim.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}idle.kf"),
                 format!("meshes\\characters\\_1stperson\\locomotion\\{p}forward.kf"),
                 "meshes\\characters\\_1stperson\\1hpaim.kf".into(),
-                "meshes\\characters\\_1stperson\\h2hidle.kf".into(),
+                "meshes\\characters\\_1stperson\\h2haim.kf".into(),
+            ],
+            "move" => vec![
+                format!("meshes\\characters\\_1stperson\\locomotion\\{p}forward.kf"),
+                format!("meshes\\characters\\_1stperson\\{p}aim.kf"),
+                "meshes\\characters\\_1stperson\\locomotion\\1hpforward.kf".into(),
+                "meshes\\characters\\_1stperson\\locomotion\\mtforward.kf".into(),
             ],
             "aim" => vec![
                 format!("meshes\\characters\\_1stperson\\{p}aimis.kf"),
@@ -1706,7 +2222,7 @@ impl FirstPersonRig {
                 format!("meshes\\characters\\_1stperson\\{p}equip.kf"),
                 "meshes\\characters\\_1stperson\\1hpequip.kf".into(),
             ],
-            "unequip" => vec![
+            "unequip" | "holster" => vec![
                 format!("meshes\\characters\\_1stperson\\{p}holster.kf"),
                 format!("meshes\\characters\\_1stperson\\{p}unequip.kf"),
                 "meshes\\characters\\_1stperson\\1hpholster.kf".into(),
@@ -1735,6 +2251,168 @@ impl FirstPersonRig {
         None
     }
 
+    /// Advance animation state (with smooth `prev_base` cross-fade), evaluate the 1st-person skeleton,
+    /// perform zero-allocation CPU skinning of all arm/sleeve/hand/Pip-Boy batches into `out_verts`,
+    /// and return the `Camera1st` & `Weapon` transforms in skeleton space.
+    pub fn step_and_skin(
+        &mut self,
+        dt: f32,
+        lib: &AnimLibrary,
+        out_verts: &mut Vec<Vec<Vertex>>,
+    ) -> FirstPersonPose {
+        let _ = self.anim_state.advance(dt, lib);
+        let base_layer = lib
+            .peek_by_key(&self.anim_state.base_clip_key)
+            .map(|clip| ClipLayer {
+                clip,
+                time: self.anim_state.base_time,
+                looping: self.anim_state.base_looping,
+                weight: if self.anim_state.prev_base_clip_key.is_some() {
+                    self.anim_state.blend_alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                },
+            });
+        let prev_layer = if self.anim_state.blend_alpha < 0.999 {
+            self.anim_state
+                .prev_base_clip_key
+                .as_deref()
+                .and_then(|k| lib.peek_by_key(k))
+                .map(|clip| ClipLayer {
+                    clip,
+                    time: self.anim_state.prev_base_time,
+                    looping: self.anim_state.prev_base_looping,
+                    weight: 1.0,
+                })
+        } else {
+            None
+        };
+        let upper_layer = if self.anim_state.upper_blend > 1e-4 {
+            self.anim_state
+                .upper_clip_key
+                .as_deref()
+                .and_then(|k| lib.peek_by_key(k))
+                .map(|clip| ClipLayer {
+                    clip,
+                    time: self.anim_state.upper_time,
+                    looping: self.anim_state.upper_looping,
+                    weight: self.anim_state.upper_blend,
+                })
+        } else {
+            None
+        };
+
+        let _animated = self.skeleton.evaluate_blended_into(
+            base_layer,
+            prev_layer,
+            upper_layer,
+            None,
+            HeadGazePose::default(),
+            &mut self.anim_state.pose_buf,
+        );
+
+        let posed_world = &self.anim_state.pose_buf;
+        if out_verts.len() != self.hands_batches.len() {
+            out_verts.clear();
+            for b in &self.hands_batches {
+                out_verts.push(b.vertices.clone());
+            }
+        }
+        let mut palette: Vec<Option<Transform>> = Vec::new();
+        for (bi, (batch, brig)) in self
+            .hands_batches
+            .iter()
+            .zip(self.hands_rigs.iter())
+            .enumerate()
+        {
+            let dst = &mut out_verts[bi];
+            if dst.len() != batch.vertices.len() {
+                *dst = batch.vertices.clone();
+            }
+            if brig.bones.is_empty() || brig.src_positions.len() != dst.len() {
+                continue;
+            }
+            palette.clear();
+            palette.reserve(brig.bones.len());
+            let has_idx = brig.bone_node_indices.len() == brig.bones.len();
+            for (k, (bname, inv_bind)) in brig.bones.iter().enumerate() {
+                let bw_opt = if has_idx {
+                    brig.bone_node_indices[k].and_then(|ni| posed_world.get(ni).copied())
+                } else {
+                    self.skeleton
+                        .find_node_index(bname)
+                        .and_then(|ni| posed_world.get(ni).copied())
+                }
+                .or_else(|| self.skeleton.bones.get(bname).copied());
+                palette.push(bw_opt.map(|bw| bw.combine(inv_bind)));
+            }
+
+            for i in 0..dst.len() {
+                let bw = brig.bone_weights[i];
+                let bi4 = brig.bone_indices[i];
+                let sp = Vec3::from_array(brig.src_positions[i]);
+                let sn = Vec3::from_array(brig.src_normals[i]);
+
+                let mut w_used = 0u32;
+                let mut acc_p = Vec3::ZERO;
+                let mut acc_n = Vec3::ZERO;
+                for slot in 0..4 {
+                    let w_u8 = bw[slot];
+                    if w_u8 == 0 {
+                        continue;
+                    }
+                    let pidx = bi4[slot] as usize;
+                    let Some(Some(xf)) = palette.get(pidx) else {
+                        continue;
+                    };
+                    let wf = w_u8 as f32;
+                    w_used += w_u8 as u32;
+                    acc_p = acc_p.add(xf.transform_point(sp).scale(wf));
+                    acc_n = acc_n.add(xf.transform_normal(sn).scale(wf));
+                }
+                if w_used > 0 {
+                    let inv_w = 1.0 / (w_used as f32);
+                    let fp = acc_p.scale(inv_w);
+                    if fp.x.is_finite() && fp.y.is_finite() && fp.z.is_finite() {
+                        dst[i].pos = fp.to_array();
+                        dst[i].normal = acc_n.normalize_or_z().to_array();
+                    }
+                }
+            }
+        }
+
+        let cam_opt = self
+            .camera_node_idx
+            .and_then(|ci| posed_world.get(ci).copied())
+            .or_else(|| self.skeleton.bone("camera1st"));
+        let wpn_opt = self
+            .weapon_node_idx
+            .and_then(|wi| posed_world.get(wi).copied())
+            .or_else(|| self.skeleton.bone("weapon"));
+
+        let finite_xf = |t: &Transform| {
+            t.translation.x.is_finite()
+                && t.translation.y.is_finite()
+                && t.translation.z.is_finite()
+                && t.scale.is_finite()
+                && t.scale.abs() > 1e-4
+                && t.rotation.m.iter().all(|v| v.is_finite())
+        };
+
+        match (cam_opt, wpn_opt) {
+            (Some(cam_skel), Some(weapon_skel))
+                if finite_xf(&cam_skel) && finite_xf(&weapon_skel) =>
+            {
+                FirstPersonPose {
+                    cam_skel,
+                    weapon_skel,
+                    valid: true,
+                }
+            }
+            _ => FirstPersonPose::default(),
+        }
+    }
+
     /// Evaluate the 1st-person rig for one step and return `(weapon_rel_camera, animated_bones)`.
     pub fn evaluate_weapon_rel_camera(
         &mut self,
@@ -1748,22 +2426,43 @@ impl FirstPersonRig {
                 clip,
                 time: self.anim_state.base_time,
                 looping: self.anim_state.base_looping,
-                weight: 1.0,
+                weight: if self.anim_state.prev_base_clip_key.is_some() {
+                    self.anim_state.blend_alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                },
             });
-        let upper_layer = self
-            .anim_state
-            .upper_clip_key
-            .as_deref()
-            .and_then(|k| lib.peek_by_key(k))
-            .map(|clip| ClipLayer {
-                clip,
-                time: self.anim_state.upper_time,
-                looping: self.anim_state.upper_looping,
-                weight: self.anim_state.upper_blend,
-            });
+        let prev_layer = if self.anim_state.blend_alpha < 0.999 {
+            self.anim_state
+                .prev_base_clip_key
+                .as_deref()
+                .and_then(|k| lib.peek_by_key(k))
+                .map(|clip| ClipLayer {
+                    clip,
+                    time: self.anim_state.prev_base_time,
+                    looping: self.anim_state.prev_base_looping,
+                    weight: 1.0,
+                })
+        } else {
+            None
+        };
+        let upper_layer = if self.anim_state.upper_blend > 1e-4 {
+            self.anim_state
+                .upper_clip_key
+                .as_deref()
+                .and_then(|k| lib.peek_by_key(k))
+                .map(|clip| ClipLayer {
+                    clip,
+                    time: self.anim_state.upper_time,
+                    looping: self.anim_state.upper_looping,
+                    weight: self.anim_state.upper_blend,
+                })
+        } else {
+            None
+        };
         let n = self.skeleton.evaluate_blended_into(
             base_layer,
-            None,
+            prev_layer,
             upper_layer,
             None,
             HeadGazePose::default(),
@@ -2140,6 +2839,7 @@ fn build_creature(
             upright_head_frame: false,
             skip_gore_caps: true,
             prefer_hat_hair: false,
+            pipboy_equipped: None,
         };
         let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) else {
             continue;
@@ -2386,6 +3086,7 @@ fn build_npc(
             upright_head_frame: is_headgear,
             skip_gore_caps: true,
             prefer_hat_hair: false,
+            pipboy_equipped: Some(false),
         };
         if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
             append_nif_meshes(
@@ -2497,6 +3198,7 @@ fn build_npc(
         upright_head_frame: false, // Eye NIF root carries R_head^-1 inverse rotation!
         skip_gore_caps: true,
         prefer_hat_hair: false,
+        pipboy_equipped: None,
     };
     for eye_path in [eye_l, eye_r] {
         if let Ok(bytes) = vfs.read(eye_path) {
@@ -2537,6 +3239,7 @@ fn build_npc(
                     upright_head_frame: true,
                     skip_gore_caps: true,
                     prefer_hat_hair: wears_hat,
+                    pipboy_equipped: None,
                 };
                 if let Ok(mut nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
                     if let Some(htex) = hair.texture.as_deref() {
@@ -2572,6 +3275,7 @@ fn build_npc(
                 upright_head_frame: true,
                 skip_gore_caps: true,
                 prefer_hat_hair: false,
+                pipboy_equipped: None,
             };
             if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
                 append_nif_meshes(
@@ -3013,11 +3717,35 @@ fn append_nif_meshes(
     out_batches: &mut Vec<(MeshBatch, Option<NifSkinBinding>)>,
     out_aabb: &mut Aabb,
 ) {
+    // Pre-collect MODS/MO3S diffuse texture remaps across ALL meshes in this NIF (including torso
+    // shells emptied by 1st-person arm filtering) so sibling sleeve/PipBoyOn submeshes sharing the
+    // same base diffuse texture (e.g. VaultSuit21 `UpperBody` -> `outfit21m.dds` shared by `Arms`
+    // and `PipBoyOn`) inherit the exact same outfit texture override!
+    let mut alt_tex_remap: HashMap<String, String> = HashMap::new();
+    if let Some((esm, alts)) = alt_override {
+        if !alts.is_empty() {
+            for (mesh_idx, mesh) in meshes.iter().enumerate() {
+                if let Some(alt) = alts.iter().find(|a| {
+                    (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
+                        || (a.index_3d >= 0 && a.index_3d as usize == mesh_idx)
+                }) {
+                    if let (Some(orig), Some(resolved)) = (
+                        mesh.diffuse_texture.as_deref(),
+                        esm.resolve_txst_diffuse(alt.txst_id),
+                    ) {
+                        alt_tex_remap.insert(orig.to_ascii_lowercase(), resolved);
+                    }
+                }
+            }
+        }
+    }
+
     for (mesh_idx, mesh) in meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
         let mut tex_path = mesh.diffuse_texture.clone();
+        let mut matched_direct_alt = false;
         if let Some((esm, alts)) = alt_override {
             if !alts.is_empty() {
                 if let Some(alt) = alts.iter().find(|a| {
@@ -3026,7 +3754,15 @@ fn append_nif_meshes(
                 }) {
                     if let Some(resolved) = esm.resolve_txst_diffuse(alt.txst_id) {
                         tex_path = Some(resolved);
+                        matched_direct_alt = true;
                     }
+                }
+            }
+        }
+        if !matched_direct_alt && !alt_tex_remap.is_empty() {
+            if let Some(orig) = tex_path.as_deref() {
+                if let Some(remapped) = alt_tex_remap.get(&orig.to_ascii_lowercase()) {
+                    tex_path = Some(remapped.clone());
                 }
             }
         }
@@ -3327,6 +4063,7 @@ fn attach_weapon_to_actor_batches(
         upright_head_frame: false,
         skip_gore_caps: false,
         prefer_hat_hair: false,
+        pipboy_equipped: None,
     };
     let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(skeleton), opts) else {
         return;
@@ -3418,10 +4155,16 @@ pub fn build_player_actor(
     let mut local_aabb = Aabb::EMPTY;
 
     for armor in &worn_armors {
-        let model_opt = if is_female {
-            armor.female_model.as_deref().or(armor.male_model.as_deref())
+        let (model_opt, alt_tex) = if is_female {
+            (
+                armor.female_model.as_deref().or(armor.male_model.as_deref()),
+                &armor.female_alt_textures,
+            )
         } else {
-            armor.male_model.as_deref().or(armor.female_model.as_deref())
+            (
+                armor.male_model.as_deref().or(armor.female_model.as_deref()),
+                &armor.male_alt_textures,
+            )
         };
         if let Some(mp) = model_opt {
             if let Ok(bytes) = vfs.read(mp) {
@@ -3433,9 +4176,17 @@ pub fn build_player_actor(
                     upright_head_frame: is_head,
                     skip_gore_caps: true,
                     prefer_hat_hair: false,
+                    pipboy_equipped: Some(false),
                 };
                 if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
-                    append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
+                    append_nif_meshes(
+                        &nif.meshes,
+                        Some((esm, alt_tex)),
+                        race_parts,
+                        None,
+                        &mut local_batches,
+                        &mut local_aabb,
+                    );
                 }
             }
         }
@@ -3490,6 +4241,7 @@ pub fn build_player_actor(
                         upright_head_frame: true,
                         skip_gore_caps: true,
                         prefer_hat_hair: false,
+                        pipboy_equipped: None,
                     };
                     if let Ok(mut nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), opts) {
                         if let Some(ht) = hair.texture.as_deref() {

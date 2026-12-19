@@ -240,7 +240,10 @@ pub fn run_test_m9a(
         base_id: 0x0000_7777,
         name: "Test Door".into(),
         pos: Vec3::new(10.0, 20.0, 0.0),
+        rot: [0.0, 0.0, 1.5],
         rot_z: 1.5,
+        scale: 1.0,
+        open_duration: 0.85,
         aabb: Aabb { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(20.0, 40.0, 120.0) },
         open_sound_path: Some("sound\\fx\\drs\\open.wav".into()),
         close_sound_path: Some("sound\\fx\\drs\\close.wav".into()),
@@ -248,6 +251,7 @@ pub fn run_test_m9a(
         owner_id: None,
         is_open: false,
         open_progress: 0.0,
+        parts: Vec::new(),
     });
     let instances = vec![
         StaticMeshInstance {

@@ -281,11 +281,77 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
         }
     };
 
-    // Find the NiControllerSequence block.
+    // Find the first NiControllerSequence block.
     let seq_idx = (0..num_blocks)
         .find(|&i| block_type(i) == "NiControllerSequence")
         .ok_or_else(|| FormatError::InvalidData("KF contains no NiControllerSequence".into()))?;
 
+    let mut spline_cache: HashMap<usize, ParsedBSplineData> = HashMap::new();
+    let mut basis_cache: HashMap<usize, usize> = HashMap::new();
+    parse_controller_sequence_at(
+        seq_idx,
+        &block_slices,
+        &block_type,
+        &resolve_str,
+        &mut spline_cache,
+        &mut basis_cache,
+    )
+}
+
+/// Decode all `NiControllerSequence` blocks embedded inside an already-parsed NIF header.
+pub(crate) fn parse_controller_sequences_from_nif_blocks<'a>(
+    type_names: &[String],
+    block_type_indices: &[usize],
+    block_slices: &[&'a [u8]],
+    strings: &[String],
+) -> Vec<KfClip> {
+    let block_type = |idx: usize| -> &str {
+        block_type_indices
+            .get(idx)
+            .and_then(|&ti| type_names.get(ti))
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    let resolve_str = |idx: i32| -> String {
+        if idx >= 0 {
+            strings.get(idx as usize).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let mut spline_cache: HashMap<usize, ParsedBSplineData> = HashMap::new();
+    let mut basis_cache: HashMap<usize, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for seq_idx in 0..block_slices.len() {
+        if block_type(seq_idx) == "NiControllerSequence" {
+            if let Ok(clip) = parse_controller_sequence_at(
+                seq_idx,
+                block_slices,
+                &block_type,
+                &resolve_str,
+                &mut spline_cache,
+                &mut basis_cache,
+            ) {
+                out.push(clip);
+            }
+        }
+    }
+    out
+}
+
+fn parse_controller_sequence_at<'a, F, S>(
+    seq_idx: usize,
+    block_slices: &[&'a [u8]],
+    block_type: &F,
+    resolve_str: &S,
+    spline_cache: &mut HashMap<usize, ParsedBSplineData>,
+    basis_cache: &mut HashMap<usize, usize>,
+) -> Result<KfClip>
+where
+    F: Fn(usize) -> &'a str,
+    S: Fn(i32) -> String,
+{
+    let num_blocks = block_slices.len();
     let mut sr = Reader::new(block_slices[seq_idx]);
     let seq_name = resolve_str(sr.read_i32()?);
     let num_cb = sr.read_u32()? as usize;
@@ -293,14 +359,29 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
 
     let mut controlled_blocks: Vec<(String, i32, u8)> = Vec::with_capacity(num_cb.min(256));
     for _ in 0..num_cb {
-        let interp_idx = sr.read_i32()?;
-        let _ctrl_idx = sr.read_i32()?;
+        let mut interp_idx = sr.read_i32()?;
+        let ctrl_idx = sr.read_i32()?;
         let priority = sr.read_u8()?;
         let node_name_idx = sr.read_i32()?;
         let _prop_type = sr.read_i32()?;
         let _ctrl_type = sr.read_i32()?;
         let _ctrl_id = sr.read_i32()?;
         let _interp_id = sr.read_i32()?;
+        // Fallback: if ControlledBlock stores only a NiTransformController ref, grab its interpolator.
+        if interp_idx < 0
+            && ctrl_idx >= 0
+            && (ctrl_idx as usize) < num_blocks
+            && block_type(ctrl_idx as usize) == "NiTransformController"
+        {
+            let mut cr = Reader::new(block_slices[ctrl_idx as usize]);
+            // NiTimeController: next(i32) + flags(u16) + freq(f32) + phase(f32) + start(f32) + stop(f32) + target(i32)
+            // NiSingleInterpController: interpolator(i32)
+            if cr.skip(4 + 2 + 16 + 4).is_ok() {
+                if let Ok(ii) = cr.read_i32() {
+                    interp_idx = ii;
+                }
+            }
+        }
         let node_name = resolve_str(node_name_idx);
         controlled_blocks.push((node_name, interp_idx, priority));
     }
@@ -354,10 +435,6 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
         }
     }
 
-    // Lazily cache decoded NiBSplineData & NiBSplineBasisData blocks shared across interpolators.
-    let mut spline_cache: HashMap<usize, ParsedBSplineData> = HashMap::new();
-    let mut basis_cache: HashMap<usize, usize> = HashMap::new();
-
     let mut tracks: HashMap<String, BoneTrack> = HashMap::new();
 
     for (node_name, interp_idx, priority) in controlled_blocks {
@@ -368,24 +445,23 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
         let is_transform = block_type(iidx) == "NiTransformInterpolator";
         let track_opt = match block_type(iidx) {
             "NiTransformInterpolator" => {
-                parse_transform_interpolator(block_slices[iidx], &block_slices, &block_type)
-                    .ok()
+                parse_transform_interpolator(block_slices[iidx], block_slices, block_type).ok()
             }
             "NiBSplineCompTransformInterpolator" => parse_bspline_comp_interpolator(
                 block_slices[iidx],
-                &block_slices,
-                &block_type,
-                &mut spline_cache,
-                &mut basis_cache,
+                block_slices,
+                block_type,
+                spline_cache,
+                basis_cache,
                 duration,
             )
             .ok(),
             "NiBSplineTransformInterpolator" => parse_bspline_float_interpolator(
                 block_slices[iidx],
-                &block_slices,
-                &block_type,
-                &mut spline_cache,
-                &mut basis_cache,
+                block_slices,
+                block_type,
+                spline_cache,
+                basis_cache,
                 duration,
             )
             .ok(),

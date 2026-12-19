@@ -575,6 +575,9 @@ pub struct RaceRecord {
     pub female: RaceGenderParts,
 }
 
+/// Biped slot flag for Pip-Boy (`ARMO`/`ARMA` `BMDT` bit 6).
+pub const BMDT_PIPBOY: u32 = 1 << 6;
+
 #[derive(Clone, Debug)]
 pub struct ArmorRecord {
     pub form_id: u32,
@@ -597,6 +600,8 @@ pub struct ArmorRecord {
     pub repair_list_id: Option<u32>,
     /// `SCRI` attached object script FormID (used by FNV faction disguise armors).
     pub script_id: Option<u32>,
+    /// `BIPL` attached `FLST` Biped Model List FormID (references `ARMA` gloves/sleeves/addons).
+    pub biped_model_list_id: Option<u32>,
 }
 
 /// Bethesda Fallout: New Vegas `WEAP::DNAM` weapon mod effect codes (`DNAM[140..152]`).
@@ -7077,6 +7082,7 @@ fn merge_armor_record(
     let mut enchantment_id = None;
     let mut repair_list_id = None;
     let mut script_id = None;
+    let mut biped_model_list_id = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
@@ -7090,6 +7096,9 @@ fn merge_armor_record(
             }
             b"REPL" if sub_data.len() >= 4 => {
                 repair_list_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"BIPL" if sub_data.len() >= 4 => {
+                biped_model_list_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
             }
             b"BMDT" if sub_data.len() >= 4 => biped_flags = Some(u32_le(&sub_data[0..4])),
             b"MODL" if male_model.is_none() => {
@@ -7192,6 +7201,9 @@ fn merge_armor_record(
         if let Some(sc) = script_id {
             existing.script_id = Some(sc);
         }
+        if let Some(bipl) = biped_model_list_id {
+            existing.biped_model_list_id = Some(bipl);
+        }
     } else {
         let (value, health, weight) = data_stats.unwrap_or((0, 100, 0.0));
         let (ar, dt_opt) = dnam_stats.unwrap_or((0, None));
@@ -7215,6 +7227,7 @@ fn merge_armor_record(
                 enchantment_id,
                 repair_list_id,
                 script_id,
+                biped_model_list_id,
             },
         );
     }
@@ -11553,6 +11566,7 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
         let mut enchantment_id = None;
         let mut repair_list_id = None;
         let mut script_id = None;
+        let mut biped_model_list_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -11574,6 +11588,12 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
                         repair_list_id = Some(id);
+                    }
+                }
+                b"BIPL" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        biped_model_list_id = Some(id);
                     }
                 }
                 b"BMDT" if sub_data.len() >= 4 => biped_flags = u32_le(&sub_data[0..4]),
@@ -11637,6 +11657,7 @@ fn parse_armors_buf(buf: &[u8], out: &mut HashMap<u32, ArmorRecord>) -> Result<(
                 enchantment_id,
                 repair_list_id,
                 script_id,
+                biped_model_list_id,
             },
         );
         Ok(())

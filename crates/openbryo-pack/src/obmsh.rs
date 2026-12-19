@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use openbryo_formats::math::Aabb;
+use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 use openbryo_world::MeshBatch;
 
@@ -20,6 +20,8 @@ pub struct PackedMesh {
     pub path: String,
     pub aabb: Aabb,
     pub batches: Vec<MeshBatch>,
+    /// Optional weapon iron-sight alignment anchor (`##SightingNode`) in local weapon space (Pack v26+).
+    pub sighting_node: Option<Vec3>,
 }
 
 /// In-memory lookup table of pre-baked standalone meshes (weapon viewmodels).
@@ -52,12 +54,22 @@ impl MeshPack {
             let norm = r.read_str()?;
             let aabb = r.read_aabb()?;
             let batches = read_mesh_batches(&mut r)?;
+            let sighting_node = if version >= 26 && r.remaining() >= 1 {
+                if r.read_bool()? {
+                    Some(r.read_vec3()?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             entries.insert(
                 norm.clone(),
                 PackedMesh {
                     path: norm,
                     aabb,
                     batches,
+                    sighting_node,
                 },
             );
         }
@@ -93,6 +105,10 @@ pub fn write_mesh_pack<P: AsRef<Path>>(path: P, mut meshes: Vec<PackedMesh>) -> 
         w.write_str(&m.path);
         w.write_aabb(&m.aabb);
         write_mesh_batches(&mut w, &m.batches);
+        w.write_bool(m.sighting_node.is_some());
+        if let Some(sn) = m.sighting_node {
+            w.write_vec3(sn);
+        }
     }
     let bytes = w.into_bytes();
     if let Some(parent) = path.as_ref().parent() {

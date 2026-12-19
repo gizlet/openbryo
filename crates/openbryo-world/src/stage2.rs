@@ -2198,6 +2198,7 @@ mod tests {
                 enchantment_id: None,
                 repair_list_id: None,
                 script_id: Some(0x9100),
+                biped_model_list_id: None,
             },
         );
         esm.npcs.insert(

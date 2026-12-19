@@ -840,6 +840,7 @@ mod tests {
                 enchantment_id: None,
                 repair_list_id: None,
                 script_id: None,
+                biped_model_list_id: None,
             },
         );
         let mut alchs = HashMap::new();
