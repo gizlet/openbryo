@@ -13,10 +13,275 @@ pub const GRID_VERTS: usize = 33;
 /// UV repeat per grid vertex step (1 tile per 2x2 quads = 256 world units).
 const TERRAIN_UV_SCALE: f32 = 0.5;
 
+pub const DESKTOP_GRASS_FADE_DIST: f32 = 2400.0;
+pub const HANDHELD_GRASS_FADE_DIST: f32 = 900.0;
+pub const HANDHELD_MAX_GRASS_INSTANCES: usize = 1536;
+
+/// Compact 20-byte per-instance GPU attribute for hardware-instanced `GRAS` tufts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrassInstance {
+    /// `(world_x, world_y, world_z, uniform_scale)`
+    pub pos_scale: [f32; 4],
+    /// `[yaw_u8 (0..255 -> 0..2pi), tint_r (0..255 -> 0.5..1.25), tint_g (0..255 -> 0.5..1.25), phase_u8]`
+    pub yaw_tint_phase: [u8; 4],
+}
+
+/// One unique `GRAS` mesh species + all scattered world instances in the loaded scene.
+#[derive(Clone, Debug)]
+pub struct GrassPatch {
+    pub grass_id: u32,
+    pub model_path: String,
+    pub wave_period: f32,
+    pub color_range: f32,
+    pub batches: Vec<MeshBatch>,
+    pub instances: Vec<GrassInstance>,
+}
+
+#[inline]
+fn grass_hash(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+#[inline]
+fn grass_unit(seed: u32) -> f32 {
+    (grass_hash(seed) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+/// Deterministically scatter `GrassInstance`s across one exterior cell's `LAND` quadrants using
+/// `LTEX::GNAM -> GRAS`, `TerrainHeightMap` height & slope (`min_slope..=max_slope`), and optional
+/// water-plane clearance (`units_from_water` / `units_from_water_type`).
+pub fn scatter_land_grass(
+    esm: &EsmIndex,
+    gx: i32,
+    gy: i32,
+    land: &LandData,
+    height_map: &TerrainHeightMap,
+    water_height: Option<f32>,
+    out_by_grass: &mut HashMap<u32, Vec<GrassInstance>>,
+) {
+    if esm.grasses.is_empty() {
+        return;
+    }
+    let Some(heights) = land.heights.as_ref() else {
+        return;
+    };
+    if heights.len() != GRID_VERTS * GRID_VERTS {
+        return;
+    }
+
+    let origin_x = gx as f32 * CELL_SIZE;
+    let origin_y = gy as f32 * CELL_SIZE;
+    let colors: Option<&[[u8; 3]]> = land
+        .colors
+        .as_deref()
+        .filter(|c| c.len() == GRID_VERTS * GRID_VERTS);
+
+    for quad in 0u8..4 {
+        let (x0, y0) = quadrant_origin(quad);
+
+        let base_ltex_id = land
+            .base_textures
+            .iter()
+            .rfind(|b| b.quadrant == quad)
+            .map(|b| b.ltex_id);
+
+        // Pre-unpack alpha splat opacity grids for splats whose `LTEX` has `GNAM` grass or
+        // that mask out underlying grass (e.g. roads/dirt painted on top of grassy base).
+        let mut splats: Vec<(u32, bool, [f32; 17 * 17])> = Vec::new();
+        for a in land.alpha_textures.iter().filter(|a| a.quadrant == quad) {
+            if a.weights.is_empty() {
+                continue;
+            }
+            let has_grass = esm
+                .land_textures
+                .get(&a.ltex_id)
+                .is_some_and(|lt| !lt.grass_ids.is_empty());
+            let mut op = [0.0f32; 17 * 17];
+            for &(pos, w) in &a.weights {
+                if (pos as usize) < op.len() {
+                    op[pos as usize] = w.clamp(0.0, 1.0);
+                }
+            }
+            splats.push((a.ltex_id, has_grass, op));
+        }
+
+        let base_has_grass = base_ltex_id
+            .and_then(|id| esm.land_textures.get(&id))
+            .is_some_and(|lt| !lt.grass_ids.is_empty());
+        if !base_has_grass && !splats.iter().any(|(_, hg, _)| *hg) {
+            continue;
+        }
+
+        for ly in 0..16usize {
+            for lx in 0..16usize {
+                let q00 = ly * 17 + lx;
+                let q10 = q00 + 1;
+                let q01 = q00 + 17;
+                let q11 = q01 + 1;
+
+                // Evaluate effective paint weights at the center of this 128x128 quad.
+                let mut best_ltex: Option<(u32, f32)> = None;
+                let mut splat_cover = 0.0f32;
+                for (ltex_id, has_grass, op) in &splats {
+                    let w = (op[q00] + op[q10] + op[q01] + op[q11]) * 0.25;
+                    splat_cover = (splat_cover + w).min(1.0);
+                    if *has_grass && w >= 0.22 {
+                        if best_ltex.map(|(_, bw)| w > bw).unwrap_or(true) {
+                            best_ltex = Some((*ltex_id, w));
+                        }
+                    }
+                }
+                if best_ltex.is_none() && base_has_grass {
+                    let base_w = (1.0 - splat_cover).clamp(0.0, 1.0);
+                    if base_w >= 0.22 {
+                        if let Some(bid) = base_ltex_id {
+                            best_ltex = Some((bid, base_w));
+                        }
+                    }
+                }
+
+                let Some((ltex_id, weight)) = best_ltex else {
+                    continue;
+                };
+                let Some(ltex) = esm.land_textures.get(&ltex_id) else {
+                    continue;
+                };
+                if ltex.grass_ids.is_empty() {
+                    continue;
+                }
+
+                let quad_seed = ((gx as u32).wrapping_mul(73856093))
+                    ^ ((gy as u32).wrapping_mul(19349663))
+                    ^ ((quad as u32) << 12)
+                    ^ ((ly as u32) << 6)
+                    ^ (lx as u32);
+
+                // Pick one primary GRAS species for this quad deterministically (with occasional
+                // secondary tuft when multiple species share an LTEX).
+                let species_idx = (grass_hash(quad_seed ^ 0x2C1B_3C6D) as usize) % ltex.grass_ids.len();
+                let gras_id = ltex.grass_ids[species_idx];
+                let Some(gras) = esm.grasses.get(&gras_id) else {
+                    continue;
+                };
+                if gras.density == 0 || gras.model.is_none() {
+                    continue;
+                }
+
+                let expected = ((gras.density as f32 / 14.0) * weight).clamp(0.0, 3.0);
+                let mut count = expected.floor() as u32;
+                if grass_unit(quad_seed ^ 0x517C_C1B7) < expected.fract() {
+                    count += 1;
+                }
+                if count == 0 {
+                    continue;
+                }
+
+                let vx_base = origin_x + (x0 + lx) as f32 * GRID_STEP;
+                let vy_base = origin_y + (y0 + ly) as f32 * GRID_STEP;
+                let vc = colors
+                    .map(|c| c[(y0 + ly) * GRID_VERTS + (x0 + lx)])
+                    .unwrap_or([235, 228, 210]);
+
+                let bucket = out_by_grass.entry(gras_id).or_default();
+                for k in 0..count {
+                    let s = quad_seed ^ (k.wrapping_mul(0x9E37_79B9));
+                    let ux = grass_unit(s ^ 0x1111_2222);
+                    let uy = grass_unit(s ^ 0x3333_4444);
+                    let wx = vx_base + ux * GRID_STEP;
+                    let wy = vy_base + uy * GRID_STEP;
+
+                    let Some(wz) = height_map.sample(wx, wy) else {
+                        continue;
+                    };
+
+                    // Water clearance check
+                    if let Some(water_z) = water_height {
+                        let req = gras.units_from_water as f32;
+                        let pass_water = match gras.units_from_water_type {
+                            0 => wz >= water_z + req.max(2.0), // AboveAtLeast
+                            1 => wz >= water_z && wz <= water_z + req.max(64.0), // AboveAtMost
+                            2 => wz <= water_z - req,          // BelowAtLeast
+                            3 => wz <= water_z && wz >= water_z - req.max(64.0), // BelowAtMost
+                            _ => wz >= water_z - 2.0,
+                        };
+                        if !pass_water {
+                            continue;
+                        }
+                    }
+
+                    // Surface slope check (degrees from vertical +Z)
+                    let n = height_map.sample_normal(wx, wy).unwrap_or(Vec3::Z);
+                    let slope_deg = n.z.clamp(-1.0, 1.0).acos().to_degrees();
+                    let min_s = gras.min_slope as f32;
+                    let max_s = (gras.max_slope as f32).max(min_s);
+                    if slope_deg < min_s || slope_deg > max_s {
+                        continue;
+                    }
+
+                    let h_rand = grass_unit(s ^ 0x5555_6666) * 2.0 - 1.0;
+                    let scale = (1.0 + h_rand * gras.height_range.clamp(0.0, 0.75))
+                        .clamp(0.65, 1.65);
+
+                    let yaw_u8 = (grass_hash(s ^ 0x7777_8888) & 0xFF) as u8;
+                    let phase_u8 = (grass_hash(s ^ 0x9999_AAAA) & 0xFF) as u8;
+
+                    let c_var = (grass_unit(s ^ 0xBBBB_CCCC) * 2.0 - 1.0)
+                        * gras.color_range.clamp(0.0, 0.45);
+                    let base_r = (vc[0] as f32 / 255.0) * (1.0 + c_var);
+                    let base_g = (vc[1] as f32 / 255.0) * (1.0 + c_var * 0.85);
+                    // Encode 0.50..=1.25 into u8 0..=255
+                    let enc = |v: f32| -> u8 {
+                        (((v.clamp(0.5, 1.25) - 0.5) / 0.75) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
+
+                    bucket.push(GrassInstance {
+                        pos_scale: [wx, wy, wz - 1.5, scale],
+                        yaw_tint_phase: [yaw_u8, enc(base_r), enc(base_g), phase_u8],
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Filter & cap visible grass instances around `cam_pos` within `max_dist` (respecting Handheld
+/// `<= 1536` instance budget and Desktop `<= 2400u` fade distance).
+pub fn filter_grass_instances_for_tier(
+    instances: &[GrassInstance],
+    cam_pos: Vec3,
+    max_dist: f32,
+    max_count: usize,
+) -> Vec<GrassInstance> {
+    let max_d2 = max_dist * max_dist;
+    let mut visible: Vec<(f32, GrassInstance)> = instances
+        .iter()
+        .filter_map(|&inst| {
+            let dx = inst.pos_scale[0] - cam_pos.x;
+            let dy = inst.pos_scale[1] - cam_pos.y;
+            let dz = inst.pos_scale[2] - cam_pos.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            (d2 <= max_d2).then_some((d2, inst))
+        })
+        .collect();
+    if max_count > 0 && visible.len() > max_count {
+        visible.select_nth_unstable_by(max_count, |a, b| a.0.total_cmp(&b.0));
+        visible.truncate(max_count);
+    }
+    visible.into_iter().map(|(_, inst)| inst).collect()
+}
+
 /// Lookup table for sampling terrain height across loaded exterior cells.
 #[derive(Clone, Debug, Default)]
 pub struct TerrainHeightMap {
     cells: HashMap<(i32, i32), Vec<f32>>,
+    quad_ltex: HashMap<(i32, i32), [u32; 4]>,
 }
 
 impl TerrainHeightMap {
@@ -29,13 +294,33 @@ impl TerrainHeightMap {
     }
 
     pub fn from_cells(cells: HashMap<(i32, i32), Vec<f32>>) -> Self {
-        Self { cells }
+        Self {
+            cells,
+            quad_ltex: HashMap::new(),
+        }
     }
 
     pub fn insert(&mut self, gx: i32, gy: i32, heights: Vec<f32>) {
         if heights.len() == GRID_VERTS * GRID_VERTS {
             self.cells.insert((gx, gy), heights);
         }
+    }
+
+    pub fn insert_quad_ltex(&mut self, gx: i32, gy: i32, quads: [u32; 4]) {
+        self.quad_ltex.insert((gx, gy), quads);
+    }
+
+    /// Sample the dominant `LTEX` FormID at `(world_x, world_y)` for terrain impact material lookup.
+    pub fn sample_ltex_id(&self, world_x: f32, world_y: f32) -> Option<u32> {
+        let gx = (world_x / CELL_SIZE).floor() as i32;
+        let gy = (world_y / CELL_SIZE).floor() as i32;
+        let quads = self.quad_ltex.get(&(gx, gy))?;
+        let lx = (world_x - gx as f32 * CELL_SIZE).clamp(0.0, CELL_SIZE);
+        let ly = (world_y - gy as f32 * CELL_SIZE).clamp(0.0, CELL_SIZE);
+        let qx = usize::from(lx >= CELL_SIZE * 0.5);
+        let qy = usize::from(ly >= CELL_SIZE * 0.5);
+        let id = quads[qy * 2 + qx];
+        (id != 0).then_some(id)
     }
 
     pub fn sample(&self, world_x: f32, world_y: f32) -> Option<f32> {
@@ -111,6 +396,7 @@ pub fn build_land_batches(
         });
 
     let mut out = Vec::new();
+    let mut quad_ltex = [0u32; 4];
 
     for quad in 0u8..4 {
         let (x0, y0) = quadrant_origin(quad);
@@ -121,6 +407,9 @@ pub fn build_land_batches(
             .iter()
             .rfind(|b| b.quadrant == quad)
             .map(|b| b.ltex_id);
+        if let Some(id) = base_ltex_id {
+            quad_ltex[quad as usize] = id;
+        }
         let base_tex = base_ltex_id
             .and_then(|id| esm.resolve_ltex_diffuse(id))
             .or_else(|| fallback_tex.clone());
@@ -184,6 +473,11 @@ pub fn build_land_batches(
             .filter(|a| a.quadrant == quad && !a.weights.is_empty())
             .collect();
         splats.sort_by_key(|a| a.layer);
+        if quad_ltex[quad as usize] == 0 {
+            if let Some(sp) = splats.last() {
+                quad_ltex[quad as usize] = sp.ltex_id;
+            }
+        }
 
         for splat in splats {
             let Some(tex_path) = esm.resolve_ltex_diffuse(splat.ltex_id) else {
@@ -274,6 +568,7 @@ pub fn build_land_batches(
         }
     }
 
+    height_map.insert_quad_ltex(gx, gy, quad_ltex);
     out
 }
 

@@ -20,6 +20,7 @@ mod m9_1_test;
 mod m9a_test;
 mod m9b_test;
 mod m10a_test;
+mod m10b_test;
 mod media_audio;
 mod pack_cli;
 mod phase_a_test;
@@ -106,8 +107,12 @@ use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
     actor_supports_gpu_skinning, build_player_actor, compute_actor_bone_palettes,
     compute_corpse_slope_angles, evaluate_actor_pose_blended, map_play_group_id_to_kind,
-    reskin_actor_blended, reskin_actor_with_world_slice, ActorAnimKind, ActorAnimState,
-    ActorInstance, AnimLibrary, FirstPersonRig,
+    reskin_actor_blended, reskin_actor_blended_with_tri, reskin_actor_with_world_slice,
+    ActorAnimKind, ActorAnimState, ActorInstance, AnimLibrary, FaceGenTriLibrary, FirstPersonRig,
+};
+use openbryo_world::effects::{
+    resolve_impact, DecalRingBuffer, KillCamController, KillCamKind, ParticlePool, SurfaceDecal,
+    DESKTOP_MAX_DECALS, DESKTOP_MAX_PARTICLES, HANDHELD_MAX_DECALS, HANDHELD_MAX_PARTICLES,
 };
 #[cfg(target_os = "macos")]
 use openbryo_world::actors::{step_ragdoll_relax, RagdollRuntimeState};
@@ -285,6 +290,7 @@ struct CliArgs {
     test_m9b: bool,
     test_m9_1: bool,
     test_m10a: bool,
+    test_m10b: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -329,6 +335,7 @@ impl CliArgs {
             || self.test_m9b
             || self.test_m9_1
             || self.test_m10a
+            || self.test_m10b
     }
 }
 
@@ -401,6 +408,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_m9b = false;
     let mut test_m9_1 = false;
     let mut test_m10a = false;
+    let mut test_m10b = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -560,6 +568,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-m9b" => test_m9b = true,
             "--test-m9-1" => test_m9_1 = true,
             "--test-m10a" => test_m10a = true,
+            "--test-m10b" => test_m10b = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -641,6 +650,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_m9b,
         test_m9_1,
         test_m10a,
+        test_m10b,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -2650,6 +2660,7 @@ fn apply_kf_animations(
         force_all,
         None,
         &mut rr,
+        None,
     );
 }
 
@@ -2681,6 +2692,7 @@ fn apply_kf_animations_prioritized(
         force_all,
         dialogue_actor_idx,
         &mut rr,
+        None,
     );
 }
 
@@ -2705,6 +2717,7 @@ fn apply_kf_animations_full(
     force_all: bool,
     dialogue_actor_idx: Option<usize>,
     rr_cursor: &mut usize,
+    mut facegen_tris: Option<(&mut FaceGenTriLibrary, Option<&PackedDataset>)>,
 ) -> Vec<(u32, [f32; 3], bool, bool)> {
     let mut footstep_events: Vec<(u32, [f32; 3], bool, bool)> = Vec::new();
     if skin_bufs.len() != scene.actors.len() {
@@ -3118,8 +3131,22 @@ fn apply_kf_animations_full(
                 }
             }
         } else {
-            let (bones, _) =
-                reskin_actor_blended(actor, &mut rt.anim, anim_lib, gaze, rt.lip_pose, &mut skin_bufs[i]);
+            let head_tri = if needs_cpu_lip {
+                facegen_tris.as_mut().and_then(|(tri_lib, pk)| {
+                    tri_lib.get_for_actor(actor, vfs, |p| pk.and_then(|d| d.read_fp_nif(p)))
+                })
+            } else {
+                None
+            };
+            let (bones, _) = reskin_actor_blended_with_tri(
+                actor,
+                &mut rt.anim,
+                anim_lib,
+                gaze,
+                rt.lip_pose,
+                head_tri,
+                &mut skin_bufs[i],
+            );
             if bones > 0 {
                 rt.kf_animated = true;
                 renderer.update_actor_vertices(i, &skin_bufs[i]);
@@ -8097,6 +8124,14 @@ fn main() {
         return;
     }
 
+    if args.test_m10b {
+        if let Err(e) = m10b_test::run_test_m10b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M10b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_playthrough {
         if let Err(e) = playthrough_test::run_test_playthrough(
             packed.as_ref(),
@@ -8778,6 +8813,7 @@ fn main() {
             true,
             None,
             &mut shot_rr,
+            None,
         );
 
         let mut camera = camera_from_player(player, scene, 68.0);
@@ -12483,6 +12519,12 @@ fn main() {
     let mut anim_accum = 0.0f32;
     let mut anim_clock = 0.0f32;
     let mut last_frame_sprinting = false;
+    let mut decal_ring = DecalRingBuffer::new();
+    let mut particle_pool = ParticlePool::new();
+    let mut kill_cam = KillCamController::new();
+    let mut kill_cam_target_idx: Option<usize> = None;
+    let mut facegen_tris = FaceGenTriLibrary::new();
+    let mut decal_seed: u32 = 0x10B5_A319;
 
     while running {
         let now = window.now_seconds();
@@ -13067,6 +13109,10 @@ fn main() {
                                 }
                                 changed = true;
                             }
+                            SettingsRow::KillCam if nav_accept || delta != 0 => {
+                                settings.toggle_kill_cam();
+                                changed = true;
+                            }
                             SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
                                 rpg.is_hardcore = !rpg.is_hardcore;
                                 rpg.refresh_modifiers(&esm);
@@ -13526,6 +13572,39 @@ fn main() {
         if scene_fade_timer > 0.0 {
             scene_fade_timer = (scene_fade_timer - dt).max(0.0);
         }
+        let max_decals = if renderer.render_tier().is_desktop() {
+            DESKTOP_MAX_DECALS
+        } else {
+            HANDHELD_MAX_DECALS
+        };
+        let max_particles = if renderer.render_tier().is_desktop() {
+            DESKTOP_MAX_PARTICLES
+        } else {
+            HANDHELD_MAX_PARTICLES
+        };
+        let max_emit_dist = if renderer.render_tier().is_desktop() {
+            2200.0
+        } else {
+            1100.0
+        };
+        if kill_cam.is_active()
+            && (skip_wakeup_pressed
+                || interact_pressed
+                || jump_pressed
+                || fire_pressed
+                || nav_accept
+                || nav_back
+                || vats_pressed
+                || toggle_pause)
+        {
+            kill_cam.cancel();
+            kill_cam_target_idx = None;
+            interact_pressed = false;
+            jump_pressed = false;
+            fire_pressed = false;
+            vats_pressed = false;
+        }
+        let dt_sim = dt * kill_cam.time_scale();
         // Iconic Doc Mitchell Clinic Bed Wake-Up POV (~2.4s supine -> blink -> rise to bedside).
         // Pause the wake-up timer while a static opaque `IMAD` blackout covers the screen so the
         // eyelid animation is never swallowed behind solid black; pressing A/Enter/Space skips both
@@ -16256,6 +16335,18 @@ fn main() {
                         vm_anim.recoil = 1.0;
                         if !session.is_melee {
                             vm_anim.muzzle_flash = 1.0;
+                            let yaw_r = player.yaw_deg.to_radians();
+                            let pitch_r = player.pitch_deg.to_radians();
+                            let vfwd = Vec3::new(
+                                yaw_r.sin() * pitch_r.cos(),
+                                yaw_r.cos() * pitch_r.cos(),
+                                pitch_r.sin(),
+                            );
+                            particle_pool.spawn_muzzle_flash(
+                                player.eye_pos().add(vfwd.scale(20.0)).add(Vec3::new(0.0, 0.0, -4.0)),
+                                vfwd,
+                                max_particles,
+                            );
                         }
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.88);
@@ -16267,13 +16358,53 @@ fn main() {
                                     (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
                                     rt.world_aabb.min.z + h * shot.part.height_fraction(),
                                 );
+                                let hit_n = player.eye_pos().sub(hit_pt).normalize_or_z();
                                 live_impacts.push((
                                     hit_pt,
-                                    player.eye_pos().sub(hit_pt).normalize_or_z(),
+                                    hit_n,
                                     ImpactKind::Blood,
                                     0.32,
                                     0.32,
                                 ));
+                                particle_pool.spawn_impact_sparks(hit_pt, hit_n, true, max_particles);
+                                decal_seed = decal_seed.wrapping_add(1);
+                                let blood_imp = resolve_impact(
+                                    &esm,
+                                    rpg.equipped_weapon,
+                                    IMPACT_MAT_ORGANIC,
+                                    decal_seed,
+                                );
+                                let blood_dir = hit_pt.sub(player.eye_pos()).normalize_or_z();
+                                let (dpos, dn) = scene
+                                    .collider
+                                    .raycast_hit_with_mat(hit_pt, blood_dir, 140.0)
+                                    .or_else(|| {
+                                        scene
+                                            .collider
+                                            .raycast_hit_with_mat(hit_pt, Vec3::new(0.0, 0.0, -1.0), 140.0)
+                                    })
+                                    .map(|(p, n, _, _)| (p, n))
+                                    .unwrap_or((hit_pt, hit_n));
+                                decal_ring.push(
+                                    SurfaceDecal::from_impact(dpos, dn, &blood_imp, decal_seed),
+                                    max_decals,
+                                );
+                                if shot.killed && settings.kill_cam_enabled {
+                                    let kind = if session.is_melee {
+                                        KillCamKind::MeleeKill
+                                    } else {
+                                        KillCamKind::VatsLethal
+                                    };
+                                    if kill_cam.try_trigger(
+                                        &esm,
+                                        kind,
+                                        player.eye_pos(),
+                                        hit_pt,
+                                        decal_seed,
+                                    ) {
+                                        kill_cam_target_idx = Some(shot.actor_idx);
+                                    }
+                                }
                             }
                             let label = if shot.crit {
                                 format!("VATS CRIT {} -{:.0}", shot.part.label(), shot.damage)
@@ -17353,6 +17484,10 @@ fn main() {
                             }
                             changed = true;
                         }
+                        SettingsRow::KillCam if nav_accept || delta != 0 => {
+                            settings.toggle_kill_cam();
+                            changed = true;
+                        }
                         SettingsRow::HardcoreMode if nav_accept || delta != 0 => {
                             rpg.is_hardcore = !rpg.is_hardcore;
                             rpg.refresh_modifiers(&esm);
@@ -18299,6 +18434,10 @@ fn main() {
                     scene_fade_duration = 0.35;
                     scene_fade_warm = false;
                     live_impacts.clear();
+                    decal_ring.clear();
+                    particle_pool.clear();
+                    kill_cam.cancel();
+                    kill_cam_target_idx = None;
                     dialogue_cam = None;
                     overlay = AppOverlay::None;
                     toast_msg = Some((loaded_toast, now + 2.5));
@@ -18410,6 +18549,10 @@ fn main() {
                 scene_fade_duration = 0.35;
                 scene_fade_warm = false;
                 live_impacts.clear();
+                decal_ring.clear();
+                particle_pool.clear();
+                kill_cam.cancel();
+                kill_cam_target_idx = None;
                 toast_msg = Some((
                     lang.pick(
                         "Respawned at Doc Mitchell's House",
@@ -18554,6 +18697,10 @@ fn main() {
                         scene_fade_duration = 0.35;
                         scene_fade_warm = false;
                         live_impacts.clear();
+                        decal_ring.clear();
+                        particle_pool.clear();
+                        kill_cam.cancel();
+                        kill_cam_target_idx = None;
                     }
                 }
             }
@@ -18636,6 +18783,10 @@ fn main() {
                     actor_skin_bufs.clear();
                     live_tracers.clear();
                     live_impacts.clear();
+                    decal_ring.clear();
+                    particle_pool.clear();
+                    kill_cam.cancel();
+                    kill_cam_target_idx = None;
                     active_dynamites.clear();
                     placed_explosives.clear();
                     active_projectiles.clear();
@@ -18780,6 +18931,10 @@ fn main() {
                     actor_skin_bufs.clear();
                     live_tracers.clear();
                     live_impacts.clear();
+                    decal_ring.clear();
+                    particle_pool.clear();
+                    kill_cam.cancel();
+                    kill_cam_target_idx = None;
                     active_dynamites.clear();
                     placed_explosives.clear();
                     active_projectiles.clear();
@@ -19492,6 +19647,9 @@ fn main() {
                         rpg.push_noise_event(player.foot_pos, PLAYER_REF_ID, shot_noise, 3.0);
                         let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
                         let muzzle_start = cam.pos.add(cam.forward().scale(22.0)).add(Vec3::new(0.0, 0.0, -4.0));
+                        if !is_melee {
+                            particle_pool.spawn_muzzle_flash(muzzle_start, cam.forward(), max_particles);
+                        }
                         // Route A Phase 3: Launch real simulated `PROJ` for non-hitscan/energy/explosive weapons!
                         let live_proj = rpg
                             .equipped_weapon
@@ -19552,6 +19710,54 @@ fn main() {
                                     0.30,
                                     0.30,
                                 ));
+                                particle_pool.spawn_impact_sparks(
+                                    hit.hit_point,
+                                    cam.forward().scale(-1.0),
+                                    true,
+                                    max_particles,
+                                );
+                                decal_seed = decal_seed.wrapping_add(1);
+                                let blood_imp = resolve_impact(
+                                    &esm,
+                                    rpg.equipped_weapon,
+                                    IMPACT_MAT_ORGANIC,
+                                    decal_seed,
+                                );
+                                let (bpos, bn) = scene
+                                    .collider
+                                    .raycast_hit_with_mat(hit.hit_point, aim_dir, 140.0)
+                                    .or_else(|| {
+                                        scene.collider.raycast_hit_with_mat(
+                                            hit.hit_point,
+                                            Vec3::new(0.0, 0.0, -1.0),
+                                            140.0,
+                                        )
+                                    })
+                                    .map(|(p, n, _, _)| (p, n))
+                                    .unwrap_or((hit.hit_point, cam.forward().scale(-1.0)));
+                                decal_ring.push(
+                                    SurfaceDecal::from_impact(bpos, bn, &blood_imp, decal_seed),
+                                    max_decals,
+                                );
+                                if hit.killed
+                                    && (hit.sneak_crit || hit.headshot)
+                                    && settings.kill_cam_enabled
+                                {
+                                    let kind = if is_melee {
+                                        KillCamKind::MeleeKill
+                                    } else {
+                                        KillCamKind::CriticalKill
+                                    };
+                                    if kill_cam.try_trigger(
+                                        &esm,
+                                        kind,
+                                        cam.pos,
+                                        hit.hit_point,
+                                        decal_seed,
+                                    ) {
+                                        kill_cam_target_idx = Some(hit.actor_idx);
+                                    }
+                                }
                                 if let Some(sfx) =
                                     resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_ORGANIC)
                                 {
@@ -19727,6 +19933,12 @@ fn main() {
                                     0.26,
                                     0.26,
                                 ));
+                                particle_pool.spawn_impact_sparks(
+                                    hit_point,
+                                    cam.forward().scale(-1.0),
+                                    false,
+                                    max_particles,
+                                );
                                 let bottle_sfx =
                                     resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_GLASS);
                                 if let Some(sfx) = bottle_sfx.as_deref().or(glass_shatter_wav.as_deref()) {
@@ -19779,31 +19991,75 @@ fn main() {
                                         0.12,
                                     ));
                                     if hit_surface {
+                                        let surf_hit = scene
+                                            .collider
+                                            .raycast_hit_with_mat(cam.pos, aim_dir, max_range);
+                                        let (hit_pt, hit_n, impact_mat) = match surf_hit {
+                                            Some((hp, hn, _, m)) => {
+                                                // Prefer `LandTexture::impact_material_index()` on exterior terrain hits.
+                                                let terrain_mat = scene
+                                                    .collider
+                                                    .terrain()
+                                                    .sample(hp.x, hp.y)
+                                                    .filter(|&tz| (hp.z - tz).abs() <= 4.0)
+                                                    .and_then(|_| scene.collider.terrain().sample_ltex_id(hp.x, hp.y))
+                                                    .and_then(|lid| esm.land_textures.get(&lid))
+                                                    .map(|lt| lt.impact_material_index());
+                                                let mat = terrain_mat.unwrap_or_else(|| {
+                                                    openbryo_formats::nif::havok_material_to_impact(m)
+                                                });
+                                                (hp, hn, mat)
+                                            }
+                                            None => (
+                                                end_point,
+                                                cam.forward().scale(-1.0),
+                                                IMPACT_MAT_STONE,
+                                            ),
+                                        };
                                         live_impacts.push((
-                                            end_point,
-                                            cam.forward().scale(-1.0),
+                                            hit_pt,
+                                            hit_n,
                                             ImpactKind::Spark,
                                             0.24,
                                             0.24,
                                         ));
-                                        let impact_mat = scene
-                                            .collider
-                                            .raycast_hit_with_mat(cam.pos, aim_dir, max_range)
-                                            .map(|(_, _, _, m)| openbryo_formats::nif::havok_material_to_impact(m))
-                                            .unwrap_or(IMPACT_MAT_STONE);
-                                        if let Some(sfx) = resolve_weapon_impact_wav(
+                                        particle_pool.spawn_impact_sparks(
+                                            hit_pt,
+                                            hit_n,
+                                            false,
+                                            max_particles,
+                                        );
+                                        decal_seed = decal_seed.wrapping_add(1);
+                                        let resolved = resolve_impact(
+                                            &esm,
+                                            rpg.equipped_weapon,
+                                            impact_mat,
+                                            decal_seed,
+                                        );
+                                        decal_ring.push(
+                                            SurfaceDecal::from_impact(
+                                                hit_pt,
+                                                hit_n,
+                                                &resolved,
+                                                decal_seed,
+                                            ),
+                                            max_decals,
+                                        );
+                                        let impact_soun = resolved.sound_id.or(resolved.sound2_id);
+                                        let impact_wav = resolve_weapon_impact_wav(
                                             &vfs,
                                             &esm,
                                             &rpg,
                                             impact_mat,
-                                        ) {
+                                        );
+                                        if impact_soun.is_some() || impact_wav.is_some() {
                                             play_soun_or_path(
                                                 &mut audio,
                                                 &vfs,
                                                 &esm,
-                                                None,
-                                                Some(&sfx),
-                                                Some(end_point.to_array()),
+                                                impact_soun,
+                                                impact_wav.as_deref(),
+                                                Some(hit_pt.to_array()),
                                                 true,
                                                 0.55,
                                                 AudioBus::Sfx,
@@ -20046,6 +20302,10 @@ fn main() {
                                         actor_skin_bufs.clear();
                                         live_tracers.clear();
                                         live_impacts.clear();
+                                        decal_ring.clear();
+                                        particle_pool.clear();
+                                        kill_cam.cancel();
+                                        kill_cam_target_idx = None;
                                         active_dynamites.clear();
                                         placed_explosives.clear();
                     active_projectiles.clear();
@@ -21376,7 +21636,7 @@ fn main() {
 
             // Step Hostile, Allied Ranged Gunfire & CSTY Tactical Combat AI
             let ai_events = step_actors_ai_with_esm(
-                dt,
+                dt_sim,
                 player.foot_pos,
                 rpg.player_dt(&esm),
                 &scene.actors,
@@ -21735,6 +21995,24 @@ fn main() {
                         age: 0.0,
                         duration: 0.65,
                     });
+                    particle_pool.spawn_explosion_burst(det.pos, det.radius, max_particles);
+                    if let Some((sp, sn, _, _)) = scene.collider.raycast_hit_with_mat(
+                        det.pos.add(Vec3::new(0.0, 0.0, 16.0)),
+                        Vec3::new(0.0, 0.0, -1.0),
+                        140.0,
+                    ) {
+                        decal_seed = decal_seed.wrapping_add(1);
+                        let mut scorch = SurfaceDecal::from_impact(
+                            sp,
+                            sn,
+                            &resolve_impact(&esm, None, IMPACT_MAT_STONE, decal_seed),
+                            decal_seed,
+                        );
+                        scorch.width = (det.radius * 0.24).clamp(24.0, 72.0);
+                        scorch.height = scorch.width;
+                        scorch.tint = [0.10, 0.09, 0.08, 0.88];
+                        decal_ring.push(scorch, max_decals);
+                    }
                     if let Some(sfx) = explosion_wav.as_deref() {
                         play_soun_or_path(
                             &mut audio,
@@ -22142,7 +22420,7 @@ fn main() {
 
             // Route A Phase 3: Step live simulated `PROJ` ballistic/energy projectiles & `EXPL` detonations!
             let proj_impacts = step_active_projectiles(
-                dt,
+                dt_sim,
                 &mut active_projectiles,
                 &esm,
                 scene,
@@ -22158,6 +22436,11 @@ fn main() {
                         age: 0.0,
                         duration: 0.60,
                     });
+                    particle_pool.spawn_explosion_burst(
+                        imp.pos,
+                        imp.explosion_radius,
+                        max_particles,
+                    );
                     if let Some(sfx) = explosion_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.90);
                     }
@@ -22199,7 +22482,7 @@ fn main() {
 
             // Step flying/bouncing explosives, proximity mines & AOE fireball detonations!
             let exp_events = step_explosives(
-                dt,
+                dt_sim,
                 &mut active_dynamites,
                 scene,
                 &scene.actors,
@@ -22222,7 +22505,7 @@ fn main() {
             }
             let mut detonations = exp_events.detonations;
             detonations.extend(step_placed_explosives(
-                dt,
+                dt_sim,
                 &mut placed_explosives,
                 &esm,
                 scene,
@@ -22237,6 +22520,24 @@ fn main() {
                     age: 0.0,
                     duration: 0.65,
                 });
+                particle_pool.spawn_explosion_burst(det.pos, det.radius, max_particles);
+                if let Some((sp, sn, _, _)) = scene.collider.raycast_hit_with_mat(
+                    det.pos.add(Vec3::new(0.0, 0.0, 16.0)),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    140.0,
+                ) {
+                    decal_seed = decal_seed.wrapping_add(1);
+                    let mut scorch = SurfaceDecal::from_impact(
+                        sp,
+                        sn,
+                        &resolve_impact(&esm, None, IMPACT_MAT_STONE, decal_seed),
+                        decal_seed,
+                    );
+                    scorch.width = (det.radius * 0.24).clamp(24.0, 72.0);
+                    scorch.height = scorch.width;
+                    scorch.tint = [0.10, 0.09, 0.08, 0.88];
+                    decal_ring.push(scorch, max_decals);
+                }
                 if let Some(sfx) = explosion_wav.as_deref() {
                     audio.play_vfs_wav(&vfs, sfx, 0.95);
                 }
@@ -22288,19 +22589,21 @@ fn main() {
             last_frame_movement = StealthMovementKind::Still;
         }
 
-        // Advance active tracer, impact & explosion visual decay
+        // Advance active tracer, impact & explosion visual decay (slowed cleanly during Kill-Cam)
         for tr in &mut live_tracers {
-            tr.3 -= dt;
+            tr.3 -= dt_sim;
         }
         live_tracers.retain(|tr| tr.3 > 0.0);
         for imp in &mut live_impacts {
-            imp.3 -= dt;
+            imp.3 -= dt_sim;
         }
         live_impacts.retain(|imp| imp.3 > 0.0);
         for ex in &mut active_explosions {
-            ex.age += dt;
+            ex.age += dt_sim;
         }
         active_explosions.retain(|ex| ex.age < ex.duration);
+        decal_ring.enforce_cap(max_decals);
+        decal_ring.step(dt_sim);
 
         // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
@@ -22378,9 +22681,9 @@ fn main() {
             }
         }
 
-        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S., paused in modal overlays)
+        // Tick CPU `.kf` skeletal animation at ~24 Hz (slow-mo in V.A.T.S. & Kill-Cam, paused in modal overlays)
         let anim_rate = match overlay {
-            AppOverlay::None => 1.0,
+            AppOverlay::None => kill_cam.time_scale(),
             AppOverlay::Dialogue(_) => 1.0,
             AppOverlay::Vats { .. } => 0.05,
             _ => 0.0,
@@ -22413,6 +22716,7 @@ fn main() {
                     false,
                     talk_idx,
                     &mut anim_rr_cursor,
+                    Some((&mut facegen_tris, packed.as_ref())),
                 );
             }
         }
@@ -22804,6 +23108,27 @@ fn main() {
                     (camera.pitch_deg + (elapsed * 1.5).cos() * imad.wobble_strength * 2.2)
                         .clamp(-89.0, 89.0);
             }
+            let mut kill_cam_active_this_frame = false;
+            if kill_cam.is_active() && matches!(overlay, AppOverlay::None) {
+                let live_anchor = kill_cam_target_idx.and_then(|idx| runtimes.get(idx)).map(|rt| {
+                    let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(16.0);
+                    Vec3::new(
+                        (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
+                        (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
+                        rt.world_aabb.min.z + h * 0.62,
+                    )
+                });
+                if let Some(kcf) = kill_cam.step(dt, &scene.collider, live_anchor) {
+                    camera.pos = kcf.eye;
+                    camera.yaw_deg = kcf.yaw_deg;
+                    camera.pitch_deg = kcf.pitch_deg;
+                    camera.fov_y_deg = kcf.fov_y_deg;
+                    vm_anim.hidden = true;
+                    kill_cam_active_this_frame = true;
+                } else {
+                    kill_cam_target_idx = None;
+                }
+            }
             let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {
                 LookHit::None
             } else {
@@ -22949,7 +23274,9 @@ fn main() {
                     hs.breath_fraction = Some((rpg.breath_secs / max_b).clamp(0.0, 1.0));
                 }
                 if matches!(overlay, AppOverlay::None)
-                    && (wakeup_active || director.imad_state.has_animatable_fade(&esm, 0.25))
+                    && (wakeup_active
+                        || kill_cam_active_this_frame
+                        || director.imad_state.has_animatable_fade(&esm, 0.25))
                 {
                     hs.skip_fade_hint = Some(
                         lang.pick("[A / Enter] Skip", "[A / Enter] 跳过")
@@ -23112,6 +23439,29 @@ fn main() {
                 post_fx: Some(live_post_fx),
             };
 
+            particle_pool.step(
+                dt_sim,
+                &scene.particle_emitters,
+                camera.pos,
+                max_particles,
+                max_emit_dist,
+            );
+            renderer.prepare_decals(
+                decal_ring.decals(),
+                &vfs,
+                tex_pack,
+                args.max_tex,
+                args.compact_tex,
+            );
+            renderer.prepare_particles(
+                &particle_pool,
+                camera.pos,
+                &vfs,
+                tex_pack,
+                args.max_tex,
+                args.compact_tex,
+            );
+
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
 
@@ -23159,6 +23509,10 @@ fn main() {
             pipboy_light_on = false;
             live_tracers.clear();
             live_impacts.clear();
+            decal_ring.clear();
+            particle_pool.clear();
+            kill_cam.cancel();
+            kill_cam_target_idx = None;
             active_dynamites.clear();
             placed_explosives.clear();
             active_explosions.clear();

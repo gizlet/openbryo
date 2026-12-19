@@ -17,11 +17,14 @@ use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
-use openbryo_formats::nif::{NifFurnitureMarker, NifSkeleton, SkeletonNode};
+use openbryo_formats::nif::{
+    NifFurnitureMarker, NifParticleEmitter, NifSkeleton, ParticleEmitterShape, SkeletonNode,
+};
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
     ActorInstance, ActorRaidRole, ActorSkinRig, FactionGroup, SkinBatchRig,
 };
+use openbryo_world::effects::SceneParticleEmitter;
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
@@ -29,7 +32,7 @@ use openbryo_world::scene::{
     SwingDoorInstance, SwingDoorPart, TargetBottleInstance, TerminalInstance, TriggerVolume,
     WaterPlane, WorldItemInstance,
 };
-use openbryo_world::terrain::TerrainHeightMap;
+use openbryo_world::terrain::{GrassInstance, GrassPatch, TerrainHeightMap};
 use openbryo_world::{AlphaMode, MaterialProps, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
@@ -465,6 +468,80 @@ pub fn encode_scene_raw_v17(
             w.write_transform(&part.closed_local);
             w.write_transform(&part.open_local);
             write_mesh_batches(&mut w, &part.batches);
+        }
+    }
+
+    // Pack v28+ trailing `NiPSys` / `ADDN` particle emitters & instanced `GRAS` grass patches
+    w.write_u32(scene.particle_emitters.len() as u32);
+    for pe in &scene.particle_emitters {
+        w.write_f32x3(pe.world_pos);
+        w.write_opt_u32(pe.sound_id);
+        let em = &pe.emitter;
+        w.write_str(&em.name);
+        w.write_vec3(em.offset);
+        match em.shape {
+            ParticleEmitterShape::Box {
+                width,
+                height,
+                depth,
+            } => {
+                w.write_u8(0);
+                w.write_f32(width);
+                w.write_f32(height);
+                w.write_f32(depth);
+            }
+            ParticleEmitterShape::Cylinder { radius, height } => {
+                w.write_u8(1);
+                w.write_f32(radius);
+                w.write_f32(height);
+            }
+            ParticleEmitterShape::Sphere { radius } => {
+                w.write_u8(2);
+                w.write_f32(radius);
+            }
+        }
+        w.write_f32(em.birth_rate);
+        w.write_f32(em.speed);
+        w.write_f32(em.speed_variation);
+        w.write_f32(em.declination);
+        w.write_f32(em.declination_variation);
+        w.write_f32(em.planar_angle);
+        w.write_f32(em.planar_angle_variation);
+        w.write_f32(em.initial_radius);
+        w.write_f32(em.radius_variation);
+        w.write_f32(em.life_span);
+        w.write_f32(em.life_span_variation);
+        w.write_f32(em.grow_time);
+        w.write_f32(em.fade_time);
+        w.write_vec3(em.gravity);
+        for c in em.color_start {
+            w.write_f32(c);
+        }
+        for c in em.color_mid {
+            w.write_f32(c);
+        }
+        for c in em.color_end {
+            w.write_f32(c);
+        }
+        w.write_f32(em.color_mid_t);
+        w.write_u16(em.max_particles);
+        w.write_opt_str(em.texture_path.as_deref());
+        w.write_bool(em.additive);
+    }
+
+    w.write_u32(scene.grass_patches.len() as u32);
+    for gp in &scene.grass_patches {
+        w.write_u32(gp.grass_id);
+        w.write_str(&gp.model_path);
+        w.write_f32(gp.wave_period);
+        w.write_f32(gp.color_range);
+        write_mesh_batches(&mut w, &gp.batches);
+        w.write_u32(gp.instances.len() as u32);
+        for inst in &gp.instances {
+            for f in inst.pos_scale {
+                w.write_f32(f);
+            }
+            w.write_bytes(&inst.yaw_tint_phase);
         }
     }
 
@@ -1228,6 +1305,113 @@ fn decode_scene_raw(
             }
         }
     }
+    let mut particle_emitters = Vec::new();
+    let mut grass_patches = Vec::new();
+    if version >= 28 && r.remaining() >= 4 {
+        let pn = r.read_u32()? as usize;
+        particle_emitters.reserve(pn.min(2048));
+        for _ in 0..pn {
+            let world_pos = r.read_f32x3()?;
+            let sound_id = r.read_opt_u32()?;
+            let name = r.read_str()?;
+            let offset = r.read_vec3()?;
+            let shape_kind = r.read_u8()?;
+            let shape = match shape_kind {
+                0 => ParticleEmitterShape::Box {
+                    width: r.read_f32()?,
+                    height: r.read_f32()?,
+                    depth: r.read_f32()?,
+                },
+                1 => ParticleEmitterShape::Cylinder {
+                    radius: r.read_f32()?,
+                    height: r.read_f32()?,
+                },
+                _ => ParticleEmitterShape::Sphere {
+                    radius: r.read_f32()?,
+                },
+            };
+            let birth_rate = r.read_f32()?;
+            let speed = r.read_f32()?;
+            let speed_variation = r.read_f32()?;
+            let declination = r.read_f32()?;
+            let declination_variation = r.read_f32()?;
+            let planar_angle = r.read_f32()?;
+            let planar_angle_variation = r.read_f32()?;
+            let initial_radius = r.read_f32()?;
+            let radius_variation = r.read_f32()?;
+            let life_span = r.read_f32()?;
+            let life_span_variation = r.read_f32()?;
+            let grow_time = r.read_f32()?;
+            let fade_time = r.read_f32()?;
+            let gravity = r.read_vec3()?;
+            let color_start = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let color_mid = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let color_end = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let color_mid_t = r.read_f32()?;
+            let max_particles = r.read_u16()?;
+            let texture_path = r.read_opt_str()?;
+            let additive = r.read_bool()?;
+            particle_emitters.push(SceneParticleEmitter {
+                world_pos,
+                sound_id,
+                emitter: NifParticleEmitter {
+                    name,
+                    offset,
+                    shape,
+                    birth_rate,
+                    speed,
+                    speed_variation,
+                    declination,
+                    declination_variation,
+                    planar_angle,
+                    planar_angle_variation,
+                    initial_radius,
+                    radius_variation,
+                    life_span,
+                    life_span_variation,
+                    grow_time,
+                    fade_time,
+                    gravity,
+                    color_start,
+                    color_mid,
+                    color_end,
+                    color_mid_t,
+                    max_particles,
+                    texture_path,
+                    additive,
+                },
+            });
+        }
+        if r.remaining() >= 4 {
+            let gn = r.read_u32()? as usize;
+            grass_patches.reserve(gn.min(256));
+            for _ in 0..gn {
+                let grass_id = r.read_u32()?;
+                let model_path = r.read_str()?;
+                let wave_period = r.read_f32()?;
+                let color_range = r.read_f32()?;
+                let batches = read_mesh_batches(&mut r)?;
+                let in_cnt = r.read_u32()? as usize;
+                let mut instances = Vec::with_capacity(in_cnt.min(65536));
+                for _ in 0..in_cnt {
+                    let pos_scale = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+                    let yaw_tint_phase = r.read_array::<4>()?;
+                    instances.push(GrassInstance {
+                        pos_scale,
+                        yaw_tint_phase,
+                    });
+                }
+                grass_patches.push(GrassPatch {
+                    grass_id,
+                    model_path,
+                    wave_period,
+                    color_range,
+                    batches,
+                    instances,
+                });
+            }
+        }
+    }
 
     let (batches, collider) = if let Some((terrain, mut collider_tris)) = collider_v17_raw {
         let batches = if static_instances.is_empty() {
@@ -1621,6 +1805,8 @@ fn decode_scene_raw(
         markers,
         triggers,
         sound_emitters,
+        grass_patches,
+        particle_emitters,
         building_footprints,
         water,
         extra_water_planes,
@@ -3005,6 +3191,8 @@ mod tests {
                 prim_type: 1,
             }],
             sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
             building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3123,6 +3311,8 @@ mod tests {
             markers: Vec::new(),
             triggers: Vec::new(),
             sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3405,6 +3595,8 @@ mod tests {
             markers: Vec::new(),
             triggers: Vec::new(),
             sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

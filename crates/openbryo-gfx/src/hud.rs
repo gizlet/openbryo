@@ -802,12 +802,13 @@ pub enum SettingsRow {
     LookSensitivity,
     RenderScale,
     GraphicsTier,
+    KillCam,
     HardcoreMode,
     ControlsGuide,
 }
 
 impl SettingsRow {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Language,
         Self::MasterVolume,
         Self::MusicVolume,
@@ -817,6 +818,7 @@ impl SettingsRow {
         Self::LookSensitivity,
         Self::RenderScale,
         Self::GraphicsTier,
+        Self::KillCam,
         Self::HardcoreMode,
         Self::ControlsGuide,
     ];
@@ -833,6 +835,7 @@ pub struct SettingsUiState {
     pub look_sensitivity: f32,
     pub render_scale: f32,
     pub graphics_tier: openbryo_world::save::GraphicsTier,
+    pub kill_cam_enabled: bool,
     pub hardcore_mode: bool,
     pub show_controls: bool,
     pub status_line: String,
@@ -8795,6 +8798,7 @@ fn draw_settings_overlay(
             SettingsRow::LookSensitivity => lang.pick("Look Sensitivity", "视角灵敏度"),
             SettingsRow::RenderScale => lang.pick("3D Render Scale", "3D 渲染分辨率"),
             SettingsRow::GraphicsTier => lang.pick("Graphics Tier", "画质档位"),
+            SettingsRow::KillCam => lang.pick("Kill-Cam", "击杀慢镜头"),
             SettingsRow::HardcoreMode => lang.pick("Hardcore Mode", "硬核生存模式"),
             SettingsRow::ControlsGuide => lang.pick("Controls Guide", "按键操作说明"),
         };
@@ -8809,6 +8813,14 @@ fn draw_settings_overlay(
             SettingsRow::LookSensitivity => format!("{:.2}x", st.look_sensitivity),
             SettingsRow::RenderScale => format!("< {scale_val} >"),
             SettingsRow::GraphicsTier => format!("< {tier_val} >"),
+            SettingsRow::KillCam => {
+                let kc_val = if st.kill_cam_enabled {
+                    lang.pick("On", "开")
+                } else {
+                    lang.pick("Off", "关")
+                };
+                format!("< {kc_val} >")
+            }
             SettingsRow::HardcoreMode => format!("< {hc_val} >"),
             SettingsRow::ControlsGuide => format!("[ {ctrl_val} ]"),
         };
@@ -8912,6 +8924,10 @@ fn draw_settings_overlay(
             SettingsRow::GraphicsTier => lang.pick(
                 "Auto picks Desktop on macOS/PC and Handheld on ARM64 GLES. Desktop enables normal maps, shadows, bloom & Post-FX; Handheld uses zero-FBO Early-Z.",
                 "自动在桌面端启用高清渲染、在掌机端启用零 FBO 早深度通道。桌面档开启法线、阴影、泛光与后处理。",
+            ),
+            SettingsRow::KillCam => lang.pick(
+                "Triggers authentic slow-motion CAMS/CPTH camera angles on lethal V.A.T.S. and critical kills (press any key/button to skip).",
+                "在 V.A.T.S. 致命一击或暴击击杀时触发慢动作电影镜头（按任意键可跳过）。",
             ),
             SettingsRow::HardcoreMode => lang.pick(
                 "Enables Dehydration/Starvation/Sleep needs, ammo weight, and gradual Stimpaks.",
@@ -10269,6 +10285,7 @@ mod tests {
                 look_sensitivity: 1.25,
                 render_scale: 0.85,
                 graphics_tier: openbryo_world::save::GraphicsTier::Auto,
+                kill_cam_enabled: true,
                 hardcore_mode: true,
                 show_controls: false,
                 status_line: String::new(),

@@ -1687,7 +1687,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         let Ok(raw) = vfs.read(&norm) else {
             continue;
         };
-        if !norm.ends_with("skeleton.nif") {
+        if norm.ends_with(".nif") && !norm.ends_with("skeleton.nif") {
             if let Ok(parsed) = parse_nif_with_skeleton(&raw, None, NifLoadOptions::default()) {
                 for m in &parsed.meshes {
                     if let Some(tp) = m.diffuse_texture.as_deref() {
@@ -1697,6 +1697,23 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
         }
         fp_nif_entries.push((norm, raw));
+    }
+    // Include core FaceGen `.egm` & `.tri` head morph archives in `fp_nifs.obfp` so standalone
+    // packs retain full bind-pose FaceGen morphing and `.tri` lip-sync without raw BSAs.
+    for fg_path in [
+        "meshes\\characters\\head\\headhuman.egm",
+        "meshes\\characters\\head\\headfemale.egm",
+        "meshes\\characters\\head\\headold.egm",
+        "meshes\\characters\\head\\headghoul.egm",
+        "meshes\\characters\\head\\headhuman.tri",
+        "meshes\\characters\\head\\headfemale.tri",
+        "meshes\\characters\\head\\headold.tri",
+        "meshes\\characters\\head\\headghoul.tri",
+    ] {
+        let norm = normalize_vfs_path(fg_path);
+        if let Ok(raw) = vfs.read(&norm) {
+            fp_nif_entries.push((norm, raw));
+        }
     }
     if !fp_nif_entries.is_empty() {
         let _fp_bytes = write_fp_nif_pack(pack_dir.join("fp_nifs.obfp"), fp_nif_entries)?;

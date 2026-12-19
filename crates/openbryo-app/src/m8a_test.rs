@@ -824,6 +824,8 @@ fn check_pack_v24_roundtrip(esm: &EsmIndex, doc_scene: &Scene, data_dir: &Path) 
         markers: Vec::new(),
         triggers: Vec::new(),
         sound_emitters: emitters,
+        grass_patches: Vec::new(),
+        particle_emitters: Vec::new(),
         building_footprints: Vec::new(),
         water: None,
         extra_water_planes: Vec::new(),
