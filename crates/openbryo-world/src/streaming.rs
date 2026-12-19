@@ -15,20 +15,24 @@ use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::{FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
+use crate::effects::SceneParticleEmitter;
 use crate::physics::SpatialCollider;
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
-    build_door_instances, build_swing_door_instances, collect_unique_nif_paths,
-    compact_building_footprints, compute_exterior_walk_spawn, emit_refr, finalize_batches,
-    finalize_stats, is_refr_initially_enabled, try_build_activator, try_build_container,
-    lookup_furniture_markers, try_build_furniture, try_build_terminal, try_extract_building_footprint,
-    try_extract_point_light, try_extract_pwat_plane, try_extract_scene_marker,
-    try_extract_sound_emitter, try_extract_trigger_volume, try_promote_scripted_target_bottle,
-    ActivatorInstance, BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance,
-    NifCache, PointLight, Scene, SceneMarker, SceneSoundEmitter, SceneStats, SwingDoorInstance,
+    build_door_instances, build_grass_patches, build_swing_door_instances,
+    collect_unique_nif_paths, compact_building_footprints, compute_exterior_walk_spawn, emit_refr,
+    extract_refr_particle_emitters, finalize_batches, finalize_stats, is_refr_initially_enabled,
+    lookup_furniture_markers, try_build_activator, try_build_container, try_build_furniture,
+    try_build_terminal, try_extract_building_footprint, try_extract_point_light,
+    try_extract_pwat_plane, try_extract_scene_marker, try_extract_sound_emitter,
+    try_extract_trigger_volume, try_promote_scripted_target_bottle, ActivatorInstance,
+    BatchBuilder, BatchKey, ContainerInstance, DoorInstance, FurnitureInstance, NifCache,
+    PointLight, Scene, SceneMarker, SceneSoundEmitter, SceneStats, SwingDoorInstance,
     TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane, WorldItemInstance,
 };
-use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
+use crate::terrain::{
+    build_land_batches, scatter_land_grass, GrassInstance, GrassPatch, TerrainHeightMap, CELL_SIZE,
+};
 use crate::{MeshBatch, Vertex};
 
 /// Strict handheld memory ceiling for streamed exterior tiles + active scene + NIF + GPU textures.
@@ -229,6 +233,8 @@ pub struct CellChunk {
     pub markers: Vec<SceneMarker>,
     pub triggers: Vec<TriggerVolume>,
     pub sound_emitters: Vec<SceneSoundEmitter>,
+    pub grass_patches: Vec<GrassPatch>,
+    pub particle_emitters: Vec<SceneParticleEmitter>,
     pub building_footprints: Vec<[f32; 4]>,
     pub refrs_total: usize,
     pub refrs_rendered: usize,
@@ -273,6 +279,8 @@ impl CellChunk {
             markers: scene.markers,
             triggers: scene.triggers,
             sound_emitters: scene.sound_emitters,
+            grass_patches: scene.grass_patches,
+            particle_emitters: scene.particle_emitters,
             building_footprints: scene.building_footprints,
             refrs_total: scene.stats.refrs_total,
             refrs_rendered: scene.stats.refrs_rendered,
@@ -972,6 +980,8 @@ impl WorldStreamer {
 
         let mut height_map = TerrainHeightMap::default();
         let mut terrain_batches = Vec::new();
+        let mut grass_by_id: HashMap<u32, Vec<GrassInstance>> = HashMap::new();
+        let cell_water_h = esm.resolve_cell_water_height(cell, Some(world));
         let mut all_refrs: Vec<PlacedRef> = Vec::new();
         let mut all_actors: Vec<PlacedActor> = Vec::new();
         let mut navmeshes: Vec<NavMeshRecord> = Vec::new();
@@ -987,6 +997,7 @@ impl WorldStreamer {
                     }
                     let lb = build_land_batches(esm, gx, gy, land, &mut height_map);
                     terrain_batches.extend(lb);
+                    scatter_land_grass(esm, gx, gy, land, &height_map, cell_water_h, &mut grass_by_id);
                 }
                 for refr in contents.refrs {
                     if seen_refrs.insert(refr.form_id) {
@@ -1038,6 +1049,7 @@ impl WorldStreamer {
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
         let mut sound_emitters = Vec::new();
+        let mut particle_emitters = Vec::new();
         let mut building_footprints = Vec::new();
         let mut extra_water_planes = Vec::new();
         let mut refrs_rendered = 0usize;
@@ -1064,6 +1076,7 @@ impl WorldStreamer {
                 if let Some(pl) = try_extract_point_light(esm, refr, i) {
                     point_lights.push(pl);
                 }
+                extract_refr_particle_emitters(vfs, esm, refr, nif_cache, &mut particle_emitters);
             }
             let refr_aabb = emit_refr(
                 vfs,
@@ -1140,6 +1153,7 @@ impl WorldStreamer {
             build_swing_door_instances(vfs, esm, nif_cache, &swing_door_refrs, None);
         let actors = build_actor_instances(vfs, esm, &all_actors, &height_map);
         let batches = finalize_batches(builders, terrain_batches);
+        let grass_patches = build_grass_patches(vfs, esm, nif_cache, grass_by_id);
         let collider_tris: Vec<([Vec3; 3], u8, u32)> = chunk_collider
             .raw_triangles()
             .iter()
@@ -1170,6 +1184,8 @@ impl WorldStreamer {
             markers,
             triggers,
             sound_emitters,
+            grass_patches,
+            particle_emitters,
             building_footprints,
             refrs_total,
             refrs_rendered,
@@ -1214,6 +1230,8 @@ impl WorldStreamer {
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
         let mut sound_emitters = Vec::new();
+        let mut grass_merged: HashMap<u32, GrassPatch> = HashMap::new();
+        let mut particle_emitters = Vec::new();
         let mut building_footprints = Vec::new();
         let mut water_height = None;
         let mut water_id = None;
@@ -1329,6 +1347,13 @@ impl WorldStreamer {
                     sound_emitters.push(em.clone());
                 }
             }
+            for gp in &ch.grass_patches {
+                grass_merged
+                    .entry(gp.grass_id)
+                    .and_modify(|dst| dst.instances.extend_from_slice(&gp.instances))
+                    .or_insert_with(|| gp.clone());
+            }
+            particle_emitters.extend(ch.particle_emitters.iter().cloned());
             building_footprints.extend(ch.building_footprints.iter().copied());
             stats.refrs_total += ch.refrs_total;
             stats.refrs_rendered += ch.refrs_rendered;
@@ -1395,6 +1420,9 @@ impl WorldStreamer {
             water_id,
         });
 
+        let mut grass_patches: Vec<GrassPatch> = grass_merged.into_values().collect();
+        grass_patches.sort_unstable_by_key(|p| p.grass_id);
+
         Scene {
             name: format!("{label} ({cx},{cy})"),
             display_name: format!("{label} ({cx},{cy})"),
@@ -1424,6 +1452,8 @@ impl WorldStreamer {
             markers,
             triggers,
             sound_emitters,
+            grass_patches,
+            particle_emitters,
             building_footprints: compact_building_footprints(building_footprints),
             water,
             extra_water_planes,
@@ -1485,6 +1515,8 @@ mod tests {
             markers: Vec::new(),
             triggers: Vec::new(),
             sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
             building_footprints: Vec::new(),
             refrs_total: 10,
             refrs_rendered: 10,

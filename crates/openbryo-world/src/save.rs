@@ -2846,6 +2846,8 @@ pub struct UserSettings {
     pub render_scale: f32,
     /// Runtime graphics tier (`Auto` / `Handheld` / `Desktop`).
     pub graphics_tier: GraphicsTier,
+    /// Enable authentic `CPTH`/`CAMS` slow-motion kill-cam on V.A.T.S. lethal & critical kills.
+    pub kill_cam_enabled: bool,
 }
 
 impl Default for UserSettings {
@@ -2860,6 +2862,7 @@ impl Default for UserSettings {
             look_sensitivity: 1.0,
             render_scale: 1.0,
             graphics_tier: GraphicsTier::Auto,
+            kill_cam_enabled: true,
         }
     }
 }
@@ -2945,9 +2948,13 @@ impl UserSettings {
         self.graphics_tier = self.graphics_tier.step(delta);
     }
 
+    pub fn toggle_kill_cam(&mut self) {
+        self.kill_cam_enabled = !self.kill_cam_enabled;
+    }
+
     pub fn to_json(&self) -> String {
         format!(
-            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"sfx_volume\": {},\n  \"voice_volume\": {},\n  \"radio_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2},\n  \"graphics_tier\": {}\n}}\n",
+            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"sfx_volume\": {},\n  \"voice_volume\": {},\n  \"radio_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2},\n  \"graphics_tier\": {},\n  \"kill_cam_enabled\": {}\n}}\n",
             json_str(&self.lang),
             self.master_volume,
             self.music_volume,
@@ -2957,6 +2964,7 @@ impl UserSettings {
             self.look_sensitivity,
             self.render_scale,
             json_str(self.graphics_tier.as_str()),
+            self.kill_cam_enabled,
         )
     }
 
@@ -2994,6 +3002,9 @@ impl UserSettings {
             if let Some(tier) = GraphicsTier::from_str_lossy(v) {
                 s.graphics_tier = tier;
             }
+        }
+        if let Some(b) = map.get("kill_cam_enabled").and_then(Value::as_bool) {
+            s.kill_cam_enabled = b;
         }
         s.clamp_in_place();
         Ok(s)

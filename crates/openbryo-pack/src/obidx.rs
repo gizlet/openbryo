@@ -8,15 +8,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, AvifRecord, BaseObject,
-    BodyPartEntry, BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta,
-    ChalRecord, ChipRecord, ClasRecord, ClmtRecord, CmnyRecord, CompiledScript, Condition,
-    ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic,
-    DoorOwner, DoorPortalRecord, EfshRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction,
-    FactionRecord, FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord,
-    IdleMarkerRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
+    AddnRecord, AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, AvifRecord,
+    BaseObject, BodyPartEntry, BptdRecord, ByteSpan, CamsRecord, CcrdRecord, CdckRecord,
+    CellLighting, CellMeta, ChalRecord, ChipRecord, ClasRecord, ClmtRecord, CmnyRecord,
+    CompiledScript, Condition, ContRecord, CpthRecord, CreaRecord, CsnoRecord, CstyRecord,
+    DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner, DoorPortalRecord, EfshRecord,
+    EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord, FormListRecord,
+    GlobalRecord, GmstRecord, GmstValue, GrasRecord, HairRecord, HeadPartRecord, IdleMarkerRecord,
+    IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
     IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
-    LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord,
+    LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord, LsctRecord,
     MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MuscRecord,
     NaviConnInfo, NaviMeshInfo, NaviRecord, NoteRecord, NpcRecord, PackageLocation, PackageRecord,
     PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
@@ -24,8 +25,8 @@ use openbryo_formats::esm::{
     RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
     RegionSoundEntry, RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord,
     ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TactRecord, TerminalMenuItem,
-    TerminalRecord, TextureSet, WatrRecord,
-    WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord, CELL_REF_COUNT_UNKNOWN,
+    TerminalRecord, TextureSet, WatrRecord, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
+    CELL_REF_COUNT_UNKNOWN,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -137,6 +138,20 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u8(u8::from(r.starts_dead));
         // Pack v25+: `NPC_` effective Repair skill (`DNAM` base[7] + offset[7])
         w.write_u8(r.repair_skill);
+        // Pack v28+: quantized FaceGen morph weights (`FGGS`/`FGGA`/`FGTS`) with 1-byte bitmask
+        let fg_mask = u8::from(r.fggs.is_some())
+            | (u8::from(r.fgga.is_some()) << 1)
+            | (u8::from(r.fgts.is_some()) << 2);
+        w.write_u8(fg_mask);
+        if let Some(arr) = r.fggs.as_ref() {
+            write_quantized_fg(&mut w, arr);
+        }
+        if let Some(arr) = r.fgga.as_ref() {
+            write_quantized_fg(&mut w, arr);
+        }
+        if let Some(arr) = r.fgts.as_ref() {
+            write_quantized_fg(&mut w, arr);
+        }
     }
 
     // 5. Creatures
@@ -489,6 +504,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u8(r.havok_material);
         w.write_u8(r.friction);
         w.write_u8(r.restitution);
+        // Pack v28+: `LTEX::GNAM` grass FormIDs
+        write_u32_vec(&mut w, &r.grass_ids);
     }
 
     // 22. Interior cells
@@ -1580,6 +1597,82 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_f32(ef.pulse_freq);
     }
 
+    // 81. `GRAS` Procedural Grass (Pack v28+)
+    let gras_keys = sorted_keys(&esm.grasses);
+    w.write_u32(gras_keys.len() as u32);
+    for k in gras_keys {
+        let g = &esm.grasses[&k];
+        w.write_u32(g.form_id);
+        w.write_str(&g.edid);
+        w.write_opt_str(g.model.as_deref());
+        w.write_u8(g.density);
+        w.write_u8(g.min_slope);
+        w.write_u8(g.max_slope);
+        w.write_u16(g.units_from_water);
+        w.write_u32(g.units_from_water_type);
+        w.write_f32(g.position_range);
+        w.write_f32(g.height_range);
+        w.write_f32(g.color_range);
+        w.write_f32(g.wave_period);
+        w.write_u8(g.flags);
+    }
+
+    // 82. `CAMS` Camera Shots (Pack v28+)
+    let cams_keys = sorted_keys(&esm.camera_shots);
+    w.write_u32(cams_keys.len() as u32);
+    for k in cams_keys {
+        let c = &esm.camera_shots[&k];
+        w.write_u32(c.form_id);
+        w.write_str(&c.edid);
+        w.write_u32(c.action);
+        w.write_u32(c.location);
+        w.write_u32(c.target);
+        w.write_u32(c.flags);
+        w.write_f32(c.player_time_mult);
+        w.write_f32(c.target_time_mult);
+        w.write_f32(c.global_time_mult);
+        w.write_f32(c.max_time);
+        w.write_f32(c.min_time);
+        w.write_f32(c.target_pct_between_actors);
+    }
+
+    // 83. `CPTH` Camera Paths (Pack v28+)
+    let cpth_keys = sorted_keys(&esm.camera_paths);
+    w.write_u32(cpth_keys.len() as u32);
+    for k in cpth_keys {
+        let cp = &esm.camera_paths[&k];
+        w.write_u32(cp.form_id);
+        w.write_str(&cp.edid);
+        write_conditions(&mut w, &cp.conditions);
+        w.write_u8(cp.camera_zoom);
+        write_u32_vec(&mut w, &cp.shot_ids);
+    }
+
+    // 84. `ADDN` Addon Nodes (Pack v28+)
+    let addn_keys = sorted_keys(&esm.addon_nodes);
+    w.write_u32(addn_keys.len() as u32);
+    for k in addn_keys {
+        let a = &esm.addon_nodes[&k];
+        w.write_u32(a.form_id);
+        w.write_str(&a.edid);
+        w.write_opt_str(a.model.as_deref());
+        w.write_i32(a.node_index);
+        w.write_opt_u32(a.sound_id);
+        w.write_u16(a.master_particle_cap);
+        w.write_u16(a.flags);
+    }
+
+    // 85. `LSCT` Loading Screen Types (Pack v28+)
+    let lsct_keys = sorted_keys(&esm.loading_screen_types);
+    w.write_u32(lsct_keys.len() as u32);
+    for k in lsct_keys {
+        let l = &esm.loading_screen_types[&k];
+        w.write_u32(l.form_id);
+        w.write_str(&l.edid);
+        w.write_u32(l.screen_type);
+        w.write_u32(l.data_len);
+    }
+
     w.into_bytes()
 }
 
@@ -1750,6 +1843,27 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let class_id = if version >= 21 { r.read_opt_u32()? } else { None };
         let starts_dead = if version >= 23 { r.read_u8()? != 0 } else { false };
         let repair_skill = if version >= 25 { r.read_u8()? } else { 0 };
+        let (fggs, fgga, fgts) = if version >= 28 {
+            let fg_mask = r.read_u8()?;
+            let fggs = if (fg_mask & 1) != 0 {
+                Some(read_quantized_fg::<50>(&mut r)?)
+            } else {
+                None
+            };
+            let fgga = if (fg_mask & 2) != 0 {
+                Some(read_quantized_fg::<30>(&mut r)?)
+            } else {
+                None
+            };
+            let fgts = if (fg_mask & 4) != 0 {
+                Some(read_quantized_fg::<50>(&mut r)?)
+            } else {
+                None
+            };
+            (fggs, fgga, fgts)
+        } else {
+            (None, None, None)
+        };
         npcs.insert(
             form_id,
             NpcRecord {
@@ -1779,6 +1893,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 class_id,
                 starts_dead,
                 repair_skill,
+                fggs,
+                fgga,
+                fgts,
             },
         );
     }
@@ -2413,6 +2530,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             (0, 0, 0)
         };
+        let grass_ids = if version >= 28 {
+            read_u32_vec(&mut r)?
+        } else {
+            Vec::new()
+        };
         land_textures.insert(
             form_id,
             LandTexture {
@@ -2423,6 +2545,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 havok_material,
                 friction,
                 restitution,
+                grass_ids,
             },
         );
     }
@@ -4160,6 +4283,149 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut grasses = HashMap::new();
+    let mut camera_shots = HashMap::new();
+    let mut camera_paths = HashMap::new();
+    let mut addon_nodes = HashMap::new();
+    let mut loading_screen_types = HashMap::new();
+    if version >= 28 && r.remaining() >= 4 {
+        let gn = r.read_u32()? as usize;
+        grasses.reserve(gn.min(4096));
+        for _ in 0..gn {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let model = r.read_opt_str()?;
+            let density = r.read_u8()?;
+            let min_slope = r.read_u8()?;
+            let max_slope = r.read_u8()?;
+            let units_from_water = r.read_u16()?;
+            let units_from_water_type = r.read_u32()?;
+            let position_range = r.read_f32()?;
+            let height_range = r.read_f32()?;
+            let color_range = r.read_f32()?;
+            let wave_period = r.read_f32()?;
+            let flags = r.read_u8()?;
+            grasses.insert(
+                form_id,
+                GrasRecord {
+                    form_id,
+                    edid,
+                    model,
+                    density,
+                    min_slope,
+                    max_slope,
+                    units_from_water,
+                    units_from_water_type,
+                    position_range,
+                    height_range,
+                    color_range,
+                    wave_period,
+                    flags,
+                },
+            );
+        }
+        if r.remaining() >= 4 {
+            let cn = r.read_u32()? as usize;
+            camera_shots.reserve(cn.min(4096));
+            for _ in 0..cn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let action = r.read_u32()?;
+                let location = r.read_u32()?;
+                let target = r.read_u32()?;
+                let flags = r.read_u32()?;
+                let player_time_mult = r.read_f32()?;
+                let target_time_mult = r.read_f32()?;
+                let global_time_mult = r.read_f32()?;
+                let max_time = r.read_f32()?;
+                let min_time = r.read_f32()?;
+                let target_pct_between_actors = r.read_f32()?;
+                camera_shots.insert(
+                    form_id,
+                    CamsRecord {
+                        form_id,
+                        edid,
+                        action,
+                        location,
+                        target,
+                        flags,
+                        player_time_mult,
+                        target_time_mult,
+                        global_time_mult,
+                        max_time,
+                        min_time,
+                        target_pct_between_actors,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let pn = r.read_u32()? as usize;
+            camera_paths.reserve(pn.min(4096));
+            for _ in 0..pn {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let conditions = read_conditions(&mut r, version)?;
+                let camera_zoom = r.read_u8()?;
+                let shot_ids = read_u32_vec(&mut r)?;
+                camera_paths.insert(
+                    form_id,
+                    CpthRecord {
+                        form_id,
+                        edid,
+                        conditions,
+                        camera_zoom,
+                        shot_ids,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let an = r.read_u32()? as usize;
+            addon_nodes.reserve(an.min(4096));
+            for _ in 0..an {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let model = r.read_opt_str()?;
+                let node_index = r.read_i32()?;
+                let sound_id = r.read_opt_u32()?;
+                let master_particle_cap = r.read_u16()?;
+                let flags = r.read_u16()?;
+                addon_nodes.insert(
+                    form_id,
+                    AddnRecord {
+                        form_id,
+                        edid,
+                        model,
+                        node_index,
+                        sound_id,
+                        master_particle_cap,
+                        flags,
+                    },
+                );
+            }
+        }
+        if r.remaining() >= 4 {
+            let ln = r.read_u32()? as usize;
+            loading_screen_types.reserve(ln.min(1024));
+            for _ in 0..ln {
+                let form_id = r.read_u32()?;
+                let edid = r.read_str()?;
+                let screen_type = r.read_u32()?;
+                let data_len = r.read_u32()?;
+                loading_screen_types.insert(
+                    form_id,
+                    LsctRecord {
+                        form_id,
+                        edid,
+                        screen_type,
+                        data_len,
+                    },
+                );
+            }
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -4247,7 +4513,35 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_talking_activators(talking_activators)
     .with_radio_transmitters(radio_transmitters)
     .with_notes(notes)
-    .with_effect_shaders(effect_shaders))
+    .with_effect_shaders(effect_shaders)
+    .with_grasses(grasses)
+    .with_camera_shots(camera_shots)
+    .with_camera_paths(camera_paths)
+    .with_addon_nodes(addon_nodes)
+    .with_loading_screen_types(loading_screen_types))
+}
+
+const FACEGEN_QUANT_SCALE: f32 = 1024.0;
+
+fn write_quantized_fg(w: &mut BinWriter, vals: &[f32]) {
+    for &v in vals {
+        let q = if v.is_finite() {
+            (v * FACEGEN_QUANT_SCALE)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+        } else {
+            0
+        };
+        w.write_i16(q);
+    }
+}
+
+fn read_quantized_fg<const N: usize>(r: &mut BinReader<'_>) -> Result<[f32; N]> {
+    let mut out = [0.0f32; N];
+    for dst in &mut out {
+        *dst = (r.read_i16()? as f32) / FACEGEN_QUANT_SCALE;
+    }
+    Ok(out)
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -4911,6 +5205,7 @@ mod tests {
                 script_id: Some(0x4001),
                 combat_style_id: Some(0x0000_003d),
                 class_id: None, starts_dead: false, repair_skill: 0,
+                fggs: None, fgga: None, fgts: None,
             },
         );
         let mut globals = HashMap::new();
@@ -5943,6 +6238,7 @@ mod tests {
                 packages: Vec::new(),
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
+                fggs: None, fgga: None, fgts: None,
             },
         );
         esm.creatures.insert(
@@ -6126,6 +6422,9 @@ mod tests {
                 class_id: None,
                 starts_dead: false,
                 repair_skill: 100,
+                fggs: None,
+                fgga: None,
+                fgts: None,
             },
         );
         esm.terminals.insert(

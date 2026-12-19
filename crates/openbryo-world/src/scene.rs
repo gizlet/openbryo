@@ -14,8 +14,11 @@ use openbryo_formats::nif::{
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
+use crate::effects::SceneParticleEmitter;
 use crate::physics::{SpatialCollider, PLAYER_STAND_EYE};
-use crate::terrain::{build_land_batches, TerrainHeightMap, CELL_SIZE};
+use crate::terrain::{
+    build_land_batches, scatter_land_grass, GrassInstance, GrassPatch, TerrainHeightMap, CELL_SIZE,
+};
 use crate::{AlphaMode, MaterialKey, MaterialProps, MeshBatch, Vertex};
 
 const BATCH_CHUNK_SIZE: f32 = 2048.0;
@@ -624,6 +627,10 @@ pub struct Scene {
     pub triggers: Vec<TriggerVolume>,
     /// Milestone M8a: placed `SOUN` world emitters (enabled state checked dynamically against `RpgState`).
     pub sound_emitters: Vec<SceneSoundEmitter>,
+    /// Milestone M10b: hardware-instanced exterior `GRAS` patches grouped by `GRAS` FormID.
+    pub grass_patches: Vec<GrassPatch>,
+    /// Milestone M10b: placed `NiPSys` / `ADDN` world particle emitters (Pack v28+).
+    pub particle_emitters: Vec<SceneParticleEmitter>,
     /// Projected 2D XY AABBs `[min_x, min_y, max_x, max_y]` of major static buildings/structures
     /// for Pip-Boy Local Map clarity in both Raw and Standalone PackedData modes.
     pub building_footprints: Vec<[f32; 4]>,
@@ -1103,6 +1110,7 @@ fn load_interior_scene(
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
     let mut sound_emitters: Vec<SceneSoundEmitter> = Vec::new();
+    let mut particle_emitters: Vec<SceneParticleEmitter> = Vec::new();
     let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
     for (idx, refr) in contents.refrs.iter().enumerate() {
@@ -1132,6 +1140,7 @@ fn load_interior_scene(
             if let Some(pl) = try_extract_point_light(esm, refr, idx) {
                 point_lights.push(pl);
             }
+            extract_refr_particle_emitters(vfs, esm, refr, nif_cache, &mut particle_emitters);
         }
         let refr_aabb = emit_refr(
             vfs,
@@ -1394,6 +1403,8 @@ fn load_interior_scene(
         markers,
         triggers,
         sound_emitters,
+        grass_patches: Vec::new(),
+        particle_emitters,
         building_footprints: Vec::new(),
         water,
         extra_water_planes,
@@ -1433,6 +1444,7 @@ fn load_exterior_scene(
     let mut stats = SceneStats::default();
     let mut height_map = TerrainHeightMap::default();
     let mut terrain_batches = Vec::new();
+    let mut grass_by_id: HashMap<u32, Vec<GrassInstance>> = HashMap::new();
     let mut all_refrs: Vec<PlacedRef> = Vec::new();
     let mut all_actors: Vec<PlacedActor> = Vec::new();
     let mut all_navmeshes: Vec<NavMeshRecord> = Vec::new();
@@ -1474,6 +1486,7 @@ fn load_exterior_scene(
                     stats.terrain_cells += 1;
                     terrain_batches.extend(lb);
                 }
+                scatter_land_grass(esm, gx, gy, land, &height_map, cell_wh, &mut grass_by_id);
             }
             for refr in contents.refrs {
                 if seen_form_ids.insert(refr.form_id) {
@@ -1564,6 +1577,7 @@ fn load_exterior_scene(
     let mut markers: Vec<SceneMarker> = Vec::new();
     let mut triggers: Vec<TriggerVolume> = Vec::new();
     let mut sound_emitters: Vec<SceneSoundEmitter> = Vec::new();
+    let mut particle_emitters: Vec<SceneParticleEmitter> = Vec::new();
     let mut building_footprints: Vec<[f32; 4]> = Vec::new();
     let mut extra_water_planes: Vec<WaterPlane> = Vec::new();
 
@@ -1597,6 +1611,7 @@ fn load_exterior_scene(
             if let Some(pl) = try_extract_point_light(esm, refr, idx) {
                 point_lights.push(pl);
             }
+            extract_refr_particle_emitters(vfs, esm, refr, nif_cache, &mut particle_emitters);
         }
         let refr_aabb = emit_refr(
             vfs,
@@ -1693,6 +1708,7 @@ fn load_exterior_scene(
     collider.set_terrain(height_map.clone());
 
     let batches = finalize_batches(builders, terrain_batches);
+    let grass_patches = build_grass_patches(vfs, esm, nif_cache, grass_by_id);
 
     for ((gx, gy), cwh, cwid) in per_cell_waters {
         if water_height.map(|wh| (cwh - wh).abs() > 0.5).unwrap_or(false) {
@@ -1767,6 +1783,8 @@ fn load_exterior_scene(
         markers,
         triggers,
         sound_emitters,
+        grass_patches,
+        particle_emitters,
         building_footprints: compact_building_footprints(building_footprints),
         water,
         extra_water_planes,
@@ -2507,6 +2525,164 @@ fn is_small_foliage_or_clutter(model_path: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn build_grass_patches(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    nif_cache: &mut NifCache,
+    mut by_grass: HashMap<u32, Vec<GrassInstance>>,
+) -> Vec<GrassPatch> {
+    let mut keys: Vec<u32> = by_grass.keys().copied().collect();
+    keys.sort_unstable();
+    let mut patches = Vec::new();
+    for grass_id in keys {
+        let Some(instances) = by_grass.remove(&grass_id) else {
+            continue;
+        };
+        if instances.is_empty() {
+            continue;
+        }
+        let Some(gras) = esm.grasses.get(&grass_id) else {
+            continue;
+        };
+        let Some(model_path) = gras.model.as_deref() else {
+            continue;
+        };
+        let norm_model = normalize_vfs_path(model_path);
+        if !nif_cache.contains(&norm_model) {
+            let parsed = vfs
+                .read(&norm_model)
+                .ok()
+                .and_then(|bytes| parse_nif(&bytes).ok());
+            nif_cache.insert(norm_model.clone(), parsed);
+        }
+        let Some(Some(nif)) = nif_cache.get(&norm_model) else {
+            continue;
+        };
+        let mut batches = Vec::new();
+        for mesh in &nif.meshes {
+            if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+            let mut verts = Vec::with_capacity(mesh.positions.len());
+            let mut aabb = Aabb::EMPTY;
+            for i in 0..mesh.positions.len() {
+                let p = mesh.positions[i];
+                let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
+                let uv = mesh.uvs.get(i).copied().unwrap_or_default();
+                let c = mesh.colors.get(i).copied().unwrap_or([255, 255, 255, 255]);
+                aabb.expand(p);
+                verts.push(Vertex {
+                    pos: p.to_array(),
+                    normal: n.to_array(),
+                    uv: [uv.x, uv.y],
+                    color: c,
+                });
+            }
+            batches.push(MeshBatch {
+                vertices: verts,
+                indices: mesh.indices.clone(),
+                texture_path: mesh.diffuse_texture.clone(),
+                alpha_mode: AlphaMode::AlphaTest(90),
+                double_sided: true,
+                unlit: false,
+                layer: 0,
+                aabb,
+                max_draw_dist: 0.0,
+                material: MaterialProps::default(),
+            });
+        }
+        if !batches.is_empty() {
+            patches.push(GrassPatch {
+                grass_id,
+                model_path: norm_model,
+                wave_period: gras.wave_period,
+                color_range: gras.color_range,
+                batches,
+                instances,
+            });
+        }
+    }
+    patches
+}
+
+pub(crate) fn extract_refr_particle_emitters(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    refr: &PlacedRef,
+    nif_cache: &mut NifCache,
+    out: &mut Vec<SceneParticleEmitter>,
+) {
+    if refr.is_map_marker {
+        return;
+    }
+    let Some(base) = esm.base_objects.get(&refr.base_id) else {
+        return;
+    };
+    let Some(model_path) = base.model.as_deref() else {
+        return;
+    };
+    let norm = normalize_vfs_path(model_path);
+    if !norm.ends_with(".nif") {
+        return;
+    }
+    if !nif_cache.contains(&norm) {
+        let parsed = vfs.read(&norm).ok().and_then(|b| parse_nif(&b).ok());
+        nif_cache.insert(norm.clone(), parsed);
+    }
+    let (direct_emitters, addon_nodes) = match nif_cache.get(&norm) {
+        Some(Some(nif)) => {
+            if nif.particle_emitters.is_empty() && nif.addon_nodes.is_empty() {
+                return;
+            }
+            (nif.particle_emitters.clone(), nif.addon_nodes.clone())
+        }
+        _ => return,
+    };
+
+    let xform = refr_transform(refr.pos, refr.rot, refr.scale);
+    let scale = refr.scale.clamp(0.35, 3.0);
+
+    for mut em in direct_emitters {
+        let wp = xform.transform_point(em.offset);
+        em.initial_radius = (em.initial_radius * scale).clamp(1.5, 250.0);
+        out.push(SceneParticleEmitter {
+            world_pos: wp.to_array(),
+            emitter: em,
+            sound_id: None,
+        });
+    }
+
+    for addon in addon_nodes {
+        let Some(addn) = esm.addon_node_by_index(addon.node_index) else {
+            continue;
+        };
+        let Some(mps_model) = addn.model.as_deref() else {
+            continue;
+        };
+        let mps_norm = normalize_vfs_path(mps_model);
+        if !mps_norm.ends_with(".nif") {
+            continue;
+        }
+        if !nif_cache.contains(&mps_norm) {
+            let parsed = vfs.read(&mps_norm).ok().and_then(|b| parse_nif(&b).ok());
+            nif_cache.insert(mps_norm.clone(), parsed);
+        }
+        let Some(Some(mps_nif)) = nif_cache.get(&mps_norm) else {
+            continue;
+        };
+        let mps_emitters = mps_nif.particle_emitters.clone();
+        for mut em in mps_emitters {
+            let wp = xform.transform_point(addon.offset.add(em.offset));
+            em.initial_radius = (em.initial_radius * scale).clamp(1.5, 250.0);
+            out.push(SceneParticleEmitter {
+                world_pos: wp.to_array(),
+                emitter: em,
+                sound_id: addn.sound_id,
+            });
+        }
+    }
+}
+
 pub(crate) fn emit_refr(
     vfs: &Vfs,
     esm: &EsmIndex,

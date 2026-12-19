@@ -1,6 +1,7 @@
 pub mod bsa;
 pub mod dds;
 pub mod esm;
+pub mod facegen;
 pub mod kf;
 pub mod lip;
 pub mod lod;

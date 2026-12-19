@@ -86,6 +86,8 @@ fn empty_scene(collider: SpatialCollider) -> Scene {
         markers: Vec::new(),
         triggers: Vec::new(),
         sound_emitters: Vec::new(),
+        grass_patches: Vec::new(),
+        particle_emitters: Vec::new(),
         building_footprints: Vec::new(),
         water: None,
         extra_water_planes: Vec::new(),

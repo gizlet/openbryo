@@ -124,6 +124,54 @@ pub fn havok_material_to_impact(mat: u8) -> usize {
     crate::esm::havok_material_to_impact_index(mat)
 }
 
+/// Volume shape of a Gamebryo `NiPSys*Emitter` modifier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParticleEmitterShape {
+    Box { width: f32, height: f32, depth: f32 },
+    Cylinder { radius: f32, height: f32 },
+    Sphere { radius: f32 },
+}
+
+/// Compact runtime particle emitter parsed from NIF `NiParticleSystem` + `NiPSys*` modifiers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NifParticleEmitter {
+    pub name: String,
+    /// Emitter origin offset in NIF root space.
+    pub offset: Vec3,
+    pub shape: ParticleEmitterShape,
+    /// Emission rate in particles per second.
+    pub birth_rate: f32,
+    pub speed: f32,
+    pub speed_variation: f32,
+    pub declination: f32,
+    pub declination_variation: f32,
+    pub planar_angle: f32,
+    pub planar_angle_variation: f32,
+    pub initial_radius: f32,
+    pub radius_variation: f32,
+    pub life_span: f32,
+    pub life_span_variation: f32,
+    pub grow_time: f32,
+    pub fade_time: f32,
+    /// Buoyancy/gravity acceleration vector in world units/s^2 (`NiPSysGravityModifier`).
+    pub gravity: Vec3,
+    pub color_start: [f32; 4],
+    pub color_mid: [f32; 4],
+    pub color_end: [f32; 4],
+    pub color_mid_t: f32,
+    pub max_particles: u16,
+    pub texture_path: Option<String>,
+    pub additive: bool,
+}
+
+/// Attached `BSValueNode` addon-node reference inside a NIF (resolves against `EsmIndex::addon_nodes`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NifAddonNode {
+    pub node_index: i32,
+    /// Node offset in NIF root space.
+    pub offset: Vec3,
+}
+
 #[derive(Clone, Debug)]
 pub struct NifFile {
     pub meshes: Vec<NifMesh>,
@@ -140,6 +188,10 @@ pub struct NifFile {
     pub collisions: Vec<NifCollisionTri>,
     /// Parsed `BSFurnitureMarker` seat/interaction positions in NIF root space.
     pub furniture_markers: Vec<NifFurnitureMarker>,
+    /// Parsed `NiParticleSystem` emitters in NIF root space.
+    pub particle_emitters: Vec<NifParticleEmitter>,
+    /// Parsed `BSValueNode` addon-node indices & offsets in NIF root space.
+    pub addon_nodes: Vec<NifAddonNode>,
 }
 
 /// One independently animated leaf/panel of a `DOOR` NIF.
@@ -1641,6 +1693,17 @@ pub fn parse_nif_with_skeleton(
     }
     let sighting_node = sighting_node.or(sighting_fallback);
 
+    // Extract `NiParticleSystem` emitters and `BSValueNode` addon-node attachments.
+    let mut particle_emitters = Vec::new();
+    let mut addon_nodes = Vec::new();
+    if skeleton.is_none() && !options.attach_to_prn && !options.upright_head_frame {
+        ctx.extract_particles_and_addons(
+            &nif_node_info,
+            &mut particle_emitters,
+            &mut addon_nodes,
+        );
+    }
+
     Ok(NifFile {
         meshes,
         prn_bone,
@@ -1649,6 +1712,8 @@ pub fn parse_nif_with_skeleton(
         has_bhk,
         collisions,
         furniture_markers,
+        particle_emitters,
+        addon_nodes,
     })
 }
 
@@ -1914,6 +1979,7 @@ fn is_node_block_type(btype: &str) -> bool {
             | "BSBlastNode"
             | "BSDamageStage"
             | "BSValueNode"
+            | "BSMasterParticleSystem"
             | "NiBSAnimationNode"
             | "NiSwitchNode"
             | "NiLODNode"
@@ -2193,6 +2259,7 @@ impl<'a> NifContext<'a> {
             | "BSBlastNode"
             | "BSDamageStage"
             | "BSValueNode"
+            | "BSMasterParticleSystem"
             | "NiBSAnimationNode"
             | "NiSwitchNode"
             | "NiLODNode"
@@ -2871,6 +2938,453 @@ impl<'a> NifContext<'a> {
             data_idx,
             skin_idx,
         })
+    }
+
+    fn extract_particles_and_addons(
+        &self,
+        nif_node_info: &HashMap<usize, (String, Transform)>,
+        out_emitters: &mut Vec<NifParticleEmitter>,
+        out_addons: &mut Vec<NifAddonNode>,
+    ) {
+        let nblocks = self.block_slices.len();
+        for idx in 0..nblocks {
+            match self.block_type(idx) {
+                "BSValueNode" => {
+                    let slice = self.block_slices[idx];
+                    if slice.len() >= 5 {
+                        let tail = &slice[slice.len() - 5..];
+                        let node_index = i32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+                        if node_index >= 0 {
+                            let offset = nif_node_info
+                                .get(&idx)
+                                .map(|(_, xf)| xf.translation)
+                                .unwrap_or(Vec3::ZERO);
+                            out_addons.push(NifAddonNode { node_index, offset });
+                        }
+                    }
+                }
+                "NiParticleSystem" => {
+                    if let Some(em) = self.parse_ni_particle_system(idx, nif_node_info) {
+                        out_emitters.push(em);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_ni_particle_system(
+        &self,
+        idx: usize,
+        nif_node_info: &HashMap<usize, (String, Transform)>,
+    ) -> Option<NifParticleEmitter> {
+        let mut r = Reader::new(self.block_slices[idx]);
+        // Read NiObjectNET manually so we keep `first_controller`.
+        let name_idx = r.read_i32().ok()?;
+        let name = self.resolve_string(name_idx);
+        let num_extra = r.read_u32().ok()? as usize;
+        for _ in 0..num_extra.min(64) {
+            let _ = r.read_i32().ok()?;
+        }
+        let first_controller = r.read_i32().ok()?;
+
+        let _flags = r.read_u16().ok()?;
+        if self.user_version == 11 && self.user_version_2 > 26 {
+            let _unk_short = r.read_u16().ok()?;
+        }
+        let tx = r.read_f32().ok()?;
+        let ty = r.read_f32().ok()?;
+        let tz = r.read_f32().ok()?;
+        let mut rot_m = [0.0f32; 9];
+        for e in &mut rot_m {
+            *e = r.read_f32().ok()?;
+        }
+        let _scale = r.read_f32().ok()?;
+        let num_props = r.read_u32().ok()? as usize;
+        let mut props = Vec::with_capacity(num_props.min(32));
+        for _ in 0..num_props.min(32) {
+            props.push(r.read_i32().ok()?);
+        }
+        let _collision = r.read_i32().ok()?;
+
+        // NiGeometry tail
+        let data_idx = r.read_i32().ok()?;
+        let _skin_idx = r.read_i32().ok()?;
+        let num_materials = r.read_u32().ok()? as usize;
+        for _ in 0..num_materials.min(32) {
+            let _ = r.read_i32().ok()?;
+        }
+        for _ in 0..num_materials.min(32) {
+            let _ = r.read_i32().ok()?;
+        }
+        let _active_material = r.read_i32().ok()?;
+        let _dirty_flag = r.read_u8().ok()?;
+
+        // NiParticleSystem tail: world_space(u8), num_modifiers(u32), modifiers[i32]
+        let _world_space = r.read_u8().ok()?;
+        let num_modifiers = r.read_u32().ok()? as usize;
+        let mut modifiers = Vec::with_capacity(num_modifiers.min(64));
+        for _ in 0..num_modifiers.min(64) {
+            modifiers.push(r.read_i32().ok()?);
+        }
+
+        // Resolve texture & blend mode from attached properties
+        let mut texture_path: Option<String> = None;
+        let mut additive = false;
+        for &p in &props {
+            if p < 0 || (p as usize) >= self.block_slices.len() {
+                continue;
+            }
+            let pidx = p as usize;
+            match self.block_type(pidx) {
+                "BSShaderNoLightingProperty"
+                | "TileShaderProperty"
+                | "TallGrassShaderProperty" => {
+                    if let Ok(sp) = self.parse_bs_no_lighting_shader(pidx) {
+                        if sp.diffuse.is_some() {
+                            texture_path = sp.diffuse;
+                        }
+                    }
+                }
+                "BSShaderPPLightingProperty" => {
+                    if let Ok(sp) = self.parse_bs_pp_shader(pidx) {
+                        if sp.diffuse.is_some() {
+                            texture_path = sp.diffuse;
+                        }
+                    }
+                }
+                "NiTexturingProperty" => {
+                    if texture_path.is_none() {
+                        if let Ok(tex) = self.parse_ni_texturing_prop(pidx) {
+                            texture_path = tex;
+                        }
+                    }
+                }
+                "NiAlphaProperty" => {
+                    if let Ok(am) = self.parse_alpha_prop(pidx) {
+                        additive = matches!(am, NifAlphaMode::Additive);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Max particles from NiPSysData (inherits NiGeometryData: group_id(4), num_verts(u16))
+        let mut max_particles = 48u16;
+        if data_idx >= 0 && (data_idx as usize) < self.block_slices.len() {
+            let dslice = self.block_slices[data_idx as usize];
+            if dslice.len() >= 6 {
+                let nv = u16::from_le_bytes([dslice[4], dslice[5]]);
+                if nv > 0 {
+                    max_particles = nv;
+                }
+            }
+        }
+
+        // Walk controller linked list to extract emission birth rate
+        let mut birth_rate = 0.0f32;
+        let mut ctlr = first_controller;
+        let mut guard = 0usize;
+        while ctlr >= 0 && (ctlr as usize) < self.block_slices.len() && guard < 32 {
+            guard += 1;
+            let cidx = ctlr as usize;
+            let ctype = self.block_type(cidx);
+            let cslice = self.block_slices[cidx];
+            if cslice.len() < 4 {
+                break;
+            }
+            let next_ctlr = i32::from_le_bytes([cslice[0], cslice[1], cslice[2], cslice[3]]);
+            if matches!(
+                ctype,
+                "BSPSysMultiTargetEmitterCtlr" | "NiPSysEmitterCtlr"
+            ) && cslice.len() >= 30
+            {
+                let interp_idx =
+                    i32::from_le_bytes([cslice[26], cslice[27], cslice[28], cslice[29]]);
+                if let Some(rate) = self.read_float_interpolator_value(interp_idx) {
+                    if rate > birth_rate {
+                        birth_rate = rate;
+                    }
+                }
+            }
+            ctlr = next_ctlr;
+        }
+
+        // Walk modifiers: emitter volume + speed/size/life, grow/fade, color ramp, gravity, age death.
+        let mut offset = Vec3::new(tx, ty, tz);
+        let mut shape = ParticleEmitterShape::Sphere { radius: 8.0 };
+        let mut has_emitter = false;
+        let mut speed = 32.0f32;
+        let mut speed_variation = 8.0f32;
+        let mut declination = 0.0f32;
+        let mut declination_variation = 0.35f32;
+        let mut planar_angle = 0.0f32;
+        let mut planar_angle_variation = std::f32::consts::PI;
+        let mut initial_radius = 12.0f32;
+        let mut radius_variation = 3.0f32;
+        let mut life_span = 1.2f32;
+        let mut life_span_variation = 0.25f32;
+        let mut grow_time = 0.15f32;
+        let mut fade_time = 0.25f32;
+        let mut gravity = Vec3::ZERO;
+        let mut color_start = [1.0f32, 0.85, 0.55, 0.9];
+        let mut color_mid = [1.0f32, 0.65, 0.30, 0.85];
+        let mut color_end = [0.6f32, 0.30, 0.15, 0.0];
+        let mut color_mid_t = 0.45f32;
+        let san = |v: f32, def: f32| if v.is_finite() { v } else { def };
+
+        for &m in &modifiers {
+            if m < 0 || (m as usize) >= self.block_slices.len() {
+                continue;
+            }
+            let midx = m as usize;
+            let mtype = self.block_type(midx);
+            let mslice = self.block_slices[midx];
+            if mslice.len() < 13 {
+                continue;
+            }
+            let mut mr = Reader::new(&mslice[13..]);
+            match mtype {
+                "NiPSysBoxEmitter" | "NiPSysCylinderEmitter" | "NiPSysSphereEmitter" => {
+                    if mr.remaining() >= 60 {
+                        speed = san(mr.read_f32().unwrap_or(32.0), 32.0).clamp(0.0, 2000.0);
+                        speed_variation =
+                            san(mr.read_f32().unwrap_or(0.0), 0.0).clamp(0.0, 1500.0);
+                        declination = san(mr.read_f32().unwrap_or(0.0), 0.0);
+                        declination_variation = san(mr.read_f32().unwrap_or(0.3), 0.3).abs();
+                        planar_angle = san(mr.read_f32().unwrap_or(0.0), 0.0);
+                        planar_angle_variation =
+                            san(mr.read_f32().unwrap_or(std::f32::consts::PI), std::f32::consts::PI)
+                                .abs();
+                        let cr = san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+                        let cg = san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+                        let cb = san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+                        let ca = san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+                        color_start = [cr, cg, cb, ca];
+                        color_mid = [cr, cg, cb, ca];
+                        color_end = [cr, cg, cb, 0.0];
+                        initial_radius =
+                            san(mr.read_f32().unwrap_or(12.0), 12.0).clamp(0.5, 250.0);
+                        radius_variation =
+                            san(mr.read_f32().unwrap_or(0.0), 0.0).clamp(0.0, 120.0);
+                        life_span = san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.1, 12.0);
+                        life_span_variation =
+                            san(mr.read_f32().unwrap_or(0.0), 0.0).clamp(0.0, 6.0);
+                        let emitter_obj = mr.read_i32().unwrap_or(-1);
+                        if emitter_obj >= 0 {
+                            if let Some((_, xf)) = nif_node_info.get(&(emitter_obj as usize)) {
+                                offset = xf.translation;
+                            }
+                        }
+                        shape = match mtype {
+                            "NiPSysBoxEmitter" if mr.remaining() >= 12 => {
+                                ParticleEmitterShape::Box {
+                                    width: san(mr.read_f32().unwrap_or(0.0), 0.0).abs(),
+                                    height: san(mr.read_f32().unwrap_or(0.0), 0.0).abs(),
+                                    depth: san(mr.read_f32().unwrap_or(0.0), 0.0).abs(),
+                                }
+                            }
+                            "NiPSysCylinderEmitter" if mr.remaining() >= 8 => {
+                                ParticleEmitterShape::Cylinder {
+                                    radius: san(mr.read_f32().unwrap_or(4.0), 4.0).abs(),
+                                    height: san(mr.read_f32().unwrap_or(4.0), 4.0).abs(),
+                                }
+                            }
+                            "NiPSysSphereEmitter" if mr.remaining() >= 4 => {
+                                ParticleEmitterShape::Sphere {
+                                    radius: san(mr.read_f32().unwrap_or(4.0), 4.0).abs(),
+                                }
+                            }
+                            _ => shape,
+                        };
+                        has_emitter = true;
+                    }
+                }
+                "NiPSysGrowFadeModifier" => {
+                    if mr.remaining() >= 10 {
+                        grow_time = san(mr.read_f32().unwrap_or(0.15), 0.15).clamp(0.0, 4.0);
+                        let _grow_gen = mr.read_u16().unwrap_or(0);
+                        fade_time = san(mr.read_f32().unwrap_or(0.2), 0.2).clamp(0.0, 4.0);
+                    }
+                }
+                "BSPSysSimpleColorModifier" => {
+                    if mr.remaining() >= 72 {
+                        let _fade_in_pct = mr.read_f32().unwrap_or(0.15);
+                        let _fade_out_pct = mr.read_f32().unwrap_or(0.2);
+                        let c1_end = san(mr.read_f32().unwrap_or(0.45), 0.45);
+                        let c1_start = san(mr.read_f32().unwrap_or(0.15), 0.15);
+                        let _c2_end = mr.read_f32().unwrap_or(0.75);
+                        let _c2_start = mr.read_f32().unwrap_or(1.0);
+                        let mut read_rgba = || -> [f32; 4] {
+                            [
+                                san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
+                                san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
+                                san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
+                                san(mr.read_f32().unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
+                            ]
+                        };
+                        color_start = read_rgba();
+                        color_mid = read_rgba();
+                        color_end = read_rgba();
+                        let mid = c1_end.max(c1_start);
+                        color_mid_t = if mid > 0.05 && mid < 0.95 { mid } else { 0.45 };
+                    }
+                }
+                "NiPSysColorModifier" => {
+                    if mr.remaining() >= 4 {
+                        let cdata_idx = mr.read_i32().unwrap_or(-1);
+                        if let Some((c0, c1, c2, mt)) = self.read_ni_color_data_ramp(cdata_idx) {
+                            color_start = c0;
+                            color_mid = c1;
+                            color_end = c2;
+                            color_mid_t = mt;
+                        }
+                    }
+                }
+                "NiPSysGravityModifier" => {
+                    if mr.remaining() >= 24 {
+                        let _force_obj = mr.read_i32().unwrap_or(-1);
+                        let gx = san(mr.read_f32().unwrap_or(0.0), 0.0);
+                        let gy = san(mr.read_f32().unwrap_or(0.0), 0.0);
+                        let gz = san(mr.read_f32().unwrap_or(0.0), 0.0);
+                        let _decay = mr.read_f32().unwrap_or(0.0);
+                        let strength = san(mr.read_f32().unwrap_or(0.0), 0.0).clamp(-1200.0, 1200.0);
+                        let axis = Vec3::new(gx, gy, gz);
+                        if axis.length_sq() > 1e-6 {
+                            gravity = gravity.add(axis.normalize_or_z().scale(strength));
+                        }
+                    }
+                }
+                "NiPSysAgeDeathModifier" => {}
+                _ => {}
+            }
+        }
+
+        if !has_emitter {
+            return None;
+        }
+        if birth_rate <= 0.05 {
+            birth_rate = ((max_particles as f32) / life_span.max(0.25)).clamp(4.0, 48.0);
+        }
+
+        Some(NifParticleEmitter {
+            name,
+            offset,
+            shape,
+            birth_rate: birth_rate.clamp(0.5, 180.0),
+            speed,
+            speed_variation,
+            declination,
+            declination_variation,
+            planar_angle,
+            planar_angle_variation,
+            initial_radius,
+            radius_variation,
+            life_span,
+            life_span_variation,
+            grow_time,
+            fade_time,
+            gravity,
+            color_start,
+            color_mid,
+            color_end,
+            color_mid_t,
+            max_particles,
+            texture_path,
+            additive,
+        })
+    }
+
+    fn read_float_interpolator_value(&self, idx: i32) -> Option<f32> {
+        if idx < 0 || (idx as usize) >= self.block_slices.len() {
+            return None;
+        }
+        let btype = self.block_type(idx as usize);
+        let slice = self.block_slices[idx as usize];
+        if btype == "NiFloatInterpolator" && slice.len() >= 8 {
+            let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            let data_idx = i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+            if v.is_finite() && v > 0.0 && v < 1e6 {
+                return Some(v);
+            }
+            if data_idx >= 0 && (data_idx as usize) < self.block_slices.len() {
+                return self.read_ni_float_data_max(data_idx as usize);
+            }
+        }
+        None
+    }
+
+    fn read_ni_float_data_max(&self, idx: usize) -> Option<f32> {
+        if self.block_type(idx) != "NiFloatData" {
+            return None;
+        }
+        let mut r = Reader::new(self.block_slices[idx]);
+        let num_keys = r.read_u32().ok()? as usize;
+        if num_keys == 0 {
+            return None;
+        }
+        let key_type = r.read_u32().ok()?;
+        let mut best = 0.0f32;
+        for _ in 0..num_keys.min(128) {
+            let _t = r.read_f32().ok()?;
+            let v = r.read_f32().ok()?;
+            if v.is_finite() && v > best && v < 1e6 {
+                best = v;
+            }
+            match key_type {
+                2 => {
+                    let _ = r.skip(8);
+                }
+                3 => {
+                    let _ = r.skip(12);
+                }
+                _ => {}
+            }
+        }
+        (best > 0.0).then_some(best)
+    }
+
+    fn read_ni_color_data_ramp(&self, idx: i32) -> Option<([f32; 4], [f32; 4], [f32; 4], f32)> {
+        if idx < 0 || (idx as usize) >= self.block_slices.len() {
+            return None;
+        }
+        if self.block_type(idx as usize) != "NiColorData" {
+            return None;
+        }
+        let mut r = Reader::new(self.block_slices[idx as usize]);
+        let num_keys = r.read_u32().ok()? as usize;
+        if num_keys == 0 {
+            return None;
+        }
+        let key_type = r.read_u32().ok()?;
+        let mut keys: Vec<(f32, [f32; 4])> = Vec::with_capacity(num_keys.min(64));
+        for _ in 0..num_keys.min(64) {
+            let t = r.read_f32().ok()?;
+            let cr = r.read_f32().ok()?.clamp(0.0, 1.0);
+            let cg = r.read_f32().ok()?.clamp(0.0, 1.0);
+            let cb = r.read_f32().ok()?.clamp(0.0, 1.0);
+            let ca = r.read_f32().ok()?.clamp(0.0, 1.0);
+            keys.push((t, [cr, cg, cb, ca]));
+            match key_type {
+                2 => {
+                    let _ = r.skip(32);
+                }
+                3 => {
+                    let _ = r.skip(12);
+                }
+                _ => {}
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let c0 = keys.first()?.1;
+        let c2 = keys.last()?.1;
+        let mid_idx = keys.len() / 2;
+        let c1 = keys[mid_idx].1;
+        let t_span = (keys.last()?.0 - keys.first()?.0).max(1e-4);
+        let mt = ((keys[mid_idx].0 - keys.first()?.0) / t_span).clamp(0.1, 0.9);
+        Some((c0, c1, c2, mt))
     }
 
     fn parse_geom_data(&self, idx: usize, is_strips: bool) -> Result<ParsedGeomData> {

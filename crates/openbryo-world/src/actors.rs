@@ -7,6 +7,9 @@ use openbryo_formats::esm::{
     ensure_meshes_prefix, AltTexture, ArmorRecord, CreaRecord, EsmIndex, NpcRecord, PlacedActor,
     RaceGenderParts,
 };
+use openbryo_formats::facegen::{
+    fgts_skin_tint, parse_egm, parse_tri, recompute_smooth_normals, EgmFile, TriFile,
+};
 use openbryo_formats::kf::{parse_kf, KfClip};
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{
@@ -1408,6 +1411,80 @@ pub fn reskin_actor_death_collapse(
     (moved, disp)
 }
 
+/// Lightweight on-demand cache of parsed FaceGen `.tri` facial expression/viseme archives
+/// (`headhuman.tri`, `headfemale.tri`, `headold.tri`, `headghoul.tri`).
+#[derive(Clone, Debug, Default)]
+pub struct FaceGenTriLibrary {
+    entries: HashMap<String, Option<TriFile>>,
+}
+
+impl FaceGenTriLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Infer the most likely `.tri` head path for `actor` from its head batch texture path and gender.
+    pub fn infer_head_tri_path(actor: &ActorInstance) -> &'static str {
+        for b in &actor.batches {
+            if let Some(tex) = b.texture_path.as_deref() {
+                let tl = tex.to_ascii_lowercase();
+                if tl.contains("headghoul") {
+                    return "meshes\\characters\\head\\headghoul.tri";
+                }
+                if tl.contains("headold") {
+                    return "meshes\\characters\\head\\headold.tri";
+                }
+                if tl.contains("headfemale") {
+                    return "meshes\\characters\\head\\headfemale.tri";
+                }
+                if tl.contains("headhuman") {
+                    return "meshes\\characters\\head\\headhuman.tri";
+                }
+            }
+        }
+        if actor.is_female {
+            "meshes\\characters\\head\\headfemale.tri"
+        } else {
+            "meshes\\characters\\head\\headhuman.tri"
+        }
+    }
+
+    /// Load & cache `tri_path` from `vfs` or an optional fallback reader (e.g. `fp_nifs.obfp`).
+    pub fn get_or_load<F>(
+        &mut self,
+        tri_path: &str,
+        vfs: &Vfs,
+        fallback_bytes: F,
+    ) -> Option<&TriFile>
+    where
+        F: FnOnce(&str) -> Option<Vec<u8>>,
+    {
+        let key = normalize_vfs_path(tri_path);
+        if !self.entries.contains_key(&key) {
+            let raw = vfs.read(&key).ok().or_else(|| fallback_bytes(&key));
+            let parsed = raw.and_then(|b| parse_tri(&b).ok());
+            self.entries.insert(key.clone(), parsed);
+        }
+        self.entries.get(&key).and_then(|o| o.as_ref())
+    }
+
+    pub fn get_for_actor<F>(
+        &mut self,
+        actor: &ActorInstance,
+        vfs: &Vfs,
+        fallback_bytes: F,
+    ) -> Option<&TriFile>
+    where
+        F: FnOnce(&str) -> Option<Vec<u8>>,
+    {
+        if actor.is_creature {
+            return None;
+        }
+        let path = Self::infer_head_tri_path(actor);
+        self.get_or_load(path, vfs, fallback_bytes)
+    }
+}
+
 /// Evaluate `actor`'s two-layer blended `ActorAnimState` directly into its reusable flat
 /// `state.pose_buf` (zero per-frame `HashMap<String>` allocations!) and re-skin all vertex batches.
 pub fn reskin_actor_blended(
@@ -1416,6 +1493,21 @@ pub fn reskin_actor_blended(
     lib: &AnimLibrary,
     gaze: HeadGazePose,
     lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (usize, f32) {
+    reskin_actor_blended_with_tri(actor, state, lib, gaze, lip, None, out_batches)
+}
+
+/// Evaluate `actor`'s blended animation with optional authentic FaceGen `.tri` viseme/blink morphing
+/// on the talking head batch (falling back to procedural jaw/lip articulation when `head_tri` is
+/// unavailable or vertex count does not match).
+pub fn reskin_actor_blended_with_tri(
+    actor: &ActorInstance,
+    state: &mut ActorAnimState,
+    lib: &AnimLibrary,
+    gaze: HeadGazePose,
+    lip: openbryo_formats::lip::LipPose,
+    head_tri: Option<&TriFile>,
     out_batches: &mut Vec<Vec<Vertex>>,
 ) -> (usize, f32) {
     let Some(rig) = actor.skin_rig.as_ref() else {
@@ -1482,13 +1574,21 @@ pub fn reskin_actor_blended(
     if animated == 0 && base_layer.is_none() && upper_layer.is_none() {
         return (0, 0.0);
     }
-    let disp = reskin_actor_with_world_slice(actor, rig, &state.pose_buf, out_batches);
-    if !actor.is_creature
+    let want_lip = !actor.is_creature
         && (lip.jaw_open > 0.015
             || lip.lip_round > 0.015
             || lip.lip_wide > 0.015
-            || lip.blink > 0.05)
-    {
+            || lip.blink > 0.05
+            || lip.brow_raise > 0.05);
+    let (disp, used_tri) = reskin_actor_with_world_slice_and_tri(
+        actor,
+        rig,
+        &state.pose_buf,
+        if want_lip { head_tri } else { None },
+        lip,
+        out_batches,
+    );
+    if want_lip && !used_tri {
         apply_head_lip_vertex_deform_slice(actor, rig, &state.pose_buf, lip, out_batches);
     }
     (animated.max(1), disp)
@@ -1502,6 +1602,25 @@ pub fn reskin_actor_with_world_slice(
     posed_world: &[Transform],
     out_batches: &mut Vec<Vec<Vertex>>,
 ) -> f32 {
+    reskin_actor_with_world_slice_and_tri(
+        actor,
+        rig,
+        posed_world,
+        None,
+        openbryo_formats::lip::LipPose::default(),
+        out_batches,
+    )
+    .0
+}
+
+fn reskin_actor_with_world_slice_and_tri(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_world: &[Transform],
+    head_tri: Option<&TriFile>,
+    lip: openbryo_formats::lip::LipPose,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> (f32, bool) {
     if out_batches.len() != actor.batches.len() {
         out_batches.clear();
         for b in &actor.batches {
@@ -1510,7 +1629,9 @@ pub fn reskin_actor_with_world_slice(
     }
 
     let mut max_disp_sq = 0.0f32;
+    let mut used_tri = false;
     let mut palette: Vec<Transform> = Vec::new();
+    let mut tri_pos_buf: Vec<Vec3> = Vec::new();
 
     for (bi, (batch, brig)) in actor.batches.iter().zip(rig.batch_rigs.iter()).enumerate() {
         let dst = &mut out_batches[bi];
@@ -1537,6 +1658,27 @@ pub fn reskin_actor_with_world_slice(
             palette.push(bw.combine(inv_bind));
         }
 
+        // If a matching `.tri` archive is provided and this batch is the humanoid head mesh
+        // (`src_positions.len() == tri.num_vertices` with a head/face texture), apply authentic
+        // FaceGen `.tri` viseme/blink deltas in local bind space before bone palette skinning!
+        let mut batch_uses_tri = false;
+        if let Some(tri) = head_tri {
+            if tri.num_vertices == brig.src_positions.len()
+                && is_head_skin_batch(batch.texture_path.as_deref())
+            {
+                tri_pos_buf.clear();
+                tri_pos_buf.extend(
+                    brig.src_positions
+                        .iter()
+                        .map(|p| Vec3::new(p[0], p[1], p[2])),
+                );
+                if tri.apply_lip_pose_deltas(&mut tri_pos_buf, lip, 2.2) > 1e-4 {
+                    batch_uses_tri = true;
+                    used_tri = true;
+                }
+            }
+        }
+
         for i in 0..dst.len() {
             let bw = brig.bone_weights[i];
             let w_total = (bw[0] as u32) + (bw[1] as u32) + (bw[2] as u32) + (bw[3] as u32);
@@ -1544,11 +1686,15 @@ pub fn reskin_actor_with_world_slice(
                 continue;
             }
             let bi4 = brig.bone_indices[i];
-            let sp = Vec3::new(
-                brig.src_positions[i][0],
-                brig.src_positions[i][1],
-                brig.src_positions[i][2],
-            );
+            let sp = if batch_uses_tri {
+                tri_pos_buf[i]
+            } else {
+                Vec3::new(
+                    brig.src_positions[i][0],
+                    brig.src_positions[i][1],
+                    brig.src_positions[i][2],
+                )
+            };
             let sn = Vec3::new(
                 brig.src_normals[i][0],
                 brig.src_normals[i][1],
@@ -1585,7 +1731,28 @@ pub fn reskin_actor_with_world_slice(
         }
     }
 
-    max_disp_sq.sqrt()
+    (max_disp_sq.sqrt(), used_tri)
+}
+
+fn is_head_skin_batch(tex_path: Option<&str>) -> bool {
+    let Some(tex) = tex_path else {
+        return true;
+    };
+    let tl = tex.to_ascii_lowercase();
+    if tl.contains("hair")
+        || tl.contains("hat")
+        || tl.contains("helmet")
+        || tl.contains("glasses")
+        || tl.contains("beard")
+        || tl.contains("outfit")
+        || tl.contains("armor")
+        || tl.contains("upperbody")
+        || tl.contains("hand")
+        || tl.contains("eye")
+    {
+        return false;
+    }
+    tl.contains("head") || tl.contains("face") || tl.contains("mouth")
 }
 
 fn apply_head_lip_vertex_deform_slice(
@@ -2865,6 +3032,7 @@ fn apply_head_lip_vertex_deform(
 struct SkeletonCache {
     raw: HashMap<String, Option<NifSkeleton>>,
     relaxed: HashMap<String, Option<NifSkeleton>>,
+    egms: HashMap<String, Option<EgmFile>>,
 }
 
 impl SkeletonCache {
@@ -2872,7 +3040,25 @@ impl SkeletonCache {
         Self {
             raw: HashMap::new(),
             relaxed: HashMap::new(),
+            egms: HashMap::new(),
         }
+    }
+
+    fn get_egm(&mut self, vfs: &Vfs, head_nif_path: &str) -> Option<&EgmFile> {
+        let norm_nif = normalize_vfs_path(head_nif_path);
+        let egm_key = if let Some(stem) = norm_nif.strip_suffix(".nif") {
+            format!("{stem}.egm")
+        } else {
+            return None;
+        };
+        if !self.egms.contains_key(&egm_key) {
+            let parsed = vfs
+                .read(&egm_key)
+                .ok()
+                .and_then(|bytes| parse_egm(&bytes).ok());
+            self.egms.insert(egm_key.clone(), parsed);
+        }
+        self.egms.get(&egm_key).and_then(|o| o.as_ref())
     }
 
     fn get(&mut self, vfs: &Vfs, path: &str, relax_humanoid: bool) -> Option<&NifSkeleton> {
@@ -3310,7 +3496,7 @@ fn build_npc(
         }
     }
 
-    // 4. Head (from RACE)
+    // 4. Head (from RACE) + load-time FaceGen `.egm` geometry morphing & `FGTS` skin-tone tint
     let head_path = race_parts
         .and_then(|p| p.head_model.as_deref())
         .unwrap_or(if npc.is_female {
@@ -3319,8 +3505,18 @@ fn build_npc(
             "meshes\\characters\\head\\headhuman.nif"
         });
     if let Ok(bytes) = vfs.read(head_path) {
-        if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+        if let Ok(mut nif) =
+            parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
         {
+            let egm = skel_cache.get_egm(vfs, head_path);
+            apply_facegen_to_head_meshes(
+                &mut nif.meshes,
+                &skeleton,
+                egm,
+                npc.fggs.as_ref(),
+                npc.fgga.as_ref(),
+                npc.fgts.as_ref(),
+            );
             append_nif_meshes(
                 &nif.meshes,
                 None,
@@ -4381,7 +4577,20 @@ pub fn build_player_actor(
             "meshes\\characters\\head\\headhuman.nif"
         });
     if let Ok(bytes) = vfs.read(head) {
-        if let Ok(nif) = parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default()) {
+        if let Ok(mut nif) =
+            parse_nif_with_skeleton(&bytes, Some(&skeleton), NifLoadOptions::default())
+        {
+            if let Some(npc) = base_npc {
+                let egm = skel_cache.get_egm(vfs, head);
+                apply_facegen_to_head_meshes(
+                    &mut nif.meshes,
+                    &skeleton,
+                    egm,
+                    npc.fggs.as_ref(),
+                    npc.fgga.as_ref(),
+                    npc.fgts.as_ref(),
+                );
+            }
             append_nif_meshes(&nif.meshes, None, race_parts, None, &mut local_batches, &mut local_aabb);
         }
     }
@@ -4480,4 +4689,119 @@ fn transform_aabb(local: &Aabb, xf: &Transform) -> Aabb {
         out.expand(xf.transform_point(c));
     }
     out
+}
+
+/// Apply FaceGen `.egm` bind-pose geometry morphing (`FGGS` + `FGGA`), recompute smooth vertex
+/// normals, re-evaluate bind-pose skinned positions/normals, and apply subtle `FGTS` vertex-color
+/// skin-tone modulation (zero extra texture cache allocations on Handheld).
+pub fn apply_facegen_to_head_meshes(
+    meshes: &mut [NifMesh],
+    skeleton: &NifSkeleton,
+    egm: Option<&EgmFile>,
+    fggs: Option<&[f32; 50]>,
+    fgga: Option<&[f32; 30]>,
+    fgts: Option<&[f32; 50]>,
+) -> f32 {
+    let mut max_disp = 0.0f32;
+    let tint = fgts_skin_tint(fgts);
+    let has_tint = (tint[0] - 1.0).abs() > 1e-3
+        || (tint[1] - 1.0).abs() > 1e-3
+        || (tint[2] - 1.0).abs() > 1e-3;
+
+    for mesh in meshes.iter_mut() {
+        if let Some(egm_file) = egm {
+            if fggs.is_some() || fgga.is_some() {
+                if mesh.is_skinned {
+                    if let Some(binding) = mesh.skin_binding.as_mut() {
+                        if binding.src_positions.len() <= egm_file.num_vertices
+                            && binding.src_positions.len() == mesh.positions.len()
+                        {
+                            let d = egm_file.apply_to_positions(
+                                &mut binding.src_positions,
+                                fggs,
+                                fgga,
+                                2.5,
+                            );
+                            if d > max_disp {
+                                max_disp = d;
+                            }
+                            if d > 1e-5 {
+                                binding.src_normals = recompute_smooth_normals(
+                                    &binding.src_positions,
+                                    &mesh.indices,
+                                );
+                                // Re-evaluate bind-pose skinned vertices & normals cleanly
+                                let palette: Vec<Transform> = binding
+                                    .bones
+                                    .iter()
+                                    .map(|(bname, inv_bind)| {
+                                        let bw = skeleton
+                                            .bones
+                                            .get(bname)
+                                            .copied()
+                                            .unwrap_or(Transform::IDENTITY);
+                                        bw.combine(inv_bind)
+                                    })
+                                    .collect();
+                                for i in 0..mesh.positions.len() {
+                                    let (bi4, bw) = binding.weights[i];
+                                    let w_total = (bw[0] as u32)
+                                        + (bw[1] as u32)
+                                        + (bw[2] as u32)
+                                        + (bw[3] as u32);
+                                    if w_total == 0 {
+                                        continue;
+                                    }
+                                    let sp = binding.src_positions[i];
+                                    let sn = binding.src_normals[i];
+                                    let inv_w = 1.0 / (w_total as f32);
+                                    let mut ap = Vec3::ZERO;
+                                    let mut an = Vec3::ZERO;
+                                    for slot in 0..4 {
+                                        let wu = bw[slot];
+                                        if wu == 0 {
+                                            continue;
+                                        }
+                                        let pi = bi4[slot] as usize;
+                                        if pi >= palette.len() {
+                                            continue;
+                                        }
+                                        let wf = (wu as f32) * inv_w;
+                                        ap = ap.add(palette[pi].transform_point(sp).scale(wf));
+                                        an = an.add(palette[pi].transform_normal(sn).scale(wf));
+                                    }
+                                    mesh.positions[i] = ap;
+                                    mesh.normals[i] = an.normalize_or_z();
+                                }
+                            }
+                        }
+                    }
+                } else if mesh.positions.len() <= egm_file.num_vertices {
+                    let d = egm_file.apply_to_positions(&mut mesh.positions, fggs, fgga, 2.5);
+                    if d > max_disp {
+                        max_disp = d;
+                    }
+                    if d > 1e-5 {
+                        mesh.normals = recompute_smooth_normals(&mesh.positions, &mesh.indices);
+                        if let Some(binding) = mesh.skin_binding.as_mut() {
+                            if binding.src_positions.len() == mesh.positions.len() {
+                                binding.src_positions.clone_from(&mesh.positions);
+                                binding.src_normals.clone_from(&mesh.normals);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_tint {
+            for c in &mut mesh.colors {
+                c[0] = ((c[0] as f32) * tint[0]).round().clamp(0.0, 255.0) as u8;
+                c[1] = ((c[1] as f32) * tint[1]).round().clamp(0.0, 255.0) as u8;
+                c[2] = ((c[2] as f32) * tint[2]).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    max_disp
 }

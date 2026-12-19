@@ -45,7 +45,8 @@ pub const PARSED_RECORD_SIGNATURES: &[[u8; 4]] = &[
     *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE", *b"IMOD",
     *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD", *b"REGN",
     *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN", *b"IPCT",
-    *b"IPDS", *b"RGDL", *b"EFSH", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
+    *b"IPDS", *b"RGDL", *b"EFSH", *b"GRAS", *b"CAMS", *b"CPTH", *b"ADDN", *b"LSCT", *b"INFO",
+    *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
 ];
 
 #[derive(Clone, Debug)]
@@ -485,6 +486,12 @@ pub struct NpcRecord {
     pub starts_dead: bool,
     /// Effective Repair skill parsed from `DNAM` (`base[7] + offset[7]`, `0` when absent/Pack v24).
     pub repair_skill: u8,
+    /// FaceGen symmetric geometry morph weights (`FGGS`, 50 `f32` = 200 B; `None` if absent/all-zero).
+    pub fggs: Option<[f32; 50]>,
+    /// FaceGen asymmetric geometry morph weights (`FGGA`, 30 `f32` = 120 B; `None` if absent/all-zero).
+    pub fgga: Option<[f32; 30]>,
+    /// FaceGen symmetric texture tint weights (`FGTS`, 50 `f32` = 200 B; `None` if absent/all-zero).
+    pub fgts: Option<[f32; 50]>,
 }
 
 impl NpcRecord {
@@ -3003,6 +3010,72 @@ pub struct EfshRecord {
     pub pulse_freq: f32,
 }
 
+/// Bethesda `GRAS` procedural grass record (`EDID`, `MODL`, 32-byte `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrasRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub density: u8,
+    pub min_slope: u8,
+    pub max_slope: u8,
+    pub units_from_water: u16,
+    pub units_from_water_type: u32,
+    pub position_range: f32,
+    pub height_range: f32,
+    pub color_range: f32,
+    pub wave_period: f32,
+    pub flags: u8,
+}
+
+/// Bethesda `CAMS` cinematic camera shot record (`EDID`, 36/40-byte `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CamsRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub action: u32,
+    pub location: u32,
+    pub target: u32,
+    pub flags: u32,
+    pub player_time_mult: f32,
+    pub target_time_mult: f32,
+    pub global_time_mult: f32,
+    pub max_time: f32,
+    pub min_time: f32,
+    pub target_pct_between_actors: f32,
+}
+
+/// Bethesda `CPTH` cinematic camera path record (`EDID`, `CTDA` conditions, 1-byte `DATA`, `SNAM` shots).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpthRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub conditions: Vec<Condition>,
+    pub camera_zoom: u8,
+    pub shot_ids: Vec<u32>,
+}
+
+/// Bethesda `ADDN` addon particle/sound node record (`EDID`, `MODL`, `DATA` index, `SNAM` sound, `DNAM`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddnRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub node_index: i32,
+    pub sound_id: Option<u32>,
+    pub master_particle_cap: u16,
+    pub flags: u16,
+}
+
+/// Bethesda `LSCT` loading screen type record (`EDID`, `DATA`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LsctRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub screen_type: u32,
+    pub data_len: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LandTexture {
     pub form_id: u32,
@@ -3015,6 +3088,8 @@ pub struct LandTexture {
     pub friction: u8,
     /// `HNAM[2]`: surface restitution (default `0`).
     pub restitution: u8,
+    /// `GNAM`: associated `GRAS` FormIDs scattered on terrain painted with this land texture.
+    pub grass_ids: Vec<u32>,
 }
 
 impl LandTexture {
@@ -3952,6 +4027,12 @@ pub struct EsmIndex {
     pub notes: HashMap<u32, NoteRecord>,
     /// Milestone M10a (Pack v27): `EFSH` Effect Shader records for actor/object membrane & rim glow.
     pub effect_shaders: HashMap<u32, EfshRecord>,
+    /// Milestone M10b (Pack v28): `GRAS`, `CAMS`, `CPTH`, `ADDN`, and `LSCT` records.
+    pub grasses: HashMap<u32, GrasRecord>,
+    pub camera_shots: HashMap<u32, CamsRecord>,
+    pub camera_paths: HashMap<u32, CpthRecord>,
+    pub addon_nodes: HashMap<u32, AddnRecord>,
+    pub loading_screen_types: HashMap<u32, LsctRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -4117,6 +4198,11 @@ impl EsmIndex {
         let mut talking_activators = HashMap::new();
         let mut notes = HashMap::new();
         let mut effect_shaders = HashMap::new();
+        let mut grasses = HashMap::new();
+        let mut camera_shots = HashMap::new();
+        let mut camera_paths = HashMap::new();
+        let mut addon_nodes = HashMap::new();
+        let mut loading_screen_types = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -4323,6 +4409,21 @@ impl EsmIndex {
                 } else if &label == b"EFSH" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_efsh_buf(&data, None, &mut effect_shaders)?;
+                } else if &label == b"GRAS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_gras_buf(&data, None, &mut grasses)?;
+                } else if &label == b"CAMS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_cams_buf(&data, None, &mut camera_shots)?;
+                } else if &label == b"CPTH" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_cpth_buf(&data, None, &mut camera_paths)?;
+                } else if &label == b"ADDN" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_addn_buf(&data, None, &mut addon_nodes)?;
+                } else if &label == b"LSCT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_lsct_buf(&data, None, &mut loading_screen_types)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -4566,6 +4667,11 @@ impl EsmIndex {
             radio_transmitters,
             notes,
             effect_shaders,
+            grasses,
+            camera_shots,
+            camera_paths,
+            addon_nodes,
+            loading_screen_types,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4709,6 +4815,11 @@ impl EsmIndex {
             radio_transmitters: Vec::new(),
             notes: HashMap::new(),
             effect_shaders: HashMap::new(),
+            grasses: HashMap::new(),
+            camera_shots: HashMap::new(),
+            camera_paths: HashMap::new(),
+            addon_nodes: HashMap::new(),
+            loading_screen_types: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4723,6 +4834,41 @@ impl EsmIndex {
     pub fn with_effect_shaders(mut self, effect_shaders: HashMap<u32, EfshRecord>) -> Self {
         self.effect_shaders = effect_shaders;
         self
+    }
+
+    pub fn with_grasses(mut self, grasses: HashMap<u32, GrasRecord>) -> Self {
+        self.grasses = grasses;
+        self
+    }
+
+    pub fn with_camera_shots(mut self, camera_shots: HashMap<u32, CamsRecord>) -> Self {
+        self.camera_shots = camera_shots;
+        self
+    }
+
+    pub fn with_camera_paths(mut self, camera_paths: HashMap<u32, CpthRecord>) -> Self {
+        self.camera_paths = camera_paths;
+        self
+    }
+
+    pub fn with_addon_nodes(mut self, addon_nodes: HashMap<u32, AddnRecord>) -> Self {
+        self.addon_nodes = addon_nodes;
+        self
+    }
+
+    pub fn with_loading_screen_types(
+        mut self,
+        loading_screen_types: HashMap<u32, LsctRecord>,
+    ) -> Self {
+        self.loading_screen_types = loading_screen_types;
+        self
+    }
+
+    /// Look up an `ADDN` record by its `BSValueNode` `node_index`.
+    pub fn addon_node_by_index(&self, node_index: i32) -> Option<&AddnRecord> {
+        self.addon_nodes
+            .values()
+            .find(|a| a.node_index == node_index)
     }
 
     pub fn with_imgs(mut self, imgs: HashMap<u32, ImgsRecord>) -> Self {
@@ -6766,6 +6912,21 @@ impl EsmIndex {
                 } else if &label == b"EFSH" {
                     parse_efsh_buf(data, Some(&remapper), &mut self.effect_shaders)?;
                     report.records_applied += 1;
+                } else if &label == b"GRAS" {
+                    parse_gras_buf(data, Some(&remapper), &mut self.grasses)?;
+                    report.records_applied += 1;
+                } else if &label == b"CAMS" {
+                    parse_cams_buf(data, Some(&remapper), &mut self.camera_shots)?;
+                    report.records_applied += 1;
+                } else if &label == b"CPTH" {
+                    parse_cpth_buf(data, Some(&remapper), &mut self.camera_paths)?;
+                    report.records_applied += 1;
+                } else if &label == b"ADDN" {
+                    parse_addn_buf(data, Some(&remapper), &mut self.addon_nodes)?;
+                    report.records_applied += 1;
+                } else if &label == b"LSCT" {
+                    parse_lsct_buf(data, Some(&remapper), &mut self.loading_screen_types)?;
+                    report.records_applied += 1;
                 } else if &label == b"TXST" {
                     parse_txst_buf(data, &mut self.texture_sets)?;
                     report.records_applied += 1;
@@ -8022,6 +8183,9 @@ fn apply_npcs_plugin(
         let mut script_id = None;
         let mut class_id = None;
         let mut repair_skill: Option<u8> = None;
+        let mut fggs: Option<[f32; 50]> = None;
+        let mut fgga: Option<[f32; 30]> = None;
+        let mut fgts: Option<[f32; 50]> = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -8116,6 +8280,21 @@ fn apply_npcs_plugin(
                         packages.push(pid);
                     }
                 }
+                b"FGGS" => {
+                    if let Some(arr) = parse_facegen_f32_array::<50>(sub_data) {
+                        fggs = Some(arr);
+                    }
+                }
+                b"FGGA" => {
+                    if let Some(arr) = parse_facegen_f32_array::<30>(sub_data) {
+                        fgga = Some(arr);
+                    }
+                }
+                b"FGTS" => {
+                    if let Some(arr) = parse_facegen_f32_array::<50>(sub_data) {
+                        fgts = Some(arr);
+                    }
+                }
                 _ => {}
             }
         }
@@ -8186,6 +8365,15 @@ fn apply_npcs_plugin(
             if let Some(rs) = repair_skill {
                 existing.repair_skill = rs;
             }
+            if let Some(v) = fggs {
+                existing.fggs = Some(v);
+            }
+            if let Some(v) = fgga {
+                existing.fgga = Some(v);
+            }
+            if let Some(v) = fgts {
+                existing.fgts = Some(v);
+            }
             if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                 existing.starts_dead = true;
             }
@@ -8224,6 +8412,9 @@ fn apply_npcs_plugin(
                     class_id,
                     starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
                     repair_skill: repair_skill.unwrap_or(0),
+                    fggs,
+                    fgga,
+                    fgts,
                 },
             );
         }
@@ -11204,6 +11395,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut combat_style_id = None;
         let mut class_id = None;
         let mut repair_skill = 0u8;
+        let mut fggs = None;
+        let mut fgga = None;
+        let mut fgts = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -11325,6 +11519,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                         packages.push(pid);
                     }
                 }
+                b"FGGS" => fggs = parse_facegen_f32_array::<50>(sub_data),
+                b"FGGA" => fgga = parse_facegen_f32_array::<30>(sub_data),
+                b"FGTS" => fgts = parse_facegen_f32_array::<50>(sub_data),
                 _ => {}
             }
         }
@@ -11357,6 +11554,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 class_id,
                 starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
                 repair_skill,
+                fggs,
+                fgga,
+                fgts,
             },
         );
         Ok(())
@@ -15293,6 +15493,351 @@ fn parse_efsh_buf(
     Ok(())
 }
 
+fn parse_facegen_f32_array<const N: usize>(sub_data: &[u8]) -> Option<[f32; N]> {
+    if sub_data.len() < N * 4 {
+        return None;
+    }
+    let mut out = [0.0f32; N];
+    let mut nonzero = false;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let v = f32_le(&sub_data[i * 4..i * 4 + 4]);
+        let clean = if v.is_finite() { v } else { 0.0 };
+        if clean.abs() > 1e-6 {
+            nonzero = true;
+        }
+        *dst = clean;
+    }
+    if nonzero {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn parse_gras_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, GrasRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"GRAS" {
+            return Ok(());
+        }
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut model = None;
+        let mut density = 0u8;
+        let mut min_slope = 0u8;
+        let mut max_slope = 90u8;
+        let mut units_from_water = 0u16;
+        let mut units_from_water_type = 0u32;
+        let mut position_range = 0.0f32;
+        let mut height_range = 0.0f32;
+        let mut color_range = 0.0f32;
+        let mut wave_period = 10.0f32;
+        let mut gras_flags = 0u8;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if sub_data.len() >= 29 => {
+                    density = sub_data[0];
+                    min_slope = sub_data[1];
+                    max_slope = sub_data[2];
+                    units_from_water = u16::from_le_bytes([sub_data[4], sub_data[5]]);
+                    units_from_water_type = u32_le(&sub_data[8..12]);
+                    position_range = f32_le(&sub_data[12..16]);
+                    height_range = f32_le(&sub_data[16..20]);
+                    color_range = f32_le(&sub_data[20..24]);
+                    wave_period = f32_le(&sub_data[24..28]);
+                    gras_flags = sub_data[28];
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            GrasRecord {
+                form_id,
+                edid,
+                model,
+                density,
+                min_slope,
+                max_slope,
+                units_from_water,
+                units_from_water_type,
+                position_range: if position_range.is_finite() { position_range } else { 0.0 },
+                height_range: if height_range.is_finite() { height_range } else { 0.0 },
+                color_range: if color_range.is_finite() { color_range } else { 0.0 },
+                wave_period: if wave_period.is_finite() && wave_period > 0.01 {
+                    wave_period
+                } else {
+                    15.0
+                },
+                flags: gras_flags,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_cams_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, CamsRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CAMS" {
+            return Ok(());
+        }
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut action = 0u32;
+        let mut location = 0u32;
+        let mut target = 0u32;
+        let mut cam_flags = 0u32;
+        let mut player_time_mult = 1.0f32;
+        let mut target_time_mult = 1.0f32;
+        let mut global_time_mult = 0.35f32;
+        let mut max_time = 2.0f32;
+        let mut min_time = 0.8f32;
+        let mut target_pct_between_actors = 0.0f32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DATA" if sub_data.len() >= 36 => {
+                    action = u32_le(&sub_data[0..4]);
+                    location = u32_le(&sub_data[4..8]);
+                    target = u32_le(&sub_data[8..12]);
+                    cam_flags = u32_le(&sub_data[12..16]);
+                    let san = |v: f32, def: f32| if v.is_finite() { v } else { def };
+                    player_time_mult = san(f32_le(&sub_data[16..20]), 1.0);
+                    target_time_mult = san(f32_le(&sub_data[20..24]), 1.0);
+                    global_time_mult = san(f32_le(&sub_data[24..28]), 0.35);
+                    max_time = san(f32_le(&sub_data[28..32]), 2.0);
+                    min_time = san(f32_le(&sub_data[32..36]), 0.8);
+                    if sub_data.len() >= 40 {
+                        target_pct_between_actors = san(f32_le(&sub_data[36..40]), 0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CamsRecord {
+                form_id,
+                edid,
+                action,
+                location,
+                target,
+                flags: cam_flags,
+                player_time_mult,
+                target_time_mult,
+                global_time_mult,
+                max_time,
+                min_time,
+                target_pct_between_actors,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_cpth_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, CpthRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CPTH" {
+            return Ok(());
+        }
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut conditions = Vec::new();
+        let mut camera_zoom = 0u8;
+        let mut shot_ids = Vec::new();
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"CTDA" => {
+                    if let Some(cond) = parse_ctda_subrecord(sub_data) {
+                        conditions.push(match remapper {
+                            Some(rm) => rm.remap_condition(cond),
+                            None => cond,
+                        });
+                    }
+                }
+                b"DATA" if !sub_data.is_empty() => camera_zoom = sub_data[0],
+                b"SNAM" if sub_data.len() >= 4 => {
+                    let raw_shot = u32_le(&sub_data[0..4]);
+                    let shot = match remapper {
+                        Some(rm) => rm.remap_nz(raw_shot),
+                        None => (raw_shot != 0).then_some(raw_shot),
+                    };
+                    if let Some(sid) = shot {
+                        shot_ids.push(sid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            CpthRecord {
+                form_id,
+                edid,
+                conditions,
+                camera_zoom,
+                shot_ids,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_addn_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, AddnRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"ADDN" {
+            return Ok(());
+        }
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut model = None;
+        let mut node_index = -1i32;
+        let mut sound_id = None;
+        let mut master_particle_cap = 0u16;
+        let mut addn_flags = 0u16;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"MODL" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        model = Some(ensure_meshes_prefix(&s));
+                    }
+                }
+                b"DATA" if sub_data.len() >= 4 => {
+                    node_index = i32_le(&sub_data[0..4]);
+                }
+                b"SNAM" if sub_data.len() >= 4 => {
+                    let raw_snd = u32_le(&sub_data[0..4]);
+                    sound_id = match remapper {
+                        Some(rm) => rm.remap_nz(raw_snd),
+                        None => (raw_snd != 0).then_some(raw_snd),
+                    };
+                }
+                b"DNAM" if sub_data.len() >= 4 => {
+                    master_particle_cap = u16::from_le_bytes([sub_data[0], sub_data[1]]);
+                    addn_flags = u16::from_le_bytes([sub_data[2], sub_data[3]]);
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            AddnRecord {
+                form_id,
+                edid,
+                model,
+                node_index,
+                sound_id,
+                master_particle_cap,
+                flags: addn_flags,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_lsct_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, LsctRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"LSCT" {
+            return Ok(());
+        }
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut screen_type = 0u32;
+        let mut data_len = 0u32;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"DATA" => {
+                    data_len = sub_data.len() as u32;
+                    if sub_data.len() >= 4 {
+                        screen_type = u32_le(&sub_data[0..4]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.insert(
+            form_id,
+            LsctRecord {
+                form_id,
+                edid,
+                screen_type,
+                data_len,
+            },
+        );
+        Ok(())
+    })
+}
+
 fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()> {
     let mut pos = 0usize;
     while pos + 24 <= buf.len() {
@@ -15319,6 +15864,7 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
             let mut havok_material = 0u8;
             let mut friction = 0u8;
             let mut restitution = 0u8;
+            let mut grass_ids = Vec::new();
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
@@ -15343,6 +15889,12 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
                             restitution = sub_data[2];
                         }
                     }
+                    b"GNAM" if sub_data.len() >= 4 => {
+                        let gid = u32_le(&sub_data[0..4]);
+                        if gid != 0 {
+                            grass_ids.push(gid);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -15356,6 +15908,7 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
                     havok_material,
                     friction,
                     restitution,
+                    grass_ids,
                 },
             );
         }
@@ -17493,6 +18046,7 @@ fn apply_ltex_plugin(
         let mut txst_id = None;
         let mut icon_fallback = None;
         let mut hnam = None;
+        let mut grass_ids = Vec::new();
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
@@ -17512,6 +18066,11 @@ fn apply_ltex_plugin(
                         sub_data.get(2).copied().unwrap_or(0),
                     ));
                 }
+                b"GNAM" if sub_data.len() >= 4 => {
+                    if let Some(gid) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
+                        grass_ids.push(gid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -17530,6 +18089,9 @@ fn apply_ltex_plugin(
                 existing.friction = f;
                 existing.restitution = r;
             }
+            if !grass_ids.is_empty() {
+                existing.grass_ids = grass_ids;
+            }
         } else {
             let (havok_material, friction, restitution) = hnam.unwrap_or((0, 0, 0));
             out.insert(
@@ -17542,6 +18104,7 @@ fn apply_ltex_plugin(
                     havok_material,
                     friction,
                     restitution,
+                    grass_ids,
                 },
             );
         }

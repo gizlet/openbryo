@@ -193,6 +193,33 @@ pub struct BackdropUniforms {
     pub params: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GrassDrawUniforms {
+    /// `(time_sec, wave_freq, fade_start, fade_end)`
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParticleFrameUniforms {
+    pub view_proj: [f32; 16],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    /// `(cam_x, cam_y, cam_z, has_tex)`
+    pub cam_pos_flags: [f32; 4],
+    pub fog_color: [f32; 4],
+    /// `(fog_near, fog_far, 0.0, 0.0)`
+    pub fog_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParticleQuadVertex {
+    pub corner: [f32; 2],
+    pub uv: [f32; 2],
+}
+
 impl_gfx_pod!(
     SkinVertex,
     SkinBonesUniforms,
@@ -206,6 +233,9 @@ impl_gfx_pod!(
     HudUniforms,
     BlitUniforms,
     BackdropUniforms,
+    GrassDrawUniforms,
+    ParticleFrameUniforms,
+    ParticleQuadVertex,
 );
 
 const _: () = {
@@ -221,6 +251,9 @@ const _: () = {
     assert!(size_of::<HudUniforms>() == 16);
     assert!(size_of::<BlitUniforms>() == 16);
     assert!(size_of::<BackdropUniforms>() == 32);
+    assert!(size_of::<GrassDrawUniforms>() == 16);
+    assert!(size_of::<ParticleFrameUniforms>() == 144);
+    assert!(size_of::<ParticleQuadVertex>() == 16);
 };
 
 /// Inspect a little-endian SPIR-V fragment binary for `OpKill` (252) or

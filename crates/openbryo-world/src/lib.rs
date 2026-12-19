@@ -2,6 +2,7 @@ pub mod actors;
 pub mod cheats;
 pub mod companion;
 pub mod director;
+pub mod effects;
 pub mod gameplay;
 pub mod identity;
 pub mod layer3;

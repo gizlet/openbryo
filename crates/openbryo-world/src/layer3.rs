@@ -2626,7 +2626,7 @@ mod tests {
             fog_color: [0.5; 3], fog_near: 1000.0, fog_far: 5000.0, batches: Vec::new(), point_lights: Vec::new(),
             doors: Vec::new(), actors: vec![raider], world_items: Vec::new(), containers: Vec::new(), activators: Vec::new(),
             terminals: Vec::new(), furniture: Vec::new(), target_bottles: Vec::new(), navmeshes: Vec::new(), markers: Vec::new(),
-            triggers: Vec::new(), sound_emitters: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), swing_doors: Vec::new(), collider,
+            triggers: Vec::new(), sound_emitters: Vec::new(), grass_patches: Vec::new(), particle_emitters: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), swing_doors: Vec::new(), collider,
             default_camera: CameraSpawn { pos: Vec3::new(0.0, 0.0, 100.0), yaw_deg: 0.0, pitch_deg: 0.0 },
             stats: SceneStats::default(),
         };

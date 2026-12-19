@@ -26,19 +26,24 @@ use openbryo_pack::obmsh::MeshPack;
 use openbryo_pack::obtex::TexturePack;
 use openbryo_world::actors::SkinBatchRig;
 use openbryo_world::director::ImadComposite;
+use openbryo_world::effects::{ParticleInstance, ParticlePool, SurfaceDecal};
 use openbryo_world::lod::{WorldLodManager, LOD_MAX_ACTIVE_TILES, LOD_MAX_MEMORY_BYTES};
 use openbryo_world::rpg::ActorRenderPose;
 use openbryo_world::save::GraphicsTier;
 use openbryo_world::scene::{refr_transform, PointLight, Scene, WaterPlane};
+use openbryo_world::terrain::{
+    filter_grass_instances_for_tier, GrassInstance, DESKTOP_GRASS_FADE_DIST,
+    HANDHELD_GRASS_FADE_DIST, HANDHELD_MAX_GRASS_INSTANCES,
+};
 use openbryo_world::{AlphaMode, MaterialProps, Vertex};
 
 use crate::font::{FontAtlas, FontConfig};
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
 use crate::i18n::UiLang;
 use crate::shader::{
-    self, BackdropUniforms, BlitUniforms, BloomUniforms, PostFxUniforms, ShadowUniforms,
-    SkinBonesUniforms, SkinVertex, SkyUniforms, WaterUniforms, WorldDrawUniforms,
-    WorldFrameUniforms, MAX_POINT_LIGHTS, MAX_SKIN_BONES,
+    self, BackdropUniforms, BlitUniforms, BloomUniforms, GrassDrawUniforms, ParticleFrameUniforms,
+    ParticleQuadVertex, PostFxUniforms, ShadowUniforms, SkinBonesUniforms, SkinVertex, SkyUniforms,
+    WaterUniforms, WorldDrawUniforms, WorldFrameUniforms, MAX_POINT_LIGHTS, MAX_SKIN_BONES,
 };
 
 /// Runtime rendering quality tier (`Auto` resolves to `Desktop` on macOS/desktop and `Handheld`
@@ -564,6 +569,9 @@ pub struct FrameStats {
     pub culled_batches: usize,
     pub dist_culled_batches: usize,
     pub active_point_lights: usize,
+    pub grass_instances_drawn: usize,
+    pub decals_drawn: usize,
+    pub particles_drawn: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1632,6 +1640,30 @@ struct GpuViewmodel {
     sighting_node: Option<Vec3>,
 }
 
+struct GpuGrassPatch {
+    batches: Vec<GpuBatch>,
+    wave_period: f32,
+    all_instances: Vec<GrassInstance>,
+    inst_vbo: BufferId,
+    uploaded_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GpuDecalDraw {
+    texture: TextureId,
+    first_vertex: u32,
+    vertex_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GpuParticleDraw {
+    inst_vbo: BufferId,
+    texture: TextureId,
+    has_tex: bool,
+    instance_count: u32,
+    additive: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TexStorageKind {
     Rgb565,
@@ -1907,6 +1939,9 @@ struct Pipelines {
     world_alpha_sh: ShaderId,
     world_skinned_opaque_sh: ShaderId,
     world_skinned_alpha_sh: ShaderId,
+    grass_sh: ShaderId,
+    particle_alpha_sh: ShaderId,
+    particle_additive_sh: ShaderId,
     sky_sh: ShaderId,
     water_sh: ShaderId,
     blit_sh: ShaderId,
@@ -1922,6 +1957,13 @@ struct Pipelines {
     skinned_alpha_test: [PipelineId; 2],
     skinned_alpha_blend: [PipelineId; 2],
     skinned_additive: [PipelineId; 2],
+    /// Dedicated alpha-cutout instanced grass pipeline (never touches `WORLD_HANDHELD_OPAQUE`).
+    grass: PipelineId,
+    /// Persistent surface decals (`PolygonOffset(-2, -2)`, `LESS_READ`, `ALPHA`).
+    decal: PipelineId,
+    /// GPU-instanced camera-facing particle pipelines (`ALPHA` and `ADDITIVE`).
+    particle_alpha: PipelineId,
+    particle_additive: PipelineId,
     skyline: PipelineId,
     sky: PipelineId,
     water: PipelineId,
@@ -1954,6 +1996,13 @@ impl Pipelines {
         let world_alpha_sh = gpu.create_shader(alpha_desc)?;
         let world_skinned_opaque_sh = gpu.create_shader(skin_opaque_desc)?;
         let world_skinned_alpha_sh = gpu.create_shader(skin_alpha_desc)?;
+        let grass_sh = gpu.create_shader(if is_desktop {
+            &shader::GRASS_DESKTOP
+        } else {
+            &shader::GRASS_HANDHELD
+        })?;
+        let particle_alpha_sh = gpu.create_shader(&shader::PARTICLE_ALPHA)?;
+        let particle_additive_sh = gpu.create_shader(&shader::PARTICLE_ADDITIVE)?;
         let sky_sh = gpu.create_shader(&shader::SKY)?;
         let water_sh = gpu.create_shader(&shader::WATER)?;
         let blit_sh = gpu.create_shader(&shader::BLIT)?;
@@ -2020,6 +2069,66 @@ impl Pipelines {
             step: VertexStep::PerVertex,
             attrs: &WATER_ATTRS,
         }];
+        const GRASS_INST_ATTRS: [VertexAttr; 2] = [
+            VertexAttr {
+                location: 4,
+                offset: 0,
+                format: VertexFormat::Float4,
+            },
+            VertexAttr {
+                location: 5,
+                offset: 16,
+                format: VertexFormat::UByte4Norm,
+            },
+        ];
+        let grass_layout = [
+            VertexBufferLayout {
+                stride: size_of::<Vertex>() as u32,
+                step: VertexStep::PerVertex,
+                attrs: &WORLD_ATTRS,
+            },
+            VertexBufferLayout {
+                stride: size_of::<GrassInstance>() as u32,
+                step: VertexStep::PerInstance,
+                attrs: &GRASS_INST_ATTRS,
+            },
+        ];
+        const PARTICLE_QUAD_ATTRS: [VertexAttr; 2] = [
+            VertexAttr {
+                location: 0,
+                offset: 0,
+                format: VertexFormat::Float2,
+            },
+            VertexAttr {
+                location: 1,
+                offset: 8,
+                format: VertexFormat::Float2,
+            },
+        ];
+        const PARTICLE_INST_ATTRS: [VertexAttr; 2] = [
+            VertexAttr {
+                location: 2,
+                offset: 0,
+                format: VertexFormat::Float4,
+            },
+            VertexAttr {
+                location: 3,
+                offset: 16,
+                format: VertexFormat::Float4,
+            },
+        ];
+        let particle_layout = [
+            VertexBufferLayout {
+                stride: size_of::<ParticleQuadVertex>() as u32,
+                step: VertexStep::PerVertex,
+                attrs: &PARTICLE_QUAD_ATTRS,
+            },
+            VertexBufferLayout {
+                stride: size_of::<ParticleInstance>() as u32,
+                step: VertexStep::PerInstance,
+                attrs: &PARTICLE_INST_ATTRS,
+            },
+        ];
 
         let mut make_pair = |sh: ShaderId,
                              layout: &[VertexBufferLayout<'_>],
@@ -2122,6 +2231,58 @@ impl Pipelines {
             None,
             "skinned_additive",
         )?;
+        let grass = gpu.create_pipeline(&PipelineDesc {
+            shader: grass_sh,
+            vertex_buffers: &grass_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "grass",
+            ..Default::default()
+        })?;
+        let decal = gpu.create_pipeline(&PipelineDesc {
+            shader: world_alpha_sh,
+            vertex_buffers: &world_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_READ,
+            blend: Some(BlendState::ALPHA),
+            polygon_offset: Some(PolygonOffset {
+                factor: -2.0,
+                units: -2.0,
+            }),
+            has_depth_attachment: true,
+            label: "decal",
+            ..Default::default()
+        })?;
+        let particle_alpha = gpu.create_pipeline(&PipelineDesc {
+            shader: particle_alpha_sh,
+            vertex_buffers: &particle_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_READ,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "particle_alpha",
+            ..Default::default()
+        })?;
+        let particle_additive = gpu.create_pipeline(&PipelineDesc {
+            shader: particle_additive_sh,
+            vertex_buffers: &particle_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_READ,
+            blend: Some(BlendState::ADDITIVE),
+            has_depth_attachment: true,
+            label: "particle_additive",
+            ..Default::default()
+        })?;
         let skyline = gpu.create_pipeline(&PipelineDesc {
             shader: world_opaque_sh,
             vertex_buffers: &world_layout,
@@ -2180,6 +2341,9 @@ impl Pipelines {
             world_alpha_sh,
             world_skinned_opaque_sh,
             world_skinned_alpha_sh,
+            grass_sh,
+            particle_alpha_sh,
+            particle_additive_sh,
             sky_sh,
             water_sh,
             blit_sh,
@@ -2193,6 +2357,10 @@ impl Pipelines {
             skinned_alpha_test,
             skinned_alpha_blend,
             skinned_additive,
+            grass,
+            decal,
+            particle_alpha,
+            particle_additive,
             skyline,
             sky,
             water,
@@ -2225,6 +2393,10 @@ impl Pipelines {
             self.skinned_alpha_blend[1],
             self.skinned_additive[0],
             self.skinned_additive[1],
+            self.grass,
+            self.decal,
+            self.particle_alpha,
+            self.particle_additive,
             self.skyline,
             self.sky,
             self.water,
@@ -2238,6 +2410,9 @@ impl Pipelines {
             self.world_alpha_sh,
             self.world_skinned_opaque_sh,
             self.world_skinned_alpha_sh,
+            self.grass_sh,
+            self.particle_alpha_sh,
+            self.particle_additive_sh,
             self.sky_sh,
             self.water_sh,
             self.blit_sh,
@@ -2273,6 +2448,14 @@ pub struct Renderer {
     pipelines: Pipelines,
     hud: HudRenderer,
     vfx_vbo: BufferId,
+    decal_vbo: BufferId,
+    decal_draws: Vec<GpuDecalDraw>,
+    particle_quad_vbo: BufferId,
+    particle_quad_ebo: BufferId,
+    particle_inst_vbos: Vec<BufferId>,
+    particle_draws: Vec<GpuParticleDraw>,
+    grass_enabled: bool,
+    grass_patches: Vec<GpuGrassPatch>,
     skyline_vbo: BufferId,
     skyline_ebo: BufferId,
     skyline_cache: (u32, f32, f32),
@@ -2282,6 +2465,8 @@ pub struct Renderer {
     black_tex: TextureId,
     white_shadow_tex: TextureId,
     procedural_water_noise_tex: TextureId,
+    procedural_bullet_decal_tex: TextureId,
+    procedural_blood_decal_tex: TextureId,
     water_noise_tex: TextureId,
     water_style: WaterStyle,
     video_tex: TextureId,
@@ -2341,12 +2526,54 @@ impl Renderer {
             data: None,
             label: "world_vfx_vbo",
         })?;
+        let decal_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Stream,
+            size: 0,
+            data: None,
+            label: "surface_decal_vbo",
+        })?;
+        const PARTICLE_QUAD_VERTS: [ParticleQuadVertex; 4] = [
+            ParticleQuadVertex {
+                corner: [-1.0, -1.0],
+                uv: [0.0, 1.0],
+            },
+            ParticleQuadVertex {
+                corner: [1.0, -1.0],
+                uv: [1.0, 1.0],
+            },
+            ParticleQuadVertex {
+                corner: [1.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            ParticleQuadVertex {
+                corner: [-1.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+        ];
+        const PARTICLE_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let particle_quad_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Immutable,
+            size: size_of::<[ParticleQuadVertex; 4]>(),
+            data: Some(slice_as_bytes(&PARTICLE_QUAD_VERTS)),
+            label: "particle_quad_vbo",
+        })?;
+        let particle_quad_ebo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: size_of::<[u32; 6]>(),
+            data: Some(slice_as_bytes(&PARTICLE_QUAD_INDICES)),
+            label: "particle_quad_ebo",
+        })?;
         let white_tex = upload_solid_rgba(&mut gpu, [255, 255, 255, 255])?;
         let missing_tex = upload_solid_rgba(&mut gpu, [185, 175, 160, 255])?;
         let flat_normal_tex = upload_solid_rgba(&mut gpu, [128, 128, 255, 64])?;
         let black_tex = upload_solid_rgba(&mut gpu, [0, 0, 0, 255])?;
         let white_shadow_tex = upload_solid_rgba_nearest(&mut gpu, [255, 255, 255, 255])?;
         let procedural_water_noise_tex = upload_procedural_water_noise(&mut gpu)?;
+        let procedural_bullet_decal_tex = upload_procedural_bullet_decal(&mut gpu)?;
+        let procedural_blood_decal_tex = upload_procedural_blood_decal(&mut gpu)?;
 
         Ok(Self {
             gpu,
@@ -2355,6 +2582,14 @@ impl Renderer {
             pipelines,
             hud,
             vfx_vbo,
+            decal_vbo,
+            decal_draws: Vec::new(),
+            particle_quad_vbo,
+            particle_quad_ebo,
+            particle_inst_vbos: Vec::new(),
+            particle_draws: Vec::new(),
+            grass_enabled: true,
+            grass_patches: Vec::new(),
             skyline_vbo: BufferId::INVALID,
             skyline_ebo: BufferId::INVALID,
             skyline_cache: (0, -100.0, -1000.0),
@@ -2364,6 +2599,8 @@ impl Renderer {
             black_tex,
             white_shadow_tex,
             procedural_water_noise_tex,
+            procedural_bullet_decal_tex,
+            procedural_blood_decal_tex,
             water_noise_tex: procedural_water_noise_tex,
             water_style: WaterStyle::default(),
             video_tex: TextureId::INVALID,
@@ -2509,8 +2746,164 @@ impl Renderer {
         if let Some(w) = self.water.take() {
             self.gpu.destroy_buffer(w.vbo);
         }
+        for gp in self.grass_patches.drain(..) {
+            for b in &gp.batches {
+                delete_gpu_batch(&mut self.gpu, b);
+            }
+            self.gpu.destroy_buffer(gp.inst_vbo);
+        }
+        self.decal_draws.clear();
+        self.particle_draws.clear();
         self.point_lights.clear();
         self.mem_stats.geometry_vram_bytes = 0;
+    }
+
+    /// Toggle hardware-instanced `GRAS` rendering on/off at runtime.
+    pub fn set_grass_enabled(&mut self, enabled: bool) {
+        self.grass_enabled = enabled;
+    }
+
+    /// Number of uploaded unique `GRAS` species patches in the current scene.
+    pub fn grass_patch_count(&self) -> usize {
+        self.grass_patches.len()
+    }
+
+    /// Prepare dynamic surface decals (`IPCT`/`IPDS` + `TXST`) into `self.decal_vbo` before `render()`.
+    pub fn prepare_decals(
+        &mut self,
+        decals: &[SurfaceDecal],
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        self.decal_draws.clear();
+        if decals.is_empty() {
+            return;
+        }
+        let mut verts: Vec<Vertex> = Vec::with_capacity(decals.len() * 6);
+        // Group decals by resolved TextureId so decals sharing a texture draw in one call.
+        let mut by_tex: Vec<(TextureId, Vec<Vertex>)> = Vec::new();
+        for d in decals {
+            let (tex_id, uv_rect) = match d.texture_path.as_deref().and_then(|p| {
+                self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(256), compact_tex)
+            }) {
+                Some(id) => (id, d.uv_rect),
+                None => (
+                    if d.is_blood {
+                        self.procedural_blood_decal_tex
+                    } else {
+                        self.procedural_bullet_decal_tex
+                    },
+                    [0.0, 0.0, 1.0, 1.0],
+                ),
+            };
+            let hw = d.width * 0.5;
+            let hh = d.height * 0.5;
+            let n = d.normal.normalize_or_z();
+            let t = d.tangent.normalize_or_z();
+            let b = n.cross(t).normalize_or_z();
+            let p0 = d.pos.sub(t.scale(hw)).sub(b.scale(hh));
+            let p1 = d.pos.add(t.scale(hw)).sub(b.scale(hh));
+            let p2 = d.pos.add(t.scale(hw)).add(b.scale(hh));
+            let p3 = d.pos.sub(t.scale(hw)).add(b.scale(hh));
+            let fade = (1.0 - (d.age / 90.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let col = [
+                (d.tint[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (d.tint[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (d.tint[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (d.tint[3] * fade * 255.0).round().clamp(0.0, 255.0) as u8,
+            ];
+            let n_arr = n.to_array();
+            let [u0, v0, u1, v1] = uv_rect;
+            let quad = [
+                Vertex { pos: p0.to_array(), normal: n_arr, uv: [u0, v1], color: col },
+                Vertex { pos: p1.to_array(), normal: n_arr, uv: [u1, v1], color: col },
+                Vertex { pos: p2.to_array(), normal: n_arr, uv: [u1, v0], color: col },
+                Vertex { pos: p0.to_array(), normal: n_arr, uv: [u0, v1], color: col },
+                Vertex { pos: p2.to_array(), normal: n_arr, uv: [u1, v0], color: col },
+                Vertex { pos: p3.to_array(), normal: n_arr, uv: [u0, v0], color: col },
+            ];
+            if let Some((_, list)) = by_tex.iter_mut().find(|(id, _)| *id == tex_id) {
+                list.extend_from_slice(&quad);
+            } else {
+                by_tex.push((tex_id, quad.to_vec()));
+            }
+        }
+        for (tex_id, group) in by_tex {
+            let first = verts.len() as u32;
+            let count = group.len() as u32;
+            verts.extend_from_slice(&group);
+            self.decal_draws.push(GpuDecalDraw {
+                texture: tex_id,
+                first_vertex: first,
+                vertex_count: count,
+            });
+        }
+        if !verts.is_empty() {
+            self.gpu
+                .update_buffer(self.decal_vbo, vertex_slice_bytes(&verts));
+        }
+    }
+
+    /// Upload CPU-simulated particle batches into pooled per-batch instanced VBOs before `render()`.
+    pub fn prepare_particles(
+        &mut self,
+        pool: &ParticlePool,
+        cam_pos: Vec3,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        self.particle_draws.clear();
+        if pool.is_empty() {
+            return;
+        }
+        let (alpha_batches, add_batches) = pool.collect_batches(cam_pos);
+        let mut slot = 0usize;
+        for (additive, list) in [(false, alpha_batches), (true, add_batches)] {
+            for (tex_path, instances) in list {
+                if instances.is_empty() {
+                    continue;
+                }
+                while self.particle_inst_vbos.len() <= slot {
+                    if let Ok(buf) = self.gpu.create_buffer(&BufferDesc {
+                        kind: BufferKind::Vertex,
+                        usage: BufferUsage::Stream,
+                        size: 0,
+                        data: None,
+                        label: "particle_inst_vbo",
+                    }) {
+                        self.particle_inst_vbos.push(buf);
+                    } else {
+                        return;
+                    }
+                }
+                let inst_vbo = self.particle_inst_vbos[slot];
+                slot += 1;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        instances.as_ptr() as *const u8,
+                        instances.len() * size_of::<ParticleInstance>(),
+                    )
+                };
+                self.gpu.update_buffer(inst_vbo, bytes);
+                let (tex_id, has_tex) = match tex_path.as_deref().and_then(|p| {
+                    self.try_get_or_upload_aux_texture(p, vfs, tex_pack, max_tex.min(256), compact_tex)
+                }) {
+                    Some(tid) => (tid, true),
+                    None => (self.white_tex, false),
+                };
+                self.particle_draws.push(GpuParticleDraw {
+                    inst_vbo,
+                    texture: tex_id,
+                    has_tex,
+                    instance_count: instances.len() as u32,
+                    additive,
+                });
+            }
+        }
     }
 
     /// Free all uploaded World LOD GPU buffers and diffuse textures (called on interior entry & `Drop`).
@@ -2849,6 +3242,18 @@ impl Renderer {
                 }
             }
         }
+        for gp in &scene.grass_patches {
+            for b in &gp.batches {
+                collect_batch_tex(b);
+            }
+        }
+        for pe in &scene.particle_emitters {
+            if let Some(p) = pe.emitter.texture_path.as_deref() {
+                if !self.textures.contains_key(p) {
+                    needed.insert(p.to_string());
+                }
+            }
+        }
         self.preload_textures_parallel(&needed, vfs, tex_pack, max_tex, compact_tex);
         if load_pbr && !needed_rgba8.is_empty() {
             // Normal maps carry tangent XY in RG and specular mask in Alpha -> always RGBA8 (non-compact).
@@ -3000,6 +3405,55 @@ impl Renderer {
 
         if scene.water.is_some() || !scene.extra_water_planes.is_empty() {
             self.water = upload_water_planes(&mut self.gpu, scene.water, &scene.extra_water_planes);
+        }
+
+        // 4d. Upload hardware-instanced `GRAS` species meshes & initial instance buffers
+        for gp in &scene.grass_patches {
+            if gp.instances.is_empty() || gp.batches.is_empty() {
+                continue;
+            }
+            let mut g_batches = Vec::with_capacity(gp.batches.len());
+            for batch in &gp.batches {
+                if batch.indices.is_empty() || batch.vertices.is_empty() {
+                    continue;
+                }
+                let gb = self.upload_mesh_batch(
+                    batch,
+                    None,
+                    BufferUsage::Immutable,
+                    vfs,
+                    tex_pack,
+                    max_tex.min(256),
+                    compact_tex,
+                    false,
+                );
+                g_batches.push(gb);
+            }
+            if g_batches.is_empty() {
+                continue;
+            }
+            let inst_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    gp.instances.as_ptr() as *const u8,
+                    gp.instances.len() * size_of::<GrassInstance>(),
+                )
+            };
+            if let Ok(inst_vbo) = self.gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Vertex,
+                usage: BufferUsage::Stream,
+                size: inst_bytes.len(),
+                data: Some(inst_bytes),
+                label: "grass_inst_vbo",
+            }) {
+                self.mem_stats.geometry_vram_bytes += inst_bytes.len();
+                self.grass_patches.push(GpuGrassPatch {
+                    batches: g_batches,
+                    wave_period: gp.wave_period,
+                    all_instances: gp.instances.clone(),
+                    inst_vbo,
+                    uploaded_count: gp.instances.len() as u32,
+                });
+            }
         }
 
         // Evict stale textures only if persistent cache exceeds 96 MiB budget
@@ -4470,6 +4924,40 @@ impl Renderer {
         if !self.lighting.is_interior && !self.has_world_lod() {
             self.ensure_skyline_mesh(camera, params.hour, &env);
         }
+        // Filter & upload tier-budgeted instanced grass buffers before opening the render pass.
+        if self.grass_enabled && !self.grass_patches.is_empty() {
+            let max_dist = if is_desktop {
+                DESKTOP_GRASS_FADE_DIST
+            } else {
+                HANDHELD_GRASS_FADE_DIST
+            };
+            let mut remaining_budget = if is_desktop {
+                usize::MAX
+            } else {
+                HANDHELD_MAX_GRASS_INSTANCES
+            };
+            for gp in &mut self.grass_patches {
+                if remaining_budget == 0 {
+                    gp.uploaded_count = 0;
+                    continue;
+                }
+                let cap = if is_desktop { 0 } else { remaining_budget };
+                let vis = filter_grass_instances_for_tier(&gp.all_instances, camera.pos, max_dist, cap);
+                gp.uploaded_count = vis.len() as u32;
+                if !is_desktop {
+                    remaining_budget = remaining_budget.saturating_sub(vis.len());
+                }
+                if !vis.is_empty() {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            vis.as_ptr() as *const u8,
+                            vis.len() * size_of::<GrassInstance>(),
+                        )
+                    };
+                    self.gpu.update_buffer(gp.inst_vbo, bytes);
+                }
+            }
+        }
         let vfx_vert_count = if let Some(vfx) = params.vfx {
             if !vfx.tracers.is_empty()
                 || !vfx.dynamites.is_empty()
@@ -4666,6 +5154,13 @@ impl Renderer {
             let water_noise_tex = self.water_noise_tex;
             let water_style = &self.water_style;
             let vfx_vbo = self.vfx_vbo;
+            let decal_vbo = self.decal_vbo;
+            let decal_draws = &self.decal_draws;
+            let particle_quad_vbo = self.particle_quad_vbo;
+            let particle_quad_ebo = self.particle_quad_ebo;
+            let particle_draws = &self.particle_draws;
+            let grass_enabled = self.grass_enabled;
+            let grass_patches = &self.grass_patches;
             let skyline_vbo = self.skyline_vbo;
             let skyline_ebo = self.skyline_ebo;
             let skyline_indices = self.skyline_cache.0;
@@ -5004,6 +5499,70 @@ impl Renderer {
                 }
             }
 
+            // Pass 3b: Hardware-instanced `GRAS` alpha-cutout grass (dedicated pipeline, 0 discard in opaque!)
+            if grass_enabled && !grass_patches.is_empty() {
+                let (fade_start, fade_end) = if is_desktop {
+                    (DESKTOP_GRASS_FADE_DIST * 0.72, DESKTOP_GRASS_FADE_DIST)
+                } else {
+                    (HANDHELD_GRASS_FADE_DIST * 0.68, HANDHELD_GRASS_FADE_DIST)
+                };
+                pass.set_pipeline(pipelines.grass);
+                pass.set_uniform(0, &world_frame);
+                for gp in grass_patches {
+                    if gp.uploaded_count == 0 {
+                        continue;
+                    }
+                    let wave_freq = (std::f32::consts::TAU / gp.wave_period.max(2.0)).clamp(0.4, 3.5);
+                    let gu = GrassDrawUniforms {
+                        params: [time_sec, wave_freq, fade_start, fade_end],
+                    };
+                    pass.set_uniform(1, &gu);
+                    for b in &gp.batches {
+                        if b.index_count == 0 {
+                            continue;
+                        }
+                        pass.set_bindings(&Bindings {
+                            vertex_buffers: &[b.vbo, gp.inst_vbo],
+                            index_buffer: Some((b.ebo, IndexType::U32, 0)),
+                            textures: &[b.texture],
+                            ..Default::default()
+                        });
+                        pass.draw_indexed(0, b.index_count, gp.uploaded_count);
+                        stats.draw_calls += 1;
+                        stats.triangles +=
+                            ((b.index_count as usize) / 3) * (gp.uploaded_count as usize);
+                        stats.grass_instances_drawn += gp.uploaded_count as usize;
+                    }
+                }
+            }
+
+            // Pass 4a: Persistent Surface Decals (`IPCT`/`IPDS` + `TXST`, PolygonOffset(-2,-2), LESS_READ, ALPHA)
+            if !decal_draws.is_empty() {
+                let draw_u = WorldDrawUniforms::simple(Mat4::IDENTITY.c, 0.02, false);
+                pass.set_pipeline(pipelines.decal);
+                pass.set_uniform(0, &world_frame);
+                pass.set_uniform(1, &draw_u);
+                for dd in decal_draws {
+                    if dd.vertex_count == 0 {
+                        continue;
+                    }
+                    let tex_slots: &[TextureId] = if is_desktop {
+                        &[dd.texture, flat_normal_tex, black_tex, shadow_tex]
+                    } else {
+                        &[dd.texture]
+                    };
+                    pass.set_bindings(&Bindings {
+                        vertex_buffers: &[decal_vbo],
+                        textures: tex_slots,
+                        ..Default::default()
+                    });
+                    pass.draw(dd.first_vertex, dd.vertex_count, 1);
+                    stats.draw_calls += 1;
+                    stats.triangles += (dd.vertex_count as usize) / 3;
+                    stats.decals_drawn += (dd.vertex_count as usize) / 6;
+                }
+            }
+
             // Pass 4: Data-driven WATR water surface
             if let Some(w) = water {
                 record_water(
@@ -5129,6 +5688,47 @@ impl Renderer {
                 pass.draw(0, vfx_vert_count, 1);
                 stats.draw_calls += 1;
                 stats.triangles += (vfx_vert_count as usize) / 3;
+            }
+
+            // Pass 5c: GPU-instanced `NiPSys` / `ADDN` / combat billboard particles (alpha & additive)
+            if !particle_draws.is_empty() {
+                let cam_r = camera.right();
+                let cam_u = camera.up();
+                for pd in particle_draws {
+                    if pd.instance_count == 0 {
+                        continue;
+                    }
+                    let pu = ParticleFrameUniforms {
+                        view_proj: vp.c,
+                        cam_right: [cam_r.x, cam_r.y, cam_r.z, 0.0],
+                        cam_up: [cam_u.x, cam_u.y, cam_u.z, 0.0],
+                        cam_pos_flags: [
+                            camera.pos.x,
+                            camera.pos.y,
+                            camera.pos.z,
+                            if pd.has_tex { 1.0 } else { 0.0 },
+                        ],
+                        fog_color: [fog_color[0], fog_color[1], fog_color[2], 1.0],
+                        fog_params: [fog_near, fog_far, 0.0, 0.0],
+                    };
+                    pass.set_pipeline(if pd.additive {
+                        pipelines.particle_additive
+                    } else {
+                        pipelines.particle_alpha
+                    });
+                    pass.set_uniform(0, &pu);
+                    pass.set_bindings(&Bindings {
+                        vertex_buffers: &[particle_quad_vbo, pd.inst_vbo],
+                        index_buffer: Some((particle_quad_ebo, IndexType::U32, 0)),
+                        textures: &[pd.texture],
+                        ..Default::default()
+                    });
+                    pass.draw_indexed(0, 6, pd.instance_count);
+                    stats.draw_calls += 1;
+                    stats.triangles += 2 * (pd.instance_count as usize);
+                    stats.particles_drawn += pd.instance_count as usize;
+                }
+                pass.set_uniform(0, &world_frame);
             }
 
             // Pass 6: First-Person Skinned Arms + Pip-Boy 3000 + Bone-Aligned Weapon Viewmodel
@@ -6158,7 +6758,15 @@ impl Drop for Renderer {
         self.gpu.destroy_texture(self.black_tex);
         self.gpu.destroy_texture(self.white_shadow_tex);
         self.gpu.destroy_texture(self.procedural_water_noise_tex);
+        self.gpu.destroy_texture(self.procedural_bullet_decal_tex);
+        self.gpu.destroy_texture(self.procedural_blood_decal_tex);
         self.gpu.destroy_buffer(self.vfx_vbo);
+        self.gpu.destroy_buffer(self.decal_vbo);
+        self.gpu.destroy_buffer(self.particle_quad_vbo);
+        self.gpu.destroy_buffer(self.particle_quad_ebo);
+        for pb in self.particle_inst_vbos.drain(..) {
+            self.gpu.destroy_buffer(pb);
+        }
         self.gpu.destroy_buffer(self.skyline_vbo);
         self.gpu.destroy_buffer(self.skyline_ebo);
         self.pipelines.destroy(&mut self.gpu);
@@ -6426,6 +7034,93 @@ fn upload_procedural_water_noise(gpu: &mut GfxDevice) -> Result<TextureId, Strin
         }],
         generate_mipmaps: true,
         label: "procedural_water_noise",
+    })
+}
+
+/// Procedural `64×64` bullet-hole / crater fallback decal texture when `TXST::diffuse` is absent.
+fn upload_procedural_bullet_decal(gpu: &mut GfxDevice) -> Result<TextureId, String> {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    for y in 0..N {
+        let ny = (y as f32 + 0.5) / (N as f32) * 2.0 - 1.0;
+        for x in 0..N {
+            let nx = (x as f32 + 0.5) / (N as f32) * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let ang = ny.atan2(nx);
+            let crack = ((ang * 7.0).sin().abs().powf(6.0) + (ang * 11.0 + 1.1).cos().abs().powf(8.0))
+                * 0.22;
+            let off = (y * N + x) * 4;
+            if r < 0.28 {
+                // Dark central bullet impact hole
+                rgba[off] = 18;
+                rgba[off + 1] = 16;
+                rgba[off + 2] = 15;
+                rgba[off + 3] = 242;
+            } else if r < 0.85 {
+                let ring = 1.0 - ((r - 0.28) / 0.57).clamp(0.0, 1.0);
+                let rim = ((r - 0.34).abs() * 8.0).min(1.0);
+                let lum = (38.0 + (1.0 - rim) * 65.0 - crack * 50.0).clamp(15.0, 140.0) as u8;
+                let alpha = ((ring * ring * 0.88 + crack * ring * 0.65).clamp(0.0, 1.0) * 255.0)
+                    .round() as u8;
+                rgba[off] = lum;
+                rgba[off + 1] = (lum as f32 * 0.94) as u8;
+                rgba[off + 2] = (lum as f32 * 0.86) as u8;
+                rgba[off + 3] = alpha;
+            }
+        }
+    }
+    gpu.create_texture(&TextureDesc {
+        width: N as u32,
+        height: N as u32,
+        format: TextureFormat::Rgba8,
+        sampler: SamplerDesc::linear_clamp(),
+        mips: &[TextureMip {
+            width: N as u32,
+            height: N as u32,
+            data: &rgba,
+        }],
+        generate_mipmaps: false,
+        label: "procedural_bullet_decal",
+    })
+}
+
+/// Procedural `64×64` organic crimson blood-splatter fallback decal texture.
+fn upload_procedural_blood_decal(gpu: &mut GfxDevice) -> Result<TextureId, String> {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    for y in 0..N {
+        let ny = (y as f32 + 0.5) / (N as f32) * 2.0 - 1.0;
+        for x in 0..N {
+            let nx = (x as f32 + 0.5) / (N as f32) * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let ang = ny.atan2(nx);
+            let lobe = 0.62
+                + 0.16 * (ang * 5.0).sin()
+                + 0.11 * (ang * 9.0 + 0.7).cos()
+                + 0.08 * (ang * 13.0 - 0.4).sin();
+            let off = (y * N + x) * 4;
+            if r < lobe {
+                let t = (1.0 - r / lobe).clamp(0.0, 1.0);
+                let edge = (t * 3.2).clamp(0.0, 1.0);
+                rgba[off] = (115.0 + t * 55.0).clamp(0.0, 255.0) as u8;
+                rgba[off + 1] = (10.0 + t * 14.0) as u8;
+                rgba[off + 2] = (10.0 + t * 12.0) as u8;
+                rgba[off + 3] = (edge * 235.0).round() as u8;
+            }
+        }
+    }
+    gpu.create_texture(&TextureDesc {
+        width: N as u32,
+        height: N as u32,
+        format: TextureFormat::Rgba8,
+        sampler: SamplerDesc::linear_clamp(),
+        mips: &[TextureMip {
+            width: N as u32,
+            height: N as u32,
+            data: &rgba,
+        }],
+        generate_mipmaps: false,
+        label: "procedural_blood_decal",
     })
 }
 

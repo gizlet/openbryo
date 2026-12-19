@@ -2101,6 +2101,8 @@ mod tests {
             markers,
             triggers: Vec::new(),
             sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -2195,6 +2197,7 @@ mod tests {
                 packages: vec![0x0050_0001],
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
+                fggs: None, fgga: None, fgts: None,
             },
         );
 
