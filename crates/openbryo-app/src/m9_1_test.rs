@@ -120,9 +120,9 @@ pub fn run_test_m9_1(
     let t0 = Instant::now();
     println!("=== Milestone M9.1 E2E Verification ===");
 
-    if PACK_SCHEMA_VERSION != 26 {
+    if PACK_SCHEMA_VERSION < 26 {
         return Err(format!(
-            "expected PACK_SCHEMA_VERSION == 26, got {PACK_SCHEMA_VERSION}"
+            "expected PACK_SCHEMA_VERSION >= 26, got {PACK_SCHEMA_VERSION}"
         ));
     }
     if BMDT_PIPBOY != (1 << 6) {

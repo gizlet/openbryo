@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use openbryo_formats::esm::{EsmIndex, LandData};
 use openbryo_formats::math::{Aabb, Vec3};
 
-use crate::{AlphaMode, MeshBatch, Vertex};
+use crate::{AlphaMode, MaterialProps, MeshBatch, Vertex};
 
 pub const CELL_SIZE: f32 = 4096.0;
 pub const GRID_STEP: f32 = 128.0;
@@ -116,12 +116,15 @@ pub fn build_land_batches(
         let (x0, y0) = quadrant_origin(quad);
 
         // 1. Base opaque layer (BTXT)
-        let base_tex = land
+        let base_ltex_id = land
             .base_textures
             .iter()
             .rfind(|b| b.quadrant == quad)
-            .and_then(|b| esm.resolve_ltex_diffuse(b.ltex_id))
+            .map(|b| b.ltex_id);
+        let base_tex = base_ltex_id
+            .and_then(|id| esm.resolve_ltex_diffuse(id))
             .or_else(|| fallback_tex.clone());
+        let base_normal = base_ltex_id.and_then(|id| esm.resolve_ltex_normal(id));
 
         let mut verts = Vec::with_capacity(17 * 17);
         let mut aabb = Aabb::EMPTY;
@@ -168,6 +171,10 @@ pub fn build_land_batches(
             layer: -1,
             aabb,
             max_draw_dist: 0.0,
+            material: MaterialProps {
+                normal_map: base_normal,
+                ..Default::default()
+            },
         });
 
         // 2. Alpha overlay splat layers (ATXT + VTXT), sorted by layer index.
@@ -247,6 +254,7 @@ pub fn build_land_batches(
             }
 
             if !s_indices.is_empty() {
+                let splat_normal = esm.resolve_ltex_normal(splat.ltex_id);
                 out.push(MeshBatch {
                     vertices: s_verts,
                     indices: s_indices,
@@ -257,6 +265,10 @@ pub fn build_land_batches(
                     layer: splat.layer,
                     aabb: s_aabb,
                     max_draw_dist: 0.0,
+                    material: MaterialProps {
+                        normal_map: splat_normal,
+                        ..Default::default()
+                    },
                 });
             }
         }

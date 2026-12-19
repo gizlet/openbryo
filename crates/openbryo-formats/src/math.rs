@@ -518,6 +518,33 @@ impl Mat4 {
         }
     }
 
+    /// Right-handed OpenGL orthographic projection (clip Z in `[-1, 1]`).
+    pub fn ortho(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> Self {
+        let rl = (right - left).max(1e-5);
+        let tb = (top - bottom).max(1e-5);
+        let fn_ = (z_far - z_near).max(1e-5);
+        Self {
+            c: [
+                2.0 / rl,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2.0 / tb,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -2.0 / fn_,
+                0.0,
+                -(right + left) / rl,
+                -(top + bottom) / tb,
+                -(z_far + z_near) / fn_,
+                1.0,
+            ],
+        }
+    }
+
     /// Right-handed look-at view matrix.
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let f = target.sub(eye).normalize_or_z();

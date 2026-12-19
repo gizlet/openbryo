@@ -6,6 +6,7 @@ use std::mem::size_of;
 use game_kit_gfx::impl_gfx_pod;
 
 pub const MAX_POINT_LIGHTS: usize = 8;
+pub const MAX_SKIN_BONES: usize = 96;
 
 #[rustfmt::skip]
 #[allow(dead_code)]
@@ -14,10 +15,40 @@ mod generated;
 
 pub use generated::*;
 
+/// Compact 8-byte per-vertex GPU skinning attribute stream (`slot 1`, immutable).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SkinVertex {
+    /// Up to 4 bone palette indices (`0..96`).
+    pub bone_indices: [u8; 4],
+    /// Normalized 8-bit bone weights (`VertexFormat::UByte4Norm`, summing to ~255).
+    pub bone_weights: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SkinBonesUniforms {
+    /// Up to 96 bones stored as 3 row-major `vec4` rows each (`288 * 16 = 4,608` bytes).
+    pub mats: [[f32; 4]; MAX_SKIN_BONES * 3],
+}
+
+impl Default for SkinBonesUniforms {
+    fn default() -> Self {
+        let mut mats = [[0.0f32; 4]; MAX_SKIN_BONES * 3];
+        for i in 0..MAX_SKIN_BONES {
+            mats[i * 3] = [1.0, 0.0, 0.0, 0.0];
+            mats[i * 3 + 1] = [0.0, 1.0, 0.0, 0.0];
+            mats[i * 3 + 2] = [0.0, 0.0, 1.0, 0.0];
+        }
+        Self { mats }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WorldFrameUniforms {
     pub view_proj: [f32; 16],
+    pub light_view_proj: [f32; 16],
     pub cam_pos: [f32; 4],
     pub sun_dir: [f32; 4],
     pub sun_color: [f32; 4],
@@ -27,16 +58,76 @@ pub struct WorldFrameUniforms {
     pub fog_color: [f32; 4],
     /// `(fog_near, fog_far, num_lights, 0.0)`
     pub fog_params: [f32; 4],
+    /// `(shadow_mode: 0=off 1=GL 2=VK_flipY, shadow_bias, shadow_fade_dist, inv_shadow_res)`
+    pub shadow_params: [f32; 4],
     pub light_rel_rad: [[f32; 4]; MAX_POINT_LIGHTS],
     pub light_col_int: [[f32; 4]; MAX_POINT_LIGHTS],
+    pub light_falloff: [[f32; 4]; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WorldDrawUniforms {
     pub model: [f32; 16],
-    /// `(alpha_ref, unlit, 0.0, 0.0)`
+    /// `(alpha_ref, unlit, efsh_edge_falloff, 0.0)`
     pub params: [f32; 4],
+    /// `(emissive_r, emissive_g, emissive_b, spec_strength)`
+    pub emissive_spec: [f32; 4],
+    /// `(glossiness, has_normal_map, has_glow_map, env_scale)`
+    pub mat_params: [f32; 4],
+    /// `(r, g, b, alpha)`
+    pub efsh_fill: [f32; 4],
+    /// `(r, g, b, alpha)`
+    pub efsh_edge: [f32; 4],
+}
+
+impl WorldDrawUniforms {
+    #[inline]
+    pub fn simple(model: [f32; 16], alpha_ref: f32, unlit: bool) -> Self {
+        Self {
+            model,
+            params: [alpha_ref, if unlit { 1.0 } else { 0.0 }, 1.5, 0.0],
+            emissive_spec: [0.0; 4],
+            mat_params: [16.0, 0.0, 0.0, 0.0],
+            efsh_fill: [0.0; 4],
+            efsh_edge: [0.0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShadowUniforms {
+    pub light_view_proj: [f32; 16],
+    pub model: [f32; 16],
+    /// `(alpha_ref, 0.0, 0.0, 0.0)`
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BloomUniforms {
+    /// `(texel_x, texel_y, threshold, soft_knee)`
+    pub params: [f32; 4],
+    /// `(dir_x, dir_y, origin_top_left, intensity)`
+    pub dir_flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PostFxUniforms {
+    /// `(origin_top_left, bloom_strength, blur_strength, vignette_strength)`
+    pub flags: [f32; 4],
+    /// `(saturation, brightness, contrast, tint_amount)`
+    pub imgs_grade: [f32; 4],
+    /// `(tint_r, tint_g, tint_b, splatter_alpha)`
+    pub imgs_tint: [f32; 4],
+    /// `(fade_r, fade_g, fade_b, fade_a)`
+    pub imad_fade: [f32; 4],
+    /// `(tint_r, tint_g, tint_b, tint_a)`
+    pub imad_tint: [f32; 4],
+    /// `(inv_w, inv_h, 0.0, 0.0)`
+    pub texel: [f32; 4],
 }
 
 #[repr(C)]
@@ -45,7 +136,7 @@ pub struct SkyUniforms {
     pub cam_forward: [f32; 4],
     pub cam_right: [f32; 4],
     pub cam_up: [f32; 4],
-    /// `(proj_scale_x, proj_scale_y, night_factor, 0.0)`
+    /// `(proj_scale_x, proj_scale_y, night_factor, time_sec)`
     pub proj_night: [f32; 4],
     pub sun_dir: [f32; 4],
     pub sun_color: [f32; 4],
@@ -53,6 +144,10 @@ pub struct SkyUniforms {
     pub sky_top: [f32; 4],
     pub sky_mid: [f32; 4],
     pub sky_horizon: [f32; 4],
+    /// `(r, g, b, cloud_speed)`
+    pub clouds_lower: [f32; 4],
+    /// `(r, g, b, cloud_coverage)`
+    pub clouds_upper: [f32; 4],
 }
 
 #[repr(C)]
@@ -65,8 +160,14 @@ pub struct WaterUniforms {
     pub sun_color: [f32; 4],
     pub sky_color: [f32; 4],
     pub fog_color: [f32; 4],
-    /// `(fog_near, fog_far, 0.0, 0.0)`
+    /// `(world_fog_near, world_fog_far, water_fog_near, water_fog_far)`
     pub fog_range: [f32; 4],
+    /// `(shallow_r, shallow_g, shallow_b, opacity)`
+    pub shallow_color: [f32; 4],
+    /// `(deep_r, deep_g, deep_b, reflective)`
+    pub deep_color: [f32; 4],
+    /// `(refl_r, refl_g, refl_b, has_noise_tex)`
+    pub reflection_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -93,8 +194,13 @@ pub struct BackdropUniforms {
 }
 
 impl_gfx_pod!(
+    SkinVertex,
+    SkinBonesUniforms,
     WorldFrameUniforms,
     WorldDrawUniforms,
+    ShadowUniforms,
+    BloomUniforms,
+    PostFxUniforms,
     SkyUniforms,
     WaterUniforms,
     HudUniforms,
@@ -103,11 +209,72 @@ impl_gfx_pod!(
 );
 
 const _: () = {
-    assert!(size_of::<WorldFrameUniforms>() == 448);
-    assert!(size_of::<WorldDrawUniforms>() == 80);
-    assert!(size_of::<SkyUniforms>() == 160);
-    assert!(size_of::<WaterUniforms>() == 160);
+    assert!(size_of::<SkinVertex>() == 8);
+    assert!(size_of::<SkinBonesUniforms>() == 4608);
+    assert!(size_of::<WorldFrameUniforms>() == 560);
+    assert!(size_of::<WorldDrawUniforms>() == 144);
+    assert!(size_of::<ShadowUniforms>() == 144);
+    assert!(size_of::<BloomUniforms>() == 32);
+    assert!(size_of::<PostFxUniforms>() == 96);
+    assert!(size_of::<SkyUniforms>() == 192);
+    assert!(size_of::<WaterUniforms>() == 208);
     assert!(size_of::<HudUniforms>() == 16);
     assert!(size_of::<BlitUniforms>() == 16);
     assert!(size_of::<BackdropUniforms>() == 32);
 };
+
+/// Inspect a little-endian SPIR-V fragment binary for `OpKill` (252) or
+/// `OpDemoteToHelperInvocation` (5380) / `OpTerminateInvocation` (4416).
+pub fn spirv_contains_discard(spv: &[u8]) -> bool {
+    if spv.len() < 20 || spv.len() % 4 != 0 {
+        return false;
+    }
+    let mut i = 5usize; // skip 5-word SPIR-V header
+    let nwords = spv.len() / 4;
+    while i < nwords {
+        let word = u32::from_le_bytes([
+            spv[i * 4],
+            spv[i * 4 + 1],
+            spv[i * 4 + 2],
+            spv[i * 4 + 3],
+        ]);
+        let wc = (word >> 16) as usize;
+        let op = word & 0xFFFF;
+        if op == 252 || op == 4416 || op == 5380 {
+            return true;
+        }
+        if wc == 0 {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STRICT MALI-G31 INVARIANT: Handheld opaque fragment shaders MUST contain ZERO `discard`
+    /// instructions across GLSL 300 es, GLSL 330 core, and SPIR-V so hardware Early-Z stays intact.
+    #[test]
+    fn mali_g31_handheld_opaque_shaders_contain_zero_discard() {
+        for (name, desc) in [
+            ("WORLD_HANDHELD_OPAQUE", &WORLD_HANDHELD_OPAQUE),
+            ("WORLD_HANDHELD_SKINNED_OPAQUE", &WORLD_HANDHELD_SKINNED_OPAQUE),
+        ] {
+            assert!(
+                !desc.glsl300es_frag.contains("discard"),
+                "{name} GLSL 300 es fragment shader must not contain `discard`"
+            );
+            assert!(
+                !desc.glsl330_frag.contains("discard"),
+                "{name} GLSL 330 core fragment shader must not contain `discard`"
+            );
+            assert!(
+                !spirv_contains_discard(desc.spirv_frag),
+                "{name} SPIR-V fragment shader must not contain OpKill/OpDemote/OpTerminate"
+            );
+        }
+    }
+}

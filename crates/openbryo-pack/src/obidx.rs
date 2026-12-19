@@ -12,7 +12,7 @@ use openbryo_formats::esm::{
     BodyPartEntry, BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta,
     ChalRecord, ChipRecord, ClasRecord, ClmtRecord, CmnyRecord, CompiledScript, Condition,
     ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic,
-    DoorOwner, DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction,
+    DoorOwner, DoorPortalRecord, EfshRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction,
     FactionRecord, FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord,
     IdleMarkerRecord, IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
     IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
@@ -468,6 +468,12 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(r.form_id);
         w.write_str(&r.edid);
         w.write_opt_str(r.diffuse.as_deref());
+        // Pack v27+: TX01..TX05 normal/env_mask/glow/height/env_map paths
+        w.write_opt_str(r.normal_map.as_deref());
+        w.write_opt_str(r.env_mask.as_deref());
+        w.write_opt_str(r.glow_map.as_deref());
+        w.write_opt_str(r.height_map.as_deref());
+        w.write_opt_str(r.env_map.as_deref());
     }
 
     // 21. LandTextures
@@ -1558,6 +1564,22 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&note.text);
     }
 
+    // 80. `EFSH` Effect Shaders (Pack v27+)
+    let efsh_keys = sorted_keys(&esm.effect_shaders);
+    w.write_u32(efsh_keys.len() as u32);
+    for k in efsh_keys {
+        let ef = &esm.effect_shaders[&k];
+        w.write_u32(ef.form_id);
+        w.write_str(&ef.edid);
+        w.write_u32(ef.flags);
+        w.write_bytes(&ef.fill_color);
+        w.write_f32(ef.fill_alpha_ratio);
+        w.write_bytes(&ef.edge_color);
+        w.write_f32(ef.edge_alpha_ratio);
+        w.write_f32(ef.edge_falloff);
+        w.write_f32(ef.pulse_freq);
+    }
+
     w.into_bytes()
 }
 
@@ -2352,12 +2374,28 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let form_id = r.read_u32()?;
         let edid = r.read_str()?;
         let diffuse = r.read_opt_str()?;
+        let (normal_map, env_mask, glow_map, height_map, env_map) = if version >= 27 {
+            (
+                r.read_opt_str()?,
+                r.read_opt_str()?,
+                r.read_opt_str()?,
+                r.read_opt_str()?,
+                r.read_opt_str()?,
+            )
+        } else {
+            (None, None, None, None, None)
+        };
         texture_sets.insert(
             form_id,
             TextureSet {
                 form_id,
                 edid,
                 diffuse,
+                normal_map,
+                env_mask,
+                glow_map,
+                height_map,
+                env_map,
             },
         );
     }
@@ -4091,6 +4129,37 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    let mut effect_shaders = HashMap::new();
+    if version >= 27 && r.remaining() >= 4 {
+        let en = r.read_u32()? as usize;
+        effect_shaders.reserve(en.min(4096));
+        for _ in 0..en {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let flags = r.read_u32()?;
+            let fill_color = r.read_array::<4>()?;
+            let fill_alpha_ratio = r.read_f32()?;
+            let edge_color = r.read_array::<4>()?;
+            let edge_alpha_ratio = r.read_f32()?;
+            let edge_falloff = r.read_f32()?;
+            let pulse_freq = r.read_f32()?;
+            effect_shaders.insert(
+                form_id,
+                EfshRecord {
+                    form_id,
+                    edid,
+                    flags,
+                    fill_color,
+                    fill_alpha_ratio,
+                    edge_color,
+                    edge_alpha_ratio,
+                    edge_falloff,
+                    pulse_freq,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -4177,7 +4246,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_idle_markers(idle_markers)
     .with_talking_activators(talking_activators)
     .with_radio_transmitters(radio_transmitters)
-    .with_notes(notes))
+    .with_notes(notes)
+    .with_effect_shaders(effect_shaders))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.

@@ -21,7 +21,7 @@ use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
 use openbryo_world::scene::{
     build_local_nif_batches, load_scene_for_packing, CellTarget, NifCache, Scene, SceneBuildOutput,
 };
-use openbryo_world::{AlphaMode, MeshBatch, Vertex};
+use openbryo_world::{AlphaMode, MaterialKey, MaterialProps, MeshBatch, Vertex};
 
 use crate::etc2::{encode_etc2_mipchain, EncodedEtc2Texture, Etc2Format};
 use crate::manifest::{PackManifest, PackedCellEntry};
@@ -726,6 +726,37 @@ impl LodPackMode {
     }
 }
 
+/// Optional PBR auxiliary texture packing mode (`--pbr-maps none|glow|all`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PbrMapsMode {
+    /// Pack diffuse maps only (smallest handheld pack).
+    None,
+    /// Pack diffuse + glow maps (`*_g.dds`) so Strip neon signs & Pip-Boy glow in packed mode.
+    #[default]
+    Glow,
+    /// Pack diffuse + glow + normal (`*_n.dds`) + env mask maps for Desktop-tier packed playback.
+    All,
+}
+
+impl PbrMapsMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "glow" | "default" => Some(Self::Glow),
+            "all" | "full" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Glow => "glow",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PackConfig {
     pub input: PathBuf,
@@ -781,6 +812,8 @@ pub struct PackConfig {
     pub pack_sfx: Option<bool>,
     /// Optional max byte size (MiB) per `voices*.obvox` / `voices*.oblip` shard before rotating.
     pub max_archive_mb: Option<u32>,
+    /// Optional auxiliary PBR map packing mode (`--pbr-maps none|glow|all`, default `glow`).
+    pub pbr_maps: PbrMapsMode,
 }
 
 impl PackConfig {
@@ -816,6 +849,7 @@ impl PackConfig {
             continue_on_cell_error: false,
             pack_sfx: None,
             max_archive_mb: None,
+            pbr_maps: PbrMapsMode::Glow,
         }
     }
 }
@@ -1263,6 +1297,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         let baked = match bake_and_write_instanced_cell(
             built,
             cfg.lod_ratio,
+            cfg.pbr_maps,
             &vfs,
             &esm,
             &mut shared_nif_cache,
@@ -1375,6 +1410,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             let baked = match bake_and_write_instanced_cell(
                 built,
                 cfg.lod_ratio,
+                cfg.pbr_maps,
                 &vfs,
                 &esm,
                 &mut shared_nif_cache,
@@ -1523,7 +1559,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         if !seen_mesh_paths.insert(norm.clone()) {
             continue;
         }
-        if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, &mut needed_textures) {
+        if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, cfg.pbr_maps, &mut needed_textures) {
             packed_meshes.push(pm);
         }
         // Pack optional `WEAP::WNAM` 1st-person static viewmodel mesh when present.
@@ -1531,7 +1567,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             if let Some(fp_path) = esm.base_objects.get(&stat_id).and_then(|b| b.model.as_deref()) {
                 let fp_norm = normalize_vfs_path(fp_path);
                 if !fp_norm.is_empty() && seen_mesh_paths.insert(fp_norm.clone()) {
-                    if let Some(pm) = bake_viewmodel_mesh(&vfs, &fp_norm, &mut needed_textures) {
+                    if let Some(pm) =
+                        bake_viewmodel_mesh(&vfs, &fp_norm, cfg.pbr_maps, &mut needed_textures)
+                    {
                         packed_meshes.push(pm);
                     }
                 }
@@ -1545,7 +1583,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     ] {
         let norm = normalize_vfs_path(fp_hand);
         if seen_mesh_paths.insert(norm.clone()) {
-            if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, &mut needed_textures) {
+            if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, cfg.pbr_maps, &mut needed_textures) {
                 packed_meshes.push(pm);
             }
         }
@@ -2385,6 +2423,7 @@ struct RegisteredBatchSpec {
     double_sided: bool,
     unlit: bool,
     layer: i16,
+    material_key: MaterialKey,
 }
 
 #[derive(Clone)]
@@ -2416,6 +2455,7 @@ impl StaticMeshRegistry {
         alt_textures: &[(u16, String)],
         lod_bucket: u8,
         lod_ratio: f32,
+        pbr_maps: PbrMapsMode,
         needed_textures: &mut HashSet<String>,
     ) -> Result<Option<&RegisteredStaticMesh>> {
         let key = StaticMeshKey {
@@ -2470,12 +2510,14 @@ impl StaticMeshRegistry {
                         if let Some(tp) = &b.texture_path {
                             needed_textures.insert(normalize_vfs_path(tp));
                         }
+                        collect_material_textures(&b.material, pbr_maps, needed_textures);
                         specs.push(RegisteredBatchSpec {
                             texture: b.texture_path.clone(),
                             alpha_mode: b.alpha_mode,
                             double_sided: b.double_sided,
                             unlit: b.unlit,
                             layer: b.layer,
+                            material_key: b.material.key(),
                         });
                     }
                     if !union_aabb.is_valid() {
@@ -2535,6 +2577,7 @@ struct BakedCellSummary {
 fn bake_and_write_instanced_cell(
     mut built: SceneBuildOutput,
     lod_ratio: f32,
+    pbr_maps: PbrMapsMode,
     vfs: &Vfs,
     esm: &EsmIndex,
     nif_cache: &mut NifCache,
@@ -2567,6 +2610,7 @@ fn bake_and_write_instanced_cell(
             double_sided: b.double_sided,
             unlit: b.unlit,
             layer: b.layer,
+            material_key: b.material.key(),
         });
     }
 
@@ -2587,6 +2631,7 @@ fn bake_and_write_instanced_cell(
             &p.alt_textures,
             lod_bucket,
             lod_ratio,
+            pbr_maps,
             needed_textures,
         )? else {
             continue;
@@ -2611,6 +2656,7 @@ fn bake_and_write_instanced_cell(
                     double_sided: spec.double_sided,
                     unlit: spec.unlit,
                     layer: spec.layer,
+                    material_key: spec.material_key.clone(),
                 });
             }
             inst_tris_after += reg.triangle_count;
@@ -2639,6 +2685,7 @@ fn bake_and_write_instanced_cell(
             &ip.alt_textures,
             0,
             lod_ratio,
+            pbr_maps,
             needed_textures,
         )? {
             item_merged_dc.insert(ip.refr_form_id, reg.batch_specs.len());
@@ -2658,6 +2705,7 @@ fn bake_and_write_instanced_cell(
         &built.scene,
         esm,
         vfs,
+        pbr_maps,
         needed_textures,
         needed_sfx,
         needed_weapon_ids,
@@ -2758,11 +2806,32 @@ fn sanitize_key(s: &str) -> String {
         .collect()
 }
 
+fn collect_material_textures(
+    mat: &MaterialProps,
+    pbr_maps: PbrMapsMode,
+    textures: &mut HashSet<String>,
+) {
+    if matches!(pbr_maps, PbrMapsMode::Glow | PbrMapsMode::All) {
+        if let Some(p) = &mat.glow_map {
+            textures.insert(normalize_vfs_path(p));
+        }
+    }
+    if matches!(pbr_maps, PbrMapsMode::All) {
+        if let Some(p) = &mat.normal_map {
+            textures.insert(normalize_vfs_path(p));
+        }
+        if let Some(p) = &mat.env_mask {
+            textures.insert(normalize_vfs_path(p));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_scene_assets(
     scene: &Scene,
     esm: &EsmIndex,
     vfs: &Vfs,
+    pbr_maps: PbrMapsMode,
     textures: &mut HashSet<String>,
     sfx: &mut HashSet<String>,
     weapon_ids: &mut HashSet<u32>,
@@ -2774,6 +2843,7 @@ fn collect_scene_assets(
         if let Some(p) = &b.texture_path {
             textures.insert(normalize_vfs_path(p));
         }
+        collect_material_textures(&b.material, pbr_maps, textures);
     }
     for sd in &scene.swing_doors {
         if let Some(p) = &sd.open_sound_path {
@@ -2787,6 +2857,7 @@ fn collect_scene_assets(
                 if let Some(p) = &b.texture_path {
                     textures.insert(normalize_vfs_path(p));
                 }
+                collect_material_textures(&b.material, pbr_maps, textures);
             }
         }
     }
@@ -2817,6 +2888,7 @@ fn collect_scene_assets(
             if let Some(p) = &b.texture_path {
                 textures.insert(normalize_vfs_path(p));
             }
+            collect_material_textures(&b.material, pbr_maps, textures);
         }
         for &(fid, _) in &a.loot_items {
             if esm.weapons.contains_key(&fid) {
@@ -2836,6 +2908,7 @@ fn collect_scene_assets(
             if let Some(p) = &b.texture_path {
                 textures.insert(normalize_vfs_path(p));
             }
+            collect_material_textures(&b.material, pbr_maps, textures);
         }
     }
     for tb in &scene.target_bottles {
@@ -2843,6 +2916,7 @@ fn collect_scene_assets(
             if let Some(p) = &b.texture_path {
                 textures.insert(normalize_vfs_path(p));
             }
+            collect_material_textures(&b.material, pbr_maps, textures);
         }
     }
     for d in &scene.doors {
@@ -2867,6 +2941,7 @@ fn collect_scene_assets(
 fn bake_viewmodel_mesh(
     vfs: &Vfs,
     norm_path: &str,
+    pbr_maps: PbrMapsMode,
     needed_textures: &mut HashSet<String>,
 ) -> Option<PackedMesh> {
     let bytes = vfs.read(norm_path).ok()?;
@@ -2913,6 +2988,8 @@ fn bake_viewmodel_mesh(
                 color: mesh.colors[i],
             });
         }
+        let material = MaterialProps::from_nif_mesh(mesh);
+        collect_material_textures(&material, pbr_maps, needed_textures);
         batches.push(MeshBatch {
             vertices: verts,
             indices: mesh.indices.clone(),
@@ -2923,6 +3000,7 @@ fn bake_viewmodel_mesh(
             layer: 0,
             aabb: sub_aabb,
             max_draw_dist: 0.0,
+            material,
         });
     }
 

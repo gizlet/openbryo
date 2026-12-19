@@ -1982,6 +1982,9 @@ pub struct WeatherAtmosphere {
     pub sky_top: [f32; 3],
     pub sky_mid: [f32; 3],
     pub sky_horizon: [f32; 3],
+    pub clouds_lower: [f32; 3],
+    pub clouds_upper: [f32; 3],
+    pub cloud_speed: f32,
     pub ground_color: [f32; 3],
     pub sun_color: [f32; 3],
     pub ambient_color: [f32; 3],
@@ -2242,6 +2245,9 @@ impl WeatherEngine {
                         sky_top: lerp3(prev.sky_top, cur.sky_top, s),
                         sky_mid: lerp3(prev.sky_mid, cur.sky_mid, s),
                         sky_horizon: lerp3(prev.sky_horizon, cur.sky_horizon, s),
+                        clouds_lower: lerp3(prev.clouds_lower, cur.clouds_lower, s),
+                        clouds_upper: lerp3(prev.clouds_upper, cur.clouds_upper, s),
+                        cloud_speed: prev.cloud_speed + (cur.cloud_speed - prev.cloud_speed) * s,
                         ground_color: lerp3(prev.ground_color, cur.ground_color, s),
                         sun_color: lerp3(prev.sun_color, cur.sun_color, s),
                         ambient_color: lerp3(prev.ambient_color, cur.ambient_color, s),
@@ -2305,6 +2311,8 @@ fn sample_single_wthr(w: &WthrRecord, hour: f32) -> WeatherAtmosphere {
     let mut sky_top = eval_slot(w.sky_upper);
     let mut sky_mid = eval_slot(w.sky_lower);
     let mut sky_horizon = eval_slot(w.horizon);
+    let clouds_lower = eval_slot(w.clouds_lower);
+    let clouds_upper = eval_slot(w.clouds_upper);
     let mut sun_color = eval_slot(w.sunlight);
     let mut ambient_color = eval_slot(w.ambient);
     let mut fog_color = eval_slot(w.fog);
@@ -2350,6 +2358,9 @@ fn sample_single_wthr(w: &WthrRecord, hour: f32) -> WeatherAtmosphere {
         sky_top,
         sky_mid,
         sky_horizon,
+        clouds_lower,
+        clouds_upper,
+        cloud_speed: (w.cloud_speed as f32) / 255.0,
         ground_color,
         sun_color,
         ambient_color,

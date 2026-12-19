@@ -14,9 +14,17 @@ pub const HAVOK_TO_NIF: f32 = 6.999125;
 const NODE_FLAG_HIDDEN: u16 = 0x0001;
 const ALPHA_FLAG_BLEND: u16 = 0x0001;
 const ALPHA_FLAG_TEST: u16 = 0x0200;
-const SF2_DOUBLE_SIDED: u32 = 1 << 4;
-const SF2_VERTEX_COLORS: u32 = 1 << 5;
-const SF_VERTEX_COLORS: u32 = 1 << 25;
+/// `BSShaderPPLightingProperty` shader_flags bits (FO3/FNV NIF 20.2.0.7 uver=11 uver2=34).
+pub const SF_SPECULAR: u32 = 1 << 0;
+pub const SF_SKINNED: u32 = 1 << 1;
+pub const SF_ENVIRONMENT_MAPPING: u32 = 1 << 7;
+pub const SF_FACEGEN: u32 = 1 << 10;
+pub const SF_WINDOW_ENVIRONMENT_MAPPING: u32 = 1 << 21;
+pub const SF_VERTEX_COLORS: u32 = 1 << 25;
+pub const SF2_DOUBLE_SIDED: u32 = 1 << 4;
+pub const SF2_VERTEX_COLORS: u32 = 1 << 5;
+pub const SF2_GLOW_MAP: u32 = 1 << 6;
+const SHADER_TYPE_SKIN: u32 = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NifAlphaMode {
@@ -50,6 +58,16 @@ pub struct NifMesh {
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
     pub diffuse_texture: Option<String>,
+    pub normal_map: Option<String>,
+    pub glow_map: Option<String>,
+    pub env_map: Option<String>,
+    pub env_mask: Option<String>,
+    pub emissive_color: [f32; 3],
+    pub specular_color: [f32; 3],
+    pub glossiness: f32,
+    pub envmap_scale: f32,
+    pub shader_flags: u32,
+    pub has_glow_map: bool,
     pub alpha_mode: NifAlphaMode,
     pub double_sided: bool,
     pub use_vertex_colors: bool,
@@ -1202,11 +1220,38 @@ struct ParsedGeomData {
     indices: Vec<u32>,
 }
 
+#[derive(Default)]
 struct ParsedShaderProp {
     diffuse: Option<String>,
+    normal_map: Option<String>,
+    glow_map: Option<String>,
+    env_map: Option<String>,
+    env_mask: Option<String>,
+    envmap_scale: f32,
+    shader_flags: u32,
+    has_glow_map: bool,
     double_sided: bool,
     use_vertex_colors: bool,
     is_water_or_emissive_skip: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ParsedMaterialProp {
+    specular_color: [f32; 3],
+    emissive_color: [f32; 3],
+    glossiness: f32,
+    alpha: f32,
+}
+
+impl Default for ParsedMaterialProp {
+    fn default() -> Self {
+        Self {
+            specular_color: [0.0; 3],
+            emissive_color: [0.0; 3],
+            glossiness: 16.0,
+            alpha: 1.0,
+        }
+    }
 }
 
 pub fn parse_nif(data: &[u8]) -> Result<NifFile> {
@@ -2238,13 +2283,21 @@ impl<'a> NifContext<'a> {
                 }
 
                 let mut diffuse_texture = None;
+                let mut normal_map = None;
+                let mut glow_map = None;
+                let mut env_map = None;
+                let mut env_mask = None;
+                let mut envmap_scale = 0.0f32;
+                let mut shader_flags = 0u32;
+                let mut has_glow_map = false;
                 let mut alpha_mode = NifAlphaMode::Opaque;
                 let mut double_sided = false;
                 let mut use_vertex_colors = false;
                 let mut has_shader_or_tex = false;
                 let mut skip_mesh = false;
                 let mut unlit = false;
-                let mut material_alpha = 1.0f32;
+                let mut mat_prop = ParsedMaterialProp::default();
+                let mut has_mat_prop = false;
 
                 for &prop_ref in &geom.header.props {
                     if prop_ref < 0 || (prop_ref as usize) >= self.block_slices.len() {
@@ -2258,6 +2311,21 @@ impl<'a> NifContext<'a> {
                                 if sp.diffuse.is_some() {
                                     diffuse_texture = sp.diffuse;
                                 }
+                                if sp.normal_map.is_some() {
+                                    normal_map = sp.normal_map;
+                                }
+                                if sp.glow_map.is_some() {
+                                    glow_map = sp.glow_map;
+                                }
+                                if sp.env_map.is_some() {
+                                    env_map = sp.env_map;
+                                }
+                                if sp.env_mask.is_some() {
+                                    env_mask = sp.env_mask;
+                                }
+                                envmap_scale = envmap_scale.max(sp.envmap_scale);
+                                shader_flags |= sp.shader_flags;
+                                has_glow_map |= sp.has_glow_map;
                                 double_sided |= sp.double_sided;
                                 use_vertex_colors |= sp.use_vertex_colors;
                                 skip_mesh |= sp.is_water_or_emissive_skip;
@@ -2274,6 +2342,7 @@ impl<'a> NifContext<'a> {
                                 if sp.diffuse.is_some() {
                                     diffuse_texture = sp.diffuse;
                                 }
+                                shader_flags |= sp.shader_flags;
                                 double_sided |= sp.double_sided;
                                 use_vertex_colors |= sp.use_vertex_colors;
                             }
@@ -2305,13 +2374,22 @@ impl<'a> NifContext<'a> {
                             }
                         }
                         "NiMaterialProperty" => {
-                            if let Ok(alpha) = self.parse_ni_material_alpha(pidx) {
-                                material_alpha = alpha;
+                            if let Ok(mp) = self.parse_ni_material(pidx) {
+                                mat_prop = mp;
+                                has_mat_prop = true;
                             }
                         }
                         _ => {}
                     }
                 }
+                let material_alpha = mat_prop.alpha;
+                // If a mesh explicitly carries a glow map (`*_g.dds`) without a `NiMaterialProperty`,
+                // give it neutral white emissive color so the glow map illuminates naturally.
+                let emissive_color = if has_glow_map && !has_mat_prop {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    mat_prop.emissive_color
+                };
 
                 // Meshes carrying only NiMaterialProperty (no BSShader* / NiTexturingProperty)
                 // are 3ds Max skeleton bone helpers or editor proxies and are never drawn.
@@ -2411,6 +2489,16 @@ impl<'a> NifContext<'a> {
                     colors,
                     indices: gdata.indices,
                     diffuse_texture,
+                    normal_map,
+                    glow_map,
+                    env_map,
+                    env_mask,
+                    emissive_color,
+                    specular_color: mat_prop.specular_color,
+                    glossiness: mat_prop.glossiness,
+                    envmap_scale,
+                    shader_flags,
+                    has_glow_map,
                     alpha_mode,
                     double_sided,
                     use_vertex_colors: use_vertex_colors && gdata.has_vcolors,
@@ -2941,10 +3029,10 @@ impl<'a> NifContext<'a> {
         let mut r = Reader::new(self.block_slices[idx]);
         let _name = self.read_object_net(&mut r)?;
         let _flags = r.read_u16()?;
-        let _shader_type = r.read_u32()?;
+        let shader_type = r.read_u32()?;
         let shader_flags = r.read_u32()?;
         let shader_flags_2 = r.read_u32()?;
-        let _envmap_scale = r.read_f32()?;
+        let raw_envmap_scale = r.read_f32()?;
 
         // Verified FNV (uver2=34) layout has unk_int (u32) before texture_set (i32),
         // while some variants omit unk_int. Inspect both candidates against block types.
@@ -2967,14 +3055,39 @@ impl<'a> NifContext<'a> {
             -1
         };
 
-        let diffuse = if tex_set_idx >= 0 {
-            self.parse_texture_set_slot0(tex_set_idx as usize).ok().flatten()
+        let slots = if tex_set_idx >= 0 {
+            self.parse_texture_set_slots(tex_set_idx as usize)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+
+        // Slot 2 on `SHADER_SKIN` (14) / FaceGen is a subsurface skin tint (`*_sk.dds`), not a glow map.
+        let is_skin_shader = shader_type == SHADER_TYPE_SKIN || (shader_flags & SF_FACEGEN) != 0;
+        let glow_map = if !is_skin_shader {
+            slots[2].clone().filter(|p| !p.ends_with("_sk.dds"))
         } else {
             None
         };
+        let has_env = (shader_flags & (SF_ENVIRONMENT_MAPPING | SF_WINDOW_ENVIRONMENT_MAPPING)) != 0
+            || slots[4].is_some()
+            || slots[5].is_some();
+        let envmap_scale = if has_env && raw_envmap_scale.is_finite() {
+            raw_envmap_scale.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        let has_glow_map = glow_map.is_some() || (shader_flags_2 & SF2_GLOW_MAP) != 0;
 
         Ok(ParsedShaderProp {
-            diffuse,
+            diffuse: slots[0].clone(),
+            normal_map: slots[1].clone(),
+            glow_map,
+            env_map: slots[4].clone(),
+            env_mask: slots[5].clone(),
+            envmap_scale,
+            shader_flags,
+            has_glow_map,
             double_sided: (shader_flags_2 & SF2_DOUBLE_SIDED) != 0,
             use_vertex_colors: (shader_flags_2 & SF2_VERTEX_COLORS) != 0
                 || (shader_flags & SF_VERTEX_COLORS) != 0,
@@ -2988,14 +3101,25 @@ impl<'a> NifContext<'a> {
             && self.block_type(idx as usize) == "BSShaderTextureSet"
     }
 
-    fn parse_texture_set_slot0(&self, idx: usize) -> Result<Option<String>> {
+    fn parse_texture_set_slots(&self, idx: usize) -> Result<[Option<String>; 6]> {
         let mut r = Reader::new(self.block_slices[idx]);
         let count = r.read_i32()?;
+        let mut slots: [Option<String>; 6] = Default::default();
         if count <= 0 {
-            return Ok(None);
+            return Ok(slots);
         }
-        let raw = r.read_sized_string()?;
-        Ok(clean_texture_path(&raw))
+        let n = (count as usize).min(6);
+        for slot in slots.iter_mut().take(n) {
+            if r.remaining() < 4 {
+                break;
+            }
+            if let Ok(raw) = r.read_sized_string() {
+                *slot = clean_texture_path(&raw);
+            } else {
+                break;
+            }
+        }
+        Ok(slots)
     }
 
     fn parse_bs_no_lighting_shader(&self, idx: usize) -> Result<ParsedShaderProp> {
@@ -3027,10 +3151,12 @@ impl<'a> NifContext<'a> {
 
         Ok(ParsedShaderProp {
             diffuse,
+            shader_flags,
             double_sided: (shader_flags_2 & SF2_DOUBLE_SIDED) != 0,
             use_vertex_colors: (shader_flags_2 & SF2_VERTEX_COLORS) != 0
                 || (shader_flags & SF_VERTEX_COLORS) != 0,
             is_water_or_emissive_skip: false,
+            ..Default::default()
         })
     }
 
@@ -3090,21 +3216,35 @@ impl<'a> NifContext<'a> {
         }
     }
 
-    fn parse_ni_material_alpha(&self, idx: usize) -> Result<f32> {
+    fn parse_ni_material(&self, idx: usize) -> Result<ParsedMaterialProp> {
         let mut r = Reader::new(self.block_slices[idx]);
         let _name = self.read_object_net(&mut r)?;
         // In FO3/FNV (user_version == 11 && user_version_2 > 21), ambient & diffuse RGB are omitted.
         if !(self.user_version == 11 && self.user_version_2 > 21) {
             r.skip(24)?;
         }
-        r.skip(12)?; // specular color
-        r.skip(12)?; // emissive color
-        let _glossiness = r.read_f32()?;
+        let sr = r.read_f32()?;
+        let sg = r.read_f32()?;
+        let sb = r.read_f32()?;
+        let er = r.read_f32()?;
+        let eg = r.read_f32()?;
+        let eb = r.read_f32()?;
+        let gloss = r.read_f32()?;
         let alpha = r.read_f32()?;
-        Ok(if alpha.is_finite() {
-            alpha.clamp(0.0, 1.0)
-        } else {
-            1.0
+        let clamp_c = |v: f32, hi: f32| if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 };
+        Ok(ParsedMaterialProp {
+            specular_color: [clamp_c(sr, 1.0), clamp_c(sg, 1.0), clamp_c(sb, 1.0)],
+            emissive_color: [clamp_c(er, 2.0), clamp_c(eg, 2.0), clamp_c(eb, 2.0)],
+            glossiness: if gloss.is_finite() && gloss > 0.5 {
+                gloss.clamp(1.0, 256.0)
+            } else {
+                16.0
+            },
+            alpha: if alpha.is_finite() {
+                alpha.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
         })
     }
 

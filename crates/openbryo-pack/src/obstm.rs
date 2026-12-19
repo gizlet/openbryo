@@ -771,6 +771,7 @@ mod tests {
                 layer: 0,
                 aabb,
                 max_draw_dist: 0.0,
+                material: openbryo_world::MaterialProps::default(),
             }],
             has_bhk: false,
             collision_tris: Vec::new(),

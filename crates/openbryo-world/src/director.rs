@@ -35,12 +35,22 @@ pub const REPU_POWDER_GANGERS_ID: u32 = 0x0015_58E6;
 
 /// Zero-FBO aggregated `IMAD` (ImageSpace Modifier) visual parameters sampled each frame.
 /// Rendered as lightweight 2D overlay quads + subtle camera wobble on Mali-G31 (0 extra FBO passes!).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImadComposite {
     /// Fullscreen fade color `[r, g, b, a]` (e.g. black/white wake-up fade).
     pub fade_rgba: [f32; 4],
     /// Fullscreen additive/multiplicative tint color `[r, g, b, a]`.
     pub tint_rgba: [f32; 4],
+    /// Pure `IMAD`-only fade color (without `IMGS` brightness approximation) for Desktop `POSTFX`.
+    pub imad_only_fade_rgba: [f32; 4],
+    /// Pure `IMAD`-only tint color (without `IMGS` tint approximation) for Desktop `POSTFX`.
+    pub imad_only_tint_rgba: [f32; 4],
+    /// Authentic `IMGS` cinematic color grading parameters for Desktop `POSTFX`.
+    pub imgs_saturation: f32,
+    pub imgs_brightness: f32,
+    pub imgs_contrast: f32,
+    pub imgs_tint_color: [f32; 3],
+    pub imgs_tint_amount: f32,
     /// Lightweight edge-vignette/groggy blur proxy intensity `[0.0..=1.0]`.
     pub blur_strength: f32,
     /// Camera roll/sway wobble intensity `[0.0..=1.0]` (e.g. `Addiction01ISFX` / clinic wake-up).
@@ -53,6 +63,28 @@ pub struct ImadComposite {
     pub hit_shader_alpha: f32,
     /// Number of currently active `IMAD` modifiers (plus active `IMGS` / hit shader) on the stack.
     pub active_count: usize,
+}
+
+impl Default for ImadComposite {
+    fn default() -> Self {
+        Self {
+            fade_rgba: [0.0; 4],
+            tint_rgba: [0.0; 4],
+            imad_only_fade_rgba: [0.0; 4],
+            imad_only_tint_rgba: [0.0; 4],
+            imgs_saturation: 1.0,
+            imgs_brightness: 1.0,
+            imgs_contrast: 1.0,
+            imgs_tint_color: [0.0; 3],
+            imgs_tint_amount: 0.0,
+            blur_strength: 0.0,
+            wobble_strength: 0.0,
+            vignette_strength: 0.0,
+            splatter_alpha: 0.0,
+            hit_shader_alpha: 0.0,
+            active_count: 0,
+        }
+    }
 }
 
 /// Generic runtime stack of active `IMAD` records driven by `ApplyImageSpaceModifier` (`0x1191`)
@@ -235,6 +267,9 @@ impl ImageSpaceModifierState {
     /// zero-FBO render payload.
     pub fn composite(&self, esm: &EsmIndex) -> ImadComposite {
         let mut out = ImadComposite {
+            imgs_saturation: 1.0,
+            imgs_brightness: 1.0,
+            imgs_contrast: 1.0,
             splatter_alpha: self.splatter_alpha.max(self.hit_shader_alpha * 0.85),
             hit_shader_alpha: self.hit_shader_alpha,
             vignette_strength: self.hit_shader_alpha * 0.45,
@@ -245,6 +280,23 @@ impl ImageSpaceModifierState {
         };
         if let Some(imgs_id) = self.active_image_space {
             if let Some(rec) = esm.imgs.get(&imgs_id) {
+                if rec.saturation.is_finite() {
+                    out.imgs_saturation = rec.saturation.clamp(0.0, 2.5);
+                }
+                if rec.brightness.is_finite() {
+                    out.imgs_brightness = rec.brightness.clamp(0.25, 2.5);
+                }
+                if rec.contrast.is_finite() {
+                    out.imgs_contrast = rec.contrast.clamp(0.25, 2.5);
+                }
+                if rec.tint_amount.is_finite() {
+                    out.imgs_tint_amount = rec.tint_amount.clamp(0.0, 1.0);
+                    out.imgs_tint_color = [
+                        rec.tint_color[0].clamp(0.0, 1.0),
+                        rec.tint_color[1].clamp(0.0, 1.0),
+                        rec.tint_color[2].clamp(0.0, 1.0),
+                    ];
+                }
                 let ta = (rec.tint_amount.clamp(0.0, 1.0) * 0.42).clamp(0.0, 0.55);
                 if ta > 0.005 {
                     out.tint_rgba = [
@@ -282,6 +334,8 @@ impl ImageSpaceModifierState {
             };
             composite_src_over(&mut out.fade_rgba, sample.fade_rgba);
             composite_src_over(&mut out.tint_rgba, sample.tint_rgba);
+            composite_src_over(&mut out.imad_only_fade_rgba, sample.fade_rgba);
+            composite_src_over(&mut out.imad_only_tint_rgba, sample.tint_rgba);
             out.blur_strength = out.blur_strength.max(sample.blur_strength);
             out.wobble_strength = out.wobble_strength.max(sample.wobble_strength);
             out.vignette_strength = out.vignette_strength.max(sample.vignette_strength);

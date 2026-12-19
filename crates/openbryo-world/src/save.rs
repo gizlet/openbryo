@@ -2785,6 +2785,46 @@ impl SaveManager {
     }
 }
 
+/// Runtime rendering quality tier persisted in `settings.json` (`"auto"`, `"handheld"`, `"desktop"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GraphicsTier {
+    #[default]
+    Auto,
+    Handheld,
+    Desktop,
+}
+
+impl GraphicsTier {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Handheld, Self::Desktop];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Handheld => "handheld",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "handheld" | "gles" | "low" => Some(Self::Handheld),
+            "desktop" | "high" | "pbr" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        let cur = match self {
+            Self::Auto => 0i32,
+            Self::Handheld => 1,
+            Self::Desktop => 2,
+        };
+        let n = Self::ALL.len() as i32;
+        Self::ALL[((cur + delta).rem_euclid(n)) as usize]
+    }
+}
+
 /// Persistent user settings stored in `<save_dir>/settings.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserSettings {
@@ -2804,6 +2844,8 @@ pub struct UserSettings {
     pub look_sensitivity: f32,
     /// One of `1.0`, `0.85`, `0.75`.
     pub render_scale: f32,
+    /// Runtime graphics tier (`Auto` / `Handheld` / `Desktop`).
+    pub graphics_tier: GraphicsTier,
 }
 
 impl Default for UserSettings {
@@ -2817,6 +2859,7 @@ impl Default for UserSettings {
             radio_volume: 100,
             look_sensitivity: 1.0,
             render_scale: 1.0,
+            graphics_tier: GraphicsTier::Auto,
         }
     }
 }
@@ -2898,9 +2941,13 @@ impl UserSettings {
         self.render_scale = Self::RENDER_SCALES[next_idx];
     }
 
+    pub fn step_graphics_tier(&mut self, delta: i32) {
+        self.graphics_tier = self.graphics_tier.step(delta);
+    }
+
     pub fn to_json(&self) -> String {
         format!(
-            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"sfx_volume\": {},\n  \"voice_volume\": {},\n  \"radio_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2}\n}}\n",
+            "{{\n  \"lang\": {},\n  \"master_volume\": {},\n  \"music_volume\": {},\n  \"sfx_volume\": {},\n  \"voice_volume\": {},\n  \"radio_volume\": {},\n  \"look_sensitivity\": {:.2},\n  \"render_scale\": {:.2},\n  \"graphics_tier\": {}\n}}\n",
             json_str(&self.lang),
             self.master_volume,
             self.music_volume,
@@ -2909,6 +2956,7 @@ impl UserSettings {
             self.radio_volume,
             self.look_sensitivity,
             self.render_scale,
+            json_str(self.graphics_tier.as_str()),
         )
     }
 
@@ -2941,6 +2989,11 @@ impl UserSettings {
         }
         if let Some(n) = map.get("render_scale").and_then(Value::as_f64) {
             s.render_scale = n as f32;
+        }
+        if let Some(v) = map.get("graphics_tier").and_then(Value::as_str) {
+            if let Some(tier) = GraphicsTier::from_str_lossy(v) {
+                s.graphics_tier = tier;
+            }
         }
         s.clamp_in_place();
         Ok(s)

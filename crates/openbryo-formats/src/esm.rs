@@ -45,7 +45,7 @@ pub const PARSED_RECORD_SIGNATURES: &[[u8; 4]] = &[
     *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE", *b"IMOD",
     *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD", *b"REGN",
     *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN", *b"IPCT",
-    *b"IPDS", *b"RGDL", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
+    *b"IPDS", *b"RGDL", *b"EFSH", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
 ];
 
 #[derive(Clone, Debug)]
@@ -2971,11 +2971,36 @@ pub struct LeveledItemRecord {
     pub entries: Vec<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextureSet {
     pub form_id: u32,
     pub edid: String,
     pub diffuse: Option<String>,
+    pub normal_map: Option<String>,
+    pub env_mask: Option<String>,
+    pub glow_map: Option<String>,
+    pub height_map: Option<String>,
+    pub env_map: Option<String>,
+}
+
+/// `EFSH::DATA` membrane/particle flags (byte 0).
+pub const EFSH_FLAG_NO_MEMBRANE: u32 = 0x01;
+pub const EFSH_FLAG_NO_PARTICLE: u32 = 0x08;
+pub const EFSH_FLAG_EDGE_INVERSE: u32 = 0x10;
+pub const EFSH_FLAG_SKIN_ONLY: u32 = 0x20;
+
+/// Bethesda `EFSH` Effect Shader record (`EDID`, `DATA` membrane fill/edge color, alpha ratio, falloff, pulse).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EfshRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub flags: u32,
+    pub fill_color: [u8; 4],
+    pub fill_alpha_ratio: f32,
+    pub edge_color: [u8; 4],
+    pub edge_alpha_ratio: f32,
+    pub edge_falloff: f32,
+    pub pulse_freq: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -3925,6 +3950,8 @@ pub struct EsmIndex {
     pub radio_transmitters: Vec<RadioTransmitter>,
     /// Parsed `NOTE` Pip-Boy note records (populated from raw ESM/plugins; empty in Pack v24).
     pub notes: HashMap<u32, NoteRecord>,
+    /// Milestone M10a (Pack v27): `EFSH` Effect Shader records for actor/object membrane & rim glow.
+    pub effect_shaders: HashMap<u32, EfshRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -4089,6 +4116,7 @@ impl EsmIndex {
         let mut idle_markers = HashMap::new();
         let mut talking_activators = HashMap::new();
         let mut notes = HashMap::new();
+        let mut effect_shaders = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -4292,6 +4320,9 @@ impl EsmIndex {
                 } else if &label == b"RGDL" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_rgdls_buf(&data, None, &mut ragdolls)?;
+                } else if &label == b"EFSH" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_efsh_buf(&data, None, &mut effect_shaders)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -4534,6 +4565,7 @@ impl EsmIndex {
             talking_activators,
             radio_transmitters,
             notes,
+            effect_shaders,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4676,6 +4708,7 @@ impl EsmIndex {
             talking_activators: HashMap::new(),
             radio_transmitters: Vec::new(),
             notes: HashMap::new(),
+            effect_shaders: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4684,6 +4717,11 @@ impl EsmIndex {
 
     pub fn with_imads(mut self, imads: HashMap<u32, ImadRecord>) -> Self {
         self.imads = imads;
+        self
+    }
+
+    pub fn with_effect_shaders(mut self, effect_shaders: HashMap<u32, EfshRecord>) -> Self {
+        self.effect_shaders = effect_shaders;
         self
     }
 
@@ -5799,6 +5837,20 @@ impl EsmIndex {
         Some(ensure_textures_prefix(raw))
     }
 
+    /// Resolve a `TXST` FormID into normalized VFS paths `(diffuse, normal, glow, env_mask)`.
+    pub fn resolve_txst_maps(
+        &self,
+        txst_id: u32,
+    ) -> Option<(Option<String>, Option<String>, Option<String>, Option<String>)> {
+        let txst = self.texture_sets.get(&txst_id)?;
+        Some((
+            txst.diffuse.as_deref().map(ensure_textures_prefix),
+            txst.normal_map.as_deref().map(ensure_textures_prefix),
+            txst.glow_map.as_deref().map(ensure_textures_prefix),
+            txst.env_mask.as_deref().map(ensure_textures_prefix),
+        ))
+    }
+
     /// Resolve a `LTEX` FormID into its normalized VFS texture path (`textures\...`).
     pub fn resolve_ltex_diffuse(&self, ltex_id: u32) -> Option<String> {
         let ltex = self.land_textures.get(&ltex_id)?;
@@ -5810,6 +5862,14 @@ impl EsmIndex {
         ltex.icon_fallback
             .as_deref()
             .map(ensure_textures_prefix)
+    }
+
+    /// Resolve a `LTEX` FormID into its normalized VFS normal-map path (`textures\..._n.dds`).
+    pub fn resolve_ltex_normal(&self, ltex_id: u32) -> Option<String> {
+        let ltex = self.land_textures.get(&ltex_id)?;
+        let txst_id = ltex.txst_id?;
+        let txst = self.texture_sets.get(&txst_id)?;
+        txst.normal_map.as_deref().map(ensure_textures_prefix)
     }
 
     pub fn find_world(&self, edid: &str) -> Option<&WorldMeta> {
@@ -6703,6 +6763,12 @@ impl EsmIndex {
                     apply_ipds_plugin(data, &remapper, &mut self.impact_data_sets, &mut report)?;
                 } else if &label == b"RGDL" {
                     apply_rgdls_plugin(data, &remapper, &mut self.ragdolls, &mut report)?;
+                } else if &label == b"EFSH" {
+                    parse_efsh_buf(data, Some(&remapper), &mut self.effect_shaders)?;
+                    report.records_applied += 1;
+                } else if &label == b"TXST" {
+                    parse_txst_buf(data, &mut self.texture_sets)?;
+                    report.records_applied += 1;
                 } else if &label == b"LTEX" {
                     apply_ltex_plugin(data, &remapper, &mut self.land_textures, &mut report)?;
                 } else if &label == b"CELL" {
@@ -15038,6 +15104,11 @@ fn parse_txst_buf(buf: &[u8], out: &mut HashMap<u32, TextureSet>) -> Result<()> 
             let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
             let mut edid = String::new();
             let mut diffuse = None;
+            let mut normal_map = None;
+            let mut env_mask = None;
+            let mut glow_map = None;
+            let mut height_map = None;
+            let mut env_map = None;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
@@ -15045,6 +15116,36 @@ fn parse_txst_buf(buf: &[u8], out: &mut HashMap<u32, TextureSet>) -> Result<()> 
                         let s = read_cstr(sub_data);
                         if !s.is_empty() {
                             diffuse = Some(s);
+                        }
+                    }
+                    b"TX01" => {
+                        let s = read_cstr(sub_data);
+                        if !s.is_empty() {
+                            normal_map = Some(s);
+                        }
+                    }
+                    b"TX02" => {
+                        let s = read_cstr(sub_data);
+                        if !s.is_empty() {
+                            env_mask = Some(s);
+                        }
+                    }
+                    b"TX03" => {
+                        let s = read_cstr(sub_data);
+                        if !s.is_empty() {
+                            glow_map = Some(s);
+                        }
+                    }
+                    b"TX04" => {
+                        let s = read_cstr(sub_data);
+                        if !s.is_empty() {
+                            height_map = Some(s);
+                        }
+                    }
+                    b"TX05" => {
+                        let s = read_cstr(sub_data);
+                        if !s.is_empty() {
+                            env_map = Some(s);
                         }
                     }
                     _ => {}
@@ -15056,6 +15157,134 @@ fn parse_txst_buf(buf: &[u8], out: &mut HashMap<u32, TextureSet>) -> Result<()> 
                     form_id,
                     edid,
                     diffuse,
+                    normal_map,
+                    env_mask,
+                    glow_map,
+                    height_map,
+                    env_map,
+                },
+            );
+        }
+        pos += 24 + size;
+    }
+    Ok(())
+}
+
+fn parse_efsh_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, EfshRecord>,
+) -> Result<()> {
+    let mut pos = 0usize;
+    while pos + 24 <= buf.len() {
+        let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+        if &sig == b"GRUP" {
+            if size < 24 || pos + size > buf.len() {
+                break;
+            }
+            parse_efsh_buf(&buf[pos + 24..pos + size], remapper, out)?;
+            pos += size;
+            continue;
+        }
+        let flags = u32_le(&buf[pos + 8..pos + 12]);
+        let raw_id = u32_le(&buf[pos + 12..pos + 16]);
+        let form_id = match remapper {
+            Some(rm) => rm.remap(raw_id),
+            None => raw_id,
+        };
+        if pos + 24 + size > buf.len() {
+            break;
+        }
+        if &sig == b"EFSH" {
+            if (flags & REC_FLAG_DELETED) != 0 {
+                out.remove(&form_id);
+                pos += 24 + size;
+                continue;
+            }
+            let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
+            let mut edid = String::new();
+            let mut rec_flags = 0u32;
+            let mut fill_color = [0u8; 4];
+            let mut fill_alpha_ratio = 0.0f32;
+            let mut edge_color = [0u8; 4];
+            let mut edge_alpha_ratio = 0.0f32;
+            let mut edge_falloff = 1.0f32;
+            let mut pulse_freq = 0.0f32;
+            for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+                match &sub_sig {
+                    b"EDID" => edid = read_cstr(sub_data),
+                    b"DATA" => {
+                        if !sub_data.is_empty() {
+                            rec_flags = sub_data[0] as u32;
+                        }
+                        if sub_data.len() >= 20 {
+                            fill_color = [sub_data[16], sub_data[17], sub_data[18], sub_data[19]];
+                        }
+                        let fill_persist = if sub_data.len() >= 36 {
+                            f32_le(&sub_data[32..36])
+                        } else {
+                            0.0
+                        };
+                        let fill_freq = if sub_data.len() >= 44 {
+                            f32_le(&sub_data[40..44])
+                        } else {
+                            0.0
+                        };
+                        if sub_data.len() >= 56 {
+                            let ef = f32_le(&sub_data[52..56]);
+                            if ef.is_finite() && ef > 0.0 {
+                                edge_falloff = ef.clamp(0.05, 8.0);
+                            }
+                        }
+                        if sub_data.len() >= 60 {
+                            edge_color = [sub_data[56], sub_data[57], sub_data[58], sub_data[59]];
+                        }
+                        let edge_persist = if sub_data.len() >= 76 {
+                            f32_le(&sub_data[72..76])
+                        } else {
+                            0.0
+                        };
+                        let edge_freq = if sub_data.len() >= 84 {
+                            f32_le(&sub_data[80..84])
+                        } else {
+                            0.0
+                        };
+                        let fill_full = if sub_data.len() >= 88 {
+                            f32_le(&sub_data[84..88])
+                        } else {
+                            0.0
+                        };
+                        let edge_full = if sub_data.len() >= 92 {
+                            f32_le(&sub_data[88..92])
+                        } else {
+                            0.0
+                        };
+                        let san = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                        fill_alpha_ratio = san(fill_full).max(san(fill_persist));
+                        edge_alpha_ratio = san(edge_full).max(san(edge_persist));
+                        let pf = fill_freq.max(edge_freq);
+                        pulse_freq = if pf.is_finite() && pf > 0.0 {
+                            pf.clamp(0.0, 20.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            out.insert(
+                form_id,
+                EfshRecord {
+                    form_id,
+                    edid,
+                    flags: rec_flags,
+                    fill_color,
+                    fill_alpha_ratio,
+                    edge_color,
+                    edge_alpha_ratio,
+                    edge_falloff,
+                    pulse_freq,
                 },
             );
         }
