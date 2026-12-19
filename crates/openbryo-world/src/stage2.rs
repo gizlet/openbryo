@@ -2225,7 +2225,7 @@ mod tests {
                 factions: vec![(0x9001, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         esm.npcs.insert(
@@ -2253,7 +2253,7 @@ mod tests {
                 factions: vec![(0x9001, 0), (0x9004, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         esm.npcs.insert(
@@ -2281,7 +2281,7 @@ mod tests {
                 factions: vec![(0x9010, 0)],
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
 

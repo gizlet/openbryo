@@ -672,6 +672,10 @@ pub struct DirectorTickOutput {
     pub open_teammate_container: Option<u32>,
     pub open_caravan_menu: Option<(u32, i32, f32)>,
     pub open_casino_menu: Option<(u32, u8)>,
+    pub open_repair_menu: bool,
+    pub open_barber_menu: bool,
+    pub open_plastic_surgeon_menu: bool,
+    pub warning_messages: Vec<String>,
     pub request_exit_game: bool,
     pub set_vats_target: Option<u32>,
     pub weapon_fires: Vec<ScriptWeaponFire>,
@@ -715,6 +719,10 @@ impl DirectorTickOutput {
         if other.open_casino_menu.is_some() {
             self.open_casino_menu = other.open_casino_menu;
         }
+        self.open_repair_menu |= other.open_repair_menu;
+        self.open_barber_menu |= other.open_barber_menu;
+        self.open_plastic_surgeon_menu |= other.open_plastic_surgeon_menu;
+        self.warning_messages.extend(other.warning_messages);
         self.request_exit_game |= other.request_exit_game;
         if other.set_vats_target.is_some() {
             self.set_vats_target = other.set_vats_target;
@@ -3249,6 +3257,16 @@ impl ScriptDirector {
         } else if let Some(cid) = rep.open_casino_menu {
             out.open_casino_menu = Some((cid, 0));
         }
+        if rep.open_repair_menu {
+            out.open_repair_menu = true;
+        }
+        if rep.open_barber_menu {
+            out.open_barber_menu = true;
+        }
+        if rep.open_plastic_surgeon_menu {
+            out.open_plastic_surgeon_menu = true;
+        }
+        out.warning_messages.extend(rep.warning_messages);
         for (target_ref, spell_id) in rep.cast_script_effects {
             let base_id = scene
                 .actors
@@ -3985,7 +4003,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: Some(0x0099_0001),
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         let esm = EsmIndex::from_parts(

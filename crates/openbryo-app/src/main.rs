@@ -14,6 +14,7 @@ mod m4_test;
 mod m5_test;
 mod m7_test;
 mod m8a_test;
+mod m8b_test;
 mod m9a_test;
 mod m9b_test;
 mod media_audio;
@@ -54,20 +55,22 @@ use openbryo_gfx::font::{FontAtlas, FontConfig};
 use openbryo_gfx::gfx::{BackendPreference, GfxDevice};
 use openbryo_gfx::hud::{
     BarterRow, BarterUiState, CaravanStackUi, CaravanTrackUi, CaravanUiState, CasinoUiState,
-    CharGenUiState, CheatsUiState, CompanionTransferItemRow,
+    CharGenTraitRow, CharGenUiState, CheatsUiState, CompanionTransferItemRow,
     CompanionTransferUiState, CompanionWheelUiState, CompassState, CraftIngredientRow,
     CraftRecipeRow, CraftUiState, CrosshairTarget, DeathAction, DialogueUiState, EndingAction,
     EnemyBarState,
     HitMarkerState, HudState, LevelUpPerkRow, LevelUpUiState, LoadingUiState, LocalMapNpcKindUi, LockpickUiState,
-    LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, PauseAction, PauseMenuState,
-    PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyItemRow, PipBoyLocalMapDoorUi,
-    PipBoyLocalMapNpcUi, PipBoyLocalMapUi, PlayingCardUi,
+    LootItemRow, LootUiState, MainMenuAction, MessageBoxUiState, NpcRepairRowUi, NpcRepairUiState,
+    PauseAction, PauseMenuState,
+    PauseUiState, PickpocketRowUi, PickpocketUiState, PipBoyChallengeRow, PipBoyItemRow,
+    PipBoyLocalMapDoorUi, PipBoyLocalMapNpcUi, PipBoyLocalMapUi, PipBoyNoteRow, PipBoyPerkRow,
+    PipBoyRadioRow, PlayingCardUi,
     PipBoyMapMode, PipBoyQuestRow, PipBoyReputationRow, PipBoyTab, PipBoyUiState,
     PipBoyWorldMapUi, ReputationBannerUi, SaveLoadMode, SettingsRow, SleepWaitUiState,
-    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, WeaponModSlotUi,
-    WeaponModUiState, WorldMapMarkerUi,
+    StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, VkbdAction,
+    WeaponModSlotUi, WeaponModUiState, WorldMapMarkerUi, vkbd_activate, vkbd_move,
 };
-use openbryo_gfx::i18n::UiLang;
+use openbryo_gfx::i18n::{lock_difficulty_label_localized, UiLang};
 use openbryo_gfx::renderer::{
     compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamiteVfx,
     ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment, RenderParams, Renderer, TracerVfx,
@@ -83,12 +86,12 @@ use openbryo_gfx::sdl::{
     CONTROLLER_BUTTON_X,
     CONTROLLER_BUTTON_Y, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_4, SCANCODE_A,
     SCANCODE_BACKSPACE,
-    SCANCODE_C, SCANCODE_CAPSLOCK, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE,
+    SCANCODE_C, SCANCODE_CAPSLOCK, SCANCODE_D, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE,
     SCANCODE_F, SCANCODE_F1,
-    SCANCODE_F2, SCANCODE_F5, SCANCODE_F9, SCANCODE_H, SCANCODE_J, SCANCODE_L, SCANCODE_LCTRL,
+    SCANCODE_F2, SCANCODE_F5, SCANCODE_F9, SCANCODE_G, SCANCODE_H, SCANCODE_J, SCANCODE_L, SCANCODE_LCTRL,
     SCANCODE_LEFT,
     SCANCODE_LEFTBRACKET, SCANCODE_LSHIFT,
-    SCANCODE_M, SCANCODE_P, SCANCODE_Q, SCANCODE_R, SCANCODE_RCTRL, SCANCODE_RETURN,
+    SCANCODE_M, SCANCODE_P, SCANCODE_PAGEDOWN, SCANCODE_PAGEUP, SCANCODE_Q, SCANCODE_R, SCANCODE_RCTRL, SCANCODE_RETURN,
     SCANCODE_RIGHT, SCANCODE_RIGHTBRACKET, SCANCODE_RSHIFT, SCANCODE_S, SCANCODE_SPACE,
     SCANCODE_T, SCANCODE_TAB, SCANCODE_UP, SCANCODE_V, SCANCODE_W, SCANCODE_X, SCANCODE_Y,
 };
@@ -110,16 +113,17 @@ use openbryo_world::director::{
     ScriptDirector,
 };
 use openbryo_world::gameplay::{
-    detonate_active_explosives_for_owner, detonate_placed_explosives_for_owner,
+    detonate_active_explosives_for_owner, detonate_placed_explosives_for_owner, npc_offers_repair,
     required_lockpick_skill, step_explosives, step_placed_explosives, throw_dynamite,
     throw_explosive_from_esm, ActiveDynamite, BarterActionOutcome, BarterPane, BarterSession,
     CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect, ExplosiveKind,
-    LockpickOutcome, LockpickSession, LockpickTargetKind, PlacedExplosive, TerminalGuessOutcome,
-    TerminalHackSession, VatsBodyPart, VatsSession, DYNAMITE_FUSE_SECS,
+    LockpickOutcome, LockpickSession, LockpickTargetKind, NpcRepairOutcome, NpcRepairSession,
+    PlacedExplosive, TerminalGuessOutcome, TerminalHackSession, VatsBodyPart, VatsSession,
+    DYNAMITE_FUSE_SECS,
 };
 use openbryo_world::layer3::{
-    apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, find_repair_donor,
-    live_projectile_for_weapon, localized_esm_perk_name, repair_inventory_item,
+    apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, eligible_esm_traits,
+    find_repair_donor, live_projectile_for_weapon, localized_esm_perk_name, repair_inventory_item,
     spawn_projectile_from_esm, step_active_projectiles, ActiveProjectile, Limb, RadiationStage,
     RepairOutcome, WeatherEngine,
 };
@@ -176,8 +180,9 @@ use openbryo_world::stage2::{
 };
 use openbryo_world::lod::WorldLodManager;
 use openbryo_world::minigames::{
-    BlackjackPhase, CaravanCard, CaravanOutcome, CaravanPhase, CaravanSession, CaravanSide,
-    CaravanTarget, CardRank, CardSuit, CasinoGame, CasinoSession, RouletteBetKind,
+    localized_minigame_default, BlackjackPhase, CaravanCard, CaravanOutcome, CaravanPhase,
+    CaravanSession, CaravanSide, CaravanTarget, CardRank, CardSuit, CasinoGame, CasinoSession,
+    RouletteBetKind,
 };
 use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
 use openbryo_world::worldmap::{
@@ -268,6 +273,7 @@ struct CliArgs {
     test_playthrough: bool,
     test_m7: bool,
     test_m8a: bool,
+    test_m8b: bool,
     test_m9a: bool,
     test_m9b: bool,
     audit_esm: bool,
@@ -308,6 +314,7 @@ impl CliArgs {
             || self.test_playthrough
             || self.test_m7
             || self.test_m8a
+            || self.test_m8b
             || self.test_m9a
             || self.test_m9b
     }
@@ -375,6 +382,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_playthrough = false;
     let mut test_m7 = false;
     let mut test_m8a = false;
+    let mut test_m8b = false;
     let mut test_m9a = false;
     let mut test_m9b = false;
     let mut audit_esm = false;
@@ -474,7 +482,10 @@ fn parse_args() -> Result<CliArgs, String> {
             "--screenshot-ui" => {
                 let v = args
                     .next()
-                    .ok_or("--screenshot-ui requires hud|intro|pause|pause-controls|dialogue|pipboy-items|pipboy-stats|pipboy-data|vats|barter|lockpick|kf-pose")?;
+                    .ok_or("--screenshot-ui requires a valid overlay mode (e.g. hud|pause|dialogue|pipboy-stats|loot|npc-repair|mesg-multi)")?;
+                if !is_known_screenshot_ui_mode(&v) {
+                    return Err(format!("unknown --screenshot-ui mode: {v}"));
+                }
                 screenshot_ui = Some(v);
             }
             "--video" => {
@@ -520,6 +531,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-playthrough" => test_playthrough = true,
             "--test-m7" => test_m7 = true,
             "--test-m8a" => test_m8a = true,
+            "--test-m8b" => test_m8b = true,
             "--test-m9a" => test_m9a = true,
             "--test-m9b" => test_m9b = true,
             "--audit-esm" => audit_esm = true,
@@ -596,6 +608,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_playthrough,
         test_m7,
         test_m8a,
+        test_m8b,
         test_m9a,
         test_m9b,
         audit_esm,
@@ -603,6 +616,103 @@ fn parse_args() -> Result<CliArgs, String> {
         bench_pack,
         cam_override,
     })
+}
+
+fn is_known_screenshot_ui_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "main-menu"
+            | "intro"
+            | "intro-slide"
+            | "intro-1"
+            | "intro-2"
+            | "intro-3"
+            | "intro-4"
+            | "intro-5"
+            | "intro-video"
+            | "loading"
+            | "saveload"
+            | "load-menu"
+            | "save-menu"
+            | "settings"
+            | "ending"
+            | "hud"
+            | "kf-pose"
+            | "barter"
+            | "bed-wakeup"
+            | "campfire-craft"
+            | "caravan"
+            | "casino"
+            | "casino-slots"
+            | "casino-roulette"
+            | "casino-cashier"
+            | "chargen"
+            | "chargen-skills"
+            | "chargen-traits"
+            | "chargen-vkbd"
+            | "companion-transfer"
+            | "companion-wheel"
+            | "death"
+            | "dialogue"
+            | "dialogue-closeup"
+            | "doc-escort"
+            | "doc-front-door"
+            | "doc-leading"
+            | "dynamite-boom"
+            | "evil-route-joe-cobb"
+            | "first-person-weapon"
+            | "gunfight-polished"
+            | "gunfight-sneak"
+            | "hardcore-ammo-hud"
+            | "legate-tent"
+            | "levelup"
+            | "living-npcs"
+            | "lockpick"
+            | "loot"
+            | "mesg-multi"
+            | "mesg-pipboy"
+            | "npc-repair"
+            | "pause"
+            | "pause-controls"
+            | "pickpocket"
+            | "pickpocket-plant"
+            | "pipboy-data"
+            | "pipboy-items"
+            | "pipboy-map"
+            | "pipboy-notes"
+            | "pipboy-quests"
+            | "pipboy-radio"
+            | "pipboy-stats"
+            | "pipboy-worldmap"
+            | "pr15-cheats"
+            | "pr15-doc-front-door"
+            | "pr15-doc-leading"
+            | "pr17-vcg00-imad-wakeup"
+            | "pr17-vcg01-couch-inkblot"
+            | "pr17-vcg01-generic-qobj"
+            | "pr17-vcg01-traits-hook"
+            | "pr18-cobb-crosscell"
+            | "pr18-follower-portal"
+            | "pr18-scda-pipboy"
+            | "pr19-esm-perks"
+            | "pr19-pipboy-stats"
+            | "pr19-rcpe-craft"
+            | "pr19-wthr-dust-combat"
+            | "red-steal"
+            | "reputation-banner"
+            | "saloon-cobb-trudy"
+            | "saloon-scene"
+            | "skyline-sunset"
+            | "sleep-wait"
+            | "stealth-detected"
+            | "terminal-hack"
+            | "terminal-unlocked"
+            | "third-person"
+            | "trigger-tutorial-mesg"
+            | "vats"
+            | "vigor-tester"
+            | "weapon-mod"
+    )
 }
 
 fn parse_cam_spec(spec: &str) -> Result<(Vec3, f32, f32), String> {
@@ -1063,28 +1173,46 @@ enum LootSource {
 #[derive(Clone)]
 struct PipBoyState {
     tab: PipBoyTab,
+    stats_sub: u8,
+    stats_selected: usize,
     item_cat_idx: usize,
     item_selected: usize,
+    item_qty: u32,
+    data_sub: u8,
     data_selected: usize,
+    note_selected: usize,
+    note_scroll: usize,
+    radio_selected: usize,
+    challenge_selected: usize,
     map_zoom: f32,
     map_pan: [f32; 2],
     map_mode: PipBoyMapMode,
     world_map_selected: usize,
     world_map_block_msg: Option<String>,
+    status: String,
 }
 
 impl Default for PipBoyState {
     fn default() -> Self {
         Self {
             tab: PipBoyTab::Items,
+            stats_sub: 0,
+            stats_selected: 0,
             item_cat_idx: 0,
             item_selected: 0,
+            item_qty: 1,
+            data_sub: 0,
             data_selected: 0,
+            note_selected: 0,
+            note_scroll: 0,
+            radio_selected: 0,
+            challenge_selected: 0,
             map_zoom: 1.0,
             map_pan: [0.0, 0.0],
             map_mode: PipBoyMapMode::Local,
             world_map_selected: 0,
             world_map_block_msg: None,
+            status: String::new(),
         }
     }
 }
@@ -1108,6 +1236,99 @@ struct CompanionTransferOverlayState {
 struct LootOverlayState {
     source: LootSource,
     selected: usize,
+    /// `0` = Container (Take), `1` = Inventory (Store/Deposit).
+    active_pane: u8,
+    player_selected: usize,
+    qty: u32,
+    status: String,
+}
+
+impl LootOverlayState {
+    fn new(source: LootSource) -> Self {
+        Self {
+            source,
+            selected: 0,
+            active_pane: 0,
+            player_selected: 0,
+            qty: 1,
+            status: String::new(),
+        }
+    }
+}
+
+fn step_quantity(cur: u32, max: u32, dir: i32) -> u32 {
+    let m = max.max(1);
+    if m <= 1 {
+        return 1;
+    }
+    let mut stops = vec![1u32];
+    for &v in &[5u32, 10, 25, 50] {
+        if v < m {
+            stops.push(v);
+        }
+    }
+    stops.push(m);
+    let c = cur.clamp(1, m);
+    if dir > 0 {
+        stops.iter().copied().find(|&v| v > c).unwrap_or(1)
+    } else {
+        stops.iter().rev().copied().find(|&v| v < c).unwrap_or(m)
+    }
+}
+
+fn build_chargen_trait_rows(esm: &EsmIndex, rpg: &RpgState, lang: UiLang) -> Vec<CharGenTraitRow> {
+    let esm_traits = eligible_esm_traits(esm);
+    let is_zh = lang.is_zh();
+    if !esm_traits.is_empty() {
+        return esm_traits
+            .into_iter()
+            .map(|et| {
+                let mapped = Trait::from_edid(&et.edid);
+                let trait_id = mapped.map(|t| t.id());
+                let name = if let Some(p) = esm.perks.get(&et.form_id) {
+                    localized_esm_perk_name(p, is_zh)
+                } else {
+                    trait_id
+                        .map(|id| lang.trait_name(id).to_string())
+                        .unwrap_or_else(|| et.name.clone())
+                };
+                let short_effect = trait_id
+                    .map(|id| lang.trait_short_effect(id).to_string())
+                    .unwrap_or_else(|| et.desc.lines().next().unwrap_or("").trim().to_string());
+                let desc = if !et.desc.trim().is_empty() {
+                    et.desc.trim().to_string()
+                } else {
+                    trait_id
+                        .map(|id| lang.trait_desc(id).to_string())
+                        .unwrap_or_default()
+                };
+                let picked = mapped.map(|t| rpg.has_trait(t)).unwrap_or(false)
+                    || rpg.esm_perks.get(&et.form_id).copied().unwrap_or(0) > 0;
+                CharGenTraitRow {
+                    form_id: et.form_id,
+                    trait_id,
+                    name,
+                    short_effect,
+                    desc,
+                    picked,
+                }
+            })
+            .collect();
+    }
+    Trait::ALL
+        .iter()
+        .map(|&t| {
+            let id = t.id();
+            CharGenTraitRow {
+                form_id: 0,
+                trait_id: Some(id),
+                name: lang.trait_name(id).to_string(),
+                short_effect: lang.trait_short_effect(id).to_string(),
+                desc: lang.trait_desc(id).to_string(),
+                picked: rpg.has_trait(t),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1125,8 +1346,10 @@ struct CharGenOverlayState {
     courier_name: String,
     name_preset_idx: usize,
     custom_name_editing: bool,
-    traits: [bool; 6],
+    vkbd_cursor: usize,
+    trait_rows: Vec<CharGenTraitRow>,
     step3_selected: usize,
+    custom_title: Option<String>,
     status: String,
 }
 
@@ -1138,13 +1361,20 @@ impl CharGenOverlayState {
         } else {
             [5, 6, 5, 6, 6, 6, 6]
         };
-        let mut traits = [false; 6];
-        for t in &rpg.traits {
-            let id = t.id() as usize;
-            if id < 6 {
-                traits[id] = true;
-            }
-        }
+        let trait_rows = Trait::ALL
+            .iter()
+            .map(|&t| {
+                let id = t.id();
+                CharGenTraitRow {
+                    form_id: 0,
+                    trait_id: Some(id),
+                    name: lang.trait_name(id).to_string(),
+                    short_effect: lang.trait_short_effect(id).to_string(),
+                    desc: lang.trait_desc(id).to_string(),
+                    picked: rpg.has_trait(t),
+                }
+            })
+            .collect();
         let presets = if lang.is_zh() {
             COURIER_NAME_PRESETS_ZH
         } else {
@@ -1178,9 +1408,22 @@ impl CharGenOverlayState {
             courier_name,
             name_preset_idx,
             custom_name_editing: false,
-            traits,
+            vkbd_cursor: 0,
+            trait_rows,
             step3_selected: 0,
+            custom_title: None,
             status: String::new(),
+        }
+    }
+
+    fn populate_traits(&mut self, esm: &EsmIndex, rpg: &RpgState, lang: UiLang) {
+        self.trait_rows = build_chargen_trait_rows(esm, rpg, lang);
+    }
+
+    fn set_trait_picked(&mut self, t: Trait, on: bool) {
+        let tid = t.id();
+        if let Some(row) = self.trait_rows.iter_mut().find(|r| r.trait_id == Some(tid)) {
+            row.picked = on;
         }
     }
 
@@ -1257,14 +1500,27 @@ impl CharGenOverlayState {
 
     fn chosen_traits(&self) -> Vec<Trait> {
         let mut out = Vec::with_capacity(2);
-        for (i, &on) in self.traits.iter().enumerate() {
-            if on {
-                if let Some(t) = Trait::from_id(i as u8) {
+        for row in &self.trait_rows {
+            if row.picked {
+                if let Some(t) = row.trait_id.and_then(Trait::from_id) {
                     out.push(t);
                 }
             }
         }
         out
+    }
+
+    fn sync_esm_traits(&self, rpg: &mut RpgState) {
+        for row in &self.trait_rows {
+            if row.form_id != 0 {
+                rpg.esm_perks.remove(&row.form_id);
+            }
+        }
+        for row in &self.trait_rows {
+            if row.picked && row.form_id != 0 {
+                rpg.esm_perks.insert(row.form_id, 1);
+            }
+        }
     }
 
     fn points_remaining(&self) -> i32 {
@@ -1286,7 +1542,14 @@ impl CharGenOverlayState {
 
     fn to_ui(&self, rpg: &RpgState) -> CharGenUiState {
         let lvl_bonus = rpg.level.saturating_sub(1) as f32;
-        let small_frame = self.traits[Trait::SmallFrame.id() as usize];
+        let small_frame = self
+            .trait_rows
+            .iter()
+            .any(|r| r.picked && r.trait_id == Some(Trait::SmallFrame.id()));
+        let kamikaze = self
+            .trait_rows
+            .iter()
+            .any(|r| r.picked && r.trait_id == Some(Trait::Kamikaze.id()));
         let eff_agi = if small_frame {
             (self.special[5] + 1).min(10)
         } else {
@@ -1296,7 +1559,7 @@ impl CharGenOverlayState {
             + (self.special[2] as f32) * 5.0
             + lvl_bonus * 15.0
             + (rpg.perk_count(Perk::LifeGiver) as f32) * 30.0;
-        let max_ap = 65.0 + (eff_agi as f32) * 4.0 + lvl_bonus * 5.0;
+        let max_ap = 65.0 + (eff_agi as f32) * 4.0 + lvl_bonus * 5.0 + if kamikaze { 10.0 } else { 0.0 };
         let carry_wt = (150.0
             + (self.special[0] as f32) * 10.0
             + (rpg.perk_count(Perk::StrongBack) as f32) * 50.0
@@ -1313,8 +1576,10 @@ impl CharGenOverlayState {
             courier_name: self.courier_name.clone(),
             name_preset_idx: self.name_preset_idx,
             custom_name_editing: self.custom_name_editing,
-            traits: self.traits,
+            vkbd_cursor: self.vkbd_cursor,
+            trait_rows: self.trait_rows.clone(),
             step3_selected: self.step3_selected,
+            custom_title: self.custom_title.clone(),
             max_hp_preview: max_hp,
             max_ap_preview: max_ap,
             carry_weight_preview: carry_wt,
@@ -1591,7 +1856,9 @@ enum AppOverlay {
     Barter {
         session: BarterSession,
         status: String,
+        qty: u32,
     },
+    NpcRepair(NpcRepairSession),
     Lockpick(LockpickSession),
     Terminal(TerminalHackSession),
     Craft(CampfireCraftSession),
@@ -1631,7 +1898,7 @@ impl AppOverlay {
             | Self::Ending(_) => Some(1013),
             Self::Lockpick(_) => Some(1014),
             Self::LevelUp(_) => Some(1027),
-            Self::WeaponMod(_) => Some(1034),
+            Self::WeaponMod(_) | Self::NpcRepair(_) => Some(1034),
             Self::CharGen(cg) => match cg.hook_mode {
                 Some(CharGenHookRequest::Name) => Some(1034),
                 Some(CharGenHookRequest::Special { .. }) => Some(1060),
@@ -1976,8 +2243,11 @@ fn build_barter_ui(
     rpg: &RpgState,
     barter: &BarterSession,
     status: &str,
+    qty: u32,
+    lang: UiLang,
 ) -> BarterUiState {
     let m_caps = barter.merchant_caps(rpg);
+    let eff_qty = qty.max(1);
     let player_rows = rpg
         .inventory
         .iter()
@@ -2011,24 +2281,26 @@ fn build_barter_ui(
             .merchant_stock(rpg)
             .get(barter.merchant_selected)
             .map(|it| {
-                format!(
-                    "BUY {} for {} Caps (WT {:.1})",
-                    esm.item_display_name(it.form_id),
-                    barter.buy_price(esm, rpg, it.form_id),
-                    esm.item_weight(it.form_id)
-                )
+                let n = esm.item_display_name(it.form_id);
+                let p = barter.buy_price(esm, rpg, it.form_id);
+                let wt = esm.item_weight(it.form_id);
+                match lang {
+                    UiLang::En => format!("BUY {n} for {p} Caps (WT {wt:.1})"),
+                    UiLang::Zh => format!("购买 {n}：{p} 瓶盖 (重量 {wt:.1})"),
+                }
             })
             .unwrap_or_default(),
         BarterPane::Player => rpg
             .inventory
             .get(barter.player_selected)
             .map(|it| {
-                format!(
-                    "SELL {} for {} Caps (WT {:.1})",
-                    esm.item_display_name(it.form_id),
-                    barter.sell_price(esm, rpg, it.form_id),
-                    esm.item_weight(it.form_id)
-                )
+                let n = esm.item_display_name(it.form_id);
+                let p = barter.sell_price(esm, rpg, it.form_id);
+                let wt = esm.item_weight(it.form_id);
+                match lang {
+                    UiLang::En => format!("SELL {n} for {p} Caps (WT {wt:.1})"),
+                    UiLang::Zh => format!("出售 {n}：{p} 瓶盖 (重量 {wt:.1})"),
+                }
             })
             .unwrap_or_default(),
     };
@@ -2046,6 +2318,8 @@ fn build_barter_ui(
         player_selected: barter.player_selected,
         merchant_rows,
         merchant_selected: barter.merchant_selected,
+        offers_repair: npc_offers_repair(esm, barter.merchant_base_id),
+        qty: eff_qty,
         status_line: if status.is_empty() {
             default_status
         } else {
@@ -2054,11 +2328,46 @@ fn build_barter_ui(
     }
 }
 
-fn build_lockpick_ui(esm: &EsmIndex, rpg: &RpgState, lp: &LockpickSession) -> LockpickUiState {
+fn build_npc_repair_ui(esm: &EsmIndex, rpg: &RpgState, nr: &NpcRepairSession) -> NpcRepairUiState {
+    let entries = nr.repairable_items(esm, rpg);
+    let rows = entries
+        .into_iter()
+        .map(|e| NpcRepairRowUi {
+            name: e.name,
+            equipped: e.equipped,
+            cur_cond: e.cur_cond.round().clamp(0.0, 100.0) as u8,
+            target_cond: e.target_cond.round().clamp(0.0, 100.0) as u8,
+            cost: e.cost,
+            affordable: rpg.caps >= e.cost,
+        })
+        .collect();
+    NpcRepairUiState {
+        merchant_name: nr.merchant_name.clone(),
+        repair_cap: nr.repair_cap,
+        player_caps: rpg.caps,
+        rows,
+        selected: nr.selected,
+        status_line: nr.status.clone(),
+    }
+}
+
+fn build_lockpick_ui(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    lp: &LockpickSession,
+    lang: UiLang,
+) -> LockpickUiState {
     let player_skill = rpg.skill(Skill::Lockpick);
+    let diff = if lp.lock.requires_key() {
+        lang.pick("Requires Key", "需要钥匙").to_string()
+    } else if !lp.lock.is_locked() {
+        lang.pick("Unlocked", "已解锁").to_string()
+    } else {
+        lock_difficulty_label_localized(lp.lock.level, lang).to_string()
+    };
     LockpickUiState {
         target_name: lp.target_name.clone(),
-        difficulty_label: lp.lock.difficulty_label().to_string(),
+        difficulty_label: diff,
         lock_level: lp.lock.level,
         player_skill,
         bobby_pins: rpg.bobby_pin_count(esm),
@@ -2082,9 +2391,11 @@ fn build_terminal_ui(term: &TerminalHackSession, lang: UiLang) -> TerminalUiStat
     }
     .to_string();
     let status_line = if lang.is_zh() {
-        if term.unlocked {
+        if has_non_ascii(&term.status_line) {
+            term.status_line.clone()
+        } else if term.unlocked {
             if term.safe_unlocked {
-                "权限已验证 — 联动保险箱已解锁！".to_string()
+                "权限已验证 — 关联保险箱已解锁！".to_string()
             } else {
                 "权限已验证 — 请选择终端指令。".to_string()
             }
@@ -2115,6 +2426,7 @@ fn build_terminal_ui(term: &TerminalHackSession, lang: UiLang) -> TerminalUiStat
         entries: term.entries.iter().map(|(l, _)| l.clone()).collect(),
         selected_entry: term.selected_entry,
         active_entry_body: term.active_entry_body.clone(),
+        body_scroll: term.body_scroll,
         safe_unlocked: term.safe_unlocked,
         status_line,
     }
@@ -3070,6 +3382,257 @@ fn build_weapon_mod_ui(
     }
 }
 
+fn collect_pipboy_notes(esm: &EsmIndex, rpg: &RpgState, lang: UiLang) -> Vec<PipBoyNoteRow> {
+    let mut ids: HashSet<u32> = rpg.notes.iter().copied().collect();
+    for it in &rpg.inventory {
+        if esm.notes.contains_key(&it.form_id) {
+            ids.insert(it.form_id);
+        }
+    }
+    let mut sorted: Vec<u32> = ids.into_iter().collect();
+    sorted.sort_unstable();
+    let mut rows: Vec<PipBoyNoteRow> = sorted
+        .into_iter()
+        .map(|fid| {
+            if let Some(n) = esm.notes.get(&fid) {
+                let title = if !n.full_name.trim().is_empty() {
+                    n.full_name.trim().to_string()
+                } else if !n.edid.trim().is_empty() {
+                    n.edid.clone()
+                } else {
+                    format!("Note 0x{fid:08X}")
+                };
+                let body = if !n.text.trim().is_empty() {
+                    n.text.trim().to_string()
+                } else {
+                    match n.note_type {
+                        0 => lang.pick("[Audio holotape recording]", "[音频全息磁带记录]").to_string(),
+                        2 => lang.pick("[Image note]", "[图像笔记]").to_string(),
+                        3 => lang.pick("[Voice recording]", "[语音记录]").to_string(),
+                        _ => lang.pick("(No text content)", "(无正文内容)").to_string(),
+                    }
+                };
+                PipBoyNoteRow { form_id: fid, title, body }
+            } else {
+                PipBoyNoteRow {
+                    form_id: fid,
+                    title: esm.item_display_name(fid),
+                    body: lang.pick("(Collected note record)", "(已收集的笔记记录)").to_string(),
+                }
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.form_id.cmp(&b.form_id)));
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_pipboy_radio_rows(
+    esm: &EsmIndex,
+    scene: &Scene,
+    world_edid: &str,
+    player: &PlayerController,
+    rpg: &RpgState,
+    radio_mgr: &RadioManager,
+    radio_station: RadioStation,
+    active_station_id: Option<u32>,
+    lang: UiLang,
+) -> Vec<PipBoyRadioRow> {
+    let cur_wc = if scene.is_interior {
+        scene.cell_form_id
+    } else {
+        scene
+            .cell_form_id
+            .and_then(|cid| esm.world_for_cell_id(cid))
+            .or_else(|| esm.find_world(world_edid))
+            .map(|w| w.form_id)
+    };
+    let pos = player.foot_pos.to_array();
+    let mut rows = vec![
+        PipBoyRadioRow {
+            station_id: None,
+            mode: 0,
+            name: lang.pick("Radio Off", "关闭电台").to_string(),
+            detail: lang.pick("Silence", "静音").to_string(),
+            active: radio_station == RadioStation::Off,
+            in_range: true,
+        },
+        PipBoyRadioRow {
+            station_id: None,
+            mode: 1,
+            name: lang.pick("Ambient Score", "环境配乐").to_string(),
+            detail: lang.pick("Exploration", "探索音乐").to_string(),
+            active: radio_station == RadioStation::Ambient,
+            in_range: true,
+        },
+    ];
+    let stations = radio_mgr.all_stations();
+    if stations.is_empty() {
+        rows.push(PipBoyRadioRow {
+            station_id: None,
+            mode: 2,
+            name: lang.radio_station_name(RadioStation::MojaveRadio.as_u8()).to_string(),
+            detail: lang.pick("Fallback", "默认").to_string(),
+            active: radio_station == RadioStation::MojaveRadio,
+            in_range: true,
+        });
+    } else {
+        for st in stations {
+            let in_range = radio_mgr.is_station_receivable(st, esm, rpg, cur_wc, pos);
+            let active = radio_station == RadioStation::MojaveRadio
+                && active_station_id == Some(st.base_id);
+            let detail = if !in_range && !active {
+                lang.pick("No Signal", "无信号").to_string()
+            } else if st.tracks.is_empty() && st.dj_info_count > 0 {
+                lang.pick("Broadcast", "广播").to_string()
+            } else if st.tracks.is_empty() {
+                lang.pick("On Air", "播音中").to_string()
+            } else {
+                match lang {
+                    UiLang::En => format!("{} tracks", st.tracks.len()),
+                    UiLang::Zh => format!("{} 首", st.tracks.len()),
+                }
+            };
+            rows.push(PipBoyRadioRow {
+                station_id: Some(st.base_id),
+                mode: 2,
+                name: st.name.clone(),
+                detail,
+                active,
+                in_range: in_range || active,
+            });
+        }
+    }
+    rows
+}
+
+fn collect_pipboy_challenges(esm: &EsmIndex, rpg: &RpgState) -> (Vec<PipBoyChallengeRow>, usize, usize) {
+    let mut rows = Vec::new();
+    let mut done = 0usize;
+    for (&cid, ch) in &esm.challenges {
+        let prog = rpg.challenge_progress.get(&cid).copied().unwrap_or(0);
+        let comps = rpg.challenge_completions.get(&cid).copied().unwrap_or(0);
+        let visible = !ch.is_start_disabled()
+            || rpg.unlocked_challenges.contains(&cid)
+            || prog > 0
+            || comps > 0;
+        if !visible {
+            continue;
+        }
+        if comps > 0 {
+            done += 1;
+        }
+        let title = if !ch.full_name.trim().is_empty() {
+            ch.full_name.trim().to_string()
+        } else {
+            ch.edid.clone()
+        };
+        rows.push(PipBoyChallengeRow {
+            title,
+            desc: ch.desc.trim().to_string(),
+            progress: prog,
+            threshold: ch.threshold.max(1),
+            completed_count: comps,
+        });
+    }
+    rows.sort_by(|a, b| {
+        (b.completed_count > 0)
+            .cmp(&(a.completed_count > 0))
+            .then_with(|| b.progress.cmp(&a.progress))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total = rows.len();
+    (rows, done, total)
+}
+
+fn collect_pipboy_perk_rows(esm: &EsmIndex, rpg: &RpgState, lang: UiLang) -> Vec<PipBoyPerkRow> {
+    let is_zh = lang.is_zh();
+    let mut rows = Vec::new();
+    let mut seen_traits: HashSet<u8> = HashSet::new();
+    let mut esm_pairs: Vec<(u32, u8)> = rpg
+        .esm_perks
+        .iter()
+        .filter(|&(_, &r)| r > 0)
+        .map(|(&id, &r)| (id, r))
+        .collect();
+    esm_pairs.sort_unstable_by_key(|(id, _)| *id);
+    for (pid, rank) in esm_pairs {
+        if let Some(p) = esm.perks.get(&pid) {
+            if p.is_hidden {
+                continue;
+            }
+            if p.is_trait {
+                if let Some(t) = Trait::from_edid(&p.edid) {
+                    seen_traits.insert(t.id());
+                }
+            }
+            let name = localized_esm_perk_name(p, is_zh);
+            let desc = if !p.desc.trim().is_empty() {
+                p.desc.trim().to_string()
+            } else if p.is_trait {
+                Trait::from_edid(&p.edid)
+                    .map(|t| lang.trait_desc(t.id()).to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            rows.push(PipBoyPerkRow {
+                name,
+                desc,
+                is_trait: p.is_trait,
+                rank_label: if p.is_trait {
+                    lang.pick("TRAIT", "特质").to_string()
+                } else if rank > 1 {
+                    format!("R{rank}")
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+    for t in &rpg.traits {
+        if seen_traits.insert(t.id()) {
+            rows.push(PipBoyPerkRow {
+                name: lang.trait_name(t.id()).to_string(),
+                desc: lang.trait_desc(t.id()).to_string(),
+                is_trait: true,
+                rank_label: lang.pick("TRAIT", "特质").to_string(),
+            });
+        }
+    }
+    let mut perk_counts: std::collections::BTreeMap<u8, u32> = std::collections::BTreeMap::new();
+    for p in &rpg.perks {
+        *perk_counts.entry(p.id()).or_insert(0) += 1;
+    }
+    for (pid, cnt) in perk_counts {
+        rows.push(PipBoyPerkRow {
+            name: lang.perk_name(pid).to_string(),
+            desc: lang.perk_desc(pid).to_string(),
+            is_trait: false,
+            rank_label: if cnt > 1 { format!("R{cnt}") } else { String::new() },
+        });
+    }
+    rows.sort_by(|a, b| b.is_trait.cmp(&a.is_trait).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+fn nearest_repair_npc(scene: &Scene, runtimes: &[ActorRuntime], player_pos: Vec3, lang: UiLang) -> (u32, String) {
+    scene
+        .actors
+        .iter()
+        .zip(runtimes.iter())
+        .filter(|(a, rt)| !a.is_creature && rt.is_alive_active())
+        .min_by(|(_, a), (_, b)| {
+            a.pos
+                .sub(player_pos)
+                .length_sq()
+                .partial_cmp(&b.pos.sub(player_pos).length_sq())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(a, _)| (a.base_id, a.name.clone()))
+        .unwrap_or_else(|| (0, lang.pick("Repair Technician", "修理技师").to_string()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pipboy_ui(
     esm: &EsmIndex,
@@ -3081,7 +3644,9 @@ fn build_pipboy_ui(
     hour: f32,
     pb: &PipBoyState,
     lang: UiLang,
+    radio_mgr: &RadioManager,
     radio_station: RadioStation,
+    active_radio_station_id: Option<u32>,
     radio_track: Option<String>,
 ) -> PipBoyUiState {
     let item_ids = filtered_inventory_ids(esm, rpg, pb.item_cat_idx);
@@ -3393,6 +3958,8 @@ fn build_pipboy_ui(
             } else {
                 s.title_en.to_string()
             },
+            fame: s.fame,
+            infamy: s.infamy,
             is_positive: s.fame_tier > 0,
             is_negative: s.infamy_tier > 0,
         })
@@ -3453,6 +4020,66 @@ fn build_pipboy_ui(
             })
         })
         .collect();
+
+    let lookup_avif = |names: &[&str]| -> String {
+        for &k in names {
+            if let Some(av) = esm
+                .actor_value_info_by_edid(k)
+                .or_else(|| esm.actor_value_info_by_edid(&format!("AV{k}")))
+            {
+                if !av.desc.trim().is_empty() {
+                    return av.desc.trim().to_string();
+                }
+            }
+        }
+        String::new()
+    };
+    const SPECIAL_KEYS: [&[&str]; 7] = [
+        &["Strength"],
+        &["Perception"],
+        &["Endurance"],
+        &["Charisma"],
+        &["Intelligence"],
+        &["Agility"],
+        &["Luck"],
+    ];
+    const SKILL_KEYS: [&[&str]; 13] = [
+        &["Barter"],
+        &["EnergyWeapons"],
+        &["Explosives"],
+        &["Guns", "SmallGuns"],
+        &["Lockpick"],
+        &["Medicine"],
+        &["MeleeWeapons"],
+        &["Repair"],
+        &["Science"],
+        &["Sneak"],
+        &["Speech", "Speechcraft"],
+        &["Survival", "BigGuns"],
+        &["Unarmed"],
+    ];
+    let special_descs: [String; 7] = std::array::from_fn(|i| lookup_avif(SPECIAL_KEYS[i]));
+    let skill_descs: [String; 13] = std::array::from_fn(|i| lookup_avif(SKILL_KEYS[i]));
+    let perk_rows = collect_pipboy_perk_rows(esm, rpg, lang);
+    let karma = rpg
+        .script_locals
+        .get(&(PLAYER_REF_ID, 0xFF20))
+        .copied()
+        .unwrap_or(0.0)
+        .round() as i32;
+    let notes = collect_pipboy_notes(esm, rpg, lang);
+    let radio_rows = collect_pipboy_radio_rows(
+        esm,
+        scene,
+        world_edid,
+        player,
+        rpg,
+        radio_mgr,
+        radio_station,
+        active_radio_station_id,
+        lang,
+    );
+    let (challenges, challenges_done, challenges_total) = collect_pipboy_challenges(esm, rpg);
 
     PipBoyUiState {
         tab: pb.tab,
@@ -3515,6 +4142,25 @@ fn build_pipboy_ui(
             };
             (fname, rpg.disguise_blown)
         }),
+        stats_sub: pb.stats_sub,
+        stats_selected: pb.stats_selected,
+        special_descs,
+        skill_descs,
+        perk_rows,
+        karma,
+        challenges_done,
+        challenges_total,
+        data_sub: pb.data_sub,
+        notes,
+        note_selected: pb.note_selected,
+        note_scroll: pb.note_scroll,
+        radio_rows,
+        radio_selected: pb.radio_selected,
+        radio_dj_status: None,
+        challenges,
+        challenge_selected: pb.challenge_selected,
+        item_qty: pb.item_qty.max(1),
+        status_line: pb.status.clone(),
     }
 }
 
@@ -3792,11 +4438,28 @@ fn build_loot_ui(
             value: rpg.item_value_for(esm, it.form_id) as i32,
         })
         .collect();
+    let player_rows = rpg
+        .inventory
+        .iter()
+        .map(|it| LootItemRow {
+            name: esm.item_display_name(it.form_id),
+            count: it.count,
+            weight: esm.item_weight_for_mode(it.form_id, rpg.is_hardcore),
+            value: rpg.item_value_for(esm, it.form_id) as i32,
+        })
+        .collect();
     LootUiState {
         title,
+        is_steal,
+        active_pane: loot.active_pane,
         items: rows,
         selected: loot.selected,
-        is_steal,
+        player_items: player_rows,
+        player_selected: loot.player_selected,
+        player_weight: rpg.carry_weight(esm),
+        player_max_weight: rpg.max_weight(),
+        qty: loot.qty.max(1),
+        status_line: loot.status.clone(),
     }
 }
 
@@ -4024,8 +4687,11 @@ fn build_hud_state(
     overlay: &AppOverlay,
     settings: &UserSettings,
     lang: UiLang,
+    radio_mgr: &RadioManager,
     radio_station: RadioStation,
+    active_radio_station_id: Option<u32>,
     radio_track: Option<String>,
+    dialogue_text_page: usize,
     voice_playing: bool,
 ) -> HudState {
     let clock = MojaveEnvironment::format_clock(hour);
@@ -4111,7 +4777,8 @@ fn build_hud_state(
                 if !unlocked {
                     if let Some(lock) = d.lock {
                         if lock.is_locked() {
-                            format!("[A/E] 撬锁 {} [{}]", d.name, lock.difficulty_label())
+                            let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
+                            format!("[A/E] 撬锁 {} [{}]", d.name, dl)
                         } else if d.dest_cell_name.is_empty() {
                             format!("[A/E] 打开 {}", d.name)
                         } else {
@@ -4138,7 +4805,8 @@ fn build_hud_state(
             let txt = if lang.is_zh() {
                 if !unlocked && !sd.is_open {
                     if let Some(lock) = sd.lock.filter(|l| l.is_locked()) {
-                        format!("[A/E] 撬锁 {} [{}]", sd.name, lock.difficulty_label())
+                        let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
+                        format!("[A/E] 撬锁 {} [{}]", sd.name, dl)
                     } else {
                         format!("[A/E] 打开 {}", sd.name)
                     }
@@ -4187,7 +4855,8 @@ fn build_hud_state(
                 let txt = if lang.is_zh() {
                     if is_locked {
                         if let Some(lock) = c.lock {
-                            format!("[A/E] 撬锁 {} [{}]", c.name, lock.difficulty_label())
+                            let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
+                            format!("[A/E] 撬锁 {} [{}]", c.name, dl)
                         } else {
                             format!("[A/E] 搜索 {}", c.name)
                         }
@@ -4397,6 +5066,7 @@ fn build_hud_state(
                 .map(|c| c.skill_check.map(|sc| sc.passed))
                 .collect(),
             selected: sess.selected,
+            text_page: dialogue_text_page,
             voice_playing,
             active_lip_pose: scene
                 .actors
@@ -4421,7 +5091,9 @@ fn build_hud_state(
             hour,
             pb,
             lang,
+            radio_mgr,
             radio_station,
+            active_radio_station_id,
             radio_track,
         )),
         AppOverlay::WeaponMod(wm) => UiOverlay::WeaponMod(build_weapon_mod_ui(esm, rpg, wm, lang)),
@@ -4442,10 +5114,11 @@ fn build_hud_state(
         AppOverlay::Vats { session, status } => {
             UiOverlay::Vats(build_vats_ui(esm, scene, player, rpg, runtimes, session, status))
         }
-        AppOverlay::Barter { session, status } => {
-            UiOverlay::Barter(build_barter_ui(esm, rpg, session, status))
+        AppOverlay::Barter { session, status, qty } => {
+            UiOverlay::Barter(build_barter_ui(esm, rpg, session, status, *qty, lang))
         }
-        AppOverlay::Lockpick(lp) => UiOverlay::Lockpick(build_lockpick_ui(esm, rpg, lp)),
+        AppOverlay::NpcRepair(nr) => UiOverlay::NpcRepair(build_npc_repair_ui(esm, rpg, nr)),
+        AppOverlay::Lockpick(lp) => UiOverlay::Lockpick(build_lockpick_ui(esm, rpg, lp, lang)),
         AppOverlay::Terminal(term) => UiOverlay::Terminal(build_terminal_ui(term, lang)),
         AppOverlay::Craft(craft) => UiOverlay::Craft(build_craft_ui(esm, rpg, craft, lang)),
         AppOverlay::Pause(pm) => {
@@ -6086,6 +6759,7 @@ impl RuntimeDiagTracker {
             AppOverlay::PipBoy(_) => "PipBoy".to_string(),
             AppOverlay::LevelUp(_) => "LevelUp".to_string(),
             AppOverlay::Barter { .. } => "Barter".to_string(),
+            AppOverlay::NpcRepair(_) => "NpcRepair".to_string(),
             AppOverlay::Pickpocket(_) => "Pickpocket".to_string(),
             AppOverlay::Lockpick(_) => "Lockpick".to_string(),
             AppOverlay::Terminal(_) => "Terminal".to_string(),
@@ -7065,6 +7739,14 @@ fn main() {
         return;
     }
 
+    if args.test_m8b {
+        if let Err(e) = m8b_test::run_test_m8b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M8b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_m9a {
         if let Err(e) = m9a_test::run_test_m9a(packed.as_ref(), &vfs, &esm, &args.data_dir) {
             eprintln!("Milestone M9a E2E verification FAILED: {e}");
@@ -7832,6 +8514,7 @@ fn main() {
                 rpg.dehydration_h2o = 260.0;
                 rpg.starvation_fod = 215.0;
                 rpg.sleep_deprivation_slp = 120.0;
+                rpg.rads = 245.0;
                 rpg.caps = 340;
                 rpg.level = 4;
                 if let Some(rifle) = esm
@@ -8275,10 +8958,11 @@ fn main() {
                     hour,
                 );
                 let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
                 // Show Tag Skills or Traits cleanly with `VCG01TestSCRIPT` computed tag skills
                 if matches!(cg.hook_mode, Some(CharGenHookRequest::Traits)) {
-                    cg.traits[Trait::GoodNatured.id() as usize] = true;
-                    cg.traits[Trait::WildWasteland.id() as usize] = true;
+                    cg.set_trait_picked(Trait::GoodNatured, true);
+                    cg.set_trait_picked(Trait::WildWasteland, true);
                     cg.step3_selected = 1;
                 }
                 shot_hide_telemetry = true;
@@ -8797,9 +9481,8 @@ fn main() {
                 shot_radio_track = Some("Big Iron".to_string());
                 AppOverlay::PipBoy(PipBoyState {
                     tab: PipBoyTab::Data,
-                    item_cat_idx: 0,
-                    item_selected: 0,
-                    data_selected: 0,
+                    data_sub: 2,
+                    radio_selected: 2,
                     ..Default::default()
                 })
             }
@@ -9228,19 +9911,21 @@ fn main() {
             }
             Some("vigor-tester") | Some("chargen") => {
                 let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
                 cg.special = [6, 7, 6, 5, 7, 6, 3];
                 cg.special_selected = 4;
                 AppOverlay::CharGen(cg)
             }
             Some("chargen-traits") => {
                 let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
                 cg.step = 2;
                 cg.special = [6, 7, 6, 5, 7, 6, 3];
                 cg.tag_skills[Skill::Guns.index()] = true;
                 cg.tag_skills[Skill::Medicine.index()] = true;
                 cg.tag_skills[Skill::Speech.index()] = true;
-                cg.traits[Trait::WildWasteland.id() as usize] = true;
-                cg.traits[Trait::TriggerDiscipline.id() as usize] = true;
+                cg.set_trait_picked(Trait::WildWasteland, true);
+                cg.set_trait_picked(Trait::TriggerDiscipline, true);
                 cg.step3_selected = 2; // Highlight Trigger Discipline to display tradeoff details
                 AppOverlay::CharGen(cg)
             }
@@ -9454,9 +10139,8 @@ fn main() {
                     .or_else(|| Some("Big Iron".to_string()));
                 AppOverlay::PipBoy(PipBoyState {
                     tab: PipBoyTab::Data,
-                    item_cat_idx: 0,
-                    item_selected: 0,
-                    data_selected: 0,
+                    data_sub: 2,
+                    radio_selected: 2,
                     ..Default::default()
                 })
             }
@@ -9628,6 +10312,7 @@ fn main() {
                     AppOverlay::Barter {
                         session: sess,
                         status: String::new(),
+                        qty: 1,
                     }
                 } else {
                     AppOverlay::None
@@ -9670,11 +10355,23 @@ fn main() {
                         camera.yaw_deg = dir.x.atan2(dir.y).to_degrees();
                         camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
                     }
-                    let mut lp = LockpickSession::open(kind, fid, &name, lock);
+                    let mut lp = LockpickSession::open_with_skill_localized(
+                        kind,
+                        fid,
+                        &name,
+                        lock,
+                        rpg.skill(Skill::Lockpick),
+                        lang.is_zh(),
+                    );
                     lp.pin_angle_deg = (lp.sweet_spot_deg + 14.0).clamp(-80.0, 80.0);
                     lp.cylinder_turn = 0.62;
                     lp.pin_stress = 0.28;
-                    lp.status_hint = "Cylinder turning... adjust pin closer!".to_string();
+                    lp.status_hint = lang
+                        .pick(
+                            "Cylinder turning... adjust pin closer!",
+                            "锁芯正在转动... 请微调发卡靠近甜点！",
+                        )
+                        .to_string();
                     AppOverlay::Lockpick(lp)
                 } else {
                     AppOverlay::None
@@ -10457,7 +11154,212 @@ fn main() {
                 shot_hide_telemetry = true;
                 AppOverlay::None
             }
-            _ => AppOverlay::None,
+            Some("loot") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                shot_hide_telemetry = true;
+                if let Some(cont) = scene.containers.first() {
+                    let _ = rpg.ensure_container_initialized(cont);
+                    AppOverlay::Loot(LootOverlayState::new(LootSource::Container(0)))
+                } else {
+                    AppOverlay::None
+                }
+            }
+            Some("companion-transfer") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                shot_hide_telemetry = true;
+                let (cref, aidx) = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| !a.is_creature)
+                    .map(|(i, a)| (a.form_id, Some(i)))
+                    .unwrap_or((0, None));
+                AppOverlay::CompanionTransfer(CompanionTransferOverlayState {
+                    companion_ref_id: cref,
+                    actor_idx: aidx,
+                    active_pane: 0,
+                    player_selected: 0,
+                    companion_selected: 0,
+                    status: String::new(),
+                })
+            }
+            Some("npc-repair") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.caps = 650;
+                for it in &mut rpg.inventory {
+                    if esm.weapons.contains_key(&it.form_id) {
+                        it.condition = 42.0;
+                        rpg.item_conditions.insert(it.form_id, 42.0);
+                    } else if esm.armors.contains_key(&it.form_id) {
+                        it.condition = 58.0;
+                        rpg.item_conditions.insert(it.form_id, 58.0);
+                    }
+                }
+                shot_hide_telemetry = true;
+                let mname = lang.pick("Major Knight (Repair)", "奈特少校 · 修理技师");
+                AppOverlay::NpcRepair(NpcRepairSession::open_with_cap(0, mname, 100))
+            }
+            Some("chargen-skills") => {
+                let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
+                cg.step = 1;
+                cg.tag_skills[Skill::Guns.index()] = true;
+                cg.tag_skills[Skill::Speech.index()] = true;
+                cg.tag_skills[Skill::Repair.index()] = true;
+                shot_hide_telemetry = true;
+                AppOverlay::CharGen(cg)
+            }
+            Some("chargen-vkbd") => {
+                let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
+                cg.step = 2;
+                cg.name_preset_idx = 3;
+                cg.courier_name = "Courier".to_string();
+                cg.custom_name_editing = true;
+                cg.vkbd_cursor = 14;
+                shot_hide_telemetry = true;
+                AppOverlay::CharGen(cg)
+            }
+            Some("pipboy-notes") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                let mut note_ids: Vec<u32> = esm
+                    .notes
+                    .values()
+                    .filter(|n| !n.text.trim().is_empty())
+                    .map(|n| n.form_id)
+                    .collect();
+                note_ids.sort_unstable();
+                for fid in note_ids.into_iter().take(6) {
+                    rpg.notes.insert(fid);
+                }
+                shot_hide_telemetry = true;
+                AppOverlay::PipBoy(PipBoyState {
+                    tab: PipBoyTab::Data,
+                    data_sub: 1,
+                    note_selected: 0,
+                    note_scroll: 0,
+                    ..Default::default()
+                })
+            }
+            Some("terminal-unlocked") => {
+                shot_hide_telemetry = true;
+                let mut sess = if let Some(term) = scene.terminals.first() {
+                    TerminalHackSession::open(term, esm.terminals.get(&term.base_id), &rpg)
+                } else {
+                    TerminalHackSession {
+                        terminal_ref_id: 0x1,
+                        terminal_base_id: 0x1,
+                        terminal_edid: "MockTerm".into(),
+                        terminal_name: lang.pick("RobCo Terminal", "罗科终端").into(),
+                        difficulty: 1,
+                        required_science: 25,
+                        player_science: 50,
+                        linked_ref_id: Some(0x2),
+                        attempts_left: 4,
+                        max_attempts: 4,
+                        words: Vec::new(),
+                        password_idx: 0,
+                        tried: Vec::new(),
+                        selected: 0,
+                        history: Vec::new(),
+                        unlocked: true,
+                        locked_out: false,
+                        header_desc: lang.pick("ROBCO SECURITY & LOG SYSTEM", "罗科安全与日志管理系统").into(),
+                        entries: vec![
+                            (lang.pick("Security Log 01", "安全日志 01").into(), lang.pick("Line 1: Vault perimeter nominal.\nLine 2: Power relay calibrated.\nLine 3: Supply crate sealed in sector B.\nLine 4: Authorized technicians only.\nLine 5: Shift report filed at 22:00.\nLine 6: Backup battery at 94%.", "第1行：外围巡检正常，无异常信号。\n第2行：主电源继电器已完成校准。\n第3行：补给箱已封存于 B 区储藏室。\n第4行：仅限授权维修技师访问。\n第5行：夜班值守报告已于 22:00 归档。\n第6行：备用电池电量剩余 94%，可随时启用。\n第7行：请定期检查通风滤网与保险丝。\n第8行：记录完毕。").into()),
+                            (lang.pick("Unlock Safe", "解锁保险箱").into(), lang.pick("Remote bolt disengaged.", "远程锁栓已解除。").into()),
+                        ],
+                        entry_meta: Vec::new(),
+                        selected_entry: 0,
+                        active_entry_body: None,
+                        body_scroll: 0,
+                        safe_unlocked: false,
+                        status_line: lang.pick("Access granted.", "权限已验证 — 请选择终端指令。").into(),
+                    }
+                };
+                sess.unlocked = true;
+                if sess.entries.is_empty() {
+                    sess.entries.push((
+                        lang.pick("Unlock Safe", "解锁保险箱").into(),
+                        lang.pick("Safe latch disengaged.", "远程锁栓已解除。").into(),
+                    ));
+                }
+                sess.active_entry_body = Some(sess.entries[0].1.clone());
+                sess.body_scroll = 0;
+                AppOverlay::Terminal(sess)
+            }
+            Some("pickpocket-plant") => {
+                rpg = cheats::new_game_with_test_kit(&esm);
+                rpg.skill_points_spent[Skill::Sneak.index()] = 60;
+                let npc_idx = scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| !a.is_creature)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                shot_hide_telemetry = true;
+                AppOverlay::Pickpocket(PickpocketOverlayState {
+                    actor_idx: npc_idx,
+                    mode: PickpocketMode::Plant,
+                    selected: 0,
+                    status: String::new(),
+                })
+            }
+            Some("mesg-multi") => {
+                shot_hide_telemetry = true;
+                AppOverlay::MessageBox(MessageBoxState {
+                    title: lang.pick("Lucky 38 Elevator", "幸运 38 号电梯").into(),
+                    body: lang.pick("Select your destination floor.", "请选择要前往的楼层。").into(),
+                    buttons: if lang.is_zh() {
+                        vec![
+                            "大堂 (Lobby)".into(),
+                            "赌场楼层 (Casino Floor)".into(),
+                            "鸡尾酒廊 (Cocktail Lounge)".into(),
+                            "总统套房 (Presidential Suite)".into(),
+                            "顶层公寓 (Penthouse)".into(),
+                        ]
+                    } else {
+                        vec![
+                            "Lobby".into(),
+                            "Casino Floor".into(),
+                            "Cocktail Lounge".into(),
+                            "Presidential Suite".into(),
+                            "Penthouse".into(),
+                        ]
+                    },
+                    selected: 2,
+                    icon_path: None,
+                })
+            }
+            Some(mode @ ("casino-slots" | "casino-roulette" | "casino-cashier")) => {
+                rpg.caps = rpg.caps.max(2_400);
+                let tops_id = esm
+                    .find_casino_by_edid("TheTopsCasinoData")
+                    .or_else(|| esm.casinos_sorted().into_iter().next())
+                    .map(|c| c.form_id)
+                    .unwrap_or(0x0014_4C3F);
+                let game = match mode {
+                    "casino-slots" => CasinoGame::Slots,
+                    "casino-roulette" => CasinoGame::Roulette,
+                    _ => CasinoGame::Cashier,
+                };
+                let mut cs = CasinoSession::new_from_esm(&esm, tops_id, game, 8, 2026);
+                cs.buy_chips(&mut rpg, 1_000);
+                cs.bet = 50;
+                cs.last_comp_banner_en = Some("VIP COMP: Free Suite Key Granted!".into());
+                cs.last_comp_banner_zh = Some("贵宾礼遇：已获赠免费套房钥匙！".into());
+                shot_hide_telemetry = true;
+                AppOverlay::Casino {
+                    session: cs,
+                    cashier_selected: 1,
+                }
+            }
+            Some("hud") | Some("kf-pose") | None => AppOverlay::None,
+            Some(other) => {
+                eprintln!("unknown --screenshot-ui mode: {other}");
+                process::exit(2);
+            }
         };
         let shot_hint = if matches!(overlay, AppOverlay::None)
             && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse")
@@ -10479,6 +11381,13 @@ fn main() {
         } else {
             args.world.as_str()
         };
+        let shot_radio_tracks = if matches!(args.screenshot_ui.as_deref(), Some("pipboy-radio")) {
+            find_mojave_radio_mp3s(&args.data_dir)
+        } else {
+            Vec::new()
+        };
+        let shot_radio_mgr = RadioManager::from_esm(&esm, &shot_radio_tracks);
+        let shot_active_radio_id = shot_radio_mgr.all_stations().first().map(|s| s.base_id);
         let mut hud_state = if show_hud {
             Some(build_hud_state(
                 &esm,
@@ -10504,14 +11413,24 @@ fn main() {
                 &overlay,
                 &settings,
                 lang,
+                &shot_radio_mgr,
                 shot_radio_station,
+                shot_active_radio_id,
                 shot_radio_track,
+                0,
                 shot_voice_playing,
             ))
         } else {
             None
         };
         if let Some(hs) = hud_state.as_mut() {
+            if matches!(args.screenshot_ui.as_deref(), Some("hardcore-ammo-hud")) {
+                hs.weather_badge = Some(lang.pick("DUST STORM", "沙尘暴").to_string());
+                hs.prompt = Some(
+                    lang.pick("[A/E] Open Goodsprings General Store", "[A/E] 打开 清泉镇杂货店大门 [中等]")
+                        .to_string(),
+                );
+            }
             if let Some(wb) = shot_weather_badge {
                 hs.weather_badge = Some(wb);
             }
@@ -11029,6 +11948,8 @@ fn main() {
     let mut last_frame_movement = StealthMovementKind::Still;
     let mut prev_r2_pressed = false;
     let mut prev_l2_pressed = false;
+    let mut dialogue_text_page = 0usize;
+    let mut dialogue_text_key: (Option<u32>, usize) = (None, 0);
     let mut mouse_rmb_held = false;
     let mut aim_fov = 68.0f32;
     let mut dialogue_cam: Option<DialogueCamState> = None;
@@ -11074,6 +11995,9 @@ fn main() {
         let mut nav_center_map = false;
         let mut nav_tab_prev = false;
         let mut nav_tab_next = false;
+        let mut nav_drop = false;
+        let mut nav_page_up = false;
+        let mut nav_page_down = false;
         let mut tab_direct: Option<PipBoyTab> = None;
         let mut typed_chars: Vec<char> = Vec::new();
         let mut backspace_pressed = false;
@@ -11169,6 +12093,9 @@ fn main() {
                             }
                             SCANCODE_R if !repeat => nav_take_all = true,
                             SCANCODE_Y if !repeat => nav_center_map = true,
+                            SCANCODE_G | SCANCODE_DELETE if !repeat => nav_drop = true,
+                            SCANCODE_PAGEUP if !repeat => nav_page_up = true,
+                            SCANCODE_PAGEDOWN if !repeat => nav_page_down = true,
                             SCANCODE_1 if !repeat => tab_direct = Some(PipBoyTab::Stats),
                             SCANCODE_2 if !repeat => tab_direct = Some(PipBoyTab::Items),
                             SCANCODE_3 if !repeat => tab_direct = Some(PipBoyTab::Data),
@@ -11230,7 +12157,7 @@ fn main() {
                                 skip_wakeup_pressed = true;
                             }
                             SCANCODE_C | SCANCODE_LCTRL | SCANCODE_RCTRL => toggle_crouch = true,
-                            SCANCODE_CAPSLOCK => toggle_walk = true,
+                            SCANCODE_CAPSLOCK if args.cheats => toggle_walk = true,
                             SCANCODE_F => toggle_third_person = true,
                             SCANCODE_1 => cycle_weapon_delta = 1,
                             SCANCODE_2 => cycle_ammo_pressed = true,
@@ -11313,6 +12240,7 @@ fn main() {
                                 }
                             }
                             CONTROLLER_BUTTON_Y => nav_center_map = true,
+                            CONTROLLER_BUTTON_LEFTSTICK => nav_drop = true,
                             CONTROLLER_BUTTON_LEFTSHOULDER => nav_tab_prev = true,
                             CONTROLLER_BUTTON_RIGHTSHOULDER => nav_tab_next = true,
                             CONTROLLER_BUTTON_START => {
@@ -11764,7 +12692,13 @@ fn main() {
                         hint_dismissed_by_action = false;
                     }
                     Err(e) => {
-                        toast_msg = Some((format!("New Game failed: {e}"), now + 3.0));
+                        toast_msg = Some((
+                            match lang {
+                                UiLang::En => format!("New Game failed: {e}"),
+                                UiLang::Zh => format!("开始新游戏失败: {e}"),
+                            },
+                            now + 3.0,
+                        ));
                         overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
                     }
                 }
@@ -11934,12 +12868,24 @@ fn main() {
                                 ));
                             }
                             Err(e) => {
-                                toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                                toast_msg = Some((
+                                    match lang {
+                                        UiLang::En => format!("Load Failed: {e}"),
+                                        UiLang::Zh => format!("读档失败: {e}"),
+                                    },
+                                    now + 3.0,
+                                ));
                             }
                         }
                     }
                     Err(e) => {
-                        toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                        toast_msg = Some((
+                                    match lang {
+                                        UiLang::En => format!("Load Failed: {e}"),
+                                        UiLang::Zh => format!("读档失败: {e}"),
+                                    },
+                                    now + 3.0,
+                                ));
                     }
                 }
             }
@@ -12002,6 +12948,7 @@ fn main() {
                 | AppOverlay::Loot(_)
                 | AppOverlay::Pickpocket(_)
                 | AppOverlay::Barter { .. }
+                | AppOverlay::NpcRepair(_)
                 | AppOverlay::CharGen(_)
                 | AppOverlay::LevelUp(_)
                 | AppOverlay::Caravan(_)
@@ -12099,10 +13046,16 @@ fn main() {
                 vats_execute = true;
             } else if in_pipboy_map {
                 nav_take_all = true;
+            } else if modal_open && !in_lockpick {
+                nav_page_down = true;
             }
         }
-        if l2_now && !prev_l2_pressed && in_pipboy_map {
-            nav_take_all = true;
+        if l2_now && !prev_l2_pressed {
+            if in_pipboy_map {
+                nav_take_all = true;
+            } else if modal_open && !in_lockpick {
+                nav_page_up = true;
+            }
         }
         prev_r2_pressed = r2_now;
         prev_l2_pressed = l2_now;
@@ -12201,7 +13154,10 @@ fn main() {
                     status: String::new(),
                 };
             } else {
-                toast_msg = Some(("No V.A.T.S. targets in range".into(), now + 2.0));
+                toast_msg = Some((
+                    lang.pick("No V.A.T.S. targets in range", "射程内没有 V.A.T.S. 目标").into(),
+                    now + 2.0,
+                ));
             }
         }
 
@@ -12387,7 +13343,13 @@ fn main() {
                         now + 2.2,
                     ))
                 }
-                Err(e) => toast_msg = Some((format!("Save Failed: {e}"), now + 3.0)),
+                Err(e) => toast_msg = Some((
+                    match lang {
+                        UiLang::En => format!("Save Failed: {e}"),
+                        UiLang::Zh => format!("存档失败: {e}"),
+                    },
+                    now + 3.0,
+                )),
             }
         }
 
@@ -12442,6 +13404,17 @@ fn main() {
                         let focus_boost = (rt.lip_pose.jaw_open * 0.65).clamp(0.0, 0.8);
                         aim_fov += ((tgt.cam_fov_deg - focus_boost) - aim_fov) * (dt * 7.5).min(1.0);
                     }
+                }
+                let cur_dlg_key = (sess.current_info_id, sess.current_page);
+                if cur_dlg_key != dialogue_text_key {
+                    dialogue_text_key = cur_dlg_key;
+                    dialogue_text_page = 0;
+                }
+                if nav_page_up {
+                    dialogue_text_page = dialogue_text_page.saturating_sub(1);
+                }
+                if nav_page_down {
+                    dialogue_text_page = dialogue_text_page.saturating_add(1);
                 }
                 if nav_back && dialogue_allows_back_exit(sess, director.player_controls) {
                     audio.stop_voice();
@@ -12525,7 +13498,35 @@ fn main() {
                         next_overlay_override = Some(AppOverlay::Barter {
                             session: b,
                             status: String::new(),
+                            qty: 1,
                         });
+                    } else if outcome.open_repair_menu {
+                        audio.stop_voice();
+                        let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
+                        let end_out = director.ingest_external_report(
+                            end_rep,
+                            scene,
+                            &esm,
+                            &mut rpg,
+                            radiant,
+                            runtimes,
+                            player.foot_pos,
+                            hour,
+                        );
+                        deferred_dir_out.merge(end_out);
+                        deferred_dir_out.open_repair_menu = false;
+                        if let Some(dc) = &mut dialogue_cam {
+                            dc.restoring = true;
+                        }
+                        let mut nr = NpcRepairSession::open(
+                            &esm,
+                            sess.speaker_base_id,
+                            &sess.speaker_name,
+                        );
+                        if sess.speaker_base_id == 0 {
+                            nr = NpcRepairSession::open_with_cap(0, &sess.speaker_name, 60);
+                        }
+                        next_overlay_override = Some(AppOverlay::NpcRepair(nr));
                     } else if outcome.closed {
                         audio.stop_voice();
                         let end_rep = sess.flush_end_scripts(&esm, &mut rpg, hour);
@@ -12732,10 +13733,37 @@ fn main() {
                             }
                         }
                         cg.status.clear();
-                    } else if nav_back {
-                        if cg.custom_name_editing {
+                    } else if cg.custom_name_editing {
+                        if nav_up {
+                            cg.vkbd_cursor = vkbd_move(cg.vkbd_cursor, 0, -1);
+                        } else if nav_down {
+                            cg.vkbd_cursor = vkbd_move(cg.vkbd_cursor, 0, 1);
+                        } else if nav_left {
+                            cg.vkbd_cursor = vkbd_move(cg.vkbd_cursor, -1, 0);
+                        } else if nav_right {
+                            cg.vkbd_cursor = vkbd_move(cg.vkbd_cursor, 1, 0);
+                        } else if nav_take_all {
                             cg.custom_name_editing = false;
-                        } else if hook_mode.is_some() {
+                        } else if nav_accept {
+                            match vkbd_activate(cg.vkbd_cursor, &mut cg.courier_name, 24) {
+                                VkbdAction::Confirm => {
+                                    cg.custom_name_editing = false;
+                                }
+                                VkbdAction::Inserted | VkbdAction::Deleted => {
+                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                        audio.play_vfs_wav(&vfs, sfx, 0.38);
+                                    }
+                                }
+                                VkbdAction::NoOp => {}
+                            }
+                        } else if nav_back {
+                            if cg.courier_name.pop().is_none() {
+                                cg.custom_name_editing = false;
+                            }
+                        }
+                        cg.status.clear();
+                    } else if nav_back {
+                        if hook_mode.is_some() {
                             if matches!(hook_mode, Some(CharGenHookRequest::Race)) {
                                 let mm_out = director.dispatch_menu_mode(
                                     1036,
@@ -12756,68 +13784,71 @@ fn main() {
                             cg.status.clear();
                         }
                     } else {
-                        if !name_only_hook {
+                        let total_rows = 1 + cg.trait_rows.len();
+                        if !name_only_hook && total_rows > 1 {
                             if nav_up {
-                                cg.custom_name_editing = false;
                                 cg.step3_selected = if cg.step3_selected == 0 {
-                                    6
+                                    total_rows - 1
                                 } else {
                                     cg.step3_selected - 1
                                 };
                                 cg.status.clear();
                             }
                             if nav_down {
-                                cg.custom_name_editing = false;
-                                cg.step3_selected = (cg.step3_selected + 1) % 7;
+                                cg.step3_selected = (cg.step3_selected + 1) % total_rows;
                                 cg.status.clear();
                             }
                         }
                         let confirm_now = nav_take_all
-                            || (return_pressed && !cg.custom_name_editing)
-                            || (name_only_hook && nav_accept && !cg.custom_name_editing);
+                            || return_pressed
+                            || (name_only_hook && nav_accept && cg.name_preset_idx < 3);
                         if !confirm_now {
                             if cg.step3_selected == 0 {
                                 if nav_left {
                                     cg.cycle_name_preset(-1, lang);
+                                    cg.vkbd_cursor = 0;
                                     if let Some(sfx) = pipboy_tab_wav.as_deref() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.45);
                                     }
                                 }
                                 if nav_right {
                                     cg.cycle_name_preset(1, lang);
+                                    cg.vkbd_cursor = 0;
                                     if let Some(sfx) = pipboy_tab_wav.as_deref() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.45);
                                     }
                                 }
-                                if nav_accept {
-                                    if cg.custom_name_editing {
-                                        cg.custom_name_editing = false;
-                                    } else {
-                                        cg.step3_selected = 1;
-                                    }
+                                if nav_center_map || (nav_accept && cg.name_preset_idx == 3) {
+                                    cg.name_preset_idx = 3;
+                                    cg.custom_name_editing = true;
+                                    cg.vkbd_cursor = 0;
+                                } else if nav_accept && !name_only_hook && total_rows > 1 {
+                                    cg.step3_selected = 1;
                                 }
                             } else if nav_accept {
-                                let tid = (cg.step3_selected - 1).min(5);
-                                let count = cg.traits.iter().filter(|&&b| b).count();
-                                if cg.traits[tid] {
-                                    cg.traits[tid] = false;
-                                    cg.status.clear();
-                                    if let Some(sfx) = pipboy_tab_wav.as_deref() {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                let tid = (cg.step3_selected - 1).min(cg.trait_rows.len().saturating_sub(1));
+                                let count = cg.trait_rows.iter().filter(|r| r.picked).count();
+                                if let Some(row) = cg.trait_rows.get_mut(tid) {
+                                    if row.picked {
+                                        row.picked = false;
+                                        cg.status.clear();
+                                        if let Some(sfx) = pipboy_tab_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.45);
+                                        }
+                                    } else if count < 2 {
+                                        row.picked = true;
+                                        cg.status.clear();
+                                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                        }
+                                    } else {
+                                        cg.status = lang
+                                            .pick(
+                                                "Max 2 Traits selected! Press [Enter/X] to confirm.",
+                                                "最多选择 2 项特质! 按 [Enter/X] 确认完成。",
+                                            )
+                                            .to_string();
                                     }
-                                } else if count < 2 {
-                                    cg.traits[tid] = true;
-                                    cg.status.clear();
-                                    if let Some(sfx) = ui_ok_wav.as_deref() {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.55);
-                                    }
-                                } else {
-                                    cg.status = lang
-                                        .pick(
-                                            "Max 2 Traits selected! Press [Enter/X] to confirm.",
-                                            "最多选择 2 项特质! 按 [Enter/X] 确认完成。",
-                                        )
-                                        .to_string();
                                 }
                             }
                         }
@@ -12864,6 +13895,7 @@ fn main() {
                                         cg.courier_name.clone(),
                                         chosen,
                                     );
+                                    cg.sync_esm_traits(&mut rpg);
                                     if let Some(sfx) = levelup_wav.as_deref().or(ui_ok_wav.as_deref()) {
                                         audio.play_vfs_wav(&vfs, sfx, 0.8);
                                     }
@@ -13042,6 +14074,40 @@ fn main() {
                     }
                     match pb.tab {
                         PipBoyTab::Stats => {
+                            if nav_left {
+                                pb.stats_sub = if pb.stats_sub == 0 { 4 } else { pb.stats_sub - 1 };
+                                pb.stats_selected = 0;
+                                pb.status.clear();
+                            }
+                            if nav_right {
+                                pb.stats_sub = (pb.stats_sub + 1) % 5;
+                                pb.stats_selected = 0;
+                                pb.status.clear();
+                            }
+                            let sub_len = match pb.stats_sub {
+                                0 => rpg.active_effects.iter().filter(|e| e.remaining_secs > 0.0).count(),
+                                1 => 7,
+                                2 => 13,
+                                3 => collect_pipboy_perk_rows(&esm, &rpg, lang).len(),
+                                _ => collect_reputation_standings(&esm, &rpg).len(),
+                            };
+                            if sub_len > 0 {
+                                if pb.stats_selected >= sub_len {
+                                    pb.stats_selected = sub_len - 1;
+                                }
+                                if nav_up {
+                                    pb.stats_selected = if pb.stats_selected == 0 {
+                                        sub_len - 1
+                                    } else {
+                                        pb.stats_selected - 1
+                                    };
+                                }
+                                if nav_down {
+                                    pb.stats_selected = (pb.stats_selected + 1) % sub_len;
+                                }
+                            } else {
+                                pb.stats_selected = 0;
+                            }
                             if nav_accept && rpg.has_pending_level_up() {
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.65);
@@ -13061,10 +14127,14 @@ fn main() {
                             if nav_left {
                                 pb.item_cat_idx = (pb.item_cat_idx + n_cats - 1) % n_cats;
                                 pb.item_selected = 0;
+                                pb.item_qty = 1;
+                                pb.status.clear();
                             }
                             if nav_right {
                                 pb.item_cat_idx = (pb.item_cat_idx + 1) % n_cats;
                                 pb.item_selected = 0;
+                                pb.item_qty = 1;
+                                pb.status.clear();
                             }
                             let ids = filtered_inventory_ids(&esm, &rpg, pb.item_cat_idx);
                             if !ids.is_empty() {
@@ -13077,9 +14147,21 @@ fn main() {
                                     } else {
                                         pb.item_selected - 1
                                     };
+                                    pb.item_qty = 1;
+                                    pb.status.clear();
                                 }
                                 if nav_down {
                                     pb.item_selected = (pb.item_selected + 1) % ids.len();
+                                    pb.item_qty = 1;
+                                    pb.status.clear();
+                                }
+                                let sel_cnt = rpg.item_count(ids[pb.item_selected]).max(1);
+                                pb.item_qty = pb.item_qty.clamp(1, sel_cnt);
+                                if nav_page_up {
+                                    pb.item_qty = step_quantity(pb.item_qty, sel_cnt, -1);
+                                }
+                                if nav_page_down {
+                                    pb.item_qty = step_quantity(pb.item_qty, sel_cnt, 1);
                                 }
                                 if nav_accept {
                                     let fid = ids[pb.item_selected];
@@ -13117,8 +14199,12 @@ fn main() {
                                                 AudioBus::Sfx,
                                                 make_audio_listener(player, hour),
                                             );
-                                            toast_msg =
-                                                Some((format!("Equipped {name}"), now + 2.0));
+                                            let msg = match lang {
+                                                UiLang::En => format!("Equipped {name}"),
+                                                UiLang::Zh => format!("已装备 {name}"),
+                                            };
+                                            pb.status = msg.clone();
+                                            toast_msg = Some((msg, now + 2.0));
                                         }
                                         UseItemOutcome::UnequippedWeapon(name) => {
                                             let _ = director.on_item_unequip(
@@ -13140,8 +14226,12 @@ fn main() {
                                                 args.max_tex,
                                                 args.compact_tex,
                                             );
-                                            toast_msg =
-                                                Some((format!("Unequipped {name}"), now + 2.0));
+                                            let msg = match lang {
+                                                UiLang::En => format!("Unequipped {name}"),
+                                                UiLang::Zh => format!("已卸下 {name}"),
+                                            };
+                                            pb.status = msg.clone();
+                                            toast_msg = Some((msg, now + 2.0));
                                         }
                                         UseItemOutcome::EquippedArmor(name) => {
                                             let _ = director.on_item_equip(
@@ -13163,8 +14253,12 @@ fn main() {
                                                 corner_notifs.push((dmsg.clone(), now + 4.2));
                                                 toast_msg = Some((dmsg, now + 3.2));
                                             } else {
-                                                toast_msg =
-                                                    Some((format!("Equipped {name}"), now + 2.0));
+                                                let msg = match lang {
+                                                    UiLang::En => format!("Equipped {name}"),
+                                                    UiLang::Zh => format!("已装备 {name}"),
+                                                };
+                                                pb.status = msg.clone();
+                                                toast_msg = Some((msg, now + 2.0));
                                             }
                                         }
                                         UseItemOutcome::UnequippedArmor(name) => {
@@ -13187,8 +14281,12 @@ fn main() {
                                                 corner_notifs.push((dmsg.clone(), now + 4.2));
                                                 toast_msg = Some((dmsg, now + 3.2));
                                             } else {
-                                                toast_msg =
-                                                    Some((format!("Unequipped {name}"), now + 2.0));
+                                                let msg = match lang {
+                                                    UiLang::En => format!("Unequipped {name}"),
+                                                    UiLang::Zh => format!("已卸下 {name}"),
+                                                };
+                                                pb.status = msg.clone();
+                                                toast_msg = Some((msg, now + 2.0));
                                             }
                                         }
                                         UseItemOutcome::Healed {
@@ -13264,6 +14362,7 @@ fn main() {
                                             } else {
                                                 format!("{name} ({})", parts.join(" · "))
                                             };
+                                            pb.status = detail.clone();
                                             toast_msg = Some((detail, now + 2.8));
                                         }
                                         UseItemOutcome::SwappedAmmo(swap) => {
@@ -13315,8 +14414,7 @@ fn main() {
                                             if let Some(sfx) = ui_ok_wav.as_deref() {
                                                 audio.play_vfs_wav(&vfs, sfx, 0.78);
                                             }
-                                            toast_msg = Some((
-                                                if lang.is_zh() {
+                                                let msg = if lang.is_zh() {
                                                     format!(
                                                         "已修理 {item_name}: {:.0}% -> {:.0}%",
                                                         old_cond, new_cond
@@ -13326,9 +14424,9 @@ fn main() {
                                                         "Repaired {item_name}: {:.0}% -> {:.0}%",
                                                         old_cond, new_cond
                                                     )
-                                                },
-                                                now + 2.6,
-                                            ));
+                                                };
+                                                pb.status = msg.clone();
+                                                toast_msg = Some((msg, now + 2.6));
                                         }
                                         RepairOutcome::AlreadyFull(item_name) => {
                                             toast_msg = Some((
@@ -13380,19 +14478,196 @@ fn main() {
                                             },
                                         ));
                                     } else if esm.weapons.contains_key(&fid) {
-                                        toast_msg = Some((
-                                            lang.pick(
-                                                "This weapon has no compatible mod slots.",
-                                                "该武器没有可改装配件槽。",
-                                            )
-                                            .to_string(),
-                                            now + 2.0,
-                                        ));
+                                        let msg = lang.pick(
+                                            "This weapon has no compatible mod slots.",
+                                            "该武器没有可改装配件槽。",
+                                        )
+                                        .to_string();
+                                        pb.status = msg.clone();
+                                        toast_msg = Some((msg, now + 2.0));
+                                    }
+                                } else if nav_drop {
+                                    let fid = ids[pb.item_selected];
+                                    let iname = esm.item_display_name(fid);
+                                    if rpg.is_quest_item(fid) {
+                                        let msg = if lang.is_zh() {
+                                            format!("{iname} 为任务物品，无法丢弃")
+                                        } else {
+                                            format!("Cannot drop quest item: {iname}")
+                                        };
+                                        pb.status = msg.clone();
+                                        toast_msg = Some((msg, now + 2.2));
+                                    } else {
+                                        let was_weap = rpg.equipped_weapon == Some(fid);
+                                        let was_armor = rpg.equipped_armor == Some(fid);
+                                        let dropped = rpg.drop_item(fid, pb.item_qty.max(1));
+                                        if dropped > 0 {
+                                            if was_weap && rpg.equipped_weapon != Some(fid) {
+                                                renderer.set_viewmodel_weapon(
+                                                    &vfs,
+                                                    tex_pack,
+                                                    mesh_pack,
+                                                    None,
+                                                    args.max_tex,
+                                                    args.compact_tex,
+                                                );
+                                            }
+                                            if was_armor && rpg.equipped_armor != Some(fid) {
+                                                sync_scene_disguise_reactions(&esm, &mut rpg, scene, runtimes);
+                                            }
+                                            let msg = if dropped > 1 {
+                                                if lang.is_zh() {
+                                                    format!("已丢弃 {iname} x{dropped}")
+                                                } else {
+                                                    format!("Dropped {iname} x{dropped}")
+                                                }
+                                            } else if lang.is_zh() {
+                                                format!("已丢弃 {iname}")
+                                            } else {
+                                                format!("Dropped {iname}")
+                                            };
+                                            pb.status = msg.clone();
+                                            toast_msg = Some((msg, now + 2.0));
+                                            pb.item_qty = 1;
+                                            let new_len = filtered_inventory_ids(&esm, &rpg, pb.item_cat_idx).len();
+                                            if new_len == 0 {
+                                                pb.item_selected = 0;
+                                            } else if pb.item_selected >= new_len {
+                                                pb.item_selected = new_len - 1;
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         PipBoyTab::Data => {
+                            if nav_left {
+                                pb.data_sub = if pb.data_sub == 0 { 3 } else { pb.data_sub - 1 };
+                                pb.status.clear();
+                            }
+                            if nav_right {
+                                pb.data_sub = (pb.data_sub + 1) % 4;
+                                pb.status.clear();
+                            }
+                            match pb.data_sub {
+                                1 => {
+                                    // Notes sub-view
+                                    let notes = collect_pipboy_notes(&esm, &rpg, lang);
+                                    let nlen = notes.len();
+                                    if nlen > 0 {
+                                        if pb.note_selected >= nlen {
+                                            pb.note_selected = nlen - 1;
+                                        }
+                                        if nav_up {
+                                            pb.note_selected = if pb.note_selected == 0 { nlen - 1 } else { pb.note_selected - 1 };
+                                            pb.note_scroll = 0;
+                                        }
+                                        if nav_down {
+                                            pb.note_selected = (pb.note_selected + 1) % nlen;
+                                            pb.note_scroll = 0;
+                                        }
+                                        if nav_page_up {
+                                            pb.note_scroll = pb.note_scroll.saturating_sub(3);
+                                        }
+                                        if nav_page_down {
+                                            pb.note_scroll = pb.note_scroll.saturating_add(3);
+                                        }
+                                    } else {
+                                        pb.note_selected = 0;
+                                        pb.note_scroll = 0;
+                                    }
+                                }
+                                2 => {
+                                    // Radio sub-view (Off / Ambient / ESM stations)
+                                    let rrows = collect_pipboy_radio_rows(
+                                        &esm,
+                                        scene,
+                                        world_edid,
+                                        player,
+                                        &rpg,
+                                        &radio_mgr,
+                                        radio_station,
+                                        *active_radio_station_id,
+                                        lang,
+                                    );
+                                    let rlen = rrows.len();
+                                    if rlen > 0 {
+                                        if pb.radio_selected >= rlen {
+                                            pb.radio_selected = rlen - 1;
+                                        }
+                                        if nav_up {
+                                            pb.radio_selected = if pb.radio_selected == 0 { rlen - 1 } else { pb.radio_selected - 1 };
+                                        }
+                                        if nav_down {
+                                            pb.radio_selected = (pb.radio_selected + 1) % rlen;
+                                        }
+                                        if nav_accept {
+                                            if let Some(row) = rrows.get(pb.radio_selected) {
+                                                if !row.in_range && row.mode == 2 {
+                                                    pb.status = if lang.is_zh() {
+                                                        format!("{} 当前无信号", row.name)
+                                                    } else {
+                                                        format!("{}: No signal", row.name)
+                                                    };
+                                                } else {
+                                                    match row.mode {
+                                                        0 => radio_station = RadioStation::Off,
+                                                        1 => radio_station = RadioStation::Ambient,
+                                                        _ => {
+                                                            if row.active {
+                                                                radio_station = RadioStation::Off;
+                                                            } else {
+                                                                if let Some(sid) = row.station_id {
+                                                                    *active_radio_station_id = Some(sid);
+                                                                }
+                                                                radio_station = RadioStation::MojaveRadio;
+                                                            }
+                                                        }
+                                                    }
+                                                    radio_waiting_for_dj = false;
+                                                    if let Some(sfx) = radio_click_wav.as_deref() {
+                                                        audio.play_vfs_wav(&vfs, sfx, 0.62);
+                                                    }
+                                                    apply_radio_station(
+                                                        radio_station,
+                                                        *active_radio_station_id,
+                                                        &mut radio_mgr,
+                                                        ambient_music_path.as_deref(),
+                                                        &mojave_radio_tracks,
+                                                        &mut audio,
+                                                    );
+                                                    let st_name = if radio_station == RadioStation::Off {
+                                                        lang.pick("Radio Off", "关闭电台").to_string()
+                                                    } else if radio_station == RadioStation::Ambient {
+                                                        lang.pick("Ambient Score", "环境配乐").to_string()
+                                                    } else {
+                                                        row.name.clone()
+                                                    };
+                                                    pb.status = format!("{}: {st_name}", lang.pick("Radio", "电台"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                3 => {
+                                    // Challenges sub-view
+                                    let (crows, _, _) = collect_pipboy_challenges(&esm, &rpg);
+                                    let clen = crows.len();
+                                    if clen > 0 {
+                                        if pb.challenge_selected >= clen {
+                                            pb.challenge_selected = clen - 1;
+                                        }
+                                        if nav_up {
+                                            pb.challenge_selected = if pb.challenge_selected == 0 { clen - 1 } else { pb.challenge_selected - 1 };
+                                        }
+                                        if nav_down {
+                                            pb.challenge_selected = (pb.challenge_selected + 1) % clen;
+                                        }
+                                    } else {
+                                        pb.challenge_selected = 0;
+                                    }
+                                }
+                                _ => {
                             let q_count = rpg.quests.len();
                             let discovered_ft = rpg.discovered_fast_travel_targets();
                             let total_rows = q_count + 3 + discovered_ft.len();
@@ -13543,8 +14818,12 @@ fn main() {
                                                 ))
                                             }
                                             Err(e) => {
-                                                toast_msg =
-                                                    Some((format!("Save Failed: {e}"), now + 3.0))
+                                                let msg = match lang {
+                                                    UiLang::En => format!("Save Failed: {e}"),
+                                                    UiLang::Zh => format!("存档失败: {e}"),
+                                                };
+                                                pb.status = msg.clone();
+                                                toast_msg = Some((msg, now + 3.0))
                                             }
                                         }
                                     } else if act_idx == 2 {
@@ -13579,6 +14858,8 @@ fn main() {
                                             close_overlay = true;
                                         }
                                     }
+                                }
+                            }
                                 }
                             }
                         }
@@ -13870,15 +15151,95 @@ fn main() {
                 if nav_back {
                     close_overlay = true;
                 } else {
-                    let list_len = match loot.source {
+                    if nav_left || nav_right || nav_tab_prev || nav_tab_next {
+                        loot.active_pane = if loot.active_pane == 0 { 1 } else { 0 };
+                        loot.qty = 1;
+                        loot.status.clear();
+                    }
+                    let (target_ref_id, is_actor, list_len) = match loot.source {
                         LootSource::Container(idx) => {
-                            rpg.ensure_container_initialized(&scene.containers[idx]).len()
+                            let cont = &scene.containers[idx];
+                            (cont.form_id, false, rpg.ensure_container_initialized(cont).len())
                         }
                         LootSource::Actor(idx) => {
-                            rpg.ensure_actor_loot_initialized(&scene.actors[idx]).len()
+                            let act = &scene.actors[idx];
+                            (act.form_id, true, rpg.ensure_actor_loot_initialized(act).len())
                         }
                     };
-                    if list_len > 0 {
+                    if loot.active_pane == 1 {
+                        let plen = rpg.inventory.len();
+                        if plen > 0 {
+                            if loot.player_selected >= plen {
+                                loot.player_selected = plen - 1;
+                            }
+                            if nav_up {
+                                loot.player_selected = if loot.player_selected == 0 { plen - 1 } else { loot.player_selected - 1 };
+                                loot.qty = 1;
+                            }
+                            if nav_down {
+                                loot.player_selected = (loot.player_selected + 1) % plen;
+                                loot.qty = 1;
+                            }
+                            let max_cnt = rpg.inventory[loot.player_selected].count.max(1);
+                            loot.qty = loot.qty.clamp(1, max_cnt);
+                            if nav_page_up {
+                                loot.qty = step_quantity(loot.qty, max_cnt, -1);
+                            }
+                            if nav_page_down {
+                                loot.qty = step_quantity(loot.qty, max_cnt, 1);
+                            }
+                            if nav_accept {
+                                let fid = rpg.inventory[loot.player_selected].form_id;
+                                let iname = esm.item_display_name(fid);
+                                if rpg.is_quest_item(fid) {
+                                    loot.status = if lang.is_zh() {
+                                        format!("{iname} 为任务物品，无法存放")
+                                    } else {
+                                        format!("Cannot store quest item: {iname}")
+                                    };
+                                } else {
+                                    let was_weap = rpg.equipped_weapon == Some(fid);
+                                    let was_armor = rpg.equipped_armor == Some(fid);
+                                    if let LootSource::Container(idx) = loot.source {
+                                        let cont = &scene.containers[idx];
+                                        if let Some(cell_id) = scene.cell_form_id {
+                                            rpg.record_container_looted(cont.form_id, cell_id, cont.base_id);
+                                        }
+                                    }
+                                    let stored = rpg.deposit_into_container(target_ref_id, is_actor, fid, loot.qty.max(1));
+                                    if stored > 0 {
+                                        if let Some(sfx) = pickup_wav.as_deref() {
+                                            audio.play_vfs_wav(&vfs, sfx, 0.55);
+                                        }
+                                        if was_weap && rpg.equipped_weapon != Some(fid) {
+                                            renderer.set_viewmodel_weapon(&vfs, tex_pack, mesh_pack, None, args.max_tex, args.compact_tex);
+                                        }
+                                        if was_armor && rpg.equipped_armor != Some(fid) {
+                                            sync_scene_disguise_reactions(&esm, &mut rpg, scene, runtimes);
+                                        }
+                                        loot.status = if stored > 1 {
+                                            if lang.is_zh() {
+                                                format!("已存入 {iname} x{stored}")
+                                            } else {
+                                                format!("Stored {iname} x{stored}")
+                                            }
+                                        } else if lang.is_zh() {
+                                            format!("已存入 {iname}")
+                                        } else {
+                                            format!("Stored {iname}")
+                                        };
+                                        loot.qty = 1;
+                                        let new_plen = rpg.inventory.len();
+                                        if new_plen == 0 {
+                                            loot.player_selected = 0;
+                                        } else if loot.player_selected >= new_plen {
+                                            loot.player_selected = new_plen - 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if list_len > 0 {
                         if loot.selected >= list_len {
                             loot.selected = list_len - 1;
                         }
@@ -13888,9 +15249,23 @@ fn main() {
                             } else {
                                 loot.selected - 1
                             };
+                            loot.qty = 1;
                         }
                         if nav_down {
                             loot.selected = (loot.selected + 1) % list_len;
+                            loot.qty = 1;
+                        }
+                        let sel_cnt = match loot.source {
+                            LootSource::Container(idx) => rpg.ensure_container_initialized(&scene.containers[idx])[loot.selected].count,
+                            LootSource::Actor(idx) => rpg.ensure_actor_loot_initialized(&scene.actors[idx])[loot.selected].count,
+                        }
+                        .max(1);
+                        loot.qty = loot.qty.clamp(1, sel_cnt);
+                        if nav_page_up {
+                            loot.qty = step_quantity(loot.qty, sel_cnt, -1);
+                        }
+                        if nav_page_down {
+                            loot.qty = step_quantity(loot.qty, sel_cnt, 1);
                         }
                         if nav_take_all {
                             let is_steal_cont = match loot.source {
@@ -13980,7 +15355,14 @@ fn main() {
                                     }
                                 }
                             } else {
-                                toast_msg = Some((format!("Took {n} item(s)"), now + 2.0));
+                                toast_msg = Some((
+                                    if lang.is_zh() {
+                                        format!("已拿取 {n} 件物品")
+                                    } else {
+                                        format!("Took {n} item(s)")
+                                    },
+                                    now + 2.0,
+                                ));
                             }
                             close_overlay = true;
                         } else if nav_accept {
@@ -13990,22 +15372,43 @@ fn main() {
                                 }
                                 LootSource::Actor(_) => false,
                             };
-                            let item = match loot.source {
+                            let take_qty = loot.qty.max(1);
+                            let (item_fid, taken_count, removed_row) = match loot.source {
                                 LootSource::Container(idx) => {
                                     let cont = &scene.containers[idx];
                                     if let Some(cell_id) = scene.cell_form_id {
                                         rpg.record_container_looted(cont.form_id, cell_id, cont.base_id);
                                     }
-                                    rpg.ensure_container_initialized(cont).remove(loot.selected)
+                                    let vec = rpg.ensure_container_initialized(cont);
+                                    let cur = &mut vec[loot.selected];
+                                    let fid = cur.form_id;
+                                    let tc = take_qty.min(cur.count);
+                                    if tc >= cur.count {
+                                        vec.remove(loot.selected);
+                                        (fid, tc, true)
+                                    } else {
+                                        cur.count -= tc;
+                                        (fid, tc, false)
+                                    }
                                 }
-                                LootSource::Actor(idx) => rpg
-                                    .ensure_actor_loot_initialized(&scene.actors[idx])
-                                    .remove(loot.selected),
+                                LootSource::Actor(idx) => {
+                                    let vec = rpg.ensure_actor_loot_initialized(&scene.actors[idx]);
+                                    let cur = &mut vec[loot.selected];
+                                    let fid = cur.form_id;
+                                    let tc = take_qty.min(cur.count);
+                                    if tc >= cur.count {
+                                        vec.remove(loot.selected);
+                                        (fid, tc, true)
+                                    } else {
+                                        cur.count -= tc;
+                                        (fid, tc, false)
+                                    }
+                                }
                             };
-                            let iname = esm.item_display_name(item.form_id);
-                            rpg.add_item(&esm, item.form_id, item.count);
+                            let iname = esm.item_display_name(item_fid);
+                            rpg.add_item(&esm, item_fid, taken_count);
                             let _ = director.on_item_add(
-                                item.form_id,
+                                item_fid,
                                 PLAYER_REF_ID,
                                 scene,
                                 &esm,
@@ -14064,12 +15467,30 @@ fn main() {
                                     }
                                 }
                             } else {
-                                toast_msg = Some((format!("Added {iname}"), now + 2.0));
+                                let msg = if taken_count > 1 {
+                                    if lang.is_zh() {
+                                        format!("已获得 {iname} x{taken_count}")
+                                    } else {
+                                        format!("Added {iname} x{taken_count}")
+                                    }
+                                } else if lang.is_zh() {
+                                    format!("已获得 {iname}")
+                                } else {
+                                    format!("Added {iname}")
+                                };
+                                loot.status = msg.clone();
+                                toast_msg = Some((msg, now + 2.0));
                             }
-                            if list_len <= 1 {
-                                close_overlay = true;
-                            } else if loot.selected >= list_len - 1 {
-                                loot.selected = list_len - 2;
+                            loot.qty = 1;
+                            if removed_row {
+                                if list_len <= 1 {
+                                    loot.selected = 0;
+                                    if rpg.inventory.is_empty() {
+                                        close_overlay = true;
+                                    }
+                                } else if loot.selected >= list_len - 1 {
+                                    loot.selected = list_len - 2;
+                                }
                             }
                         }
                     } else if nav_accept || nav_take_all {
@@ -14369,10 +15790,16 @@ fn main() {
                                 toast_msg = Some((qt, now + 3.2));
                             } else if shot.killed {
                                 toast_msg = Some((
-                                    format!(
-                                        "V.A.T.S. Killed {} (+{} XP)",
-                                        shot.actor_name, shot.xp_awarded
-                                    ),
+                                    match lang {
+                                        UiLang::En => format!(
+                                            "V.A.T.S. Killed {} (+{} XP)",
+                                            shot.actor_name, shot.xp_awarded
+                                        ),
+                                        UiLang::Zh => format!(
+                                            "V.A.T.S. 击杀 {} (+{} XP)",
+                                            shot.actor_name, shot.xp_awarded
+                                        ),
+                                    },
                                     now + 2.6,
                                 ));
                             }
@@ -14434,46 +15861,139 @@ fn main() {
                     }
                 }
             }
-            AppOverlay::Barter { session, status } => {
+            AppOverlay::Barter { session, status, qty } => {
                 if nav_back {
                     close_overlay = true;
                 } else {
                     if nav_left || nav_right || nav_tab_prev || nav_tab_next {
                         session.toggle_pane();
+                        *qty = 1;
                         status.clear();
                     }
                     if nav_up {
                         session.move_selection(-1, &rpg);
+                        *qty = 1;
                         status.clear();
                     }
                     if nav_down {
                         session.move_selection(1, &rpg);
+                        *qty = 1;
                         status.clear();
                     }
-                    if nav_accept {
-                        match session.trade_selected(&esm, &mut rpg) {
+                    let max_cnt = match session.active_pane {
+                        BarterPane::Player => rpg.inventory.get(session.player_selected).map(|i| i.count),
+                        BarterPane::Merchant => session.merchant_stock(&rpg).get(session.merchant_selected).map(|i| i.count),
+                    }
+                    .unwrap_or(1)
+                    .max(1);
+                    *qty = (*qty).clamp(1, max_cnt);
+                    if nav_page_up {
+                        *qty = step_quantity(*qty, max_cnt, -1);
+                    }
+                    if nav_page_down {
+                        *qty = step_quantity(*qty, max_cnt, 1);
+                    }
+                    if (nav_center_map || nav_take_all) && npc_offers_repair(&esm, session.merchant_base_id) {
+                        if let Some(sfx) = ui_ok_wav.as_deref() {
+                            audio.play_vfs_wav(&vfs, sfx, 0.6);
+                        }
+                        next_overlay_override = Some(AppOverlay::NpcRepair(NpcRepairSession::open(
+                            &esm,
+                            session.merchant_base_id,
+                            &session.merchant_name,
+                        )));
+                    } else if nav_accept {
+                        let req_q = (*qty).max(1);
+                        match session.trade_selected_qty(&esm, &mut rpg, req_q) {
                             BarterActionOutcome::Bought { item_name, price } => {
                                 if let Some(sfx) = barter_coin_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
                                 }
-                                *status = format!("Bought {item_name} for {price} Caps");
-                                toast_msg = Some((status.clone(), now + 2.2));
+                                *status = match lang {
+                                    UiLang::En => format!("Bought {item_name} for {price} Caps"),
+                                    UiLang::Zh => format!("已购买 {item_name}（花费 {price} 瓶盖）"),
+                                };
+                                *qty = 1;
                             }
                             BarterActionOutcome::Sold { item_name, price } => {
                                 if let Some(sfx) = barter_coin_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
                                 }
-                                *status = format!("Sold {item_name} for {price} Caps");
-                                toast_msg = Some((status.clone(), now + 2.2));
+                                *status = match lang {
+                                    UiLang::En => format!("Sold {item_name} for {price} Caps"),
+                                    UiLang::Zh => format!("已出售 {item_name}（获得 {price} 瓶盖）"),
+                                };
+                                *qty = 1;
                             }
                             BarterActionOutcome::InsufficientPlayerCaps { needed, have } => {
-                                *status = format!("Need {needed} Caps (have {have})");
+                                *status = match lang {
+                                    UiLang::En => format!("Need {needed} Caps (have {have})"),
+                                    UiLang::Zh => format!("瓶盖不足：需要 {needed}（当前 {have}）"),
+                                };
                             }
                             BarterActionOutcome::InsufficientMerchantCaps { needed, have } => {
-                                *status = format!("Vendor lacks Caps ({have}/{needed})");
+                                *status = match lang {
+                                    UiLang::En => format!("Vendor lacks Caps ({have}/{needed})"),
+                                    UiLang::Zh => format!("商人瓶盖不足（{have}/{needed}）"),
+                                };
                             }
                             BarterActionOutcome::Empty => {
-                                *status = "Nothing to trade".to_string();
+                                *status = lang.pick("Nothing to trade", "没有可交易的物品").to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            AppOverlay::NpcRepair(nr) => {
+                if nav_back {
+                    close_overlay = true;
+                } else {
+                    if nav_up {
+                        nr.move_selection(-1, &esm, &rpg);
+                        nr.status.clear();
+                    }
+                    if nav_down {
+                        nr.move_selection(1, &esm, &rpg);
+                        nr.status.clear();
+                    }
+                    if nav_accept {
+                        match nr.repair_selected(&esm, &mut rpg) {
+                            NpcRepairOutcome::Repaired {
+                                item_name,
+                                old_cond,
+                                new_cond,
+                                cost,
+                            } => {
+                                if let Some(sfx) = barter_coin_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
+                                }
+                                nr.status = match lang {
+                                    UiLang::En => format!(
+                                        "Repaired {item_name}: {:.0}% -> {:.0}% (-{cost} Caps)",
+                                        old_cond, new_cond
+                                    ),
+                                    UiLang::Zh => format!(
+                                        "已修理 {item_name}: {:.0}% -> {:.0}%（-{cost} 瓶盖）",
+                                        old_cond, new_cond
+                                    ),
+                                };
+                            }
+                            NpcRepairOutcome::InsufficientCaps { needed, have } => {
+                                nr.status = match lang {
+                                    UiLang::En => format!("Need {needed} Caps (have {have})"),
+                                    UiLang::Zh => format!("瓶盖不足：需要 {needed}（当前 {have}）"),
+                                };
+                            }
+                            NpcRepairOutcome::AlreadyAtMax { item_name, cap } => {
+                                nr.status = match lang {
+                                    UiLang::En => format!("{item_name} is already at max ({cap}%)"),
+                                    UiLang::Zh => format!("{item_name} 已达修理上限 ({cap}%)"),
+                                };
+                            }
+                            NpcRepairOutcome::Empty => {
+                                nr.status = lang
+                                    .pick("No repairable equipment.", "没有需要修理的装备。")
+                                    .to_string();
                             }
                         }
                     }
@@ -14494,22 +16014,25 @@ fn main() {
                         || window.key_down(SCANCODE_SPACE)
                         || window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35
                         || window.controller_button(CONTROLLER_BUTTON_A);
-                    match lp.step(dt, rot_axis.clamp(-1.0, 1.0), turning, &esm, &mut rpg) {
+                    match lp.step_localized(dt, rot_axis.clamp(-1.0, 1.0), turning, &esm, &mut rpg, lang.is_zh()) {
                         LockpickOutcome::InProgress => {}
                         LockpickOutcome::Unlocked { xp_awarded } => {
                             if let Some(sfx) = lock_unlock_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.82);
                             }
                             toast_msg = Some((
-                                format!("Unlocked {} (+{} XP)", lp.target_name, xp_awarded),
+                                if lang.is_zh() {
+                                    format!("已解锁 {} (+{} XP)", lp.target_name, xp_awarded)
+                                } else {
+                                    format!("Unlocked {} (+{} XP)", lp.target_name, xp_awarded)
+                                },
                                 now + 2.6,
                             ));
                             match lp.target {
                                 LockpickTargetKind::Container(cidx) => {
-                                    next_overlay_override = Some(AppOverlay::Loot(LootOverlayState {
-                                        source: LootSource::Container(cidx),
-                                        selected: 0,
-                                    }));
+                                    next_overlay_override = Some(AppOverlay::Loot(LootOverlayState::new(
+                                        LootSource::Container(cidx),
+                                    )));
                                 }
                                 LockpickTargetKind::Door(didx) => {
                                     pending_unlock_door = Some(didx);
@@ -14531,12 +16054,19 @@ fn main() {
                         }
                         LockpickOutcome::PinBroken { pins_left } => {
                             toast_msg = Some((
-                                format!("Bobby Pin snapped! ({pins_left} left)"),
+                                if lang.is_zh() {
+                                    format!("发卡折断！（剩余 {pins_left} 根）")
+                                } else {
+                                    format!("Bobby Pin snapped! ({pins_left} left)")
+                                },
                                 now + 2.0,
                             ));
                         }
                         LockpickOutcome::OutOfPins => {
-                            toast_msg = Some(("Out of Bobby Pins!".into(), now + 2.2));
+                            toast_msg = Some((
+                                lang.pick("Out of Bobby Pins!", "发卡已用尽！").into(),
+                                now + 2.2,
+                            ));
                             close_overlay = true;
                         }
                     }
@@ -14558,9 +16088,17 @@ fn main() {
                             audio.play_vfs_wav(&vfs, sfx, 0.42);
                         }
                     }
+                    if term.unlocked {
+                        if nav_page_up {
+                            term.body_scroll = term.body_scroll.saturating_sub(3);
+                        }
+                        if nav_page_down {
+                            term.body_scroll = term.body_scroll.saturating_add(3);
+                        }
+                    }
                     if nav_accept {
                         if term.unlocked {
-                            if let Some(msg) = term.activate_entry(&mut rpg) {
+                            if let Some(msg) = term.activate_entry_localized(&mut rpg, lang.is_zh()) {
                                 if let Some(sfx) = term_pass_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
                                 }
@@ -14636,7 +16174,7 @@ fn main() {
                     }
                     if nav_accept {
                         let prev_lvl = rpg.level;
-                        match craft.craft_selected(&esm, &mut rpg) {
+                        match craft.craft_selected_localized(&esm, &mut rpg, lang.is_zh()) {
                             CraftOutcome::Crafted {
                                 quest_completed,
                                 toast,
@@ -14906,9 +16444,9 @@ fn main() {
                                 };
                             }
                             2 => {
-                                next_overlay_override = Some(AppOverlay::CharGen(
-                                    CharGenOverlayState::from_rpg_with_lang(&rpg, lang),
-                                ));
+                                let mut cg = CharGenOverlayState::from_rpg_with_lang(&rpg, lang);
+                                cg.populate_traits(&esm, &rpg, lang);
+                                next_overlay_override = Some(AppOverlay::CharGen(cg));
                             }
                             3 => {
                                 cheats::grant_cheat_weapon_kit(&mut rpg, &esm);
@@ -15143,7 +16681,12 @@ fn main() {
                                                 };
                                                 toast_msg = Some((sl.status.clone(), now + 2.4));
                                             }
-                                            Err(e) => sl.status = format!("Save Failed: {e}"),
+                                            Err(e) => {
+                                                sl.status = match lang {
+                                                    UiLang::En => format!("Save Failed: {e}"),
+                                                    UiLang::Zh => format!("存档失败: {e}"),
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -15853,6 +17396,11 @@ fn main() {
                 toast_msg = Some((msg, now + 2.8));
             }
         }
+        for warn in deferred_dir_out.warning_messages {
+            let wmsg = format!("{}: {warn}", lang.pick("Warning", "提示"));
+            corner_notifs.push((wmsg.clone(), now + 4.2));
+            toast_msg = Some((wmsg, now + 3.4));
+        }
         if let Some(track) = deferred_dir_out.music_changes.last() {
             if !music_director.push_script_music(track, Some(&esm), 0.0) {
                 let p = args.data_dir.join(track.replace('\\', "/"));
@@ -15901,6 +17449,27 @@ fn main() {
                 session: cs,
                 cashier_selected: 0,
             });
+        } else if deferred_dir_out.open_repair_menu {
+            let (bid, bname) = nearest_repair_npc(scene, runtimes, player.foot_pos, lang);
+            let nr = if bid != 0 {
+                NpcRepairSession::open(&esm, bid, &bname)
+            } else {
+                NpcRepairSession::open_with_cap(0, &bname, 60)
+            };
+            next_overlay_override = Some(AppOverlay::NpcRepair(nr));
+        } else if deferred_dir_out.open_barber_menu || deferred_dir_out.open_plastic_surgeon_menu {
+            let is_barber = deferred_dir_out.open_barber_menu;
+            let mut cg = CharGenOverlayState::from_hook(CharGenHookRequest::Race, &rpg, lang);
+            cg.populate_traits(&esm, &rpg, lang);
+            cg.custom_title = Some(
+                if is_barber {
+                    lang.pick("BARBER · APPEARANCE", "理发服务 · 外观与姓名")
+                } else {
+                    lang.pick("RECONSTRUCTION · APPEARANCE", "外观重塑 · 外观与姓名")
+                }
+                .to_string(),
+            );
+            next_overlay_override = Some(AppOverlay::CharGen(cg));
         }
                     if let Some(mp) = deferred_dir_out.player_moved_to {
             player.foot_pos = mp;
@@ -15986,7 +17555,13 @@ fn main() {
                     ))
                 }
                 Err(e) => {
-                    toast_msg = Some((format!("Load Failed: {e}"), now + 3.0));
+                    toast_msg = Some((
+                                    match lang {
+                                        UiLang::En => format!("Load Failed: {e}"),
+                                        UiLang::Zh => format!("读档失败: {e}"),
+                                    },
+                                    now + 3.0,
+                                ));
                     None
                 }
             }
@@ -16153,7 +17728,13 @@ fn main() {
                     overlay = AppOverlay::None;
                     toast_msg = Some((loaded_toast, now + 2.5));
                 }
-                Err(e) => toast_msg = Some((format!("Load Failed: {e}"), now + 3.0)),
+                Err(e) => toast_msg = Some((
+                    match lang {
+                        UiLang::En => format!("Load Failed: {e}"),
+                        UiLang::Zh => format!("读档失败: {e}"),
+                    },
+                    now + 3.0,
+                )),
             }
         }
 
@@ -16540,7 +18121,13 @@ fn main() {
                     ));
                     trigger_autosave = true;
                 }
-                Err(e) => toast_msg = Some((format!("Fast Travel Failed: {e}"), now + 3.0)),
+                Err(e) => toast_msg = Some((
+                    match lang {
+                        UiLang::En => format!("Fast Travel Failed: {e}"),
+                        UiLang::Zh => format!("快速旅行失败: {e}"),
+                    },
+                    now + 3.0,
+                )),
             }
         }
 
@@ -16708,7 +18295,13 @@ fn main() {
                     }
                     trigger_autosave = true;
                 }
-                Err(e) => toast_msg = Some((format!("Travel Failed: {e}"), now + 3.0)),
+                Err(e) => toast_msg = Some((
+                    match lang {
+                        UiLang::En => format!("Travel Failed: {e}"),
+                        UiLang::Zh => format!("移动失败: {e}"),
+                    },
+                    now + 3.0,
+                )),
             }
         }
 
@@ -16745,9 +18338,9 @@ fn main() {
                 player.toggle_walk_mode(&scene.collider);
                 toast_msg = Some((
                     if player.walk_mode {
-                        "Mode: WALK".into()
+                        lang.pick("Mode: WALK", "模式: 步行").into()
                     } else {
-                        "Mode: FREE-FLY".into()
+                        lang.pick("Mode: FREE-FLY", "模式: 自由视角").into()
                     },
                     now + 2.0,
                 ));
@@ -16964,7 +18557,13 @@ fn main() {
                 if let Some(sfx) = reload_wav.as_deref() {
                     audio.play_vfs_wav(&vfs, sfx, 0.55);
                 }
-                toast_msg = Some((format!("Equipped: {wname}"), now + 1.8));
+                toast_msg = Some((
+                    match lang {
+                        UiLang::En => format!("Equipped: {wname}"),
+                        UiLang::Zh => format!("已装备: {wname}"),
+                    },
+                    now + 1.8,
+                ));
             }
 
             // Show active Quest Objective & Controls Hint (D-Pad Down)
@@ -16979,7 +18578,10 @@ fn main() {
                 hint_dismissed_by_action = false;
                 hint_strip_until = now + 6.5;
                 toast_msg = Some((
-                    format!("{}  |  [Start] Controls", wp.format_banner()),
+                    match lang {
+                        UiLang::En => format!("{}  |  [Start] Controls", wp.format_banner()),
+                        UiLang::Zh => format!("{}  |  [Start] 按键说明", wp.format_banner()),
+                    },
                     now + 3.2,
                 ));
             }
@@ -17029,7 +18631,13 @@ fn main() {
                             .equipped_weapon
                             .map(|id| esm.item_display_name(id))
                             .unwrap_or_else(|| "Weapon".into());
-                        toast_msg = Some((format!("Drew {wname}"), now + 1.6));
+                        toast_msg = Some((
+                            match lang {
+                                UiLang::En => format!("Drew {wname}"),
+                                UiLang::Zh => format!("拔出 {wname}"),
+                            },
+                            now + 1.6,
+                        ));
                     } else {
                         let loaded = rpg.reload_equipped(&esm);
                         if loaded > 0 {
@@ -17050,7 +18658,13 @@ fn main() {
                             if let Some(sfx) = reload_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.75);
                             }
-                            toast_msg = Some((format!("Reloaded +{loaded}"), now + 1.5));
+                            toast_msg = Some((
+                                match lang {
+                                    UiLang::En => format!("Reloaded +{loaded}"),
+                                    UiLang::Zh => format!("已装弹 +{loaded}"),
+                                },
+                                now + 1.5,
+                            ));
                         } else if rpg.holster_weapon() {
                             renderer.set_viewmodel_weapon(
                                 &vfs,
@@ -17060,7 +18674,10 @@ fn main() {
                                 args.max_tex,
                                 args.compact_tex,
                             );
-                            toast_msg = Some(("Weapon Holstered".into(), now + 1.6));
+                            toast_msg = Some((
+                                lang.pick("Weapon Holstered", "已收起武器").into(),
+                                now + 1.6,
+                            ));
                         }
                     }
                 }
@@ -17403,7 +19020,10 @@ fn main() {
                                     ));
                                 } else if hit.killed {
                                     toast_msg = Some((
-                                        format!("Defeated {} (+{} XP)", hit.actor_name, hit.xp_awarded),
+                                        match lang {
+                                            UiLang::En => format!("Defeated {} (+{} XP)", hit.actor_name, hit.xp_awarded),
+                                            UiLang::Zh => format!("击败 {} (+{} XP)", hit.actor_name, hit.xp_awarded),
+                                        },
                                         now + 2.5,
                                     ));
                                 }
@@ -17540,7 +19160,13 @@ fn main() {
                         if let Some(sfx) = reload_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.75);
                         }
-                        toast_msg = Some((format!("Reloaded +{loaded}"), now + 1.5));
+                        toast_msg = Some((
+                                match lang {
+                                    UiLang::En => format!("Reloaded +{loaded}"),
+                                    UiLang::Zh => format!("已装弹 +{loaded}"),
+                                },
+                                now + 1.5,
+                            ));
                     } else {
                         let dry_sid = rpg
                             .equipped_weapon
@@ -17558,7 +19184,10 @@ fn main() {
                             AudioBus::Sfx,
                             make_audio_listener(player, hour),
                         );
-                        toast_msg = Some(("Out of Ammo!".into(), now + 1.5));
+                        toast_msg = Some((
+                            lang.pick("Out of Ammo!", "弹药耗尽！").into(),
+                            now + 1.5,
+                        ));
                     }
                 }
             }
@@ -17601,14 +19230,20 @@ fn main() {
                             if let Some(key_id) = lock.key_form_id {
                                 if rpg.item_count(key_id) > 0 {
                                     rpg.unlocked_refs.insert(door.form_id);
-                                    toast_msg = Some(("Unlocked with Key".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Unlocked with Key", "已用钥匙解锁").into(),
+                                        now + 2.2,
+                                    ));
                                 }
                             }
                             if !rpg.unlocked_refs.contains(&door.form_id) {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
-                                        format!("{} Requires Key", door.name),
+                                        match lang {
+                                            UiLang::En => format!("{} Requires Key", door.name),
+                                            UiLang::Zh => format!("{} 需要钥匙", door.name),
+                                        },
                                         now + 2.2,
                                     ));
                                 } else if rpg.skill(Skill::Lockpick)
@@ -17617,21 +19252,28 @@ fn main() {
                                     let req = required_lockpick_skill(lock.level);
                                     let cur = rpg.skill(Skill::Lockpick);
                                     toast_msg = Some((
-                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        match lang {
+                                            UiLang::En => format!("Requires Lockpick {req} (have {cur})"),
+                                            UiLang::Zh => format!("需要开锁技能 {req}（当前 {cur}）"),
+                                        },
                                         now + 2.4,
                                     ));
                                 } else if rpg.bobby_pin_count(&esm) == 0 {
-                                    toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Need Bobby Pins to unlock", "需要发卡才能撬锁").into(),
+                                        now + 2.2,
+                                    ));
                                 } else {
                                     saved_capture_before_modal = mouse_captured;
                                     mouse_captured = false;
                                     window.set_relative_mouse(false);
-                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill_localized(
                                         LockpickTargetKind::Door(door_idx),
                                         door.form_id,
                                         &door.name,
                                         lock,
                                         rpg.skill(Skill::Lockpick),
+                                        lang.is_zh(),
                                     ));
                                 }
                             }
@@ -17876,14 +19518,20 @@ fn main() {
                             if let Some(key_id) = lock.key_form_id {
                                 if rpg.item_count(key_id) > 0 {
                                     rpg.unlocked_refs.insert(sd.refr_form_id);
-                                    toast_msg = Some(("Unlocked with Key".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Unlocked with Key", "已用钥匙解锁").into(),
+                                        now + 2.2,
+                                    ));
                                 }
                             }
                             if !rpg.unlocked_refs.contains(&sd.refr_form_id) {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
-                                        format!("{} Requires Key", sd.name),
+                                        match lang {
+                                            UiLang::En => format!("{} Requires Key", sd.name),
+                                            UiLang::Zh => format!("{} 需要钥匙", sd.name),
+                                        },
                                         now + 2.2,
                                     ));
                                 } else if rpg.skill(Skill::Lockpick)
@@ -17892,21 +19540,28 @@ fn main() {
                                     let req = required_lockpick_skill(lock.level);
                                     let cur = rpg.skill(Skill::Lockpick);
                                     toast_msg = Some((
-                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        match lang {
+                                            UiLang::En => format!("Requires Lockpick {req} (have {cur})"),
+                                            UiLang::Zh => format!("需要开锁技能 {req}（当前 {cur}）"),
+                                        },
                                         now + 2.4,
                                     ));
                                 } else if rpg.bobby_pin_count(&esm) == 0 {
-                                    toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Need Bobby Pins to unlock", "需要发卡才能撬锁").into(),
+                                        now + 2.2,
+                                    ));
                                 } else {
                                     saved_capture_before_modal = mouse_captured;
                                     mouse_captured = false;
                                     window.set_relative_mouse(false);
-                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill_localized(
                                         LockpickTargetKind::SwingDoor(sd_idx),
                                         sd.refr_form_id,
                                         &sd.name,
                                         lock,
                                         rpg.skill(Skill::Lockpick),
+                                        lang.is_zh(),
                                     ));
                                 }
                             }
@@ -18014,7 +19669,13 @@ fn main() {
                                 }
                             }
                         } else {
-                            toast_msg = Some((format!("Added {item_name}"), now + 2.0));
+                            toast_msg = Some((
+                                        match lang {
+                                            UiLang::En => format!("Added {item_name}"),
+                                            UiLang::Zh => format!("已获得 {item_name}"),
+                                        },
+                                        now + 2.0,
+                                    ));
                         }
                     }
                     LookHit::Container(idx) => {
@@ -18027,14 +19688,20 @@ fn main() {
                             if let Some(key_id) = lock.key_form_id {
                                 if rpg.item_count(key_id) > 0 {
                                     rpg.unlocked_refs.insert(cont.form_id);
-                                    toast_msg = Some(("Unlocked with Key".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Unlocked with Key", "已用钥匙解锁").into(),
+                                        now + 2.2,
+                                    ));
                                 }
                             }
                             if !rpg.unlocked_refs.contains(&cont.form_id) {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
-                                        format!("{} Requires Key", cont.name),
+                                        match lang {
+                                            UiLang::En => format!("{} Requires Key", cont.name),
+                                            UiLang::Zh => format!("{} 需要钥匙", cont.name),
+                                        },
                                         now + 2.2,
                                     ));
                                 } else if rpg.skill(Skill::Lockpick)
@@ -18043,21 +19710,28 @@ fn main() {
                                     let req = required_lockpick_skill(lock.level);
                                     let cur = rpg.skill(Skill::Lockpick);
                                     toast_msg = Some((
-                                        format!("Requires Lockpick {req} (have {cur})"),
+                                        match lang {
+                                            UiLang::En => format!("Requires Lockpick {req} (have {cur})"),
+                                            UiLang::Zh => format!("需要开锁技能 {req}（当前 {cur}）"),
+                                        },
                                         now + 2.4,
                                     ));
                                 } else if rpg.bobby_pin_count(&esm) == 0 {
-                                    toast_msg = Some(("Need Bobby Pins to unlock".into(), now + 2.2));
+                                    toast_msg = Some((
+                                        lang.pick("Need Bobby Pins to unlock", "需要发卡才能撬锁").into(),
+                                        now + 2.2,
+                                    ));
                                 } else {
                                     saved_capture_before_modal = mouse_captured;
                                     mouse_captured = false;
                                     window.set_relative_mouse(false);
-                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill(
+                                    overlay = AppOverlay::Lockpick(LockpickSession::open_with_skill_localized(
                                         LockpickTargetKind::Container(idx),
                                         cont.form_id,
                                         &cont.name,
                                         lock,
                                         rpg.skill(Skill::Lockpick),
+                                        lang.is_zh(),
                                     ));
                                 }
                             }
@@ -18079,10 +19753,9 @@ fn main() {
                             saved_capture_before_modal = mouse_captured;
                             mouse_captured = false;
                             window.set_relative_mouse(false);
-                            overlay = AppOverlay::Loot(LootOverlayState {
-                                source: LootSource::Container(idx),
-                                selected: 0,
-                            });
+                            overlay = AppOverlay::Loot(LootOverlayState::new(
+                                LootSource::Container(idx),
+                            ));
                         }
                     }
                     LookHit::Activator(idx) => {
@@ -18186,9 +19859,9 @@ fn main() {
                                 mouse_captured = false;
                                 window.set_relative_mouse(false);
                                 hint_dismissed_by_action = true;
-                                overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(
-                                    hook, &rpg, lang,
-                                ));
+                                let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
+                                cg.populate_traits(&esm, &rpg, lang);
+                                overlay = AppOverlay::CharGen(cg);
                             } else if director.pop_recipe_menu().is_some()
                                 || (act_is_station && dir_act.blocks_executed == 0)
                             {
@@ -18211,15 +19884,23 @@ fn main() {
                                 mouse_captured = false;
                                 window.set_relative_mouse(false);
                                 hint_dismissed_by_action = true;
-                                overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(
+                                let mut cg = CharGenOverlayState::from_hook(
                                     CharGenHookRequest::Special { points: 40 },
                                     &rpg,
                                     lang,
-                                ));
+                                );
+                                cg.populate_traits(&esm, &rpg, lang);
+                                overlay = AppOverlay::CharGen(cg);
                             } else if let Some(m) = dir_act.toasts.last() {
                                 toast_msg = Some((m.clone(), now + 2.6));
                             } else if dir_act.blocks_executed == 0 {
-                                toast_msg = Some((format!("Activated {act_name}"), now + 2.0));
+                                toast_msg = Some((
+                                    match lang {
+                                        UiLang::En => format!("Activated {act_name}"),
+                                        UiLang::Zh => format!("已激活 {act_name}"),
+                                    },
+                                    now + 2.0,
+                                ));
                             }
                         }
                     }
@@ -18332,10 +20013,9 @@ fn main() {
                             saved_capture_before_modal = mouse_captured;
                             mouse_captured = false;
                             window.set_relative_mouse(false);
-                            overlay = AppOverlay::Loot(LootOverlayState {
-                                source: LootSource::Actor(index),
-                                selected: 0,
-                            });
+                            overlay = AppOverlay::Loot(LootOverlayState::new(
+                                LootSource::Actor(index),
+                            ));
                         } else if !rt.hostile {
                             let actor = &scene.actors[index];
                             let is_comp = rpg.companions.is_companion(actor.form_id)
@@ -19265,6 +20945,11 @@ fn main() {
                     toast_msg = Some((msg, now + 2.8));
                 }
             }
+            for warn in dir_out.warning_messages {
+                let wmsg = format!("{}: {warn}", lang.pick("Warning", "提示"));
+                corner_notifs.push((wmsg.clone(), now + 4.2));
+                toast_msg = Some((wmsg, now + 3.4));
+            }
             if let Some(force_snk) = dir_out.player_force_sneak {
                 player.crouching = force_snk;
             }
@@ -19466,6 +21151,36 @@ fn main() {
                     };
                 }
             }
+            if dir_out.open_repair_menu && matches!(overlay, AppOverlay::None) {
+                let (bid, bname) = nearest_repair_npc(scene, runtimes, player.foot_pos, lang);
+                let nr = if bid != 0 {
+                    NpcRepairSession::open(&esm, bid, &bname)
+                } else {
+                    NpcRepairSession::open_with_cap(0, &bname, 60)
+                };
+                saved_capture_before_modal = mouse_captured;
+                mouse_captured = false;
+                window.set_relative_mouse(false);
+                overlay = AppOverlay::NpcRepair(nr);
+            } else if (dir_out.open_barber_menu || dir_out.open_plastic_surgeon_menu)
+                && matches!(overlay, AppOverlay::None)
+            {
+                let is_barber = dir_out.open_barber_menu;
+                let mut cg = CharGenOverlayState::from_hook(CharGenHookRequest::Race, &rpg, lang);
+                cg.populate_traits(&esm, &rpg, lang);
+                cg.custom_title = Some(
+                    if is_barber {
+                        lang.pick("BARBER · APPEARANCE", "理发服务 · 外观与姓名")
+                    } else {
+                        lang.pick("RECONSTRUCTION · APPEARANCE", "外观重塑 · 外观与姓名")
+                    }
+                    .to_string(),
+                );
+                saved_capture_before_modal = mouse_captured;
+                mouse_captured = false;
+                window.set_relative_mouse(false);
+                overlay = AppOverlay::CharGen(cg);
+            }
             if dir_out.request_exit_game {
                 mouse_captured = false;
                 window.set_relative_mouse(false);
@@ -19544,7 +21259,9 @@ fn main() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
-                    overlay = AppOverlay::CharGen(CharGenOverlayState::from_hook(hook, &rpg, lang));
+                    let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
+                    cg.populate_traits(&esm, &rpg, lang);
+                    overlay = AppOverlay::CharGen(cg);
                 } else if director.pop_recipe_menu().is_some() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
@@ -20440,8 +22157,11 @@ fn main() {
                     &overlay,
                     &settings,
                     lang,
+                    &radio_mgr,
                     radio_station,
+                    *active_radio_station_id,
                     audio.current_music_track(),
+                    dialogue_text_page,
                     audio.is_voice_playing(),
                 ))
             } else {
@@ -20957,8 +22677,8 @@ fn build_caravan_ui(sess: &CaravanSession, rpg: &RpgState, lang: UiLang) -> Cara
         }
     };
     CaravanUiState {
-        opponent_name: sess.opponent_name.clone(),
-        opponent_deck_name: sess.opponent_deck_name.clone(),
+        opponent_name: localized_minigame_default(&sess.opponent_name, lang.is_zh()),
+        opponent_deck_name: localized_minigame_default(&sess.opponent_deck_name, lang.is_zh()),
         wager: sess.wager,
         pot: sess.pot,
         player_caps: rpg.caps,
@@ -21049,7 +22769,7 @@ fn build_casino_ui(
         })
         .collect();
     CasinoUiState {
-        casino_name: sess.casino_name.clone(),
+        casino_name: localized_minigame_default(&sess.casino_name, lang.is_zh()),
         active_tab: sess.active_game as u8,
         chips: st.chips,
         chip_name: sess.chip_name.clone(),

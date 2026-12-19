@@ -445,6 +445,8 @@ impl LockData {
 
 /// Merchant barter service flags bitmask (`NPC_` `AIDT[8..12]`).
 pub const AIDT_SERVICE_BARTER_MASK: u32 = 0x0000_07FF;
+/// Merchant repair service flag (`NPC_` `AIDT[8..12]` / `CLAS` `DATA[20..24]`).
+pub const AIDT_SERVICE_REPAIR: u32 = 0x0002_0000;
 
 #[derive(Clone, Debug)]
 pub struct NpcRecord {
@@ -457,7 +459,7 @@ pub struct NpcRecord {
     pub level: i16,
     pub base_health: i32,
     pub aggression: u8,
-    /// `AIDT[8..12]` merchant services bitmask (Weapons/Armor/Alcohol/Books/Food/Chems/Stimpaks/Misc).
+    /// `AIDT[8..12]` merchant services bitmask (Weapons/Armor/Alcohol/Books/Food/Chems/Stimpaks/Misc/Repair).
     pub services: u32,
     pub race_id: Option<u32>,
     pub voice_type_id: Option<u32>,
@@ -481,11 +483,17 @@ pub struct NpcRecord {
     pub class_id: Option<u32>,
     /// True when the `NPC_` record header carries `0x0008_0000` (`StartsDead`).
     pub starts_dead: bool,
+    /// Effective Repair skill parsed from `DNAM` (`base[7] + offset[7]`, `0` when absent/Pack v24).
+    pub repair_skill: u8,
 }
 
 impl NpcRecord {
     pub fn is_merchant(&self) -> bool {
         (self.services & AIDT_SERVICE_BARTER_MASK) != 0
+    }
+
+    pub fn offers_repair(&self) -> bool {
+        (self.services & AIDT_SERVICE_REPAIR) != 0
     }
 
     /// True when `ACBS` bit `0x08` (`Respawn`) is set (generic non-unique respawning NPCs).
@@ -1154,11 +1162,19 @@ pub struct MiscRecord {
     pub weight: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TerminalMenuItem {
     pub label: String,
     pub result_text: String,
     pub note_id: Option<u32>,
+    /// `ANAM` menu item flags (`0x01` = Add Note, `0x02` = Force Redraw).
+    pub flags: u8,
+    /// `INAM` attached `NOTE` FormID displayed/added when activated.
+    pub item_id: Option<u32>,
+    /// `TNAM` sub-menu `TERM` FormID (when present).
+    pub sub_menu_id: Option<u32>,
+    /// `SCDA` compiled result-script bytecode attached to this terminal entry.
+    pub result_script: Vec<u8>,
 }
 
 /// Bethesda `TERM` computer terminal record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`/`RNAM`).
@@ -3225,7 +3241,18 @@ pub const CHAL_FLAG_START_DISABLED: u32 = 0x01;
 pub const CHAL_FLAG_RECURRING: u32 = 0x02;
 pub const CHAL_FLAG_SHOW_ZERO_PROGRESS: u32 = 0x04;
 
-/// Fallout: New Vegas `CHAL` Challenge record (`EDID`, `FULL`, `DESC`, `SCRI`, 24-byte `DATA`, `SNAM`, `XNAM`).
+/// Bethesda `NOTE` Pip-Boy note / holotape record (`EDID`, `FULL`, `DATA` type, `TNAM` text).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct NoteRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    /// `DATA[0]`: `0` = Sound, `1` = Text, `2` = Image, `3` = Voice.
+    pub note_type: u8,
+    pub text: String,
+}
+
+/// Bethesda `CHAL` Challenge record (`EDID`, `FULL`, `DESC`, `SCRI`, 24-byte `DATA`, `SNAM`, `XNAM`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChalRecord {
     pub form_id: u32,
@@ -3891,6 +3918,8 @@ pub struct EsmIndex {
     /// Milestone M8a (Pack v24): `TACT` Talking Activators & persistent `XRDO` radio transmitters.
     pub talking_activators: HashMap<u32, TactRecord>,
     pub radio_transmitters: Vec<RadioTransmitter>,
+    /// Parsed `NOTE` Pip-Boy note records (populated from raw ESM/plugins; empty in Pack v24).
+    pub notes: HashMap<u32, NoteRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -4054,6 +4083,7 @@ impl EsmIndex {
         let mut ragdolls = HashMap::new();
         let mut idle_markers = HashMap::new();
         let mut talking_activators = HashMap::new();
+        let mut notes = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -4083,6 +4113,7 @@ impl EsmIndex {
                         b"MISC" => parse_miscs_buf(&data, &mut miscs)?,
                         b"CONT" => parse_containers_buf(&data, &mut containers)?,
                         b"TERM" => parse_terminals_buf(&data, &mut terminals)?,
+                        b"NOTE" => parse_notes_buf(&data, None, &mut notes)?,
                         b"PWAT" => parse_pwats_buf(&data, None, &mut placeable_waters)?,
                         b"IDLM" => parse_idlms_buf(&data, None, &mut idle_markers)?,
                         b"TACT" => parse_tacts_buf(&data, None, &mut talking_activators)?,
@@ -4497,6 +4528,7 @@ impl EsmIndex {
             idle_markers,
             talking_activators,
             radio_transmitters,
+            notes,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4638,6 +4670,7 @@ impl EsmIndex {
             idle_markers: HashMap::new(),
             talking_activators: HashMap::new(),
             radio_transmitters: Vec::new(),
+            notes: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -5039,6 +5072,11 @@ impl EsmIndex {
 
     pub fn with_challenges(mut self, challenges: HashMap<u32, ChalRecord>) -> Self {
         self.challenges = challenges;
+        self
+    }
+
+    pub fn with_notes(mut self, notes: HashMap<u32, NoteRecord>) -> Self {
+        self.notes = notes;
         self
     }
 
@@ -6909,6 +6947,10 @@ fn apply_base_objects_plugin(
             b"MISC" => merge_misc_record(form_id, &body, &mut esm.miscs),
             b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
             b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
+            b"NOTE" => {
+                let rec = parse_note_single(form_id, &body);
+                esm.notes.insert(form_id, rec);
+            }
             b"PWAT" => {
                 let rec = parse_pwat_single(form_id, &body, Some(remapper));
                 esm.placeable_waters.insert(form_id, rec);
@@ -7790,8 +7832,7 @@ fn merge_terminal_record(
             b"ITXT" => {
                 items.push(TerminalMenuItem {
                     label: read_cstr(sub_data),
-                    result_text: String::new(),
-                    note_id: None,
+                    ..Default::default()
                 });
             }
             b"RNAM" => {
@@ -7799,9 +7840,32 @@ fn merge_terminal_record(
                     last.result_text = read_cstr(sub_data);
                 }
             }
+            b"ANAM" if !sub_data.is_empty() => {
+                if let Some(last) = items.last_mut() {
+                    last.flags = sub_data[0];
+                }
+            }
+            b"INAM" if sub_data.len() >= 4 => {
+                if let Some(last) = items.last_mut() {
+                    let nid = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                    last.item_id = nid;
+                    if last.note_id.is_none() {
+                        last.note_id = nid;
+                    }
+                }
+            }
             b"TNAM" if sub_data.len() >= 4 => {
                 if let Some(last) = items.last_mut() {
-                    last.note_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                    let tid = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                    last.sub_menu_id = tid;
+                    if last.note_id.is_none() {
+                        last.note_id = tid;
+                    }
+                }
+            }
+            b"SCDA" if !sub_data.is_empty() => {
+                if let Some(last) = items.last_mut() {
+                    last.result_script = sub_data.to_vec();
                 }
             }
             _ => {}
@@ -7878,6 +7942,7 @@ fn apply_npcs_plugin(
         let mut packages = Vec::new();
         let mut script_id = None;
         let mut class_id = None;
+        let mut repair_skill: Option<u8> = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -7912,6 +7977,15 @@ fn apply_npcs_plugin(
                         None
                     };
                     aidt = Some((aggr, svc));
+                }
+                b"DNAM" if sub_data.len() >= 8 => {
+                    let base = sub_data[7] as i32;
+                    let off = if sub_data.len() >= 22 {
+                        (sub_data[21] as i8) as i32
+                    } else {
+                        0
+                    };
+                    repair_skill = Some((base + off).clamp(0, 100) as u8);
                 }
                 b"RNAM" if sub_data.len() >= 4 => {
                     race_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
@@ -8030,6 +8104,9 @@ fn apply_npcs_plugin(
             if let Some(cid) = class_id {
                 existing.class_id = Some(cid);
             }
+            if let Some(rs) = repair_skill {
+                existing.repair_skill = rs;
+            }
             if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                 existing.starts_dead = true;
             }
@@ -8067,6 +8144,7 @@ fn apply_npcs_plugin(
                     combat_style_id: None,
                     class_id,
                     starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
+                    repair_skill: repair_skill.unwrap_or(0),
                 },
             );
         }
@@ -11046,6 +11124,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut script_id = None;
         let mut combat_style_id = None;
         let mut class_id = None;
+        let mut repair_skill = 0u8;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -11087,6 +11166,15 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                     if sub_data.len() >= 12 {
                         services = u32_le(&sub_data[8..12]);
                     }
+                }
+                b"DNAM" if sub_data.len() >= 8 => {
+                    let base = sub_data[7] as i32;
+                    let off = if sub_data.len() >= 22 {
+                        (sub_data[21] as i8) as i32
+                    } else {
+                        0
+                    };
+                    repair_skill = (base + off).clamp(0, 100) as u8;
                 }
                 b"RNAM" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
@@ -11189,6 +11277,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 combat_style_id,
                 class_id,
                 starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
+                repair_skill,
             },
         );
         Ok(())
@@ -12080,6 +12169,7 @@ fn parse_perks_buf(buf: &[u8], out: &mut HashMap<u32, PerkRecord>) -> Result<()>
         let mut num_ranks = 1u8;
         let mut is_playable = false;
         let mut is_hidden = false;
+        let mut has_header_data = false;
         let mut conditions = Vec::new();
         let mut entries = Vec::new();
 
@@ -12163,12 +12253,13 @@ fn parse_perks_buf(buf: &[u8], out: &mut HashMap<u32, PerkRecord>) -> Result<()>
                             }
                             _ => {}
                         }
-                    } else if sub_data.len() >= 5 {
+                    } else if !has_header_data && sub_data.len() >= 5 {
                         is_trait = sub_data[0] != 0;
                         min_level = sub_data[1];
                         num_ranks = sub_data[2].max(1);
                         is_playable = sub_data[3] != 0;
                         is_hidden = sub_data[4] != 0;
+                        has_header_data = true;
                     }
                 }
                 b"EPFT" if !sub_data.is_empty() => {
@@ -13974,8 +14065,7 @@ fn parse_terminals_buf(buf: &[u8], out: &mut HashMap<u32, TerminalRecord>) -> Re
                     let label = read_cstr(sub_data);
                     items.push(TerminalMenuItem {
                         label,
-                        result_text: String::new(),
-                        note_id: None,
+                        ..Default::default()
                     });
                 }
                 b"RNAM" => {
@@ -13983,12 +14073,36 @@ fn parse_terminals_buf(buf: &[u8], out: &mut HashMap<u32, TerminalRecord>) -> Re
                         last.result_text = read_cstr(sub_data);
                     }
                 }
-                b"TNAM" if sub_data.len() >= 4 => {
+                b"ANAM" if !sub_data.is_empty() => {
+                    if let Some(last) = items.last_mut() {
+                        last.flags = sub_data[0];
+                    }
+                }
+                b"INAM" if sub_data.len() >= 4 => {
                     if let Some(last) = items.last_mut() {
                         let nid = u32_le(&sub_data[0..4]);
                         if nid != 0 {
-                            last.note_id = Some(nid);
+                            last.item_id = Some(nid);
+                            if last.note_id.is_none() {
+                                last.note_id = Some(nid);
+                            }
                         }
+                    }
+                }
+                b"TNAM" if sub_data.len() >= 4 => {
+                    if let Some(last) = items.last_mut() {
+                        let tid = u32_le(&sub_data[0..4]);
+                        if tid != 0 {
+                            last.sub_menu_id = Some(tid);
+                            if last.note_id.is_none() {
+                                last.note_id = Some(tid);
+                            }
+                        }
+                    }
+                }
+                b"SCDA" if !sub_data.is_empty() => {
+                    if let Some(last) = items.last_mut() {
+                        last.result_script = sub_data.to_vec();
                     }
                 }
                 _ => {}
@@ -16426,6 +16540,49 @@ fn parse_chips_buf(
         let form_id = remap_opt_id(raw_id, remapper);
         let body = maybe_decompress(flags, raw)?;
         out.insert(form_id, parse_chip_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_note_single(form_id: u32, body: &[u8]) -> NoteRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut note_type = 1u8;
+    let mut raw_tnam: Option<&[u8]> = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"DATA" if !sub_data.is_empty() => note_type = sub_data[0],
+            b"TNAM" => raw_tnam = Some(sub_data),
+            _ => {}
+        }
+    }
+    let text = match (note_type, raw_tnam) {
+        (1, Some(sd)) => read_cstr(sd).replace("\r\n", "\n"),
+        _ => String::new(),
+    };
+    NoteRecord {
+        form_id,
+        edid,
+        full_name,
+        note_type,
+        text,
+    }
+}
+
+fn parse_notes_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, NoteRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"NOTE" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_note_single(form_id, &body));
         Ok(())
     })
 }

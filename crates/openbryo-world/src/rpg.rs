@@ -284,10 +284,29 @@ impl Skill {
             Self::Unarmed => "Unarmed",
         }
     }
+
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Barter => "交易",
+            Self::EnergyWeapons => "能量武器",
+            Self::Explosives => "爆破",
+            Self::Guns => "枪械",
+            Self::Lockpick => "开锁",
+            Self::Medicine => "医疗",
+            Self::MeleeWeapons => "近战武器",
+            Self::Repair => "修理",
+            Self::Science => "科学",
+            Self::Sneak => "潜行",
+            Self::Speech => "口才",
+            Self::Survival => "生存",
+            Self::Unarmed => "徒手",
+        }
+    }
 }
 
 /// Classic Fallout: New Vegas Traits selectable during Doc Mitchell's opening evaluation
 /// (up to 2 traits, each pairing an iconic wasteland bonus with a genuine mechanical tradeoff).
+/// Covers all 10 base-game playable `PERK` traits while preserving save IDs `0..=5`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Trait {
@@ -297,18 +316,26 @@ pub enum Trait {
     GoodNatured = 3,
     HeavyHanded = 4,
     SmallFrame = 5,
+    FastShot = 6,
+    BuiltToDestroy = 7,
+    Kamikaze = 8,
+    LooseCannon = 9,
 }
 
 impl Trait {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 10;
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::WildWasteland,
         Self::TriggerDiscipline,
         Self::FourEyes,
         Self::GoodNatured,
         Self::HeavyHanded,
         Self::SmallFrame,
+        Self::FastShot,
+        Self::BuiltToDestroy,
+        Self::Kamikaze,
+        Self::LooseCannon,
     ];
 
     pub const fn id(self) -> u8 {
@@ -323,6 +350,26 @@ impl Trait {
             3 => Some(Self::GoodNatured),
             4 => Some(Self::HeavyHanded),
             5 => Some(Self::SmallFrame),
+            6 => Some(Self::FastShot),
+            7 => Some(Self::BuiltToDestroy),
+            8 => Some(Self::Kamikaze),
+            9 => Some(Self::LooseCannon),
+            _ => None,
+        }
+    }
+
+    pub fn from_edid(edid: &str) -> Option<Self> {
+        match edid.trim().to_ascii_lowercase().as_str() {
+            "wildwasteland" => Some(Self::WildWasteland),
+            "triggerdiscipline" => Some(Self::TriggerDiscipline),
+            "foureyes" => Some(Self::FourEyes),
+            "goodnatured" => Some(Self::GoodNatured),
+            "heavyhanded" => Some(Self::HeavyHanded),
+            "smallframe" => Some(Self::SmallFrame),
+            "fastshot" => Some(Self::FastShot),
+            "builttodestroy" => Some(Self::BuiltToDestroy),
+            "kamikaze" => Some(Self::Kamikaze),
+            "loosecannon" => Some(Self::LooseCannon),
             _ => None,
         }
     }
@@ -335,17 +382,25 @@ impl Trait {
             Self::GoodNatured => "Good Natured",
             Self::HeavyHanded => "Heavy Handed",
             Self::SmallFrame => "Small Frame",
+            Self::FastShot => "Fast Shot",
+            Self::BuiltToDestroy => "Built to Destroy",
+            Self::Kamikaze => "Kamikaze",
+            Self::LooseCannon => "Loose Cannon",
         }
     }
 
     pub const fn effect_summary(self) -> &'static str {
         match self {
             Self::WildWasteland => "Unlocks bizarre Mojave encounters & easter-egg flavor lines",
-            Self::TriggerDiscipline => "+20% V.A.T.S. & firearm accuracy, -15% fire rate",
+            Self::TriggerDiscipline => "+20% V.A.T.S. & firearm accuracy, -20% fire rate",
             Self::FourEyes => "+1 PER while wearing eyewear/armor, -1 base PER",
             Self::GoodNatured => "+5 Speech/Med/Rep/Sci/Barter, -5 Combat skills",
             Self::HeavyHanded => "+20% melee & explosive damage, -20% crit bonus",
             Self::SmallFrame => "+1 AGI, -15 lbs max carry weight",
+            Self::FastShot => "+20% firearm fire rate, -20% accuracy",
+            Self::BuiltToDestroy => "+3% critical chance, +15% weapon wear",
+            Self::Kamikaze => "+10 Max AP, -2 Damage Threshold (DT)",
+            Self::LooseCannon => "+30% thrown weapon speed, -25% range",
         }
     }
 }
@@ -1696,6 +1751,49 @@ impl RpgState {
         true
     }
 
+    /// Drop up to `count` copies of `form_id` from the player's inventory (refusing quest items;
+    /// automatically unequipping if the final copy of an equipped item is dropped). Returns dropped count.
+    pub fn drop_item(&mut self, form_id: u32, count: u32) -> u32 {
+        if count == 0 || self.is_quest_item(form_id) {
+            return 0;
+        }
+        self.remove_item_up_to(form_id, count)
+    }
+
+    /// Store/deposit up to `count` copies of `form_id` into a persistent container (`is_actor == false`)
+    /// or dead actor loot list (`is_actor == true`). Refuses quest items and unequips if last copy.
+    /// Returns the actual number of items deposited.
+    pub fn deposit_into_container(
+        &mut self,
+        target_ref_id: u32,
+        is_actor: bool,
+        form_id: u32,
+        count: u32,
+    ) -> u32 {
+        if count == 0 || self.is_quest_item(form_id) {
+            return 0;
+        }
+        let cond = self.item_condition(form_id);
+        let moved = self.remove_item_up_to(form_id, count);
+        if moved == 0 {
+            return 0;
+        }
+        let map = if is_actor {
+            &mut self.actor_loot
+        } else {
+            &mut self.container_contents
+        };
+        let list = map.entry(target_ref_id).or_default();
+        if let Some(ex) = list.iter_mut().find(|it| it.form_id == form_id) {
+            ex.count = ex.count.saturating_add(moved);
+        } else {
+            let mut it = InventoryItem::new(form_id, moved);
+            it.condition = cond;
+            list.push(it);
+        }
+        moved
+    }
+
     pub fn item_count(&self, form_id: u32) -> u32 {
         if form_id == 0x0000_000f {
             return self.caps;
@@ -1817,9 +1915,11 @@ impl RpgState {
                 Some(a.dt * self.gmst.armor_condition_dt_mult(cond))
             })
             .unwrap_or(0.0);
-        armor_dt
+        (armor_dt
             + (self.perk_count(Perk::Toughness) as f32) * 3.0
             + self.cached_stat_mods.dt_bonus
+            - if self.has_trait(Trait::Kamikaze) { 2.0 } else { 0.0 })
+            .max(0.0)
     }
 
     /// Effective skill value (`0..=100`) combining effective SPECIAL + GMST Tag bonus + Trait modifiers +
@@ -1895,7 +1995,8 @@ impl RpgState {
         let old_max_ap = self.max_ap;
         let bonus_hp = (self.perk_count(Perk::LifeGiver) as f32) * 30.0
             + self.cached_stat_mods.max_hp_bonus;
-        let bonus_ap = self.cached_stat_mods.max_ap_bonus;
+        let bonus_ap = self.cached_stat_mods.max_ap_bonus
+            + if self.has_trait(Trait::Kamikaze) { 10.0 } else { 0.0 };
         let new_max_hp = self.gmst.max_hp(eff[2], self.level, bonus_hp);
         let new_max_ap = self.gmst.max_ap(eff[5], self.level, bonus_ap);
         self.max_hp = new_max_hp;
@@ -2059,21 +2160,60 @@ impl RpgState {
         }
     }
 
-    /// Fire cooldown multiplier (`Trigger Discipline`: `-15%` fire rate -> `1 / 0.85` cooldown on firearms).
+    /// Fire cooldown multiplier (`Trigger Discipline`: `-15%` fire rate; `Fast Shot`: `+20%` fire rate).
     pub fn fire_cooldown_multiplier(&self, is_melee: bool) -> f32 {
-        if !is_melee && self.has_trait(Trait::TriggerDiscipline) {
-            1.0 / 0.85
+        if is_melee {
+            return 1.0;
+        }
+        let mut mult = 1.0;
+        if self.has_trait(Trait::TriggerDiscipline) {
+            mult /= 0.85;
+        }
+        if self.has_trait(Trait::FastShot) {
+            mult /= 1.20;
+        }
+        mult
+    }
+
+    /// Bonus percentage points to V.A.T.S. & firearm accuracy (`Trigger Discipline`: `+20%`, `Fast Shot`: `-20%`).
+    pub fn vats_accuracy_bonus(&self, is_melee: bool) -> f32 {
+        if is_melee {
+            return 0.0;
+        }
+        let mut bonus = 0.0;
+        if self.has_trait(Trait::TriggerDiscipline) {
+            bonus += 20.0;
+        }
+        if self.has_trait(Trait::FastShot) {
+            bonus -= 20.0;
+        }
+        bonus
+    }
+
+    /// Equipment wear multiplier (`Built to Destroy`: `+15%` wear).
+    pub fn trait_wear_multiplier(&self) -> f32 {
+        if self.has_trait(Trait::BuiltToDestroy) {
+            1.15
         } else {
             1.0
         }
     }
 
-    /// Bonus percentage points to V.A.T.S. & firearm accuracy (`Trigger Discipline`: `+20%`).
-    pub fn vats_accuracy_bonus(&self, is_melee: bool) -> f32 {
-        if !is_melee && self.has_trait(Trait::TriggerDiscipline) {
-            20.0
+    /// Flat critical chance bonus (`Built to Destroy`: `+3%`).
+    pub fn trait_crit_chance_bonus(&self) -> f32 {
+        if self.has_trait(Trait::BuiltToDestroy) {
+            3.0
         } else {
             0.0
+        }
+    }
+
+    /// Thrown weapon velocity multiplier (`Loose Cannon`: `+30%`).
+    pub fn trait_throw_speed_mult(&self) -> f32 {
+        if self.has_trait(Trait::LooseCannon) {
+            1.30
+        } else {
+            1.0
         }
     }
 
@@ -3187,17 +3327,42 @@ impl RpgState {
 
     /// Record a shattered target bottle (`broken_bottles` counter).
     pub fn on_bottle_shattered(&mut self, bottle_ref_id: u32) -> Option<String> {
+        self.on_bottle_shattered_localized(bottle_ref_id, false)
+    }
+
+    pub fn on_bottle_shattered_localized(
+        &mut self,
+        bottle_ref_id: u32,
+        is_zh: bool,
+    ) -> Option<String> {
         if !self.broken_bottles.insert(bottle_ref_id) {
             return None;
         }
         self.bottles_shot = self.bottles_shot.saturating_add(1);
-        Some(format!("Target Bottle Shattered ({})", self.bottles_shot))
+        Some(if is_zh {
+            format!("目标瓶子已击碎 ({})", self.bottles_shot)
+        } else {
+            format!("Target Bottle Shattered ({})", self.bottles_shot)
+        })
     }
 
     /// Record a campfire craft toast (`campfire_crafted` telemetry).
-    pub fn on_campfire_crafted(&mut self, _esm: &EsmIndex, crafted_name: &str) -> String {
+    pub fn on_campfire_crafted(&mut self, esm: &EsmIndex, crafted_name: &str) -> String {
+        self.on_campfire_crafted_localized(esm, crafted_name, false)
+    }
+
+    pub fn on_campfire_crafted_localized(
+        &mut self,
+        _esm: &EsmIndex,
+        crafted_name: &str,
+        is_zh: bool,
+    ) -> String {
         self.campfire_crafted = true;
-        format!("Crafted {crafted_name} at campfire")
+        if is_zh {
+            format!("已在篝火旁制作 {crafted_name}")
+        } else {
+            format!("Crafted {crafted_name} at campfire")
+        }
     }
 
     pub fn build_condition_context(
@@ -3454,6 +3619,7 @@ pub struct DialogueChoice {
 pub struct DialogueSelectOutcome {
     pub closed: bool,
     pub open_barter_discount: Option<i32>,
+    pub open_repair_menu: bool,
     pub skill_check_passed: bool,
     pub level_up_toast: Option<String>,
     pub script_report: ScriptExecReport,
@@ -3957,9 +4123,11 @@ impl DialogueSession {
                 self.enter_info_record(&info_clone, esm, rpg, current_hour, &mut combined);
                 self.rebuild_choices(esm, rpg);
                 let open_barter_discount = combined.open_barter_discount;
+                let open_repair_menu = combined.open_repair_menu;
                 return DialogueSelectOutcome {
-                    closed: open_barter_discount.is_some(),
+                    closed: open_barter_discount.is_some() || open_repair_menu,
                     open_barter_discount,
+                    open_repair_menu,
                     skill_check_passed: false,
                     level_up_toast: None,
                     script_report: combined,
@@ -4016,9 +4184,11 @@ impl DialogueSession {
                 self.rebuild_choices(esm, rpg);
 
                 let open_barter_discount = combined.open_barter_discount;
+                let open_repair_menu = combined.open_repair_menu;
                 return DialogueSelectOutcome {
-                    closed: open_barter_discount.is_some(),
+                    closed: open_barter_discount.is_some() || open_repair_menu,
                     open_barter_discount,
+                    open_repair_menu,
                     skill_check_passed,
                     level_up_toast,
                     script_report: combined,
@@ -7204,7 +7374,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         npcs.insert(
@@ -7232,7 +7402,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None, class_id: None, starts_dead: false,
+                combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
             },
         );
         let mut creatures = HashMap::new();

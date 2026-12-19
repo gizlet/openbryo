@@ -881,6 +881,36 @@ pub fn eligible_esm_perks(
     out
 }
 
+/// Playable real ESM trait (`PERK` where `is_trait && is_playable && !is_hidden`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EligibleEsmTrait {
+    pub form_id: u32,
+    pub edid: String,
+    pub name: String,
+    pub desc: String,
+}
+
+/// Query all playable real ESM `PERK` traits (10 base FNV traits in `FalloutNV.esm`).
+pub fn eligible_esm_traits(esm: &EsmIndex) -> Vec<EligibleEsmTrait> {
+    let mut out: Vec<EligibleEsmTrait> = esm
+        .perks
+        .values()
+        .filter(|p| p.is_trait && p.is_playable && !p.is_hidden)
+        .map(|p| EligibleEsmTrait {
+            form_id: p.form_id,
+            edid: p.edid.clone(),
+            name: if !p.full_name.trim().is_empty() {
+                p.full_name.clone()
+            } else {
+                p.edid.clone()
+            },
+            desc: p.desc.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.form_id.cmp(&b.form_id)));
+    out
+}
+
 /// Format a concise localized display name for an ESM `PerkRecord` (in ZH mode, extracts the
 /// authentic Chinese title inside `“...”` from localized `DESC` if `FULL` is still English!).
 pub fn localized_esm_perk_name(perk: &PerkRecord, is_zh: bool) -> String {
@@ -891,6 +921,21 @@ pub fn localized_esm_perk_name(perk: &PerkRecord, is_zh: bool) -> String {
     };
     if !is_zh || crate::identity::has_non_ascii(base) {
         return base.to_string();
+    }
+    if let Some(zh_trait) = match perk.edid.trim().to_ascii_lowercase().as_str() {
+        "wildwasteland" => Some("狂野废土"),
+        "triggerdiscipline" => Some("严控扳机"),
+        "foureyes" => Some("四眼"),
+        "goodnatured" => Some("天性善良"),
+        "heavyhanded" => Some("重手"),
+        "smallframe" => Some("娇小体型"),
+        "fastshot" => Some("快枪手"),
+        "builttodestroy" => Some("为毁而生"),
+        "kamikaze" => Some("神风特攻"),
+        "loosecannon" => Some("火药桶"),
+        _ => None,
+    } {
+        return zh_trait.to_string();
     }
     // Many community ZH ESMs preserve English `PERK::FULL` while translating `DESC` as `“坚韧”专长...`
     if let Some(start) = perk.desc.find('“') {
@@ -1471,7 +1516,7 @@ pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, weapon_id: u
         .condition_wear_mult
         .clamp(0.1, 6.0);
     let base_wear = (65.0 / weap_hp).clamp(0.15, 0.60);
-    let wear = (base_wear * ammo_wear_mult).clamp(0.05, 3.0);
+    let wear = (base_wear * ammo_wear_mult * rpg.trait_wear_multiplier()).clamp(0.05, 3.0);
     if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == weapon_id) {
         it.condition = (it.condition - wear).clamp(5.0, 100.0);
         let c = it.condition;
