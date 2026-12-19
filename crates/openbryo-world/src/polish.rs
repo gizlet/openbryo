@@ -214,6 +214,9 @@ impl ClinicWakeupState {
         player.pitch_deg = s.pitch_deg;
         if s.finished {
             player.foot_pos = self.stand_foot_pos;
+            player.last_safe_foot = self.stand_foot_pos;
+            player.vel = Vec3::ZERO;
+            player.grounded = true;
             player.is_seated = false;
         } else {
             player.foot_pos = Vec3::new(s.eye_pos.x, s.eye_pos.y, s.eye_pos.z - PLAYER_STAND_EYE);

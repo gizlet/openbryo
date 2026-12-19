@@ -715,6 +715,92 @@ pub fn run_test_m9a(
             }
         }
 
+        // Regression check for two-sided Havok floor quads (`hkPackedNiTriStripsData`):
+        // 1) Verify 100% of walkable NAVM triangle centroids across Goodsprings interiors have solid floor.
+        for cell_name in [
+            "GSDocMitchellHouse",
+            "GSProspectorSaloonInterior",
+            "GSSchoolHouse",
+            "GSGeneralStore",
+        ] {
+            let sc = if cell_name == "GSDocMitchellHouse" {
+                None
+            } else {
+                Some(
+                    load_scene_cached(
+                        vfs,
+                        esm,
+                        "WastelandNV",
+                        &CellTarget::Name(cell_name.into()),
+                        0,
+                        &mut cache,
+                    )
+                    .map_err(|e| format!("load {cell_name}: {e}"))?,
+                )
+            };
+            let target = sc.as_ref().unwrap_or(&doc);
+            let mut total_nav_tris = 0usize;
+            let mut missing_floor = 0usize;
+            for nm in &target.navmeshes {
+                for tri in &nm.triangles {
+                    let v0 = nm.vertices[tri.verts[0] as usize];
+                    let v1 = nm.vertices[tri.verts[1] as usize];
+                    let v2 = nm.vertices[tri.verts[2] as usize];
+                    let c = Vec3::new(
+                        (v0[0] + v1[0] + v2[0]) / 3.0,
+                        (v0[1] + v1[1] + v2[1]) / 3.0,
+                        (v0[2] + v1[2] + v2[2]) / 3.0,
+                    );
+                    total_nav_tris += 1;
+                    if target
+                        .collider
+                        .ground_height_below(c.x, c.y, c.z + 48.0, 128.0)
+                        .is_none()
+                    {
+                        missing_floor += 1;
+                    }
+                }
+            }
+            if total_nav_tris == 0 || missing_floor > 0 {
+                return Err(format!(
+                    "{cell_name}: {missing_floor}/{total_nav_tris} NAVM centroids missing floor collision (two-sided bhk* regression)"
+                ));
+            }
+        }
+        // 2) Walk live `PlayerController::step()` from VCG01 bedside start toward Vigor Tester
+        //    (previously fell into the void on step 1 across the bedroom tile's -Z diagonal!).
+        let bed_start = doc
+            .markers
+            .iter()
+            .find(|m| m.edid.eq_ignore_ascii_case("VCG01PlayerStartMarkerREF"))
+            .map(|m| m.pos)
+            .unwrap_or(Vec3::new(2257.04, 2318.22, 7360.0));
+        let mut walk_pl =
+            PlayerController::spawn_grounded(bed_start, 240.0, 0.0, true, true, &doc.collider);
+        if !walk_pl.grounded {
+            return Err("bedside player start not grounded in GSDocMitchellHouse".into());
+        }
+        let start_floor_z = walk_pl.foot_pos.z;
+        for step_i in 0..90 {
+            // Walk West-SW across the -Z diagonal and toward the hallway/living room
+            walk_pl.yaw_deg = if step_i < 35 { 245.0 } else { 195.0 };
+            walk_pl.step(
+                1.0 / 60.0,
+                MoveInput {
+                    forward: 1.0,
+                    ..MoveInput::default()
+                },
+                true,
+                &doc.collider,
+            );
+            if !walk_pl.grounded || (walk_pl.foot_pos.z - start_floor_z).abs() > 36.0 {
+                return Err(format!(
+                    "player fell into void while walking from Doc Mitchell bedside at step {step_i}: pos={:?} grounded={} start_z={:.1}",
+                    walk_pl.foot_pos, walk_pl.grounded, start_floor_z
+                ));
+            }
+        }
+
         // Check Goodsprings exterior
         let gs = load_scene_cached(vfs, esm, "WastelandNV", &CellTarget::Name("Goodsprings".into()), 0, &mut cache)
             .map_err(|e| format!("load Goodsprings: {e}"))?;
