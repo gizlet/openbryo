@@ -758,6 +758,9 @@ pub struct RpgState {
     pub known_topics: HashSet<u32>,
     /// Persistent script local variables keyed by `(owner_form_id, var_index)`.
     pub script_locals: HashMap<(u32, u16), f32>,
+    /// Milestone M7a: exact lossless `u32` FormID storage for `SCRV` local `ref` variables
+    /// keyed by `(owner_form_id, var_index)` (avoids `f32` precision loss for IDs `>= 0x0100_0000`).
+    pub script_ref_locals: HashMap<(u32, u16), u32>,
     /// Completed quest stages `(quest_id, stage)`.
     pub completed_stages: HashSet<(u32, i16)>,
     /// Quests explicitly stopped via `StopQuest` (or failed via `FailQuest`).
@@ -832,6 +835,12 @@ pub struct RpgState {
     pub active_script_effects: Vec<ActiveScriptEffect>,
     /// Route A Phase 2: unlocked challenge FormIDs (`UnlockChallenge` `0x125e`).
     pub unlocked_challenges: HashSet<u32>,
+    /// Milestone M7a: cumulative progress counters per `CHAL` FormID.
+    pub challenge_progress: HashMap<u32, u32>,
+    /// Milestone M7a: completion counts per `CHAL` FormID.
+    pub challenge_completions: HashMap<u32, u32>,
+    /// Milestone M7a: `CHAL` FormIDs stripped of their recurring flag via `RemoveRecurringFromChallenge` (`0x126C`).
+    pub removed_recurring_challenges: HashSet<u32>,
     /// Route A Phase 2: runtime `AddFormToFormList` (`0x1233`) additions (`flst_id -> form_ids`).
     pub dynamic_form_lists: HashMap<u32, Vec<u32>>,
     /// Route A Phase 2: per-quest script tick delay overrides (`SetQuestDelay` `0x11dc`).
@@ -1009,6 +1018,7 @@ impl Default for RpgState {
             said_infos: HashSet::new(),
             known_topics: HashSet::new(),
             script_locals: HashMap::new(),
+            script_ref_locals: HashMap::new(),
             completed_stages: HashSet::new(),
             stopped_quests: HashSet::new(),
             failed_quests: HashSet::new(),
@@ -1053,6 +1063,9 @@ impl Default for RpgState {
             destruction_stages: HashMap::new(),
             active_script_effects: Vec::new(),
             unlocked_challenges: HashSet::new(),
+            challenge_progress: HashMap::new(),
+            challenge_completions: HashMap::new(),
+            removed_recurring_challenges: HashSet::new(),
             dynamic_form_lists: HashMap::new(),
             quest_delays: HashMap::new(),
             pc_can_use_power_armor: false,
@@ -3296,6 +3309,62 @@ impl RpgState {
             player_sitting: if self.player_furniture_ref_id.is_some() { 3 } else { 0 },
             player_hp_pct: (self.hp / self.max_hp.max(1.0)).clamp(0.0, 1.0),
             random_percent: None,
+        }
+    }
+
+    /// Strip the recurring flag from `chal_id` (`RemoveRecurringFromChallenge` `0x126C`).
+    pub fn remove_recurring_from_challenge(&mut self, chal_id: u32) {
+        if chal_id != 0 {
+            self.removed_recurring_challenges.insert(chal_id);
+        }
+    }
+
+    /// Current completion count for `CHAL` FormID `chal_id`.
+    #[inline]
+    pub fn challenge_completed_count(&self, chal_id: u32) -> u32 {
+        self.challenge_completions.get(&chal_id).copied().unwrap_or(0)
+    }
+
+    /// Advance progress on `CHAL` FormID `chal_id` by `delta`.
+    /// Returns `(completed_this_call, completion_script_id)`.
+    /// Respects `CHAL_FLAG_START_DISABLED` (`0x01`, gated on `unlocked_challenges`) and
+    /// `CHAL_FLAG_RECURRING` (`0x02`, suppressed by `removed_recurring_challenges`).
+    pub fn increment_challenge(
+        &mut self,
+        esm: &EsmIndex,
+        chal_id: u32,
+        delta: u32,
+    ) -> (bool, Option<u32>) {
+        if chal_id == 0 || delta == 0 {
+            return (false, None);
+        }
+        let chal = esm.challenges.get(&chal_id);
+        if let Some(c) = chal {
+            if c.is_start_disabled() && !self.unlocked_challenges.contains(&chal_id) {
+                return (false, None);
+            }
+        }
+        let recurring = chal.map(|c| c.is_recurring()).unwrap_or(false)
+            && !self.removed_recurring_challenges.contains(&chal_id);
+        if !recurring && self.challenge_completed_count(chal_id) > 0 {
+            return (false, None);
+        }
+        let threshold = chal.map(|c| c.threshold.max(1)).unwrap_or(1);
+        let prog = self.challenge_progress.entry(chal_id).or_insert(0);
+        *prog = prog.saturating_add(delta);
+        if *prog >= threshold {
+            let comps = self.challenge_completions.entry(chal_id).or_insert(0);
+            if recurring {
+                let gained = *prog / threshold;
+                *comps = comps.saturating_add(gained);
+                *prog %= threshold;
+            } else {
+                *comps = 1;
+                *prog = threshold;
+            }
+            (true, chal.and_then(|c| c.script_id))
+        } else {
+            (false, None)
         }
     }
 
@@ -6349,6 +6418,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -6472,7 +6542,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3],
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
             },
         );
         weapons.insert(
@@ -6502,7 +6572,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3],
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
             },
         );
         let mut alchs = HashMap::new();
@@ -6779,6 +6849,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::ZERO,
@@ -7066,7 +7137,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         npcs.insert(
@@ -7094,7 +7165,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         let mut creatures = HashMap::new();

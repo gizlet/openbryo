@@ -1238,6 +1238,11 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
             ref_count: 0,
         };
         let saloon_cell = CellMeta {
@@ -1254,6 +1259,11 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
             ref_count: 0,
         };
         let gs_ext = CellMeta {
@@ -1270,6 +1280,11 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
             ref_count: 0,
         };
         let mut grid_index = HashMap::new();

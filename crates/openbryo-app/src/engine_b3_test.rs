@@ -24,7 +24,8 @@ use std::time::Instant;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    eval_condition_with_esm, Condition, ConditionContext, DoorOwner, EsmIndex, CTDA_GET_DISABLED,
+    eval_condition_with_esm, scan_record_signature_counts, Condition, ConditionContext, DoorOwner,
+    EsmIndex, CTDA_GET_DISABLED, PARSED_RECORD_SIGNATURES,
 };
 use openbryo_formats::nif::{parse_nif, NifAlphaMode};
 use openbryo_pack::gzla::{
@@ -240,6 +241,142 @@ pub fn run_audit_esm(
         esm.persistent_actors.len(),
         esm.door_owners.len()
     );
+
+    // 6b. Milestone M7a: 12 core ESM record counts, linkage coverage & parsed-vs-unparsed signature audit
+    let navi_infos = esm.navmesh_info.as_ref().map(|n| n.infos.len()).unwrap_or(0);
+    let navi_conns = esm.navmesh_info.as_ref().map(|n| n.conns.len()).unwrap_or(0);
+    let all_cells = esm
+        .interior_cells
+        .iter()
+        .chain(esm.worlds.iter().flat_map(|w| w.cells.iter()));
+    let mut cell_ltmp = 0usize;
+    let mut cell_xcwt = 0usize;
+    let mut cell_xclr = 0usize;
+    for c in all_cells {
+        if c.lighting_template_id.is_some() {
+            cell_ltmp += 1;
+        }
+        if c.water_id.is_some() {
+            cell_xcwt += 1;
+        }
+        if !c.region_ids.is_empty() {
+            cell_xclr += 1;
+        }
+    }
+    let wrld_dnam = esm
+        .worlds
+        .iter()
+        .filter(|w| w.default_water_height.is_some())
+        .count();
+    let npc_cnam = esm.npcs.values().filter(|n| n.class_id.is_some()).count();
+    let weap_inam = esm
+        .weapons
+        .values()
+        .filter(|w| w.impact_data_set_id.is_some())
+        .count();
+    let mut pwat_ref_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if esm.path().is_file() && !esm.placeable_waters.is_empty() {
+        let mut scan_span = |span: openbryo_formats::esm::ByteSpan| {
+            if let Ok(contents) = esm.load_cell_contents(span) {
+                for r in &contents.refrs {
+                    if esm.placeable_waters.contains_key(&r.base_id) {
+                        pwat_ref_ids.insert(r.form_id);
+                    }
+                }
+            }
+        };
+        for c in esm
+            .interior_cells
+            .iter()
+            .chain(esm.worlds.iter().flat_map(|w| w.cells.iter()))
+        {
+            if let Some(span) = c.child_grup {
+                scan_span(span);
+            }
+        }
+        for w in &esm.worlds {
+            if let Some(span) = w.persistent_grup {
+                scan_span(span);
+            }
+        }
+    }
+    let pwat_ref_count = pwat_ref_ids.len();
+    println!(
+        "M7a recs: REGN={} NAVI={}/{} LGTM={} WATR={} PWAT={} (refs={}) CHAL={} CHIP={} CLAS={} AVIF={} MICN={} IPCT={} IPDS={}",
+        esm.regions.len(),
+        navi_infos,
+        navi_conns,
+        esm.lighting_templates.len(),
+        esm.waters.len(),
+        esm.placeable_waters.len(),
+        pwat_ref_count,
+        esm.challenges.len(),
+        esm.chips.len(),
+        esm.classes.len(),
+        esm.actor_value_infos.len(),
+        esm.menu_icons.len(),
+        esm.impacts.len(),
+        esm.impact_data_sets.len(),
+    );
+    println!(
+        "M7a link: WRLD::DNAM={} | CELL LTMP={} XCWT={} XCLR={} | NPC_::CNAM={} | WEAP::INAM={}",
+        wrld_dnam, cell_ltmp, cell_xcwt, cell_xclr, npc_cnam, weap_inam
+    );
+    if esm.path().is_file() {
+        let sig_counts = scan_record_signature_counts(esm.path())
+            .map_err(|e| format!("failed to scan ESM record signatures: {e}"))?;
+        let mut parsed_sigs = 0usize;
+        let mut unparsed: Vec<String> = Vec::new();
+        for (sig, cnt) in &sig_counts {
+            if PARSED_RECORD_SIGNATURES.contains(sig) {
+                parsed_sigs += 1;
+            } else {
+                unparsed.push(format!("{}:{}", String::from_utf8_lossy(sig), cnt));
+            }
+        }
+        println!(
+            "Records:  {}/{} distinct ESM signatures parsed | unparsed ({}): {}",
+            parsed_sigs,
+            sig_counts.len(),
+            unparsed.len(),
+            unparsed.join(", ")
+        );
+        let m7_counts = [
+            ("REGN", esm.regions.len()),
+            ("NAVI", navi_infos),
+            ("LGTM", esm.lighting_templates.len()),
+            ("WATR", esm.waters.len()),
+            ("PWAT", esm.placeable_waters.len()),
+            ("CHAL", esm.challenges.len()),
+            ("CHIP", esm.chips.len()),
+            ("CLAS", esm.classes.len()),
+            ("AVIF", esm.actor_value_infos.len()),
+            ("MICN", esm.menu_icons.len()),
+            ("IPCT", esm.impacts.len()),
+            ("IPDS", esm.impact_data_sets.len()),
+        ];
+        for (name, cnt) in m7_counts {
+            if cnt == 0 {
+                return Err(format!("M7a record table {name} is empty on raw ESM"));
+            }
+        }
+        if sig_counts.len() >= 108 && parsed_sigs < 88 {
+            return Err(format!(
+                "expected >= 88/108 parsed ESM signatures, got {parsed_sigs}/{}",
+                sig_counts.len()
+            ));
+        }
+        if sig_counts.len() >= 108 && pwat_ref_count != 102 {
+            return Err(format!(
+                "expected 102 PWAT REFRs in FalloutNV.esm, got {pwat_ref_count}"
+            ));
+        }
+        if wrld_dnam == 0 || cell_ltmp == 0 || cell_xcwt == 0 || cell_xclr == 0 {
+            return Err(format!(
+                "missing M7a linkage counts: WRLD::DNAM={wrld_dnam} CELL LTMP={cell_ltmp} XCWT={cell_xcwt} XCLR={cell_xclr}"
+            ));
+        }
+    }
 
     // 7. Optional whole-VFS parallel NIF audit
     if audit_nifs {
@@ -648,8 +785,8 @@ pub fn run_test_engine_b3(
             11.0,
             &rpg,
         );
-        if sd.version != SAVE_FORMAT_VERSION || sd.version != 11 {
-            return Err(format!("expected SaveData version 11, got {}", sd.version));
+        if sd.version != SAVE_FORMAT_VERSION || sd.version < 11 {
+            return Err(format!("expected SaveData version >= 11, got {}", sd.version));
         }
         let json = sd.to_json();
         let parsed = SaveData::from_json(&json)?;

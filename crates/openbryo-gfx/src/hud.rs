@@ -283,6 +283,8 @@ pub struct MessageBoxUiState {
     pub body: String,
     pub buttons: Vec<String>,
     pub selected: usize,
+    /// Optional resolved `MICN::ICON` VFS texture path (`textures\...`) from `MESG::INAM`.
+    pub icon_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -911,6 +913,10 @@ pub struct CasinoUiState {
     /// `0 = Blackjack, 1 = Slots, 2 = Roulette, 3 = Cashier`.
     pub active_tab: u8,
     pub chips: u32,
+    /// Localized `CHIP` display name resolved from `CSNO::chip_form_id` (empty falls back to `"Chips"`).
+    pub chip_name: String,
+    /// Optional `CHIP::ICON` VFS texture path resolved from `CSNO::chip_form_id`.
+    pub chip_icon: Option<String>,
     pub caps: u32,
     pub net_winnings: i64,
     pub max_winnings: u32,
@@ -8941,6 +8947,7 @@ mod tests {
                 body: "米切尔医生将你的随身装备归还给了你。按 [B] 打开哔哔小子，按 [L1/R1] 切换状态、物品与任务。".into(),
                 buttons: vec!["确定".into()],
                 selected: 0,
+                icon_path: None,
             },
         );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);

@@ -1508,7 +1508,7 @@ mod tests {
                     flags: 0,
                 },
             ],
-            external_conns: Vec::new(),
+            external_conns: Vec::new(), door_portals: Vec::new()
         };
         Scene {
             name: name.to_string(),
@@ -1607,6 +1607,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(200.0, 200.0, PLAYER_STAND_EYE),
@@ -1800,7 +1801,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0016_8FAD, 0x0016_8FAC],
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         let mut packages = HashMap::new();
@@ -1981,7 +1982,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3],
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
             },
         );
         let esm = EsmIndex::from_parts(

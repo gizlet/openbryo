@@ -1884,7 +1884,7 @@ mod tests {
                     flags: 0,
                 },
             ],
-            external_conns: Vec::new(),
+            external_conns: Vec::new(), door_portals: Vec::new()
         }
     }
 
@@ -1956,6 +1956,7 @@ mod tests {
             triggers: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
+            extra_water_planes: Vec::new(),
             collider: SpatialCollider::default(),
             default_camera: CameraSpawn {
                 pos: Vec3::new(100.0, 100.0, 112.0),
@@ -2046,7 +2047,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0050_0001],
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
 

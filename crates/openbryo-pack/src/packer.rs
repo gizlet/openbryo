@@ -1426,11 +1426,27 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         (0, 0)
     };
 
-    // 3d. Add front-end Main Title, Intro Cinematic, and Loading Screen artwork textures.
+    // 3d. Add front-end Main Title, Intro Cinematic, Loading Screen artwork, and all `MICN` / `CHIP` icons.
     for &ui_tex in FRONTEND_BACKDROP_TEXTURES {
         let norm = normalize_vfs_path(ui_tex);
         if vfs.exists(&norm) {
             needed_textures.insert(norm);
+        }
+    }
+    for micn in esm.menu_icons.values() {
+        if !micn.icon.is_empty() {
+            let norm = normalize_vfs_path(&micn.icon);
+            if vfs.exists(&norm) {
+                needed_textures.insert(norm);
+            }
+        }
+    }
+    for chip in esm.chips.values() {
+        if !chip.icon.is_empty() {
+            let norm = normalize_vfs_path(&chip.icon);
+            if vfs.exists(&norm) {
+                needed_textures.insert(norm);
+            }
         }
     }
 

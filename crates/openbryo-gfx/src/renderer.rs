@@ -2304,8 +2304,8 @@ impl Renderer {
             }
         }
 
-        if let Some(wp) = scene.water {
-            self.water = upload_water_plane(&mut self.gpu, wp);
+        if scene.water.is_some() || !scene.extra_water_planes.is_empty() {
+            self.water = upload_water_planes(&mut self.gpu, scene.water, &scene.extra_water_planes);
         }
 
         // Evict stale textures only if persistent cache exceeds 96 MiB budget
@@ -4328,16 +4328,27 @@ fn delete_gpu_batch(gpu: &mut GfxDevice, b: &GpuBatch) {
     gpu.destroy_buffer(b.vbo);
 }
 
-fn upload_water_plane(gpu: &mut GfxDevice, wp: WaterPlane) -> Option<GpuWater> {
-    let z = wp.height;
-    let verts: [[f32; 3]; 6] = [
-        [wp.min_x, wp.min_y, z],
-        [wp.max_x, wp.min_y, z],
-        [wp.max_x, wp.max_y, z],
-        [wp.min_x, wp.min_y, z],
-        [wp.max_x, wp.max_y, z],
-        [wp.min_x, wp.max_y, z],
-    ];
+fn upload_water_planes(
+    gpu: &mut GfxDevice,
+    primary: Option<WaterPlane>,
+    extras: &[WaterPlane],
+) -> Option<GpuWater> {
+    let count = usize::from(primary.is_some()) + extras.len();
+    if count == 0 {
+        return None;
+    }
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(count * 6);
+    for wp in primary.into_iter().chain(extras.iter().copied()) {
+        let z = wp.height;
+        verts.extend_from_slice(&[
+            [wp.min_x, wp.min_y, z],
+            [wp.max_x, wp.min_y, z],
+            [wp.max_x, wp.max_y, z],
+            [wp.min_x, wp.min_y, z],
+            [wp.max_x, wp.max_y, z],
+            [wp.min_x, wp.max_y, z],
+        ]);
+    }
     let vbo = gpu
         .create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
@@ -4349,7 +4360,7 @@ fn upload_water_plane(gpu: &mut GfxDevice, wp: WaterPlane) -> Option<GpuWater> {
         .ok()?;
     Some(GpuWater {
         vbo,
-        vertex_count: 6,
+        vertex_count: verts.len() as u32,
     })
 }
 

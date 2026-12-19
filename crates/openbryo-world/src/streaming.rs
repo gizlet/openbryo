@@ -22,7 +22,8 @@ use crate::scene::{
     compute_exterior_walk_spawn, emit_refr, finalize_batches, finalize_stats,
     is_refr_initially_enabled, try_build_activator,
     try_build_container, try_build_furniture, try_build_terminal, try_extract_building_footprint,
-    try_extract_point_light, try_extract_scene_marker, try_extract_trigger_volume,
+    try_extract_point_light, try_extract_pwat_plane, try_extract_scene_marker,
+    try_extract_trigger_volume,
     try_promote_scripted_target_bottle, ActivatorInstance, BatchBuilder, BatchKey,
     ContainerInstance, DoorInstance, FurnitureInstance, NifCache, PointLight, Scene, SceneMarker,
     SceneStats, TargetBottleInstance, TerminalInstance, TriggerVolume, WaterPlane,
@@ -185,6 +186,8 @@ pub struct CellChunk {
     pub cell_form_id: Option<u32>,
     pub label: String,
     pub water_height: Option<f32>,
+    pub water_id: Option<u32>,
+    pub extra_water_planes: Vec<WaterPlane>,
     pub terrain_heights: Option<Vec<f32>>,
     pub batches: Vec<MeshBatch>,
     pub collider_tris: Vec<[Vec3; 3]>,
@@ -225,6 +228,8 @@ impl CellChunk {
             cell_form_id: scene.cell_form_id,
             label,
             water_height: scene.water.map(|w| w.height),
+            water_id: scene.water.and_then(|w| w.water_id),
+            extra_water_planes: scene.extra_water_planes,
             terrain_heights,
             batches: scene.batches,
             collider_tris,
@@ -986,6 +991,7 @@ impl WorldStreamer {
         let mut markers = Vec::new();
         let mut triggers = Vec::new();
         let mut building_footprints = Vec::new();
+        let mut extra_water_planes = Vec::new();
         let mut refrs_rendered = 0usize;
 
         for (i, refr) in all_refrs.iter().enumerate() {
@@ -996,6 +1002,13 @@ impl WorldStreamer {
                 triggers.push(tv);
             }
             let init_enabled = is_refr_initially_enabled(esm, refr);
+            if let Some(pw) = try_extract_pwat_plane(esm, refr) {
+                if init_enabled {
+                    extra_water_planes.push(pw);
+                    refrs_rendered += 1;
+                }
+                continue;
+            }
             if init_enabled {
                 if let Some(pl) = try_extract_point_light(esm, refr, i) {
                     point_lights.push(pl);
@@ -1076,7 +1089,9 @@ impl WorldStreamer {
             grid: (gx, gy),
             cell_form_id: Some(cell.form_id),
             label,
-            water_height: cell.water_height,
+            water_height: esm.resolve_cell_water_height(cell, Some(world)),
+            water_id: esm.resolve_cell_water_id(cell, Some(world)),
+            extra_water_planes,
             terrain_heights,
             batches,
             collider_tris,
@@ -1136,6 +1151,9 @@ impl WorldStreamer {
         let mut triggers = Vec::new();
         let mut building_footprints = Vec::new();
         let mut water_height = None;
+        let mut water_id = None;
+        let mut extra_water_planes = Vec::new();
+        let mut seen_water_planes: HashSet<(u32, u32, u32)> = HashSet::new();
 
         let mut seen_doors: HashSet<u32> = HashSet::new();
         let mut seen_actors: HashSet<u32> = HashSet::new();
@@ -1163,8 +1181,16 @@ impl WorldStreamer {
             }
             if *k == self.center_grid && ch.water_height.is_some() {
                 water_height = ch.water_height;
+                water_id = ch.water_id;
             } else if water_height.is_none() && ch.water_height.is_some() {
                 water_height = ch.water_height;
+                water_id = ch.water_id;
+            }
+            for &wp in &ch.extra_water_planes {
+                let key = (wp.height.to_bits(), wp.min_x.to_bits(), wp.min_y.to_bits());
+                if seen_water_planes.insert(key) {
+                    extra_water_planes.push(wp);
+                }
             }
             batches.extend(ch.batches.iter().cloned());
             for &[v0, v1, v2] in &ch.collider_tris {
@@ -1268,6 +1294,7 @@ impl WorldStreamer {
             max_x,
             min_y,
             max_y,
+            water_id,
         });
 
         Scene {
@@ -1299,6 +1326,7 @@ impl WorldStreamer {
             triggers,
             building_footprints: compact_building_footprints(building_footprints),
             water,
+            extra_water_planes,
             collider,
             default_camera,
             stats,
@@ -1327,6 +1355,8 @@ mod tests {
             cell_form_id: Some(((gx + 100) as u32) << 8 | ((gy + 100) as u32)),
             label: format!("Tile_{gx}_{gy}"),
             water_height: None,
+            water_id: None,
+            extra_water_planes: Vec::new(),
             terrain_heights: Some(vec![6000.0; 33 * 33]),
             batches: vec![MeshBatch {
                 vertices: verts,

@@ -30,7 +30,21 @@ pub const XESP_FLAG_POP_IN: u8 = 0x02;
 const BASE_OBJECT_TYPES: &[[u8; 4]] = &[
     *b"STAT", *b"MSTT", *b"ACTI", *b"DOOR", *b"CONT", *b"FURN", *b"TREE", *b"LIGH", *b"MISC",
     *b"WEAP", *b"ARMO", *b"BOOK", *b"ALCH", *b"AMMO", *b"TERM", *b"NOTE", *b"KEYM", *b"TACT",
-    *b"IDLM", *b"SCOL",
+    *b"IDLM", *b"SCOL", *b"PWAT",
+];
+
+/// Every Bethesda ESM/ESP record signature parsed by `EsmIndex` (top-level + `TES4` + cell/world/dialogue children).
+pub const PARSED_RECORD_SIGNATURES: &[[u8; 4]] = &[
+    *b"TES4", *b"STAT", *b"MSTT", *b"ACTI", *b"DOOR", *b"CONT", *b"FURN", *b"TREE", *b"LIGH",
+    *b"MISC", *b"WEAP", *b"ARMO", *b"BOOK", *b"ALCH", *b"AMMO", *b"TERM", *b"NOTE", *b"KEYM",
+    *b"TACT", *b"IDLM", *b"SCOL", *b"PWAT", *b"FACT", *b"AMEF", *b"CSNO", *b"CCRD", *b"CDCK",
+    *b"CMNY", *b"ARMA", *b"SOUN", *b"NPC_", *b"CREA", *b"RACE", *b"HAIR", *b"HDPT", *b"EYES",
+    *b"LVLI", *b"LVLC", *b"FLST", *b"QUST", *b"GLOB", *b"SCPT", *b"VTYP", *b"LSCR", *b"PACK",
+    *b"MESG", *b"REPU", *b"IMAD", *b"IMGS", *b"IDLE", *b"MUSC", *b"MGEF", *b"SPEL", *b"GMST",
+    *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE", *b"IMOD",
+    *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD", *b"REGN",
+    *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN", *b"IPCT",
+    *b"IPDS", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
 ];
 
 #[derive(Clone, Debug)]
@@ -219,7 +233,7 @@ pub struct GlobalRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptVar {
     pub index: u32,
-    /// `0` = float, `1` = int/short/ref.
+    /// `0` = float/ref, `1` = int/short.
     pub var_type: u8,
     pub name: String,
 }
@@ -334,6 +348,8 @@ pub struct NpcRecord {
     pub script_id: Option<u32>,
     /// `ZNAM` attached `CSTY` Combat Style FormID.
     pub combat_style_id: Option<u32>,
+    /// `CNAM` attached `CLAS` NPC Class FormID.
+    pub class_id: Option<u32>,
 }
 
 impl NpcRecord {
@@ -489,6 +505,8 @@ pub struct WeaponRecord {
     pub mod_ids: [Option<u32>; 3],
     /// `DNAM[140..152]` effect codes + `DNAM[152..164]` effect values for slots 0..=2.
     pub mod_effects: [(u32, f32); 3],
+    /// `INAM` attached `IPDS` Impact Data Set FormID.
+    pub impact_data_set_id: Option<u32>,
 }
 
 impl WeaponRecord {
@@ -1273,7 +1291,7 @@ pub struct CsnoRecord {
     pub number_of_decks: u32,
     /// `DATA[40..44]`: cumulative net winnings threshold triggering a gambling ban (e.g. `2500..15000`).
     pub max_winnings: u32,
-    /// `DATA[44..48]`: `MISC` casino chip FormID.
+    /// `DATA[44..48]`: `CHIP` casino chip FormID.
     pub chip_form_id: Option<u32>,
     /// `DATA[48..52]`: companion `QUST` winnings-tracking quest FormID.
     pub winnings_quest_id: Option<u32>,
@@ -1658,6 +1676,13 @@ pub struct NavMeshExtConn {
     pub target_tri: u16,
 }
 
+/// NavMesh door portal entry (`NVDP` 8-byte entry: `door_ref_id: u32, tri_idx: u16, _pad: u16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavMeshDoorPortal {
+    pub door_ref_id: u32,
+    pub tri_idx: u16,
+}
+
 /// Bethesda `NAVM` navigation mesh record inside interior & exterior `CELL` child groups.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavMeshRecord {
@@ -1667,6 +1692,8 @@ pub struct NavMeshRecord {
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<NavMeshTriangle>,
     pub external_conns: Vec<NavMeshExtConn>,
+    /// `NVDP` teleport-door triangle links inside this NavMesh.
+    pub door_portals: Vec<NavMeshDoorPortal>,
 }
 
 /// Evaluation context for `CTDA` dialogue/quest/package conditions.
@@ -1751,6 +1778,7 @@ pub const CTDA_GET_STAGE: u16 = 58;
 pub const CTDA_GET_STAGE_DONE: u16 = 59;
 pub const CTDA_GET_IS_CREATURE: u16 = 64;
 pub const CTDA_GET_IN_CELL: u16 = 67;
+pub const CTDA_GET_IS_CLASS: u16 = 68;
 pub const CTDA_GET_IS_RACE: u16 = 69;
 pub const CTDA_GET_IS_SEX: u16 = 70;
 pub const CTDA_GET_IN_FACTION: u16 = 71;
@@ -2088,6 +2116,10 @@ fn eval_condition_inner(
                 .unwrap_or(false)
             };
             if is_c { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IS_CLASS => {
+            let cls = esm.and_then(|e| e.npcs.get(&subj_base).and_then(|n| n.class_id));
+            if cls == Some(cond.param1) { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_RACE => {
             let race = if subj_ref == ctx.speaker_ref_id {
@@ -2701,8 +2733,66 @@ pub struct LandTexture {
     pub edid: String,
     pub txst_id: Option<u32>,
     pub icon_fallback: Option<String>,
+    /// `HNAM[0]`: FNV Havok material type code (3-byte `HNAM` = `[material, friction, restitution]`).
+    pub havok_material: u8,
+    /// `HNAM[1]`: surface friction (default `0`).
+    pub friction: u8,
+    /// `HNAM[2]`: surface restitution (default `0`).
+    pub restitution: u8,
 }
 
+impl LandTexture {
+    /// Map FNV's `LTEX::HNAM[0]` Havok material code to an `IPDS` material slot (`0..=11`).
+    #[inline]
+    pub fn impact_material_index(&self) -> usize {
+        havok_material_to_impact_index(self.havok_material)
+    }
+}
+
+/// `IPDS::DATA` 12-slot material indices (Fallout: New Vegas).
+pub const IMPACT_MAT_STONE: usize = 0;
+pub const IMPACT_MAT_DIRT: usize = 1;
+pub const IMPACT_MAT_GRASS: usize = 2;
+pub const IMPACT_MAT_GLASS: usize = 3;
+pub const IMPACT_MAT_METAL: usize = 4;
+pub const IMPACT_MAT_WOOD: usize = 5;
+pub const IMPACT_MAT_ORGANIC: usize = 6;
+pub const IMPACT_MAT_CLOTH: usize = 7;
+pub const IMPACT_MAT_WATER: usize = 8;
+pub const IMPACT_MAT_HOLLOW_METAL: usize = 9;
+pub const IMPACT_MAT_ORGANIC_BUG: usize = 10;
+pub const IMPACT_MAT_ORGANIC_GLOW: usize = 11;
+
+/// Map a Fallout: New Vegas Havok material byte (`LTEX::HNAM[0]` / NIF material) into `IPDS` `0..=11`.
+#[inline]
+pub fn havok_material_to_impact_index(mat: u8) -> usize {
+    match mat {
+        0 | 10 | 19 => IMPACT_MAT_STONE, // Stone, HeavyStone, BrokenConcrete
+        1 => IMPACT_MAT_CLOTH,
+        2 | 14 | 18 => IMPACT_MAT_DIRT, // Dirt, Snow, Sand
+        3 => IMPACT_MAT_GLASS,
+        4 => IMPACT_MAT_GRASS,
+        5 | 11 | 13 => IMPACT_MAT_METAL, // Metal, HeavyMetal, Chain
+        6 | 7 => IMPACT_MAT_ORGANIC,     // Organic, Skin
+        8 => IMPACT_MAT_WATER,
+        9 | 12 => IMPACT_MAT_WOOD,       // Wood, HeavyWood
+        15..=17 => IMPACT_MAT_HOLLOW_METAL,
+        _ => IMPACT_MAT_STONE,
+    }
+}
+
+/// `CELL::LNAM` lighting-template (`LGTM`) inheritance bitflags (bit = 1 inherits from `LGTM`).
+pub const LNAM_INHERIT_AMBIENT: u32 = 0x0001;
+pub const LNAM_INHERIT_DIRECTIONAL: u32 = 0x0002;
+pub const LNAM_INHERIT_FOG_COLOR: u32 = 0x0004;
+pub const LNAM_INHERIT_FOG_NEAR: u32 = 0x0008;
+pub const LNAM_INHERIT_FOG_FAR: u32 = 0x0010;
+pub const LNAM_INHERIT_DIR_ROT: u32 = 0x0020;
+pub const LNAM_INHERIT_DIR_FADE: u32 = 0x0040;
+pub const LNAM_INHERIT_FOG_CLIP_DIST: u32 = 0x0080;
+pub const LNAM_INHERIT_FOG_POWER: u32 = 0x0100;
+
+/// 40-byte `CELL::XCLL` / `LGTM::DATA` lighting payload.
 #[derive(Clone, Copy, Debug)]
 pub struct CellLighting {
     pub ambient: [f32; 3],
@@ -2710,6 +2800,11 @@ pub struct CellLighting {
     pub fog_color: [f32; 3],
     pub fog_near: f32,
     pub fog_far: f32,
+    pub dir_rot_xy: i32,
+    pub dir_rot_z: i32,
+    pub dir_fade: f32,
+    pub fog_clip_dist: f32,
+    pub fog_power: f32,
 }
 
 impl Default for CellLighting {
@@ -2720,8 +2815,322 @@ impl Default for CellLighting {
             fog_color: [0.15, 0.14, 0.12],
             fog_near: 200.0,
             fog_far: 8000.0,
+            dir_rot_xy: 0,
+            dir_rot_z: 0,
+            dir_fade: 1.0,
+            fog_clip_dist: 0.0,
+            fog_power: 1.0,
         }
     }
+}
+
+/// 2D polygon area (`RPLI` edge falloff + `RPLD` vertices) inside a `REGN` record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionArea {
+    pub edge_falloff: u32,
+    pub vertices: Vec<(f32, f32)>,
+}
+
+/// Weather weight entry (`RDWT` 12-byte entry) scoped to a `REGN` `RDAT` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionWeatherEntry {
+    pub weather_id: u32,
+    pub chance: u32,
+    pub global_id: Option<u32>,
+    pub priority: u8,
+    pub flags: u8,
+}
+
+/// Ambient sound entry (`RDSD` 12-byte entry) scoped to a `REGN` `RDAT` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSoundEntry {
+    pub sound_id: u32,
+    pub flags: u32,
+    pub chance: u32,
+    pub priority: u8,
+}
+
+/// Bethesda `REGN` Region record (`EDID`, `RCLR`, `WNAM`, `RPLI`/`RPLD`, `RDAT`, `RDMP`, `RDWT`, `RDSD`, `RDOT`, `RDID`, `RDSI`, `RDSB`, `ICON`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegnRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub map_color: [u8; 4],
+    pub world_id: Option<u32>,
+    pub icon: String,
+    pub areas: Vec<RegionArea>,
+    pub map_name: String,
+    pub map_name_priority: u8,
+    pub weathers: Vec<RegionWeatherEntry>,
+    pub weather_priority: u8,
+    pub sounds: Vec<RegionSoundEntry>,
+    pub sound_priority: u8,
+    pub inc_music_id: Option<u32>,
+    pub battle_music_id: Option<u32>,
+    pub imposter_refs: Vec<u32>,
+    pub object_count: u32,
+    /// Maximum `RDAT` priority across all data blocks in this region.
+    pub priority: u8,
+}
+
+/// Compact 28-byte header of one `NAVI::NVMI` entry (island triangle soup is intentionally omitted).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NaviMeshInfo {
+    pub flags: u32,
+    pub navmesh_id: u32,
+    pub location_id: u32,
+    pub grid_x: i16,
+    pub grid_y: i16,
+    pub pos: [f32; 3],
+    /// `true` when `NVMI` flag `0x20` (island data present in raw ESM) is set.
+    pub has_island: bool,
+}
+
+/// Parsed `NAVI::NVCI` navigation-mesh connectivity entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NaviConnInfo {
+    pub navmesh_id: u32,
+    pub connected: Vec<u32>,
+    pub preferred: Vec<u32>,
+    pub doors: Vec<u32>,
+}
+
+/// Bethesda `NAVI` Navigation Mesh Info Map singleton (`NVER`, `NVMI`, `NVCI`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NaviRecord {
+    pub version: u32,
+    pub infos: Vec<NaviMeshInfo>,
+    pub conns: Vec<NaviConnInfo>,
+}
+
+/// Bethesda `LGTM` Lighting Template record (`EDID`, 40-byte `DATA`).
+#[derive(Clone, Debug)]
+pub struct LgtmRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub lighting: CellLighting,
+}
+
+/// `WATR::FNAM` bitflags.
+pub const WATR_FLAG_CAUSES_DAMAGE: u8 = 0x01;
+pub const WATR_FLAG_REFLECTIVE: u8 = 0x02;
+
+/// Bethesda `WATR` Water record (`EDID`, `FULL`, `NNAM`, `ANAM`, `FNAM`, `MNAM`, `SNAM`, `XNAM`, `GNAM`, `DATA`, `DNAM`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatrRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub noise_tex: String,
+    /// `ANAM`: opacity percentage `0..=100`.
+    pub opacity: u8,
+    /// `FNAM`: `0x01` causes damage, `0x02` reflective.
+    pub flags: u8,
+    /// `MNAM`: water material code.
+    pub material: u8,
+    /// `SNAM`: ambient `SOUN` FormID.
+    pub ambient_sound_id: Option<u32>,
+    /// `XNAM`: contact/ingestion `SPEL` actor effect FormID.
+    pub actor_effect_id: Option<u32>,
+    /// `GNAM`: `[daytime, nighttime, underwater]` `WATR` variant FormIDs.
+    pub variant_ids: [Option<u32>; 3],
+    pub damage_per_sec: u16,
+    pub shallow_color: [u8; 4],
+    pub deep_color: [u8; 4],
+    pub reflection_color: [u8; 4],
+    pub fog_near: f32,
+    pub fog_far: f32,
+}
+
+impl WatrRecord {
+    #[inline]
+    pub fn causes_damage(&self) -> bool {
+        (self.flags & WATR_FLAG_CAUSES_DAMAGE) != 0
+    }
+
+    #[inline]
+    pub fn is_reflective(&self) -> bool {
+        (self.flags & WATR_FLAG_REFLECTIVE) != 0
+    }
+
+    #[inline]
+    pub fn opacity_f32(&self) -> f32 {
+        (self.opacity as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn shallow_rgb(&self) -> [f32; 3] {
+        [
+            self.shallow_color[0] as f32 / 255.0,
+            self.shallow_color[1] as f32 / 255.0,
+            self.shallow_color[2] as f32 / 255.0,
+        ]
+    }
+
+    #[inline]
+    pub fn deep_rgb(&self) -> [f32; 3] {
+        [
+            self.deep_color[0] as f32 / 255.0,
+            self.deep_color[1] as f32 / 255.0,
+            self.deep_color[2] as f32 / 255.0,
+        ]
+    }
+}
+
+/// Bethesda `PWAT` Placeable Water record (`EDID`, `OBND`, `MODL`, `DNAM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PwatRecord {
+    pub form_id: u32,
+    pub edid: String,
+    /// `OBND`: `[x1, y1, z1, x2, y2, z2]` object half-extents.
+    pub obnd: [i16; 6],
+    pub model: Option<String>,
+    pub flags: u32,
+    /// `DNAM[4..8]`: referenced `WATR` FormID.
+    pub water_id: Option<u32>,
+}
+
+/// `CHAL::DATA.flags` bitflags.
+pub const CHAL_FLAG_START_DISABLED: u32 = 0x01;
+pub const CHAL_FLAG_RECURRING: u32 = 0x02;
+pub const CHAL_FLAG_SHOW_ZERO_PROGRESS: u32 = 0x04;
+
+/// Fallout: New Vegas `CHAL` Challenge record (`EDID`, `FULL`, `DESC`, `SCRI`, 24-byte `DATA`, `SNAM`, `XNAM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChalRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    pub script_id: Option<u32>,
+    pub chal_type: u32,
+    pub threshold: u32,
+    pub flags: u32,
+    pub interval: u32,
+    pub value1: u16,
+    pub value2: u16,
+    pub value3: u32,
+    /// `SNAM`: primary target/dependency FormID.
+    pub dep_form_id: Option<u32>,
+    /// `XNAM`: secondary target/dependency FormID.
+    pub dep_form2_id: Option<u32>,
+}
+
+impl ChalRecord {
+    #[inline]
+    pub fn is_start_disabled(&self) -> bool {
+        (self.flags & CHAL_FLAG_START_DISABLED) != 0
+    }
+
+    #[inline]
+    pub fn is_recurring(&self) -> bool {
+        (self.flags & CHAL_FLAG_RECURRING) != 0
+    }
+
+    #[inline]
+    pub fn show_zero_progress(&self) -> bool {
+        (self.flags & CHAL_FLAG_SHOW_ZERO_PROGRESS) != 0
+    }
+}
+
+/// Fallout: New Vegas `CHIP` Casino Chip record (`EDID`, `FULL`, `OBND`, `MODL`, `ICON`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub obnd: [i16; 6],
+    pub model: Option<String>,
+    pub icon: String,
+}
+
+impl ChipRecord {
+    #[inline]
+    pub fn display_name(&self) -> &str {
+        if self.full_name.is_empty() {
+            &self.edid
+        } else {
+            &self.full_name
+        }
+    }
+}
+
+/// Bethesda `CLAS` NPC Class record (`EDID`, `FULL`, `DESC`, 28-byte `DATA`, 7-byte `ATTR`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClasRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    pub tag_skills: [i32; 4],
+    pub flags: u32,
+    pub services: u32,
+    pub teaches: i8,
+    pub max_training_level: u8,
+    pub attributes: [u8; 7],
+}
+
+/// Bethesda `AVIF` Actor Value Info record (`EDID`, `FULL`, `DESC`, `ANAM`, `ICON`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvifRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub full_name: String,
+    pub desc: String,
+    pub abbreviation: String,
+    pub icon: String,
+}
+
+/// Bethesda `MICN` Menu Icon record (`EDID`, `ICON`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicnRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub icon: String,
+}
+
+/// 36-byte `IPCT::DODT` decal placement parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImpactDecalData {
+    pub min_width: f32,
+    pub max_width: f32,
+    pub min_height: f32,
+    pub max_height: f32,
+    pub depth: f32,
+    pub shininess: f32,
+    pub parallax_scale: f32,
+    pub parallax_passes: u8,
+    pub flags: u8,
+    pub color: [u8; 4],
+}
+
+/// Bethesda `IPCT` Impact record (`EDID`, `MODL`, `DATA`, `DODT`, `DNAM`, `SNAM`, `NAM1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IpctRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub model: Option<String>,
+    pub effect_duration: f32,
+    pub effect_orientation: u32,
+    pub angle_threshold: f32,
+    pub placement_radius: f32,
+    pub sound_level: u32,
+    pub flags: u32,
+    pub decal: Option<ImpactDecalData>,
+    /// `DNAM`: `TXST` decal texture set FormID.
+    pub texture_set_id: Option<u32>,
+    /// `SNAM`: primary `SOUN` FormID.
+    pub sound_id: Option<u32>,
+    /// `NAM1`: secondary `SOUN` FormID.
+    pub sound2_id: Option<u32>,
+}
+
+/// Bethesda `IPDS` Impact Data Set record (`EDID`, `DATA` up to 12 `IPCT` FormIDs by material).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpdsRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub impact_ids: [Option<u32>; 12],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2751,6 +3160,16 @@ pub struct CellMeta {
     pub owner_rank: Option<i32>,
     /// Optional cell-level `XCMO` Music Type (`MUSC` FormID).
     pub music_type_id: Option<u32>,
+    /// Optional cell-level `LTMP` Lighting Template (`LGTM` FormID).
+    pub lighting_template_id: Option<u32>,
+    /// `LNAM` bitmask (`LNAM_INHERIT_*`) selecting which lighting fields inherit from `LGTM`.
+    pub inherit_flags: u32,
+    /// Optional cell-level `XCWT` Water (`WATR` FormID).
+    pub water_id: Option<u32>,
+    /// `XCLR` `REGN` Region FormIDs overlapping this cell.
+    pub region_ids: Vec<u32>,
+    /// Optional cell-level `XCIM` ImageSpace (`IMGS` FormID).
+    pub image_space_id: Option<u32>,
     /// Non-deleted `REFR`/`ACHR`/`ACRE` count inside this cell's persistent/temporary children
     /// (plus worldspace persistent refs landing in its 4096u grid for exterior cells).
     /// Set to `CELL_REF_COUNT_UNKNOWN` when loaded from legacy `index.obidx` (v13–v16).
@@ -2826,6 +3245,14 @@ pub struct WorldMeta {
     pub parent_map_scale: f32,
     /// `ONAM` `[offset_x, offset_y]` world-unit translation into parent worldspace.
     pub parent_map_offset: [f32; 2],
+    /// `DNAM[0..4]` default land height (`None` on legacy v13–v20 packs or when omitted).
+    pub default_land_height: Option<f32>,
+    /// `DNAM[4..8]` default water height (`None` on legacy v13–v20 packs so spurious water is never invented).
+    pub default_water_height: Option<f32>,
+    /// Optional `NAM3` LOD Water (`WATR` FormID).
+    pub lod_water_id: Option<u32>,
+    /// Optional `NAM4` LOD Water height.
+    pub lod_water_height: Option<f32>,
     pub persistent_grup: Option<ByteSpan>,
     pub cells: Vec<CellMeta>,
     pub grid_index: HashMap<(i32, i32), usize>,
@@ -2848,6 +3275,10 @@ impl Default for WorldMeta {
             object_bounds_max: None,
             parent_map_scale: 1.0,
             parent_map_offset: [0.0, 0.0],
+            default_land_height: None,
+            default_water_height: None,
+            lod_water_id: None,
+            lod_water_height: None,
             persistent_grup: None,
             cells: Vec::new(),
             grid_index: HashMap::new(),
@@ -3205,6 +3636,19 @@ pub struct EsmIndex {
     pub enable_parents: HashMap<u32, (u32, bool)>,
     /// Engine Phase B3: `REFR`/`ACHR`/`ACRE` FormIDs flagged `0x0000_0800` (`InitiallyDisabled`).
     pub initially_disabled_refs: HashSet<u32>,
+    /// Milestone M7a (Pack v21): remaining 12 core ESM record tables.
+    pub regions: HashMap<u32, RegnRecord>,
+    pub navmesh_info: Option<NaviRecord>,
+    pub lighting_templates: HashMap<u32, LgtmRecord>,
+    pub waters: HashMap<u32, WatrRecord>,
+    pub placeable_waters: HashMap<u32, PwatRecord>,
+    pub challenges: HashMap<u32, ChalRecord>,
+    pub chips: HashMap<u32, ChipRecord>,
+    pub classes: HashMap<u32, ClasRecord>,
+    pub actor_value_infos: HashMap<u32, AvifRecord>,
+    pub menu_icons: HashMap<u32, MicnRecord>,
+    pub impacts: HashMap<u32, IpctRecord>,
+    pub impact_data_sets: HashMap<u32, IpdsRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -3353,6 +3797,18 @@ impl EsmIndex {
         let mut persistent_positions = HashMap::new();
         let mut map_markers = Vec::new();
         let mut enable_idx = RefEnableIndex::default();
+        let mut regions = HashMap::new();
+        let mut navmesh_info: Option<NaviRecord> = None;
+        let mut lighting_templates = HashMap::new();
+        let mut waters = HashMap::new();
+        let mut placeable_waters = HashMap::new();
+        let mut challenges = HashMap::new();
+        let mut chips = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut actor_value_infos = HashMap::new();
+        let mut menu_icons = HashMap::new();
+        let mut impacts = HashMap::new();
+        let mut impact_data_sets = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -3382,6 +3838,7 @@ impl EsmIndex {
                         b"MISC" => parse_miscs_buf(&data, &mut miscs)?,
                         b"CONT" => parse_containers_buf(&data, &mut containers)?,
                         b"TERM" => parse_terminals_buf(&data, &mut terminals)?,
+                        b"PWAT" => parse_pwats_buf(&data, None, &mut placeable_waters)?,
                         _ => {}
                     }
                 } else if &label == b"FACT" {
@@ -3516,6 +3973,39 @@ impl EsmIndex {
                 } else if &label == b"LVLN" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_leveled_npcs_buf(&data, &mut leveled_npcs)?;
+                } else if &label == b"REGN" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_regns_buf(&data, None, &mut regions)?;
+                } else if &label == b"NAVI" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_navi_buf(&data, None, &mut navmesh_info)?;
+                } else if &label == b"LGTM" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_lgtms_buf(&data, None, &mut lighting_templates)?;
+                } else if &label == b"WATR" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_watrs_buf(&data, None, &mut waters)?;
+                } else if &label == b"CHAL" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_chals_buf(&data, None, &mut challenges)?;
+                } else if &label == b"CHIP" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_chips_buf(&data, None, &mut chips)?;
+                } else if &label == b"CLAS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_class_buf(&data, None, &mut classes)?;
+                } else if &label == b"AVIF" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_avifs_buf(&data, None, &mut actor_value_infos)?;
+                } else if &label == b"MICN" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_micns_buf(&data, None, &mut menu_icons)?;
+                } else if &label == b"IPCT" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_ipcts_buf(&data, None, &mut impacts)?;
+                } else if &label == b"IPDS" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_ipds_buf(&data, None, &mut impact_data_sets)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -3694,6 +4184,18 @@ impl EsmIndex {
             map_markers,
             enable_parents: enable_idx.enable_parents,
             initially_disabled_refs: enable_idx.initially_disabled,
+            regions,
+            navmesh_info,
+            lighting_templates,
+            waters,
+            placeable_waters,
+            challenges,
+            chips,
+            classes,
+            actor_value_infos,
+            menu_icons,
+            impacts,
+            impact_data_sets,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -3818,6 +4320,18 @@ impl EsmIndex {
             map_markers: Vec::new(),
             enable_parents: HashMap::new(),
             initially_disabled_refs: HashSet::new(),
+            regions: HashMap::new(),
+            navmesh_info: None,
+            lighting_templates: HashMap::new(),
+            waters: HashMap::new(),
+            placeable_waters: HashMap::new(),
+            challenges: HashMap::new(),
+            chips: HashMap::new(),
+            classes: HashMap::new(),
+            actor_value_infos: HashMap::new(),
+            menu_icons: HashMap::new(),
+            impacts: HashMap::new(),
+            impact_data_sets: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4189,6 +4703,66 @@ impl EsmIndex {
 
     pub fn with_initially_disabled_refs(mut self, initially_disabled_refs: HashSet<u32>) -> Self {
         self.initially_disabled_refs = initially_disabled_refs;
+        self
+    }
+
+    pub fn with_regions(mut self, regions: HashMap<u32, RegnRecord>) -> Self {
+        self.regions = regions;
+        self
+    }
+
+    pub fn with_navmesh_info(mut self, navmesh_info: Option<NaviRecord>) -> Self {
+        self.navmesh_info = navmesh_info;
+        self
+    }
+
+    pub fn with_lighting_templates(mut self, lighting_templates: HashMap<u32, LgtmRecord>) -> Self {
+        self.lighting_templates = lighting_templates;
+        self
+    }
+
+    pub fn with_waters(mut self, waters: HashMap<u32, WatrRecord>) -> Self {
+        self.waters = waters;
+        self
+    }
+
+    pub fn with_placeable_waters(mut self, placeable_waters: HashMap<u32, PwatRecord>) -> Self {
+        self.placeable_waters = placeable_waters;
+        self
+    }
+
+    pub fn with_challenges(mut self, challenges: HashMap<u32, ChalRecord>) -> Self {
+        self.challenges = challenges;
+        self
+    }
+
+    pub fn with_chips(mut self, chips: HashMap<u32, ChipRecord>) -> Self {
+        self.chips = chips;
+        self
+    }
+
+    pub fn with_classes(mut self, classes: HashMap<u32, ClasRecord>) -> Self {
+        self.classes = classes;
+        self
+    }
+
+    pub fn with_actor_value_infos(mut self, actor_value_infos: HashMap<u32, AvifRecord>) -> Self {
+        self.actor_value_infos = actor_value_infos;
+        self
+    }
+
+    pub fn with_menu_icons(mut self, menu_icons: HashMap<u32, MicnRecord>) -> Self {
+        self.menu_icons = menu_icons;
+        self
+    }
+
+    pub fn with_impacts(mut self, impacts: HashMap<u32, IpctRecord>) -> Self {
+        self.impacts = impacts;
+        self
+    }
+
+    pub fn with_impact_data_sets(mut self, impact_data_sets: HashMap<u32, IpdsRecord>) -> Self {
+        self.impact_data_sets = impact_data_sets;
         self
     }
 
@@ -5019,6 +5593,204 @@ impl EsmIndex {
         cur.water_id
     }
 
+    /// Resolve effective default water height (`WRLD::DNAM[4..8]`) for `world`, following `WNAM`
+    /// when `PNAM & WORLD_PNAM_USE_WATER` is set or when `default_water_height` is absent.
+    pub fn resolve_world_default_water_height(&self, world: &WorldMeta) -> Option<f32> {
+        let mut cur = world;
+        for _ in 0..8 {
+            if !cur.use_parent_flag(WORLD_PNAM_USE_WATER) {
+                if let Some(h) = cur.default_water_height {
+                    return Some(h);
+                }
+            }
+            match self.parent_world(cur) {
+                Some(p) => cur = p,
+                None => return cur.default_water_height,
+            }
+        }
+        cur.default_water_height
+    }
+
+    /// Resolve effective water height for `cell`: explicit finite `XCLW` when `HasWater` (`0x02`)
+    /// is set, else for exterior cells with `HasWater` and sentinel `XCLW`, falls back to
+    /// `WRLD::DNAM` default water height (returns `None` on legacy v13–v20 packs without `DNAM`).
+    pub fn resolve_cell_water_height(
+        &self,
+        cell: &CellMeta,
+        world: Option<&WorldMeta>,
+    ) -> Option<f32> {
+        if let Some(h) = cell.water_height {
+            return Some(h);
+        }
+        if (cell.flags & 0x02) != 0 && !cell.is_interior {
+            let w = world.or_else(|| {
+                cell.world_form_id
+                    .and_then(|wid| self.worlds.iter().find(|wm| wm.form_id == wid))
+            })?;
+            return self.resolve_world_default_water_height(w);
+        }
+        None
+    }
+
+    /// Resolve effective `WATR` FormID for `cell` (`CELL::XCWT` -> `WRLD::resolve_world_water`).
+    pub fn resolve_cell_water_id(
+        &self,
+        cell: &CellMeta,
+        world: Option<&WorldMeta>,
+    ) -> Option<u32> {
+        if let Some(wid) = cell.water_id {
+            return Some(wid);
+        }
+        let w = world.or_else(|| {
+            cell.world_form_id
+                .and_then(|id| self.worlds.iter().find(|wm| wm.form_id == id))
+        })?;
+        self.resolve_world_water(w)
+    }
+
+    /// Resolve effective `CellLighting` for `cell` by merging `LTMP` (`LGTM`) template fields
+    /// selected by `LNAM` (`LNAM_INHERIT_*`) onto `cell.lighting`.
+    pub fn resolve_cell_lighting(&self, cell: &CellMeta) -> CellLighting {
+        let mut out = cell.lighting.unwrap_or_default();
+        let flags = cell.inherit_flags;
+        if flags == 0 {
+            return out;
+        }
+        let Some(tmpl) = cell
+            .lighting_template_id
+            .and_then(|id| self.lighting_templates.get(&id))
+        else {
+            return out;
+        };
+        let t = tmpl.lighting;
+        if (flags & LNAM_INHERIT_AMBIENT) != 0 {
+            out.ambient = t.ambient;
+        }
+        if (flags & LNAM_INHERIT_DIRECTIONAL) != 0 {
+            out.directional = t.directional;
+        }
+        if (flags & LNAM_INHERIT_FOG_COLOR) != 0 {
+            out.fog_color = t.fog_color;
+        }
+        if (flags & LNAM_INHERIT_FOG_NEAR) != 0 {
+            out.fog_near = t.fog_near;
+        }
+        if (flags & LNAM_INHERIT_FOG_FAR) != 0 {
+            out.fog_far = t.fog_far;
+        }
+        if (flags & LNAM_INHERIT_DIR_ROT) != 0 {
+            out.dir_rot_xy = t.dir_rot_xy;
+            out.dir_rot_z = t.dir_rot_z;
+        }
+        if (flags & LNAM_INHERIT_DIR_FADE) != 0 {
+            out.dir_fade = t.dir_fade;
+        }
+        if (flags & LNAM_INHERIT_FOG_CLIP_DIST) != 0 {
+            out.fog_clip_dist = t.fog_clip_dist;
+        }
+        if (flags & LNAM_INHERIT_FOG_POWER) != 0 {
+            out.fog_power = t.fog_power;
+        }
+        out
+    }
+
+    /// Return all `REGN` regions from `cell_regions` (`CELL::XCLR`) covering `(x, y)` in `world_id`
+    /// (tested via 2D ray-casting against `RPLD` polygons when present), sorted descending by priority.
+    pub fn regions_at(
+        &self,
+        world_id: u32,
+        cell_regions: &[u32],
+        x: f32,
+        y: f32,
+    ) -> Vec<&RegnRecord> {
+        let mut out: Vec<&RegnRecord> = Vec::new();
+        for &rid in cell_regions {
+            if out.iter().any(|r| r.form_id == rid) {
+                continue;
+            }
+            let Some(regn) = self.regions.get(&rid) else {
+                continue;
+            };
+            if world_id != 0 {
+                if let Some(rw) = regn.world_id {
+                    if rw != world_id {
+                        continue;
+                    }
+                }
+            }
+            let hits = if regn.areas.is_empty() {
+                true
+            } else {
+                regn.areas
+                    .iter()
+                    .any(|a| point_in_polygon_2d(x, y, &a.vertices))
+            };
+            if hits {
+                out.push(regn);
+            }
+        }
+        out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.form_id.cmp(&b.form_id)));
+        out
+    }
+
+    /// Convenience helper resolving `REGN` regions at exterior worldspace coordinate `(x, y)`.
+    pub fn regions_at_world_pos(&self, world_id: u32, x: f32, y: f32) -> Vec<&RegnRecord> {
+        let Some(world) = self.worlds.iter().find(|w| w.form_id == world_id) else {
+            return Vec::new();
+        };
+        let gx = (x / 4096.0).floor() as i32;
+        let gy = (y / 4096.0).floor() as i32;
+        let Some(&idx) = world.grid_index.get(&(gx, gy)) else {
+            return Vec::new();
+        };
+        self.regions_at(world_id, &world.cells[idx].region_ids, x, y)
+    }
+
+    /// Look up the `CLAS` record attached to an `NPC_` (`CNAM`).
+    pub fn npc_class(&self, npc_form_id: u32) -> Option<&ClasRecord> {
+        let cid = self.npcs.get(&npc_form_id)?.class_id?;
+        self.classes.get(&cid)
+    }
+
+    /// Look up an `AVIF` Actor Value Info record by FormID.
+    pub fn actor_value_info(&self, form_id: u32) -> Option<&AvifRecord> {
+        self.actor_value_infos.get(&form_id)
+    }
+
+    /// Look up an `AVIF` Actor Value Info record by case-insensitive `EDID`.
+    pub fn actor_value_info_by_edid(&self, edid: &str) -> Option<&AvifRecord> {
+        self.actor_value_infos
+            .values()
+            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+    }
+
+    /// Resolve a `MESG` record's `INAM` (`MICN`) icon texture path (`textures\...`).
+    pub fn resolve_message_icon(&self, mesg: &MessageRecord) -> Option<&str> {
+        let micn_id = mesg.icon_id?;
+        let icon = self.menu_icons.get(&micn_id)?.icon.as_str();
+        if icon.is_empty() { None } else { Some(icon) }
+    }
+
+    /// Resolve the `IPCT` Impact record for an `IPDS` Impact Data Set and `IMPACT_MAT_*` index (`0..=11`).
+    pub fn resolve_impact(&self, ipds_id: u32, material_idx: usize) -> Option<&IpctRecord> {
+        let ipds = self.impact_data_sets.get(&ipds_id)?;
+        let ipct_id = ipds.impact_ids.get(material_idx).copied().flatten()?;
+        self.impacts.get(&ipct_id)
+    }
+
+    /// Resolve a weapon's impact `SOUN` filename/prefix for `IMPACT_MAT_*` (`WEAP::INAM` -> `IPDS` -> `IPCT::SNAM`/`NAM1`).
+    pub fn resolve_weapon_impact_sound(
+        &self,
+        weapon_id: u32,
+        material_idx: usize,
+    ) -> Option<&str> {
+        let ipds_id = self.weapons.get(&weapon_id)?.impact_data_set_id?;
+        let ipct = self.resolve_impact(ipds_id, material_idx)?;
+        let sid = ipct.sound_id.or(ipct.sound2_id)?;
+        let fname = self.sounds.get(&sid)?.filename.as_str();
+        if fname.is_empty() { None } else { Some(fname) }
+    }
+
     /// Resolve the designated LOD source worldspace for `world` by walking `WNAM` while
     /// `PNAM & WORLD_PNAM_USE_LOD` (`0x02`) is set.
     pub fn resolve_world_lod_source<'a>(&'a self, world: &'a WorldMeta) -> &'a WorldMeta {
@@ -5391,6 +6163,31 @@ impl EsmIndex {
                 } else if &label == b"LVLN" {
                     parse_leveled_npcs_buf(data, &mut self.leveled_npcs)?;
                     report.records_applied += 1;
+                } else if &label == b"REGN" {
+                    apply_regns_plugin(data, &remapper, &mut self.regions, &mut report)?;
+                } else if &label == b"NAVI" {
+                    parse_navi_buf(data, Some(&remapper), &mut self.navmesh_info)?;
+                    report.records_applied += 1;
+                } else if &label == b"LGTM" {
+                    apply_lgtms_plugin(data, &remapper, &mut self.lighting_templates, &mut report)?;
+                } else if &label == b"WATR" {
+                    apply_watrs_plugin(data, &remapper, &mut self.waters, &mut report)?;
+                } else if &label == b"CHAL" {
+                    apply_chals_plugin(data, &remapper, &mut self.challenges, &mut report)?;
+                } else if &label == b"CHIP" {
+                    apply_chips_plugin(data, &remapper, &mut self.chips, &mut report)?;
+                } else if &label == b"CLAS" {
+                    apply_class_plugin(data, &remapper, &mut self.classes, &mut report)?;
+                } else if &label == b"AVIF" {
+                    apply_avifs_plugin(data, &remapper, &mut self.actor_value_infos, &mut report)?;
+                } else if &label == b"MICN" {
+                    apply_micns_plugin(data, &remapper, &mut self.menu_icons, &mut report)?;
+                } else if &label == b"IPCT" {
+                    apply_ipcts_plugin(data, &remapper, &mut self.impacts, &mut report)?;
+                } else if &label == b"IPDS" {
+                    apply_ipds_plugin(data, &remapper, &mut self.impact_data_sets, &mut report)?;
+                } else if &label == b"LTEX" {
+                    apply_ltex_plugin(data, &remapper, &mut self.land_textures, &mut report)?;
                 } else if &label == b"CELL" {
                     apply_cells_plugin(data, &remapper, self, &mut report)?;
                 } else if &label == b"WRLD" {
@@ -5463,6 +6260,7 @@ impl FormIdRemapper {
             | CTDA_GET_STAGE
             | CTDA_GET_STAGE_DONE
             | CTDA_GET_IN_CELL
+            | CTDA_GET_IS_CLASS
             | CTDA_GET_IS_RACE
             | CTDA_GET_IN_FACTION
             | CTDA_GET_IS_ID
@@ -5520,6 +6318,7 @@ fn apply_base_objects_plugin(
             esm.miscs.remove(&form_id);
             esm.containers.remove(&form_id);
             esm.terminals.remove(&form_id);
+            esm.placeable_waters.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
@@ -5634,6 +6433,10 @@ fn apply_base_objects_plugin(
             b"MISC" => merge_misc_record(form_id, &body, &mut esm.miscs),
             b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
             b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
+            b"PWAT" => {
+                let rec = parse_pwat_single(form_id, &body, Some(remapper));
+                esm.placeable_waters.insert(form_id, rec);
+            }
             _ => {}
         }
         report.records_applied += 1;
@@ -5913,6 +6716,7 @@ fn merge_weapon_record(
     let mut crit_stats: Option<(i16, f32)> = None;
     let mut mod_ids: [Option<u32>; 3] = [None; 3];
     let mut mod_effects: Option<[(u32, f32); 3]> = None;
+    let mut impact_data_set_id = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
@@ -5992,6 +6796,9 @@ fn merge_weapon_record(
             b"NAM9" if sub_data.len() >= 4 && equip_sound_id.is_none() => {
                 equip_sound_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
             }
+            b"INAM" if sub_data.len() >= 4 => {
+                impact_data_set_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
             _ => {}
         }
     }
@@ -6054,6 +6861,9 @@ fn merge_weapon_record(
         if let Some(me) = mod_effects {
             existing.mod_effects = me;
         }
+        if let Some(ipds) = impact_data_set_id {
+            existing.impact_data_set_id = Some(ipds);
+        }
     } else {
         let (value, health, weight, base_damage, clip_size) =
             data_stats.unwrap_or((0, 100, 0.0, 10, 0));
@@ -6088,6 +6898,7 @@ fn merge_weapon_record(
                 crit_mult,
                 mod_ids,
                 mod_effects: mod_effects.unwrap_or([(0, 0.0); 3]),
+                impact_data_set_id,
             },
         );
     }
@@ -6541,11 +7352,15 @@ fn apply_npcs_plugin(
         let mut factions = Vec::new();
         let mut packages = Vec::new();
         let mut script_id = None;
+        let mut class_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
+                b"CNAM" if sub_data.len() >= 4 => {
+                    class_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
                 b"SCRI" if sub_data.len() >= 4 => {
                     script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
                 }
@@ -6687,6 +7502,9 @@ fn apply_npcs_plugin(
             if let Some(s) = script_id {
                 existing.script_id = Some(s);
             }
+            if let Some(cid) = class_id {
+                existing.class_id = Some(cid);
+            }
         } else {
             let (acbs_flags, level) = acbs
                 .map(|(f, l)| (f, l.unwrap_or(1)))
@@ -6719,6 +7537,7 @@ fn apply_npcs_plugin(
                     packages,
                     script_id,
                     combat_style_id: None,
+                    class_id,
                 },
             );
         }
@@ -8190,40 +9009,54 @@ fn apply_cells_plugin(
         let body = maybe_decompress(flags, raw)?;
         let parsed = parse_cell_meta(form_id, None, &body);
         let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
+        let ltmp_remapped = parsed.lighting_template_id.map(|id| remapper.remap(id));
+        let xcwt_remapped = parsed.water_id.map(|id| remapper.remap(id));
+        let xcim_remapped = parsed.image_space_id.map(|id| remapper.remap(id));
+        let xclr_remapped: Vec<u32> = parsed.region_ids.iter().map(|&id| remapper.remap(id)).collect();
 
         let mut updated = false;
+        let apply_one = |c: &mut CellMeta| {
+            if !parsed.edid.is_empty() {
+                c.edid = parsed.edid.clone();
+            }
+            if !parsed.full_name.is_empty() {
+                c.full_name = parsed.full_name.clone();
+            }
+            if owner_remapped.is_some() {
+                c.owner_id = owner_remapped;
+            }
+            if parsed.lighting.is_some() {
+                c.lighting = parsed.lighting;
+            }
+            if ltmp_remapped.is_some() {
+                c.lighting_template_id = ltmp_remapped;
+            }
+            if parsed.inherit_flags != 0 {
+                c.inherit_flags = parsed.inherit_flags;
+            }
+            if xcwt_remapped.is_some() {
+                c.water_id = xcwt_remapped;
+            }
+            if !xclr_remapped.is_empty() {
+                c.region_ids = xclr_remapped.clone();
+            }
+            if xcim_remapped.is_some() {
+                c.image_space_id = xcim_remapped;
+            }
+            if parsed.water_height.is_some() {
+                c.water_height = parsed.water_height;
+            }
+        };
         for c in &mut esm.interior_cells {
             if c.form_id == form_id {
-                if !parsed.edid.is_empty() {
-                    c.edid = parsed.edid.clone();
-                }
-                if !parsed.full_name.is_empty() {
-                    c.full_name = parsed.full_name.clone();
-                }
-                if owner_remapped.is_some() {
-                    c.owner_id = owner_remapped;
-                }
-                if parsed.lighting.is_some() {
-                    c.lighting = parsed.lighting;
-                }
+                apply_one(c);
                 updated = true;
             }
         }
         for w in &mut esm.worlds {
             for c in &mut w.cells {
                 if c.form_id == form_id {
-                    if !parsed.edid.is_empty() {
-                        c.edid = parsed.edid.clone();
-                    }
-                    if !parsed.full_name.is_empty() {
-                        c.full_name = parsed.full_name.clone();
-                    }
-                    if owner_remapped.is_some() {
-                        c.owner_id = owner_remapped;
-                    }
-                    if parsed.lighting.is_some() {
-                        c.lighting = parsed.lighting;
-                    }
+                    apply_one(c);
                     updated = true;
                 }
             }
@@ -8248,10 +9081,33 @@ fn apply_worlds_plugin(
             let body = maybe_decompress(flags, raw)?;
             let mut edid = String::new();
             let mut full_name = String::new();
+            let mut default_land_height = None;
+            let mut default_water_height = None;
+            let mut lod_water_id = None;
+            let mut lod_water_height = None;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
                     b"FULL" => full_name = read_cstr(sub_data),
+                    b"DNAM" if sub_data.len() >= 8 => {
+                        let lh = f32_le(&sub_data[0..4]);
+                        let wh = f32_le(&sub_data[4..8]);
+                        if lh.is_finite() {
+                            default_land_height = Some(lh);
+                        }
+                        if wh.is_finite() && wh.abs() < 1e9 {
+                            default_water_height = Some(wh);
+                        }
+                    }
+                    b"NAM3" if sub_data.len() >= 4 => {
+                        lod_water_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                    }
+                    b"NAM4" if sub_data.len() >= 4 => {
+                        let h = f32_le(&sub_data[0..4]);
+                        if h.is_finite() && h.abs() < 1e9 {
+                            lod_water_height = Some(h);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -8262,6 +9118,18 @@ fn apply_worlds_plugin(
                     }
                     if !full_name.is_empty() {
                         w.full_name = full_name.clone();
+                    }
+                    if default_land_height.is_some() {
+                        w.default_land_height = default_land_height;
+                    }
+                    if default_water_height.is_some() {
+                        w.default_water_height = default_water_height;
+                    }
+                    if lod_water_id.is_some() {
+                        w.lod_water_id = lod_water_id;
+                    }
+                    if lod_water_height.is_some() {
+                        w.lod_water_height = lod_water_height;
                     }
                     report.records_applied += 1;
                 }
@@ -8287,6 +9155,11 @@ fn apply_worlds_plugin(
             let body = maybe_decompress(flags, raw)?;
             let parsed = parse_cell_meta(form_id, None, &body);
             let owner_remapped = parsed.owner_id.map(|id| remapper.remap(id));
+            let ltmp_remapped = parsed.lighting_template_id.map(|id| remapper.remap(id));
+            let xcwt_remapped = parsed.water_id.map(|id| remapper.remap(id));
+            let xcim_remapped = parsed.image_space_id.map(|id| remapper.remap(id));
+            let xclr_remapped: Vec<u32> =
+                parsed.region_ids.iter().map(|&id| remapper.remap(id)).collect();
             for w in &mut esm.worlds {
                 for c in &mut w.cells {
                     if c.form_id == form_id {
@@ -8298,6 +9171,27 @@ fn apply_worlds_plugin(
                         }
                         if owner_remapped.is_some() {
                             c.owner_id = owner_remapped;
+                        }
+                        if parsed.lighting.is_some() {
+                            c.lighting = parsed.lighting;
+                        }
+                        if ltmp_remapped.is_some() {
+                            c.lighting_template_id = ltmp_remapped;
+                        }
+                        if parsed.inherit_flags != 0 {
+                            c.inherit_flags = parsed.inherit_flags;
+                        }
+                        if xcwt_remapped.is_some() {
+                            c.water_id = xcwt_remapped;
+                        }
+                        if !xclr_remapped.is_empty() {
+                            c.region_ids = xclr_remapped.clone();
+                        }
+                        if xcim_remapped.is_some() {
+                            c.image_space_id = xcim_remapped;
+                        }
+                        if parsed.water_height.is_some() {
+                            c.water_height = parsed.water_height;
                         }
                         report.cells_updated += 1;
                         report.records_applied += 1;
@@ -9039,6 +9933,10 @@ fn index_wrld_group(
                 let mut object_bounds_max = None;
                 let mut parent_map_scale = 1.0f32;
                 let mut parent_map_offset = [0.0f32; 2];
+                let mut default_land_height = None;
+                let mut default_water_height = None;
+                let mut lod_water_id = None;
+                let mut lod_water_height = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
                         b"EDID" => edid = read_cstr(sub_data),
@@ -9089,6 +9987,28 @@ fn index_wrld_group(
                             parent_map_scale = f32_le(&sub_data[0..4]);
                             parent_map_offset = [f32_le(&sub_data[4..8]), f32_le(&sub_data[8..12])];
                         }
+                        b"DNAM" if sub_data.len() >= 8 => {
+                            let lh = f32_le(&sub_data[0..4]);
+                            let wh = f32_le(&sub_data[4..8]);
+                            if lh.is_finite() {
+                                default_land_height = Some(lh);
+                            }
+                            if wh.is_finite() && wh.abs() < 1e9 {
+                                default_water_height = Some(wh);
+                            }
+                        }
+                        b"NAM3" if sub_data.len() >= 4 => {
+                            let id = u32_le(&sub_data[0..4]);
+                            if id != 0 {
+                                lod_water_id = Some(id);
+                            }
+                        }
+                        b"NAM4" if sub_data.len() >= 4 => {
+                            let h = f32_le(&sub_data[0..4]);
+                            if h.is_finite() && h.abs() < 1e9 {
+                                lod_water_height = Some(h);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -9107,6 +10027,10 @@ fn index_wrld_group(
                     object_bounds_max,
                     parent_map_scale,
                     parent_map_offset,
+                    default_land_height,
+                    default_water_height,
+                    lod_water_id,
+                    lod_water_height,
                     persistent_grup: None,
                     cells: Vec::new(),
                     grid_index: HashMap::new(),
@@ -9129,6 +10053,11 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
     let mut owner_id = None;
     let mut owner_rank = None;
     let mut music_type_id = None;
+    let mut lighting_template_id = None;
+    let mut inherit_flags = 0u32;
+    let mut water_id = None;
+    let mut region_ids = Vec::new();
+    let mut image_space_id = None;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -9153,6 +10082,35 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
                     music_type_id = Some(id);
                 }
             }
+            b"LTMP" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    lighting_template_id = Some(id);
+                }
+            }
+            b"LNAM" if data.len() >= 4 => {
+                inherit_flags = u32_le(&data[0..4]);
+            }
+            b"XCWT" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    water_id = Some(id);
+                }
+            }
+            b"XCLR" if data.len() >= 4 => {
+                for chunk in data.chunks_exact(4) {
+                    let id = u32_le(chunk);
+                    if id != 0 {
+                        region_ids.push(id);
+                    }
+                }
+            }
+            b"XCIM" if data.len() >= 4 => {
+                let id = u32_le(&data[0..4]);
+                if id != 0 {
+                    image_space_id = Some(id);
+                }
+            }
             b"XCLW" if data.len() >= 4 => {
                 let h = f32_le(&data[0..4]);
                 if h.is_finite() && h.abs() < 1e9 && h > -1e9 {
@@ -9165,30 +10123,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
                 grid = Some((gx, gy));
             }
             b"XCLL" if data.len() >= 20 => {
-                let amb = [
-                    data[0] as f32 / 255.0,
-                    data[1] as f32 / 255.0,
-                    data[2] as f32 / 255.0,
-                ];
-                let dir = [
-                    data[4] as f32 / 255.0,
-                    data[5] as f32 / 255.0,
-                    data[6] as f32 / 255.0,
-                ];
-                let fog = [
-                    data[8] as f32 / 255.0,
-                    data[9] as f32 / 255.0,
-                    data[10] as f32 / 255.0,
-                ];
-                let fog_near = f32_le(&data[12..16]);
-                let fog_far = f32_le(&data[16..20]);
-                lighting = Some(CellLighting {
-                    ambient: amb,
-                    directional: dir,
-                    fog_color: fog,
-                    fog_near,
-                    fog_far,
-                });
+                lighting = Some(parse_lighting_40(data));
             }
             _ => {}
         }
@@ -9214,6 +10149,11 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
         owner_id,
         owner_rank,
         music_type_id,
+        lighting_template_id,
+        inherit_flags,
+        water_id,
+        region_ids,
+        image_space_id,
         ref_count: 0,
     }
 }
@@ -9438,11 +10378,18 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
         let mut packages = Vec::new();
         let mut script_id = None;
         let mut combat_style_id = None;
+        let mut class_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
+                b"CNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        class_id = Some(id);
+                    }
+                }
                 b"SCRI" if sub_data.len() >= 4 => {
                     let id = u32_le(&sub_data[0..4]);
                     if id != 0 {
@@ -9573,6 +10520,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 packages,
                 script_id,
                 combat_style_id,
+                class_id,
             },
         );
         Ok(())
@@ -9951,6 +10899,7 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
         let mut crit_mult = 1.0f32;
         let mut mod_ids: [Option<u32>; 3] = [None; 3];
         let mut mod_effects: [(u32, f32); 3] = [(0, 0.0); 3];
+        let mut impact_data_set_id = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -10071,6 +11020,12 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                         equip_sound_id = Some(id);
                     }
                 }
+                b"INAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        impact_data_set_id = Some(id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -10102,6 +11057,7 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                 crit_mult,
                 mod_ids,
                 mod_effects,
+                impact_data_set_id,
             },
         );
         Ok(())
@@ -13273,6 +14229,9 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
             let mut edid = String::new();
             let mut txst_id = None;
             let mut icon_fallback = None;
+            let mut havok_material = 0u8;
+            let mut friction = 0u8;
+            let mut restitution = 0u8;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
@@ -13288,6 +14247,15 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
                             icon_fallback = Some(s);
                         }
                     }
+                    b"HNAM" if !sub_data.is_empty() => {
+                        havok_material = sub_data[0];
+                        if sub_data.len() >= 2 {
+                            friction = sub_data[1];
+                        }
+                        if sub_data.len() >= 3 {
+                            restitution = sub_data[2];
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -13298,6 +14266,9 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
                     edid,
                     txst_id,
                     icon_fallback,
+                    havok_material,
+                    friction,
+                    restitution,
                 },
             );
         }
@@ -13650,6 +14621,7 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<NavMeshTriangle> = Vec::new();
     let mut external_conns: Vec<NavMeshExtConn> = Vec::new();
+    let mut door_portals: Vec<NavMeshDoorPortal> = Vec::new();
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -13700,6 +14672,16 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
                         target_navm_id,
                         target_tri,
                     });
+                }
+            }
+            b"NVDP" => {
+                door_portals.reserve(data.len() / 8);
+                for chunk in data.chunks_exact(8) {
+                    let door_ref_id = u32_le(&chunk[0..4]);
+                    let tri_idx = u16::from_le_bytes([chunk[4], chunk[5]]);
+                    if door_ref_id != 0 {
+                        door_portals.push(NavMeshDoorPortal { door_ref_id, tri_idx });
+                    }
                 }
             }
             b"NVNM" if data.len() >= 16 => {
@@ -13766,6 +14748,7 @@ fn parse_navm(form_id: u32, body: &[u8]) -> Option<NavMeshRecord> {
         vertices,
         triangles,
         external_conns,
+        door_portals,
     })
 }
 
@@ -13981,8 +14964,1213 @@ pub fn decode_esm_text(data: &[u8]) -> String {
         .into_owned()
 }
 
+#[inline]
+fn remap_opt_id(raw: u32, remapper: Option<&FormIdRemapper>) -> u32 {
+    match remapper {
+        Some(r) => r.remap(raw),
+        None => raw,
+    }
+}
+
+#[inline]
+fn remap_opt_nz(raw: u32, remapper: Option<&FormIdRemapper>) -> Option<u32> {
+    if raw == 0 {
+        None
+    } else {
+        Some(remap_opt_id(raw, remapper))
+    }
+}
+
+#[inline]
+fn parse_obnd(data: &[u8]) -> [i16; 6] {
+    [
+        i16_le(&data[0..2]),
+        i16_le(&data[2..4]),
+        i16_le(&data[4..6]),
+        i16_le(&data[6..8]),
+        i16_le(&data[8..10]),
+        i16_le(&data[10..12]),
+    ]
+}
+
+fn parse_lighting_40(data: &[u8]) -> CellLighting {
+    let mut out = CellLighting {
+        ambient: [
+            data[0] as f32 / 255.0,
+            data[1] as f32 / 255.0,
+            data[2] as f32 / 255.0,
+        ],
+        directional: [
+            data[4] as f32 / 255.0,
+            data[5] as f32 / 255.0,
+            data[6] as f32 / 255.0,
+        ],
+        fog_color: [
+            data[8] as f32 / 255.0,
+            data[9] as f32 / 255.0,
+            data[10] as f32 / 255.0,
+        ],
+        fog_near: f32_le(&data[12..16]),
+        fog_far: f32_le(&data[16..20]),
+        ..CellLighting::default()
+    };
+    if data.len() >= 40 {
+        out.dir_rot_xy = i32_le(&data[20..24]);
+        out.dir_rot_z = i32_le(&data[24..28]);
+        out.dir_fade = f32_le(&data[28..32]);
+        out.fog_clip_dist = f32_le(&data[32..36]);
+        out.fog_power = f32_le(&data[36..40]);
+    }
+    out
+}
+
+/// 2D ray-casting point-in-polygon test (`REGN::RPLD` vertices).
+pub fn point_in_polygon_2d(x: f32, y: f32, verts: &[(f32, f32)]) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = verts[i];
+        let (xj, yj) = verts[j];
+        let intersects = ((yi > y) != (yj > y))
+            && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Scan every record header (including inside nested `GRUP`s) of an `.esm`/`.esp` file
+/// and return sorted `(signature, count)` pairs for `--audit-esm`.
+pub fn scan_record_signature_counts<P: AsRef<Path>>(path: P) -> Result<Vec<([u8; 4], usize)>> {
+    use std::collections::BTreeMap;
+    let bytes = std::fs::read(path)?;
+    let mut counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
+    fn walk(buf: &[u8], counts: &mut BTreeMap<[u8; 4], usize>) {
+        let mut pos = 0usize;
+        while pos + 24 <= buf.len() {
+            let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+            let size = u32_le(&buf[pos + 4..pos + 8]) as usize;
+            if &sig == b"GRUP" {
+                if size < 24 || pos + size > buf.len() {
+                    break;
+                }
+                walk(&buf[pos + 24..pos + size], counts);
+                pos += size;
+            } else {
+                *counts.entry(sig).or_insert(0) += 1;
+                let Some(next) = pos.checked_add(24 + size) else {
+                    break;
+                };
+                if next > buf.len() {
+                    break;
+                }
+                pos = next;
+            }
+        }
+    }
+    walk(&bytes, &mut counts);
+    Ok(counts.into_iter().collect())
+}
+
+fn parse_regn_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> RegnRecord {
+    let mut edid = String::new();
+    let mut map_color = [0u8; 4];
+    let mut world_id = None;
+    let mut icon = String::new();
+    let mut areas = Vec::new();
+    let mut cur_falloff = 0u32;
+    let mut cur_flags = 0u8;
+    let mut cur_priority = 0u8;
+    let mut max_priority = 0u8;
+    let mut map_name = String::new();
+    let mut map_name_priority = 0u8;
+    let mut weathers = Vec::new();
+    let mut weather_priority = 0u8;
+    let mut sounds = Vec::new();
+    let mut sound_priority = 0u8;
+    let mut inc_music_id = None;
+    let mut battle_music_id = None;
+    let mut imposter_refs = Vec::new();
+    let mut object_count = 0u32;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"RCLR" if sub_data.len() >= 4 => {
+                map_color = [sub_data[0], sub_data[1], sub_data[2], sub_data[3]];
+            }
+            b"WNAM" if sub_data.len() >= 4 => {
+                world_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"ICON" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    icon = ensure_textures_prefix(&s);
+                }
+            }
+            b"RPLI" if sub_data.len() >= 4 => {
+                cur_falloff = u32_le(&sub_data[0..4]);
+            }
+            b"RPLD" => {
+                let mut vertices = Vec::with_capacity(sub_data.len() / 8);
+                for chunk in sub_data.chunks_exact(8) {
+                    let x = f32_le(&chunk[0..4]);
+                    let y = f32_le(&chunk[4..8]);
+                    if x.is_finite() && y.is_finite() {
+                        vertices.push((x, y));
+                    }
+                }
+                if !vertices.is_empty() {
+                    areas.push(RegionArea {
+                        edge_falloff: cur_falloff,
+                        vertices,
+                    });
+                }
+            }
+            b"RDAT" if sub_data.len() >= 6 => {
+                cur_flags = sub_data[4];
+                cur_priority = sub_data[5];
+                if cur_priority > max_priority {
+                    max_priority = cur_priority;
+                }
+            }
+            b"RDMP" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() && (map_name.is_empty() || cur_priority >= map_name_priority) {
+                    map_name = s;
+                    map_name_priority = cur_priority;
+                }
+            }
+            b"RDWT" => {
+                for chunk in sub_data.chunks_exact(12) {
+                    let wid = remap_opt_id(u32_le(&chunk[0..4]), remapper);
+                    let chance = u32_le(&chunk[4..8]);
+                    let global_id = remap_opt_nz(u32_le(&chunk[8..12]), remapper);
+                    if wid != 0 {
+                        weathers.push(RegionWeatherEntry {
+                            weather_id: wid,
+                            chance,
+                            global_id,
+                            priority: cur_priority,
+                            flags: cur_flags,
+                        });
+                        if cur_priority > weather_priority {
+                            weather_priority = cur_priority;
+                        }
+                    }
+                }
+            }
+            b"RDSD" => {
+                for chunk in sub_data.chunks_exact(12) {
+                    let sid = remap_opt_id(u32_le(&chunk[0..4]), remapper);
+                    let flags = u32_le(&chunk[4..8]);
+                    let chance = u32_le(&chunk[8..12]);
+                    if sid != 0 {
+                        sounds.push(RegionSoundEntry {
+                            sound_id: sid,
+                            flags,
+                            chance,
+                            priority: cur_priority,
+                        });
+                        if cur_priority > sound_priority {
+                            sound_priority = cur_priority;
+                        }
+                    }
+                }
+            }
+            b"RDOT" => {
+                object_count = object_count.saturating_add((sub_data.len() / 52) as u32);
+            }
+            b"RDID" => {
+                for chunk in sub_data.chunks_exact(4) {
+                    if let Some(id) = remap_opt_nz(u32_le(chunk), remapper) {
+                        imposter_refs.push(id);
+                    }
+                }
+            }
+            b"RDSI" if sub_data.len() >= 4 => {
+                inc_music_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"RDSB" if sub_data.len() >= 4 => {
+                battle_music_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+
+    RegnRecord {
+        form_id,
+        edid,
+        map_color,
+        world_id,
+        icon,
+        areas,
+        map_name,
+        map_name_priority,
+        weathers,
+        weather_priority,
+        sounds,
+        sound_priority,
+        inc_music_id,
+        battle_music_id,
+        imposter_refs,
+        object_count,
+        priority: max_priority,
+    }
+}
+
+fn parse_regns_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, RegnRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"REGN" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_regn_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn parse_navi_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut Option<NaviRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, _raw_id, raw| {
+        if &sig != b"NAVI" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let navi = out.get_or_insert_with(NaviRecord::default);
+        let mut info_idx: HashMap<u32, usize> = if remapper.is_some() {
+            navi.infos
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.navmesh_id, i))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut conn_idx: HashMap<u32, usize> = if remapper.is_some() {
+            navi.conns
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.navmesh_id, i))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"NVER" if sub_data.len() >= 4 => {
+                    navi.version = u32_le(&sub_data[0..4]);
+                }
+                b"NVMI" if sub_data.len() >= 28 => {
+                    let nv_flags = u32_le(&sub_data[0..4]);
+                    let navmesh_id = remap_opt_id(u32_le(&sub_data[4..8]), remapper);
+                    let location_id = remap_opt_id(u32_le(&sub_data[8..12]), remapper);
+                    // FNV `NVMI` stores `grid_y` FIRST (`[12..14]`), `grid_x` SECOND (`[14..16]`).
+                    let grid_y = i16_le(&sub_data[12..14]);
+                    let grid_x = i16_le(&sub_data[14..16]);
+                    let pos = [
+                        f32_le(&sub_data[16..20]),
+                        f32_le(&sub_data[20..24]),
+                        f32_le(&sub_data[24..28]),
+                    ];
+                    let entry = NaviMeshInfo {
+                        flags: nv_flags,
+                        navmesh_id,
+                        location_id,
+                        grid_x,
+                        grid_y,
+                        pos,
+                        has_island: (nv_flags & 0x20) != 0,
+                    };
+                    if remapper.is_some() {
+                        if let Some(&idx) = info_idx.get(&navmesh_id) {
+                            navi.infos[idx] = entry;
+                        } else {
+                            info_idx.insert(navmesh_id, navi.infos.len());
+                            navi.infos.push(entry);
+                        }
+                    } else {
+                        navi.infos.push(entry);
+                    }
+                }
+                b"NVCI" if sub_data.len() >= 16 => {
+                    let mut p = 0usize;
+                    let navmesh_id = remap_opt_id(u32_le(&sub_data[p..p + 4]), remapper);
+                    p += 4;
+                    let read_list = |pos: &mut usize| -> Option<Vec<u32>> {
+                        if *pos + 4 > sub_data.len() {
+                            return None;
+                        }
+                        let cnt = u32_le(&sub_data[*pos..*pos + 4]) as usize;
+                        *pos += 4;
+                        let end = pos.checked_add(cnt.checked_mul(4)?)?;
+                        if end > sub_data.len() {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(cnt);
+                        for ch in sub_data[*pos..end].chunks_exact(4) {
+                            v.push(remap_opt_id(u32_le(ch), remapper));
+                        }
+                        *pos = end;
+                        Some(v)
+                    };
+                    if let (Some(connected), Some(preferred), Some(doors)) =
+                        (read_list(&mut p), read_list(&mut p), read_list(&mut p))
+                    {
+                        let entry = NaviConnInfo {
+                            navmesh_id,
+                            connected,
+                            preferred,
+                            doors,
+                        };
+                        if remapper.is_some() {
+                            if let Some(&idx) = conn_idx.get(&navmesh_id) {
+                                navi.conns[idx] = entry;
+                            } else {
+                                conn_idx.insert(navmesh_id, navi.conns.len());
+                                navi.conns.push(entry);
+                            }
+                        } else {
+                            navi.conns.push(entry);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+fn parse_lgtm_single(form_id: u32, body: &[u8]) -> LgtmRecord {
+    let mut edid = String::new();
+    let mut lighting = CellLighting::default();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 20 => lighting = parse_lighting_40(sub_data),
+            _ => {}
+        }
+    }
+    LgtmRecord {
+        form_id,
+        edid,
+        lighting,
+    }
+}
+
+fn parse_lgtms_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, LgtmRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"LGTM" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_lgtm_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_watr_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> WatrRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut noise_tex = String::new();
+    let mut opacity = 100u8;
+    let mut wflags = 0u8;
+    let mut material = 0u8;
+    let mut ambient_sound_id = None;
+    let mut actor_effect_id = None;
+    let mut variant_ids = [None; 3];
+    let mut damage_per_sec = 0u16;
+    let mut shallow_color = [52, 75, 66, 0];
+    let mut deep_color = [22, 41, 34, 0];
+    let mut reflection_color = [21, 32, 23, 0];
+    let mut fog_near = 0.0f32;
+    let mut fog_far = 0.0f32;
+    let mut has_dnam = false;
+
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"NNAM" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    noise_tex = ensure_textures_prefix(&s);
+                }
+            }
+            b"ANAM" if !sub_data.is_empty() => opacity = sub_data[0],
+            b"FNAM" if !sub_data.is_empty() => wflags = sub_data[0],
+            b"MNAM" if !sub_data.is_empty() => material = sub_data[0],
+            b"SNAM" if sub_data.len() >= 4 => {
+                ambient_sound_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"XNAM" if sub_data.len() >= 4 => {
+                actor_effect_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"GNAM" if sub_data.len() >= 12 => {
+                variant_ids = [
+                    remap_opt_nz(u32_le(&sub_data[0..4]), remapper),
+                    remap_opt_nz(u32_le(&sub_data[4..8]), remapper),
+                    remap_opt_nz(u32_le(&sub_data[8..12]), remapper),
+                ];
+            }
+            b"DATA" if sub_data.len() == 2 => {
+                damage_per_sec = u16_le(&sub_data[0..2]);
+            }
+            b"DATA" if sub_data.len() >= 186 => {
+                damage_per_sec = u16_le(&sub_data[184..186]);
+                if !has_dnam {
+                    shallow_color = sub_data[40..44].try_into().unwrap();
+                    deep_color = sub_data[44..48].try_into().unwrap();
+                    reflection_color = sub_data[48..52].try_into().unwrap();
+                    let fn_ = f32_le(&sub_data[144..148]);
+                    let ff_ = f32_le(&sub_data[148..152]);
+                    if fn_.is_finite() {
+                        fog_near = fn_;
+                    }
+                    if ff_.is_finite() {
+                        fog_far = ff_;
+                    }
+                }
+            }
+            b"DNAM" if sub_data.len() >= 152 => {
+                has_dnam = true;
+                shallow_color = sub_data[40..44].try_into().unwrap();
+                deep_color = sub_data[44..48].try_into().unwrap();
+                reflection_color = sub_data[48..52].try_into().unwrap();
+                let fn_ = f32_le(&sub_data[144..148]);
+                let ff_ = f32_le(&sub_data[148..152]);
+                if fn_.is_finite() {
+                    fog_near = fn_;
+                }
+                if ff_.is_finite() {
+                    fog_far = ff_;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    WatrRecord {
+        form_id,
+        edid,
+        full_name,
+        noise_tex,
+        opacity,
+        flags: wflags,
+        material,
+        ambient_sound_id,
+        actor_effect_id,
+        variant_ids,
+        damage_per_sec,
+        shallow_color,
+        deep_color,
+        reflection_color,
+        fog_near,
+        fog_far,
+    }
+}
+
+fn parse_watrs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, WatrRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"WATR" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_watr_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn parse_pwat_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> PwatRecord {
+    let mut edid = String::new();
+    let mut obnd = [0i16; 6];
+    let mut model = None;
+    let mut pflags = 0u32;
+    let mut water_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"OBND" if sub_data.len() >= 12 => obnd = parse_obnd(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DNAM" if sub_data.len() >= 8 => {
+                pflags = u32_le(&sub_data[0..4]);
+                water_id = remap_opt_nz(u32_le(&sub_data[4..8]), remapper);
+            }
+            _ => {}
+        }
+    }
+    PwatRecord {
+        form_id,
+        edid,
+        obnd,
+        model,
+        flags: pflags,
+        water_id,
+    }
+}
+
+fn parse_pwats_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, PwatRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"PWAT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_pwat_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn parse_chal_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> ChalRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut desc = String::new();
+    let mut script_id = None;
+    let mut chal_type = 0u32;
+    let mut threshold = 0u32;
+    let mut cflags = 0u32;
+    let mut interval = 0u32;
+    let mut value1 = 0u16;
+    let mut value2 = 0u16;
+    let mut value3 = 0u32;
+    let mut dep_form_id = None;
+    let mut dep_form2_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"DESC" => desc = read_cstr(sub_data),
+            b"SCRI" if sub_data.len() >= 4 => {
+                script_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"DATA" if sub_data.len() >= 24 => {
+                chal_type = u32_le(&sub_data[0..4]);
+                threshold = u32_le(&sub_data[4..8]);
+                cflags = u32_le(&sub_data[8..12]);
+                interval = u32_le(&sub_data[12..16]);
+                value1 = u16_le(&sub_data[16..18]);
+                value2 = u16_le(&sub_data[18..20]);
+                value3 = u32_le(&sub_data[20..24]);
+            }
+            b"SNAM" if sub_data.len() >= 4 => {
+                dep_form_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"XNAM" if sub_data.len() >= 4 => {
+                dep_form2_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    ChalRecord {
+        form_id,
+        edid,
+        full_name,
+        desc,
+        script_id,
+        chal_type,
+        threshold,
+        flags: cflags,
+        interval,
+        value1,
+        value2,
+        value3,
+        dep_form_id,
+        dep_form2_id,
+    }
+}
+
+fn parse_chals_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, ChalRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CHAL" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_chal_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn parse_chip_single(form_id: u32, body: &[u8]) -> ChipRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut obnd = [0i16; 6];
+    let mut model = None;
+    let mut icon = String::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"OBND" if sub_data.len() >= 12 => obnd = parse_obnd(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"ICON" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    icon = ensure_textures_prefix(&s);
+                }
+            }
+            _ => {}
+        }
+    }
+    ChipRecord {
+        form_id,
+        edid,
+        full_name,
+        obnd,
+        model,
+        icon,
+    }
+}
+
+fn parse_chips_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, ChipRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CHIP" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_chip_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_clas_single(form_id: u32, body: &[u8]) -> ClasRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut desc = String::new();
+    let mut tag_skills = [-1i32; 4];
+    let mut cflags = 0u32;
+    let mut services = 0u32;
+    let mut teaches = -1i8;
+    let mut max_training_level = 0u8;
+    let mut attributes = [5u8; 7];
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"DESC" => desc = read_cstr(sub_data),
+            b"DATA" if sub_data.len() >= 28 => {
+                for i in 0..4 {
+                    tag_skills[i] = i32_le(&sub_data[i * 4..i * 4 + 4]);
+                }
+                cflags = u32_le(&sub_data[16..20]);
+                services = u32_le(&sub_data[20..24]);
+                teaches = sub_data[24] as i8;
+                max_training_level = sub_data[25];
+            }
+            b"ATTR" if sub_data.len() >= 7 => {
+                attributes.copy_from_slice(&sub_data[0..7]);
+            }
+            _ => {}
+        }
+    }
+    ClasRecord {
+        form_id,
+        edid,
+        full_name,
+        desc,
+        tag_skills,
+        flags: cflags,
+        services,
+        teaches,
+        max_training_level,
+        attributes,
+    }
+}
+
+fn parse_class_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, ClasRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"CLAS" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_clas_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_avif_single(form_id: u32, body: &[u8]) -> AvifRecord {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut desc = String::new();
+    let mut abbreviation = String::new();
+    let mut icon = String::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"FULL" => full_name = read_cstr(sub_data),
+            b"DESC" => desc = read_cstr(sub_data),
+            b"ANAM" => abbreviation = read_cstr(sub_data),
+            b"ICON" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    icon = ensure_textures_prefix(&s);
+                }
+            }
+            _ => {}
+        }
+    }
+    AvifRecord {
+        form_id,
+        edid,
+        full_name,
+        desc,
+        abbreviation,
+        icon,
+    }
+}
+
+fn parse_avifs_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, AvifRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"AVIF" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_avif_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_micn_single(form_id: u32, body: &[u8]) -> MicnRecord {
+    let mut edid = String::new();
+    let mut icon = String::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"ICON" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    icon = ensure_textures_prefix(&s);
+                }
+            }
+            _ => {}
+        }
+    }
+    MicnRecord {
+        form_id,
+        edid,
+        icon,
+    }
+}
+
+fn parse_micns_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, MicnRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"MICN" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_micn_single(form_id, &body));
+        Ok(())
+    })
+}
+
+fn parse_ipct_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> IpctRecord {
+    let mut edid = String::new();
+    let mut model = None;
+    let mut effect_duration = 0.0f32;
+    let mut effect_orientation = 0u32;
+    let mut angle_threshold = 0.0f32;
+    let mut placement_radius = 0.0f32;
+    let mut sound_level = 0u32;
+    let mut iflags = 0u32;
+    let mut decal = None;
+    let mut texture_set_id = None;
+    let mut sound_id = None;
+    let mut sound2_id = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"MODL" if model.is_none() => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    model = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            b"DATA" if sub_data.len() >= 24 => {
+                effect_duration = f32_le(&sub_data[0..4]);
+                effect_orientation = u32_le(&sub_data[4..8]);
+                angle_threshold = f32_le(&sub_data[8..12]);
+                placement_radius = f32_le(&sub_data[12..16]);
+                sound_level = u32_le(&sub_data[16..20]);
+                iflags = u32_le(&sub_data[20..24]);
+            }
+            b"DODT" if sub_data.len() >= 36 => {
+                decal = Some(ImpactDecalData {
+                    min_width: f32_le(&sub_data[0..4]),
+                    max_width: f32_le(&sub_data[4..8]),
+                    min_height: f32_le(&sub_data[8..12]),
+                    max_height: f32_le(&sub_data[12..16]),
+                    depth: f32_le(&sub_data[16..20]),
+                    shininess: f32_le(&sub_data[20..24]),
+                    parallax_scale: f32_le(&sub_data[24..28]),
+                    parallax_passes: sub_data[28],
+                    flags: sub_data[29],
+                    color: sub_data[32..36].try_into().unwrap(),
+                });
+            }
+            b"DNAM" if sub_data.len() >= 4 => {
+                texture_set_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"SNAM" if sub_data.len() >= 4 => {
+                sound_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"NAM1" if sub_data.len() >= 4 => {
+                sound2_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            _ => {}
+        }
+    }
+    IpctRecord {
+        form_id,
+        edid,
+        model,
+        effect_duration,
+        effect_orientation,
+        angle_threshold,
+        placement_radius,
+        sound_level,
+        flags: iflags,
+        decal,
+        texture_set_id,
+        sound_id,
+        sound2_id,
+    }
+}
+
+fn parse_ipcts_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, IpctRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"IPCT" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_ipct_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn parse_ipds_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> IpdsRecord {
+    let mut edid = String::new();
+    let mut impact_ids = [None; 12];
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"DATA" => {
+                for (i, chunk) in sub_data.chunks_exact(4).take(12).enumerate() {
+                    impact_ids[i] = remap_opt_nz(u32_le(chunk), remapper);
+                }
+            }
+            _ => {}
+        }
+    }
+    IpdsRecord {
+        form_id,
+        edid,
+        impact_ids,
+    }
+}
+
+fn parse_ipds_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, IpdsRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"IPDS" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_ipds_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_map_plugin<T, F>(
+    buf: &[u8],
+    wanted_sig: [u8; 4],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, T>,
+    report: &mut PluginApplyReport,
+    mut parse_one: F,
+) -> Result<()>
+where
+    F: FnMut(u32, &[u8]) -> T,
+{
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if sig != wanted_sig {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_one(form_id, &body));
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
+fn apply_regns_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, RegnRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"REGN", remapper, out, report, |id, body| {
+        parse_regn_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_lgtms_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, LgtmRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"LGTM", remapper, out, report, parse_lgtm_single)
+}
+
+fn apply_watrs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, WatrRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"WATR", remapper, out, report, |id, body| {
+        parse_watr_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_chals_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ChalRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"CHAL", remapper, out, report, |id, body| {
+        parse_chal_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_chips_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ChipRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"CHIP", remapper, out, report, parse_chip_single)
+}
+
+fn apply_class_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, ClasRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"CLAS", remapper, out, report, parse_clas_single)
+}
+
+fn apply_avifs_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, AvifRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"AVIF", remapper, out, report, parse_avif_single)
+}
+
+fn apply_micns_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, MicnRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"MICN", remapper, out, report, parse_micn_single)
+}
+
+fn apply_ipcts_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, IpctRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"IPCT", remapper, out, report, |id, body| {
+        parse_ipct_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_ipds_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, IpdsRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"IPDS", remapper, out, report, |id, body| {
+        parse_ipds_single(id, body, Some(remapper))
+    })
+}
+
+fn apply_ltex_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, LandTexture>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"LTEX" {
+            return Ok(());
+        }
+        let form_id = remapper.remap(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            report.records_deleted += 1;
+            return Ok(());
+        }
+        let body = maybe_decompress(flags, raw)?;
+        let mut edid = String::new();
+        let mut txst_id = None;
+        let mut icon_fallback = None;
+        let mut hnam = None;
+        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+            match &sub_sig {
+                b"EDID" => edid = read_cstr(sub_data),
+                b"TNAM" if sub_data.len() >= 4 => {
+                    txst_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"ICON" => {
+                    let s = read_cstr(sub_data);
+                    if !s.is_empty() {
+                        icon_fallback = Some(s);
+                    }
+                }
+                b"HNAM" if !sub_data.is_empty() => {
+                    hnam = Some((
+                        sub_data[0],
+                        sub_data.get(1).copied().unwrap_or(0),
+                        sub_data.get(2).copied().unwrap_or(0),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(existing) = out.get_mut(&form_id) {
+            if !edid.is_empty() {
+                existing.edid = edid;
+            }
+            if let Some(t) = txst_id {
+                existing.txst_id = Some(t);
+            }
+            if let Some(ic) = icon_fallback {
+                existing.icon_fallback = Some(ic);
+            }
+            if let Some((m, f, r)) = hnam {
+                existing.havok_material = m;
+                existing.friction = f;
+                existing.restitution = r;
+            }
+        } else {
+            let (havok_material, friction, restitution) = hnam.unwrap_or((0, 0, 0));
+            out.insert(
+                form_id,
+                LandTexture {
+                    form_id,
+                    edid,
+                    txst_id,
+                    icon_fallback,
+                    havok_material,
+                    friction,
+                    restitution,
+                },
+            );
+        }
+        report.records_applied += 1;
+        Ok(())
+    })
+}
+
 fn read_cstr(data: &[u8]) -> String {
     decode_esm_text(data)
+}
+
+#[inline]
+fn u16_le(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+#[inline]
+fn i16_le(b: &[u8]) -> i16 {
+    i16::from_le_bytes([b[0], b[1]])
 }
 
 #[inline]

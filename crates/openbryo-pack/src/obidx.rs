@@ -8,20 +8,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, BaseObject, BodyPartEntry,
-    BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta, ClmtRecord, CmnyRecord,
-    CELL_REF_COUNT_UNKNOWN,
-    CompiledScript, Condition, ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic, DoorOwner,
-    DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction, FactionRecord,
-    FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord, IdleRecord,
-    ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, LandTexture,
-    LeveledCreatureRecord, LeveledItemRecord, LeveledNpcEntry, LeveledNpcRecord, LightRecord,
-    LoadingScreenRecord, MagicEffectRecord, MapMarkerRecord, MessageRecord, MiscRecord, MuscRecord,
-    NpcRecord, PackageLocation, PackageRecord, PackageSchedule, PackageTarget, PerkEffectEntry,
-    PerkEntryKind, PerkRecord, PersistentActorMeta, ProjRecord, QuestObjective, QuestRecord,
-    QuestStage, RaceGenderParts, RaceRecord, RcctRecord, RcpeRecord, ReputationRecord,
-    ScriptRecord, ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TerminalMenuItem,
-    TerminalRecord, TextureSet, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
+    AlchRecord, AltTexture, AmmoEffectRecord, AmmoRecord, ArmorRecord, AvifRecord, BaseObject,
+    BodyPartEntry, BptdRecord, ByteSpan, CcrdRecord, CdckRecord, CellLighting, CellMeta,
+    ChalRecord, ChipRecord, ClasRecord, ClmtRecord, CmnyRecord, CompiledScript, Condition,
+    ContRecord, CreaRecord, CsnoRecord, CstyRecord, DialogueDatabase, DialogueInfo, DialogueTopic,
+    DoorOwner, DoorPortalRecord, EnchRecord, EsmIndex, ExplRecord, EyesRecord, FactionReaction,
+    FactionRecord, FormListRecord, GlobalRecord, GmstRecord, GmstValue, HairRecord, HeadPartRecord,
+    IdleRecord, ImadColorKey, ImadFloatKey, ImadRecord, ImgsRecord, ImodRecord, ImpactDecalData,
+    IpctRecord, IpdsRecord, LandTexture, LeveledCreatureRecord, LeveledItemRecord,
+    LeveledNpcEntry, LeveledNpcRecord, LgtmRecord, LightRecord, LoadingScreenRecord,
+    MagicEffectRecord, MapMarkerRecord, MessageRecord, MicnRecord, MiscRecord, MuscRecord,
+    NaviConnInfo, NaviMeshInfo, NaviRecord, NpcRecord, PackageLocation, PackageRecord,
+    PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind, PerkRecord,
+    PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord, QuestStage,
+    RaceGenderParts, RaceRecord, RcctRecord, RcpeRecord, RegionArea, RegionSoundEntry,
+    RegionWeatherEntry, RegnRecord, ReputationRecord, ScriptRecord, ScriptVar, SoundRecord,
+    SpellEffectEntry, SpellRecord, TerminalMenuItem, TerminalRecord, TextureSet, WatrRecord,
+    WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord, CELL_REF_COUNT_UNKNOWN,
 };
 use openbryo_formats::{FormatError, Result};
 
@@ -119,6 +122,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         write_u32_vec(&mut w, &r.packages);
         w.write_opt_u32(r.script_id);
         w.write_opt_u32(r.combat_style_id);
+        // Pack v21+: `NPC_::CNAM`
+        w.write_opt_u32(r.class_id);
     }
 
     // 5. Creatures
@@ -222,6 +227,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u32(r.mod_effects[i].0);
             w.write_f32(r.mod_effects[i].1);
         }
+        // Pack v21+: `WEAP::INAM`
+        w.write_opt_u32(r.impact_data_set_id);
     }
 
     // 9. Alchs
@@ -438,6 +445,10 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_str(&r.edid);
         w.write_opt_u32(r.txst_id);
         w.write_opt_str(r.icon_fallback.as_deref());
+        // Pack v21+: `LTEX::HNAM` 3-byte Havok material
+        w.write_u8(r.havok_material);
+        w.write_u8(r.friction);
+        w.write_u8(r.restitution);
     }
 
     // 22. Interior cells
@@ -479,6 +490,11 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_f32(world.parent_map_scale);
         w.write_f32(world.parent_map_offset[0]);
         w.write_f32(world.parent_map_offset[1]);
+        // Pack v21+: `WRLD::DNAM` / `NAM3` / `NAM4`
+        w.write_opt_f32(world.default_land_height);
+        w.write_opt_f32(world.default_water_height);
+        w.write_opt_u32(world.lod_water_id);
+        w.write_opt_f32(world.lod_water_height);
         write_opt_span(&mut w, world.persistent_grup);
         w.write_u32(world.cells.len() as u32);
         for c in &world.cells {
@@ -1173,6 +1189,252 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
     init_dis.sort_unstable();
     write_u32_vec(&mut w, &init_dis);
 
+    // 64..75. Milestone M7a (Pack v21): 12 core ESM record tables
+    // 64. `REGN` Regions
+    let keys = sorted_keys(&esm.regions);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let rg = &esm.regions[&k];
+        w.write_u32(rg.form_id);
+        w.write_str(&rg.edid);
+        w.write_bytes(&rg.map_color);
+        w.write_opt_u32(rg.world_id);
+        w.write_str(&rg.icon);
+        w.write_u32(rg.areas.len() as u32);
+        for a in &rg.areas {
+            w.write_u32(a.edge_falloff);
+            w.write_u32(a.vertices.len() as u32);
+            for &(x, y) in &a.vertices {
+                w.write_f32(x);
+                w.write_f32(y);
+            }
+        }
+        w.write_str(&rg.map_name);
+        w.write_u8(rg.map_name_priority);
+        w.write_u32(rg.weathers.len() as u32);
+        for we in &rg.weathers {
+            w.write_u32(we.weather_id);
+            w.write_u32(we.chance);
+            w.write_opt_u32(we.global_id);
+            w.write_u8(we.priority);
+            w.write_u8(we.flags);
+        }
+        w.write_u8(rg.weather_priority);
+        w.write_u32(rg.sounds.len() as u32);
+        for se in &rg.sounds {
+            w.write_u32(se.sound_id);
+            w.write_u32(se.flags);
+            w.write_u32(se.chance);
+            w.write_u8(se.priority);
+        }
+        w.write_u8(rg.sound_priority);
+        w.write_opt_u32(rg.inc_music_id);
+        w.write_opt_u32(rg.battle_music_id);
+        write_u32_vec(&mut w, &rg.imposter_refs);
+        w.write_u32(rg.object_count);
+        w.write_u8(rg.priority);
+    }
+
+    // 65. `NAVI` Navigation Mesh Info Map
+    match esm.navmesh_info.as_ref() {
+        Some(nv) => {
+            w.write_u8(1);
+            w.write_u32(nv.version);
+            w.write_u32(nv.infos.len() as u32);
+            for info in &nv.infos {
+                w.write_u32(info.flags);
+                w.write_u32(info.navmesh_id);
+                w.write_u32(info.location_id);
+                w.write_i16(info.grid_x);
+                w.write_i16(info.grid_y);
+                w.write_f32x3(info.pos);
+            }
+            w.write_u32(nv.conns.len() as u32);
+            for cn in &nv.conns {
+                w.write_u32(cn.navmesh_id);
+                write_u32_vec(&mut w, &cn.connected);
+                write_u32_vec(&mut w, &cn.preferred);
+                write_u32_vec(&mut w, &cn.doors);
+            }
+        }
+        None => w.write_u8(0),
+    }
+
+    // 66. `LGTM` Lighting Templates
+    let keys = sorted_keys(&esm.lighting_templates);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let lt = &esm.lighting_templates[&k];
+        w.write_u32(lt.form_id);
+        w.write_str(&lt.edid);
+        write_cell_lighting_full(&mut w, lt.lighting);
+    }
+
+    // 67. `WATR` Water Types
+    let keys = sorted_keys(&esm.waters);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let wt = &esm.waters[&k];
+        w.write_u32(wt.form_id);
+        w.write_str(&wt.edid);
+        w.write_str(&wt.full_name);
+        w.write_str(&wt.noise_tex);
+        w.write_u8(wt.opacity);
+        w.write_u8(wt.flags);
+        w.write_u8(wt.material);
+        w.write_opt_u32(wt.ambient_sound_id);
+        w.write_opt_u32(wt.actor_effect_id);
+        for v in wt.variant_ids {
+            w.write_opt_u32(v);
+        }
+        w.write_u16(wt.damage_per_sec);
+        w.write_bytes(&wt.shallow_color);
+        w.write_bytes(&wt.deep_color);
+        w.write_bytes(&wt.reflection_color);
+        w.write_f32(wt.fog_near);
+        w.write_f32(wt.fog_far);
+    }
+
+    // 68. `PWAT` Placeable Waters
+    let keys = sorted_keys(&esm.placeable_waters);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let pw = &esm.placeable_waters[&k];
+        w.write_u32(pw.form_id);
+        w.write_str(&pw.edid);
+        for b in pw.obnd {
+            w.write_i16(b);
+        }
+        w.write_opt_str(pw.model.as_deref());
+        w.write_u32(pw.flags);
+        w.write_opt_u32(pw.water_id);
+    }
+
+    // 69. `CHAL` Challenges
+    let keys = sorted_keys(&esm.challenges);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let ch = &esm.challenges[&k];
+        w.write_u32(ch.form_id);
+        w.write_str(&ch.edid);
+        w.write_str(&ch.full_name);
+        w.write_str(&ch.desc);
+        w.write_opt_u32(ch.script_id);
+        w.write_u32(ch.chal_type);
+        w.write_u32(ch.threshold);
+        w.write_u32(ch.flags);
+        w.write_u32(ch.interval);
+        w.write_u16(ch.value1);
+        w.write_u16(ch.value2);
+        w.write_u32(ch.value3);
+        w.write_opt_u32(ch.dep_form_id);
+        w.write_opt_u32(ch.dep_form2_id);
+    }
+
+    // 70. `CHIP` Casino Chips
+    let keys = sorted_keys(&esm.chips);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let cp = &esm.chips[&k];
+        w.write_u32(cp.form_id);
+        w.write_str(&cp.edid);
+        w.write_str(&cp.full_name);
+        for b in cp.obnd {
+            w.write_i16(b);
+        }
+        w.write_opt_str(cp.model.as_deref());
+        w.write_str(&cp.icon);
+    }
+
+    // 71. `CLAS` NPC Classes
+    let keys = sorted_keys(&esm.classes);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let cl = &esm.classes[&k];
+        w.write_u32(cl.form_id);
+        w.write_str(&cl.edid);
+        w.write_str(&cl.full_name);
+        w.write_str(&cl.desc);
+        for ts in cl.tag_skills {
+            w.write_i32(ts);
+        }
+        w.write_u32(cl.flags);
+        w.write_u32(cl.services);
+        w.write_i8(cl.teaches);
+        w.write_u8(cl.max_training_level);
+        w.write_bytes(&cl.attributes);
+    }
+
+    // 72. `AVIF` Actor Value Infos
+    let keys = sorted_keys(&esm.actor_value_infos);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let av = &esm.actor_value_infos[&k];
+        w.write_u32(av.form_id);
+        w.write_str(&av.edid);
+        w.write_str(&av.full_name);
+        w.write_str(&av.desc);
+        w.write_str(&av.abbreviation);
+        w.write_str(&av.icon);
+    }
+
+    // 73. `MICN` Menu Icons
+    let keys = sorted_keys(&esm.menu_icons);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let mi = &esm.menu_icons[&k];
+        w.write_u32(mi.form_id);
+        w.write_str(&mi.edid);
+        w.write_str(&mi.icon);
+    }
+
+    // 74. `IPCT` Impacts
+    let keys = sorted_keys(&esm.impacts);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let ip = &esm.impacts[&k];
+        w.write_u32(ip.form_id);
+        w.write_str(&ip.edid);
+        w.write_opt_str(ip.model.as_deref());
+        w.write_f32(ip.effect_duration);
+        w.write_u32(ip.effect_orientation);
+        w.write_f32(ip.angle_threshold);
+        w.write_f32(ip.placement_radius);
+        w.write_u32(ip.sound_level);
+        w.write_u32(ip.flags);
+        match ip.decal {
+            Some(d) => {
+                w.write_u8(1);
+                w.write_f32(d.min_width);
+                w.write_f32(d.max_width);
+                w.write_f32(d.min_height);
+                w.write_f32(d.max_height);
+                w.write_f32(d.depth);
+                w.write_f32(d.shininess);
+                w.write_f32(d.parallax_scale);
+                w.write_u8(d.parallax_passes);
+                w.write_u8(d.flags);
+                w.write_bytes(&d.color);
+            }
+            None => w.write_u8(0),
+        }
+        w.write_opt_u32(ip.texture_set_id);
+        w.write_opt_u32(ip.sound_id);
+        w.write_opt_u32(ip.sound2_id);
+    }
+
+    // 75. `IPDS` Impact Data Sets
+    let keys = sorted_keys(&esm.impact_data_sets);
+    w.write_u32(keys.len() as u32);
+    for k in keys {
+        let ds = &esm.impact_data_sets[&k];
+        w.write_u32(ds.form_id);
+        w.write_str(&ds.edid);
+        for slot in ds.impact_ids {
+            w.write_opt_u32(slot);
+        }
+    }
+
     w.into_bytes()
 }
 
@@ -1319,6 +1581,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let packages = read_u32_vec(&mut r)?;
         let script_id = r.read_opt_u32()?;
         let combat_style_id = r.read_opt_u32()?;
+        let class_id = if version >= 21 { r.read_opt_u32()? } else { None };
         npcs.insert(
             form_id,
             NpcRecord {
@@ -1345,6 +1608,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 packages,
                 script_id,
                 combat_style_id,
+                class_id,
             },
         );
     }
@@ -1513,6 +1777,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 mod_effects[i] = (code, val);
             }
         }
+        let impact_data_set_id = if version >= 21 { r.read_opt_u32()? } else { None };
         weapons.insert(
             form_id,
             WeaponRecord {
@@ -1541,6 +1806,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 crit_mult,
                 mod_ids,
                 mod_effects,
+                impact_data_set_id,
             },
         );
     }
@@ -1915,6 +2181,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let edid = r.read_str()?;
         let txst_id = r.read_opt_u32()?;
         let icon_fallback = r.read_opt_str()?;
+        let (havok_material, friction, restitution) = if version >= 21 {
+            (r.read_u8()?, r.read_u8()?, r.read_u8()?)
+        } else {
+            (0, 0, 0)
+        };
         land_textures.insert(
             form_id,
             LandTexture {
@@ -1922,6 +2193,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 edid,
                 txst_id,
                 icon_fallback,
+                havok_material,
+                friction,
+                restitution,
             },
         );
     }
@@ -1979,6 +2253,17 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         } else {
             (None, 0, None, None, None, 0, None, None, 1.0, [0.0, 0.0])
         };
+        let (default_land_height, default_water_height, lod_water_id, lod_water_height) =
+            if version >= 21 {
+                (
+                    r.read_opt_f32()?,
+                    r.read_opt_f32()?,
+                    r.read_opt_u32()?,
+                    r.read_opt_f32()?,
+                )
+            } else {
+                (None, None, None, None)
+            };
         let persistent_grup = read_opt_span(&mut r)?;
         let cn = r.read_u32()? as usize;
         let mut cells = Vec::with_capacity(cn);
@@ -2005,6 +2290,10 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             object_bounds_max,
             parent_map_scale,
             parent_map_offset,
+            default_land_height,
+            default_water_height,
+            lod_water_id,
+            lod_water_height,
             persistent_grup,
             cells,
             grid_index,
@@ -3070,6 +3359,385 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         initially_disabled_refs.extend(id_vec);
     }
 
+    let mut regions = HashMap::new();
+    let mut navmesh_info = None;
+    let mut lighting_templates = HashMap::new();
+    let mut waters = HashMap::new();
+    let mut placeable_waters = HashMap::new();
+    let mut challenges = HashMap::new();
+    let mut chips = HashMap::new();
+    let mut classes = HashMap::new();
+    let mut actor_value_infos = HashMap::new();
+    let mut menu_icons = HashMap::new();
+    let mut impacts = HashMap::new();
+    let mut impact_data_sets = HashMap::new();
+    if version >= 21 {
+        let n = r.read_u32()? as usize;
+        regions.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let map_color = r.read_array::<4>()?;
+            let world_id = r.read_opt_u32()?;
+            let icon = r.read_str()?;
+            let an = r.read_u32()? as usize;
+            let mut areas = Vec::with_capacity(an);
+            for _ in 0..an {
+                let edge_falloff = r.read_u32()?;
+                let vn = r.read_u32()? as usize;
+                let mut vertices = Vec::with_capacity(vn);
+                for _ in 0..vn {
+                    vertices.push((r.read_f32()?, r.read_f32()?));
+                }
+                areas.push(RegionArea { edge_falloff, vertices });
+            }
+            let map_name = r.read_str()?;
+            let map_name_priority = r.read_u8()?;
+            let wn = r.read_u32()? as usize;
+            let mut weathers = Vec::with_capacity(wn);
+            for _ in 0..wn {
+                weathers.push(RegionWeatherEntry {
+                    weather_id: r.read_u32()?,
+                    chance: r.read_u32()?,
+                    global_id: r.read_opt_u32()?,
+                    priority: r.read_u8()?,
+                    flags: r.read_u8()?,
+                });
+            }
+            let weather_priority = r.read_u8()?;
+            let sn = r.read_u32()? as usize;
+            let mut sounds = Vec::with_capacity(sn);
+            for _ in 0..sn {
+                sounds.push(RegionSoundEntry {
+                    sound_id: r.read_u32()?,
+                    flags: r.read_u32()?,
+                    chance: r.read_u32()?,
+                    priority: r.read_u8()?,
+                });
+            }
+            let sound_priority = r.read_u8()?;
+            let inc_music_id = r.read_opt_u32()?;
+            let battle_music_id = r.read_opt_u32()?;
+            let imposter_refs = read_u32_vec(&mut r)?;
+            let object_count = r.read_u32()?;
+            let priority = r.read_u8()?;
+            regions.insert(
+                form_id,
+                RegnRecord {
+                    form_id,
+                    edid,
+                    map_color,
+                    world_id,
+                    icon,
+                    areas,
+                    map_name,
+                    map_name_priority,
+                    weathers,
+                    weather_priority,
+                    sounds,
+                    sound_priority,
+                    inc_music_id,
+                    battle_music_id,
+                    imposter_refs,
+                    object_count,
+                    priority,
+                },
+            );
+        }
+
+        if r.read_u8()? != 0 {
+            let nv_ver = r.read_u32()?;
+            let in_n = r.read_u32()? as usize;
+            let mut infos = Vec::with_capacity(in_n);
+            for _ in 0..in_n {
+                let flags = r.read_u32()?;
+                let navmesh_id = r.read_u32()?;
+                let location_id = r.read_u32()?;
+                let grid_x = r.read_i16()?;
+                let grid_y = r.read_i16()?;
+                let pos = r.read_f32x3()?;
+                infos.push(NaviMeshInfo {
+                    flags,
+                    navmesh_id,
+                    location_id,
+                    grid_x,
+                    grid_y,
+                    pos,
+                    has_island: (flags & 0x20) != 0,
+                });
+            }
+            let cn_n = r.read_u32()? as usize;
+            let mut conns = Vec::with_capacity(cn_n);
+            for _ in 0..cn_n {
+                let navmesh_id = r.read_u32()?;
+                let connected = read_u32_vec(&mut r)?;
+                let preferred = read_u32_vec(&mut r)?;
+                let doors = read_u32_vec(&mut r)?;
+                conns.push(NaviConnInfo {
+                    navmesh_id,
+                    connected,
+                    preferred,
+                    doors,
+                });
+            }
+            navmesh_info = Some(NaviRecord {
+                version: nv_ver,
+                infos,
+                conns,
+            });
+        }
+
+        let n = r.read_u32()? as usize;
+        lighting_templates.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let lighting = read_cell_lighting_full(&mut r)?;
+            lighting_templates.insert(form_id, LgtmRecord { form_id, edid, lighting });
+        }
+
+        let n = r.read_u32()? as usize;
+        waters.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            waters.insert(
+                form_id,
+                WatrRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    noise_tex: r.read_str()?,
+                    opacity: r.read_u8()?,
+                    flags: r.read_u8()?,
+                    material: r.read_u8()?,
+                    ambient_sound_id: r.read_opt_u32()?,
+                    actor_effect_id: r.read_opt_u32()?,
+                    variant_ids: [r.read_opt_u32()?, r.read_opt_u32()?, r.read_opt_u32()?],
+                    damage_per_sec: r.read_u16()?,
+                    shallow_color: r.read_array::<4>()?,
+                    deep_color: r.read_array::<4>()?,
+                    reflection_color: r.read_array::<4>()?,
+                    fog_near: r.read_f32()?,
+                    fog_far: r.read_f32()?,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        placeable_waters.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let obnd = [
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+            ];
+            let model = r.read_opt_str()?;
+            let flags = r.read_u32()?;
+            let water_id = r.read_opt_u32()?;
+            placeable_waters.insert(
+                form_id,
+                PwatRecord {
+                    form_id,
+                    edid,
+                    obnd,
+                    model,
+                    flags,
+                    water_id,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        challenges.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            challenges.insert(
+                form_id,
+                ChalRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    desc: r.read_str()?,
+                    script_id: r.read_opt_u32()?,
+                    chal_type: r.read_u32()?,
+                    threshold: r.read_u32()?,
+                    flags: r.read_u32()?,
+                    interval: r.read_u32()?,
+                    value1: r.read_u16()?,
+                    value2: r.read_u16()?,
+                    value3: r.read_u32()?,
+                    dep_form_id: r.read_opt_u32()?,
+                    dep_form2_id: r.read_opt_u32()?,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        chips.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let obnd = [
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+                r.read_i16()?,
+            ];
+            let model = r.read_opt_str()?;
+            let icon = r.read_str()?;
+            chips.insert(
+                form_id,
+                ChipRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    obnd,
+                    model,
+                    icon,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        classes.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let full_name = r.read_str()?;
+            let desc = r.read_str()?;
+            let tag_skills = [r.read_i32()?, r.read_i32()?, r.read_i32()?, r.read_i32()?];
+            let flags = r.read_u32()?;
+            let services = r.read_u32()?;
+            let teaches = r.read_i8()?;
+            let max_training_level = r.read_u8()?;
+            let attributes = r.read_array::<7>()?;
+            classes.insert(
+                form_id,
+                ClasRecord {
+                    form_id,
+                    edid,
+                    full_name,
+                    desc,
+                    tag_skills,
+                    flags,
+                    services,
+                    teaches,
+                    max_training_level,
+                    attributes,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        actor_value_infos.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            actor_value_infos.insert(
+                form_id,
+                AvifRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    full_name: r.read_str()?,
+                    desc: r.read_str()?,
+                    abbreviation: r.read_str()?,
+                    icon: r.read_str()?,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        menu_icons.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            menu_icons.insert(
+                form_id,
+                MicnRecord {
+                    form_id,
+                    edid: r.read_str()?,
+                    icon: r.read_str()?,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        impacts.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let model = r.read_opt_str()?;
+            let effect_duration = r.read_f32()?;
+            let effect_orientation = r.read_u32()?;
+            let angle_threshold = r.read_f32()?;
+            let placement_radius = r.read_f32()?;
+            let sound_level = r.read_u32()?;
+            let flags = r.read_u32()?;
+            let decal = if r.read_u8()? != 0 {
+                Some(ImpactDecalData {
+                    min_width: r.read_f32()?,
+                    max_width: r.read_f32()?,
+                    min_height: r.read_f32()?,
+                    max_height: r.read_f32()?,
+                    depth: r.read_f32()?,
+                    shininess: r.read_f32()?,
+                    parallax_scale: r.read_f32()?,
+                    parallax_passes: r.read_u8()?,
+                    flags: r.read_u8()?,
+                    color: r.read_array::<4>()?,
+                })
+            } else {
+                None
+            };
+            let texture_set_id = r.read_opt_u32()?;
+            let sound_id = r.read_opt_u32()?;
+            let sound2_id = r.read_opt_u32()?;
+            impacts.insert(
+                form_id,
+                IpctRecord {
+                    form_id,
+                    edid,
+                    model,
+                    effect_duration,
+                    effect_orientation,
+                    angle_threshold,
+                    placement_radius,
+                    sound_level,
+                    flags,
+                    decal,
+                    texture_set_id,
+                    sound_id,
+                    sound2_id,
+                },
+            );
+        }
+
+        let n = r.read_u32()? as usize;
+        impact_data_sets.reserve(n);
+        for _ in 0..n {
+            let form_id = r.read_u32()?;
+            let edid = r.read_str()?;
+            let mut impact_ids = [None; 12];
+            for slot in &mut impact_ids {
+                *slot = r.read_opt_u32()?;
+            }
+            impact_data_sets.insert(
+                form_id,
+                IpdsRecord {
+                    form_id,
+                    edid,
+                    impact_ids,
+                },
+            );
+        }
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -3139,7 +3807,19 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_persistent_positions(persistent_positions)
     .with_map_markers(map_markers)
     .with_enable_parents(enable_parents)
-    .with_initially_disabled_refs(initially_disabled_refs))
+    .with_initially_disabled_refs(initially_disabled_refs)
+    .with_regions(regions)
+    .with_navmesh_info(navmesh_info)
+    .with_lighting_templates(lighting_templates)
+    .with_waters(waters)
+    .with_placeable_waters(placeable_waters)
+    .with_challenges(challenges)
+    .with_chips(chips)
+    .with_classes(classes)
+    .with_actor_value_infos(actor_value_infos)
+    .with_menu_icons(menu_icons)
+    .with_impacts(impacts)
+    .with_impact_data_sets(impact_data_sets))
 }
 
 /// Load an `EsmIndex` directly from an `index.obidx` file on disk.
@@ -3257,6 +3937,34 @@ fn read_race_parts(r: &mut BinReader<'_>) -> Result<RaceGenderParts> {
     })
 }
 
+fn write_cell_lighting_full(w: &mut BinWriter, l: CellLighting) {
+    w.write_f32x3(l.ambient);
+    w.write_f32x3(l.directional);
+    w.write_f32x3(l.fog_color);
+    w.write_f32(l.fog_near);
+    w.write_f32(l.fog_far);
+    w.write_i32(l.dir_rot_xy);
+    w.write_i32(l.dir_rot_z);
+    w.write_f32(l.dir_fade);
+    w.write_f32(l.fog_clip_dist);
+    w.write_f32(l.fog_power);
+}
+
+fn read_cell_lighting_full(r: &mut BinReader<'_>) -> Result<CellLighting> {
+    Ok(CellLighting {
+        ambient: r.read_f32x3()?,
+        directional: r.read_f32x3()?,
+        fog_color: r.read_f32x3()?,
+        fog_near: r.read_f32()?,
+        fog_far: r.read_f32()?,
+        dir_rot_xy: r.read_i32()?,
+        dir_rot_z: r.read_i32()?,
+        dir_fade: r.read_f32()?,
+        fog_clip_dist: r.read_f32()?,
+        fog_power: r.read_f32()?,
+    })
+}
+
 fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
     w.write_u32(c.form_id);
     w.write_str(&c.edid);
@@ -3275,11 +3983,7 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
     match c.lighting {
         Some(l) => {
             w.write_u8(1);
-            w.write_f32x3(l.ambient);
-            w.write_f32x3(l.directional);
-            w.write_f32x3(l.fog_color);
-            w.write_f32(l.fog_near);
-            w.write_f32(l.fog_far);
+            write_cell_lighting_full(w, l);
         }
         None => w.write_u8(0),
     }
@@ -3295,6 +3999,12 @@ fn write_cell_meta(w: &mut BinWriter, c: &CellMeta) {
     }
     w.write_opt_u32(c.music_type_id);
     w.write_u32(c.ref_count);
+    // Pack v21+: `LTMP` / `LNAM` / `XCWT` / `XCLR` / `XCIM`
+    w.write_opt_u32(c.lighting_template_id);
+    w.write_u32(c.inherit_flags);
+    w.write_opt_u32(c.water_id);
+    write_u32_vec(w, &c.region_ids);
+    w.write_opt_u32(c.image_space_id);
 }
 
 fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
@@ -3310,13 +4020,18 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         None
     };
     let lighting = if r.read_u8()? != 0 {
-        Some(CellLighting {
-            ambient: r.read_f32x3()?,
-            directional: r.read_f32x3()?,
-            fog_color: r.read_f32x3()?,
-            fog_near: r.read_f32()?,
-            fog_far: r.read_f32()?,
-        })
+        if version >= 21 {
+            Some(read_cell_lighting_full(r)?)
+        } else {
+            Some(CellLighting {
+                ambient: r.read_f32x3()?,
+                directional: r.read_f32x3()?,
+                fog_color: r.read_f32x3()?,
+                fog_near: r.read_f32()?,
+                fog_far: r.read_f32()?,
+                ..CellLighting::default()
+            })
+        }
     } else {
         None
     };
@@ -3338,6 +4053,18 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
     } else {
         CELL_REF_COUNT_UNKNOWN
     };
+    let (lighting_template_id, inherit_flags, water_id, region_ids, image_space_id) =
+        if version >= 21 {
+            (
+                r.read_opt_u32()?,
+                r.read_u32()?,
+                r.read_opt_u32()?,
+                read_u32_vec(r)?,
+                r.read_opt_u32()?,
+            )
+        } else {
+            (None, 0, None, Vec::new(), None)
+        };
     Ok(CellMeta {
         form_id,
         edid,
@@ -3352,6 +4079,11 @@ fn read_cell_meta(r: &mut BinReader<'_>, version: u32) -> Result<CellMeta> {
         owner_id,
         owner_rank,
         music_type_id,
+        lighting_template_id,
+        inherit_flags,
+        water_id,
+        region_ids,
+        image_space_id,
         ref_count,
     })
 }
@@ -3663,7 +4395,7 @@ mod tests {
                 crit_damage: 16,
                 crit_mult: 1.0,
                 mod_ids: [Some(0x6001), None, None],
-                mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)],
+                mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)], impact_data_set_id: None,
             },
         );
         let mut door_owners = HashMap::new();
@@ -3742,6 +4474,7 @@ mod tests {
                 packages: vec![0x0016_8fac],
                 script_id: Some(0x4001),
                 combat_style_id: Some(0x0000_003d),
+                class_id: None,
             },
         );
         let mut globals = HashMap::new();
@@ -3813,6 +4546,11 @@ mod tests {
                 owner_id: Some(0x104C78),
                 owner_rank: Some(1),
                 music_type_id: Some(0x00090907),
+                lighting_template_id: None,
+                inherit_flags: 0,
+                water_id: None,
+                region_ids: Vec::new(),
+                image_space_id: None,
                 ref_count: 42,
             }],
             vec![WorldMeta {
@@ -3835,6 +4573,11 @@ mod tests {
                     owner_id: None,
                     owner_rank: None,
                     music_type_id: None,
+                    lighting_template_id: None,
+                    inherit_flags: 0,
+                    water_id: None,
+                    region_ids: Vec::new(),
+                    image_space_id: None,
                     ref_count: 17,
                 }],
                 grid_index: HashMap::from([((-18, 0), 0)]),
@@ -4372,7 +5115,7 @@ mod tests {
                 crit_damage: 18,
                 crit_mult: 1.0,
                 mod_ids: [Some(0x7101), Some(0x7102), Some(0x7103)],
-                mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)],
+                mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)], impact_data_set_id: None,
             },
         );
         let mut ammos = HashMap::new();
@@ -4654,6 +5397,11 @@ mod tests {
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
             ref_count: 54,
         });
         esm.worlds[0].grid_index.insert((0, 1), 0);
@@ -4756,7 +5504,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: None,
-                combat_style_id: None,
+                combat_style_id: None, class_id: None,
             },
         );
         esm.creatures.insert(
@@ -4864,7 +5612,7 @@ mod tests {
             }
         }
         let bytes = encode_esm_index(&esm);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), PACK_SCHEMA_VERSION);
         let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
         let q = dec.quests.values().next().unwrap();
         if let Some(st) = q.stages.first() {

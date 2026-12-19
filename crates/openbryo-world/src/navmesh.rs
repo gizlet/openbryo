@@ -2,9 +2,9 @@
 //! A* pathfinding across stitched interior/exterior cells (`NVEX`), and 2D funnel string-pulling.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
-use openbryo_formats::esm::NavMeshRecord;
+use openbryo_formats::esm::{EsmIndex, NavMeshRecord, NaviConnInfo, NaviMeshInfo};
 use openbryo_formats::math::Vec3;
 
 const SPATIAL_CELL_SIZE: f32 = 256.0;
@@ -48,6 +48,149 @@ impl PartialOrd for AStarNode {
     }
 }
 
+/// Whole-world `NAVI` (`NVMI` + `NVCI`) navigation-mesh connectivity graph for cross-cell routing.
+#[derive(Clone, Debug, Default)]
+pub struct NaviGraph {
+    pub version: u32,
+    pub infos: HashMap<u32, NaviMeshInfo>,
+    pub conns: HashMap<u32, NaviConnInfo>,
+    /// Teleport door `REFR` FormID -> `NAVM` FormIDs referencing it in `NVCI::doors`.
+    door_to_navms: HashMap<u32, Vec<u32>>,
+    /// Bidirectional `XTEL` teleport door pairing (`door_a -> door_b`).
+    door_pairs: HashMap<u32, u32>,
+}
+
+impl NaviGraph {
+    /// Build a `NaviGraph` from `EsmIndex::navmesh_info` and `EsmIndex::door_portals`.
+    pub fn from_esm(esm: &EsmIndex) -> Self {
+        let mut g = Self::default();
+        if let Some(navi) = esm.navmesh_info.as_ref() {
+            g.version = navi.version;
+            g.infos.reserve(navi.infos.len());
+            for info in &navi.infos {
+                g.infos.insert(info.navmesh_id, *info);
+            }
+            g.conns.reserve(navi.conns.len());
+            for cn in &navi.conns {
+                for &door_id in &cn.doors {
+                    if door_id != 0 {
+                        g.door_to_navms
+                            .entry(door_id)
+                            .or_default()
+                            .push(cn.navmesh_id);
+                    }
+                }
+                g.conns.insert(cn.navmesh_id, cn.clone());
+            }
+        }
+        g.door_pairs.reserve(esm.door_portals.len() * 2);
+        for dp in &esm.door_portals {
+            if dp.door_ref_id != 0 && dp.dest_door_ref_id != 0 {
+                g.door_pairs.insert(dp.door_ref_id, dp.dest_door_ref_id);
+                g.door_pairs.insert(dp.dest_door_ref_id, dp.door_ref_id);
+            }
+        }
+        g
+    }
+
+    /// Find a navmesh FormID route from `from_nm` to `to_nm` via BFS across `NVCI` preferred,
+    /// connected, and `XTEL`-linked door edges.
+    pub fn find_navmesh_route(&self, from_nm: u32, to_nm: u32) -> Option<Vec<u32>> {
+        let empty = HashSet::new();
+        self.find_navmesh_route_filtered(from_nm, to_nm, &empty, &empty)
+    }
+
+    /// Same as [`Self::find_navmesh_route`], skipping navmeshes in `disabled_navmeshes` and
+    /// teleport doors in `disabled_doors`.
+    pub fn find_navmesh_route_filtered(
+        &self,
+        from_nm: u32,
+        to_nm: u32,
+        disabled_navmeshes: &HashSet<u32>,
+        disabled_doors: &HashSet<u32>,
+    ) -> Option<Vec<u32>> {
+        if from_nm == 0 || to_nm == 0 {
+            return None;
+        }
+        if disabled_navmeshes.contains(&from_nm) || disabled_navmeshes.contains(&to_nm) {
+            return None;
+        }
+        if from_nm == to_nm {
+            return Some(vec![from_nm]);
+        }
+        if !self.infos.contains_key(&from_nm) && !self.conns.contains_key(&from_nm) {
+            return None;
+        }
+        let mut parent: HashMap<u32, u32> = HashMap::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        parent.insert(from_nm, 0);
+        queue.push_back(from_nm);
+
+        let try_push = |next: u32,
+                            cur: u32,
+                            parent: &mut HashMap<u32, u32>,
+                            queue: &mut VecDeque<u32>|
+         -> bool {
+            if next == 0 || disabled_navmeshes.contains(&next) || parent.contains_key(&next) {
+                return false;
+            }
+            parent.insert(next, cur);
+            if next == to_nm {
+                return true;
+            }
+            queue.push_back(next);
+            false
+        };
+
+        while let Some(cur) = queue.pop_front() {
+            let Some(cn) = self.conns.get(&cur) else {
+                continue;
+            };
+            // Explore preferred links before regular connected links, then XTEL door links.
+            for &nb in cn.preferred.iter().chain(cn.connected.iter()) {
+                if try_push(nb, cur, &mut parent, &mut queue) {
+                    return Some(reconstruct_navi_route(&parent, from_nm, to_nm));
+                }
+            }
+            for &door_id in &cn.doors {
+                if door_id == 0 || disabled_doors.contains(&door_id) {
+                    continue;
+                }
+                if let Some(&dest_door) = self.door_pairs.get(&door_id) {
+                    if disabled_doors.contains(&dest_door) {
+                        continue;
+                    }
+                    if let Some(dst_navms) = self.door_to_navms.get(&dest_door) {
+                        for &nb in dst_navms {
+                            if try_push(nb, cur, &mut parent, &mut queue) {
+                                return Some(reconstruct_navi_route(&parent, from_nm, to_nm));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn reconstruct_navi_route(parent: &HashMap<u32, u32>, from_nm: u32, to_nm: u32) -> Vec<u32> {
+    let mut path = vec![to_nm];
+    let mut cur = to_nm;
+    while cur != from_nm {
+        let Some(&prev) = parent.get(&cur) else {
+            break;
+        };
+        if prev == 0 {
+            break;
+        }
+        path.push(prev);
+        cur = prev;
+    }
+    path.reverse();
+    path
+}
+
 /// Unified per-scene NavMesh graph supporting sub-millisecond A* pathfinding + funnel smoothing.
 #[derive(Clone, Debug, Default)]
 pub struct NavMeshGraph {
@@ -59,6 +202,8 @@ pub struct NavMeshGraph {
     pub disabled_navmeshes: HashSet<u32>,
     /// Runtime-disabled linked path point / portal refs toggled via `DisableLinkedPathPoints`/`EnableLinkedPathPoints`.
     pub disabled_path_links: HashSet<u32>,
+    /// Global triangle index -> `NVDP` door/portal reference FormIDs bound to that triangle.
+    tri_path_links: HashMap<u32, Vec<u32>>,
 }
 
 impl NavMeshGraph {
@@ -84,6 +229,7 @@ impl NavMeshGraph {
         let mut vertices = Vec::with_capacity(total_verts);
         let mut triangles = Vec::with_capacity(total_tris);
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut tri_path_links: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut external_links_stitched = 0usize;
 
         let mut vert_offset = 0u32;
@@ -160,6 +306,15 @@ impl NavMeshGraph {
                 });
             }
 
+            for dp in &rec.door_portals {
+                if dp.door_ref_id != 0 && (dp.tri_idx as usize) < local_t_len {
+                    tri_path_links
+                        .entry(tri_offset + dp.tri_idx as u32)
+                        .or_default()
+                        .push(dp.door_ref_id);
+                }
+            }
+
             vert_offset += local_v_len as u32;
             tri_offset += local_t_len as u32;
         }
@@ -171,6 +326,7 @@ impl NavMeshGraph {
             external_links_stitched,
             disabled_navmeshes: HashSet::new(),
             disabled_path_links: HashSet::new(),
+            tri_path_links,
         }
     }
 
@@ -196,6 +352,31 @@ impl NavMeshGraph {
 
     pub fn is_path_link_enabled(&self, ref_id: u32) -> bool {
         !self.disabled_path_links.contains(&ref_id)
+    }
+
+    /// Associate a triangle index with a runtime path-link / portal reference FormID
+    /// (checked against [`Self::disabled_path_links`] during [`Self::find_path`]).
+    pub fn bind_path_link(&mut self, tri_idx: usize, ref_id: u32) {
+        if ref_id != 0 && tri_idx < self.triangles.len() {
+            self.tri_path_links
+                .entry(tri_idx as u32)
+                .or_default()
+                .push(ref_id);
+        }
+    }
+
+    #[inline]
+    fn is_triangle_link_blocked(&self, tri_idx: u32, from_navm: u32, to_navm: u32) -> bool {
+        if self.disabled_path_links.is_empty() {
+            return false;
+        }
+        if from_navm != to_navm && self.disabled_path_links.contains(&to_navm) {
+            return true;
+        }
+        if let Some(links) = self.tri_path_links.get(&tri_idx) {
+            return links.iter().any(|id| self.disabled_path_links.contains(id));
+        }
+        false
     }
 
     pub fn is_empty(&self) -> bool {
@@ -359,6 +540,13 @@ impl NavMeshGraph {
                 if !self.disabled_navmeshes.is_empty()
                     && self.disabled_navmeshes.contains(&self.triangles[ni].navm_form_id)
                 {
+                    continue;
+                }
+                if self.is_triangle_link_blocked(
+                    nb_u32,
+                    self.triangles[ci].navm_form_id,
+                    self.triangles[ni].navm_form_id,
+                ) {
                     continue;
                 }
                 let step_cost = dist_3d(cur_centroid, self.triangles[ni].centroid).max(1.0);
@@ -735,7 +923,7 @@ mod tests {
             cell_id: 1,
             vertices: verts,
             triangles: tris,
-            external_conns: Vec::new(),
+            external_conns: Vec::new(), door_portals: Vec::new()
         };
         let graph = NavMeshGraph::from_records(&[nav]);
         let path = graph.find_path(Vec3::new(20.0, 50.0, 0.0), Vec3::new(250.0, 280.0, 0.0));
@@ -768,7 +956,7 @@ mod tests {
                 flags: 0,
                 target_navm_id: 0x200,
                 target_tri: 0,
-            }],
+            }], door_portals: Vec::new()
         };
         let nav_b = NavMeshRecord {
             form_id: 0x200,
@@ -784,7 +972,7 @@ mod tests {
                 flags: 0,
                 target_navm_id: 0x100,
                 target_tri: 0,
-            }],
+            }], door_portals: Vec::new()
         };
         let graph = NavMeshGraph::from_records(&[nav_a, nav_b]);
         assert_eq!(graph.external_link_count(), 2);

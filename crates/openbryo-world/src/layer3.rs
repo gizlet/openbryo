@@ -1956,6 +1956,7 @@ pub struct WeatherEngine {
     pub previous_weather_id: Option<u32>,
     pub override_weather_id: Option<u32>,
     pub active_climate_id: Option<u32>,
+    pub active_region_id: Option<u32>,
     pub blend: f32,
     pub transition_secs: f32,
     pub default_weather_id: u32,
@@ -1968,6 +1969,7 @@ impl Default for WeatherEngine {
             previous_weather_id: None,
             override_weather_id: None,
             active_climate_id: None,
+            active_region_id: None,
             blend: 1.0,
             transition_secs: 4.0,
             default_weather_id: 0x0012_37D7,
@@ -1996,6 +1998,7 @@ impl WeatherEngine {
             previous_weather_id: None,
             override_weather_id: None,
             active_climate_id: None,
+            active_region_id: None,
             blend: 1.0,
             transition_secs: 4.0,
             default_weather_id: default_id,
@@ -2033,6 +2036,96 @@ impl WeatherEngine {
             self.active_weather_id = wid;
             self.blend = if immediate { 1.0 } else { 0.0 };
         }
+    }
+
+    /// Select weather from the highest-priority `REGN::RDWT` covering `(x, y)` in `world`
+    /// (respecting optional non-zero `global_id` gates via `eval_global`), falling back to
+    /// [`Self::set_world_climate`] (`CLMT`) when no overlapping region provides weather.
+    pub fn set_region_weather<F>(
+        &mut self,
+        esm: &EsmIndex,
+        world: &openbryo_formats::esm::WorldMeta,
+        x: f32,
+        y: f32,
+        eval_global: F,
+        immediate: bool,
+    ) where
+        F: Fn(u32) -> f32,
+    {
+        let gx = (x / 4096.0).floor() as i32;
+        let gy = (y / 4096.0).floor() as i32;
+        let cell_regions: &[u32] = world
+            .grid_index
+            .get(&(gx, gy))
+            .map(|&idx| world.cells[idx].region_ids.as_slice())
+            .unwrap_or(&[]);
+        if !self.apply_region_weather_list(esm, world.form_id, cell_regions, x, y, eval_global, immediate) {
+            let left_region = self.active_region_id.take().is_some();
+            if left_region {
+                self.active_climate_id = None;
+            }
+            self.set_world_climate(esm, world, immediate);
+        }
+    }
+
+    /// Evaluate `REGN::RDWT` weather entries for an explicit `cell_regions` slice (`CELL::XCLR`).
+    /// Returns `true` if a region weather was matched and applied.
+    pub fn apply_region_weather_list<F>(
+        &mut self,
+        esm: &EsmIndex,
+        world_id: u32,
+        cell_regions: &[u32],
+        x: f32,
+        y: f32,
+        eval_global: F,
+        immediate: bool,
+    ) -> bool
+    where
+        F: Fn(u32) -> f32,
+    {
+        let regions = esm.regions_at(world_id, cell_regions, x, y);
+        let mut best: Option<(u8, u32, u32)> = None;
+        for regn in regions {
+            let picked = regn
+                .weathers
+                .iter()
+                .filter(|we| {
+                    we.chance > 0
+                        && esm.weathers.contains_key(&we.weather_id)
+                        && we
+                            .global_id
+                            .map(|gid| eval_global(gid).abs() > 1e-4)
+                            .unwrap_or(true)
+                })
+                .max_by(|a, b| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| a.chance.cmp(&b.chance))
+                        .then_with(|| b.weather_id.cmp(&a.weather_id))
+                });
+            if let Some(we) = picked {
+                let replace = best
+                    .map(|(bp, br, _)| we.priority > bp || (we.priority == bp && regn.form_id < br))
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((we.priority, regn.form_id, we.weather_id));
+                }
+            }
+        }
+        let Some((_, rid, wid)) = best else {
+            return false;
+        };
+        if self.active_region_id == Some(rid) && self.default_weather_id == wid {
+            return true;
+        }
+        self.active_region_id = Some(rid);
+        self.default_weather_id = wid;
+        if self.override_weather_id.is_none() && self.active_weather_id != wid {
+            self.previous_weather_id = Some(self.active_weather_id);
+            self.active_weather_id = wid;
+            self.blend = if immediate { 1.0 } else { 0.0 };
+        }
+        true
     }
 
     /// Trigger a smooth (or immediate) weather override (`ForceWeather` / `SetWeather`).
@@ -2436,8 +2529,8 @@ mod tests {
         esm.projectiles.insert(0x4001, ProjRecord { form_id: 0x4001, edid: "TestPlasma".into(), full_name: "Plasma".into(), flags: 0x0002, proj_type: 1, gravity: 0.4, speed: 900.0, range: 3000.0, light_id: None, explosion_id: Some(0x4002), impact_force: 10.0, explosion_proximity: 0.0, explosion_timer: 0.0 });
         esm.body_part_datas.insert(0x5001, BptdRecord { form_id: 0x5001, edid: "DefaultBodyPartData".into(), model: None, parts: vec![BodyPartEntry { name: "Head".into(), node_name: "Head".into(), vats_target: "Head".into(), ik_data_start: String::new(), damage_mult: 2.0, flags: 1, part_type: 1, health_percent: 20, actor_value: 25, to_hit_chance: 60 }] });
         esm.form_lists.insert(0x6100, FormListRecord { form_id: 0x6100, edid: "RepairPistols".into(), entries: vec![0x7001, 0x7002] });
-        esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3] });
-        esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3] });
+        esm.weapons.insert(0x7001, WeaponRecord { form_id: 0x7001, edid: "Weap9mm".into(), full_name: "9mm Pistol".into(), model: None, ammo_id: None, value: 100, health: 120, weight: 1.5, base_damage: 16, clip_size: 13, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: Some(0x4001), enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 16, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3], impact_data_set_id: None });
+        esm.weapons.insert(0x7002, WeaponRecord { form_id: 0x7002, edid: "WeapSpare".into(), full_name: "Spare Pistol".into(), model: None, ammo_id: None, value: 80, health: 100, weight: 1.5, base_damage: 12, clip_size: 10, anim_type: 3, anim_mult: 1.0, reach: 1.0, min_spread: 0.5, spread: 1.0, fire_sound_id: None, dry_fire_sound_id: None, equip_sound_id: None, projectile_id: None, enchantment_id: None, repair_list_id: Some(0x6100), crit_damage: 12, crit_mult: 1.0, mod_ids: [None; 3], mod_effects: [(0, 0.0); 3], impact_data_set_id: None });
         esm.weathers.insert(0x8001, WthrRecord { form_id: 0x8001, edid: "NVWastelandGS".into(), sky_upper: WthrColorSlots { sunrise: [80, 90, 140, 255], day: [60, 120, 220, 255], sunset: [140, 80, 70, 255], night: [10, 16, 36, 255] }, fog: WthrColorSlots { sunrise: [180, 140, 100, 255], day: [210, 190, 160, 255], sunset: [200, 120, 80, 255], night: [20, 24, 40, 255] }, clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 400.0, fog_day_far: 9500.0, fog_night_near: 300.0, fog_night_far: 6000.0, wind_speed: 24, cloud_speed: 10, trans_delta: 8, sun_glare: 100, sun_damage: 0, precip_flags: 0 });
         esm.weathers.insert(0x8002, WthrRecord { form_id: 0x8002, edid: "HVDustStorm".into(), sky_upper: WthrColorSlots::default(), fog: WthrColorSlots::default(), clouds_lower: WthrColorSlots::default(), ambient: WthrColorSlots::default(), sunlight: WthrColorSlots::default(), sun: WthrColorSlots::default(), stars: WthrColorSlots::default(), sky_lower: WthrColorSlots::default(), horizon: WthrColorSlots::default(), clouds_upper: WthrColorSlots::default(), fog_day_near: 250.0, fog_day_far: 2400.0, fog_night_near: 200.0, fog_night_far: 2000.0, wind_speed: 220, cloud_speed: 180, trans_delta: 12, sun_glare: 40, sun_damage: 0, precip_flags: 2 });
 
@@ -2478,7 +2571,7 @@ mod tests {
             fog_color: [0.5; 3], fog_near: 1000.0, fog_far: 5000.0, batches: Vec::new(), point_lights: Vec::new(),
             doors: Vec::new(), actors: vec![raider], world_items: Vec::new(), containers: Vec::new(), activators: Vec::new(),
             terminals: Vec::new(), furniture: Vec::new(), target_bottles: Vec::new(), navmeshes: Vec::new(), markers: Vec::new(),
-            triggers: Vec::new(), building_footprints: Vec::new(), water: None, collider,
+            triggers: Vec::new(), building_footprints: Vec::new(), water: None, extra_water_planes: Vec::new(), collider,
             default_camera: CameraSpawn { pos: Vec3::new(0.0, 0.0, 100.0), yaw_deg: 0.0, pitch_deg: 0.0 },
             stats: SceneStats::default(),
         };

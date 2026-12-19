@@ -12,6 +12,7 @@ mod frontend_test;
 mod living_world_test;
 mod m4_test;
 mod m5_test;
+mod m7_test;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
@@ -32,7 +33,10 @@ use std::time::Instant;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::dds::decode_dds;
-use openbryo_formats::esm::{discover_plugins_txt, EsmIndex, FurnitureKind};
+use openbryo_formats::esm::{
+    discover_plugins_txt, EsmIndex, FurnitureKind, IMPACT_MAT_GLASS, IMPACT_MAT_ORGANIC,
+    IMPACT_MAT_STONE,
+};
 use openbryo_formats::lip::{parse_fnv_lip, periodic_eye_blink, LipPose, LipTrack};
 use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
 use openbryo_formats::math::{Aabb, Frustum, Vec3};
@@ -238,6 +242,7 @@ struct CliArgs {
     test_engine_b2: bool,
     test_engine_b3: bool,
     test_playthrough: bool,
+    test_m7: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -274,6 +279,7 @@ impl CliArgs {
             || self.test_engine_b2
             || self.test_engine_b3
             || self.test_playthrough
+            || self.test_m7
     }
 }
 
@@ -336,6 +342,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_engine_b2 = false;
     let mut test_engine_b3 = false;
     let mut test_playthrough = false;
+    let mut test_m7 = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -473,6 +480,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-engine-b2" => test_engine_b2 = true,
             "--test-engine-b3" => test_engine_b3 = true,
             "--test-playthrough" => test_playthrough = true,
+            "--test-m7" => test_m7 = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -544,6 +552,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_engine_b2,
         test_engine_b3,
         test_playthrough,
+        test_m7,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -1320,6 +1329,7 @@ pub(crate) struct MessageBoxState {
     pub body: String,
     pub buttons: Vec<String>,
     pub selected: usize,
+    pub icon_path: Option<String>,
 }
 
 impl MessageBoxState {
@@ -1329,6 +1339,7 @@ impl MessageBoxState {
             body: self.body.clone(),
             buttons: self.buttons.clone(),
             selected: self.selected,
+            icon_path: self.icon_path.clone(),
         }
     }
 }
@@ -1367,6 +1378,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                     .to_string(),
                 buttons: vec!["收下装备并继续".to_string()],
                 selected: 0,
+                icon_path: esm_mesg.and_then(|m| esm.resolve_message_icon(m)).map(str::to_string),
             }
         }
         UiLang::En => {
@@ -1393,6 +1405,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                 ),
                 buttons,
                 selected: 0,
+                icon_path: esm_mesg.and_then(|m| esm.resolve_message_icon(m)).map(str::to_string),
             }
         }
     }
@@ -1513,6 +1526,46 @@ enum AppOverlay {
     },
 }
 
+impl AppOverlay {
+    /// Map this active overlay to its canonical Fallout: New Vegas `MenuMode` ID (`None` for live gameplay/title).
+    fn menu_mode_id(&self) -> Option<u32> {
+        match self {
+            Self::None
+            | Self::MainMenu(_)
+            | Self::IntroCinematic(_)
+            | Self::IntroVideo(_) => None,
+            Self::MessageBox(_) => Some(1001),
+            Self::PipBoy(_) => Some(1002),
+            Self::Loot(_) | Self::Pickpocket(_) | Self::CompanionTransfer(_) => Some(1008),
+            Self::Dialogue(_) => Some(1009),
+            Self::SleepWait(_) => Some(1012),
+            Self::Pause(_)
+            | Self::Cheats(_)
+            | Self::SaveLoad(_)
+            | Self::Settings(_)
+            | Self::Death(_) => Some(1013),
+            Self::Lockpick(_) => Some(1014),
+            Self::LevelUp(_) => Some(1027),
+            Self::WeaponMod(_) => Some(1034),
+            Self::CharGen(cg) => match cg.hook_mode {
+                Some(CharGenHookRequest::Name) => Some(1034),
+                Some(CharGenHookRequest::Special { .. }) => Some(1060),
+                Some(CharGenHookRequest::Race)
+                | Some(CharGenHookRequest::TagSkills { .. })
+                | Some(CharGenHookRequest::Traits)
+                | None => Some(1036),
+            },
+            Self::Barter { .. } => Some(1053),
+            Self::Vats { .. } => Some(1056),
+            Self::Terminal(_) => Some(1057),
+            Self::CompanionWheel(_) => Some(1075),
+            Self::Craft(_) => Some(1077),
+            Self::Caravan(_) => Some(1083),
+            Self::Casino { .. } => Some(1085),
+        }
+    }
+}
+
 /// Build a `MessageBoxState` directly from a real `FalloutNV.esm` `MESG` FormID triggered by
 /// an `SCDA` `ShowMessage` opcode (with localized fallback title/buttons).
 pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) -> MessageBoxState {
@@ -1533,11 +1586,13 @@ pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) ->
         } else {
             vec![lang.pick("OK", "确定").to_string()]
         };
+        let icon_path = esm.resolve_message_icon(m).map(str::to_string);
         MessageBoxState {
             title,
             body,
             buttons,
             selected: 0,
+            icon_path,
         }
     } else {
         MessageBoxState {
@@ -1545,6 +1600,7 @@ pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) ->
             body: format!("Message 0x{mesg_id:08x}"),
             buttons: vec![lang.pick("OK", "确定").to_string()],
             selected: 0,
+            icon_path: None,
         }
     }
 }
@@ -4129,6 +4185,21 @@ fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, rpg: &RpgState) -> String 
         .unwrap_or_else(|| "sound\\fx\\wpn\\pistol_10mm\\wpn_pistol10mm_firedry.wav".into())
 }
 
+fn resolve_weapon_impact_wav(
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    material_idx: usize,
+) -> Option<String> {
+    let wid = rpg.equipped_weapon?;
+    let path = esm.resolve_weapon_impact_sound(wid, material_idx)?;
+    if path.ends_with(".wav") && vfs.exists(path) {
+        Some(path.to_string())
+    } else {
+        vfs.find_first_with_prefix(path, ".wav")
+    }
+}
+
 fn resolve_sfx_fallback(vfs: &Vfs, candidates: &[&str]) -> Option<String> {
     for &c in candidates {
         if c.ends_with(".wav") && vfs.exists(c) {
@@ -6515,6 +6586,14 @@ fn main() {
         if let Err(e) = engine_b3_test::run_test_engine_b3(packed.as_ref(), &vfs, &esm, &args.data_dir)
         {
             eprintln!("Engine Phase B.3 E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.test_m7 {
+        if let Err(e) = m7_test::run_test_m7(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M7a E2E verification FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -11832,6 +11911,7 @@ fn main() {
                             if matches!(hook_mode, Some(CharGenHookRequest::Race)) {
                                 let mm_out = director.dispatch_menu_mode(
                                     1036,
+                                    dt,
                                     scene,
                                     &esm,
                                     &mut rpg,
@@ -11933,6 +12013,7 @@ fn main() {
                                     }
                                     let mm_out = director.dispatch_menu_mode(
                                         1036,
+                                        dt,
                                         scene,
                                         &esm,
                                         &mut rpg,
@@ -14705,6 +14786,22 @@ fn main() {
             AppOverlay::None => {}
         }
 
+        // Tick `Begin MenuMode` scripts (quests + enabled scene objects/actors) with real `dt` while open.
+        if let Some(menu_id) = overlay.menu_mode_id() {
+            let mm_out = director.dispatch_menu_mode(
+                menu_id,
+                dt,
+                scene,
+                &esm,
+                &mut rpg,
+                radiant,
+                runtimes,
+                player.foot_pos,
+                hour,
+            );
+            deferred_dir_out.merge(mm_out);
+        }
+
         // Apply any side effects emitted by dialogue/chargen scripts (`deferred_dir_out`).
         for sp in deferred_dir_out.speech_starts {
             dispatch_scene_speech(
@@ -15988,6 +16085,11 @@ fn main() {
                                     0.30,
                                     0.30,
                                 ));
+                                if let Some(sfx) =
+                                    resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_ORGANIC)
+                                {
+                                    audio.play_vfs_wav(&vfs, &sfx, 0.72);
+                                }
                                 let crip_tag = if hit.crippled_limb {
                                     if lang.is_zh() {
                                         format!(" · {}残废!", hit.limb.short_zh())
@@ -16143,7 +16245,9 @@ fn main() {
                                     0.26,
                                     0.26,
                                 ));
-                                if let Some(sfx) = glass_shatter_wav.as_deref() {
+                                let bottle_sfx =
+                                    resolve_weapon_impact_wav(&vfs, &esm, &rpg, IMPACT_MAT_GLASS);
+                                if let Some(sfx) = bottle_sfx.as_deref().or(glass_shatter_wav.as_deref()) {
                                     audio.play_vfs_wav(&vfs, sfx, 0.88);
                                 }
                                 if all_shattered {
@@ -16189,6 +16293,14 @@ fn main() {
                                             0.24,
                                             0.24,
                                         ));
+                                        if let Some(sfx) = resolve_weapon_impact_wav(
+                                            &vfs,
+                                            &esm,
+                                            &rpg,
+                                            IMPACT_MAT_STONE,
+                                        ) {
+                                            audio.play_vfs_wav(&vfs, &sfx, 0.55);
+                                        }
                                     }
                                 }
                             }
@@ -17117,6 +17229,22 @@ fn main() {
                     toast_msg = Some((bmsg, now + 3.6));
                 }
             }
+            if !scene.is_interior && !esm.regions.is_empty() {
+                if let Some(w) = scene
+                    .cell_form_id
+                    .and_then(|cid| esm.world_for_cell_id(cid))
+                    .or_else(|| esm.find_world(world_edid))
+                {
+                    weather_engine.set_region_weather(
+                        &esm,
+                        w,
+                        player.foot_pos.x,
+                        player.foot_pos.y,
+                        |gid| rpg.get_global(&esm, gid),
+                        false,
+                    );
+                }
+            }
             weather_engine.sync_from_rpg(rpg.forced_weather_id);
             weather_engine.step(dt);
 
@@ -17730,6 +17858,7 @@ fn main() {
                     if matches!(hook, CharGenHookRequest::Race) {
                         let _ = director.dispatch_menu_mode(
                             1036,
+                            0.0,
                             scene,
                             &esm,
                             &mut rpg,
@@ -18678,7 +18807,20 @@ fn apply_world_environment(
         .and_then(|cid| esm.world_for_cell_id(cid))
         .or_else(|| esm.find_world(world_edid));
     if let Some(w) = world {
-        weather_engine.set_world_climate(esm, w, immediate);
+        let fx = scene.default_camera.pos.x;
+        let fy = scene.default_camera.pos.y;
+        if !esm.regions.is_empty() {
+            weather_engine.set_region_weather(
+                esm,
+                w,
+                fx,
+                fy,
+                |gid| esm.globals.get(&gid).map(|g| g.value).unwrap_or(0.0),
+                immediate,
+            );
+        } else {
+            weather_engine.set_world_climate(esm, w, immediate);
+        }
         director.set_world_image_space(esm.resolve_world_image_space(w));
     }
 }
@@ -18960,6 +19102,8 @@ fn build_casino_ui(
         casino_name: sess.casino_name.clone(),
         active_tab: sess.active_game as u8,
         chips: st.chips,
+        chip_name: sess.chip_name.clone(),
+        chip_icon: sess.chip_icon.clone(),
         caps: rpg.caps,
         net_winnings: st.net_winnings,
         max_winnings: sess.max_winnings,

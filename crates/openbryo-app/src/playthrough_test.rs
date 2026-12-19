@@ -505,6 +505,7 @@ fn run_chapter1_playthrough(
                     hooks_seen.push("Race");
                     let _ = director.dispatch_menu_mode(
                         1036,
+                        0.0,
                         &doc_scene,
                         esm,
                         &mut rpg,
