@@ -948,7 +948,7 @@ pub fn run_test_m7b(
     synth.notes.insert(
         3,
         NoteRecord {
-            form_id: 3, edid: "N1".into(), full_name: "便签".into(), note_type: 1, text: "内容".into(),
+            form_id: 3, edid: "N1".into(), full_name: "便签".into(), note_type: 1, text: "内容".into(), tnam_form_id: None,
         },
     );
     let enc = encode_esm_index(&synth);

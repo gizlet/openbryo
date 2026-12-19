@@ -34,6 +34,110 @@ pub enum NifAlphaMode {
     Additive,
 }
 
+/// Compact per-vertex dismemberment limb-part bitmask (`NifSkinBinding::body_part_mask`).
+/// Bits `0..=5` mirror `esm::LIMB_MASK_*`; bits `6..=7` distinguish embedded stump/torso gore caps.
+pub const NIF_PART_HEAD: u8 = 0x01;
+pub const NIF_PART_TORSO: u8 = 0x02;
+pub const NIF_PART_LEFT_ARM: u8 = 0x04;
+pub const NIF_PART_RIGHT_ARM: u8 = 0x08;
+pub const NIF_PART_LEFT_LEG: u8 = 0x10;
+pub const NIF_PART_RIGHT_LEG: u8 = 0x20;
+/// `BSDismemberBodyPartType` `101..=113` (`BP_SECTIONCAP_*`): severed-limb stump cap on the body.
+pub const NIF_PART_SECTION_CAP: u8 = 0x40;
+/// `BSDismemberBodyPartType` `201..=213` (`BP_TORSOCAP_*`): detached-limb gore cap.
+pub const NIF_PART_TORSO_CAP: u8 = 0x80;
+
+/// Map a Bethesda Fallout 3 / New Vegas `BSDismemberSkinInstance` `BSDismemberBodyPartType`
+/// value (`0..=13`, `101..=113` section caps, `201..=213` torso caps, `1000..=12000` torso sections)
+/// to our compact `NIF_PART_*` bitmask.
+#[inline]
+pub const fn dismember_body_part_to_mask(body_part: u16) -> u8 {
+    const fn base_limb(p: u16) -> u8 {
+        match p {
+            0 => NIF_PART_TORSO,
+            1 | 2 | 13 => NIF_PART_HEAD,
+            3 | 4 => NIF_PART_LEFT_ARM,
+            5 | 6 => NIF_PART_RIGHT_ARM,
+            7 | 8 | 9 => NIF_PART_LEFT_LEG,
+            10 | 11 | 12 => NIF_PART_RIGHT_LEG,
+            _ => 0,
+        }
+    }
+    if body_part <= 13 {
+        base_limb(body_part)
+    } else if body_part >= 100 && body_part <= 113 {
+        let bit = base_limb(body_part - 100);
+        if bit != 0 {
+            bit | NIF_PART_SECTION_CAP
+        } else {
+            0
+        }
+    } else if body_part >= 200 && body_part <= 213 {
+        let bit = base_limb(body_part - 200);
+        if bit != 0 {
+            bit | NIF_PART_TORSO_CAP
+        } else {
+            0
+        }
+    } else if body_part >= 1000 && body_part % 1000 == 0 {
+        base_limb(body_part / 1000)
+    } else {
+        0
+    }
+}
+
+/// Fallback mapping from a lowercase Fallout skeleton bone name (e.g. `bip01 head`, `bip01 l forearm`)
+/// to our compact `NIF_PART_*` limb mask when `BSDismemberSkinInstance` partitions are absent.
+pub fn bone_name_to_limb_mask(bone_lower: &str) -> u8 {
+    let b = bone_lower;
+    if b.contains("head")
+        || b.contains("neck")
+        || b.contains("jaw")
+        || b.contains("eye")
+        || b.contains("lip")
+        || b.contains("cheek")
+        || b.contains("brow")
+        || b.contains("tongue")
+        || b.contains("brain")
+    {
+        return NIF_PART_HEAD;
+    }
+    let is_left = b.contains(" l ") || b.contains("_l_") || b.starts_with("l ") || b.contains("left");
+    let is_right = b.contains(" r ") || b.contains("_r_") || b.starts_with("r ") || b.contains("right");
+    if b.contains("upperarm")
+        || b.contains("forearm")
+        || b.contains("hand")
+        || b.contains("finger")
+        || b.contains("clavicle")
+        || b.contains("arm")
+        || b.contains("wrist")
+        || b.contains("pauldr")
+    {
+        if is_left {
+            return NIF_PART_LEFT_ARM;
+        }
+        if is_right {
+            return NIF_PART_RIGHT_ARM;
+        }
+    }
+    if b.contains("thigh")
+        || b.contains("calf")
+        || b.contains("foot")
+        || b.contains("toe")
+        || b.contains("leg")
+        || b.contains("knee")
+        || b.contains("shin")
+    {
+        if is_left {
+            return NIF_PART_LEFT_LEG;
+        }
+        if is_right {
+            return NIF_PART_RIGHT_LEG;
+        }
+    }
+    NIF_PART_TORSO
+}
+
 /// Lightweight per-mesh CPU skinning rig preserved for real-time `.kf` skeletal animation.
 #[derive(Clone, Debug)]
 pub struct NifSkinBinding {
@@ -45,6 +149,9 @@ pub struct NifSkinBinding {
     pub src_normals: Vec<Vec3>,
     /// Per-vertex up to 4 bone palette indices + quantized weights (summing to 255).
     pub weights: Vec<([u16; 4], [u8; 4])>,
+    /// Per-vertex `NIF_PART_*` body-part bitmask parsed from `BSDismemberSkinInstance` partitions
+    /// (with bone-name fallback), aligned 1:1 with `src_positions`.
+    pub body_part_mask: Vec<u8>,
 }
 
 /// Flattened mesh extracted from a NIF scene graph (already in NIF root or skeleton space).
@@ -1252,6 +1359,8 @@ struct ParsedSkinInstance {
     data_idx: i32,
     skin_partition_idx: i32,
     bones: Vec<i32>,
+    /// Trailing `(part_flags, body_part_type)` entries present on `BSDismemberSkinInstance`.
+    dismember_parts: Vec<(u16, u16)>,
 }
 
 struct ParsedSkinBone {
@@ -2525,11 +2634,14 @@ impl<'a> NifContext<'a> {
                         let bind_xf = sk.bone(bname)?;
                         let inv_bind = bind_xf.inverse();
                         let weights = vec![([0u16, 0, 0, 0], [255u8, 0, 0, 0]); positions.len()];
+                        let part_bit = bone_name_to_limb_mask(bname);
+                        let body_part_mask = vec![part_bit; positions.len()];
                         Some(NifSkinBinding {
                             bones: vec![(bname.to_string(), inv_bind)],
                             src_positions: positions.clone(),
                             src_normals: normals.clone(),
                             weights,
+                            body_part_mask,
                         })
                     });
                     (positions, normals, false, rigid_binding)
@@ -2652,31 +2764,58 @@ impl<'a> NifContext<'a> {
             }
         }
 
-        // Fallback: when `NiSkinData.has_vertex_weights == 0`, read per-vertex weights from `NiSkinPartition`.
-        if !any_weights
-            && inst.skin_partition_idx >= 0
+        // Read `NiSkinPartition` when needed for missing vertex weights OR `BSDismemberSkinInstance` limb tags.
+        let mut body_part_mask = vec![0u8; nv];
+        let has_skin_partition = inst.skin_partition_idx >= 0
             && (inst.skin_partition_idx as usize) < self.block_slices.len()
-            && self.block_type(inst.skin_partition_idx as usize) == "NiSkinPartition"
-        {
-            if let Ok(part_weights) = self.parse_skin_partition_weights(inst.skin_partition_idx as usize) {
-                for (vi, bone_idx, w) in part_weights {
-                    let idx = vi as usize;
-                    if idx >= nv || w <= 0.0 {
-                        continue;
+            && self.block_type(inst.skin_partition_idx as usize) == "NiSkinPartition";
+        if has_skin_partition && (!any_weights || !inst.dismember_parts.is_empty()) {
+            if let Ok((part_weights, part_verts)) =
+                self.parse_skin_partition_data(inst.skin_partition_idx as usize)
+            {
+                if !inst.dismember_parts.is_empty() {
+                    for (pi, &(_flags, bp_type)) in inst.dismember_parts.iter().enumerate() {
+                        let mask = dismember_body_part_to_mask(bp_type);
+                        if mask == 0 {
+                            continue;
+                        }
+                        if let Some(verts) = part_verts.get(pi) {
+                            for &gv in verts {
+                                let idx = gv as usize;
+                                if idx < nv {
+                                    // Prefer concrete limb tag over generic torso if a shared seam vertex spans two partitions.
+                                    if body_part_mask[idx] == 0
+                                        || body_part_mask[idx] == NIF_PART_TORSO
+                                    {
+                                        body_part_mask[idx] = mask;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let Some((pal_idx, comb)) = bone_to_pal.get(bone_idx as usize).and_then(|o| *o) else {
-                        continue;
-                    };
-                    if vert_influences[idx].iter().any(|&(p, _)| p == pal_idx) {
-                        continue;
+                }
+                if !any_weights {
+                    for (vi, bone_idx, w) in part_weights {
+                        let idx = vi as usize;
+                        if idx >= nv || w <= 0.0 {
+                            continue;
+                        }
+                        let Some((pal_idx, comb)) =
+                            bone_to_pal.get(bone_idx as usize).and_then(|o| *o)
+                        else {
+                            continue;
+                        };
+                        if vert_influences[idx].iter().any(|&(p, _)| p == pal_idx) {
+                            continue;
+                        }
+                        any_weights = true;
+                        let tp = comb.transform_point(src_pos[idx]);
+                        let tn = comb.transform_normal(src_nrm[idx]);
+                        acc_pos[idx] = acc_pos[idx].add(tp.scale(w));
+                        acc_nrm[idx] = acc_nrm[idx].add(tn.scale(w));
+                        w_sum[idx] += w;
+                        vert_influences[idx].push((pal_idx, w));
                     }
-                    any_weights = true;
-                    let tp = comb.transform_point(src_pos[idx]);
-                    let tn = comb.transform_normal(src_nrm[idx]);
-                    acc_pos[idx] = acc_pos[idx].add(tp.scale(w));
-                    acc_nrm[idx] = acc_nrm[idx].add(tn.scale(w));
-                    w_sum[idx] += w;
-                    vert_influences[idx].push((pal_idx, w));
                 }
             }
         }
@@ -2718,6 +2857,13 @@ impl<'a> NifContext<'a> {
                     b_w[0] = (b_w[0] as i32 + diff).clamp(0, 255) as u8;
                 }
             }
+            if body_part_mask[i] == 0 {
+                if let Some((dom_bone, _)) = palette_bones.get(b_idx[0] as usize) {
+                    body_part_mask[i] = bone_name_to_limb_mask(dom_bone);
+                } else {
+                    body_part_mask[i] = NIF_PART_TORSO;
+                }
+            }
             packed_weights.push((b_idx, b_w));
         }
 
@@ -2726,6 +2872,7 @@ impl<'a> NifContext<'a> {
             src_positions: src_pos.to_vec(),
             src_normals: src_nrm.to_vec(),
             weights: packed_weights,
+            body_part_mask,
         };
         Some((out_pos, out_nrm, binding))
     }
@@ -2740,17 +2887,37 @@ impl<'a> NifContext<'a> {
         for _ in 0..num_bones {
             bones.push(r.read_i32()?);
         }
+        let mut dismember_parts = Vec::new();
+        if self.block_type(idx) == "BSDismemberSkinInstance" && r.remaining() >= 4 {
+            if let Ok(num_parts) = r.read_u32() {
+                let count = (num_parts as usize).min(64);
+                dismember_parts.reserve(count);
+                for _ in 0..count {
+                    if r.remaining() < 4 {
+                        break;
+                    }
+                    let pflags = r.read_u16()?;
+                    let body_part = r.read_u16()?;
+                    dismember_parts.push((pflags, body_part));
+                }
+            }
+        }
         Ok(ParsedSkinInstance {
             data_idx,
             skin_partition_idx,
             bones,
+            dismember_parts,
         })
     }
 
-    fn parse_skin_partition_weights(&self, idx: usize) -> Result<Vec<(u16, u16, f32)>> {
+    fn parse_skin_partition_data(
+        &self,
+        idx: usize,
+    ) -> Result<(Vec<(u16, u16, f32)>, Vec<Vec<u16>>)> {
         let mut r = Reader::new(self.block_slices[idx]);
         let num_parts = r.read_u32()? as usize;
-        let mut out = Vec::new();
+        let mut out_weights = Vec::new();
+        let mut part_verts = Vec::with_capacity(num_parts.min(64));
         for _ in 0..num_parts.min(64) {
             let num_verts = r.read_u16()? as usize;
             let num_tris = r.read_u16()? as usize;
@@ -2762,10 +2929,14 @@ impl<'a> NifContext<'a> {
                 bones.push(r.read_u16()?);
             }
             let has_vmap = r.read_u8()? != 0;
-            let mut vmap = Vec::with_capacity(if has_vmap { num_verts } else { 0 });
+            let mut vmap = Vec::with_capacity(num_verts);
             if has_vmap {
                 for _ in 0..num_verts {
                     vmap.push(r.read_u16()?);
+                }
+            } else {
+                for lv in 0..num_verts {
+                    vmap.push(lv as u16);
                 }
             }
             let has_weights = r.read_u8()? != 0;
@@ -2798,21 +2969,22 @@ impl<'a> NifContext<'a> {
                 }
                 if has_weights && num_wpv > 0 {
                     for lv in 0..num_verts {
-                        let gv = if has_vmap { vmap[lv] } else { lv as u16 };
+                        let gv = vmap[lv];
                         for s in 0..num_wpv {
                             let w = weights[lv * num_wpv + s];
                             let local_b = bindices[lv * num_wpv + s] as usize;
                             if w > 1e-5 {
                                 if let Some(&gb) = bones.get(local_b) {
-                                    out.push((gv, gb, w));
+                                    out_weights.push((gv, gb, w));
                                 }
                             }
                         }
                     }
                 }
             }
+            part_verts.push(vmap);
         }
-        Ok(out)
+        Ok((out_weights, part_verts))
     }
 
     fn parse_skin_data(&self, idx: usize) -> Result<ParsedSkinData> {

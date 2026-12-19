@@ -193,6 +193,9 @@ pub struct SkinBatchRig {
     pub bone_indices: Vec<[u16; 4]>,
     /// Quantized weights (`0..=255`; all zeros = unskinned static vertex).
     pub bone_weights: Vec<[u8; 4]>,
+    /// Milestone M11: per-vertex `NIF_PART_*` body-part bitmask from `BSDismemberSkinInstance`
+    /// (empty on legacy v13–v28 `.obcell` packs, which fall back to bone-name mapping cleanly).
+    pub body_part_mask: Vec<u8>,
 }
 
 /// Complete CPU skeletal animation rig attached to an `ActorInstance`.
@@ -1734,6 +1737,149 @@ fn reskin_actor_with_world_slice_and_tri(
     (max_disp_sq.sqrt(), used_tri)
 }
 
+/// Resolve the `ANIO` Animated Object prop associated with an `IDLE` FormID (e.g. clipboard, wrench,
+/// broom, beer mug held during `PlayIdle` or Radiant `Work` packages).
+pub fn resolve_anio_for_idle<'a>(
+    esm: &'a EsmIndex,
+    idle_id: u32,
+) -> Option<&'a openbryo_formats::esm::AnioRecord> {
+    esm.anim_objects
+        .values()
+        .find(|a| a.idle_id == Some(idle_id))
+}
+
+/// Resolve an `ANIO` Animated Object prop by `IDLE` EDID (case-insensitive) for `PlayIdle` / `Work`.
+pub fn resolve_anio_for_idle_edid<'a>(
+    esm: &'a EsmIndex,
+    idle_edid: &str,
+) -> Option<&'a openbryo_formats::esm::AnioRecord> {
+    let idle = esm
+        .idles
+        .values()
+        .find(|i| i.edid.eq_ignore_ascii_case(idle_edid))?;
+    resolve_anio_for_idle(esm, idle.form_id)
+}
+
+/// Collapse vertices belonging to severed/exploded limbs (`dismembered_mask != 0`) onto their
+/// stump bone pivot in `out_batches`.
+///
+/// Produces zero-area degenerate triangles for dismembered limbs while revealing matching
+/// `BSDismemberSkinInstance` section-cap (`101..=113`) vertices — requiring **0 extra shaders**,
+/// **0 extra FBOs**, and **0 `discard`/`OpKill`** on Mali-G31!
+///
+/// Returns the number of collapsed vertices.
+pub fn apply_dismemberment_to_batches(
+    actor: &ActorInstance,
+    rig: &ActorSkinRig,
+    posed_world: Option<&[Transform]>,
+    dismembered_mask: u8,
+    out_batches: &mut Vec<Vec<Vertex>>,
+) -> usize {
+    if dismembered_mask == 0 {
+        return 0;
+    }
+    if out_batches.len() != actor.batches.len() {
+        out_batches.clear();
+        for b in &actor.batches {
+            out_batches.push(b.vertices.clone());
+        }
+    }
+
+    let lookup_bone_pos = |names: &[&str], fallback: [f32; 3]| -> [f32; 3] {
+        for &name in names {
+            if let Some(pw) = posed_world {
+                if let Some(ni) = rig.skeleton.find_node_index(name) {
+                    if let Some(xf) = pw.get(ni) {
+                        return xf.translation.to_array();
+                    }
+                }
+            }
+            if let Some(xf) = rig.skeleton.bone(name) {
+                return xf.translation.to_array();
+            }
+        }
+        fallback
+    };
+
+    let h = actor.local_height.max(60.0);
+    let pivot_head = lookup_bone_pos(&["bip01 neck", "bip01 spine2", "bip01 neck1"], [0.0, 0.0, h * 0.80]);
+    let pivot_torso = lookup_bone_pos(&["bip01 pelvis", "bip01 spine", "bip01"], [0.0, 0.0, h * 0.45]);
+    let pivot_larm = lookup_bone_pos(&["bip01 l clavicle", "bip01 l upperarm", "bip01 spine2"], [0.0, -10.0, h * 0.72]);
+    let pivot_rarm = lookup_bone_pos(&["bip01 r clavicle", "bip01 r upperarm", "bip01 spine2"], [0.0, 10.0, h * 0.72]);
+    let pivot_lleg = lookup_bone_pos(&["bip01 l thigh", "bip01 pelvis"], [0.0, -6.0, h * 0.44]);
+    let pivot_rleg = lookup_bone_pos(&["bip01 r thigh", "bip01 pelvis"], [0.0, 6.0, h * 0.44]);
+
+    let pivot_for_part = |part: u8| -> [f32; 3] {
+        if (part & openbryo_formats::nif::NIF_PART_HEAD) != 0 {
+            pivot_head
+        } else if (part & openbryo_formats::nif::NIF_PART_LEFT_ARM) != 0 {
+            pivot_larm
+        } else if (part & openbryo_formats::nif::NIF_PART_RIGHT_ARM) != 0 {
+            pivot_rarm
+        } else if (part & openbryo_formats::nif::NIF_PART_LEFT_LEG) != 0 {
+            pivot_lleg
+        } else if (part & openbryo_formats::nif::NIF_PART_RIGHT_LEG) != 0 {
+            pivot_rleg
+        } else {
+            pivot_torso
+        }
+    };
+
+    let mut collapsed = 0usize;
+    for (bi, (batch, brig)) in actor.batches.iter().zip(rig.batch_rigs.iter()).enumerate() {
+        let dst = &mut out_batches[bi];
+        if dst.len() != batch.vertices.len() {
+            *dst = batch.vertices.clone();
+        }
+        let has_explicit_mask = brig.body_part_mask.len() == dst.len();
+        let batch_is_head = is_head_skin_batch(batch.texture_path.as_deref())
+            || batch
+                .texture_path
+                .as_deref()
+                .map(|t| {
+                    let l = t.to_ascii_lowercase();
+                    l.contains("hair") || l.contains("eye") || l.contains("hat") || l.contains("helmet")
+                })
+                .unwrap_or(false);
+
+        for i in 0..dst.len() {
+            let part = if has_explicit_mask {
+                brig.body_part_mask[i]
+            } else if batch_is_head {
+                openbryo_formats::nif::NIF_PART_HEAD
+            } else if i < brig.bone_indices.len() {
+                let dom_idx = brig.bone_indices[i][0] as usize;
+                brig.bones
+                    .get(dom_idx)
+                    .map(|(bn, _)| openbryo_formats::nif::bone_name_to_limb_mask(bn))
+                    .unwrap_or(openbryo_formats::nif::NIF_PART_TORSO)
+            } else {
+                openbryo_formats::nif::NIF_PART_TORSO
+            };
+
+            let limb_bits = part & 0x3F;
+            let is_section_cap = (part & openbryo_formats::nif::NIF_PART_SECTION_CAP) != 0;
+            let is_torso_cap = (part & openbryo_formats::nif::NIF_PART_TORSO_CAP) != 0;
+
+            let should_collapse = if is_section_cap {
+                // Section cap (`101..=113`) stays hidden unless its limb was severed/exploded!
+                (limb_bits & dismembered_mask) == 0
+            } else if is_torso_cap {
+                // Detached-limb cap (`201..=213`) collapses with the severed limb.
+                true
+            } else {
+                (limb_bits & dismembered_mask) != 0
+            };
+
+            if should_collapse {
+                dst[i].pos = pivot_for_part(limb_bits);
+                collapsed += 1;
+            }
+        }
+    }
+    collapsed
+}
+
 fn is_head_skin_batch(tex_path: Option<&str>) -> bool {
     let Some(tex) = tex_path else {
         return true;
@@ -2082,6 +2228,7 @@ fn filter_first_person_arm_mesh(mesh: &NifMesh, skeleton: &NifSkeleton) -> NifMe
     let mut src_positions = Vec::new();
     let mut src_normals = Vec::new();
     let mut weights = Vec::new();
+    let mut body_part_mask = Vec::new();
     let mut indices = Vec::with_capacity(kept_tris.len() * 3);
 
     for tri in kept_tris {
@@ -2098,6 +2245,7 @@ fn filter_first_person_arm_mesh(mesh: &NifMesh, skeleton: &NifSkeleton) -> NifMe
                 src_positions.push(sb.src_positions[old_i]);
                 src_normals.push(sb.src_normals[old_i]);
                 weights.push(sb.weights[old_i]);
+                body_part_mask.push(sb.body_part_mask.get(old_i).copied().unwrap_or(0));
                 ni
             };
             indices.push(new_i);
@@ -2115,6 +2263,7 @@ fn filter_first_person_arm_mesh(mesh: &NifMesh, skeleton: &NifSkeleton) -> NifMe
         src_positions,
         src_normals,
         weights,
+        body_part_mask,
     });
     out
 }
@@ -4204,6 +4353,11 @@ fn merge_actor_batches(
                     bone_indices.push(bi);
                     bone_weights.push(bw);
                 }
+                let body_part_mask = if sb.body_part_mask.len() == b.vertices.len() {
+                    sb.body_part_mask
+                } else {
+                    vec![0u8; b.vertices.len()]
+                };
                 return SkinBatchRig {
                     bone_node_indices: vec![None; sb.bones.len()],
                     bones: sb.bones,
@@ -4211,6 +4365,7 @@ fn merge_actor_batches(
                     src_normals: sb.src_normals.into_iter().map(Vec3::to_array).collect(),
                     bone_indices,
                     bone_weights,
+                    body_part_mask,
                 };
             }
         }
@@ -4222,6 +4377,7 @@ fn merge_actor_batches(
             src_normals: b.vertices.iter().map(|v| v.normal).collect(),
             bone_indices: vec![[0u16; 4]; n],
             bone_weights: vec![[0u8; 4]; n],
+            body_part_mask: vec![0u8; n],
         }
     };
 
@@ -4270,6 +4426,7 @@ fn merge_actor_batches(
                 ex_rig.bone_indices.push(bi);
             }
             ex_rig.bone_weights.extend(rig.bone_weights);
+            ex_rig.body_part_mask.extend(rig.body_part_mask);
         } else {
             map.insert(key, (b, rig));
         }

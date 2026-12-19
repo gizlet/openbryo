@@ -403,6 +403,20 @@ pub fn read_voice_multi_plugin(
         }
     }
     if let (Some(q), Some(t)) = (quest_edid.filter(|s| !s.is_empty()), topic_edid.filter(|s| !s.is_empty())) {
+        let slot = ((info_id >> 24) & 0xFF) as usize;
+        let local_id = info_id & 0x00FF_FFFF;
+        if slot > 0 {
+            if let Some(pl) = esm.loaded_plugins.get(slot) {
+                let cand_local = fnv_voice_rel_path(pl, vt, q, t, local_id, resp_num);
+                if let Ok(bytes) = vfs.read(&cand_local) {
+                    return Some((bytes, Some(cand_local)));
+                }
+                let cand_full = fnv_voice_rel_path(pl, vt, q, t, info_id, resp_num);
+                if let Ok(bytes) = vfs.read(&cand_full) {
+                    return Some((bytes, Some(cand_full)));
+                }
+            }
+        }
         let plugins: Vec<&str> = if esm.loaded_plugins.is_empty() {
             vec!["falloutnv.esm"]
         } else {
@@ -471,6 +485,17 @@ fn decode_tabletop_radio_loop(path: &Path) -> Option<AudioClip> {
 const EMITTER_TAG_SOUN: u64 = 0x1000_0000_0000_0000;
 const EMITTER_TAG_REGN: u64 = 0x2000_0000_0000_0000;
 const EMITTER_TAG_RADIO: u64 = 0x3000_0000_0000_0000;
+const EMITTER_TAG_ASPC: u64 = 0x4000_0000_0000_0000;
+
+/// Resolve the active `ASPC` Acoustic Space record for `scene` (`CELL::XCAS`).
+pub fn resolve_scene_acoustic_space<'a>(
+    scene: &Scene,
+    esm: &'a EsmIndex,
+) -> Option<&'a openbryo_formats::esm::AspcRecord> {
+    scene
+        .acoustic_space_id
+        .and_then(|aid| esm.acoustic_spaces.get(&aid))
+}
 
 /// Throttled (~5 Hz) manager for placed `SOUN` emitters, `REGN::RDSD` ambient beds/one-shots,
 /// and 3D proximity tabletop world radios, plus NPC footstep stride fallback.
@@ -594,6 +619,33 @@ impl WorldAmbienceState {
                         sr.base_pitch_rate(),
                         AudioBus::Sfx,
                     );
+                }
+            }
+        }
+
+        // 2b. Milestone M11: `CELL::XCAS` -> `ASPC` Acoustic Space room-tone ambience loop.
+        if let Some(aspc) = resolve_scene_acoustic_space(scene, esm) {
+            if let Some(sid) = aspc.sound_for_hour(listener.hour) {
+                if let Some(sr) = esm.sounds.get(&sid) {
+                    if !(listener.submerged && sr.mute_when_submerged()) && keep_ids.len() < 8 {
+                        let gain = (0.28 * sr.static_gain() * if listener.submerged { 0.35 } else { 1.0 })
+                            .clamp(0.0, 0.45);
+                        if gain > 0.002 {
+                            let eid = EMITTER_TAG_ASPC | u64::from(sid);
+                            if !keep_ids.contains(&eid) {
+                                keep_ids.push(eid);
+                                audio.upsert_vfs_loop_emitter(
+                                    vfs,
+                                    eid,
+                                    &sr.filename,
+                                    gain,
+                                    gain,
+                                    sr.base_pitch_rate(),
+                                    AudioBus::Sfx,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

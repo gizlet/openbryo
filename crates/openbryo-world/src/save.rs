@@ -15,7 +15,7 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 13;
+pub const SAVE_FORMAT_VERSION: u32 = 14;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -164,6 +164,28 @@ pub struct SaveData {
     pub dead_respawnable_actors: Vec<(u32, u32, u32, bool, f64)>,
     /// Milestone M8a (`SaveData` v13): per-station radio broadcast state overrides `(station_id, on)`.
     pub broadcast_states: Vec<(u32, bool)>,
+    /// Milestone M11 (`SaveData` v14): loaded plugin filenames (index = FormID master slot `0..N`),
+    /// `BPTD` dismemberment state, and all 17 previously dropped `RpgState` runtime fields.
+    pub loaded_plugins: Vec<String>,
+    pub dismembered_actors: Vec<(u32, u8)>,
+    pub gore_disabled: bool,
+    pub stopped_quests: Vec<u32>,
+    pub failed_quests: Vec<u32>,
+    pub dead_ref_bases: Vec<(u32, u32)>,
+    pub notes: Vec<u32>,
+    pub merchant_caps: Vec<(u32, u32)>,
+    pub merchant_stock: Vec<(u32, Vec<(u32, u32)>)>,
+    pub radio_states: Vec<(u32, bool)>,
+    pub destruction_stages: Vec<(u32, f32, u8)>,
+    pub dynamic_form_lists: Vec<(u32, Vec<u32>)>,
+    pub quest_delays: Vec<(u32, f32)>,
+    pub pc_misc_stats: Vec<(u16, i32)>,
+    pub actor_dispositions: Vec<(u32, i32)>,
+    pub actor_killers: Vec<(u32, u32)>,
+    pub quest_object_overrides: Vec<(u32, bool)>,
+    pub item_value_overrides: Vec<(u32, u32)>,
+    pub disabled_navmeshes: Vec<u32>,
+    pub disabled_path_links: Vec<u32>,
 }
 
 impl SaveData {
@@ -446,6 +468,93 @@ impl SaveData {
             rpg.broadcast_states.iter().map(|(&k, &v)| (k, v)).collect();
         broadcast_states.sort_unstable_by_key(|(k, _)| *k);
 
+        let mut dismembered_actors: Vec<(u32, u8)> =
+            rpg.dismembered_actors.iter().map(|(&k, &v)| (k, v)).collect();
+        dismembered_actors.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut stopped_quests: Vec<u32> = rpg.stopped_quests.iter().copied().collect();
+        stopped_quests.sort_unstable();
+
+        let mut failed_quests: Vec<u32> = rpg.failed_quests.iter().copied().collect();
+        failed_quests.sort_unstable();
+
+        let mut dead_ref_bases: Vec<(u32, u32)> =
+            rpg.dead_ref_bases.iter().map(|(&k, &v)| (k, v)).collect();
+        dead_ref_bases.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut notes: Vec<u32> = rpg.notes.iter().copied().collect();
+        notes.sort_unstable();
+
+        let mut merchant_caps: Vec<(u32, u32)> =
+            rpg.merchant_caps.iter().map(|(&k, &v)| (k, v)).collect();
+        merchant_caps.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut merchant_stock: Vec<(u32, Vec<(u32, u32)>)> = rpg
+            .merchant_stock
+            .iter()
+            .map(|(&mid, items)| {
+                (
+                    mid,
+                    items.iter().map(|it| (it.form_id, it.count)).collect(),
+                )
+            })
+            .collect();
+        merchant_stock.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut radio_states: Vec<(u32, bool)> =
+            rpg.radio_states.iter().map(|(&k, &v)| (k, v)).collect();
+        radio_states.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut destruction_stages: Vec<(u32, f32, u8)> = rpg
+            .destruction_stages
+            .iter()
+            .map(|(&k, &(dmg, st))| (k, dmg, st))
+            .collect();
+        destruction_stages.sort_unstable_by_key(|(k, _, _)| *k);
+
+        let mut dynamic_form_lists: Vec<(u32, Vec<u32>)> = rpg
+            .dynamic_form_lists
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        dynamic_form_lists.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut quest_delays: Vec<(u32, f32)> =
+            rpg.quest_delays.iter().map(|(&k, &v)| (k, v)).collect();
+        quest_delays.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut pc_misc_stats: Vec<(u16, i32)> =
+            rpg.pc_misc_stats.iter().map(|(&k, &v)| (k, v)).collect();
+        pc_misc_stats.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut actor_dispositions: Vec<(u32, i32)> =
+            rpg.actor_dispositions.iter().map(|(&k, &v)| (k, v)).collect();
+        actor_dispositions.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut actor_killers: Vec<(u32, u32)> =
+            rpg.actor_killers.iter().map(|(&k, &v)| (k, v)).collect();
+        actor_killers.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut quest_object_overrides: Vec<(u32, bool)> = rpg
+            .quest_object_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        quest_object_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut item_value_overrides: Vec<(u32, u32)> = rpg
+            .item_value_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        item_value_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut disabled_navmeshes: Vec<u32> = rpg.disabled_navmeshes.iter().copied().collect();
+        disabled_navmeshes.sort_unstable();
+
+        let mut disabled_path_links: Vec<u32> = rpg.disabled_path_links.iter().copied().collect();
+        disabled_path_links.sort_unstable();
+
         let quest_title = rpg
             .quests
             .first()
@@ -597,7 +706,304 @@ impl SaveData {
             looted_containers,
             dead_respawnable_actors,
             broadcast_states,
+            loaded_plugins: Vec::new(),
+            dismembered_actors,
+            gore_disabled: rpg.gore_disabled,
+            stopped_quests,
+            failed_quests,
+            dead_ref_bases,
+            notes,
+            merchant_caps,
+            merchant_stock,
+            radio_states,
+            destruction_stages,
+            dynamic_form_lists,
+            quest_delays,
+            pc_misc_stats,
+            actor_dispositions,
+            actor_killers,
+            quest_object_overrides,
+            item_value_overrides,
+            disabled_navmeshes,
+            disabled_path_links,
         }
+    }
+
+    /// Attach the active plugin load order (`esm.loaded_plugins`) to this v14 save.
+    pub fn with_loaded_plugins(mut self, plugins: &[String]) -> Self {
+        self.loaded_plugins = plugins.to_vec();
+        self
+    }
+
+    /// Milestone M11 (`SaveData` v14): remap FormIDs across all stored state when plugin load order
+    /// shifts between saving and loading! Returns warnings for any plugin referenced by the save
+    /// that is absent from `current_plugins`.
+    pub fn remap_form_ids_for_load_order(&mut self, current_plugins: &[String]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.loaded_plugins.is_empty() || current_plugins.is_empty() {
+            return warnings;
+        }
+        let mut slot_map: [Option<u8>; 256] = [None; 256];
+        slot_map[0] = Some(0);
+        slot_map[0xFF] = Some(0xFF);
+        let mut any_changed = false;
+        for (old_idx, old_name) in self.loaded_plugins.iter().enumerate() {
+            if old_idx == 0 || old_idx >= 0xFF {
+                continue;
+            }
+            if let Some(new_idx) = current_plugins
+                .iter()
+                .position(|cur| cur.eq_ignore_ascii_case(old_name))
+            {
+                if new_idx < 0xFF {
+                    slot_map[old_idx] = Some(new_idx as u8);
+                    if new_idx != old_idx {
+                        any_changed = true;
+                    }
+                }
+            } else {
+                warnings.push(format!(
+                    "Save references missing plugin '{}' (previous slot 0x{:02X})",
+                    old_name, old_idx
+                ));
+            }
+        }
+        if !any_changed {
+            return warnings;
+        }
+
+        let rm = |id: u32| -> u32 {
+            let slot = (id >> 24) as usize;
+            if slot == 0 || slot == 0xFF {
+                return id;
+            }
+            match slot_map[slot] {
+                Some(new_slot) => ((new_slot as u32) << 24) | (id & 0x00FF_FFFF),
+                None => id,
+            }
+        };
+        let rm_opt = |opt: &mut Option<u32>| {
+            if let Some(id) = opt {
+                *id = rm(*id);
+            }
+        };
+        let rm_vec = |v: &mut Vec<u32>| {
+            for id in v.iter_mut() {
+                *id = rm(*id);
+            }
+        };
+
+        rm_vec(&mut self.passed_skill_checks);
+        for (fid, _) in &mut self.inventory {
+            *fid = rm(*fid);
+        }
+        rm_opt(&mut self.equipped_weapon);
+        rm_opt(&mut self.equipped_armor);
+        for (wid, _) in &mut self.ammo_in_clip {
+            *wid = rm(*wid);
+        }
+        rm_vec(&mut self.picked_up_refs);
+        for (cid, items) in &mut self.container_contents {
+            *cid = rm(*cid);
+            for (fid, _) in items.iter_mut() {
+                *fid = rm(*fid);
+            }
+        }
+        rm_vec(&mut self.dead_actors);
+        for (aid, items) in &mut self.actor_loot {
+            *aid = rm(*aid);
+            for (fid, _) in items.iter_mut() {
+                *fid = rm(*fid);
+            }
+        }
+        rm_vec(&mut self.talked_to_npcs);
+        rm_opt(&mut self.tracked_quest_id);
+        for q in &mut self.quests {
+            q.0 = rm(q.0);
+        }
+        for (qid, _) in &mut self.completed_stages {
+            *qid = rm(*qid);
+        }
+        for (qid, _) in &mut self.displayed_objectives {
+            *qid = rm(*qid);
+        }
+        for (qid, _) in &mut self.completed_objectives {
+            *qid = rm(*qid);
+        }
+        for (gid, _) in &mut self.globals {
+            *gid = rm(*gid);
+        }
+        rm_vec(&mut self.unlocked_refs);
+        rm_vec(&mut self.disabled_refs);
+        rm_vec(&mut self.enabled_refs);
+        rm_vec(&mut self.destroyed_refs);
+        rm_vec(&mut self.said_infos);
+        rm_vec(&mut self.known_topics);
+        for (owner, _, _) in &mut self.script_locals {
+            *owner = rm(*owner);
+        }
+        for (owner, _, fid) in &mut self.script_ref_locals {
+            *owner = rm(*owner);
+            *fid = rm(*fid);
+        }
+        rm_vec(&mut self.unlocked_challenges);
+        for (cid, _) in &mut self.challenge_progress {
+            *cid = rm(*cid);
+        }
+        for (cid, _) in &mut self.challenge_completions {
+            *cid = rm(*cid);
+        }
+        rm_vec(&mut self.removed_recurring_challenges);
+        rm_vec(&mut self.hacked_terminals);
+        rm_vec(&mut self.broken_bottles);
+        for (rid, _, _) in &mut self.reputations {
+            *rid = rm(*rid);
+        }
+        rm_vec(&mut self.shown_map_markers);
+        rm_vec(&mut self.pc_enemy_factions);
+        rm_vec(&mut self.player_teammates);
+        for pl in &mut self.world_actors {
+            pl.actor_ref_id = rm(pl.actor_ref_id);
+            pl.base_id = rm(pl.base_id);
+            pl.cell_id = rm(pl.cell_id);
+            rm_opt(&mut pl.active_pack_id);
+        }
+        for ae in &mut self.active_effects {
+            ae.source_form_id = rm(ae.source_form_id);
+            ae.mgef_id = rm(ae.mgef_id);
+        }
+        for (pid, _) in &mut self.esm_perks {
+            *pid = rm(*pid);
+        }
+        for (fid, _) in &mut self.item_conditions {
+            *fid = rm(*fid);
+        }
+        rm_opt(&mut self.forced_weather_id);
+        rm_vec(&mut self.visible_map_markers);
+        rm_vec(&mut self.discovered_map_markers);
+        for c in &mut self.companions {
+            c.ref_id = rm(c.ref_id);
+            c.base_id = rm(c.base_id);
+            c.home_cell_id = rm(c.home_cell_id);
+            rm_opt(&mut c.equipped_weapon);
+            rm_opt(&mut c.equipped_armor);
+            for it in &mut c.inventory {
+                it.form_id = rm(it.form_id);
+            }
+        }
+        for (k, v) in &mut self.ref_ownership_overrides {
+            *k = rm(*k);
+            rm_opt(v);
+        }
+        for (k, v) in &mut self.cell_ownership_overrides {
+            *k = rm(*k);
+            rm_opt(v);
+        }
+        for (k, _) in &mut self.cell_public_overrides {
+            *k = rm(*k);
+        }
+        for (k, _) in &mut self.ref_scales {
+            *k = rm(*k);
+        }
+        for (k, _) in &mut self.ref_angles {
+            *k = rm(*k);
+        }
+        for (k, _) in &mut self.ash_piles {
+            *k = rm(*k);
+        }
+        rm_vec(&mut self.pickpocket_caught_refs);
+        for (k, v) in &mut self.actor_combat_styles {
+            *k = rm(*k);
+            *v = rm(*v);
+        }
+        for (k, _) in &mut self.actor_alphas {
+            *k = rm(*k);
+        }
+        for (k, _) in &mut self.actor_full_names {
+            *k = rm(*k);
+        }
+        for (wid, mods) in &mut self.installed_weapon_mods {
+            *wid = rm(*wid);
+            rm_vec(mods);
+        }
+        for (wid, aid) in &mut self.selected_ammo_by_weapon {
+            *wid = rm(*wid);
+            *aid = rm(*aid);
+        }
+        rm_opt(&mut self.active_disguise_faction_id);
+        rm_vec(&mut self.caravan_deck_ids);
+        for (cid, _, _, _, _) in &mut self.casino_standings {
+            *cid = rm(*cid);
+        }
+        for (cid, _) in &mut self.cell_last_visited_hours {
+            *cid = rm(*cid);
+        }
+        for (cid, _) in &mut self.cell_cleared_hours {
+            *cid = rm(*cid);
+        }
+        for (rid, cid, bid, _) in &mut self.looted_containers {
+            *rid = rm(*rid);
+            *cid = rm(*cid);
+            *bid = rm(*bid);
+        }
+        for (rid, cid, bid, _, _) in &mut self.dead_respawnable_actors {
+            *rid = rm(*rid);
+            *cid = rm(*cid);
+            *bid = rm(*bid);
+        }
+        for (sid, _) in &mut self.broadcast_states {
+            *sid = rm(*sid);
+        }
+        for (aid, _) in &mut self.dismembered_actors {
+            *aid = rm(*aid);
+        }
+        rm_vec(&mut self.stopped_quests);
+        rm_vec(&mut self.failed_quests);
+        for (k, v) in &mut self.dead_ref_bases {
+            *k = rm(*k);
+            *v = rm(*v);
+        }
+        rm_vec(&mut self.notes);
+        for (k, _) in &mut self.merchant_caps {
+            *k = rm(*k);
+        }
+        for (mid, items) in &mut self.merchant_stock {
+            *mid = rm(*mid);
+            for (fid, _) in items.iter_mut() {
+                *fid = rm(*fid);
+            }
+        }
+        for (k, _) in &mut self.radio_states {
+            *k = rm(*k);
+        }
+        for (k, _, _) in &mut self.destruction_stages {
+            *k = rm(*k);
+        }
+        for (flst, entries) in &mut self.dynamic_form_lists {
+            *flst = rm(*flst);
+            rm_vec(entries);
+        }
+        for (qid, _) in &mut self.quest_delays {
+            *qid = rm(*qid);
+        }
+        for (aid, _) in &mut self.actor_dispositions {
+            *aid = rm(*aid);
+        }
+        for (vic, kil) in &mut self.actor_killers {
+            *vic = rm(*vic);
+            *kil = rm(*kil);
+        }
+        for (fid, _) in &mut self.quest_object_overrides {
+            *fid = rm(*fid);
+        }
+        for (fid, _) in &mut self.item_value_overrides {
+            *fid = rm(*fid);
+        }
+        rm_vec(&mut self.disabled_navmeshes);
+        rm_vec(&mut self.disabled_path_links);
+
+        self.loaded_plugins = current_plugins.to_vec();
+        warnings
     }
 
     pub fn with_metadata(
@@ -740,9 +1146,9 @@ impl SaveData {
             globals,
             unlocked_refs: self.unlocked_refs.iter().copied().collect::<HashSet<_>>(),
             disabled_refs: self.disabled_refs.iter().copied().collect::<HashSet<_>>(),
-            stopped_quests: HashSet::new(),
-            failed_quests: HashSet::new(),
-            dead_ref_bases: HashMap::new(),
+            stopped_quests: self.stopped_quests.iter().copied().collect(),
+            failed_quests: self.failed_quests.iter().copied().collect(),
+            dead_ref_bases: self.dead_ref_bases.iter().copied().collect(),
             enabled_refs: self.enabled_refs.iter().copied().collect::<HashSet<_>>(),
             destroyed_refs: self.destroyed_refs.iter().copied().collect::<HashSet<_>>(),
             said_infos: self.said_infos.iter().copied().collect::<HashSet<_>>(),
@@ -756,10 +1162,22 @@ impl SaveData {
             completed_stages: self.completed_stages.iter().copied().collect(),
             displayed_objectives: self.displayed_objectives.iter().copied().collect(),
             completed_objectives: self.completed_objectives.iter().copied().collect(),
-            notes: HashSet::new(),
+            notes: self.notes.iter().copied().collect(),
             reputations,
-            merchant_caps: HashMap::new(),
-            merchant_stock: HashMap::new(),
+            merchant_caps: self.merchant_caps.iter().copied().collect(),
+            merchant_stock: self
+                .merchant_stock
+                .iter()
+                .map(|(mid, items)| {
+                    (
+                        *mid,
+                        items
+                            .iter()
+                            .map(|&(fid, cnt)| InventoryItem::new(fid, cnt))
+                            .collect(),
+                    )
+                })
+                .collect(),
             hacked_terminals: self.hacked_terminals.iter().copied().collect::<HashSet<_>>(),
             broken_bottles: self.broken_bottles.iter().copied().collect::<HashSet<_>>(),
             bottles_shot: self.bottles_shot,
@@ -783,7 +1201,7 @@ impl SaveData {
             goodsprings_defenders_killed: self.goodsprings_defenders_killed,
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
-            radio_states: HashMap::new(),
+            radio_states: self.radio_states.iter().copied().collect(),
             fast_travel_enabled: self.fast_travel_enabled,
             shown_map_markers: self.shown_map_markers.iter().copied().collect(),
             visible_map_markers: self
@@ -800,7 +1218,11 @@ impl SaveData {
             },
             pc_enemy_factions: self.pc_enemy_factions.iter().copied().collect(),
             broadcast_states: self.broadcast_states.iter().copied().collect(),
-            destruction_stages: HashMap::new(),
+            destruction_stages: self
+                .destruction_stages
+                .iter()
+                .map(|&(k, d, s)| (k, (d, s)))
+                .collect(),
             active_script_effects: Vec::new(),
             unlocked_challenges: self.unlocked_challenges.iter().copied().collect(),
             challenge_progress: self.challenge_progress.iter().copied().collect(),
@@ -810,10 +1232,14 @@ impl SaveData {
                 .iter()
                 .copied()
                 .collect(),
-            dynamic_form_lists: HashMap::new(),
-            quest_delays: HashMap::new(),
+            dynamic_form_lists: self
+                .dynamic_form_lists
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            quest_delays: self.quest_delays.iter().copied().collect(),
             pc_can_use_power_armor: self.pc_can_use_power_armor,
-            pc_misc_stats: HashMap::new(),
+            pc_misc_stats: self.pc_misc_stats.iter().copied().collect(),
             player_teammates: self.player_teammates.iter().copied().collect(),
             world_actors: {
                 let mut reg = WorldActorRegistry::new();
@@ -846,20 +1272,20 @@ impl SaveData {
             actor_combat_styles: self.actor_combat_styles.iter().copied().collect(),
             actor_alphas: self.actor_alphas.iter().copied().collect(),
             actor_full_names: self.actor_full_names.iter().cloned().collect(),
-            actor_dispositions: HashMap::new(),
+            actor_dispositions: self.actor_dispositions.iter().copied().collect(),
             actor_force_sneak: HashMap::new(),
-            actor_killers: HashMap::new(),
+            actor_killers: self.actor_killers.iter().copied().collect(),
             actor_knocked_states: HashMap::new(),
             actor_anim_groups: HashMap::new(),
             actor_playing_idles: HashMap::new(),
             map_all_visible: self.map_all_visible,
             map_all_reachable: self.map_all_reachable,
-            quest_object_overrides: HashMap::new(),
-            item_value_overrides: HashMap::new(),
+            quest_object_overrides: self.quest_object_overrides.iter().copied().collect(),
+            item_value_overrides: self.item_value_overrides.iter().copied().collect(),
             pack_duration_overrides: HashMap::new(),
-            disabled_navmeshes: HashSet::new(),
+            disabled_navmeshes: self.disabled_navmeshes.iter().copied().collect(),
             enabled_navmesh_keys: HashMap::new(),
-            disabled_path_links: HashSet::new(),
+            disabled_path_links: self.disabled_path_links.iter().copied().collect(),
             active_noise_events: Vec::new(),
             pickpocket_caught_refs: self.pickpocket_caught_refs.iter().copied().collect(),
             stolen_items_count: self.stolen_items_count,
@@ -913,6 +1339,8 @@ impl SaveData {
                 .iter()
                 .map(|&(rid, cid, bid, is_c, h)| (rid, (cid, bid, is_c, h)))
                 .collect(),
+            dismembered_actors: self.dismembered_actors.iter().copied().collect(),
+            gore_disabled: self.gore_disabled,
         };
         if let Some(aid) = state.equipped_armor {
             if let Some(info) = crate::stage2::resolve_armor_disguise(esm, aid) {
@@ -1543,7 +1971,100 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{sid}, {on}]"));
         }
-        out.push_str("]\n}\n");
+        out.push_str("],\n  \"loaded_plugins\": [");
+        for (i, p) in self.loaded_plugins.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&json_str(p));
+        }
+        out.push_str("],\n  \"dismembered_actors\": [");
+        for (i, &(aid, mask)) in self.dismembered_actors.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{aid}, {mask}]"));
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!("],\n  \"gore_disabled\": {},\n", self.gore_disabled),
+        );
+        write_u32_list(&mut out, "stopped_quests", &self.stopped_quests);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "failed_quests", &self.failed_quests);
+        out.push_str(",\n");
+        write_pair_list(&mut out, "dead_ref_bases", &self.dead_ref_bases);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "notes", &self.notes);
+        out.push_str(",\n");
+        write_pair_list(&mut out, "merchant_caps", &self.merchant_caps);
+        out.push_str(",\n");
+        write_nested_pair_list(&mut out, "merchant_stock", &self.merchant_stock);
+        out.push_str(",\n  \"radio_states\": [");
+        for (i, &(k, on)) in self.radio_states.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {on}]"));
+        }
+        out.push_str("],\n  \"destruction_stages\": [");
+        for (i, &(k, dmg, st)) in self.destruction_stages.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {dmg:.3}, {st}]"));
+        }
+        out.push_str("],\n  \"dynamic_form_lists\": [");
+        for (i, (flst, entries)) in self.dynamic_form_lists.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{flst}, ["));
+            for (j, &eid) in entries.iter().enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{eid}"));
+            }
+            out.push_str("]]");
+        }
+        out.push_str("],\n  \"quest_delays\": [");
+        for (i, &(k, v)) in self.quest_delays.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+        }
+        out.push_str("],\n  \"pc_misc_stats\": [");
+        for (i, &(k, v)) in self.pc_misc_stats.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v}]"));
+        }
+        out.push_str("],\n  \"actor_dispositions\": [");
+        for (i, &(k, v)) in self.actor_dispositions.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v}]"));
+        }
+        out.push_str("],\n");
+        write_pair_list(&mut out, "actor_killers", &self.actor_killers);
+        out.push_str(",\n  \"quest_object_overrides\": [");
+        for (i, &(k, b)) in self.quest_object_overrides.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {b}]"));
+        }
+        out.push_str("],\n");
+        write_pair_list(&mut out, "item_value_overrides", &self.item_value_overrides);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "disabled_navmeshes", &self.disabled_navmeshes);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "disabled_path_links", &self.disabled_path_links);
+        out.push_str("\n}\n");
         out
     }
 
@@ -2440,6 +2961,163 @@ impl SaveData {
                 }
                 out
             },
+            loaded_plugins: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("loaded_plugins") {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            dismembered_actors: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("dismembered_actors") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(aid), Some(mask)) = (row[0].as_f64(), row[1].as_f64())
+                                {
+                                    out.push((aid as u32, mask.clamp(0.0, 255.0) as u8));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            gore_disabled: get_bool("gore_disabled", false),
+            stopped_quests: parse_u32s("stopped_quests"),
+            failed_quests: parse_u32s("failed_quests"),
+            dead_ref_bases: parse_pairs("dead_ref_bases"),
+            notes: parse_u32s("notes"),
+            merchant_caps: parse_pairs("merchant_caps"),
+            merchant_stock: parse_nested_pairs("merchant_stock"),
+            radio_states: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("radio_states") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let Some(k) = row[0].as_f64() {
+                                    let on = matches!(row[1], Value::Bool(true))
+                                        || row[1].as_f64().is_some_and(|v| v != 0.0);
+                                    out.push((k as u32, on));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            destruction_stages: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("destruction_stages") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 3 {
+                                if let (Some(k), Some(dmg), Some(st)) =
+                                    (row[0].as_f64(), row[1].as_f64(), row[2].as_f64())
+                                {
+                                    out.push((k as u32, dmg as f32, st.clamp(0.0, 255.0) as u8));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            dynamic_form_lists: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("dynamic_form_lists") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(flst), Value::Array(e_arr)) =
+                                    (row[0].as_f64(), &row[1])
+                                {
+                                    let entries: Vec<u32> = e_arr
+                                        .iter()
+                                        .filter_map(|v| v.as_f64().map(|n| n as u32))
+                                        .collect();
+                                    out.push((flst as u32, entries));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            quest_delays: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("quest_delays") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(k), Some(v)) = (row[0].as_f64(), row[1].as_f64()) {
+                                    out.push((k as u32, v as f32));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            pc_misc_stats: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("pc_misc_stats") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(k), Some(v)) = (row[0].as_f64(), row[1].as_f64()) {
+                                    out.push((k as u16, v as i32));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            actor_dispositions: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("actor_dispositions") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let (Some(k), Some(v)) = (row[0].as_f64(), row[1].as_f64()) {
+                                    out.push((k as u32, v as i32));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            actor_killers: parse_pairs("actor_killers"),
+            quest_object_overrides: {
+                let mut out = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("quest_object_overrides") {
+                    for entry in arr {
+                        if let Value::Array(row) = entry {
+                            if row.len() >= 2 {
+                                if let Some(k) = row[0].as_f64() {
+                                    let b = matches!(row[1], Value::Bool(true))
+                                        || row[1].as_f64().is_some_and(|v| v != 0.0);
+                                    out.push((k as u32, b));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            item_value_overrides: parse_pairs("item_value_overrides"),
+            disabled_navmeshes: parse_u32s("disabled_navmeshes"),
+            disabled_path_links: parse_u32s("disabled_path_links"),
         })
     }
 

@@ -1236,6 +1236,7 @@ mod tests {
             lighting: None,
             world_form_id: None,
             child_grup: None,
+            overlay_child_grups: Vec::new(),
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
@@ -1244,6 +1245,8 @@ mod tests {
             water_id: None,
             region_ids: Vec::new(),
             image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             ref_count: 0,
         };
         let saloon_cell = CellMeta {
@@ -1257,6 +1260,7 @@ mod tests {
             lighting: None,
             world_form_id: None,
             child_grup: None,
+            overlay_child_grups: Vec::new(),
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
@@ -1265,6 +1269,8 @@ mod tests {
             water_id: None,
             region_ids: Vec::new(),
             image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             ref_count: 0,
         };
         let gs_ext = CellMeta {
@@ -1278,6 +1284,7 @@ mod tests {
             lighting: None,
             world_form_id: Some(WASTELAND_NV_WORLD_ID),
             child_grup: None,
+            overlay_child_grups: Vec::new(),
             owner_id: None,
             owner_rank: None,
             music_type_id: None,
@@ -1286,6 +1293,8 @@ mod tests {
             water_id: None,
             region_ids: Vec::new(),
             image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             ref_count: 0,
         };
         let mut grid_index = HashMap::new();

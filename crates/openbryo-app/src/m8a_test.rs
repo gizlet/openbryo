@@ -141,8 +141,8 @@ fn check_esm_and_scene(
     if PACK_SCHEMA_VERSION < 24 {
         return Err(format!("expected PACK_SCHEMA_VERSION >= 24, got {PACK_SCHEMA_VERSION}"));
     }
-    if SAVE_FORMAT_VERSION != 13 {
-        return Err(format!("expected SAVE_FORMAT_VERSION == 13, got {SAVE_FORMAT_VERSION}"));
+    if SAVE_FORMAT_VERSION < 13 {
+        return Err(format!("expected SAVE_FORMAT_VERSION >= 13, got {SAVE_FORMAT_VERSION}"));
     }
 
     let raw_esm = data_dir.join("FalloutNV.esm");
@@ -800,6 +800,8 @@ fn check_pack_v24_roundtrip(esm: &EsmIndex, doc_scene: &Scene, data_dir: &Path) 
         display_name: "M8aMini".into(),
         cell_form_id: Some(0x100),
         cell_owner_id: None,
+        encounter_zone_id: None,
+        acoustic_space_id: None,
         is_interior: true,
         sun_dir: Vec3::Z,
         sun_color: [1.0; 3],
@@ -826,6 +828,7 @@ fn check_pack_v24_roundtrip(esm: &EsmIndex, doc_scene: &Scene, data_dir: &Path) 
         sound_emitters: emitters,
         grass_patches: Vec::new(),
         particle_emitters: Vec::new(),
+        placed_explosives: Vec::new(),
         building_footprints: Vec::new(),
         water: None,
         extra_water_planes: Vec::new(),

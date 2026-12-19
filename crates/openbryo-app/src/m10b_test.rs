@@ -103,9 +103,9 @@ pub fn run_test_m10b(
     let t0 = Instant::now();
     println!("=== Milestone M10b E2E Verification ===");
 
-    if PACK_SCHEMA_VERSION != 28 {
+    if PACK_SCHEMA_VERSION < 28 {
         return Err(format!(
-            "expected PACK_SCHEMA_VERSION == 28, got {PACK_SCHEMA_VERSION}"
+            "expected PACK_SCHEMA_VERSION >= 28, got {PACK_SCHEMA_VERSION}"
         ));
     }
     if MIN_COMPAT_PACK_SCHEMA_VERSION != 13 {

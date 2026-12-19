@@ -13,8 +13,9 @@ use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
 use crate::layer3::{
     apply_alch_effects, apply_limb_damage, bptd_part_stats, compute_combined_modifiers,
-    degrade_armor_condition, degrade_weapon_condition, resolve_hit_limb, ActiveEffect,
-    ActorStatModifiers, GmstRules, Limb, PerkModifiers, RadiationStage,
+    degrade_armor_condition, degrade_weapon_condition, resolve_dismemberment, resolve_hit_limb,
+    ActiveEffect, ActorStatModifiers, DismemberOutcome, GmstRules, Limb, PerkModifiers,
+    RadiationStage,
 };
 use crate::physics::{actor_capsule_dims, SpatialCollider, PLAYER_GRAVITY};
 use crate::polish::speaking_offsets_from_lip;
@@ -1021,6 +1022,11 @@ pub struct RpgState {
     pub looted_containers: HashMap<u32, (u32, u32, f64)>,
     /// Slain actors tracked for cell respawn: `actor_ref_id -> (cell_form_id, base_id, is_creature, died_at_hours)`.
     pub dead_respawnable_actors: HashMap<u32, (u32, u32, bool, f64)>,
+    // ---- Milestone M11: BPTD Body-Part Dismemberment & Gore ----
+    /// Dismembered limb bitmask (`LIMB_MASK_*`: `0x01=Head..0x20=RLeg`) keyed by actor ref FormID.
+    pub dismembered_actors: HashMap<u32, u8>,
+    /// Global gore-disabled toggle (`IsGoreDisabled` `0x1226`).
+    pub gore_disabled: bool,
 }
 
 impl Default for RpgState {
@@ -1188,6 +1194,8 @@ impl Default for RpgState {
             cell_cleared_hours: HashMap::new(),
             looted_containers: HashMap::new(),
             dead_respawnable_actors: HashMap::new(),
+            dismembered_actors: HashMap::new(),
+            gore_disabled: false,
         }
     }
 }
@@ -3482,6 +3490,8 @@ impl RpgState {
             player_sitting: if self.player_furniture_ref_id.is_some() { 3 } else { 0 },
             player_hp_pct: (self.hp / self.max_hp.max(1.0)).clamp(0.0, 1.0),
             random_percent: None,
+            dismembered_actors: self.dismembered_actors.clone(),
+            gore_disabled: self.gore_disabled,
         }
     }
 
@@ -5060,6 +5070,8 @@ pub struct ActorRuntime {
     pub anim_group_timer: f32,
     /// Dynamic actor sneaking state (`SetForceSneak`).
     pub sneaking: bool,
+    /// Milestone M11: dismembered body-part bitmask (`LIMB_MASK_*`, `0x01=Head..0x20=RLeg`).
+    pub dismembered_mask: u8,
     /// Two-layer skeletal animation mixer & ragdoll settling state (transient; not in `SaveData`).
     pub anim: crate::actors::ActorAnimState,
 }
@@ -5432,6 +5444,7 @@ impl ActorRuntime {
                     active_anim_group: rpg.actor_anim_groups.get(&a.form_id).copied(),
                     anim_group_timer: 0.0,
                     sneaking: force_snk,
+                    dismembered_mask: rpg.dismembered_actors.get(&a.form_id).copied().unwrap_or(0),
                     anim: crate::actors::ActorAnimState::with_initial_phase(a.phase),
                 };
                 if (scale_ov - 1.0).abs() > 1e-3 || saved_angles.is_some() {
@@ -5996,6 +6009,8 @@ pub struct ShotHit {
     pub xp_awarded: u32,
     pub level_up_toast: Option<String>,
     pub quest_toast: Option<String>,
+    /// Milestone M11: `BPTD::BPND` dismemberment/gore outcome triggered on lethal hit.
+    pub dismemberment: DismemberOutcome,
 }
 
 #[derive(Clone, Debug)]
@@ -6176,6 +6191,7 @@ pub fn fire_hitscan_shot_with_esm(
     let mut xp_awarded = 0;
     let mut level_up_toast = None;
     let mut quest_toast = None;
+    let mut dismemberment = DismemberOutcome::None;
 
     if rt.hp <= 0.0 {
         if rpg.companions.is_companion(actor.form_id) {
@@ -6208,6 +6224,27 @@ pub fn fire_hitscan_shot_with_esm(
             level_up_toast = rpg.award_xp(xp_awarded);
             quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
         }
+        if killed {
+            if let Some(esm_ref) = esm {
+                let mut rng_seed = (actor.form_id as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (dmg.to_bits() as u64)
+                    ^ ((rpg.xp as u64) << 17);
+                dismemberment = resolve_dismemberment(
+                    esm_ref,
+                    rpg,
+                    actor.base_id,
+                    actor.is_creature,
+                    actor.max_hp,
+                    limb,
+                    dmg,
+                    sneak_crit || headshot,
+                    false,
+                    &mut rng_seed,
+                );
+                apply_dismemberment_to_actor(rpg, rt, actor.form_id, &dismemberment);
+            }
+        }
     }
 
     ShotOutcome::Actor(ShotHit {
@@ -6223,7 +6260,47 @@ pub fn fire_hitscan_shot_with_esm(
         xp_awarded,
         level_up_toast,
         quest_toast,
+        dismemberment,
     })
+}
+
+/// Apply a resolved [`DismemberOutcome`] to both live `ActorRuntime::dismembered_mask` and
+/// persistent `RpgState::dismembered_actors`.
+pub fn apply_dismemberment_to_actor(
+    rpg: &mut RpgState,
+    rt: &mut ActorRuntime,
+    actor_ref_id: u32,
+    outcome: &DismemberOutcome,
+) {
+    let bits = outcome.limb_mask_bits();
+    if bits == 0 || rpg.gore_disabled {
+        return;
+    }
+    rt.dismembered_mask |= bits;
+    rpg.dismembered_actors
+        .entry(actor_ref_id)
+        .and_modify(|m| *m |= bits)
+        .or_insert(bits);
+}
+
+/// Compute effective leveled-list (`LVLN`/`LVLC`/`LVLI`) encounter level clamped against an
+/// optional `ECZN` Encounter Zone's `min_level` (honoring `ECZN_FLAG_MATCH_PC_BELOW_MIN`).
+pub fn effective_encounter_level(
+    esm: &EsmIndex,
+    encounter_zone_id: Option<u32>,
+    player_level: u32,
+) -> u32 {
+    let base = player_level.max(1);
+    let Some(eczn_id) = encounter_zone_id else {
+        return base;
+    };
+    let Some(eczn) = esm.encounter_zones.get(&eczn_id) else {
+        return base;
+    };
+    if eczn.min_level <= 0 || eczn.match_pc_below_min() {
+        return base;
+    }
+    base.max(eczn.min_level as u32)
 }
 
 /// Summary returned by [`evaluate_cell_respawn`] / [`evaluate_scene_cell_respawn`].
@@ -6327,6 +6404,19 @@ pub fn evaluate_cell_respawn(
     };
     if cell_form_id == 0 || !total_hours.is_finite() {
         return report;
+    }
+    // Milestone M11: Enforce `ECZN` Encounter Zone `NeverResets` (`0x01`) flag.
+    let cell_eczn_id = esm
+        .interior_cells
+        .iter()
+        .chain(esm.worlds.iter().flat_map(|w| w.cells.iter()))
+        .find(|c| c.form_id == cell_form_id)
+        .and_then(|c| c.encounter_zone_id);
+    if let Some(eczn) = cell_eczn_id.and_then(|id| esm.encounter_zones.get(&id)) {
+        if eczn.never_resets() {
+            rpg.cell_last_visited_hours.insert(cell_form_id, total_hours);
+            return report;
+        }
     }
     let prev = rpg.cell_last_visited_hours.insert(cell_form_id, total_hours);
     let Some(prev_hours) = prev else {
@@ -6610,6 +6700,8 @@ mod tests {
             display_name: "Goodsprings".into(),
             cell_form_id: None,
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: false,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -6653,6 +6745,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -7063,6 +7156,8 @@ mod tests {
             display_name: "GS".into(),
             cell_form_id: None,
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: false,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -7088,6 +7183,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),

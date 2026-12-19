@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedRef,
+    DoorOwner, EsmIndex, FurnitureKind, LockData, NavMeshRecord, PlacedActor, PlacedGrenadeRef,
+    PlacedRef,
 };
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 use openbryo_formats::nif::{
@@ -15,6 +16,7 @@ use openbryo_formats::{normalize_vfs_path, FormatError, Result};
 
 use crate::actors::{build_actor_instances, ActorInstance};
 use crate::effects::SceneParticleEmitter;
+use crate::gameplay::PlacedExplosive;
 use crate::physics::{SpatialCollider, PLAYER_STAND_EYE};
 use crate::terrain::{
     build_land_batches, scatter_land_grass, GrassInstance, GrassPatch, TerrainHeightMap, CELL_SIZE,
@@ -601,6 +603,10 @@ pub struct Scene {
     pub display_name: String,
     pub cell_form_id: Option<u32>,
     pub cell_owner_id: Option<u32>,
+    /// Milestone M11: Cell `XEZN` Encounter Zone FormID (clamps leveled spawns & `NeverResets`).
+    pub encounter_zone_id: Option<u32>,
+    /// Milestone M11: Cell `XCAS` Acoustic Space FormID (`ASPC` room-tone / reverb profile).
+    pub acoustic_space_id: Option<u32>,
     pub is_interior: bool,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
@@ -631,6 +637,8 @@ pub struct Scene {
     pub grass_patches: Vec<GrassPatch>,
     /// Milestone M10b: placed `NiPSys` / `ADDN` world particle emitters (Pack v28+).
     pub particle_emitters: Vec<SceneParticleEmitter>,
+    /// Milestone M11: placed `PGRE` armed landmines / satchel charges spawned from cell children (Pack v29+).
+    pub placed_explosives: Vec<PlacedExplosive>,
     /// Projected 2D XY AABBs `[min_x, min_y, max_x, max_y]` of major static buildings/structures
     /// for Pip-Boy Local Map clarity in both Raw and Standalone PackedData modes.
     pub building_footprints: Vec<[f32; 4]>,
@@ -1080,10 +1088,13 @@ fn load_interior_scene(
     nif_cache: &mut NifCache,
     mut static_sink: Option<&mut StaticPlacementSink>,
 ) -> Result<Scene> {
-    let contents = match cell.child_grup {
-        Some(span) => esm.load_cell_contents(span)?,
-        None => Default::default(),
-    };
+    let contents = esm.load_cell_meta_contents(cell)?;
+    let placed_explosives: Vec<PlacedExplosive> = contents
+        .placed_grenades
+        .iter()
+        .filter(|pg| !pg.initially_disabled)
+        .map(|pg| PlacedExplosive::from_pgre(esm, pg))
+        .collect();
 
     let mut stats = SceneStats {
         cells_loaded: 1,
@@ -1375,6 +1386,8 @@ fn load_interior_scene(
         display_name,
         cell_form_id: Some(cell.form_id),
         cell_owner_id: cell.owner_id,
+        encounter_zone_id: cell.encounter_zone_id,
+        acoustic_space_id: cell.acoustic_space_id,
         is_interior: true,
         sun_dir,
         sun_color: sun,
@@ -1405,6 +1418,7 @@ fn load_interior_scene(
         sound_emitters,
         grass_patches: Vec::new(),
         particle_emitters,
+        placed_explosives,
         building_footprints: Vec::new(),
         water,
         extra_water_planes,
@@ -1448,13 +1462,17 @@ fn load_exterior_scene(
     let mut all_refrs: Vec<PlacedRef> = Vec::new();
     let mut all_actors: Vec<PlacedActor> = Vec::new();
     let mut all_navmeshes: Vec<NavMeshRecord> = Vec::new();
+    let mut all_placed_grenades: Vec<PlacedGrenadeRef> = Vec::new();
     let mut seen_form_ids: HashSet<u32> = HashSet::new();
     let mut seen_actor_ids: HashSet<u32> = HashSet::new();
     let mut seen_navm_ids: HashSet<u32> = HashSet::new();
+    let mut seen_pgre_ids: HashSet<u32> = HashSet::new();
     let mut water_height: Option<f32> = None;
     let mut water_id: Option<u32> = None;
     let mut per_cell_waters: Vec<((i32, i32), f32, Option<u32>)> = Vec::new();
     let mut center_cell_form_id: Option<u32> = None;
+    let mut center_encounter_zone_id: Option<u32> = None;
+    let mut center_acoustic_space_id: Option<u32> = None;
 
     for gy in min_gy..=max_gy {
         for gx in min_gx..=max_gx {
@@ -1472,14 +1490,16 @@ fn load_exterior_scene(
                 water_height = cell_wh;
                 water_id = cell_wid;
                 center_cell_form_id = Some(cell.form_id);
+                center_encounter_zone_id = cell.encounter_zone_id;
+                center_acoustic_space_id = cell.acoustic_space_id;
             } else if water_height.is_none() && cell_wh.is_some() {
                 water_height = cell_wh;
                 water_id = cell_wid;
             }
-            let Some(span) = cell.child_grup else {
+            if cell.child_grup.is_none() && cell.overlay_child_grups.is_empty() {
                 continue;
-            };
-            let contents = esm.load_cell_contents(span)?;
+            }
+            let contents = esm.load_cell_meta_contents(cell)?;
             if let Some(land) = contents.land.as_ref() {
                 let lb = build_land_batches(esm, gx, gy, land, &mut height_map);
                 if !lb.is_empty() {
@@ -1503,11 +1523,21 @@ fn load_exterior_scene(
                     all_navmeshes.push(navm);
                 }
             }
+            for pgre in contents.placed_grenades {
+                if seen_pgre_ids.insert(pgre.form_id) {
+                    all_placed_grenades.push(pgre);
+                }
+            }
         }
     }
 
     // Include worldspace persistent REFRs and ACHR/ACRE actors within loaded cell bounds.
     let persistent = esm.load_persistent_in_bounds(world, min_x, max_x, min_y, max_y)?;
+    for pgre in persistent.placed_grenades {
+        if seen_pgre_ids.insert(pgre.form_id) {
+            all_placed_grenades.push(pgre);
+        }
+    }
     for refr in persistent.refrs {
         if seen_form_ids.insert(refr.form_id) {
             stats.persistent_refrs += 1;
@@ -1754,11 +1784,19 @@ fn load_exterior_scene(
         &collider,
     );
 
+    let placed_explosives: Vec<PlacedExplosive> = all_placed_grenades
+        .iter()
+        .filter(|pg| !pg.initially_disabled)
+        .map(|pg| PlacedExplosive::from_pgre(esm, pg))
+        .collect();
+
     Ok(Scene {
         name: format!("{label} ({cx},{cy})"),
         display_name: format!("{label} ({cx},{cy})"),
         cell_form_id: center_cell_form_id.or(Some(world.form_id)),
         cell_owner_id: None,
+        encounter_zone_id: center_encounter_zone_id,
+        acoustic_space_id: center_acoustic_space_id,
         is_interior: false,
         sun_dir: Vec3::new(0.42, -0.52, 0.74).normalize_or_z(),
         sun_color: [1.05, 0.96, 0.82],
@@ -1785,6 +1823,7 @@ fn load_exterior_scene(
         sound_emitters,
         grass_patches,
         particle_emitters,
+        placed_explosives,
         building_footprints: compact_building_footprints(building_footprints),
         water,
         extra_water_planes,
@@ -2205,7 +2244,7 @@ pub(crate) fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> V
 }
 
 fn is_pickable_item_sig(sig: &[u8; 4]) -> bool {
-    matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK")
+    matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK" | b"INGR")
 }
 
 pub(crate) fn try_build_container(
@@ -2224,8 +2263,14 @@ pub(crate) fn try_build_container(
         "Container".to_string()
     };
     let mut initial_items: Vec<(u32, u32)> = Vec::new();
-    for &(item_id, count) in &cont.items {
-        let Some(concrete) = esm.resolve_leveled_item(item_id, 4) else {
+    let eczn_lvl = crate::rpg::effective_encounter_level(esm, refr.encounter_zone_id, 1);
+    for (idx, &(item_id, count)) in cont.items.iter().enumerate() {
+        let Some(concrete) = esm.resolve_leveled_item_for_level(
+            item_id,
+            eczn_lvl,
+            refr.form_id.wrapping_add(idx as u32),
+            4,
+        ) else {
             continue;
         };
         let qty = count.clamp(1, 50) as u32;

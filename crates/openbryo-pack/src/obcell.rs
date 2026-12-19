@@ -25,6 +25,7 @@ use openbryo_world::actors::{
     ActorInstance, ActorRaidRole, ActorSkinRig, FactionGroup, SkinBatchRig,
 };
 use openbryo_world::effects::SceneParticleEmitter;
+use openbryo_world::gameplay::PlacedExplosive;
 use openbryo_world::physics::{ColliderTri, SpatialCollider};
 use openbryo_world::scene::{
     refr_transform, ActivatorInstance, CameraSpawn, ContainerInstance, DoorCellTarget,
@@ -543,6 +544,25 @@ pub fn encode_scene_raw_v17(
             }
             w.write_bytes(&inst.yaw_tint_phase);
         }
+    }
+
+    // Pack v29+ trailing cell `XEZN` / `XCAS` and placed `PGRE` armed explosives
+    w.write_opt_u32(scene.encounter_zone_id);
+    w.write_opt_u32(scene.acoustic_space_id);
+    w.write_u32(scene.placed_explosives.len() as u32);
+    for pe in &scene.placed_explosives {
+        w.write_vec3(pe.pos);
+        w.write_u32(pe.owner_ref_id);
+        w.write_opt_u32(pe.weapon_id);
+        w.write_opt_u32(pe.expl_id);
+        w.write_f32(pe.radius);
+        w.write_f32(pe.base_damage);
+        w.write_opt_f32(pe.fuse_remaining);
+        w.write_opt_u32(pe.attached_actor_ref_id);
+        w.write_opt_u32(pe.ref_form_id);
+        w.write_f32(pe.proximity_radius);
+        w.write_f32(pe.arm_delay_secs);
+        w.write_bool(pe.armed);
     }
 
     w.into_bytes()
@@ -1412,6 +1432,45 @@ fn decode_scene_raw(
             }
         }
     }
+    let mut encounter_zone_id = None;
+    let mut acoustic_space_id = None;
+    let mut placed_explosives = Vec::new();
+    if version >= 29 && r.remaining() >= 2 {
+        encounter_zone_id = r.read_opt_u32()?;
+        acoustic_space_id = r.read_opt_u32()?;
+        if r.remaining() >= 4 {
+            let pen = r.read_u32()? as usize;
+            placed_explosives.reserve(pen.min(1024));
+            for _ in 0..pen {
+                let pos = r.read_vec3()?;
+                let owner_ref_id = r.read_u32()?;
+                let weapon_id = r.read_opt_u32()?;
+                let expl_id = r.read_opt_u32()?;
+                let radius = r.read_f32()?;
+                let base_damage = r.read_f32()?;
+                let fuse_remaining = r.read_opt_f32()?;
+                let attached_actor_ref_id = r.read_opt_u32()?;
+                let ref_form_id = r.read_opt_u32()?;
+                let proximity_radius = r.read_f32()?;
+                let arm_delay_secs = r.read_f32()?;
+                let armed = r.read_bool()?;
+                placed_explosives.push(PlacedExplosive {
+                    pos,
+                    owner_ref_id,
+                    weapon_id,
+                    expl_id,
+                    radius,
+                    base_damage,
+                    fuse_remaining,
+                    attached_actor_ref_id,
+                    ref_form_id,
+                    proximity_radius,
+                    arm_delay_secs,
+                    armed,
+                });
+            }
+        }
+    }
 
     let (batches, collider) = if let Some((terrain, mut collider_tris)) = collider_v17_raw {
         let batches = if static_instances.is_empty() {
@@ -1781,6 +1840,8 @@ fn decode_scene_raw(
         display_name,
         cell_form_id,
         cell_owner_id,
+        encounter_zone_id,
+        acoustic_space_id,
         is_interior,
         sun_dir,
         sun_color,
@@ -1807,6 +1868,7 @@ fn decode_scene_raw(
         sound_emitters,
         grass_patches,
         particle_emitters,
+        placed_explosives,
         building_footprints,
         water,
         extra_water_planes,
@@ -1975,6 +2037,7 @@ fn read_opt_skin_rig(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> {
             src_normals,
             bone_indices,
             bone_weights,
+            body_part_mask: Vec::new(),
         });
     }
     Ok(Some(ActorSkinRig::new(
@@ -2064,7 +2127,10 @@ fn write_opt_skin_rig_v17(w: &mut BinWriter, rig: Option<&ActorSkinRig>) {
             .max()
             .unwrap_or(0);
         let bone_u8 = max_bone_idx <= u8::MAX as u16;
-        w.write_u8(u8::from(pos_u16) | (u8::from(bone_u8) << 1));
+        let has_part_mask = br.body_part_mask.len() == vn && br.body_part_mask.iter().any(|&m| m != 0);
+        w.write_u8(
+            u8::from(pos_u16) | (u8::from(bone_u8) << 1) | (u8::from(has_part_mask) << 2),
+        );
 
         // SoA positions
         if pos_u16 {
@@ -2101,6 +2167,10 @@ fn write_opt_skin_rig_v17(w: &mut BinWriter, rig: Option<&ActorSkinRig>) {
         // SoA bone weights
         for bw in &br.bone_weights {
             w.write_bytes(bw);
+        }
+        // Pack v29+: optional per-vertex `BSDismemberSkinInstance` body-part limb mask (1 byte/vert)
+        if has_part_mask {
+            w.write_bytes(&br.body_part_mask);
         }
     }
 }
@@ -2148,12 +2218,14 @@ fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> 
                 src_normals: Vec::new(),
                 bone_indices: Vec::new(),
                 bone_weights: Vec::new(),
+                body_part_mask: Vec::new(),
             });
             continue;
         }
         let flags = r.read_u8()?;
         let pos_u16 = (flags & 0x01) != 0;
         let bone_u8 = (flags & 0x02) != 0;
+        let has_part_mask = (flags & 0x04) != 0;
 
         let mut src_positions = Vec::with_capacity(vn);
         if pos_u16 {
@@ -2234,6 +2306,11 @@ fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> 
         for ch in wbytes.chunks_exact(4) {
             bone_weights.push([ch[0], ch[1], ch[2], ch[3]]);
         }
+        let body_part_mask = if has_part_mask {
+            r.read_slice(vn)?.to_vec()
+        } else {
+            Vec::new()
+        };
 
         batch_rigs.push(SkinBatchRig {
             bones,
@@ -2242,6 +2319,7 @@ fn read_opt_skin_rig_v17(r: &mut BinReader<'_>) -> Result<Option<ActorSkinRig>> 
             src_normals,
             bone_indices,
             bone_weights,
+            body_part_mask,
         });
     }
     Ok(Some(ActorSkinRig::new(
@@ -3040,6 +3118,8 @@ mod tests {
             display_name: "Test Cell".into(),
             cell_form_id: Some(0x100),
             cell_owner_id: Some(0x0010_4C78),
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0, 0.9, 0.8],
@@ -3193,6 +3273,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: vec![[-100.0, -100.0, 200.0, 200.0]],
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3274,6 +3355,8 @@ mod tests {
             display_name: "Big Terrain".into(),
             cell_form_id: Some(0x1000),
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: false,
             sun_dir: Vec3::new(0.4, 0.5, 0.7),
             sun_color: [1.0, 0.9, 0.8],
@@ -3313,6 +3396,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
@@ -3572,6 +3656,8 @@ mod tests {
             display_name: "Inst Test".into(),
             cell_form_id: Some(0x999),
             cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
             is_interior: true,
             sun_dir: Vec3::Z,
             sun_color: [1.0; 3],
@@ -3597,6 +3683,7 @@ mod tests {
             sound_emitters: Vec::new(),
             grass_patches: Vec::new(),
             particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
             building_footprints: Vec::new(),
             water: None,
             extra_water_planes: Vec::new(), swing_doors: Vec::new(),
