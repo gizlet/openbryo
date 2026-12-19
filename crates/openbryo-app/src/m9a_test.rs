@@ -117,7 +117,7 @@ fn make_test_actor(fid: u32, pos: Vec3, is_creature: bool, hostile: bool) -> Act
         } else {
             FactionGroup::Neutral
         },
-        has_ranged_weapon: false,
+        has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
         raid_role: ActorRaidRole::Normal,
         loot_items: Vec::new(),
         transform: Transform {
@@ -170,8 +170,8 @@ pub fn run_test_m9a(
     println!("[PASS] 1. HAVOK_TO_NIF, Fallout3Layer filtering, HavokMaterial mapping");
 
     // 2. Pack v22 statics.obstm + .obcell roundtrip (and optional v5.0.4 legacy pack compat)
-    if PACK_SCHEMA_VERSION != 22 {
-        return Err(format!("expected PACK_SCHEMA_VERSION == 22, got {PACK_SCHEMA_VERSION}"));
+    if PACK_SCHEMA_VERSION < 22 {
+        return Err(format!("expected PACK_SCHEMA_VERSION >= 22, got {PACK_SCHEMA_VERSION}"));
     }
     let tmp_obstm = std::env::temp_dir().join("openbryo_m9a_roundtrip.obstm");
     let _ = fs::remove_file(&tmp_obstm);

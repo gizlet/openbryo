@@ -13,6 +13,7 @@ use crate::{normalize_vfs_path, FormatError, Result};
 pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
 pub const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
 const REC_FLAG_COMPRESSED: u32 = 0x0004_0000;
+const REC_FLAG_STARTS_DEAD: u32 = 0x0008_0000;
 
 /// `NPC_` / `CREA` `ACBS[0..4]` bitflags (Fallout 3 / Fallout: New Vegas).
 pub const ACBS_FLAG_FEMALE: u32 = 0x0000_0001;
@@ -44,7 +45,7 @@ pub const PARSED_RECORD_SIGNATURES: &[[u8; 4]] = &[
     *b"PERK", *b"ENCH", *b"PROJ", *b"EXPL", *b"BPTD", *b"CSTY", *b"RCCT", *b"RCPE", *b"IMOD",
     *b"WTHR", *b"CLMT", *b"LVLN", *b"DIAL", *b"TXST", *b"LTEX", *b"CELL", *b"WRLD", *b"REGN",
     *b"NAVI", *b"LGTM", *b"WATR", *b"CHAL", *b"CHIP", *b"CLAS", *b"AVIF", *b"MICN", *b"IPCT",
-    *b"IPDS", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
+    *b"IPDS", *b"RGDL", *b"INFO", *b"REFR", *b"ACHR", *b"ACRE", *b"NAVM", *b"LAND",
 ];
 
 #[derive(Clone, Debug)]
@@ -350,6 +351,8 @@ pub struct NpcRecord {
     pub combat_style_id: Option<u32>,
     /// `CNAM` attached `CLAS` NPC Class FormID.
     pub class_id: Option<u32>,
+    /// True when the `NPC_` record header carries `0x0008_0000` (`StartsDead`).
+    pub starts_dead: bool,
 }
 
 impl NpcRecord {
@@ -395,6 +398,12 @@ pub struct CreaRecord {
     pub combat_style_id: Option<u32>,
     /// `PNAM` attached `BPTD` Body Part Data FormID.
     pub body_part_data_id: Option<u32>,
+    /// `KFFZ` NUL-separated list of explicit creature `.kf` animation filenames.
+    pub kffz: Vec<String>,
+    /// `CSCR` inherited creature animation/sound template FormID (`CREA`).
+    pub cscr: Option<u32>,
+    /// True when the `CREA` record header carries `0x0008_0000` (`StartsDead`).
+    pub starts_dead: bool,
 }
 
 impl CreaRecord {
@@ -507,9 +516,43 @@ pub struct WeaponRecord {
     pub mod_effects: [(u32, f32); 3],
     /// `INAM` attached `IPDS` Impact Data Set FormID.
     pub impact_data_set_id: Option<u32>,
+    /// `WNAM` optional 1st-person `STAT` model FormID.
+    pub first_person_model_id: Option<u32>,
+    /// `DNAM[15]` reload animation index (`0 = A .. 22 = W`, `255 = default`).
+    pub reload_anim: u8,
+    /// `DNAM[41]` attack animation group index (`255 = default`).
+    pub attack_anim: u8,
+    /// `DNAM[88..92]` animation shots per second (`fire_rate`, `0.0` if absent).
+    pub fire_rate: f32,
+    /// `EAMT` optional embedded weapon ammo/actor value.
+    pub embedded_ammo: Option<u16>,
 }
 
 impl WeaponRecord {
+    pub fn anim_prefix(&self) -> &'static str {
+        match self.anim_type {
+            0 => "h2h",
+            1 => "1hm",
+            2 => "2hm",
+            3 | 4 => "1hp",
+            5 | 7 => "2hr",
+            6 => "2ha",
+            8 => "2hh",
+            9 => "2hl",
+            10 | 13 => "1gt",
+            11 | 12 => "1gm",
+            _ => "1hp",
+        }
+    }
+
+    pub fn reload_anim_letter(&self) -> char {
+        if self.reload_anim < 26 {
+            (b'a' + self.reload_anim) as char
+        } else {
+            'a'
+        }
+    }
+
     pub fn is_melee(&self) -> bool {
         self.anim_type <= 2
     }
@@ -1273,6 +1316,63 @@ pub struct IdleRecord {
     pub parent_id: Option<u32>,
     /// `ANAM[4..8]` previous sibling `IDLE` FormID.
     pub prev_sibling_id: Option<u32>,
+}
+
+/// Bethesda `RGDL` Ragdoll Data record (Pack v23 / M9b).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RgdlRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub version: u32,
+    pub num_bones: u32,
+    pub unused_data: u32,
+    pub feedback_type: u8,
+    pub foot_ik: u8,
+    pub look_ik: u8,
+    pub grab_ik: u8,
+    pub match_pose: u8,
+    pub unused_byte: u8,
+    /// `XNAM`: sample/actor base FormID (`CREA`/`NPC_`).
+    pub actor_base_id: Option<u32>,
+    /// `TNAM`: template `BPTD` body part data / `CREA` / `RACE` FormID.
+    pub body_part_data_id: Option<u32>,
+    /// `RAFD`: 60-byte (15×`f32`) feedback & settling tuning parameters.
+    pub feedback_data: Vec<f32>,
+    /// `RAPS`: 24-byte (6×`f32`) pose matching parameters.
+    pub pose_matching_data: Vec<f32>,
+    /// `RAFB`: dynamic bone indices (packed little-endian `u16` pairs).
+    pub dynamic_bone_bytes: Vec<u8>,
+    /// `ANAM`: death pose `.psa`/`.kf` path (prefixed with `meshes\`).
+    pub death_pose_path: Option<String>,
+}
+
+impl RgdlRecord {
+    /// Dynamic bone indices decoded from `RAFB` little-endian `u16` pairs.
+    pub fn dynamic_bones(&self) -> Vec<u16> {
+        self.dynamic_bone_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    /// Settling angular/linear damping factor from `RAFD` (clamped safe default `0.85`).
+    pub fn damping_factor(&self) -> f32 {
+        self.feedback_data
+            .get(4)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.01 && *v <= 5.0)
+            .unwrap_or(0.85)
+    }
+}
+
+/// Bethesda `IDLM` Idle Marker record (`IDLF`/`IDLC`/`IDLT`/`IDLA`, Pack v23 / M9b).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdleMarkerRecord {
+    pub form_id: u32,
+    pub edid: String,
+    pub flags: u8,
+    pub idle_timer: f32,
+    pub idle_ids: Vec<u32>,
 }
 
 /// Bethesda `CSNO` Casino Data record (`EDID`, `FULL`, 56-byte `DATA`).
@@ -3500,6 +3600,8 @@ pub struct PlacedActor {
     pub enable_parent_id: Option<u32>,
     pub enable_parent_flags: u8,
     pub initially_disabled: bool,
+    /// True when the `ACHR`/`ACRE` header carries `StartsDead` (`0x0008_0000`) or contains `XRGD` ragdoll pose data.
+    pub starts_dead: bool,
 }
 
 impl PlacedActor {
@@ -3649,6 +3751,9 @@ pub struct EsmIndex {
     pub menu_icons: HashMap<u32, MicnRecord>,
     pub impacts: HashMap<u32, IpctRecord>,
     pub impact_data_sets: HashMap<u32, IpdsRecord>,
+    /// Milestone M9b (Pack v23): `RGDL` Ragdoll & `IDLM` Idle Marker tables.
+    pub ragdolls: HashMap<u32, RgdlRecord>,
+    pub idle_markers: HashMap<u32, IdleMarkerRecord>,
     /// Ordered load-order list of loaded plugin filenames (`[0]` = master `.esm`, `[1..]` = `.esp` overlays).
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
@@ -3809,6 +3914,8 @@ impl EsmIndex {
         let mut menu_icons = HashMap::new();
         let mut impacts = HashMap::new();
         let mut impact_data_sets = HashMap::new();
+        let mut ragdolls = HashMap::new();
+        let mut idle_markers = HashMap::new();
         let mut dial_grup = None;
 
         let mut pos = 0u64;
@@ -3839,6 +3946,7 @@ impl EsmIndex {
                         b"CONT" => parse_containers_buf(&data, &mut containers)?,
                         b"TERM" => parse_terminals_buf(&data, &mut terminals)?,
                         b"PWAT" => parse_pwats_buf(&data, None, &mut placeable_waters)?,
+                        b"IDLM" => parse_idlms_buf(&data, None, &mut idle_markers)?,
                         _ => {}
                     }
                 } else if &label == b"FACT" {
@@ -4006,6 +4114,9 @@ impl EsmIndex {
                 } else if &label == b"IPDS" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_ipds_buf(&data, None, &mut impact_data_sets)?;
+                } else if &label == b"RGDL" {
+                    let data = reader.read_span(pos + 24, group_size - 24)?;
+                    parse_rgdls_buf(&data, None, &mut ragdolls)?;
                 } else if &label == b"DIAL" {
                     dial_grup = Some(ByteSpan {
                         offset: pos + 24,
@@ -4196,6 +4307,8 @@ impl EsmIndex {
             menu_icons,
             impacts,
             impact_data_sets,
+            ragdolls,
+            idle_markers,
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
@@ -4332,6 +4445,8 @@ impl EsmIndex {
             menu_icons: HashMap::new(),
             impacts: HashMap::new(),
             impact_data_sets: HashMap::new(),
+            ragdolls: HashMap::new(),
+            idle_markers: HashMap::new(),
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
@@ -4763,6 +4878,16 @@ impl EsmIndex {
 
     pub fn with_impact_data_sets(mut self, impact_data_sets: HashMap<u32, IpdsRecord>) -> Self {
         self.impact_data_sets = impact_data_sets;
+        self
+    }
+
+    pub fn with_ragdolls(mut self, ragdolls: HashMap<u32, RgdlRecord>) -> Self {
+        self.ragdolls = ragdolls;
+        self
+    }
+
+    pub fn with_idle_markers(mut self, idle_markers: HashMap<u32, IdleMarkerRecord>) -> Self {
+        self.idle_markers = idle_markers;
         self
     }
 
@@ -5791,6 +5916,152 @@ impl EsmIndex {
         if fname.is_empty() { None } else { Some(fname) }
     }
 
+    /// Look up the matching `RGDL` ragdoll record for an actor (`base_id` = `NPC_`/`CREA` FormID,
+    /// `race_id` = optional `RACE` FormID). Checks direct `XNAM`, `TNAM` against `BPTD` (walking
+    /// creature `TPLT`/`CSCR` for `PNAM`), direct `TNAM` match against `base_id`/`race_id`, and
+    /// defaults humanoids to `DefaultBodyPartData` (`0x0000_001D`).
+    pub fn ragdoll_for_actor(&self, base_id: u32, race_id: Option<u32>) -> Option<&RgdlRecord> {
+        if let Some(r) = self.ragdolls.values().find(|r| r.actor_base_id == Some(base_id)) {
+            return Some(r);
+        }
+        if let Some(r) = self
+            .ragdolls
+            .values()
+            .find(|r| r.body_part_data_id == Some(base_id) || (race_id.is_some() && r.body_part_data_id == race_id))
+        {
+            return Some(r);
+        }
+        // Check creature BPTD (`PNAM`) across TPLT / CSCR chains.
+        if let Some(start) = self.creatures.get(&base_id) {
+            let mut cur_id = Some(start.form_id);
+            let mut visited = [0u32; 8];
+            let mut vlen = 0usize;
+            while let Some(cid) = cur_id {
+                if vlen >= visited.len() || visited[..vlen].contains(&cid) {
+                    break;
+                }
+                visited[vlen] = cid;
+                vlen += 1;
+                let Some(c) = self.creatures.get(&cid) else { break };
+                if let Some(r) = self.ragdolls.values().find(|r| r.actor_base_id == Some(cid)) {
+                    return Some(r);
+                }
+                if let Some(bptd) = c.body_part_data_id {
+                    if let Some(r) = self.ragdolls.values().find(|r| r.body_part_data_id == Some(bptd)) {
+                        return Some(r);
+                    }
+                }
+                cur_id = c.template_id.or(c.cscr);
+            }
+            // Fallback: match creature skeleton directory folder name against RGDL ANAM path.
+            if let Some(skel) = start.skeleton_model.as_deref() {
+                let norm = skel.to_ascii_lowercase().replace('/', "\\");
+                if let Some(pos) = norm.rfind('\\') {
+                    let dir = &norm[..pos];
+                    if let Some(r) = self.ragdolls.values().find(|r| {
+                        r.death_pose_path
+                            .as_deref()
+                            .is_some_and(|p| p.to_ascii_lowercase().replace('/', "\\").starts_with(dir))
+                    }) {
+                        return Some(r);
+                    }
+                }
+            }
+            return None;
+        }
+        // Humanoid NPC / RACE fallback: DefaultBodyPartData (0x1D) or NPCRagdoll.
+        if self.npcs.contains_key(&base_id) || race_id.is_some() {
+            const DEFAULT_BPTD: u32 = 0x0000_001D;
+            return self
+                .ragdolls
+                .values()
+                .find(|r| r.body_part_data_id == Some(DEFAULT_BPTD))
+                .or_else(|| {
+                    self.ragdolls
+                        .values()
+                        .find(|r| r.edid.eq_ignore_ascii_case("NPCRagdoll"))
+                });
+        }
+        None
+    }
+
+    /// Walk a creature's `CSCR` (inherited animation template) chain (depth cap 8) to find the
+    /// template supplying explicit `KFFZ` animations or skeleton directory fallback.
+    pub fn resolve_creature_anim_template(&self, crea_id: u32) -> Option<&CreaRecord> {
+        let mut cur_id = Some(crea_id);
+        let mut visited = [0u32; 8];
+        let mut vlen = 0usize;
+        let mut last_with_skel: Option<&CreaRecord> = None;
+        let mut first: Option<&CreaRecord> = None;
+        while let Some(cid) = cur_id {
+            if vlen >= visited.len() || visited[..vlen].contains(&cid) {
+                break;
+            }
+            visited[vlen] = cid;
+            vlen += 1;
+            let Some(c) = self.creatures.get(&cid) else { break };
+            if first.is_none() {
+                first = Some(c);
+            }
+            if !c.kffz.is_empty() {
+                return Some(c);
+            }
+            if c.skeleton_model.as_deref().is_some_and(|s| !s.is_empty()) {
+                last_with_skel = Some(c);
+            }
+            cur_id = c.cscr.or(c.template_id);
+        }
+        last_with_skel.or(first)
+    }
+
+    /// Collect merged `KFFZ` `.kf` filenames for a creature across its `CSCR` / `TPLT` chain.
+    pub fn resolve_creature_kffz(&self, crea_id: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur_id = Some(crea_id);
+        let mut visited = [0u32; 8];
+        let mut vlen = 0usize;
+        while let Some(cid) = cur_id {
+            if vlen >= visited.len() || visited[..vlen].contains(&cid) {
+                break;
+            }
+            visited[vlen] = cid;
+            vlen += 1;
+            let Some(c) = self.creatures.get(&cid) else { break };
+            for f in &c.kffz {
+                let low = f.to_ascii_lowercase();
+                if seen.insert(low) {
+                    out.push(f.clone());
+                }
+            }
+            cur_id = c.cscr.or(c.template_id);
+        }
+        out
+    }
+
+    /// Resolve a weapon's animation class prefix (`"h2h"`, `"1hm"`, `"2hm"`, `"1hp"`, `"2hr"`,
+    /// `"2ha"`, `"2hh"`, `"2hl"`, `"1gt"`, `"1gm"`).
+    pub fn weapon_anim_prefix(&self, weapon_id: u32) -> &'static str {
+        self.weapons
+            .get(&weapon_id)
+            .map(WeaponRecord::anim_prefix)
+            .unwrap_or("h2h")
+    }
+
+    /// Resolve a weapon's 1st-person viewmodel mesh path (`WEAP::WNAM` -> `STAT::MODL`),
+    /// falling back to `WEAP::MODL`.
+    pub fn resolve_weapon_first_person_model(&self, weapon_id: u32) -> Option<&str> {
+        let weap = self.weapons.get(&weapon_id)?;
+        if let Some(stat_id) = weap.first_person_model_id {
+            if let Some(m) = self.base_objects.get(&stat_id).and_then(|b| b.model.as_deref()) {
+                if !m.is_empty() {
+                    return Some(m);
+                }
+            }
+        }
+        weap.model.as_deref()
+    }
+
     /// Resolve the designated LOD source worldspace for `world` by walking `WNAM` while
     /// `PNAM & WORLD_PNAM_USE_LOD` (`0x02`) is set.
     pub fn resolve_world_lod_source<'a>(&'a self, world: &'a WorldMeta) -> &'a WorldMeta {
@@ -6186,6 +6457,8 @@ impl EsmIndex {
                     apply_ipcts_plugin(data, &remapper, &mut self.impacts, &mut report)?;
                 } else if &label == b"IPDS" {
                     apply_ipds_plugin(data, &remapper, &mut self.impact_data_sets, &mut report)?;
+                } else if &label == b"RGDL" {
+                    apply_rgdls_plugin(data, &remapper, &mut self.ragdolls, &mut report)?;
                 } else if &label == b"LTEX" {
                     apply_ltex_plugin(data, &remapper, &mut self.land_textures, &mut report)?;
                 } else if &label == b"CELL" {
@@ -6436,6 +6709,10 @@ fn apply_base_objects_plugin(
             b"PWAT" => {
                 let rec = parse_pwat_single(form_id, &body, Some(remapper));
                 esm.placeable_waters.insert(form_id, rec);
+            }
+            b"IDLM" => {
+                let rec = parse_idlm_single(form_id, &body, Some(remapper));
+                esm.idle_markers.insert(form_id, rec);
             }
             _ => {}
         }
@@ -6717,6 +6994,11 @@ fn merge_weapon_record(
     let mut mod_ids: [Option<u32>; 3] = [None; 3];
     let mut mod_effects: Option<[(u32, f32); 3]> = None;
     let mut impact_data_set_id = None;
+    let mut first_person_model_id = None;
+    let mut reload_anim: Option<u8> = None;
+    let mut attack_anim: Option<u8> = None;
+    let mut fire_rate: Option<f32> = None;
+    let mut embedded_ammo: Option<u16> = None;
 
     for (sub_sig, sub_data) in SubrecordIter::new(body) {
         match &sub_sig {
@@ -6771,6 +7053,16 @@ fn merge_weapon_record(
                 let sp = f32_le(&sub_data[20..24]);
                 let spread = if sp.is_finite() { sp } else { 1.0 };
                 dnam_stats = Some((anim_type, anim_mult, reach, min_spread, spread));
+                reload_anim = Some(sub_data[15]);
+                if sub_data.len() >= 42 {
+                    attack_anim = Some(sub_data[41]);
+                }
+                if sub_data.len() >= 92 {
+                    let fr = f32_le(&sub_data[88..92]);
+                    if fr.is_finite() && fr >= 0.0 {
+                        fire_rate = Some(fr);
+                    }
+                }
                 if sub_data.len() >= 40 {
                     projectile_id = remapper.remap_nz(u32_le(&sub_data[36..40]));
                 }
@@ -6798,6 +7090,12 @@ fn merge_weapon_record(
             }
             b"INAM" if sub_data.len() >= 4 => {
                 impact_data_set_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"WNAM" if sub_data.len() >= 4 => {
+                first_person_model_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+            }
+            b"EAMT" if sub_data.len() >= 2 => {
+                embedded_ammo = Some(u16::from_le_bytes([sub_data[0], sub_data[1]]));
             }
             _ => {}
         }
@@ -6864,6 +7162,21 @@ fn merge_weapon_record(
         if let Some(ipds) = impact_data_set_id {
             existing.impact_data_set_id = Some(ipds);
         }
+        if let Some(fp) = first_person_model_id {
+            existing.first_person_model_id = Some(fp);
+        }
+        if let Some(ra) = reload_anim {
+            existing.reload_anim = ra;
+        }
+        if let Some(aa) = attack_anim {
+            existing.attack_anim = aa;
+        }
+        if let Some(fr) = fire_rate {
+            existing.fire_rate = fr;
+        }
+        if let Some(ea) = embedded_ammo {
+            existing.embedded_ammo = Some(ea);
+        }
     } else {
         let (value, health, weight, base_damage, clip_size) =
             data_stats.unwrap_or((0, 100, 0.0, 10, 0));
@@ -6899,6 +7212,11 @@ fn merge_weapon_record(
                 mod_ids,
                 mod_effects: mod_effects.unwrap_or([(0, 0.0); 3]),
                 impact_data_set_id,
+                first_person_model_id,
+                reload_anim: reload_anim.unwrap_or(0),
+                attack_anim: attack_anim.unwrap_or(255),
+                fire_rate: fire_rate.unwrap_or(0.0),
+                embedded_ammo,
             },
         );
     }
@@ -7505,6 +7823,9 @@ fn apply_npcs_plugin(
             if let Some(cid) = class_id {
                 existing.class_id = Some(cid);
             }
+            if (flags & REC_FLAG_STARTS_DEAD) != 0 {
+                existing.starts_dead = true;
+            }
         } else {
             let (acbs_flags, level) = acbs
                 .map(|(f, l)| (f, l.unwrap_or(1)))
@@ -7538,6 +7859,7 @@ fn apply_npcs_plugin(
                     script_id,
                     combat_style_id: None,
                     class_id,
+                    starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
                 },
             );
         }
@@ -7578,6 +7900,9 @@ fn apply_creatures_plugin(
         let mut factions = Vec::new();
         let mut packages = Vec::new();
         let mut script_id = None;
+        let mut body_part_data_id = None;
+        let mut kffz = Vec::new();
+        let mut cscr = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -7640,6 +7965,19 @@ fn apply_creatures_plugin(
                         packages.push(pid);
                     }
                 }
+                b"PNAM" if sub_data.len() >= 4 => {
+                    body_part_data_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
+                b"KFFZ" => {
+                    for part in sub_data.split(|&b| b == 0) {
+                        if !part.is_empty() {
+                            kffz.push(decode_esm_text(part));
+                        }
+                    }
+                }
+                b"CSCR" if sub_data.len() >= 4 => {
+                    cscr = remapper.remap_nz(u32_le(&sub_data[0..4]));
+                }
                 _ => {}
             }
         }
@@ -7691,6 +8029,18 @@ fn apply_creatures_plugin(
             if let Some(s) = script_id {
                 existing.script_id = Some(s);
             }
+            if let Some(b) = body_part_data_id {
+                existing.body_part_data_id = Some(b);
+            }
+            if !kffz.is_empty() {
+                existing.kffz = kffz;
+            }
+            if let Some(c) = cscr {
+                existing.cscr = Some(c);
+            }
+            if (flags & REC_FLAG_STARTS_DEAD) != 0 {
+                existing.starts_dead = true;
+            }
         } else {
             let (health, attack_damage) = data_stats.unwrap_or((0, 0));
             out.insert(
@@ -7714,7 +8064,10 @@ fn apply_creatures_plugin(
                     packages,
                     script_id,
                     combat_style_id: None,
-                    body_part_data_id: None,
+                    body_part_data_id,
+                    kffz,
+                    cscr,
+                    starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
                 },
             );
         }
@@ -10521,6 +10874,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 script_id,
                 combat_style_id,
                 class_id,
+                starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
             },
         );
         Ok(())
@@ -10551,6 +10905,8 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
         let mut script_id = None;
         let mut combat_style_id = None;
         let mut body_part_data_id = None;
+        let mut kffz = Vec::new();
+        let mut cscr = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -10638,6 +10994,19 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                         packages.push(pid);
                     }
                 }
+                b"KFFZ" => {
+                    for part in sub_data.split(|&b| b == 0) {
+                        if !part.is_empty() {
+                            kffz.push(decode_esm_text(part));
+                        }
+                    }
+                }
+                b"CSCR" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        cscr = Some(id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -10663,6 +11032,9 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 script_id,
                 combat_style_id,
                 body_part_data_id,
+                kffz,
+                cscr,
+                starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
             },
         );
         Ok(())
@@ -10900,6 +11272,11 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
         let mut mod_ids: [Option<u32>; 3] = [None; 3];
         let mut mod_effects: [(u32, f32); 3] = [(0, 0.0); 3];
         let mut impact_data_set_id = None;
+    let mut first_person_model_id = None;
+    let mut reload_anim: Option<u8> = None;
+    let mut attack_anim: Option<u8> = None;
+    let mut fire_rate: Option<f32> = None;
+    let mut embedded_ammo: Option<u16> = None;
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -10982,6 +11359,16 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                     if sp.is_finite() {
                         spread = sp;
                     }
+                    reload_anim = Some(sub_data[15]);
+                    if sub_data.len() >= 42 {
+                        attack_anim = Some(sub_data[41]);
+                    }
+                    if sub_data.len() >= 92 {
+                        let fr = f32_le(&sub_data[88..92]);
+                        if fr.is_finite() && fr >= 0.0 {
+                            fire_rate = Some(fr);
+                        }
+                    }
                     if sub_data.len() >= 40 {
                         let pid = u32_le(&sub_data[36..40]);
                         if pid != 0 {
@@ -11026,6 +11413,15 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                         impact_data_set_id = Some(id);
                     }
                 }
+                b"WNAM" if sub_data.len() >= 4 => {
+                    let id = u32_le(&sub_data[0..4]);
+                    if id != 0 {
+                        first_person_model_id = Some(id);
+                    }
+                }
+                b"EAMT" if sub_data.len() >= 2 => {
+                    embedded_ammo = Some(u16::from_le_bytes([sub_data[0], sub_data[1]]));
+                }
                 _ => {}
             }
         }
@@ -11058,6 +11454,11 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                 mod_ids,
                 mod_effects,
                 impact_data_set_id,
+                first_person_model_id,
+                reload_anim: reload_anim.unwrap_or(0),
+                attack_anim: attack_anim.unwrap_or(255),
+                fire_rate: fire_rate.unwrap_or(0.0),
+                embedded_ammo,
             },
         );
         Ok(())
@@ -14328,7 +14729,10 @@ fn parse_cell_children_buf(
                 }
                 b"ACHR" | b"ACRE" => {
                     let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
-                    if let Some(actor) = parse_actor_ref(form_id, &sig == b"ACRE", init_disabled, &body) {
+                    if let Some(mut actor) = parse_actor_ref(form_id, &sig == b"ACRE", init_disabled, &body) {
+                        if (flags & REC_FLAG_STARTS_DEAD) != 0 {
+                            actor.starts_dead = true;
+                        }
                         // Preserve named interior actors enabled post-clinic (TrudyRef & GSJoeCobbRef
                         // in GSProspectorSaloonInterior) while keeping anonymous initially-disabled
                         // post-takeover spawns hidden.
@@ -14547,6 +14951,7 @@ fn parse_actor_ref(
     let mut patrol_idle_secs = None;
     let mut enable_parent_id = None;
     let mut enable_parent_flags = 0u8;
+    let mut starts_dead = false;
 
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
@@ -14591,6 +14996,9 @@ fn parse_actor_ref(
                     enable_parent_flags = if data.len() >= 5 { data[4] } else { 0 };
                 }
             }
+            b"XRGD" => {
+                starts_dead = true;
+            }
             _ => {}
         }
     }
@@ -14610,6 +15018,7 @@ fn parse_actor_ref(
         enable_parent_id,
         enable_parent_flags,
         initially_disabled,
+        starts_dead,
     })
 }
 
@@ -16078,6 +16487,169 @@ fn apply_ipds_plugin(
 ) -> Result<()> {
     apply_map_plugin(buf, *b"IPDS", remapper, out, report, |id, body| {
         parse_ipds_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_rgdl_single(form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>) -> RgdlRecord {
+    let mut edid = String::new();
+    let mut version = 0u32;
+    let mut num_bones = 0u32;
+    let mut unused_data = 0u32;
+    let mut feedback_type = 0u8;
+    let mut foot_ik = 0u8;
+    let mut look_ik = 0u8;
+    let mut grab_ik = 0u8;
+    let mut match_pose = 0u8;
+    let mut unused_byte = 0u8;
+    let mut actor_base_id = None;
+    let mut body_part_data_id = None;
+    let mut feedback_data = Vec::new();
+    let mut pose_matching_data = Vec::new();
+    let mut dynamic_bone_bytes = Vec::new();
+    let mut death_pose_path = None;
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"NVER" if sub_data.len() >= 4 => version = u32_le(&sub_data[0..4]),
+            b"DATA" if sub_data.len() >= 14 => {
+                num_bones = u32_le(&sub_data[0..4]);
+                unused_data = u32_le(&sub_data[4..8]);
+                feedback_type = sub_data[8];
+                foot_ik = sub_data[9];
+                look_ik = sub_data[10];
+                grab_ik = sub_data[11];
+                match_pose = sub_data[12];
+                unused_byte = sub_data[13];
+            }
+            b"XNAM" if sub_data.len() >= 4 => {
+                actor_base_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"TNAM" if sub_data.len() >= 4 => {
+                body_part_data_id = remap_opt_nz(u32_le(&sub_data[0..4]), remapper);
+            }
+            b"RAFD" => {
+                feedback_data = sub_data
+                    .chunks_exact(4)
+                    .map(f32_le)
+                    .collect();
+            }
+            b"RAPS" => {
+                pose_matching_data = sub_data
+                    .chunks_exact(4)
+                    .map(f32_le)
+                    .collect();
+            }
+            b"RAFB" => {
+                dynamic_bone_bytes = sub_data.to_vec();
+            }
+            b"ANAM" => {
+                let s = read_cstr(sub_data);
+                if !s.is_empty() {
+                    death_pose_path = Some(ensure_meshes_prefix(&s));
+                }
+            }
+            _ => {}
+        }
+    }
+    RgdlRecord {
+        form_id,
+        edid,
+        version,
+        num_bones,
+        unused_data,
+        feedback_type,
+        foot_ik,
+        look_ik,
+        grab_ik,
+        match_pose,
+        unused_byte,
+        actor_base_id,
+        body_part_data_id,
+        feedback_data,
+        pose_matching_data,
+        dynamic_bone_bytes,
+        death_pose_path,
+    }
+}
+
+fn parse_rgdls_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, RgdlRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"RGDL" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_rgdl_single(form_id, &body, remapper));
+        Ok(())
+    })
+}
+
+fn apply_rgdls_plugin(
+    buf: &[u8],
+    remapper: &FormIdRemapper,
+    out: &mut HashMap<u32, RgdlRecord>,
+    report: &mut PluginApplyReport,
+) -> Result<()> {
+    apply_map_plugin(buf, *b"RGDL", remapper, out, report, |id, body| {
+        parse_rgdl_single(id, body, Some(remapper))
+    })
+}
+
+fn parse_idlm_single(
+    form_id: u32,
+    body: &[u8],
+    remapper: Option<&FormIdRemapper>,
+) -> IdleMarkerRecord {
+    let mut edid = String::new();
+    let mut flags = 0u8;
+    let mut idle_timer = 0.0f32;
+    let mut idle_ids = Vec::new();
+    for (sub_sig, sub_data) in SubrecordIter::new(body) {
+        match &sub_sig {
+            b"EDID" => edid = read_cstr(sub_data),
+            b"IDLF" if !sub_data.is_empty() => flags = sub_data[0],
+            b"IDLT" if sub_data.len() >= 4 => {
+                let t = f32_le(&sub_data[0..4]);
+                if t.is_finite() {
+                    idle_timer = t;
+                }
+            }
+            b"IDLA" => {
+                for chunk in sub_data.chunks_exact(4) {
+                    if let Some(id) = remap_opt_nz(u32_le(chunk), remapper) {
+                        idle_ids.push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    IdleMarkerRecord {
+        form_id,
+        edid,
+        flags,
+        idle_timer,
+        idle_ids,
+    }
+}
+
+fn parse_idlms_buf(
+    buf: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, IdleMarkerRecord>,
+) -> Result<()> {
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"IDLM" || (flags & REC_FLAG_DELETED) != 0 {
+            return Ok(());
+        }
+        let form_id = remap_opt_id(raw_id, remapper);
+        let body = maybe_decompress(flags, raw)?;
+        out.insert(form_id, parse_idlm_single(form_id, &body, remapper));
+        Ok(())
     })
 }
 

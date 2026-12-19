@@ -1464,7 +1464,7 @@ mod tests {
             dt: 0.0,
             hostile_by_default: false,
             faction: FactionGroup::Neutral,
-            has_ranged_weapon: false,
+            has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -1585,6 +1585,7 @@ mod tests {
                         max: Vec3::new(200.0, 200.0, 48.0),
                     },
                     owner_id: None,
+                    markers: Vec::new(),
                 },
                 FurnitureInstance {
                     form_id: 0x8003,
@@ -1599,6 +1600,7 @@ mod tests {
                         max: Vec3::new(340.0, 340.0, 38.0),
                     },
                     owner_id: None,
+                    markers: Vec::new(),
                 },
             ],
             target_bottles: Vec::new(),
@@ -1801,7 +1803,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: vec![0x0016_8FAD, 0x0016_8FAC],
                 script_id: None,
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         let mut packages = HashMap::new();
@@ -1982,7 +1984,7 @@ mod tests {
                 crit_damage: 0,
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
-                mod_effects: [(0, 0.0); 3], impact_data_set_id: None,
+                mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
             },
         );
         let esm = EsmIndex::from_parts(

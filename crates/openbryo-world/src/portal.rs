@@ -675,6 +675,7 @@ where
                     enable_parent_id: None,
                     enable_parent_flags: 0,
                     initially_disabled: false,
+                    starts_dead: false,
                 };
                 build_actor_instances(v, esm, &[placed], &empty_terrain)
                     .into_iter()

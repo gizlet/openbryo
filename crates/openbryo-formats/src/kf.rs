@@ -25,6 +25,7 @@ pub struct BoneSample {
 /// Keyframed local transform track for a single skeleton bone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoneTrack {
+    pub priority: u8,
     pub base_translation: Option<Vec3>,
     pub base_rotation: Option<Quat>,
     pub base_scale: Option<f32>,
@@ -75,8 +76,12 @@ pub struct KfClip {
     /// `0` = Loop (`CYCLE_LOOP`), `1` = Reverse, `2` = Clamp (`CYCLE_CLAMP`).
     pub cycle_type: u32,
     pub frequency: f32,
+    /// Sequence blend weight from `NiControllerSequence` (defaults to `1.0`).
+    pub weight: f32,
     /// Lowercase accumulation root bone name (typically `"bip01"`).
     pub accum_root: Option<String>,
+    /// `NiTextKeyExtraData` events `(time_sec, label)` normalized so `start_time == 0.0`.
+    pub text_keys: Vec<(f32, String)>,
     /// Map from lowercase bone name to keyframe track.
     pub tracks: HashMap<String, BoneTrack>,
 }
@@ -286,22 +291,27 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
     let num_cb = sr.read_u32()? as usize;
     let _array_grow_by = sr.read_u32()?;
 
-    let mut controlled_blocks: Vec<(String, i32)> = Vec::with_capacity(num_cb.min(256));
+    let mut controlled_blocks: Vec<(String, i32, u8)> = Vec::with_capacity(num_cb.min(256));
     for _ in 0..num_cb {
         let interp_idx = sr.read_i32()?;
         let _ctrl_idx = sr.read_i32()?;
-        let _priority = sr.read_u8()?;
+        let priority = sr.read_u8()?;
         let node_name_idx = sr.read_i32()?;
         let _prop_type = sr.read_i32()?;
         let _ctrl_type = sr.read_i32()?;
         let _ctrl_id = sr.read_i32()?;
         let _interp_id = sr.read_i32()?;
         let node_name = resolve_str(node_name_idx);
-        controlled_blocks.push((node_name, interp_idx));
+        controlled_blocks.push((node_name, interp_idx, priority));
     }
 
-    let _weight = sr.read_f32()?;
-    let _text_keys = sr.read_i32()?;
+    let raw_weight = sr.read_f32()?;
+    let weight = if raw_weight.is_finite() && raw_weight > 0.0 {
+        raw_weight
+    } else {
+        1.0
+    };
+    let text_keys_idx = sr.read_i32()?;
     let cycle_type = sr.read_u32()?;
     let frequency = sr.read_f32()?;
     let start_time = sr.read_f32()?;
@@ -314,7 +324,35 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
     } else {
         Some(accum_root_str.to_ascii_lowercase())
     };
-    let duration = (stop_time - start_time).max(0.0);
+    let time_origin = if start_time.is_finite() && start_time.abs() < SENTINEL_ABS {
+        start_time
+    } else {
+        0.0
+    };
+    let duration = (stop_time - time_origin).max(0.0);
+
+    // Parse optional `NiTextKeyExtraData` events (`name: i32, num_keys: u32, [(time: f32, str_idx: i32)]`).
+    let mut text_keys = Vec::new();
+    if text_keys_idx >= 0
+        && (text_keys_idx as usize) < num_blocks
+        && block_type(text_keys_idx as usize) == "NiTextKeyExtraData"
+    {
+        let mut tr = Reader::new(block_slices[text_keys_idx as usize]);
+        if tr.read_i32().is_ok() {
+            if let Ok(cnt) = tr.read_u32() {
+                let n = (cnt as usize).min(256);
+                text_keys.reserve(n);
+                for _ in 0..n {
+                    let Ok(t) = tr.read_f32() else { break };
+                    let Ok(sidx) = tr.read_i32() else { break };
+                    let label = resolve_str(sidx);
+                    if !label.is_empty() && t.is_finite() {
+                        text_keys.push(((t - time_origin).max(0.0), label));
+                    }
+                }
+            }
+        }
+    }
 
     // Lazily cache decoded NiBSplineData & NiBSplineBasisData blocks shared across interpolators.
     let mut spline_cache: HashMap<usize, ParsedBSplineData> = HashMap::new();
@@ -322,11 +360,12 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
 
     let mut tracks: HashMap<String, BoneTrack> = HashMap::new();
 
-    for (node_name, interp_idx) in controlled_blocks {
+    for (node_name, interp_idx, priority) in controlled_blocks {
         if node_name.is_empty() || interp_idx < 0 || (interp_idx as usize) >= num_blocks {
             continue;
         }
         let iidx = interp_idx as usize;
+        let is_transform = block_type(iidx) == "NiTransformInterpolator";
         let track_opt = match block_type(iidx) {
             "NiTransformInterpolator" => {
                 parse_transform_interpolator(block_slices[iidx], &block_slices, &block_type)
@@ -353,7 +392,19 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
             _ => None,
         };
 
-        if let Some(tr) = track_opt {
+        if let Some(mut tr) = track_opt {
+            tr.priority = priority;
+            if is_transform && time_origin.abs() > 1e-5 {
+                for (t, _) in &mut tr.rot_keys {
+                    *t = (*t - time_origin).max(0.0);
+                }
+                for (t, _) in &mut tr.trans_keys {
+                    *t = (*t - time_origin).max(0.0);
+                }
+                for (t, _) in &mut tr.scale_keys {
+                    *t = (*t - time_origin).max(0.0);
+                }
+            }
             if tr.has_any_data() {
                 tracks.insert(node_name.to_ascii_lowercase(), tr);
             }
@@ -369,7 +420,9 @@ pub fn parse_kf(data: &[u8]) -> Result<KfClip> {
         } else {
             1.0
         },
+        weight,
         accum_root,
+        text_keys,
         tracks,
     })
 }
@@ -434,6 +487,7 @@ where
     let data_idx = r.read_i32()?;
 
     let mut track = BoneTrack {
+        priority: 0,
         base_translation: valid_vec3(tx, ty, tz),
         base_rotation: valid_quat(qw, qx, qy, qz),
         base_scale: valid_scale(sc),
@@ -683,6 +737,7 @@ where
     let scale_mult = r.read_f32()?;
 
     let mut track = BoneTrack {
+        priority: 0,
         base_translation: valid_vec3(tx, ty, tz),
         base_rotation: valid_quat(qw, qx, qy, qz),
         base_scale: valid_scale(sc),
@@ -703,9 +758,9 @@ where
 
     let sdata = &spline_cache[&skey];
     let dur = (stop_time - start_time).max(seq_duration).max(0.01);
-    // Bake B-spline into compact uniformly-spaced keyframes (~12 Hz, 16..=64 samples)
+    // Bake B-spline into compact uniformly-spaced keyframes (~15 Hz, 16..=256 samples)
     // for fast O(log K) playback & compact `.obanim` storage.
-    let sample_count = ((dur * 12.0).ceil() as usize).clamp(16, 64).min(num_cp.max(2));
+    let sample_count = ((dur * 15.0).ceil() as usize).clamp(16, 256).min(num_cp.max(2));
 
     let valid_off = |off: i32, stride: usize| -> Option<usize> {
         if off < 0 || off == 65535 {
@@ -823,6 +878,7 @@ where
     let scale_off = r.read_i32()?;
 
     let mut track = BoneTrack {
+        priority: 0,
         base_translation: valid_vec3(tx, ty, tz),
         base_rotation: valid_quat(qw, qx, qy, qz),
         base_scale: valid_scale(sc),
@@ -843,7 +899,7 @@ where
 
     let sdata = &spline_cache[&skey];
     let dur = (stop_time - start_time).max(seq_duration).max(0.01);
-    let sample_count = ((dur * 12.0).ceil() as usize).clamp(16, 64).min(num_cp.max(2));
+    let sample_count = ((dur * 15.0).ceil() as usize).clamp(16, 256).min(num_cp.max(2));
 
     let valid_off = |off: i32, stride: usize| -> Option<usize> {
         if off < 0 || off == 65535 {

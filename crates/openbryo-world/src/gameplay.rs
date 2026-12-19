@@ -2897,7 +2897,7 @@ mod tests {
             dt: 2.0,
             hostile_by_default: true,
             faction: FactionGroup::PowderGangers,
-            has_ranged_weapon: true,
+            has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -3018,7 +3018,7 @@ mod tests {
             dt: 0.0,
             hostile_by_default: true,
             faction: crate::actors::FactionGroup::PowderGangers,
-            has_ranged_weapon: false,
+            has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
             raid_role: crate::actors::ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: openbryo_formats::math::Transform {

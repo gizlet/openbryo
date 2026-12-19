@@ -402,6 +402,51 @@ impl Quat {
         ])
     }
 
+    /// Convert a row-major right-handed orthonormal `Mat3` to a unit quaternion `(w, x, y, z)`
+    /// using Shepperd's method.
+    #[inline]
+    pub fn from_mat3(mat: &Mat3) -> Self {
+        let m = mat.m;
+        let trace = m[0] + m[4] + m[8];
+        if trace > 0.0 {
+            let s = (trace + 1.0).sqrt() * 2.0;
+            Self::new(
+                0.25 * s,
+                (m[7] - m[5]) / s,
+                (m[2] - m[6]) / s,
+                (m[3] - m[1]) / s,
+            )
+            .normalize()
+        } else if m[0] > m[4] && m[0] > m[8] {
+            let s = (1.0 + m[0] - m[4] - m[8]).max(1e-12).sqrt() * 2.0;
+            Self::new(
+                (m[7] - m[5]) / s,
+                0.25 * s,
+                (m[1] + m[3]) / s,
+                (m[2] + m[6]) / s,
+            )
+            .normalize()
+        } else if m[4] > m[8] {
+            let s = (1.0 + m[4] - m[0] - m[8]).max(1e-12).sqrt() * 2.0;
+            Self::new(
+                (m[2] - m[6]) / s,
+                (m[1] + m[3]) / s,
+                0.25 * s,
+                (m[5] + m[7]) / s,
+            )
+            .normalize()
+        } else {
+            let s = (1.0 + m[8] - m[0] - m[4]).max(1e-12).sqrt() * 2.0;
+            Self::new(
+                (m[3] - m[1]) / s,
+                (m[2] + m[6]) / s,
+                (m[5] + m[7]) / s,
+                0.25 * s,
+            )
+            .normalize()
+        }
+    }
+
     /// Build quaternion from Gamebryo XYZ Euler angles (radians).
     pub fn from_euler_xyz(rx: f32, ry: f32, rz: f32) -> Self {
         let (sx, cx) = (rx * 0.5).sin_cos();

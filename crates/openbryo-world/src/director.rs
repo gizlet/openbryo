@@ -3529,7 +3529,7 @@ mod tests {
             dt: 0.0,
             hostile_by_default: false,
             faction: FactionGroup::Neutral,
-            has_ranged_weapon: false,
+            has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
             raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
@@ -3927,7 +3927,7 @@ mod tests {
                 factions: Vec::new(),
                 packages: Vec::new(),
                 script_id: Some(0x0099_0001),
-                combat_style_id: None, class_id: None,
+                combat_style_id: None, class_id: None, starts_dead: false,
             },
         );
         let esm = EsmIndex::from_parts(

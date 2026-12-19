@@ -578,9 +578,9 @@ pub fn run_test_m7(
         .iter()
         .filter(|(s, _)| PARSED_RECORD_SIGNATURES.contains(s))
         .count();
-    if parsed_sigs < 88 || sig_counts.len() != 108 {
+    if parsed_sigs < 89 || sig_counts.len() != 108 {
         return Err(format!(
-            "expected >= 88/108 parsed signatures, got {parsed_sigs}/{}",
+            "expected >= 89/108 parsed signatures, got {parsed_sigs}/{}",
             sig_counts.len()
         ));
     }

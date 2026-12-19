@@ -1324,46 +1324,202 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, &mut needed_textures) {
             packed_meshes.push(pm);
         }
+        // Pack optional `WEAP::WNAM` 1st-person static viewmodel mesh when present.
+        if let Some(stat_id) = weap.first_person_model_id {
+            if let Some(fp_path) = esm.base_objects.get(&stat_id).and_then(|b| b.model.as_deref()) {
+                let fp_norm = normalize_vfs_path(fp_path);
+                if !fp_norm.is_empty() && seen_mesh_paths.insert(fp_norm.clone()) {
+                    if let Some(pm) = bake_viewmodel_mesh(&vfs, &fp_norm, &mut needed_textures) {
+                        packed_meshes.push(pm);
+                    }
+                }
+            }
+        }
+    }
+    // Pack 1st-person hand meshes into `meshes.obmsh` (keep compact).
+    for fp_hand in [
+        "meshes\\characters\\_male\\lefthand1st.nif",
+        "meshes\\characters\\_male\\righthand1st.nif",
+    ] {
+        let norm = normalize_vfs_path(fp_hand);
+        if seen_mesh_paths.insert(norm.clone()) {
+            if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, &mut needed_textures) {
+                packed_meshes.push(pm);
+            }
+        }
     }
     let mesh_count = packed_meshes.len();
     let meshes_bytes = write_mesh_pack(pack_dir.join("meshes.obmsh"), packed_meshes)? as u64;
 
     // 3b. Bake referenced `.kf` skeletal animation clips into `anims.obanim`.
+    // Humanoid locomotion, sit/sleep/work, swim, sneak, combat, and core 1st-person weapon clips.
     for baseline in [
         "meshes\\characters\\_male\\locomotion\\mtidle.kf",
         "meshes\\characters\\_male\\locomotion\\male\\mtforward.kf",
         "meshes\\characters\\_male\\locomotion\\female\\mtforward.kf",
+        "meshes\\characters\\_male\\locomotion\\male\\mtfastforward.kf",
+        "meshes\\characters\\_male\\locomotion\\female\\mtfastforward.kf",
+        "meshes\\characters\\_male\\locomotion\\male\\mtbackward.kf",
+        "meshes\\characters\\_male\\locomotion\\female\\mtbackward.kf",
+        "meshes\\characters\\_male\\locomotion\\male\\mtleft.kf",
+        "meshes\\characters\\_male\\locomotion\\female\\mtleft.kf",
+        "meshes\\characters\\_male\\locomotion\\male\\mtright.kf",
+        "meshes\\characters\\_male\\locomotion\\female\\mtright.kf",
+        "meshes\\characters\\_male\\locomotion\\sneakmtidle.kf",
+        "meshes\\characters\\_male\\locomotion\\sneakmtforward.kf",
+        "meshes\\characters\\_male\\locomotion\\swimmtidle.kf",
+        "meshes\\characters\\_male\\locomotion\\swimmtforward.kf",
+        "meshes\\characters\\_male\\locomotion\\mtjumpstart.kf",
+        "meshes\\characters\\_male\\idleanims\\sitchairrelaxa.kf",
+        "meshes\\characters\\_male\\idleanims\\sitchairleanbacka.kf",
+        "meshes\\characters\\_male\\idleanims\\dynamicidle_sleep.kf",
+        "meshes\\characters\\_male\\idleanims\\useopenterminalstanding.kf",
         "meshes\\characters\\_male\\h2hattackleft_a.kf",
+        "meshes\\characters\\_male\\h2hequip.kf",
+        "meshes\\characters\\_male\\1hpequip.kf",
+        "meshes\\characters\\_male\\1hpholster.kf",
         "meshes\\characters\\_male\\1hpattackright.kf",
+        "meshes\\characters\\_male\\1hpreloada.kf",
+        "meshes\\characters\\_male\\1hpaim.kf",
         "meshes\\characters\\_male\\2haattackright.kf",
         "meshes\\characters\\_male\\2hrattackright.kf",
-        "meshes\\characters\\_male\\1hpaim.kf",
+        "meshes\\characters\\_male\\2hrreloada.kf",
+        "meshes\\characters\\_male\\2hraim.kf",
+        "meshes\\characters\\_male\\2hrequip.kf",
+        "meshes\\characters\\_male\\1hmattackright.kf",
+        "meshes\\characters\\_male\\2hmattackright.kf",
         "meshes\\characters\\_male\\idleanims\\mt_hittorso.kf",
         "meshes\\characters\\_male\\idleanims\\mt_hithead.kf",
         "meshes\\characters\\_male\\idleanims\\mt_knockdownfaceup.kf",
         "meshes\\characters\\_male\\idleanims\\mt_knockdownfacedown.kf",
-        "meshes\\characters\\_male\\2hadeath.kf",
-        "meshes\\characters\\_male\\idleanims\\deathpose1.kf",
-        "meshes\\creatures\\nvgecko\\mtidle.kf",
-        "meshes\\creatures\\nvgecko\\locomotion\\mtforward.kf",
-        "meshes\\creatures\\nvgecko\\h2hattackleft.kf",
-        "meshes\\creatures\\nvgecko\\h2hattackright.kf",
-        "meshes\\creatures\\nvgecko\\idleanims\\hitreaction_torso.kf",
-        "meshes\\creatures\\nvsecuritron\\mtidle.kf",
-        "meshes\\creatures\\nvsecuritron\\locomotion\\mtforward.kf",
-        "meshes\\creatures\\nvsecuritron\\mtforward.kf",
-        "meshes\\creatures\\dog\\mtidle.kf",
-        "meshes\\creatures\\dog\\locomotion\\mtforward.kf",
-        "meshes\\creatures\\eyebot\\mtidle.kf",
-        "meshes\\creatures\\eyebot\\locomotion\\mtforward.kf",
-        "meshes\\creatures\\eyebot\\mtforward.kf",
-        "meshes\\creatures\\eyebot\\h2hattackleft.kf",
-        "meshes\\characters\\_male\\idleanims\\chair_idle.kf",
-        "meshes\\characters\\_male\\idleanims\\1stp_chairdynamicidle.kf",
+        "meshes\\characters\\_1stperson\\h2hidle.kf",
+        "meshes\\characters\\_1stperson\\1hmidle.kf",
+        "meshes\\characters\\_1stperson\\1hpaim.kf",
+        "meshes\\characters\\_1stperson\\1hpaimis.kf",
+        "meshes\\characters\\_1stperson\\1hpequip.kf",
+        "meshes\\characters\\_1stperson\\1hpholster.kf",
+        "meshes\\characters\\_1stperson\\1hpattackright.kf",
+        "meshes\\characters\\_1stperson\\1hpreloada.kf",
+        "meshes\\characters\\_1stperson\\1hpreloadl.kf",
+        "meshes\\characters\\_1stperson\\2hraim.kf",
+        "meshes\\characters\\_1stperson\\2hraimis.kf",
+        "meshes\\characters\\_1stperson\\2hrequip.kf",
+        "meshes\\characters\\_1stperson\\2hrholster.kf",
+        "meshes\\characters\\_1stperson\\2hrattackright.kf",
+        "meshes\\characters\\_1stperson\\2hrreloada.kf",
+        "meshes\\characters\\_1stperson\\2haattackright.kf",
+        "meshes\\characters\\_1stperson\\1hmattackright.kf",
+        "meshes\\characters\\_1stperson\\h2hattackright.kf",
     ] {
         let norm = normalize_vfs_path(baseline);
         if vfs.exists(&norm) {
             needed_kf_paths.insert(norm);
+        }
+    }
+
+    // Core 8 creature families baseline + ESM-driven discovery across CREA skeletons, KFFZ & CSCR.
+    let mut creature_skel_paths: HashSet<String> = [
+        "meshes\\creatures\\nvgecko\\skeleton.nif",
+        "meshes\\creatures\\nvsecuritron\\skeleton.nif",
+        "meshes\\creatures\\deathclaw\\skeleton.nif",
+        "meshes\\creatures\\radscorpion\\skeleton.nif",
+        "meshes\\creatures\\ghoul\\skeleton.nif",
+        "meshes\\creatures\\smspinebreaker\\skeleton.nif",
+        "meshes\\creatures\\dog\\skeleton.nif",
+        "meshes\\creatures\\eyebot\\skeleton.nif",
+    ]
+    .into_iter()
+    .map(normalize_vfs_path)
+    .collect();
+    let mut creature_kffz: Vec<(String, String)> = Vec::new();
+    let mut crea_ids_to_scan: Vec<u32> = esm.creatures.keys().copied().collect();
+    for lvlc in esm.leveled_creatures.values() {
+        for &eid in &lvlc.entries {
+            if let Some(cid) = esm.resolve_leveled_creature(eid, 3) {
+                crea_ids_to_scan.push(cid);
+            }
+        }
+    }
+    crea_ids_to_scan.sort_unstable();
+    crea_ids_to_scan.dedup();
+    for cid in crea_ids_to_scan {
+        if let Some(crea) = esm.creatures.get(&cid) {
+            if let Some(ref sm) = crea.skeleton_model {
+                let norm = normalize_vfs_path(sm);
+                if !norm.is_empty() && !norm.contains("marker_") {
+                    if let Some(pos) = norm.rfind('\\') {
+                        let dir = norm[..pos].to_string();
+                        for kf in esm.resolve_creature_kffz(cid) {
+                            creature_kffz.push((dir.clone(), kf));
+                        }
+                    }
+                    creature_skel_paths.insert(norm);
+                }
+            }
+        }
+    }
+    use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
+    for skel in &creature_skel_paths {
+        for kind in [
+            ActorAnimKind::Idle,
+            ActorAnimKind::Walk,
+            ActorAnimKind::Run,
+            ActorAnimKind::Attack,
+            ActorAnimKind::RangedAttack,
+            ActorAnimKind::HitFlinch,
+            ActorAnimKind::Death,
+        ] {
+            for cand in resolve_actor_kf_candidates(skel, true, false, kind) {
+                let norm = normalize_vfs_path(&cand);
+                if vfs.exists(&norm) {
+                    needed_kf_paths.insert(norm);
+                    break;
+                }
+            }
+        }
+    }
+    // Include explicit KFFZ entries for combat/idle/death clips (bounded cleanly for lite packs).
+    let is_lite = cfg.preset == PackPreset::Goodsprings;
+    let kffz_cap = if is_lite { 120usize } else { 800usize };
+    let mut kffz_added = 0usize;
+    creature_kffz.sort();
+    creature_kffz.dedup();
+    for (dir, kf) in creature_kffz {
+        if kffz_added >= kffz_cap {
+            break;
+        }
+        let low = kf.to_ascii_lowercase();
+        if low.contains("hurt") || low.contains("down") && !low.contains("knockdown") || low.contains("up") && !low.contains("getup") {
+            continue;
+        }
+        for cand in [
+            format!("{dir}\\{low}"),
+            format!("{dir}\\locomotion\\{low}"),
+            format!("{dir}\\idleanims\\{low}"),
+        ] {
+            let norm = normalize_vfs_path(&cand);
+            if vfs.exists(&norm) {
+                if needed_kf_paths.insert(norm) {
+                    kffz_added += 1;
+                }
+                break;
+            }
+        }
+    }
+    // Include referenced `IDLE.MODL` `.kf` clips (bounded cleanly for lite packs, full for all-worlds).
+    let idle_cap = if is_lite { 160usize } else { usize::MAX };
+    let mut idle_added = 0usize;
+    let mut idle_keys: Vec<u32> = esm.idles.keys().copied().collect();
+    idle_keys.sort_unstable();
+    for iid in idle_keys {
+        if idle_added >= idle_cap {
+            break;
+        }
+        if let Some(kp) = esm.idles[&iid].kf_path.as_deref() {
+            let norm = normalize_vfs_path(kp);
+            if norm.ends_with(".kf") && vfs.exists(&norm) && needed_kf_paths.insert(norm) {
+                idle_added += 1;
+            }
         }
     }
     let mut kf_sorted: Vec<String> = needed_kf_paths.into_iter().collect();

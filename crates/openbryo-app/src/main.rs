@@ -14,6 +14,7 @@ mod m4_test;
 mod m5_test;
 mod m7_test;
 mod m9a_test;
+mod m9b_test;
 mod pack_cli;
 mod phase_a_test;
 mod phase_b_test;
@@ -72,10 +73,12 @@ use openbryo_gfx::sdl::{
     CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B, CONTROLLER_BUTTON_BACK,
     CONTROLLER_BUTTON_DPAD_DOWN, CONTROLLER_BUTTON_DPAD_LEFT, CONTROLLER_BUTTON_DPAD_RIGHT,
     CONTROLLER_BUTTON_DPAD_UP, CONTROLLER_BUTTON_LEFTSHOULDER, CONTROLLER_BUTTON_LEFTSTICK,
-    CONTROLLER_BUTTON_RIGHTSHOULDER, CONTROLLER_BUTTON_START, CONTROLLER_BUTTON_X,
+    CONTROLLER_BUTTON_RIGHTSHOULDER, CONTROLLER_BUTTON_RIGHTSTICK, CONTROLLER_BUTTON_START,
+    CONTROLLER_BUTTON_X,
     CONTROLLER_BUTTON_Y, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_4, SCANCODE_A,
     SCANCODE_BACKSPACE,
-    SCANCODE_C, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_F1,
+    SCANCODE_C, SCANCODE_CAPSLOCK, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE,
+    SCANCODE_F, SCANCODE_F1,
     SCANCODE_F2, SCANCODE_F5, SCANCODE_F9, SCANCODE_H, SCANCODE_J, SCANCODE_L, SCANCODE_LCTRL,
     SCANCODE_LEFT,
     SCANCODE_LEFTBRACKET, SCANCODE_LSHIFT,
@@ -89,9 +92,12 @@ use openbryo_pack::obvid::ObvidAudioKind;
 use openbryo_pack::packer::dir_size_bytes;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
-    reskin_actor_death_collapse, reskin_actor_with_kf_lip_pose, reskin_actor_with_kf_mode,
-    ActorAnimKind, AnimLibrary,
+    build_player_actor, compute_corpse_slope_angles, map_play_group_id_to_kind,
+    reskin_actor_blended, reskin_actor_with_world_slice, ActorAnimKind, ActorAnimState,
+    ActorInstance, AnimLibrary, FirstPersonRig,
 };
+#[cfg(target_os = "macos")]
+use openbryo_world::actors::{step_ragdoll_relax, RagdollRuntimeState};
 use openbryo_world::cheats;
 use openbryo_world::companion::{CompanionWheelAction, CompanionWheelOutcome};
 use openbryo_world::director::{
@@ -247,6 +253,7 @@ struct CliArgs {
     test_playthrough: bool,
     test_m7: bool,
     test_m9a: bool,
+    test_m9b: bool,
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
@@ -285,6 +292,7 @@ impl CliArgs {
             || self.test_playthrough
             || self.test_m7
             || self.test_m9a
+            || self.test_m9b
     }
 }
 
@@ -349,6 +357,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut test_playthrough = false;
     let mut test_m7 = false;
     let mut test_m9a = false;
+    let mut test_m9b = false;
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
@@ -488,6 +497,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--test-playthrough" => test_playthrough = true,
             "--test-m7" => test_m7 = true,
             "--test-m9a" => test_m9a = true,
+            "--test-m9b" => test_m9b = true,
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
@@ -561,6 +571,7 @@ fn parse_args() -> Result<CliArgs, String> {
         test_playthrough,
         test_m7,
         test_m9a,
+        test_m9b,
         audit_esm,
         audit_nifs,
         bench_pack,
@@ -827,6 +838,31 @@ fn camera_from_player(player: &PlayerController, scene: &Scene, fov_y_deg: f32) 
         fov_y_deg,
         z_near: if scene.is_interior { 4.0 } else { 12.0 },
         z_far: if scene.is_interior { 12000.0 } else { 28000.0 },
+    }
+}
+
+/// Compute a wall-avoiding 3rd-person over-the-shoulder spring-arm camera using `sphere_sweep`
+/// (radius `8.0`) so the camera never clips inside walls or ceilings.
+pub(crate) fn compute_third_person_camera(
+    player: &PlayerController,
+    scene: &Scene,
+    dist: f32,
+    fov_y_deg: f32,
+) -> Camera {
+    let base = camera_from_player(player, scene, fov_y_deg);
+    let fwd = base.forward();
+    let right = base.right();
+    let pivot = player.eye_pos().add(right.scale(20.0));
+    let arm_dir = fwd.scale(-1.0);
+    let desired_dist = dist.clamp(48.0, 320.0);
+    let eff_dist = scene
+        .collider
+        .sphere_sweep(pivot, arm_dir, desired_dist, 8.0)
+        .map(|(_, _, t)| t.clamp(16.0, desired_dist))
+        .unwrap_or(desired_dist);
+    Camera {
+        pos: pivot.add(arm_dir.scale(eff_dist)),
+        ..base
     }
 }
 
@@ -1659,6 +1695,14 @@ struct ActiveWorld {
     player: PlayerController,
     current_cell: String,
     world_edid: String,
+    pub third_person: bool,
+    pub third_person_dist: f32,
+    player_actor: Option<ActorInstance>,
+    player_actor_key: (bool, Option<u32>, Option<u32>, bool),
+    player_anim: ActorAnimState,
+    player_skin_bufs: Vec<Vec<Vertex>>,
+    player_last_pos: Vec3,
+    player_last_pos_valid: bool,
 }
 
 fn build_frontend_hud_state(
@@ -2203,8 +2247,10 @@ fn apply_kf_animations(
     anim_time: f32,
     force_all: bool,
 ) {
-    apply_kf_animations_prioritized(
+    let mut rr = 0usize;
+    apply_kf_animations_full(
         scene,
+        None,
         runtimes,
         anim_lib,
         vfs,
@@ -2212,8 +2258,10 @@ fn apply_kf_animations(
         skin_bufs,
         cam_pos,
         anim_time,
+        if force_all { 0.016 } else { 1.0 / 24.0 },
         force_all,
         None,
+        &mut rr,
     );
 }
 
@@ -2230,30 +2278,85 @@ fn apply_kf_animations_prioritized(
     force_all: bool,
     dialogue_actor_idx: Option<usize>,
 ) {
+    let mut rr = 0usize;
+    apply_kf_animations_full(
+        scene,
+        None,
+        runtimes,
+        anim_lib,
+        vfs,
+        renderer,
+        skin_bufs,
+        cam_pos,
+        anim_time,
+        if force_all { 0.016 } else { 1.0 / 24.0 },
+        force_all,
+        dialogue_actor_idx,
+        &mut rr,
+    );
+}
+
+/// Apply two-layer blended `.kf` skeletal animation, `IDLE`/`PlayGroup`, `RGDL` ragdoll relax,
+/// and terrain-conforming corpse settling to nearby actors, streaming updated vertices to `renderer`.
+///
+/// On ARM64 handhelds (`!macos`), steps the top priority actors (up to 6: speaker/gaze/attacking/
+/// moving/newly-dead) at full cadence and round-robins remaining in-range actors so none permanently
+/// freeze mid-stride. Actors leaving range reset `kf_animated = false` cleanly.
+#[allow(clippy::too_many_arguments)]
+fn apply_kf_animations_full(
+    scene: &Scene,
+    esm: Option<&EsmIndex>,
+    runtimes: &mut [ActorRuntime],
+    anim_lib: &mut AnimLibrary,
+    vfs: &Vfs,
+    renderer: &mut Renderer,
+    skin_bufs: &mut Vec<Vec<Vec<Vertex>>>,
+    cam_pos: Vec3,
+    anim_time: f32,
+    dt: f32,
+    force_all: bool,
+    dialogue_actor_idx: Option<usize>,
+    rr_cursor: &mut usize,
+) {
     if skin_bufs.len() != scene.actors.len() {
         skin_bufs.clear();
         skin_bufs.resize_with(scene.actors.len(), Vec::new);
     }
     #[cfg(target_os = "macos")]
-    const MAX_ANIM_DIST_SQ: f32 = 1400.0 * 1400.0;
+    const MAX_ANIM_DIST_SQ: f32 = 1600.0 * 1600.0;
     #[cfg(not(target_os = "macos"))]
-    const MAX_ANIM_DIST_SQ: f32 = 900.0 * 900.0;
+    const MAX_ANIM_DIST_SQ: f32 = 1100.0 * 1100.0;
 
-    // Tuple: (priority_tier: 0 = talking/moving actor, 1 = idle/seated, dist_sq, actor_idx)
+    let step_dt = dt.clamp(0.001, 0.25);
+
+    // Tuple: (priority_tier: 0 = talking/gaze/attack/moving/unsettled-dead, 1 = idle/seated, dist_sq, actor_idx)
     let mut candidates: Vec<(u8, f32, usize)> = Vec::new();
     for (i, actor) in scene.actors.iter().enumerate() {
-        let Some(rt) = runtimes.get(i) else {
+        let Some(rt) = runtimes.get_mut(i) else {
             continue;
         };
         if rt.state == ActorAiState::Inactive || actor.skin_rig.is_none() {
             continue;
         }
-        // Dead actors animate smoothly through their collapse duration, then settle at 0 CPU cost.
-        if rt.state == ActorAiState::Dead && rt.death_anim_time > 1.35 && rt.kf_animated && !force_all {
+        let ragdoll_done = rt.anim.ragdoll.as_ref().is_none_or(|r| r.sleeping);
+        if rt.state == ActorAiState::Dead
+            && rt.death_anim_time > 1.35
+            && rt.kf_animated
+            && rt.anim.slope_settled
+            && ragdoll_done
+            && !force_all
+        {
             continue;
         }
         let d2 = rt.pos.sub(cam_pos).length_sq();
         if !force_all && d2 > MAX_ANIM_DIST_SQ {
+            if rt.state != ActorAiState::Dead && rt.kf_animated {
+                // Out of range: restore static relaxed vertices and re-enable procedural sway cleanly.
+                rt.kf_animated = false;
+                let rest: Vec<Vec<Vertex>> =
+                    actor.batches.iter().map(|b| b.vertices.clone()).collect();
+                renderer.update_actor_vertices(i, &rest);
+            }
             continue;
         }
         let is_priority = dialogue_actor_idx == Some(i)
@@ -2262,6 +2365,9 @@ fn apply_kf_animations_prioritized(
             || rt.lip_pose.blink > 0.08
             || rt.head_yaw_rad.abs() > 0.01
             || rt.head_pitch_rad.abs() > 0.01
+            || (rt.state == ActorAiState::Dead && (!rt.kf_animated || !rt.anim.slope_settled))
+            || rt.anim.oneshot_idle_key.is_some()
+            || rt.anim.upper_clip_key.is_some()
             || matches!(
                 rt.state,
                 ActorAiState::Walk
@@ -2271,109 +2377,332 @@ fn apply_kf_animations_prioritized(
             );
         candidates.push((if is_priority { 0 } else { 1 }, d2, i));
     }
-    if !force_all {
+
+    let selected: Vec<(usize, f32)> = if force_all {
+        candidates.into_iter().map(|(_, _, i)| (i, step_dt)).collect()
+    } else {
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = rr_cursor;
+            candidates.into_iter().map(|(_, _, i)| (i, step_dt)).collect()
+        }
         #[cfg(not(target_os = "macos"))]
-        candidates.truncate(3);
-    }
-    for (_, _, i) in candidates {
+        {
+            const FULL_CADENCE_CAP: usize = 6;
+            const RR_SLICE: usize = 3;
+            if candidates.len() <= FULL_CADENCE_CAP {
+                candidates.into_iter().map(|(_, _, i)| (i, step_dt)).collect()
+            } else {
+                let mut picked: Vec<(usize, f32)> = candidates[..FULL_CADENCE_CAP]
+                    .iter()
+                    .map(|&(_, _, i)| (i, step_dt))
+                    .collect();
+                let tail = &candidates[FULL_CADENCE_CAP..];
+                let stride_mult = ((tail.len() + RR_SLICE - 1) / RR_SLICE).max(1) as f32;
+                let start = *rr_cursor % tail.len();
+                for k in 0..RR_SLICE.min(tail.len()) {
+                    let idx = (start + k) % tail.len();
+                    picked.push((tail[idx].2, (step_dt * stride_mult).min(0.25)));
+                }
+                *rr_cursor = (start + RR_SLICE) % tail.len();
+                picked
+            }
+        }
+    };
+
+    let sample_ground = |x: f32, y: f32, z: f32| -> Option<f32> {
+        scene
+            .collider
+            .ground_height_below(x, y, z, 260.0)
+            .map(|(gz, _)| gz)
+    };
+
+    for (i, actor_dt) in selected {
         let actor = &scene.actors[i];
         let rt = &mut runtimes[i];
+        let Some(rig) = actor.skin_rig.as_ref() else {
+            continue;
+        };
+
         if rt.state == ActorAiState::Dead {
-            let (bones, _) =
-                if let Some(clip) = anim_lib.get_for_actor(actor, ActorAnimKind::Death, vfs) {
-                    reskin_actor_with_kf_mode(
-                        actor,
+            rt.anim.clear_idle();
+            rt.anim.clear_upper();
+            // Settle initially-dead or floating corpses onto the nearest supporting surface below.
+            if !rt.kf_animated || !rt.anim.slope_settled {
+                if let Some(gz) = sample_ground(rt.pos.x, rt.pos.y, rt.pos.z + 36.0) {
+                    let drop = rt.pos.z - gz;
+                    if drop > 2.0 && drop < 160.0 {
+                        rt.pos.z = gz;
+                        rt.update_aabb_public(actor);
+                    }
+                }
+            }
+            let death_key = anim_lib.resolve_for_actor_key(actor, ActorAnimKind::Death, esm, vfs);
+            let mut bones = if let Some(ref dk) = death_key {
+                rt.anim.set_base_clip(ActorAnimKind::Death, dk, false, 0.08);
+                rt.anim.base_time = rt.death_anim_time;
+                if let Some(clip) = anim_lib.peek_by_key(dk) {
+                    let layer = openbryo_formats::nif::ClipLayer {
                         clip,
-                        rt.death_anim_time,
-                        false,
-                        &mut skin_bufs[i],
+                        time: rt.death_anim_time,
+                        looping: false,
+                        weight: 1.0,
+                    };
+                    rig.skeleton.evaluate_blended_into(
+                        Some(layer),
+                        None,
+                        None,
+                        None,
+                        openbryo_formats::nif::HeadGazePose::default(),
+                        &mut rt.anim.pose_buf,
                     )
                 } else {
-                    let prog = (rt.death_anim_time / 0.72).clamp(0.0, 1.0);
-                    reskin_actor_death_collapse(actor, prog, &mut skin_bufs[i])
+                    0
+                }
+            } else {
+                0
+            };
+            // Guard: if a death clip is partial/upright/seated (e.g. only 3 bones or leaves head
+            // above 36u once settled), synthesize a full articulated collapse pose instead.
+            let prog = (rt.death_anim_time / 0.72).clamp(0.0, 1.0);
+            let looks_upright = bones > 0 && prog >= 0.85 && {
+                let head_or_max_z = rig
+                    .skeleton
+                    .find_node_index("bip01 head")
+                    .or_else(|| rig.skeleton.find_node_index("npc head"))
+                    .and_then(|hi| rt.anim.pose_buf.get(hi).map(|xf| xf.translation.z))
+                    .unwrap_or(0.0);
+                head_or_max_z > 36.0
+            };
+            if bones < 8 || looks_upright {
+                bones = rig.skeleton.evaluate_death_collapse_into(
+                    prog,
+                    actor.is_creature,
+                    &mut rt.anim.pose_buf,
+                );
+            }
+
+            let damping = esm
+                .and_then(|e| e.ragdoll_for_actor(actor.base_id, actor.race_id))
+                .map(|r| r.damping_factor())
+                .unwrap_or(0.85);
+
+            // Terrain-conforming corpse settling once death pose nears rest (or initially dead).
+            if rt.death_anim_time >= 0.45 || force_all {
+                let (sp, sr, gz_opt) =
+                    compute_corpse_slope_angles(rt.pos, rt.yaw_rad, actor.local_height, sample_ground);
+                rt.anim.settled_pitch = sp;
+                rt.anim.settled_roll = sr;
+                let slew = if force_all || rt.death_anim_time >= 1.5 {
+                    1.0
+                } else {
+                    (actor_dt * 6.0 * damping).clamp(0.08, 1.0)
                 };
+                rt.death_pitch += (sp - rt.death_pitch) * slew;
+                rt.death_roll += (sr - rt.death_roll) * slew;
+                if let Some(gz) = gz_opt {
+                    let drop = rt.pos.z - gz;
+                    if drop > 1.0 && drop < 120.0 {
+                        rt.pos.z -= drop * slew;
+                    }
+                }
+                if (rt.death_pitch - sp).abs() < 0.015 && (rt.death_roll - sr).abs() < 0.015 {
+                    rt.anim.slope_settled = true;
+                }
+            }
+
+            // Desktop-only lightweight damped ragdoll bone-chain relax (sleeps when velocity < threshold).
+            #[cfg(target_os = "macos")]
+            if bones > 0 && !force_all {
+                if let Some(ref rrig) = rig.skeleton.ragdoll {
+                    let rstate = rt.anim.ragdoll.get_or_insert_with(RagdollRuntimeState::default);
+                    if !rstate.sleeping {
+                        let actor_xf = openbryo_formats::math::Transform {
+                            translation: rt.pos,
+                            rotation: openbryo_formats::math::Mat3::from_refr_euler(
+                                rt.death_pitch,
+                                rt.death_roll,
+                                rt.yaw_rad,
+                            ),
+                            scale: actor.transform.scale * rt.scale_override.clamp(0.1, 10.0),
+                        };
+                        step_ragdoll_relax(
+                            rrig,
+                            rstate,
+                            &actor_xf,
+                            damping,
+                            actor_dt,
+                            &mut rt.anim.pose_buf,
+                            sample_ground,
+                        );
+                    }
+                }
+            }
+
             if bones > 0 {
+                let _ = reskin_actor_with_world_slice(actor, rig, &rt.anim.pose_buf, &mut skin_bufs[i]);
                 rt.kf_animated = true;
                 renderer.update_actor_vertices(i, &skin_bufs[i]);
             }
             continue;
         }
 
-        if rt.flinch_timer > 0.0 {
-            if let Some(clip) = anim_lib.get_for_actor(actor, ActorAnimKind::HitFlinch, vfs) {
-                let ft = (0.34 - rt.flinch_timer).max(0.0);
-                let (bones, _) =
-                    reskin_actor_with_kf_mode(actor, clip, ft, false, &mut skin_bufs[i]);
-                if bones > 0 {
-                    rt.kf_animated = true;
-                    renderer.update_actor_vertices(i, &skin_bufs[i]);
-                    continue;
+        // Measure actual horizontal movement speed to scale locomotion playback smoothly.
+        let horiz_speed = if rt.anim.last_pos_valid && actor_dt > 1e-4 {
+            let dx = rt.pos.x - rt.anim.last_pos.x;
+            let dy = rt.pos.y - rt.anim.last_pos.y;
+            (dx * dx + dy * dy).sqrt() / actor_dt
+        } else {
+            0.0
+        };
+        rt.anim.last_pos = rt.pos;
+        rt.anim.last_pos_valid = true;
+        rt.anim.speed_scale = if horiz_speed > 10.0 {
+            (horiz_speed / 100.0).clamp(0.55, 1.85)
+        } else {
+            1.0
+        };
+
+        // Determine desired base locomotion/posture kind.
+        let is_moving = matches!(
+            rt.state,
+            ActorAiState::Walk | ActorAiState::Chase | ActorAiState::Follow
+        );
+        if is_moving && rt.anim.oneshot_idle_key.is_some() {
+            rt.anim.clear_idle();
+        }
+        let base_kind = if rt.knocked_timer > 0.0 && rt.knocked_timer <= 0.6 {
+            ActorAnimKind::GetUp
+        } else {
+            match rt.state {
+                ActorAiState::Walk | ActorAiState::Chase | ActorAiState::Follow => {
+                    if rt.sneaking {
+                        ActorAnimKind::SneakWalk
+                    } else if rt.state == ActorAiState::Chase || horiz_speed > 135.0 {
+                        ActorAnimKind::Run
+                    } else {
+                        ActorAnimKind::Walk
+                    }
+                }
+                ActorAiState::Sit => ActorAnimKind::Sit,
+                ActorAiState::Sleep => ActorAnimKind::Sleep,
+                ActorAiState::Work => ActorAnimKind::Work,
+                ActorAiState::Attack => {
+                    if actor.has_ranged_weapon {
+                        ActorAnimKind::Aim
+                    } else {
+                        ActorAnimKind::Idle
+                    }
+                }
+                _ => {
+                    if rt.sneaking {
+                        ActorAnimKind::SneakIdle
+                    } else {
+                        ActorAnimKind::Idle
+                    }
+                }
+            }
+        };
+
+        let was_empty = rt.anim.base_clip_key.is_empty();
+        if rt.anim.base_kind != base_kind || was_empty {
+            if let Some(key) = anim_lib.resolve_for_actor_key(actor, base_kind, esm, vfs) {
+                let looping = !base_kind.is_oneshot();
+                rt.anim.set_base_clip(base_kind, &key, looping, 0.18);
+                if was_empty && looping {
+                    rt.anim.base_time = anim_time + actor.phase * 0.73;
                 }
             }
         }
 
-        let kind = match rt.state {
-            ActorAiState::Attack if actor.has_ranged_weapon && !actor.is_creature => {
-                ActorAnimKind::RangedAttack
+        // Dispatch active `PlayGroup` scripted group ID when present.
+        if let Some(gid) = rt.active_anim_group {
+            if let Some(gk) = map_play_group_id_to_kind(gid) {
+                if gk == ActorAnimKind::Idle {
+                    rt.anim.clear_idle();
+                    rt.anim.clear_upper();
+                } else if gk.is_upper_body() && rt.anim.upper_clip_key.is_none() {
+                    if let Some(k) = anim_lib.resolve_for_actor_key(actor, gk, esm, vfs) {
+                        rt.anim.trigger_upper(&k, false);
+                    }
+                } else if !gk.is_upper_body() && rt.anim.oneshot_idle_key.is_none() {
+                    if let Some(k) = anim_lib.resolve_for_actor_key(actor, gk, esm, vfs) {
+                        rt.anim.trigger_idle(&k, 1);
+                    }
+                }
             }
-            ActorAiState::Attack => ActorAnimKind::Attack,
-            ActorAiState::Walk | ActorAiState::Chase | ActorAiState::Follow => ActorAnimKind::Walk,
-            ActorAiState::Sit => ActorAnimKind::Sit,
-            _ => ActorAnimKind::Idle,
-        };
-        if let Some(clip) = anim_lib.get_for_actor(actor, kind, vfs) {
-            let t = anim_time + actor.phase * 0.73;
-            let has_gaze = rt.head_yaw_rad.abs() > 1e-3 || rt.head_pitch_rad.abs() > 1e-3;
-            let (bones, _) = if rt.speaking_level > 0.005
-                || rt.lip_pose.active
-                || rt.lip_pose.blink > 0.05
-                || has_gaze
+        }
+
+        // Trigger one-shot upper-body overlay for flinch or attack (including ranged creatures!).
+        if rt.flinch_timer > 0.0 && rt.anim.upper_clip_key.is_none() {
+            if let Some(k) = anim_lib.resolve_for_actor_key(actor, ActorAnimKind::HitFlinch, esm, vfs)
             {
-                let (hp, hy, hr, sp) = if rt.lip_pose.active {
-                    let off = speaking_offsets_from_lip(
-                        rt.lip_pose,
-                        rt.speaking_level,
-                        rt.speaking_phase,
-                    );
-                    (off.head_pitch_rad, off.head_yaw_rad, off.head_roll_rad, off.spine_pitch_rad)
-                } else if rt.speaking_level > 0.005 {
-                    let p = rt.speaking_phase;
-                    let tau = std::f32::consts::TAU;
-                    let nod_wave =
-                        (p * 3.4 * tau * 0.5).sin() * 0.65 + (p * 4.9 * tau * 0.5).sin() * 0.35;
-                    let yaw_wave = (p * 1.45 * tau * 0.5).sin();
-                    let spine_wave = (p * 1.85 * tau * 0.5).sin();
-                    (
-                        nod_wave * 6.5_f32.to_radians() * rt.speaking_level,
-                        yaw_wave * 4.2_f32.to_radians() * rt.speaking_level,
-                        0.0,
-                        spine_wave * 2.5_f32.to_radians() * rt.speaking_level,
-                    )
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                };
-                let total_hp = (hp + rt.head_pitch_rad).clamp(-0.62, 0.62);
-                let total_hy = (hy + rt.head_yaw_rad).clamp(-1.05, 1.05);
-                reskin_actor_with_kf_lip_pose(
-                    actor,
-                    clip,
-                    t,
-                    true,
-                    total_hp,
-                    total_hy,
-                    hr,
-                    sp,
+                rt.anim.trigger_upper(&k, false);
+            }
+        } else if rt.state == ActorAiState::Attack && rt.anim.upper_clip_key.is_none() {
+            let ak = if actor.has_ranged_weapon {
+                ActorAnimKind::RangedAttack
+            } else {
+                ActorAnimKind::Attack
+            };
+            if let Some(k) = anim_lib.resolve_for_actor_key(actor, ak, esm, vfs) {
+                rt.anim.trigger_upper(&k, false);
+            }
+        }
+
+        let _text_events = rt.anim.advance(actor_dt, anim_lib);
+
+        let has_gaze = rt.head_yaw_rad.abs() > 1e-3 || rt.head_pitch_rad.abs() > 1e-3;
+        let gaze = if rt.speaking_level > 0.005
+            || rt.lip_pose.active
+            || rt.lip_pose.blink > 0.05
+            || has_gaze
+        {
+            let (hp, hy, hr, sp) = if rt.lip_pose.active {
+                let off = speaking_offsets_from_lip(
                     rt.lip_pose,
-                    &mut skin_bufs[i],
+                    rt.speaking_level,
+                    rt.speaking_phase,
+                );
+                (
+                    off.head_pitch_rad,
+                    off.head_yaw_rad,
+                    off.head_roll_rad,
+                    off.spine_pitch_rad,
+                )
+            } else if rt.speaking_level > 0.005 {
+                let p = rt.speaking_phase;
+                let tau = std::f32::consts::TAU;
+                let nod_wave =
+                    (p * 3.4 * tau * 0.5).sin() * 0.65 + (p * 4.9 * tau * 0.5).sin() * 0.35;
+                let yaw_wave = (p * 1.45 * tau * 0.5).sin();
+                let spine_wave = (p * 1.85 * tau * 0.5).sin();
+                (
+                    nod_wave * 6.5_f32.to_radians() * rt.speaking_level,
+                    yaw_wave * 4.2_f32.to_radians() * rt.speaking_level,
+                    0.0,
+                    spine_wave * 2.5_f32.to_radians() * rt.speaking_level,
                 )
             } else {
-                reskin_actor_with_kf_mode(actor, clip, t, true, &mut skin_bufs[i])
+                (0.0, 0.0, 0.0, 0.0)
             };
-            if bones > 0 {
-                rt.kf_animated = true;
-                renderer.update_actor_vertices(i, &skin_bufs[i]);
+            openbryo_formats::nif::HeadGazePose {
+                head_pitch_rad: (hp + rt.head_pitch_rad).clamp(-0.62, 0.62),
+                head_yaw_rad: (hy + rt.head_yaw_rad).clamp(-1.05, 1.05),
+                head_roll_rad: hr,
+                spine_pitch_rad: sp,
+                jaw_open_rad: -rt.lip_pose.jaw_open.clamp(0.0, 1.0) * 18.0_f32.to_radians(),
             }
+        } else {
+            openbryo_formats::nif::HeadGazePose::default()
+        };
+
+        let (bones, _) =
+            reskin_actor_blended(actor, &mut rt.anim, anim_lib, gaze, rt.lip_pose, &mut skin_bufs[i]);
+        if bones > 0 {
+            rt.kf_animated = true;
+            renderer.update_actor_vertices(i, &skin_bufs[i]);
         }
     }
 }
@@ -4243,7 +4572,27 @@ fn build_hud_state(
 
 fn equipped_weapon_model<'a>(esm: &'a EsmIndex, rpg: &RpgState) -> Option<&'a str> {
     let wid = rpg.equipped_weapon?;
-    esm.weapons.get(&wid)?.model.as_deref()
+    esm.resolve_weapon_first_person_model(wid)
+}
+
+fn weapon_reload_duration(esm: &EsmIndex, rpg: &RpgState, anim_lib: &mut AnimLibrary, vfs: &Vfs) -> f32 {
+    let Some(wid) = rpg.equipped_weapon else {
+        return 1.1;
+    };
+    let Some(weap) = esm.weapons.get(&wid) else {
+        return 1.1;
+    };
+    let mult = weap.anim_mult.clamp(0.4, 3.0);
+    if let Some(key) =
+        FirstPersonRig::resolve_clip(weap.anim_prefix(), "reload", weap.reload_anim_letter(), anim_lib, vfs)
+    {
+        if let Some(clip) = anim_lib.peek_by_key(&key) {
+            if clip.duration > 0.15 {
+                return (clip.duration / mult).clamp(0.4, 4.5);
+            }
+        }
+    }
+    1.1
 }
 
 fn active_viewmodel_model<'a>(esm: &'a EsmIndex, rpg: &RpgState) -> Option<&'a str> {
@@ -6695,6 +7044,14 @@ fn main() {
         return;
     }
 
+    if args.test_m9b {
+        if let Err(e) = m9b_test::run_test_m9b(packed.as_ref(), &vfs, &esm, &args.data_dir) {
+            eprintln!("Milestone M9b E2E verification FAILED: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     if args.test_playthrough {
         if let Err(e) = playthrough_test::run_test_playthrough(
             packed.as_ref(),
@@ -7192,6 +7549,14 @@ fn main() {
             radiant,
             director,
             player,
+            third_person: false,
+            third_person_dist: 175.0,
+            player_actor: None,
+            player_actor_key: (false, None, None, true),
+            player_anim: ActorAnimState::default(),
+            player_skin_bufs: Vec::new(),
+            player_last_pos: Vec3::ZERO,
+            player_last_pos_valid: false,
         })
     };
 
@@ -7222,8 +7587,10 @@ fn main() {
         let player = &mut aw.player;
         // Apply authentic `.kf` skeletal animation pose to all actors before rendering!
         let kf_t = args.anim_time.unwrap_or(0.8);
-        apply_kf_animations(
+        let mut shot_rr = 0usize;
+        apply_kf_animations_full(
             scene,
+            Some(&esm),
             runtimes,
             &mut anim_lib,
             &vfs,
@@ -7231,7 +7598,10 @@ fn main() {
             &mut actor_skin_bufs,
             player.eye_pos(),
             kf_t,
+            0.05,
             true,
+            None,
+            &mut shot_rr,
         );
 
         let mut camera = camera_from_player(player, scene, 68.0);
@@ -8039,7 +8409,7 @@ fn main() {
                     ..PipBoyState::default()
                 })
             }
-            Some("pr15-doc-leading") | Some("doc-escort") => {
+            Some("pr15-doc-leading") | Some("doc-escort") | Some("doc-leading") => {
                 // Real `VCG01` Stage 55 `PKID` (`VCG01DocMitchellTravelToPlayerAtTester`) walking Doc along NAVM!
                 rpg = RpgState::new_game(&esm);
                 if let Some(q) = esm.find_quest_by_edid("VCG01") {
@@ -8092,7 +8462,7 @@ fn main() {
                 shot_hide_telemetry = true;
                 AppOverlay::None
             }
-            Some("pr15-doc-front-door") => {
+            Some("pr15-doc-front-door") | Some("doc-front-door") => {
                 // Real `VCG01` Stage 110 `PKID` (`VCG01DocMitchellTravelToExit`) walking Doc to clinic exit!
                 rpg = RpgState::new_game(&esm);
                 if let Some(q) = esm.find_quest_by_edid("VCG01") {
@@ -9802,6 +10172,140 @@ fn main() {
                     cashier_selected: 0,
                 }
             }
+            Some("first-person-weapon") => {
+                // Stage 1st-person weapon viewmodel (9mm pistol or varmint rifle) in viewport.
+                if let Some(w) = esm
+                    .find_weapon_by_edid("WeapNV9mmPistol")
+                    .or_else(|| esm.find_weapon_by_edid("WeapNVVarmintRifle"))
+                {
+                    rpg.add_item(&esm, w.form_id, 1);
+                    rpg.equipped_weapon = Some(w.form_id);
+                    rpg.weapon_holstered = false;
+                }
+                renderer.set_viewmodel_weapon(
+                    &vfs,
+                    tex_pack,
+                    mesh_pack,
+                    active_viewmodel_model(&esm, &rpg),
+                    args.max_tex,
+                    args.compact_tex,
+                );
+                if let Some(mut rig) = FirstPersonRig::load(&vfs, rpg.player_is_female) {
+                    let pfx = rpg
+                        .equipped_weapon
+                        .map(|id| esm.weapon_anim_prefix(id))
+                        .unwrap_or("1hp");
+                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", 'a', &mut anim_lib, &vfs) {
+                        rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.0);
+                    }
+                    let _ = rig.evaluate_weapon_rel_camera(0.05, &anim_lib);
+                }
+                renderer.set_player_actor_pose(None);
+                shot_viewmodel.hidden = false;
+                shot_viewmodel.equip_dip = 0.0;
+                hour = 13.0;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("third-person") => {
+                // Stage 3rd-person player mesh holding 9mm pistol / varmint rifle with spring-arm camera.
+                if let Some(w) = esm
+                    .find_weapon_by_edid("WeapNV9mmPistol")
+                    .or_else(|| esm.find_weapon_by_edid("WeapNVVarmintRifle"))
+                {
+                    rpg.add_item(&esm, w.form_id, 1);
+                    rpg.equipped_weapon = Some(w.form_id);
+                    rpg.weapon_holstered = false;
+                }
+                if let Some(a) = esm
+                    .find_armor_by_edid("ArmorVault21Jumpsuit")
+                    .or_else(|| esm.armors.values().find(|a| a.edid.to_ascii_lowercase().contains("vault21")))
+                    .or_else(|| esm.armors.values().find(|a| a.edid.to_ascii_lowercase().contains("outfit") && a.male_model.is_some()))
+                {
+                    rpg.add_item(&esm, a.form_id, 1);
+                    rpg.equipped_armor = Some(a.form_id);
+                }
+                if args.cam_override.is_none() {
+                    // Step slightly forward/right of the Goodsprings spawn trailer for a clean unobstructed frame.
+                    let yr = player.yaw_deg.to_radians();
+                    let fwd = Vec3::new(yr.sin(), yr.cos(), 0.0);
+                    let right = Vec3::new(yr.cos(), -yr.sin(), 0.0);
+                    let cand = player.foot_pos.add(fwd.scale(140.0)).add(right.scale(40.0));
+                    if let Some((gz, _)) = scene.collider.ground_height_below(cand.x, cand.y, cand.z + 180.0, 360.0) {
+                        player.foot_pos = Vec3::new(cand.x, cand.y, gz);
+                    }
+                }
+                let armors: Vec<u32> = rpg.equipped_armor.into_iter().collect();
+                if let Some(pa) = build_player_actor(
+                    &vfs,
+                    &esm,
+                    rpg.player_is_female,
+                    None,
+                    &armors,
+                    rpg.equipped_weapon,
+                    false,
+                    &openbryo_world::terrain::TerrainHeightMap::default(),
+                ) {
+                    renderer.set_player_actor(&vfs, tex_pack, Some(&pa), args.max_tex, args.compact_tex);
+                    let mut p_anim = ActorAnimState::default();
+                    let mut p_bufs = Vec::new();
+                    let pose_kind = if rpg.equipped_weapon.is_some() && !rpg.weapon_holstered {
+                        ActorAnimKind::Aim
+                    } else {
+                        ActorAnimKind::Idle
+                    };
+                    if let Some(k) = anim_lib.resolve_for_actor_key(&pa, pose_kind, Some(&esm), &vfs) {
+                        p_anim.set_base_clip(pose_kind, &k, true, 0.0);
+                        let _ = reskin_actor_blended(
+                            &pa,
+                            &mut p_anim,
+                            &anim_lib,
+                            openbryo_formats::nif::HeadGazePose::default(),
+                            openbryo_formats::lip::LipPose::default(),
+                            &mut p_bufs,
+                        );
+                        renderer.update_player_actor_vertices(&p_bufs);
+                    }
+                    let yr = player.yaw_deg.to_radians();
+                    let yaw_rad = openbryo_world::radiant::actor_facing_yaw_rad(yr.sin(), yr.cos(), false);
+                    let aabb = openbryo_formats::math::Aabb {
+                        min: player.foot_pos.add(pa.local_aabb.min),
+                        max: player.foot_pos.add(pa.local_aabb.max),
+                    };
+                    renderer.set_player_actor_pose(Some(ActorRenderPose {
+                        translation: player.foot_pos,
+                        yaw_rad,
+                        pitch_rad: 0.0,
+                        roll_rad: 0.0,
+                        death_pitch: 0.0,
+                        scale: 1.0,
+                        alpha: 1.0,
+                        ash_pile_kind: 0,
+                        alive: true,
+                        visible: true,
+                        world_aabb: aabb,
+                        kf_animated: true,
+                        speaking_nod: 0.0,
+                        speaking_turn: 0.0,
+                        speaking_roll: 0.0,
+                    }));
+                }
+                shot_viewmodel.hidden = true;
+                if args.cam_override.is_none() {
+                    camera = compute_third_person_camera(player, scene, 175.0, 66.0);
+                }
+                hour = 13.0;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
+            Some("legate-tent") => {
+                // Keep the interior default entrance camera facing the table & initially-dead NCR troopers.
+                rpg.weapon_holstered = true;
+                renderer.set_viewmodel_weapon(&vfs, tex_pack, mesh_pack, None, args.max_tex, args.compact_tex);
+                shot_viewmodel.hidden = true;
+                shot_hide_telemetry = true;
+                AppOverlay::None
+            }
             _ => AppOverlay::None,
         };
         let shot_hint = if matches!(overlay, AppOverlay::None)
@@ -10326,6 +10830,19 @@ fn main() {
     let mut fire_cooldown = 0.0f32;
     let mut vm_anim = ViewmodelAnim::default();
     let mut reload_timer = 0.0f32;
+    let mut reload_duration = 1.1f32;
+    let mut equip_timer = 0.0f32;
+    let mut melee_swing_timer = 0.0f32;
+    let mut fp_rig: Option<FirstPersonRig> = FirstPersonRig::load(&vfs, rpg.player_is_female);
+    let mut fp_rest_weapon_rel: Option<Vec3> = None;
+    if let Some(ref mut rig) = fp_rig {
+        if let (Some(rel), _) = rig.evaluate_weapon_rel_camera(0.0, &anim_lib) {
+            fp_rest_weapon_rel = Some(rel.translation);
+        }
+    }
+    let mut last_vm_weapon = rpg.equipped_weapon;
+    let mut last_vm_holstered = rpg.weapon_holstered;
+    let mut anim_rr_cursor = 0usize;
     let mut damage_flash = 0.0f32;
     let mut hitmarker: Option<(String, bool, bool, f64)> = None;
     let mut live_tracers: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
@@ -10362,6 +10879,7 @@ fn main() {
         let mut interact_pressed = false;
         let mut jump_pressed = false;
         let mut toggle_walk = false;
+        let mut toggle_third_person = false;
         let mut toggle_pipboy = false;
         let mut open_quests_tab = false;
         let mut open_map_tab = false;
@@ -10544,7 +11062,8 @@ fn main() {
                                 skip_wakeup_pressed = true;
                             }
                             SCANCODE_C | SCANCODE_LCTRL | SCANCODE_RCTRL => toggle_crouch = true,
-                            SCANCODE_F => toggle_walk = true,
+                            SCANCODE_CAPSLOCK => toggle_walk = true,
+                            SCANCODE_F => toggle_third_person = true,
                             SCANCODE_1 => cycle_weapon_delta = 1,
                             SCANCODE_2 => cycle_ammo_pressed = true,
                             SCANCODE_3 => quick_stimpak_pressed = true,
@@ -10655,6 +11174,7 @@ fn main() {
                                 vats_pressed = true
                             }
                             CONTROLLER_BUTTON_LEFTSTICK => toggle_crouch = true,
+                            CONTROLLER_BUTTON_RIGHTSTICK => toggle_third_person = true,
                             CONTROLLER_BUTTON_DPAD_UP => quick_stimpak_pressed = true,
                             CONTROLLER_BUTTON_DPAD_LEFT => cycle_weapon_delta = -1,
                             CONTROLLER_BUTTON_DPAD_RIGHT => cycle_weapon_delta = 1,
@@ -11198,6 +11718,14 @@ fn main() {
                                     player,
                                     current_cell: sd.cell_spec,
                                     world_edid: loaded_world,
+                                    third_person: false,
+                                    third_person_dist: 175.0,
+                                    player_actor: None,
+                                    player_actor_key: (false, None, None, true),
+                                    player_anim: ActorAnimState::default(),
+                                    player_skin_bufs: Vec::new(),
+                                    player_last_pos: Vec3::ZERO,
+                                    player_last_pos_valid: false,
                                 });
                                 apply_radio_station(
                                     radio_station,
@@ -11309,6 +11837,14 @@ fn main() {
                 player,
                 current_cell,
                 world_edid,
+                third_person,
+                third_person_dist,
+                player_actor,
+                player_actor_key,
+                player_anim,
+                player_skin_bufs,
+                player_last_pos,
+                player_last_pos_valid,
             } = active_world.as_mut().unwrap();
 
         // Smooth scene cross-fade countdown
@@ -15769,6 +16305,17 @@ fn main() {
 
         // World gameplay update (only when no modal overlay is open)
         if matches!(overlay, AppOverlay::None) {
+            if toggle_third_person {
+                *third_person = !*third_person;
+                toast_msg = Some((
+                    if *third_person {
+                        lang.pick("Camera: 3rd Person", "视角：第三人称").into()
+                    } else {
+                        lang.pick("Camera: 1st Person", "视角：第一人称").into()
+                    },
+                    now + 1.6,
+                ));
+            }
             if toggle_walk {
                 player.toggle_walk_mode(&scene.collider);
                 toast_msg = Some((
@@ -15822,9 +16369,68 @@ fn main() {
             damage_flash = (damage_flash - dt * 2.2).max(0.0);
             if reload_timer > 0.0 {
                 reload_timer = (reload_timer - dt).max(0.0);
-                vm_anim.reload_dip = (reload_timer / 0.75 * std::f32::consts::PI).sin().max(0.0);
+                let rd = reload_duration.max(0.25);
+                vm_anim.reload_dip = ((reload_timer / rd).clamp(0.0, 1.0) * std::f32::consts::PI)
+                    .sin()
+                    .max(0.0);
             } else {
                 vm_anim.reload_dip = 0.0;
+            }
+            if equip_timer > 0.0 {
+                equip_timer = (equip_timer - dt).max(0.0);
+                vm_anim.equip_dip = (equip_timer / 0.32).clamp(0.0, 1.0);
+            } else {
+                vm_anim.equip_dip = 0.0;
+            }
+            if melee_swing_timer > 0.0 {
+                melee_swing_timer = (melee_swing_timer - dt).max(0.0);
+                vm_anim.melee_swing = 1.0 - (melee_swing_timer / 0.34).clamp(0.0, 1.0);
+            } else {
+                vm_anim.melee_swing = 0.0;
+            }
+            if rpg.equipped_weapon != last_vm_weapon || rpg.weapon_holstered != last_vm_holstered {
+                let was_holstered = last_vm_holstered;
+                last_vm_weapon = rpg.equipped_weapon;
+                last_vm_holstered = rpg.weapon_holstered;
+                equip_timer = 0.32;
+                reload_duration = weapon_reload_duration(&esm, &rpg, &mut anim_lib, &vfs);
+                if let Some(ref mut rig) = fp_rig {
+                    let pfx = rpg
+                        .equipped_weapon
+                        .map(|id| esm.weapon_anim_prefix(id))
+                        .unwrap_or("h2h");
+                    let rlet = rpg
+                        .equipped_weapon
+                        .and_then(|id| esm.weapons.get(&id))
+                        .map(|w| w.reload_anim_letter())
+                        .unwrap_or('a');
+                    rig.weapon_prefix = pfx.to_string();
+                    rig.reload_duration = reload_duration;
+                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, "idle", rlet, &mut anim_lib, &vfs) {
+                        rig.anim_state.set_base_clip(ActorAnimKind::Idle, &k, true, 0.14);
+                    }
+                    let slot = if rpg.weapon_holstered { "unequip" } else if was_holstered || rpg.equipped_weapon.is_some() { "equip" } else { "equip" };
+                    if let Some(k) = FirstPersonRig::resolve_clip(pfx, slot, rlet, &mut anim_lib, &vfs) {
+                        rig.anim_state.trigger_upper(&k, false);
+                    }
+                }
+            }
+            if let Some(ref mut rig) = fp_rig {
+                if !*third_person && !rpg.weapon_holstered {
+                    if let (Some(rel), n) = rig.evaluate_weapon_rel_camera(dt, &anim_lib) {
+                        if n > 0 {
+                            let rest = fp_rest_weapon_rel.unwrap_or(rel.translation);
+                            let d = rel.translation.sub(rest);
+                            vm_anim.rig_offset = [
+                                (d.x * 0.25).clamp(-3.5, 3.5),
+                                (d.y * 0.25).clamp(-3.5, 3.5),
+                                (d.z * 0.25).clamp(-3.5, 3.5),
+                            ];
+                        }
+                    }
+                } else {
+                    vm_anim.rig_offset = [0.0; 3];
+                }
             }
             // Regenerate AP smoothly when not sprinting
             if !last_frame_sprinting {
@@ -15883,6 +16489,7 @@ fn main() {
             // Live Special Ammo Swap (D-Pad Down / Keyboard 2)
             if cycle_ammo_pressed {
                 if let Some(swap) = rpg.cycle_weapon_ammo(&esm) {
+                    reload_duration = 0.45;
                     reload_timer = 0.45;
                     if let Some(sfx) = reload_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.68);
@@ -16001,7 +16608,20 @@ fn main() {
                     } else {
                         let loaded = rpg.reload_equipped(&esm);
                         if loaded > 0 {
-                            reload_timer = 0.75;
+                            reload_duration = weapon_reload_duration(&esm, &rpg, &mut anim_lib, &vfs);
+                            reload_timer = reload_duration;
+                            if let Some(ref mut rig) = fp_rig {
+                                let pfx = rpg.equipped_weapon.map(|id| esm.weapon_anim_prefix(id)).unwrap_or("1hp");
+                                let rlet = rpg.equipped_weapon.and_then(|id| esm.weapons.get(&id)).map(|w| w.reload_anim_letter()).unwrap_or('a');
+                                if let Some(k) = FirstPersonRig::resolve_clip(pfx, "reload", rlet, &mut anim_lib, &vfs) {
+                                    rig.anim_state.trigger_upper(&k, false);
+                                }
+                            }
+                            if let Some(ref pa) = player_actor {
+                                if let Some(k) = anim_lib.resolve_for_actor_key(pa, ActorAnimKind::Reload, Some(&esm), &vfs) {
+                                    player_anim.trigger_upper(&k, false);
+                                }
+                            }
                             if let Some(sfx) = reload_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.75);
                             }
@@ -16056,6 +16676,21 @@ fn main() {
                 if rpg.consume_equipped_shot(&esm) {
                     fire_cooldown = cooldown * rpg.fire_cooldown_multiplier(is_melee);
                     vm_anim.recoil = 1.0;
+                    if is_melee {
+                        melee_swing_timer = 0.34;
+                    }
+                    if let Some(ref mut rig) = fp_rig {
+                        let pfx = rpg.equipped_weapon.map(|id| esm.weapon_anim_prefix(id)).unwrap_or("h2h");
+                        if let Some(k) = FirstPersonRig::resolve_clip(pfx, "attack", 'a', &mut anim_lib, &vfs) {
+                            rig.anim_state.trigger_upper(&k, false);
+                        }
+                    }
+                    if let Some(ref pa) = player_actor {
+                        let ak = if is_melee { ActorAnimKind::Attack } else { ActorAnimKind::RangedAttack };
+                        if let Some(k) = anim_lib.resolve_for_actor_key(pa, ak, Some(&esm), &vfs) {
+                            player_anim.trigger_upper(&k, false);
+                        }
+                    }
                     let cam = camera_from_player(&player, &scene, aim_fov);
 
                     if is_explosive {
@@ -16421,7 +17056,8 @@ fn main() {
                     // Empty clip -> auto-attempt reload!
                     let loaded = rpg.reload_equipped(&esm);
                     if loaded > 0 {
-                        reload_timer = 0.75;
+                        reload_duration = weapon_reload_duration(&esm, &rpg, &mut anim_lib, &vfs);
+                        reload_timer = reload_duration;
                         if let Some(sfx) = reload_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.75);
                         }
@@ -17546,7 +18182,9 @@ fn main() {
                 let p_h = player.capsule_height();
                 for (i, actor) in scene.actors.iter().enumerate() {
                     let Some(rt) = runtimes.get(i) else { continue };
-                    if !rt.is_alive_active() || rt.state == ActorAiState::Sit {
+                    if !rt.is_alive_active()
+                        || matches!(rt.state, ActorAiState::Sit | ActorAiState::Sleep | ActorAiState::Work)
+                    {
                         continue;
                     }
                     let (ar, ah) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
@@ -17566,7 +18204,12 @@ fn main() {
                 }
                 let n_act = scene.actors.len().min(runtimes.len());
                 for i in 0..n_act {
-                    if !runtimes[i].is_alive_active() || runtimes[i].state == ActorAiState::Sit {
+                    if !runtimes[i].is_alive_active()
+                        || matches!(
+                            runtimes[i].state,
+                            ActorAiState::Sit | ActorAiState::Sleep | ActorAiState::Work
+                        )
+                    {
                         continue;
                     }
                     let (ri, hi) = actor_capsule_dims(
@@ -17575,7 +18218,12 @@ fn main() {
                         scene.actors[i].is_creature,
                     );
                     for j in (i + 1)..n_act {
-                        if !runtimes[j].is_alive_active() || runtimes[j].state == ActorAiState::Sit {
+                        if !runtimes[j].is_alive_active()
+                            || matches!(
+                                runtimes[j].state,
+                                ActorAiState::Sit | ActorAiState::Sleep | ActorAiState::Work
+                            )
+                        {
                             continue;
                         }
                         let (rj, hj) = actor_capsule_dims(
@@ -17990,6 +18638,34 @@ fn main() {
                     &mut ambient_subtitle,
                     now,
                 );
+            }
+            for (actor_ref, idle_edid, kf_opt) in dir_out.play_idles {
+                if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+                    let rt = &mut runtimes[idx];
+                    if rt.is_alive_active() {
+                        let idle_rec = esm
+                            .idles
+                            .values()
+                            .find(|id| id.edid.eq_ignore_ascii_case(&idle_edid));
+                        let path_opt = kf_opt
+                            .as_deref()
+                            .or_else(|| idle_rec.and_then(|r| r.kf_path.as_deref()));
+                        if let Some(p) = path_opt {
+                            if let Some(key) = anim_lib.ensure_key(p, &vfs) {
+                                let upper_only = idle_rec.is_some_and(|r| (r.anim_flags & 0x08) != 0);
+                                if upper_only {
+                                    rt.anim.trigger_upper(&key, false);
+                                } else {
+                                    let loops = idle_rec
+                                        .map(|r| r.loop_max.max(r.loop_min))
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    rt.anim.trigger_idle(&key, loops);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             for sfx in dir_out.sounds {
                 audio.play_vfs_wav(&vfs, &sfx, 0.78);
@@ -18672,8 +19348,9 @@ fn main() {
                     .as_ref()
                     .filter(|dc| !dc.restoring)
                     .map(|dc| dc.actor_idx);
-                apply_kf_animations_prioritized(
+                apply_kf_animations_full(
                     scene,
+                    Some(&esm),
                     runtimes,
                     &mut anim_lib,
                     &vfs,
@@ -18681,8 +19358,10 @@ fn main() {
                     &mut actor_skin_bufs,
                     player.eye_pos(),
                     anim_clock,
+                    anim_step * anim_rate,
                     false,
                     talk_idx,
+                    &mut anim_rr_cursor,
                 );
             }
         }
@@ -18763,7 +19442,144 @@ fn main() {
                 streamer.record_lod_bytes(mgr.stats.memory_bytes.max(renderer.lod_vram_bytes()));
             }
             let imad = director.sample_imad(&esm);
-            let mut camera = camera_from_player(player, scene, aim_fov);
+            let mut camera = if *third_person && dialogue_cam.is_none() && !wakeup_active {
+                compute_third_person_camera(player, scene, *third_person_dist, aim_fov)
+            } else {
+                camera_from_player(player, scene, aim_fov)
+            };
+            let show_third_person_mesh = *third_person && dialogue_cam.is_none() && !wakeup_active;
+            vm_anim.hidden = show_third_person_mesh;
+            if show_third_person_mesh {
+                let desired_key = (
+                    rpg.player_is_female,
+                    rpg.equipped_armor,
+                    rpg.equipped_weapon,
+                    rpg.weapon_holstered,
+                );
+                if player_actor.is_none() || *player_actor_key != desired_key {
+                    *player_actor_key = desired_key;
+                    let armors: Vec<u32> = rpg.equipped_armor.into_iter().collect();
+                    *player_actor = build_player_actor(
+                        &vfs,
+                        &esm,
+                        rpg.player_is_female,
+                        None,
+                        &armors,
+                        rpg.equipped_weapon,
+                        rpg.weapon_holstered,
+                        &openbryo_world::terrain::TerrainHeightMap::default(),
+                    );
+                    renderer.set_player_actor(
+                        &vfs,
+                        tex_pack,
+                        player_actor.as_ref(),
+                        args.max_tex,
+                        args.compact_tex,
+                    );
+                }
+                if let Some(ref pa) = player_actor {
+                    let delta_xy = if *player_last_pos_valid && dt > 1e-4 {
+                        Vec3::new(
+                            player.foot_pos.x - player_last_pos.x,
+                            player.foot_pos.y - player_last_pos.y,
+                            0.0,
+                        )
+                    } else {
+                        Vec3::ZERO
+                    };
+                    *player_last_pos = player.foot_pos;
+                    *player_last_pos_valid = true;
+                    let spd = delta_xy.length() / dt.max(1e-4);
+                    let yaw_r = player.yaw_deg.to_radians();
+                    let fwd = Vec3::new(yaw_r.sin(), yaw_r.cos(), 0.0);
+                    let right = Vec3::new(yaw_r.cos(), -yaw_r.sin(), 0.0);
+                    let f_dot = delta_xy.dot(fwd);
+                    let r_dot = delta_xy.dot(right);
+                    let pkind = if rpg.hp <= 0.0 {
+                        ActorAnimKind::Death
+                    } else if player.is_seated {
+                        ActorAnimKind::Sit
+                    } else if player.is_swimming {
+                        if spd > 18.0 { ActorAnimKind::SwimForward } else { ActorAnimKind::SwimIdle }
+                    } else if !player.grounded && player.walk_mode {
+                        ActorAnimKind::Jump
+                    } else if spd > 18.0 {
+                        if player.crouching {
+                            ActorAnimKind::SneakWalk
+                        } else if f_dot < -r_dot.abs() * 0.7 {
+                            ActorAnimKind::Back
+                        } else if r_dot.abs() > f_dot.abs() * 1.1 {
+                            if r_dot > 0.0 { ActorAnimKind::StrafeRight } else { ActorAnimKind::StrafeLeft }
+                        } else if spd > 190.0 {
+                            ActorAnimKind::Run
+                        } else {
+                            ActorAnimKind::Walk
+                        }
+                    } else if player.crouching {
+                        ActorAnimKind::SneakIdle
+                    } else if rpg.equipped_weapon.is_some() && !rpg.weapon_holstered {
+                        ActorAnimKind::Aim
+                    } else {
+                        ActorAnimKind::Idle
+                    };
+                    player_anim.speed_scale = if spd > 18.0 { (spd / 140.0).clamp(0.6, 1.8) } else { 1.0 };
+                    if player_anim.base_kind != pkind || player_anim.base_clip_key.is_empty() {
+                        if let Some(k) = anim_lib.resolve_for_actor_key(pa, pkind, Some(&esm), &vfs) {
+                            player_anim.set_base_clip(pkind, &k, pkind != ActorAnimKind::Death, 0.16);
+                        }
+                    }
+                    let _ = player_anim.advance(dt, &anim_lib);
+                    let pbones = if pkind == ActorAnimKind::Death && (player_anim.base_kind != ActorAnimKind::Death || player_anim.base_clip_key.is_empty()) {
+                        if player_anim.base_kind != ActorAnimKind::Death {
+                            player_anim.base_kind = ActorAnimKind::Death;
+                            player_anim.base_clip_key.clear();
+                            player_anim.base_time = 0.0;
+                        } else {
+                            player_anim.base_time = (player_anim.base_time + dt).min(2.0);
+                        }
+                        let prog = (player_anim.base_time / 0.72).clamp(0.0, 1.0);
+                        openbryo_world::actors::reskin_actor_death_collapse(pa, prog, player_skin_bufs).0
+                    } else {
+                        reskin_actor_blended(
+                            pa,
+                            player_anim,
+                            &anim_lib,
+                            openbryo_formats::nif::HeadGazePose::default(),
+                            openbryo_formats::lip::LipPose::default(),
+                            player_skin_bufs,
+                        )
+                        .0
+                    };
+                    if pbones > 0 {
+                        renderer.update_player_actor_vertices(player_skin_bufs);
+                    }
+                    let pa_aabb = openbryo_formats::math::Aabb {
+                        min: player.foot_pos.add(pa.local_aabb.min),
+                        max: player.foot_pos.add(pa.local_aabb.max),
+                    };
+                    let mesh_yaw_rad =
+                        openbryo_world::radiant::actor_facing_yaw_rad(fwd.x, fwd.y, false);
+                    renderer.set_player_actor_pose(Some(ActorRenderPose {
+                        translation: player.foot_pos,
+                        yaw_rad: mesh_yaw_rad,
+                        pitch_rad: 0.0,
+                        roll_rad: 0.0,
+                        death_pitch: 0.0,
+                        scale: 1.0,
+                        alpha: 1.0,
+                        ash_pile_kind: 0,
+                        alive: rpg.hp > 0.0,
+                        visible: true,
+                        world_aabb: pa_aabb,
+                        kf_animated: pbones > 0,
+                        speaking_nod: 0.0,
+                        speaking_turn: 0.0,
+                        speaking_roll: 0.0,
+                    }));
+                }
+            } else {
+                renderer.set_player_actor_pose(None);
+            }
             if imad.wobble_strength > 0.005 {
                 // Lightweight zero-FBO camera wobble sway (e.g., `Addiction01ISFX` / wake-up grogginess).
                 camera.yaw_deg += (elapsed * 2.1).sin() * imad.wobble_strength * 3.5;
