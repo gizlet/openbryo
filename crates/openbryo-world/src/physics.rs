@@ -143,6 +143,8 @@ pub struct SpatialCollider {
     large_tris: Vec<u32>,
     /// Disabled owning `REFR` FormIDs (open non-`XTEL` doors, script-disabled barriers).
     disabled_refs: HashSet<u32>,
+    /// Lowest triangle Z across all solid triangles (`None` when empty), used for interior void recovery.
+    min_z: Option<f32>,
     terrain: TerrainHeightMap,
 }
 
@@ -153,6 +155,11 @@ impl SpatialCollider {
 
     pub fn terrain(&self) -> &TerrainHeightMap {
         &self.terrain
+    }
+
+    #[inline]
+    pub fn min_z(&self) -> Option<f32> {
+        self.min_z
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -199,7 +206,11 @@ impl SpatialCollider {
         terrain: TerrainHeightMap,
     ) -> Self {
         let mut large_tris = Vec::new();
+        let mut min_z: Option<f32> = None;
         for (i, tri) in triangles.iter().enumerate() {
+            if tri.min_z.is_finite() {
+                min_z = Some(min_z.map_or(tri.min_z, |m| m.min(tri.min_z)));
+            }
             let gx0 = (tri.min_x / GRID_CELL_SIZE).floor() as i32;
             let gx1 = (tri.max_x / GRID_CELL_SIZE).floor() as i32;
             let gy0 = (tri.min_y / GRID_CELL_SIZE).floor() as i32;
@@ -213,6 +224,7 @@ impl SpatialCollider {
             grid,
             large_tris,
             disabled_refs: HashSet::new(),
+            min_z,
             terrain,
         }
     }
@@ -232,7 +244,11 @@ impl SpatialCollider {
         let mut grid: HashMap<(i32, i32), Vec<u32>> =
             HashMap::with_capacity((triangles.len() / 16).max(16));
         let mut large_tris = Vec::new();
+        let mut min_z: Option<f32> = None;
         for (i, tri) in triangles.iter().enumerate() {
+            if tri.min_z.is_finite() {
+                min_z = Some(min_z.map_or(tri.min_z, |m| m.min(tri.min_z)));
+            }
             let gx0 = (tri.min_x / GRID_CELL_SIZE).floor() as i32;
             let gx1 = (tri.max_x / GRID_CELL_SIZE).floor() as i32;
             let gy0 = (tri.min_y / GRID_CELL_SIZE).floor() as i32;
@@ -253,6 +269,7 @@ impl SpatialCollider {
             grid,
             large_tris,
             disabled_refs: HashSet::new(),
+            min_z,
             terrain,
         }
     }
@@ -295,6 +312,7 @@ impl SpatialCollider {
         }
 
         let idx = self.triangles.len() as u32;
+        self.min_z = Some(self.min_z.map_or(min_z, |m| m.min(min_z)));
         self.triangles.push(ColliderTri {
             v0,
             v1,
@@ -385,8 +403,10 @@ impl SpatialCollider {
             if self.is_ref_disabled(tri.refr_form_id) {
                 return;
             }
-            // Require upward-facing normal so undersides of ceilings cannot be stood upon.
-            if tri.normal.z < WALKABLE_NORMAL_Z {
+            // Havok `hkPackedNiTriStripsData` floor quads are two-sided (unflipped strip triangles
+            // routinely carry `-Z` normals). Ceilings above the player are already excluded by
+            // `max_z` and headroom checks in `step()`.
+            if tri.normal.z.abs() < WALKABLE_NORMAL_Z {
                 return;
             }
             if tri.min_z > max_z || tri.max_z < min_z {
@@ -398,7 +418,12 @@ impl SpatialCollider {
             for &(px, py) in &probes {
                 if let Some(z) = eval_triangle_z_at_xy(tri, px, py) {
                     if z <= max_z && z >= min_z && best.map(|(bz, _, _)| z > bz).unwrap_or(true) {
-                        *best = Some((z, tri.normal, tri.havok_material));
+                        let up_normal = if tri.normal.z < 0.0 {
+                            tri.normal.scale(-1.0)
+                        } else {
+                            tri.normal
+                        };
+                        *best = Some((z, up_normal, tri.havok_material));
                     }
                 }
             }
@@ -948,6 +973,8 @@ pub struct PlayerController {
     pub seat_eye_z: f32,
     /// Standing foot position saved before sitting so standing back up never clips into chair geometry.
     pub saved_stand_foot: Vec3,
+    /// Last grounded foot position for interior void fall-through recovery.
+    pub last_safe_foot: Vec3,
     /// FNV `HavokMaterial` byte of the surface currently supporting the player (0=Stone, 2=Dirt, 5=Metal, 9=Wood).
     pub ground_material: u8,
     /// Positive downward impact speed (u/s) recorded on the tick of landing from a fall (0.0 otherwise or when swimming).
@@ -985,9 +1012,11 @@ impl PlayerController {
         let mut grounded = false;
         let mut ground_material = 0u8;
         if walk_mode {
-            // Probe downward from slightly above the spawn feet to land cleanly on floor/porch/terrain.
-            if let Some((gz, _, mat)) =
-                collider.ground_height_below_with_mat(foot.x, foot.y, foot.z + 96.0, 2048.0)
+            // Probe downward from +48u first (below crouch headroom 72u so two-sided low ceilings
+            // above the player cannot be snapped onto), falling back to +96u only if nothing hits.
+            if let Some((gz, _, mat)) = collider
+                .ground_height_below_with_mat(foot.x, foot.y, foot.z + 48.0, 2048.0)
+                .or_else(|| collider.ground_height_below_with_mat(foot.x, foot.y, foot.z + 96.0, 2048.0))
             {
                 foot.z = gz;
                 ground_material = mat;
@@ -1011,6 +1040,7 @@ impl PlayerController {
             is_seated: false,
             seat_eye_z: foot.z + PLAYER_STAND_EYE,
             saved_stand_foot: foot,
+            last_safe_foot: foot,
             ground_material,
             landed_impact_speed: 0.0,
             is_swimming: false,
@@ -1086,6 +1116,7 @@ impl PlayerController {
         }
         self.is_seated = false;
         self.foot_pos = self.saved_stand_foot;
+        self.last_safe_foot = self.saved_stand_foot;
         self.vel = Vec3::ZERO;
     }
 
@@ -1444,6 +1475,28 @@ impl PlayerController {
                         self.foot_pos.x = slid.x;
                         self.foot_pos.y = slid.y;
                     }
+                }
+            }
+        }
+
+        // Interior void safety net: track last grounded foot position and recover if the player
+        // ever falls strictly beneath the lowest solid triangle of an interior cell (`min_z - 256`).
+        if self.grounded {
+            self.last_safe_foot = self.foot_pos;
+        } else if is_interior && collider.terrain().is_empty() {
+            if let Some(mz) = collider.min_z() {
+                if self.foot_pos.z < mz - 256.0 {
+                    let mut safe = self.last_safe_foot;
+                    if let Some((gz, _, mat)) =
+                        collider.ground_height_below_with_mat(safe.x, safe.y, safe.z + 48.0, 256.0)
+                    {
+                        safe.z = gz;
+                        self.ground_material = mat;
+                    }
+                    self.foot_pos = safe;
+                    self.vel = Vec3::ZERO;
+                    self.grounded = true;
+                    self.landed_impact_speed = 0.0;
                 }
             }
         }
@@ -2019,5 +2072,104 @@ mod tests {
             .expect("sphere hit");
         assert!((st - 90.0).abs() < 0.2, "st={st}");
         assert!(sn.y < -0.99);
+    }
+
+    #[test]
+    fn two_sided_havok_floor_quad_and_low_ceiling_spawn() {
+        // Mimics Bethesda `hkPackedNiTriStripsData`: alternating +Z and -Z floor tris + low ceiling at z=100.
+        let mut col = SpatialCollider::default();
+        col.add_triangle(
+            Vec3::new(-100.0, -100.0, 0.0),
+            Vec3::new(100.0, -100.0, 0.0),
+            Vec3::new(100.0, 100.0, 0.0),
+        ); // +Z normal (SE half)
+        col.add_triangle(
+            Vec3::new(-100.0, -100.0, 0.0),
+            Vec3::new(100.0, 100.0, 0.0),
+            Vec3::new(-100.0, 100.0, 0.0),
+        ); // +Z, let's also add an explicit -Z wound triangle on the NW quadrant:
+        let mut col2 = SpatialCollider::default();
+        col2.add_triangle(
+            Vec3::new(-100.0, -100.0, 0.0),
+            Vec3::new(100.0, -100.0, 0.0),
+            Vec3::new(100.0, 100.0, 0.0),
+        ); // +Z (SE)
+        col2.add_triangle(
+            Vec3::new(-100.0, -100.0, 0.0),
+            Vec3::new(-100.0, 100.0, 0.0),
+            Vec3::new(100.0, 100.0, 0.0),
+        ); // -Z (NW, unflipped strip winding!)
+        // Low ceiling at z = 100 (wound -Z)
+        col2.add_triangle(
+            Vec3::new(-100.0, -100.0, 100.0),
+            Vec3::new(-100.0, 100.0, 100.0),
+            Vec3::new(100.0, 100.0, 100.0),
+        );
+        col2.add_triangle(
+            Vec3::new(-100.0, -100.0, 100.0),
+            Vec3::new(100.0, 100.0, 100.0),
+            Vec3::new(100.0, -100.0, 100.0),
+        );
+
+        // Probing NW half (-50, 50) must hit z=0 with upward-oriented normal (+Z).
+        let (gz, n) = col2
+            .ground_height_below(-50.0, 50.0, 48.0, 200.0)
+            .expect("NW -Z floor triangle must be walkable");
+        assert!(gz.abs() < 1e-3, "gz={gz}");
+        assert!(n.z > 0.99, "returned floor normal must point +Z, got {n:?}");
+
+        // `spawn_grounded` at z=5 under a z=100 ceiling must land on floor z=0, never ceiling z=100.
+        let mut pl = PlayerController::spawn_grounded(
+            Vec3::new(20.0, -20.0, 5.0),
+            315.0,
+            0.0,
+            true,
+            true,
+            &col2,
+        );
+        assert!(pl.grounded);
+        assert!(pl.foot_pos.z.abs() < 1e-3, "snapped to ceiling: z={}", pl.foot_pos.z);
+
+        // Walking from SE (+Z) across diagonal into NW (-Z) must remain solidly grounded at z=0.
+        for _ in 0..30 {
+            pl.step(
+                1.0 / 60.0,
+                MoveInput {
+                    forward: 1.0,
+                    ..MoveInput::default()
+                },
+                true,
+                &col2,
+            );
+            assert!(
+                pl.grounded && pl.foot_pos.z.abs() < 1e-2,
+                "fell through -Z floor at {:?} grounded={}",
+                pl.foot_pos,
+                pl.grounded
+            );
+        }
+        assert!(pl.foot_pos.x < -10.0 && pl.foot_pos.y > 10.0);
+
+        // Interior void safety net: walking past edge into void recovers to `last_safe_foot`.
+        let mut pl2 = PlayerController::spawn_grounded(
+            Vec3::new(0.0, 0.0, 5.0),
+            0.0,
+            0.0,
+            true,
+            true,
+            &col,
+        );
+        pl2.last_safe_foot = Vec3::new(0.0, 0.0, 0.0);
+        pl2.foot_pos = Vec3::new(500.0, 500.0, -300.0);
+        pl2.grounded = false;
+        pl2.vel = Vec3::new(0.0, 0.0, -900.0);
+        pl2.step(1.0 / 60.0, MoveInput::default(), true, &col);
+        assert!(pl2.grounded, "void recovery must re-ground player");
+        assert!(
+            pl2.foot_pos.sub(Vec3::ZERO).length() < 1.0,
+            "expected recovery to last_safe_foot, got {:?}",
+            pl2.foot_pos
+        );
+        assert_eq!(pl2.landed_impact_speed, 0.0);
     }
 }

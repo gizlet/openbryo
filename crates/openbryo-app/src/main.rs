@@ -7204,7 +7204,14 @@ fn fast_forward_static_blackout(
             &mut aw.runtimes,
         );
         if let Some(mp) = step_out.player_moved_to.or(rad_out.player_moved_to) {
-            aw.player.foot_pos = mp;
+            aw.player = PlayerController::spawn_grounded(
+                mp,
+                aw.player.yaw_deg,
+                aw.player.pitch_deg,
+                true,
+                aw.player.walk_mode,
+                &aw.scene.collider,
+            );
         }
         // Drain any duplicate intro PlayBink queued while still inside the post-bink blackout.
         while aw.director.pop_bink_request().is_some() {}
@@ -12150,7 +12157,14 @@ fn main() {
                         hour,
                     );
                     if let Some(mp) = start_out.player_moved_to {
-                        aw.player.foot_pos = mp;
+                        aw.player = PlayerController::spawn_grounded(
+                            mp,
+                            aw.player.yaw_deg,
+                            aw.player.pitch_deg,
+                            true,
+                            aw.player.walk_mode,
+                            &aw.scene.collider,
+                        );
                     }
                     if let Some(req) = aw.director.pop_bink_request() {
                         if is_intro_bink_filename(&req.filename) {
@@ -13196,7 +13210,14 @@ fn main() {
                         // the front-end intro, and fast-forward its static post-bink blackout hold
                         // so the player enters directly into the wake-up fade instead of dead black.
                         if let Some(mp) = start_out.player_moved_to {
-                            aw.player.foot_pos = mp;
+                            aw.player = PlayerController::spawn_grounded(
+                                mp,
+                                aw.player.yaw_deg,
+                                aw.player.pitch_deg,
+                                true,
+                                aw.player.walk_mode,
+                                &aw.scene.collider,
+                            );
                         }
                         if let Some(req) = aw.director.pop_bink_request() {
                             if is_intro_bink_filename(&req.filename) && (frontend_intro_played || args.no_intro) {
@@ -18177,8 +18198,15 @@ fn main() {
             );
             next_overlay_override = Some(AppOverlay::CharGen(cg));
         }
-                    if let Some(mp) = deferred_dir_out.player_moved_to {
-            player.foot_pos = mp;
+        if let Some(mp) = deferred_dir_out.player_moved_to {
+            *player = PlayerController::spawn_grounded(
+                mp,
+                player.yaw_deg,
+                player.pitch_deg,
+                true,
+                player.walk_mode,
+                &scene.collider,
+            );
         }
         if deferred_dir_out.request_exit_game {
             mouse_captured = false;
