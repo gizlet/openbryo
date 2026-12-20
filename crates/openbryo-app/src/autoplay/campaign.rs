@@ -639,6 +639,9 @@ mod tests {
         assert_eq!(esm.door_bases.len(), esm.door_portals.len());
         assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
         assert_eq!(esm.door_bases.get(&0x116a5b), Some(&0x112069));
+        for id in [0x10d6ac, 0x10d6ae, 0x10da76, 0x10ddb4] {
+            assert_eq!(esm.door_bases.get(&id), Some(&0x10ddbc));
+        }
         assert!(!esm.door_bases.contains_key(&0x116a56)); // upper leaf has no XTEL
         assert_eq!(esm.package_dialogues[&0x156420].topic, Some(0x1563ed));
         let dialogue = esm.dialogue();
