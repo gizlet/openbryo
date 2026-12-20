@@ -427,7 +427,56 @@ pub struct ScriptRecord {
     pub refs: Vec<u32>,
 }
 
+/// Iterate compiled statements, excluding payloads of nested expressions. OP_REF's
+/// second word is a reference-table slot rather than a byte length.
+pub fn scda_statements(mut code: &[u8]) -> impl Iterator<Item = (u16, u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let header = code.get(..4)?;
+        let op = u16::from_le_bytes([header[0], header[1]]);
+        let word = u16::from_le_bytes([header[2], header[3]]);
+        let size = if op == 0x001C { 0 } else { word as usize };
+        let payload = code.get(4..4 + size)?;
+        code = &code[4 + size..];
+        Some((op, word, payload))
+    })
+}
+
 impl ScriptRecord {
+    /// Only an unqualified Enable in GameMode can start this initially disabled
+    /// placement. A dotted command (including a local SCRV) enables another ref.
+    pub fn self_enables_in_game_mode(&self) -> bool {
+        let mut game_mode = false;
+        let mut qualified = false;
+        for (op, _, args) in scda_statements(&self.bytecode) {
+            match op {
+                0x0010 => game_mode = args.len() >= 6 && args.starts_with(&[0, 0]),
+                0x0011 => game_mode = false,
+                0x1021 if game_mode && !qualified => return true,
+                _ => {}
+            }
+            qualified = op == 0x001C;
+        }
+        false
+    }
+
+    /// Static, explicitly scripted `ref.Activate actor 1` destinations. Variable
+    /// targets are resolved at run time and cannot identify a missing placement.
+    fn collect_scripted_activations(&self, dest: &mut HashSet<u32>) {
+        let mut slot = None;
+        for (op, word, args) in scda_statements(&self.bytecode) {
+            if op == 0x100D && args.len() == 10 && args.starts_with(&[2, 0, b'r'])
+                && args[5] == b'n' && u32_le(&args[6..10]) != 0
+            {
+                if let Some(&id) = slot.and_then(|i: usize| self.refs.get(i)) {
+                    if id != 0 && id & 0xffff_0000 != SCRV_REF_TAG {
+                        dest.insert(id);
+                    }
+                }
+            }
+            slot = (op == 0x001C && word > 0).then(|| word as usize - 1);
+        }
+    }
+
     /// Look up a local script variable index (1-based `SLSD` index) by case-insensitive `SCVR` name.
     pub fn find_var_index(&self, name: &str) -> Option<u16> {
         self.vars
@@ -5953,6 +6002,9 @@ pub struct EsmIndex {
     pub merchant_containers: HashMap<u32, (u32, u32)>,
     /// O(1) world positions for quest-objective (`QSTA`), `PACK`, & script-referenced persistent refs.
     pub persistent_positions: HashMap<u32, [f32; 3]>,
+    /// Source-only initially disabled ACTIs with executable activation paths,
+    /// plus their directly linked static models. Baked cells retain the placements.
+    pub scripted_disabled_refs: HashMap<u32, PlacedRef>,
     /// Route A Phase 4: All persistent Worldspace Map Marker `REFR`s (`XMRK` + `FULL`/`FNAM`/`TNAM`).
     pub map_markers: Vec<MapMarkerRecord>,
     /// Engine Phase B3: `REFR`/`ACHR`/`ACRE` `XESP` enable-parent links (`child -> (parent, opposite)`).
@@ -6673,6 +6725,8 @@ impl EsmIndex {
         for mm in &map_markers {
             needed_refs.insert(mm.form_id);
         }
+        retain_scripted_placements(&mut enable_idx.disabled_candidates, &base_objects, &scripts);
+        needed_refs.extend(enable_idx.disabled_candidates.keys().copied());
         persistent_positions.retain(|id, _| needed_refs.contains(id));
         let door_bases = door_portals.iter().filter_map(|portal| {
             let id = portal.door_ref_id;
@@ -6820,6 +6874,7 @@ impl EsmIndex {
             persistent_actors,
             merchant_containers,
             persistent_positions,
+            scripted_disabled_refs: enable_idx.disabled_candidates,
             map_markers,
             enable_parents: enable_idx.enable_parents,
             initially_disabled_refs: enable_idx.initially_disabled,
@@ -7101,6 +7156,7 @@ impl EsmIndex {
             persistent_actors: HashMap::new(),
             merchant_containers: HashMap::new(),
             persistent_positions: HashMap::new(),
+            scripted_disabled_refs: HashMap::new(),
             map_markers: Vec::new(),
             enable_parents: HashMap::new(),
             initially_disabled_refs: HashSet::new(),
@@ -9305,7 +9361,7 @@ impl EsmIndex {
     pub fn load_cell_contents(&self, span: ByteSpan) -> Result<CellContents> {
         let buf = self.read_plugin_span(0, span.offset, span.len)?;
         let mut out = CellContents::default();
-        parse_cell_children_buf(&buf, &mut out, None, None)?;
+        parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, None, None)?;
         Ok(out)
     }
 
@@ -9316,12 +9372,12 @@ impl EsmIndex {
         let mut out = CellContents::default();
         if let Some(span) = cell.child_grup {
             let buf = self.read_plugin_span(0, span.offset, span.len)?;
-            parse_cell_children_buf(&buf, &mut out, None, None)?;
+            parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, None, None)?;
         }
         for ospan in &cell.overlay_child_grups {
             let buf = self.read_plugin_span(ospan.plugin_idx, ospan.offset, ospan.len)?;
             let remapper = self.plugin_remappers.get(ospan.plugin_idx as usize);
-            parse_cell_children_buf(&buf, &mut out, None, remapper)?;
+            parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, None, remapper)?;
         }
         Ok(out)
     }
@@ -9340,12 +9396,12 @@ impl EsmIndex {
         let bounds = Some((min_x, max_x, min_y, max_y));
         if let Some(span) = world.persistent_grup {
             let buf = self.read_plugin_span(0, span.offset, span.len)?;
-            parse_cell_children_buf(&buf, &mut out, bounds, None)?;
+            parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, bounds, None)?;
         }
         for ospan in &world.overlay_persistent_grups {
             let buf = self.read_plugin_span(ospan.plugin_idx, ospan.offset, ospan.len)?;
             let remapper = self.plugin_remappers.get(ospan.plugin_idx as usize);
-            parse_cell_children_buf(&buf, &mut out, bounds, remapper)?;
+            parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, bounds, remapper)?;
         }
         Ok(out)
     }
@@ -9749,6 +9805,7 @@ impl EsmIndex {
             }
         }
 
+        retain_scripted_placements(&mut self.scripted_disabled_refs, &self.base_objects, &self.scripts);
         if !self
             .loaded_plugins
             .iter()
@@ -13052,6 +13109,7 @@ fn index_plugin_cell_children_buf(
                 esm.map_markers.retain(|m| m.form_id != form_id);
                 esm.radio_transmitters.retain(|r| r.refr_id != form_id);
                 esm.persistent_actors.remove(&form_id);
+                esm.scripted_disabled_refs.remove(&form_id);
                 esm.enable_parents.remove(&form_id);
                 esm.initially_disabled_refs.remove(&form_id);
                 report.records_deleted += 1;
@@ -13165,6 +13223,14 @@ fn index_plugin_cell_children_buf(
                     esm.door_owners.insert(form_id, owner);
                     if let Some(sp) = ref_pos {
                         esm.persistent_positions.insert(form_id, sp);
+                    }
+                }
+                if &sig == b"REFR" && base_id != 0 && ref_pos.is_some() {
+                    esm.scripted_disabled_refs.remove(&form_id);
+                    if in_persistent && init_disabled {
+                        if let Some(refr) = parse_refr(form_id, true, &body, Some(remapper)) {
+                            esm.scripted_disabled_refs.insert(form_id, refr);
+                        }
                     }
                 }
                 if let (Some(counts), Some(sp)) = (persistent_grid_counts.as_deref_mut(), ref_pos) {
@@ -13914,6 +13980,7 @@ struct RefEnableIndex {
     patrol: PatrolData,
     enable_parents: HashMap<u32, (u32, bool)>,
     initially_disabled: HashSet<u32>,
+    disabled_candidates: HashMap<u32, PlacedRef>,
     /// Collected persistent `REFR::XRDO` records:
     /// `(refr_id, base_id, owner, pos, radius, broadcast_type, static_pct, initially_disabled)`.
     raw_radios: Vec<(u32, u32, DoorOwner, [f32; 3], f32, u8, f32, bool)>,
@@ -14503,6 +14570,11 @@ fn index_refr_headers_buf(
                 }
                 if let Some(c) = merchant_cont {
                     enable_idx.merchant_links.insert(form_id, c);
+                }
+                if !is_actor && flags & REC_FLAG_INITIALLY_DISABLED != 0 {
+                    if let Some(refr) = parse_refr(form_id, true, &body, None) {
+                        enable_idx.disabled_candidates.insert(form_id, refr);
+                    }
                 }
                 if !is_actor && base_id != 0 && ((flags & REC_FLAG_PERSISTENT) != 0 || xtel.is_some()) {
                     enable_idx.persistent_ref_bases.insert(form_id, base_id);
@@ -19615,8 +19687,40 @@ fn parse_ltex_buf(buf: &[u8], out: &mut HashMap<u32, LandTexture>) -> Result<()>
     Ok(())
 }
 
+/// Preserve only placements needed for execution. Keep unrelated disabled
+/// statics, trigger primitives and XESP children on their existing paths.
+fn retain_scripted_placements(
+    refs: &mut HashMap<u32, PlacedRef>,
+    bases: &HashMap<u32, BaseObject>,
+    scripts: &HashMap<u32, ScriptRecord>,
+) {
+    if refs.is_empty() { return; }
+    let mut forced = HashSet::new();
+    for sc in scripts.values() {
+        sc.collect_scripted_activations(&mut forced);
+    }
+    refs.retain(|_, r| r.initially_disabled && r.primitive.is_none() && r.enable_parent_id.is_none()
+        && !r.is_map_marker && r.pos.iter().chain(&r.rot).all(|f| f.is_finite()));
+    let mut kept = HashSet::new();
+    for (&id, r) in refs.iter() {
+        let Some(base) = bases.get(&r.base_id) else { continue };
+        if &base.sig != b"ACTI" || base.full_name.trim().is_empty() || base.model.is_none() { continue; }
+        let Some(script) = base.script_id.and_then(|sid| scripts.get(&sid)) else { continue };
+        if script.self_enables_in_game_mode() || forced.contains(&id) {
+            kept.insert(id);
+            if let Some(link) = r.linked_ref_id.and_then(|target| refs.get(&target)) {
+                if bases.get(&link.base_id).is_some_and(|b| &b.sig == b"STAT") {
+                    kept.insert(link.form_id);
+                }
+            }
+        }
+    }
+    refs.retain(|id, _| kept.contains(id));
+}
+
 fn parse_cell_children_buf(
     buf: &[u8],
+    scripted_disabled: &HashMap<u32, PlacedRef>,
     out: &mut CellContents,
     xy_bounds: Option<(f32, f32, f32, f32)>,
     remapper: Option<&FormIdRemapper>,
@@ -19629,7 +19733,7 @@ fn parse_cell_children_buf(
             if size < 24 || pos + size > buf.len() {
                 break;
             }
-            parse_cell_children_buf(&buf[pos + 24..pos + size], out, xy_bounds, remapper)?;
+            parse_cell_children_buf(&buf[pos + 24..pos + size], scripted_disabled, out, xy_bounds, remapper)?;
             pos += size;
             continue;
         }
@@ -19664,7 +19768,9 @@ fn parse_cell_children_buf(
             b"REFR" => {
                 let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
                 if let Some(refr) = parse_refr(form_id, init_disabled, &body, remapper) {
-                    if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none() {
+                    if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none()
+                        && !scripted_disabled.contains_key(&form_id)
+                    {
                         if is_overlay {
                             out.refrs.retain(|r| r.form_id != form_id);
                         }
@@ -23810,7 +23916,7 @@ mod tests {
             records.extend(body);
         }
         let mut cell = CellContents::default();
-        parse_cell_children_buf(&records, &mut cell, Some((-4096.0, 0.0, -1.0, 1.0)), None).unwrap();
+        parse_cell_children_buf(&records, &HashMap::new(), &mut cell, Some((-4096.0, 0.0, -1.0, 1.0)), None).unwrap();
         assert_eq!(cell.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), [21, 22]);
         assert!(cell.actors.iter().all(|a| a.initially_disabled));
         assert!(cell.actors[0].is_creature && !cell.actors[1].is_creature);

@@ -2715,6 +2715,12 @@ fn build_craft_ui(
 fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSet<u32> {
     let mut set = rpg.picked_up_refs.clone();
     set.extend(rpg.destroyed_refs.iter().copied());
+    for batch in &scene.batches {
+        let id = batch.material.visibility_ref;
+        if id != 0 && !rpg.is_ref_enabled(esm, id) {
+            set.insert(id);
+        }
+    }
     for it in &scene.world_items {
         if !rpg.is_ref_enabled(esm, it.form_id) {
             set.insert(it.form_id);
@@ -2732,6 +2738,12 @@ fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSe
 /// and currently open non-`XTEL` swinging doors in `scene` (synced to physical `open_progress > 0.35`).
 fn sync_collider_disabled_refs(scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState) {
     scene.collider.clear_disabled_refs();
+    for batch in &scene.batches {
+        let id = batch.material.visibility_ref;
+        if id != 0 && !rpg.is_ref_enabled(esm, id) {
+            scene.collider.set_ref_disabled(id, true);
+        }
+    }
     for &rid in rpg.disabled_refs.iter().chain(&rpg.destroyed_refs).chain(&rpg.picked_up_refs) {
         scene.collider.set_ref_disabled(rid, true);
     }

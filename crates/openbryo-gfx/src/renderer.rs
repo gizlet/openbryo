@@ -1802,6 +1802,7 @@ impl GpuMemoryStats {
 }
 
 struct GpuBatch {
+    visibility_ref: u32,
     vbo: BufferId,
     ebo: BufferId,
     /// Optional immutable unskinned bind-space vertex stream (`slot 0`) for GPU hardware skinning.
@@ -4489,6 +4490,7 @@ impl Renderer {
         };
 
         GpuBatch {
+            visibility_ref: batch.material.visibility_ref,
             vbo,
             ebo,
             skin_src_vbo,
@@ -5789,6 +5791,9 @@ impl Renderer {
             pass.set_viewport(0, 0, SHADOW_MAP_RES as i32, SHADOW_MAP_RES as i32);
 
             for b in batches {
+                if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                    continue;
+                }
                 if !shadow_frustum.intersects_aabb(&b.aabb) {
                     continue;
                 }
@@ -5875,6 +5880,9 @@ impl Renderer {
                 pass.set_uniform(0, &dp_frame);
 
                 for b in batches {
+                    if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                        continue;
+                    }
                     if !matches!(b.alpha_mode, AlphaMode::Opaque) {
                         continue;
                     }
@@ -6273,6 +6281,9 @@ impl Renderer {
 
             // Pass 1: Opaque world + loose items + opaque actors (zero `discard` -> Early-Z).
             for b in batches {
+                if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                    continue;
+                }
                 if !matches!(b.alpha_mode, AlphaMode::Opaque) {
                     continue;
                 }
@@ -6369,6 +6380,9 @@ impl Renderer {
 
             // Pass 2: Terrain alpha splats
             for b in batches {
+                if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                    continue;
+                }
                 if !matches!(b.alpha_mode, AlphaMode::TerrainSplat) {
                     continue;
                 }
@@ -6391,6 +6405,9 @@ impl Renderer {
 
             // Pass 3: Alpha-tested cutouts (foliage, fences, grates, items, actor hair/beards)
             for b in batches {
+                if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                    continue;
+                }
                 let AlphaMode::AlphaTest(thresh) = b.alpha_mode else {
                     continue;
                 };
@@ -6584,6 +6601,9 @@ impl Renderer {
             }
             let mut blended: Vec<(f32, BlendItem<'_>)> = Vec::new();
             for b in batches {
+                if b.visibility_ref != 0 && params.hidden_refs.contains(&b.visibility_ref) {
+                    continue;
+                }
                 if !matches!(b.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive) {
                     continue;
                 }

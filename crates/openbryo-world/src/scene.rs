@@ -1285,6 +1285,9 @@ fn load_interior_scene(
             static_sink.as_deref_mut(),
         );
         if !init_enabled {
+            if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
+                activators.push(act);
+            }
             continue;
         }
         if let Some(aabb) = refr_aabb {
@@ -1753,6 +1756,9 @@ fn load_exterior_scene(
             static_sink.as_deref_mut(),
         );
         if !init_enabled {
+            if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
+                activators.push(act);
+            }
             if refr_aabb.is_some() {
                 try_promote_scripted_target_bottle(
                     esm,
@@ -2831,7 +2837,8 @@ pub(crate) fn emit_refr(
     let initially_enabled = is_refr_initially_enabled(esm, refr);
     let base = esm.base_objects.get(&refr.base_id)?;
     let is_pickable = is_pickable_item_sig(&base.sig);
-    if !initially_enabled && !is_pickable && static_sink.is_none() {
+    let script_visible = !initially_enabled && esm.scripted_disabled_refs.contains_key(&refr.form_id);
+    if !initially_enabled && !script_visible && !is_pickable && static_sink.is_none() {
         return None;
     }
     let model_path = base.model.as_deref()?;
@@ -3219,7 +3226,7 @@ pub(crate) fn emit_refr(
     let capturing_instances = static_sink.is_some();
     let mut resolved_alts: Vec<(u16, String)> = Vec::new();
     let can_instance = capturing_instances && nif.meshes.len() <= u16::MAX as usize;
-    if !initially_enabled {
+    if !initially_enabled && !script_visible {
         if can_instance {
             for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
                 if mesh.positions.is_empty() || mesh.indices.is_empty() || base.alt_textures.is_empty() {
@@ -3272,6 +3279,9 @@ pub(crate) fn emit_refr(
         // Apply ESM MODS alternate texture override if present.
         let mut tex_path = mesh.diffuse_texture.clone();
         let mut material = MaterialProps::from_nif_mesh(mesh);
+        if script_visible {
+            material.visibility_ref = refr.form_id;
+        }
         material.texture_target = scripts.target(refr.form_id, &mesh.node_name);
         if !base.alt_textures.is_empty() {
             if let Some(alt) = base.alt_textures.iter().find(|a| {
@@ -3391,6 +3401,9 @@ pub(crate) fn emit_refr(
     }
 
     if emitted_any && refr_aabb.is_valid() {
+        if script_visible {
+            collider.set_ref_disabled(refr.form_id, true);
+        }
         if can_instance {
             if let Some(sink) = static_sink.as_deref_mut() {
                 sink.static_placements.push(StaticMeshPlacement {
@@ -3402,7 +3415,7 @@ pub(crate) fn emit_refr(
                     scale: refr.scale,
                     lod_tier,
                     collidable: add_to_collider,
-                    initially_disabled: false,
+                    initially_disabled: !initially_enabled,
                 });
             }
         }
