@@ -1801,8 +1801,11 @@ impl GpuMemoryStats {
     }
 }
 
+mod motion;
+
 struct GpuBatch {
     visibility_ref: u32,
+    motion: Option<Box<motion::AnimatedBatch>>,
     vbo: BufferId,
     ebo: BufferId,
     /// Optional immutable unskinned bind-space vertex stream (`slot 0`) for GPU hardware skinning.
@@ -2853,6 +2856,7 @@ pub struct Renderer {
     evicted_textures_total: usize,
     batches: Vec<GpuBatch>,
     script_surfaces: Vec<ScriptSurface>,
+    motion_batches: Vec<usize>,
     actors: Vec<GpuActorGroup>,
     player_actor: Option<GpuActorGroup>,
     player_actor_pose: Option<ActorRenderPose>,
@@ -2992,6 +2996,7 @@ impl Renderer {
             evicted_textures_total: 0,
             batches: Vec::new(),
             script_surfaces: Vec::new(),
+            motion_batches: Vec::new(),
             actors: Vec::new(),
             player_actor: None,
             player_actor_pose: None,
@@ -3117,6 +3122,7 @@ impl Renderer {
 
     /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
     pub fn clear_scene(&mut self) {
+        self.motion_batches.clear();
         for surface in self.script_surfaces.drain(..) {
             if let Some(texture) = surface.replacement {
                 self.gpu.destroy_texture(texture.id);
@@ -3682,6 +3688,9 @@ impl Renderer {
                 compact_tex,
                 true,
             );
+            if gb.motion.is_some() {
+                self.motion_batches.push(self.batches.len());
+            }
             if let Some(target) = batch.material.texture_target.as_deref() {
                 self.script_surfaces.push(ScriptSurface {
                     target: target.clone(), batch: self.batches.len(), original: gb.texture,
@@ -4491,6 +4500,9 @@ impl Renderer {
 
         GpuBatch {
             visibility_ref: batch.material.visibility_ref,
+            motion: batch.material.motion.as_deref().map(|binding| Box::new(motion::AnimatedBatch {
+                binding: binding.clone(), original: batch.aabb, matrix: Mat4::IDENTITY,
+            })),
             vbo,
             ebo,
             skin_src_vbo,
@@ -5799,10 +5811,10 @@ impl Renderer {
                 }
                 match b.alpha_mode {
                     AlphaMode::Opaque => {
-                        record_shadow_batch(&mut pass, dp.shadow_opaque, b, &light_vp, Mat4::IDENTITY.c, 0.0, false);
+                        record_shadow_batch(&mut pass, dp.shadow_opaque, b, &light_vp, b.model_matrix().c, 0.0, false);
                     }
                     AlphaMode::AlphaTest(t) => {
-                        record_shadow_batch(&mut pass, dp.shadow_alpha, b, &light_vp, Mat4::IDENTITY.c, t as f32 / 255.0, true);
+                        record_shadow_batch(&mut pass, dp.shadow_alpha, b, &light_vp, b.model_matrix().c, t as f32 / 255.0, true);
                     }
                     _ => {}
                 }
@@ -5895,7 +5907,7 @@ impl Renderer {
                         &mut pass,
                         dp.depth_prepass_static[b.double_sided as usize],
                         b,
-                        Mat4::IDENTITY.c,
+                        b.model_matrix().c,
                         0.0,
                     );
                 }
@@ -6299,7 +6311,7 @@ impl Renderer {
                     &mut pass,
                     pipelines.opaque[b.double_sided as usize],
                     b,
-                    Mat4::IDENTITY.c,
+                    b.model_matrix().c,
                     0.0,
                     shadow_tex,
                     is_desktop,
@@ -6394,7 +6406,7 @@ impl Renderer {
                     &mut pass,
                     pipelines.splat[b.double_sided as usize],
                     b,
-                    Mat4::IDENTITY.c,
+                    b.model_matrix().c,
                     0.004,
                     shadow_tex,
                     is_desktop,
@@ -6423,7 +6435,7 @@ impl Renderer {
                     &mut pass,
                     pipelines.alpha_test[b.double_sided as usize],
                     b,
-                    Mat4::IDENTITY.c,
+                    b.model_matrix().c,
                     thresh as f32 / 255.0,
                     shadow_tex,
                     is_desktop,
@@ -6616,7 +6628,7 @@ impl Renderer {
                     continue;
                 }
                 let d2 = b.aabb.center().sub(camera.pos).length_sq();
-                blended.push((d2, BlendItem::Static(b, None)));
+                blended.push((d2, BlendItem::Static(b, b.motion.as_ref().map(|anim| anim.matrix))));
             }
             for item in &visible_items {
                 let d2 = item.aabb.center().sub(camera.pos).length_sq();

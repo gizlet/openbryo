@@ -11,6 +11,7 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod fort;
 mod kings;
 mod lake;
 mod lucky38;
@@ -33,6 +34,7 @@ pub(super) struct Pilot {
     combat: Combat,
     nellis: nellis::Nellis,
     demo: lucky38::Demonstration,
+    visit: fort::Visit,
     pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
@@ -730,7 +732,8 @@ impl Pilot {
         let mut pad = match (lake_input, goal) {
             (Some(pad), _) => pad,
             (None, Goal::Reach(point))
-                if fort_bound && travelling && travel::canyon_bend(self.cove_leg) =>
+                if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
+                    || fort::on_trail(rid) =>
             {
                 self.nav.follow_bend(v, point, dt)?
             }
@@ -911,6 +914,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
+    fort::check(esm);
     nellis::check(esm);
     lake::check(esm);
     kings::check(esm);

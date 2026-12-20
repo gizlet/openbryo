@@ -4311,8 +4311,12 @@ fn exec_builtin_call(
             if rpg.is_hardcore { 1.0 } else { 0.0 }
         }
         FN_HAS_LOADED_3D => {
+            // An activator may be present for OnLoad before its model is
+            // enabled. Merely knowing its reference position is insufficient.
             if effective_target == PLAYER_REF_ID
-                || ctx.actor_positions.iter().any(|&(id, _)| id == effective_target)
+                || (rpg.is_ref_enabled(esm, effective_target)
+                    && !rpg.destroyed_refs.contains(&effective_target)
+                    && ctx.actor_positions.iter().any(|&(id, _)| id == effective_target))
             {
                 1.0
             } else {

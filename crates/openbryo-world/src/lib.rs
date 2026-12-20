@@ -60,6 +60,7 @@ pub struct MaterialProps {
     /// Runtime-only key for a placed static whose visibility may change in place.
     /// The original reference ID is already stored in the static instance record.
     pub visibility_ref: u32,
+    pub motion: Option<Box<openbryo_formats::nif::motion::MotionBinding>>,
     pub texture_target: Option<Box<TextureTarget>>,
     pub normal_map: Option<String>,
     pub glow_map: Option<String>,
@@ -76,6 +77,7 @@ impl Default for MaterialProps {
     fn default() -> Self {
         Self {
             visibility_ref: 0,
+            motion: None,
             texture_target: None,
             normal_map: None,
             glow_map: None,
@@ -96,6 +98,7 @@ pub struct MaterialKey {
     /// Runtime-only key for a placed static whose visibility may change in place.
     /// The original reference ID is already stored in the static instance record.
     pub visibility_ref: u32,
+    pub motion_node: Option<u16>,
     pub texture_target: Option<Box<TextureTarget>>,
     pub normal_map: Option<String>,
     pub glow_map: Option<String>,
@@ -111,7 +114,8 @@ impl MaterialProps {
     /// Returns `true` when all material properties match [`MaterialProps::default`].
     #[inline]
     pub fn is_default(&self) -> bool {
-        !self.has_material_payload() && !self.is_skin && self.texture_target.is_none() && self.visibility_ref == 0
+        !self.has_material_payload() && !self.is_skin && self.texture_target.is_none()
+            && self.visibility_ref == 0 && self.motion.is_none()
     }
 
     /// Returns `true` when any of the serialized variable-length PBR payload fields
@@ -153,6 +157,7 @@ impl MaterialProps {
         };
         Self {
             visibility_ref: 0,
+            motion: None,
             texture_target: None,
             normal_map: mesh.normal_map.clone(),
             glow_map: mesh.glow_map.clone(),
@@ -179,6 +184,7 @@ impl MaterialProps {
         };
         MaterialKey {
             visibility_ref: self.visibility_ref,
+            motion_node: self.motion.as_ref().map(|m| m.node),
             texture_target: self.texture_target.clone(),
             normal_map: self.normal_map.clone(),
             glow_map: self.glow_map.clone(),

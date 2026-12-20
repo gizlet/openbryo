@@ -911,6 +911,10 @@ pub struct ScriptDirector {
     trigger_inside: HashMap<u32, HashSet<u32>>,
     /// Scripted refs whose `Begin OnLoad` already ran in the current cell.
     fired_onload: HashSet<u32>,
+    /// Active non-actor PlayGroup selections and their elapsed game seconds.
+    pub object_groups: HashMap<u32, (u16, f32)>,
+    /// XPRM references whose loaded model targets were initialized in this window.
+    loaded_model_triggers: HashSet<u32>,
     /// Currently playing multi-NPC `Say`/`SayTo` line.
     pub current_scene_line: Option<ActiveSceneLine>,
     /// Queued follow-up `Say`/`SayTo` scene lines.
@@ -932,6 +936,8 @@ pub struct ScriptDirector {
     pub pending_recipe_menus: VecDeque<u32>,
     /// Queued ForceGreet actor FormIDs (`StartConversation Player` / `PACK_TYPE_DIALOGUE`).
     pub pending_force_greets: VecDeque<u32>,
+    /// Only explicit PKDD player conversations carry a package identity.
+    greet_packages: HashMap<u32, u32>,
     /// Button index clicked on the most recent `MESG` modal (consumed by `GetButtonPressed`).
     pub last_button_pressed: Option<i32>,
     /// Generic `IMAD` ImageSpace Modifier state (zero FBO cost on Mali-G31).
@@ -1128,7 +1134,48 @@ impl ScriptDirector {
 
     /// Pop the next ForceGreet actor FormID emitted by `StartConversation Player` or `PACK_TYPE_DIALOGUE`.
     pub fn pop_force_greet(&mut self) -> Option<u32> {
-        self.pending_force_greets.pop_front()
+        let id = self.pending_force_greets.pop_front()?;
+        self.greet_packages.remove(&id);
+        Some(id)
+    }
+
+    /// Resolve a queued package only when its menu can open. Schedule, range
+    /// and INFO conditions can all change while another prompt is on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_force_greet_dialogue(
+        &mut self, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState,
+        radiant: &mut RadiantAiState, runtimes: &mut [ActorRuntime], player_pos: Vec3, hour: f32,
+    ) -> Option<(usize, DialogueSession, DirectorTickOutput)> {
+        let id = *self.pending_force_greets.front()?;
+        let requested = self.greet_packages.get(&id).copied();
+        self.pop_force_greet();
+        let idx = scene.actors.iter().position(|a| a.form_id == id)?;
+        let actor = &scene.actors[idx];
+        let rt = runtimes.get(idx)?;
+        if rt.form_id != id || !rt.is_alive_active() || rt.hostile || !rpg.is_ref_enabled(esm, id) { return None; }
+        let (session, rep) = if let Some(pack_id) = requested {
+            let pack = radiant.select_active_package(idx, hour, actor, scene, esm, rpg)?;
+            if pack.form_id != pack_id || rt.unconscious_timer > 0.0
+                || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
+            let target = pack.target.filter(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID)?;
+            let distance = player_pos.sub(rt.pos).length();
+            if !distance.is_finite() || distance > crate::radiant::dialogue_range(target.count_or_dist) {
+                return None;
+            }
+            let data = esm.package_dialogues.get(&pack_id)?;
+            let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, data.topic?)?;
+            if !radiant.accept_package_dialogue(idx, pack_id) { return None; }
+            session.begin_greeting(esm, rpg, hour)
+        } else {
+            DialogueSession::start_interactive(esm, rpg, id, actor.base_id, &actor.name, actor.race_id,
+                actor.is_creature, scene.cell_form_id, hour)
+        };
+        let mut out = self.ingest_external_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour);
+        if let Some(pack_id) = requested {
+            out.merge(self.on_package_lifecycle(id, actor.base_id, pack_id, PackageLifecycleKind::Done,
+                scene, esm, rpg, radiant, runtimes, player_pos, hour));
+        }
+        Some((idx, session, out))
     }
 
     /// True if any modal script prompt (message box `DNAM & 0x01` or CharGen hook) is queued.
@@ -1546,6 +1593,43 @@ impl ScriptDirector {
                 }
             }
             out.portal_transitions.push(tr.clone());
+        }
+        // A concrete Conversation to Player opens its DIAL as an interactive
+        // menu. NPC conversations and Say To use the existing scene player.
+        for event in &events.dialogue_packages {
+            let id = event.actor_form_id;
+            let i = event.actor_idx;
+            let Some(actor) = scene.actors.get(i).filter(|a| a.form_id == id) else { continue };
+            let Some(rt) = runtimes.get(i).filter(|rt| rt.form_id == id && rt.is_alive_active() && !rt.hostile)
+                else { continue };
+            let Some(pack) = radiant.select_active_package(i, hour, actor, scene, esm, rpg)
+                .filter(|p| p.form_id == event.pack_id) else { continue };
+            if !rpg.is_ref_enabled(esm, id) || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) {
+                continue;
+            }
+            let Some(data) = esm.package_dialogues.get(&event.pack_id) else { continue };
+            let Some(topic) = data.topic else { continue };
+            let Some(target) = pack.target.filter(|t| t.target_type == 0) else { continue };
+            if target.target_id == PLAYER_REF_ID && !data.say_to {
+                if !self.pending_force_greets.contains(&id)
+                    && DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic).is_some() {
+                    self.pending_force_greets.push_back(id);
+                    self.greet_packages.insert(id, pack.form_id);
+                    out.force_greet_refs.push(id);
+                }
+                continue;
+            }
+            let request = SayRequest {
+                kind: if data.say_to { SayKind::SayTo } else { SayKind::StartConversation },
+                speaker_ref_id: id, target_ref_id: Some(target.target_id), topic_id: topic,
+            };
+            if let Some(line) = resolve_scene_line(&request, scene, esm, rpg) {
+                if radiant.accept_package_dialogue(i, pack.form_id) {
+                    self.scene_queue.push_back(line);
+                    out.merge(self.on_package_lifecycle(id, actor.base_id, pack.form_id, PackageLifecycleKind::Done,
+                        scene, esm, rpg, radiant, runtimes, player_pos, hour));
+                }
+            }
         }
         for fg in &events.force_greets {
             if !self.pending_force_greets.contains(&fg.actor_form_id) {
@@ -2181,6 +2265,17 @@ impl ScriptDirector {
                 .is_some_and(|sc| sc.self_enables_in_game_mode())
     }
 
+    /// Load the authored initial group for a controlled model before an
+    /// external script changes its state. GameMode still waits for Enable.
+    fn model_load_eligible(esm: &EsmIndex, rpg: &RpgState, id: u32, base: u32) -> bool {
+        esm.initially_disabled_refs.contains(&id)
+            && !esm.enable_parents.contains_key(&id)
+            && !rpg.disabled_refs.contains(&id) && !rpg.destroyed_refs.contains(&id)
+            && esm.base_objects.get(&base).is_some_and(|b| &b.sig == b"ACTI")
+            && esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid))
+                .is_some_and(|sc| sc.has_model_groups())
+    }
+
     /// Reset per-cell trigger/load state when entering a new cell, fire `Begin OnLoad` on scripted
     /// cell refs, and run an immediate generic `XPRM` `TriggerVolume` containment check (so entry
     /// triggers like `GSJoeCobbTriggerRef` in Prospector Saloon fire naturally with zero special-casing!).
@@ -2203,8 +2298,13 @@ impl ScriptDirector {
         self.player_anim_action = None;
         self.raining = None;
         self.planted_on = None;
+        self.pending_force_greets.retain(|id| !self.greet_packages.contains_key(id));
+        self.greet_packages.clear();
         self.trigger_inside.clear();
         self.fired_onload.clear();
+        for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
+        self.object_groups.clear();
+        self.loaded_model_triggers.clear();
         self.pending_talking_activator = None;
         self.in_combat_actors.clear();
         self.stop_trespass(PLAYER_REF_ID, rpg);
@@ -2238,6 +2338,7 @@ impl ScriptDirector {
         for act in &scene.activators {
             if !rpg.is_ref_enabled(esm, act.form_id)
                 && !Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+                && !Self::model_load_eligible(esm, rpg, act.form_id, act.base_id)
             {
                 continue;
             }
@@ -2308,6 +2409,20 @@ impl ScriptDirector {
         let mut out = DirectorTickOutput::default();
         rpg.game_hour = hour.rem_euclid(24.0);
         rpg.advance_rng_epoch();
+        self.object_groups.retain(|&id, (_, elapsed)| {
+            if !scene.activators.iter().any(|a| a.form_id == id) {
+                self.fired_onload.remove(&id);
+                rpg.actor_anim_groups.remove(&id);
+                return false;
+            }
+            if rpg.is_ref_enabled(esm, id) { *elapsed += dt; }
+            true
+        });
+        self.loaded_model_triggers.retain(|id| {
+            if scene.triggers.iter().any(|tv| tv.form_id == *id) { return true; }
+            self.trigger_inside.remove(id);
+            false
+        });
         let refresh_perception = self.tick_accum + dt >= 0.25 || !rpg.world_snapshot.loaded;
         self.advance_trespass(dt, scene, esm, rpg, runtimes);
         self.refresh_world_snapshot(scene, esm, rpg, radiant, runtimes, player_pos, refresh_perception);
@@ -2399,12 +2514,10 @@ impl ScriptDirector {
                 }
             }
             for act in &scene.activators {
-                if rpg.is_ref_enabled(esm, act.form_id)
-                    || Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
-                {
-                    if let Some(sid) = esm.resolve_object_script(act.base_id) {
-                        ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
-                    }
+                let (id, base, pos) = (act.form_id, act.base_id, act.pos.to_array());
+                let Some(sid) = esm.resolve_object_script(base) else { continue };
+                if rpg.is_ref_enabled(esm, id) || Self::awaiting_self_enable(esm, rpg, id, base) {
+                    ref_scripts.push((id, base, sid, pos));
                 }
             }
             for term in &scene.terminals {
@@ -2425,24 +2538,11 @@ impl ScriptDirector {
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
                 };
-                if !rpg.is_ref_enabled(esm, ref_id) {
-                    if !Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
-                        || !scene.activators.iter().any(|a| a.form_id == ref_id)
-                    {
-                        continue;
-                    }
-                    // Walking into a new exterior tile does not re-enter the cell.
-                    // Initialize just this new placement before its first tick.
-                    if self.fired_onload.insert(ref_id) {
-                        let ctx = self.build_context(ref_id, ref_id, base_id, pos, player_pos,
-                            scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
-                            PLAYER_REF_ID, None);
-                        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-                        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
-                        if rpg.disabled_refs.contains(&ref_id) {
-                            continue;
-                        }
-                    }
+                if !rpg.is_ref_enabled(esm, ref_id)
+                    && !(Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
+                        && scene.activators.iter().any(|a| a.form_id == ref_id))
+                {
+                    continue;
                 }
                 let ctx = self.build_context(
                     ref_id,
@@ -3415,6 +3515,26 @@ impl ScriptDirector {
         runtimes: &mut [ActorRuntime],
         out: &mut DirectorTickOutput,
     ) {
+        // A streamed placement must receive its OnLoad before the first
+        // trigger-enter event can enable it, including between 4 Hz ticks.
+        for act in &scene.activators {
+            let (id, base) = (act.form_id, act.base_id);
+            if self.fired_onload.contains(&id) || !esm.initially_disabled_refs.contains(&id) {
+                continue;
+            }
+            if Self::model_load_eligible(esm, rpg, id, base)
+                || Self::awaiting_self_enable(esm, rpg, id, base)
+            {
+                if let Some(sc) = esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid)) {
+                    self.fired_onload.insert(id);
+                    let ctx = self.build_context(id, id, base, act.pos.to_array(), player_pos,
+                        scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                        PLAYER_REF_ID, None);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                }
+            }
+        }
         if scene.triggers.is_empty() {
             return;
         }
@@ -3431,6 +3551,19 @@ impl ScriptDirector {
         for tv in &scene.triggers {
             if !rpg.is_ref_enabled(esm, tv.form_id) {
                 continue;
+            }
+            if !self.object_groups.is_empty() && !self.loaded_model_triggers.contains(&tv.form_id) {
+                if let Some(sc) = esm.scripts.get(&tv.script_id).filter(|sc| {
+                    self.object_groups.keys().any(|&id| sc.selects_model_on_load(id))
+                }) {
+                    self.loaded_model_triggers.insert(tv.form_id);
+                    let ctx = self.build_context(tv.form_id, tv.form_id, tv.base_id, tv.pos.to_array(),
+                        player_pos, scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                        PLAYER_REF_ID, None);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                    if !rpg.is_ref_enabled(esm, tv.form_id) { continue; }
+                }
             }
             let prev = self.trigger_inside.entry(tv.form_id).or_default().clone();
             let mut now_inside: HashSet<u32> = HashSet::new();
@@ -4234,9 +4367,15 @@ impl ScriptDirector {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 runtimes[idx].active_anim_group = Some(group_id);
                 runtimes[idx].anim_group_timer = 2.5;
+            } else if scene.activators.iter().find(|a| a.form_id == actor_ref)
+                .and_then(|a| esm.resolve_object_script(a.base_id))
+                .and_then(|sid| esm.scripts.get(&sid)).is_some_and(|sc| sc.has_model_groups())
+            {
+                self.object_groups.insert(actor_ref, (group_id, 0.0));
             }
         }
         for actor_ref in rep.skip_anim_refs {
+            self.object_groups.remove(&actor_ref);
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 runtimes[idx].active_anim_group = None;
                 runtimes[idx].anim_group_timer = 0.0;
@@ -6266,6 +6405,105 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_package_revalidates_actor_topic_and_range_before_running_any_info_script() {
+        use crate::script::{FN_SET_RESTRAINED, RESTRAINED_SLOT};
+        use openbryo_formats::esm::{Condition, PackageDialogue, PackageLocation, PackageRecord,
+            PackageTarget, CTDA_GET_OBJECTIVE_DISPLAYED, INFO_FLAG_SAY_ONCE, PACK_TYPE_DIALOGUE};
+        let (_, mut scene) = empty_test_world();
+        scene.actors.push(make_actor(101, 201, "Speaker", Vec3::ZERO));
+        scene.actors.push(make_actor(102, 202, "Listener", Vec3::X.scale(100.0)));
+        scene.markers.push(crate::scene::SceneMarker {
+            form_id: 401, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other, linked_ref_id: None,
+            patrol_idle_secs: None, is_patrol_point: false,
+        });
+        let mut db = DialogueDatabase::default();
+        for (id, name) in [(500, "GREETING"), (501, "Offer")] {
+            db.topics.insert(id, DialogueTopic { form_id: id, edid: name.into(), full_name: name.into(),
+                dialogue_type: 0, flags: 0 });
+            db.topic_infos.insert(id, vec![db.infos.len()]);
+            db.infos.push(DialogueInfo {
+                form_id: id + 100, dial_id: id, quest_id: 0, flags: INFO_FLAG_SAY_ONCE, prev_info_id: None,
+                prompt_override: None, responses: vec![name.into()], response_numbers: vec![3],
+                response_sound_id: None, conditions: if id == 500 { vec![] } else { vec![Condition {
+                    operator: 0, comp_val: 1.0, func_id: CTDA_GET_OBJECTIVE_DISPLAYED,
+                    param1: 700, param2: 2, run_on: 0, reference: 0,
+                }] }, linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(201),
+                result_scripts: vec![CompiledScript {
+                    bytecode: statement(FN_SET_RESTRAINED, &[1, 0, b'n', 1, 0, 0, 0]), refs: vec![],
+                }], end_scripts: vec![],
+            });
+        }
+        db.speaker_infos.insert(201, vec![0, 1]);
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut dir = ScriptDirector::new();
+        for (id, say_to, target) in [(301, false, PLAYER_REF_ID), (302, true, 102), (303, false, 102),
+            (304, true, PLAYER_REF_ID), (305, false, 999), (306, false, PLAYER_REF_ID)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_DIALOGUE, flags: 0,
+                schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 401, radius: 0 }),
+                target: Some(PackageTarget { target_type: 0, target_id: target, count_or_dist: 750 }),
+                conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+            });
+            esm.package_dialogues.insert(id, PackageDialogue {
+                fov: 0.0, topic: Some(if id == 306 { 999 } else { 501 }), flags: 0, say_to,
+            });
+        }
+        let near = Vec3::X.scale(600.0);
+        let far = Vec3::X.scale(751.0);
+        let tick = |ai: &mut RadiantAiState, dir: &mut ScriptDirector, rpg: &mut RpgState, live: &mut [ActorRuntime], pos| {
+            let events = ai.step(0.05, 12.0, pos, true, None, &scene, &esm, rpg, live);
+            dir.apply_radiant_events(&events, &scene, &esm, rpg, ai, live, pos, 12.0);
+        };
+        ai.set_override_package(0, Some(301));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        assert!(dir.pending_force_greets.is_empty(), "ineligible topic must not fall back to GREETING");
+        rpg.displayed_objectives.insert((700, 2));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, far);
+        assert!(dir.pending_force_greets.is_empty());
+        for _ in 0..3 { tick(&mut ai, &mut dir, &mut rpg, &mut live, near); }
+        assert_eq!(dir.pending_force_greets.len(), 1);
+        rpg.displayed_objectives.clear(); // Eligibility lost while another prompt owned the menu.
+        assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).is_none());
+        rpg.displayed_objectives.insert((700, 2));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, far, 12.0).is_none());
+        for disabled in [101, 401] {
+            tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+            assert_eq!(dir.pending_force_greets.len(), 1);
+            rpg.disabled_refs.insert(disabled);
+            assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).is_none());
+            rpg.disabled_refs.remove(&disabled);
+        }
+        for pack in [305, 306] {
+            ai.set_override_package(0, Some(pack));
+            tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+            assert!(dir.pending_force_greets.is_empty() && dir.scene_queue.is_empty());
+        }
+        assert!(rpg.said_infos.is_empty() && !rpg.script_locals.contains_key(&(101, RESTRAINED_SLOT)));
+        ai.set_override_package(0, Some(301));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        let (_, session, _) = dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).unwrap();
+        assert_eq!(session.current_voice_line(), Some((0, 501, 601, 3)));
+        assert_eq!(rpg.script_locals[&(101, RESTRAINED_SLOT)], 1.0);
+        assert!(rpg.said_infos.contains(&601) && !rpg.said_infos.contains(&600));
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[0], None, 501).is_none());
+        rpg.said_infos.clear();
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[1], None, 501).is_none());
+        for (package, kind, id) in [(302, SayKind::SayTo, 102), (303, SayKind::StartConversation, 102),
+            (304, SayKind::SayTo, PLAYER_REF_ID)] {
+            ai.set_override_package(0, Some(package));
+            for _ in 0..2 { tick(&mut ai, &mut dir, &mut rpg, &mut live, near); }
+            let line = dir.scene_queue.pop_front().unwrap();
+            assert_eq!((line.kind, line.speaker_ref_id, line.target_ref_id), (kind, 101, Some(id)));
+            assert!(dir.scene_queue.is_empty() && dir.pending_force_greets.is_empty());
+        }
+    }
+
+    #[test]
     fn patrol_result_runs_as_the_actor_and_say_to_done_releases_only_that_speaker() {
         use crate::script::{FN_SAY_TO, FN_SET_RESTRAINED, RESTRAINED_SLOT};
         use openbryo_formats::esm::{PackageLocation, PackageRecord, PatrolAction, PACK_TYPE_PATROL};
@@ -6488,6 +6726,63 @@ mod tests {
             director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
+        }
+    }
+
+    #[test]
+    fn controlled_model_load_precedes_triggers_and_game_mode_waits_for_enable() {
+        use crate::scene::ActivatorInstance;
+        use crate::script::{FN_HAS_LOADED_3D, FN_PLAY_GROUP};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, mut scene) = empty_test_world();
+        let model = 101;
+        esm.initially_disabled_refs.insert(model);
+        esm.base_objects.insert(11, BaseObject {
+            form_id: 11, sig: *b"ACTI", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: Some("test.nif".into()), alt_textures: vec![],
+            open_sound_id: None, close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+        });
+        scene.activators.push(ActivatorInstance {
+            form_id: model, base_id: 11, edid: String::new(), name: String::new(),
+            pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+        });
+        scene.triggers.push(TriggerVolume {
+            form_id: 102, base_id: 12, edid: String::new(), base_edid: String::new(),
+            script_id: 22, pos: Vec3::ZERO, rot: [0.; 3], half_extents: [1.; 3], prim_type: 1,
+        });
+        let play = |id| statement(FN_PLAY_GROUP, &[2, 0, id, 0, b'n', 1, 0, 0, 0]);
+        let check = |slot| assign_call(b's', slot, FN_HAS_LOADED_3D, &[]);
+        let load = event_block(BLOCK_ON_LOAD, &[], &[play(6), check(1)].concat());
+        let game = event_block(BLOCK_GAME_MODE, &[], &[play(3), check(2)].concat());
+        let trigger = event_block(BLOCK_ON_LOAD, &[], &[vec![0x1c, 0, 1, 0], play(5)].concat());
+        for (id, bytecode) in [(21, [load, game].concat()), (22, trigger)] {
+            esm.scripts.insert(id, ScriptRecord {
+                form_id: id, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 2, bytecode, vars: vec![], refs: vec![model],
+            });
+        }
+        for streamed in [false, true] {
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::default();
+            let mut rpg = RpgState::default();
+            if !streamed { dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.); }
+            dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (5, 0.));
+            assert_eq!(rpg.script_locals[&(model, 1)], 0.);
+            dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(!rpg.script_locals.contains_key(&(model, 2)));
+            assert!(rpg.set_ref_enabled(&esm, model, true));
+            dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (3, 0.));
+            assert_eq!(rpg.script_locals[&(model, 2)], 1.);
+            dir.step(0.1, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (3, 0.1));
+            let (_, empty) = empty_test_world();
+            dir.step(0.1, 12., Vec3::ZERO, &empty, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(dir.object_groups.is_empty() && !dir.fired_onload.contains(&model));
+            assert!(dir.loaded_model_triggers.is_empty() && !rpg.actor_anim_groups.contains_key(&model));
+            dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (5, 0.));
         }
     }
 

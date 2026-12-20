@@ -214,7 +214,7 @@ fn skip_clip(r: &mut BinReader<'_>, version: u32) -> Result<()> {
     Ok(())
 }
 
-fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
+pub(crate) fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
     w.write_str(&clip.name);
     w.write_f32(clip.duration);
     w.write_u32(clip.cycle_type);
@@ -271,7 +271,7 @@ fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
     }
 }
 
-fn read_kf_clip(r: &mut BinReader<'_>, version: u32) -> Result<KfClip> {
+pub(crate) fn read_kf_clip(r: &mut BinReader<'_>, version: u32) -> Result<KfClip> {
     let name = r.read_str()?;
     let duration = r.read_f32()?;
     let cycle_type = r.read_u32()?;

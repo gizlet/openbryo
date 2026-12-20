@@ -812,11 +812,17 @@ impl PackedDataset {
         let idx_path = self.resolve_pack_file("index.obidx");
         let fallback_esm = self.data_dir.join(&self.manifest.source_plugin);
         let mut esm = read_esm_index_file(&idx_path, fallback_esm)?;
+        if let Some(path) = self.pack_file_map.get(crate::shared_infos::FILE_NAME) {
+            crate::shared_infos::load(&mut esm, path)?;
+        }
         if let Some(path) = self.pack_file_map.get(crate::door_bases::FILE_NAME) {
             crate::door_bases::load(&mut esm, path)?;
         }
         if let Some(path) = self.pack_file_map.get(crate::patrol::FILE_NAME) {
             crate::patrol::load(&mut esm, path)?;
+        }
+        if let Some(path) = self.pack_file_map.get(crate::package_dialogue::FILE_NAME) {
+            crate::package_dialogue::load(&mut esm, path)?;
         }
         Ok(esm)
     }
@@ -1395,6 +1401,40 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn package_dialogue_sidecar_checks_target_identity_and_bounds_before_install() {
+        use openbryo_formats::esm::{PackageDialogue, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE};
+        let mut esm = empty_index();
+        esm.packages.insert(501, PackageRecord {
+            form_id: 501, edid: String::new(), package_type: PACK_TYPE_DIALOGUE, flags: 0,
+            location: None, target: Some(PackageTarget { target_type: 0, target_id: 20, count_or_dist: 750 }),
+            schedule: Default::default(), conditions: vec![], on_begin_script: None, on_end_script: None,
+            on_change_script: None,
+        });
+        esm.package_dialogues.insert(501, PackageDialogue { fov: 100.0, topic: None, flags: 0x100, say_to: false });
+        let bytes = crate::package_dialogue::encode(&esm).unwrap();
+        let file = std::env::temp_dir().join(format!("openbryo-pkdd-{}.bin", std::process::id()));
+        let expected = std::mem::take(&mut esm.package_dialogues);
+        for offset in [0, 8, 12, 16, 20, 28, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            fs::write(&file, bad).unwrap();
+            assert!(crate::package_dialogue::load(&mut esm, &file).is_err());
+            assert!(esm.package_dialogues.is_empty());
+        }
+        for size in [bytes.len() - 1, bytes.len() + 1] {
+            fs::write(&file, vec![0; size]).unwrap();
+            assert!(crate::package_dialogue::load(&mut esm, &file).is_err());
+        }
+        fs::write(&file, &bytes).unwrap();
+        crate::package_dialogue::load(&mut esm, &file).unwrap();
+        assert_eq!(esm.package_dialogues, expected);
+        esm.packages.get_mut(&501).unwrap().target.as_mut().unwrap().target_id += 1;
+        assert!(crate::package_dialogue::load(&mut esm, &file).is_err());
+        assert_eq!(esm.package_dialogues, expected);
+        fs::remove_file(file).unwrap();
     }
 
     #[test]
