@@ -17,7 +17,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use openbryo_formats::esm::{eval_conditions_with_esm, EsmIndex, MsetRecord, RadioTransmitter};
+use openbryo_formats::esm::{
+    eval_conditions_with_esm, strip_dialogue_stage_tags, EsmIndex, MsetRecord, QuestRecord,
+    RadioTransmitter, CTDA_GET_IS_ID,
+};
 
 use crate::rpg::RpgState;
 
@@ -1171,6 +1174,58 @@ pub struct RadioManager {
     songs_since_dj: u32,
 }
 
+/// A stage direction can precede a recorded line. Apply the same text rule when
+/// cataloging a station and choosing one of its eligible responses.
+fn radio_dj_text(raw: &str) -> Option<String> {
+    let text = strip_dialogue_stage_tags(raw);
+    (!text.is_empty() && !text.starts_with('<')).then_some(text)
+}
+
+/// Bind the station to an authored subject, never to a target, global, negated
+/// guard or alternative in an OR group. A nontrivial quest predicate cannot be
+/// decided statically. Only unguarded legacy entries use exact editor ID aliases.
+fn station_quest<'a>(
+    base_id: u32,
+    edid: &str,
+    radio_quests: &[&'a QuestRecord],
+) -> Option<&'a QuestRecord> {
+    let stem = edid.trim_end_matches("TA").trim_end_matches("Ref");
+    let legacy_quest = format!("{stem}Quest");
+    let legacy_qst = format!("{stem}Qst");
+    let mut best = None;
+    let mut rank = 0;
+    for &quest in radio_quests {
+        let score = match quest.conditions.as_slice() {
+            [guard]
+                if base_id != 0
+                    && guard.func_id == CTDA_GET_IS_ID
+                    && guard.run_on == 0
+                    && guard.operator == 0
+                    && guard.comp_val == 1.0
+                    && guard.param1 == base_id =>
+            {
+                3
+            }
+            [] if !stem.is_empty() && quest.edid.eq_ignore_ascii_case(stem) => 2,
+            [] if !stem.is_empty()
+                && (quest.edid.eq_ignore_ascii_case(&legacy_quest)
+                    || quest.edid.eq_ignore_ascii_case(&legacy_qst)) =>
+            {
+                1
+            }
+            _ => continue,
+        };
+        if score > rank {
+            best = Some(quest);
+            rank = score;
+        } else if score == rank {
+            // Conflicting claims must not depend on HashMap iteration order.
+            best = None;
+        }
+    }
+    best
+}
+
 impl RadioManager {
     const MAX_RECENT_DJ: usize = 32;
 
@@ -1210,13 +1265,18 @@ impl RadioManager {
                 if !list.contains(&sid) {
                     list.push(sid);
                 }
-            } else if let Some(first) = info.responses.first() {
-                let tr = first.trim();
-                if !tr.is_empty() && !tr.starts_with('{') && !tr.starts_with('<') && tr != " " {
-                    *quest_dj_count.entry(info.quest_id).or_insert(0) += 1;
-                }
+            } else if info.responses.first().and_then(|text| radio_dj_text(text)).is_some() {
+                *quest_dj_count.entry(info.quest_id).or_insert(0) += 1;
             }
         }
+
+        let radio_quests: Vec<_> = esm
+            .quests
+            .values()
+            .filter(|q| {
+                quest_songs.contains_key(&q.form_id) || quest_dj_count.contains_key(&q.form_id)
+            })
+            .collect();
 
         // Group transmitters by base_id
         let mut grouped: HashMap<u32, Vec<RadioTransmitter>> = HashMap::new();
@@ -1265,47 +1325,9 @@ impl RadioManager {
                 .or_else(|| txs.first().and_then(|t| t.voice_type_id));
             let voice_type_edid = voice_type_id.and_then(|vid| esm.voice_types.get(&vid).cloned());
 
-            // Match station TACT EDID to its radio QUST (e.g. `RadioNewVegasTA` -> `RadioNewVegas`,
-            // `vCountryRadio` -> `vCountryRadioQuest`, `RadioBlackMountainTA` -> `RadioBlackMountain`).
-            let stem_edid = edid
-                .trim_end_matches("TA")
-                .trim_end_matches("Ref")
-                .to_ascii_lowercase();
-            let mut matched_quest: Option<(u32, String)> = None;
-            if !stem_edid.is_empty() {
-                let mut best_score = 0usize;
-                for (&qid, q) in &esm.quests {
-                    let ql = q.edid.to_ascii_lowercase();
-                    let has_radio_data =
-                        quest_songs.contains_key(&qid) || quest_dj_count.contains_key(&qid);
-                    if !has_radio_data {
-                        continue;
-                    }
-                    let score = if ql == stem_edid {
-                        100
-                    } else if ql == format!("{stem_edid}quest") || ql == format!("{stem_edid}qst") {
-                        90
-                    } else if ql.starts_with(&stem_edid) || stem_edid.starts_with(&ql) {
-                        70
-                    } else if ql.contains("radio")
-                        && !name.is_empty()
-                        && ql.contains(&name.to_ascii_lowercase().replace(' ', ""))
-                    {
-                        60
-                    } else {
-                        0
-                    };
-                    if score > best_score {
-                        best_score = score;
-                        matched_quest = Some((qid, q.edid.clone()));
-                    }
-                }
-            }
-
-            let (quest_id, quest_edid) = match matched_quest {
-                Some((qid, qed)) => (Some(qid), qed),
-                None => (None, String::new()),
-            };
+            let matched = station_quest(base_id, &edid, &radio_quests);
+            let quest_id = matched.map(|q| q.form_id);
+            let quest_edid = matched.map(|q| q.edid.clone()).unwrap_or_default();
             let dj_info_count = quest_id
                 .and_then(|qid| quest_dj_count.get(&qid).copied())
                 .unwrap_or(0);
@@ -1553,12 +1575,12 @@ impl RadioManager {
         if st.dj_info_count == 0 {
             return None;
         }
-        let ctx = rpg.build_condition_context(
-            st.base_id,
-            None,
-            vt_edid.to_ascii_lowercase().starts_with("creature"),
-            current_cell_id,
+        // The subject is the transmitting TACT. Its voice type can be shared
+        // with a creature or a person and does not change the subject's type.
+        let mut ctx = rpg.build_condition_context_for_actor(
+            esm, st.base_id, None, false, current_cell_id,
         );
+        ctx.speaker_voice_type_id = st.voice_type_id;
         let dlg = esm.dialogue();
         let mut news_pool: Vec<RadioDjLine> = Vec::new();
         let mut chatter_pool: Vec<RadioDjLine> = Vec::new();
@@ -1576,17 +1598,9 @@ impl RadioManager {
             if topic.dialogue_type != 7 {
                 continue;
             }
-            let Some(text) = info.responses.first() else {
+            let Some(text) = info.responses.first().and_then(|text| radio_dj_text(text)) else {
                 continue;
             };
-            let trimmed = text.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('{')
-                || trimmed.starts_with('<')
-                || trimmed.len() < 4
-            {
-                continue;
-            }
             // Evaluate CTDAs strictly for quest-stage/global/faction conditions (`unknown_default = false`
             // for conditioned news so uncompleted-quest spoilers never leak!).
             let has_quest_cond = info.conditions.iter().any(|c| {
@@ -1612,7 +1626,7 @@ impl RadioManager {
                 voice_type_edid: vt_edid.clone(),
                 quest_edid: st.quest_edid.clone(),
                 topic_edid: topic.edid.clone(),
-                text: trimmed.to_string(),
+                text,
                 is_news: has_quest_cond,
             };
             if has_quest_cond {
@@ -1646,6 +1660,110 @@ impl RadioManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn radio_quest(
+        id: u32,
+        edid: &str,
+        conditions: Vec<openbryo_formats::esm::Condition>,
+    ) -> QuestRecord {
+        QuestRecord {
+            form_id: id,
+            edid: edid.into(),
+            full_name: String::new(),
+            flags: 0,
+            priority: 0,
+            script_id: None,
+            conditions,
+            stages: vec![],
+            objectives: vec![],
+        }
+    }
+
+    #[test]
+    fn exact_subject_guard_wins_over_names_and_ties_are_not_guessed() {
+        use openbryo_formats::esm::Condition;
+        let guard = Condition {
+            operator: 0,
+            comp_val: 1.0,
+            func_id: CTDA_GET_IS_ID,
+            param1: 0x0200_0123,
+            param2: 0,
+            run_on: 0,
+            reference: 0,
+        };
+        let station = guard.param1;
+        let owner = radio_quest(10, "UnrelatedName", vec![guard]);
+        let named = radio_quest(11, "Relay", vec![]);
+        let conflict = radio_quest(12, "RelayQuest", vec![guard]);
+        for quests in [[&owner, &named], [&named, &owner]] {
+            assert_eq!(
+                station_quest(station, "RelayTA", &quests).unwrap().form_id,
+                10
+            );
+        }
+        assert!(station_quest(station, "RelayTA", &[&owner, &named, &conflict]).is_none());
+        assert_eq!(station_quest(station, "", &[&owner]).unwrap().form_id, 10);
+        assert!(station_quest(0x123, "UnrelatedName", &[&owner]).is_none());
+        for conditions in [
+            vec![Condition { run_on: 1, ..guard }],
+            vec![Condition {
+                run_on: 2,
+                reference: station,
+                ..guard
+            }],
+            vec![Condition {
+                operator: 2,
+                ..guard
+            }],
+            vec![Condition {
+                operator: 4,
+                ..guard
+            }],
+            vec![Condition {
+                operator: 32,
+                ..guard
+            }],
+            vec![Condition {
+                comp_val: 0.0,
+                ..guard
+            }],
+            vec![
+                Condition {
+                    operator: 1,
+                    ..guard
+                },
+                guard,
+            ],
+            vec![
+                guard,
+                Condition {
+                    param1: station + 1,
+                    ..guard
+                },
+            ],
+        ] {
+            let bad = radio_quest(13, "Relay", conditions);
+            assert!(station_quest(station, "RelayTA", &[&bad]).is_none());
+        }
+    }
+
+    #[test]
+    fn radio_directions_can_precede_a_real_spoken_line() {
+        assert_eq!(radio_dj_text("{quiet} Signal").as_deref(), Some("Signal"));
+        assert_eq!(radio_dj_text("｛低声｝好").as_deref(), Some("好"));
+        assert_eq!(radio_dj_text("{quiet}  "), None);
+        assert_eq!(radio_dj_text("{direction} <cue>"), None);
+    }
+
+    #[test]
+    fn legacy_radio_aliases_require_an_exact_unambiguous_editor_id() {
+        let a = radio_quest(10, "RelayQuest", vec![]);
+        let b = radio_quest(11, "RelayQst", vec![]);
+        assert_eq!(station_quest(90, "relayTA", &[&a]).unwrap().form_id, 10);
+        assert!(station_quest(90, "RelayRef", &[&a, &b]).is_none());
+        assert!(station_quest(90, "Rel", &[&a]).is_none());
+        assert!(station_quest(90, "", &[&a]).is_none());
+    }
 
     fn sample_catalog() -> MusicCatalog {
         MusicCatalog::from_rel_paths(
