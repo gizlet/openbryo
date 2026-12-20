@@ -4812,6 +4812,7 @@ mod tests {
             (0x0030_0107, 0x0030_0207, BLOCK_ON_PACKAGE_DONE, 70),
             (0x0030_0108, 0x0030_0208, BLOCK_ON_PACKAGE_END, 80),
             (0x0030_0109, 0x0030_0209, BLOCK_ON_DESTRUCTION_STAGE_CHANGE, 90),
+            (0x0030_010a, 0x0030_020a, crate::script::BLOCK_ON_HIT_WITH, 95),
         ];
         for &(obj_id, sc_id, bt, st) in blocks {
             esm.scripts.insert(sc_id, make_block_script(sc_id, bt, qid, st));
@@ -4857,7 +4858,7 @@ mod tests {
             );
         }
 
-        let scene = Scene {
+        let mut scene = Scene {
             name: "TestCell".into(),
             display_name: "TestCell".into(),
             cell_form_id: Some(1),
@@ -4926,6 +4927,30 @@ mod tests {
         let _ = dir.on_destruction_damage(0x7F00_0010, 0x0030_0109, 100.0, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.quest_stage(qid), 90);
         assert!(rpg.destroyed_refs.contains(&0x7F00_0010));
+
+        // The reference differs from the base and only the latter owns a script.
+        let prop = crate::scene::TargetBottleInstance {
+            form_id: 0x7F00_0011,
+            base_id: 0x0030_010a,
+            name: "Obj 95".into(),
+            pos: Vec3::new(4.0, 8.0, 12.0),
+            aabb: openbryo_formats::math::Aabb::EMPTY,
+            batches: Vec::new(),
+        };
+        let mut legacy = prop.clone();
+        legacy.base_id = 0;
+        assert_eq!(legacy.script_base(&esm), Some(prop.base_id));
+        let mut duplicate = esm.base_objects[&prop.base_id].clone();
+        duplicate.form_id += 1;
+        esm.base_objects.insert(duplicate.form_id, duplicate);
+        assert_eq!(legacy.script_base(&esm), None, "don't guess across ambiguous mods");
+        assert_eq!(prop.script_base(&esm), Some(prop.base_id));
+        scene.target_bottles.push(prop);
+        for (weapon, expected) in [(None, 90), (Some(0x0030_3333), 95)] {
+            dir.on_target_shattered(0x7F00_0011, PLAYER_REF_ID, weapon, &scene, &esm,
+                &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+            assert_eq!(rpg.quest_stage(qid), expected);
+        }
 
         // ScriptEffectStart -> Update -> Finish lifecycle!
         assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0301, &esm, &mut rpg), 1);
