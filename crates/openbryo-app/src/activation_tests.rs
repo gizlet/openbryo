@@ -165,3 +165,5 @@ fn panel_load_script_blocks_the_real_ray_outside_the_battle() {
         assert!(dir.pop_pending_mesg().is_none());
     }
 }
+
+mod panel;
