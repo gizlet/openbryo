@@ -1,7 +1,9 @@
 //! Follow the Lucky 38 control-room assignment only for the route that asked
 //! for it. Every door, terminal, filtered command and confirmation remains live.
 use super::lucky38::CASINO_LIFT;
-use super::{active, lucky38, row, target, AppOverlay, Goal, InputFrame, Pilot, View};
+use super::{
+    active, lucky38, row, target, walk::Walk, AppOverlay, Goal, InputFrame, Pilot, Vec3, View,
+};
 use openbryo_formats::esm::QuestRecord;
 use openbryo_formats::factions::{PLAYER_FACTION_ID, REACTION_ALLY, REACTION_FRIEND};
 use openbryo_gfx::sdl::{CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B};
@@ -180,6 +182,53 @@ pub(super) fn goal(
     let (goal, _) =
         target(v, rid, false, false).ok_or_else(|| format!("No Lucky 38 route to {rid:08X}"))?;
     Ok(Some((rid, goal)))
+}
+
+// The direct bearing to the casino lift goes through the private shaft.
+// Keep the approach across the control room visit, then retrace it only
+// after the real return ride puts us back beside the private lift.
+#[derive(Default)]
+pub(super) struct PenthouseWalk {
+    trail: Walk,
+    return_quest: Option<u32>,
+}
+
+impl PenthouseWalk {
+    pub(super) fn return_steps(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        rid: u32,
+        goal: Goal,
+    ) -> Option<Vec<Vec3>> {
+        let w = v.world?;
+        let task = assignment(&q.edid)?;
+        if w.scene.cell_form_id == Some(CONTROL) {
+            if rid == BACK
+                && v.rpg.completed_objectives.contains(&(q.form_id, task))
+                && v.rpg.get_global(v.esm, HOUSE_STATE) > 0.
+            {
+                self.return_quest = Some(q.form_id);
+            }
+            return None;
+        }
+        if w.scene.is_interior || w.world_edid != "Lucky38World" {
+            self.trail.clear();
+            self.return_quest = None;
+            return None;
+        }
+        let foot = w.player.foot_pos;
+        if requested(v, q, task) && matches!(rid, WALL | SECURITY | INNER | INNER_LIFT) {
+            self.trail.record(foot);
+        } else if self.return_quest == Some(q.form_id)
+            && lucky38::lift_door(rid)
+            && matches!(goal, Goal::SwingDoor(_))
+        {
+            self.return_quest = None;
+            return self.trail.take_at_landing(foot);
+        }
+        None
+    }
 }
 
 fn commands(rid: u32) -> Option<(u32, &'static [u32])> {

@@ -23,6 +23,7 @@ mod republic;
 mod takeover;
 mod travel;
 mod valley;
+mod walk;
 mod warning;
 mod weather;
 use dialogue::conversation;
@@ -70,6 +71,7 @@ pub(super) struct Pilot {
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
     suite_walk: gomorrah::SuiteWalk,
+    penthouse_walk: takeover::PenthouseWalk,
     returning_to_town: bool,
     left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
@@ -802,6 +804,13 @@ impl Pilot {
             self.attempts.clear();
         }
         self.nav.enable_detours();
+        if let Some(steps) = self.penthouse_walk.return_steps(v, q, rid, goal) {
+            println!(
+                "[route] retrace {} observed penthouse points to lift {rid:08X}",
+                steps.len()
+            );
+            self.nav.retrace(steps);
+        }
         if let Some(steps) = self.suite_walk.return_steps(v, rid, goal) {
             println!(
                 "[route] retrace {} observed suite points to lift {rid:08X}",
