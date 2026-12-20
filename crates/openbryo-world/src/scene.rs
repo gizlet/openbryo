@@ -988,7 +988,7 @@ pub fn build_local_nif_batches(
         material_key: MaterialKey,
     }
 
-    let mut grouped: HashMap<LocalKey, BatchBuilder> = HashMap::new();
+    let mut grouped: HashMap<LocalKey, (usize, BatchBuilder)> = HashMap::new();
     let mut union_aabb = Aabb::EMPTY;
 
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
@@ -1018,7 +1018,7 @@ pub fn build_local_nif_batches(
             unlit: mesh.unlit,
             material_key: material.key(),
         };
-        let b = grouped.entry(key).or_insert_with(|| BatchBuilder::new(material));
+        let (_, b) = grouped.entry(key).or_insert_with(|| (mesh_idx, BatchBuilder::new(material)));
         let base_vert = b.vertices.len() as u32;
         b.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
@@ -1039,10 +1039,28 @@ pub fn build_local_nif_batches(
         }
     }
 
-    let mut out: Vec<MeshBatch> = grouped
+    // Two materials can share a diffuse map and the same draw flags. Preserve
+    // the first NIF occurrence for ties, including transparent surfaces.
+    let mut groups: Vec<_> = grouped.into_iter().collect();
+    groups.sort_unstable_by(|(a, (first_a, _)), (b, (first_b, _))| {
+        let rank = |m: AlphaMode| match m {
+            AlphaMode::Opaque => 0u8,
+            AlphaMode::TerrainSplat => 1,
+            AlphaMode::AlphaTest(_) => 2,
+            AlphaMode::AlphaBlend => 3,
+            AlphaMode::Additive => 4,
+        };
+        rank(a.alpha_mode)
+            .cmp(&rank(b.alpha_mode))
+            .then_with(|| a.double_sided.cmp(&b.double_sided))
+            .then_with(|| a.unlit.cmp(&b.unlit))
+            .then_with(|| a.texture.cmp(&b.texture))
+            .then_with(|| a.material_key.texture_target.cmp(&b.material_key.texture_target))
+            .then_with(|| first_a.cmp(first_b))
+    });
+    let out = groups
         .into_iter()
-        .filter(|(_, b)| !b.indices.is_empty() && !b.vertices.is_empty())
-        .map(|(k, b)| MeshBatch {
+        .map(|(k, (_, b))| MeshBatch {
             vertices: b.vertices,
             indices: b.indices,
             texture_path: k.texture,
@@ -1055,23 +1073,6 @@ pub fn build_local_nif_batches(
             material: b.material,
         })
         .collect();
-
-    out.sort_by(|a, b| {
-        let rank = |m: AlphaMode| match m {
-            AlphaMode::Opaque => 0u8,
-            AlphaMode::TerrainSplat => 1,
-            AlphaMode::AlphaTest(_) => 2,
-            AlphaMode::AlphaBlend => 3,
-            AlphaMode::Additive => 4,
-        };
-        rank(a.alpha_mode)
-            .cmp(&rank(b.alpha_mode))
-            .then_with(|| a.double_sided.cmp(&b.double_sided))
-            .then_with(|| a.unlit.cmp(&b.unlit))
-            .then_with(|| a.texture_path.cmp(&b.texture_path))
-            .then_with(|| a.material.texture_target.cmp(&b.material.texture_target))
-    });
-
     (union_aabb, out)
 }
 

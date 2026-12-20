@@ -12,6 +12,10 @@ const OUTSIDE: u32 = 0x14113c;
 const INSIDE: u32 = 0x14113b;
 const FLAP: u32 = 0x13d4a5;
 const CAESAR: u32 = 0x121ff0;
+const DIALOGUE: u32 = 0x1227a1;
+const MARJORIE: u32 = 0x10d4f1;
+const MORTIMER: u32 = 0x10d4f2;
+const WHITE_GLOVE: u32 = 0x10d2c6;
 
 // Offsets from the two real gate landings. The trail winds north around the
 // cliff before doubling back. A line to the tent intersects the stockade.
@@ -53,13 +57,38 @@ pub(super) fn meeting(v: &View<'_>, q: &QuestRecord) -> bool {
         && (active(v, INVITATION, 2) || active(v, INVITATION, 3))
 }
 
+// The report greeting can display the Nellis invitation before the actual
+// acceptance topic is offered. Talk to Caesar again before leaving his tent.
+pub(super) fn next_briefing(v: &View<'_>, q: &QuestRecord) -> bool {
+    if q.form_id != INVITATION
+        || !v.world.is_some_and(|w| w.world_edid == "TheFortWorld")
+        || v.rpg.dead_actors.contains(&CAESAR)
+        || v.rpg.failed_quests.contains(&INVITATION)
+        || v.rpg.stopped_quests.contains(&INVITATION)
+    {
+        return false;
+    }
+    let done = |task| v.rpg.completed_objectives.contains(&(INVITATION, task));
+    let status = |name| get_quest_var(v.esm, v.rpg, DIALOGUE, name);
+    if active(v, INVITATION, 20) {
+        return done(15) && status("BoomerQuest") == Some(1.);
+    }
+    if q.objectives.iter().any(|o| active(v, INVITATION, o.index)) {
+        return false;
+    }
+    (done(25) && status("BoomerQuest") == Some(3.) && status("WGSQuest") == Some(0.))
+        || ((done(55) || done(60))
+            && status("WGSQuest") == Some(3.)
+            && status("BoSQuest") == Some(0.))
+}
+
 impl Visit {
     pub(super) fn goal(
         &mut self,
         v: &View<'_>,
         q: &QuestRecord,
     ) -> Result<Option<(u32, Goal)>, String> {
-        if !meeting(v, q) {
+        if !meeting(v, q) && !next_briefing(v, q) {
             return Ok(None);
         }
         let w = v.world.ok_or("Missing world at the Fort")?;
@@ -110,6 +139,28 @@ impl Visit {
 }
 
 pub(super) fn priority(v: &View<'_>, quest: &QuestRecord, speaker: u32, info: u32) -> u8 {
+    if quest.form_id == INVITATION {
+        // These are offered responses only. Mortimer has several results on
+        // the same topic, only two of which allow reporting a refusal.
+        let live = |task| active(v, INVITATION, task);
+        match (speaker, info) {
+            (CAESAR, 0x144c17)
+                if live(20) && get_quest_var(v.esm, v.rpg, DIALOGUE, "BoomerQuest") == Some(1.) =>
+            {
+                return 28
+            }
+            (MARJORIE, 0x140e2c) if live(40) => return 28,
+            (MORTIMER, 0x125ad9 | 0x125ada) if live(41) => return 28,
+            (CAESAR, 0x1529d4 | 0x1529c7)
+                if live(60)
+                    && get_quest_var(v.esm, v.rpg, WHITE_GLOVE, "bCanReportWGSRejection")
+                        == Some(1.) =>
+            {
+                return 28
+            }
+            _ => {}
+        }
+    }
     if speaker != CAESAR || !meeting(v, quest) {
         return 0;
     }
@@ -122,7 +173,14 @@ pub(super) fn priority(v: &View<'_>, quest: &QuestRecord, speaker: u32, info: u3
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
-    for (quest, field) in [(FORT, "bPlayerInside"), (STORAGE, "bFortEquipmentStored")] {
+    for (quest, field) in [
+        (FORT, "bPlayerInside"),
+        (STORAGE, "bFortEquipmentStored"),
+        (DIALOGUE, "BoomerQuest"),
+        (DIALOGUE, "WGSQuest"),
+        (DIALOGUE, "BoSQuest"),
+        (WHITE_GLOVE, "bCanReportWGSRejection"),
+    ] {
         assert!(super::super::variable(esm, quest, field).is_ok());
     }
     for marker in [INSIDE, OUTSIDE] {
@@ -134,11 +192,45 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|p| p.door_ref_id == door && p.dest_door_ref_id == dest));
     }
-    for index in [2, 3] {
+    for (index, speaker) in [
+        (2, CAESAR),
+        (3, CAESAR),
+        (15, CAESAR),
+        (25, CAESAR),
+        (40, MARJORIE),
+        (41, MORTIMER),
+        (55, CAESAR),
+        (60, CAESAR),
+    ] {
         assert!(esm.quests[&INVITATION]
             .objectives
             .iter()
-            .any(|o| o.index == index && o.target_refs.contains(&CAESAR)));
+            .any(|o| o.index == index && o.target_refs.contains(&speaker)));
+    }
+    let db = esm.dialogue();
+    use openbryo_world::script::{FN_SET_OBJECTIVE_COMPLETED as COMPLETE, FN_SET_STAGE as STAGE};
+    for (id, speaker, command, number) in [
+        (0x152a17, CAESAR, COMPLETE, 15),
+        (0x132f57, CAESAR, STAGE, 20),
+        (0x144c17, CAESAR, STAGE, 20),
+        (0x140e2c, MARJORIE, COMPLETE, 40),
+        (0x125ad9, MORTIMER, COMPLETE, 41),
+        (0x125ada, MORTIMER, COMPLETE, 41),
+        (0x1529d4, CAESAR, COMPLETE, 60),
+        (0x1529c7, CAESAR, COMPLETE, 60),
+    ] {
+        let info = db.infos.iter().find(|i| i.form_id == id).unwrap();
+        assert_eq!(
+            info.speaker_id,
+            Some(esm.persistent_actors[&speaker].base_id)
+        );
+        let mut found = false;
+        for script in info.result_scripts.iter().chain(&info.end_scripts) {
+            super::dialogue::effects(script, |op, q, n| {
+                found |= (op, q, n) == (command, INVITATION, Some(number));
+            });
+        }
+        assert!(found, "unexpected report result {id:08X}");
     }
     for id in [0x14460e, 0x14460f, 0x152a06] {
         let info = esm

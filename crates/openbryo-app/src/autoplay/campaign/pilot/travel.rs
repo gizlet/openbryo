@@ -264,6 +264,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMS29" if v.stage("VMS29") == 0 => 41,
         "VMQTops" if v.rpg.quest_stage(q.form_id) == 20 => 20,
         "VMQTops" => 10,
+        "VMQ02" if super::fort::next_briefing(v, q) => return None,
         "VMQ02" => 1,
         "VMQYesMan01" => {
             return v
