@@ -24,60 +24,52 @@ fn exterior(v: &View<'_>) -> Option<Goal> {
 pub(super) fn objective(v: &View<'_>) -> Option<Goal> {
     let w = v.world?;
     let s = &w.scene;
-    if s.is_interior
-        && (10..=20).contains(&v.stage("VCG02"))
-        && !v.quest_done("VCG02")
-        && w.current_cell.to_ascii_lowercase().contains("saloon")
-    {
-        if let Some(goal) = exterior(v) {
-            return Some(goal);
-        }
-    }
     let p = &w.player;
-    if !s.is_interior && v.stage("VCG02") == 20 {
-        // The patrol trigger is wider than talk range. Wait for its real
-        // script to show the bottle objective before taking aim.
-        let id = v.esm.find_quest_by_edid("VCG02")?.form_id;
-        if !v.rpg.displayed_objectives.contains(&(id, 10)) {
-            let i = s
-                .actors
+    if let Some(q) = v
+        .esm
+        .find_quest_by_edid("VCG02")
+        .filter(|_| !v.quest_done("VCG02"))
+    {
+        let done = |i| v.rpg.completed_objectives.contains(&(q.form_id, i));
+        let active = |i| v.rpg.displayed_objectives.contains(&(q.form_id, i)) && !done(i);
+        let actor = |index| {
+            let ids = &q.objectives.iter().find(|o| o.index == index)?.target_refs;
+            s.actors
                 .iter()
-                .position(|a| a.edid.eq_ignore_ascii_case("GSSunnySmiles"))?;
-            return Some(Goal::Reach(w.runtimes[i].pos));
-        }
-        let broken = s
-            .target_bottles
-            .iter()
-            .filter(|b| v.rpg.destroyed_refs.contains(&b.form_id))
-            .count();
-        if broken >= 3 || v.rpg.completed_objectives.contains(&(id, 10)) {
-            let i = s
-                .actors
-                .iter()
-                .position(|a| a.edid.eq_ignore_ascii_case("GSSunnySmiles"))?;
-            return Some(Goal::Actor(i));
-        }
-        if let Some(b) = s
-            .target_bottles
-            .iter()
-            .filter(|b| {
-                !v.rpg.destroyed_refs.contains(&b.form_id) && v.rpg.is_ref_enabled(v.esm, b.form_id)
-            })
-            .min_by(|a, b| dist(p.foot_pos, a.pos).total_cmp(&dist(p.foot_pos, b.pos)))
-        {
-            return Some(Goal::Shoot(b.aabb.center()));
-        }
-    }
-    if let Some(q) = v.esm.find_quest_by_edid("VCG02") {
-        let active = |i| {
-            v.rpg.displayed_objectives.contains(&(q.form_id, i))
-                && !v.rpg.completed_objectives.contains(&(q.form_id, i))
+                .enumerate()
+                .position(|(i, a)| ids.contains(&a.form_id) && w.runtimes[i].is_alive_active())
         };
-        if active(20) {
-            let ids = &q.objectives.iter().find(|o| o.index == 20)?.target_refs;
-            if let Some(i) = s.actors.iter().position(|a| ids.contains(&a.form_id)) {
-                return Some(Goal::Follow(i));
+        // Meet the guide outside. An actor still walking to the exit can also
+        // be the compass target, so choose an unlocked door to the same world.
+        if active(5) {
+            if s.is_interior {
+                return exterior(v);
             }
+            if let Some(i) = actor(5) {
+                return Some(Goal::Reach(w.runtimes[i].pos));
+            }
+        }
+        // This objective has no QSTA. The player sees enabled shooting targets.
+        if active(10) {
+            return s
+                .target_bottles
+                .iter()
+                .filter(|b| {
+                    !v.rpg.destroyed_refs.contains(&b.form_id)
+                        && v.rpg.is_ref_enabled(v.esm, b.form_id)
+                })
+                .min_by(|a, b| dist(p.foot_pos, a.pos).total_cmp(&dist(p.foot_pos, b.pos)))
+                .map(|b| Goal::Shoot(b.aabb.center()));
+        }
+        if done(10) && !v.rpg.displayed_objectives.contains(&(q.form_id, 20)) {
+            return actor(5).map(Goal::Actor);
+        }
+        if active(20) {
+            return actor(20).map(Goal::Follow);
+        }
+        if done(20) && !v.rpg.displayed_objectives.contains(&(q.form_id, 30)) {
+            // The guide asks the player to crouch before approaching the well.
+            return actor(20).map(Goal::Follow);
         }
     }
     let wp = v
