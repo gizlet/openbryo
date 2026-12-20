@@ -20,6 +20,7 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod side_bets;
 mod substation;
 mod takeover;
 mod travel;
@@ -724,7 +725,7 @@ impl Pilot {
                 || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
-                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
+                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMQYesMan02", Some(40))
                 ));
         self.last_meal -= dt;
         if (travelling || q.edid == "VMQTops")
@@ -882,7 +883,7 @@ impl Pilot {
                 {
                     Some(rid)
                 }
-                ("VMQ02", Some(15 | 25), _)
+                ("VMQ02", Some(15 | 25 | 55 | 60), _)
                     if !w.scene.is_interior
                         && matches!(
                             w.world_edid.as_str(),
@@ -894,6 +895,9 @@ impl Pilot {
                 {
                     Some(takeover::FORT)
                 }
+                ("VMQ02", Some(40 | 41), _) if travel::arrived_at_fort(v) => {
+                    Some(debrief::STRIP_GATE)
+                }
                 ("VMQ02", Some(20), _)
                     if recruiting
                         && !w.scene.is_interior
@@ -902,6 +906,13 @@ impl Pilot {
                         && v.stage("VMS15") < 20 =>
                 {
                     Some(0x13a66a)
+                }
+                ("VMQYesMan02", Some(102), _)
+                    if !w.scene.is_interior
+                        && w.world_edid == "WastelandNV"
+                        && valley::free_to_report(v) =>
+                {
+                    Some(debrief::STRIP_GATE)
                 }
                 _ if republic::grant::outbound(v, q) => republic::return_marker(v, rid, goal),
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
@@ -915,7 +926,8 @@ impl Pilot {
                 | ("VMQHouse6", Some(71 | 72), _)
                 | ("VMQHouse7", Some(78), _)
                 | ("VMS29", Some(70), _)
-                | ("VMQYesMan02", Some(22), _)
+                | ("VMQYesMan02", Some(22 | 42 | 62 | 84), _)
+                | ("VMQYesMan03", Some(90), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
                 {
                     Some(0x0015_ec3f)
@@ -1199,6 +1211,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     weather::check(esm);
     valley::check(esm);
     substation::check(esm);
+    side_bets::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [

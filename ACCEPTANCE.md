@@ -110,7 +110,23 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_LOCALIZED_ESM
   -- --ignored --nocapture --test-threads=1
 ```
 
+To check `IsWaterObject`, run the original Freeside pump script and the plain Hoover Dam valve on both masters and a v35 pack. The test sets the pump's paid flag in memory, checks the script's ownership and payment effects, and samples the selected animation clips on the first-person hands and third-person body. A fresh pack includes optional `activation.bin`. With an older pack the test first checks that the condition stays unavailable, then loads a temporary companion without changing the pack. This check covers activation and animation. It does not measure healing, thirst or radiation.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" \
+  cargo test --locked -p openbryo-app --test water_activation \
+  -- --ignored --nocapture --test-threads=1
+```
+
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
+
+The control room dialogue check reads two saves earned immediately after disconnecting the interface, while the character is still in the control room. Use the Legion save with the pending report and the Independent save with the chip, the prior meeting and the completed shutdown objective. It runs the offered conversations independently of travel, against both masters and the translated installation. Only continuous controller runs can certify the return journeys.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_LEGION_REPORT_SAVE="$LEGION_CONTROL_SAVE" OPENBRYO_YESMAN_REPORT_SAVE="$YESMAN_CONTROL_SAVE" \
+  cargo test --locked --release -p openbryo-app --test control_room_reports -- --ignored --nocapture
+```
 
 ## Controller runs
 

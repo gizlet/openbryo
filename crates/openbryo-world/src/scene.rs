@@ -988,7 +988,7 @@ pub fn build_local_nif_batches(
         material_key: MaterialKey,
     }
 
-    let mut grouped: HashMap<LocalKey, BatchBuilder> = HashMap::new();
+    let mut grouped: HashMap<LocalKey, (usize, BatchBuilder)> = HashMap::new();
     let mut union_aabb = Aabb::EMPTY;
 
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
@@ -1018,7 +1018,7 @@ pub fn build_local_nif_batches(
             unlit: mesh.unlit,
             material_key: material.key(),
         };
-        let b = grouped.entry(key).or_insert_with(|| BatchBuilder::new(material));
+        let (_, b) = grouped.entry(key).or_insert_with(|| (mesh_idx, BatchBuilder::new(material)));
         let base_vert = b.vertices.len() as u32;
         b.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
@@ -1039,10 +1039,28 @@ pub fn build_local_nif_batches(
         }
     }
 
-    let mut out: Vec<MeshBatch> = grouped
+    // Two materials can share a diffuse map and the same draw flags. Preserve
+    // the first NIF occurrence for ties, including transparent surfaces.
+    let mut groups: Vec<_> = grouped.into_iter().collect();
+    groups.sort_unstable_by(|(a, (first_a, _)), (b, (first_b, _))| {
+        let rank = |m: AlphaMode| match m {
+            AlphaMode::Opaque => 0u8,
+            AlphaMode::TerrainSplat => 1,
+            AlphaMode::AlphaTest(_) => 2,
+            AlphaMode::AlphaBlend => 3,
+            AlphaMode::Additive => 4,
+        };
+        rank(a.alpha_mode)
+            .cmp(&rank(b.alpha_mode))
+            .then_with(|| a.double_sided.cmp(&b.double_sided))
+            .then_with(|| a.unlit.cmp(&b.unlit))
+            .then_with(|| a.texture.cmp(&b.texture))
+            .then_with(|| a.material_key.texture_target.cmp(&b.material_key.texture_target))
+            .then_with(|| first_a.cmp(first_b))
+    });
+    let out = groups
         .into_iter()
-        .filter(|(_, b)| !b.indices.is_empty() && !b.vertices.is_empty())
-        .map(|(k, b)| MeshBatch {
+        .map(|(k, (_, b))| MeshBatch {
             vertices: b.vertices,
             indices: b.indices,
             texture_path: k.texture,
@@ -1055,23 +1073,6 @@ pub fn build_local_nif_batches(
             material: b.material,
         })
         .collect();
-
-    out.sort_by(|a, b| {
-        let rank = |m: AlphaMode| match m {
-            AlphaMode::Opaque => 0u8,
-            AlphaMode::TerrainSplat => 1,
-            AlphaMode::AlphaTest(_) => 2,
-            AlphaMode::AlphaBlend => 3,
-            AlphaMode::Additive => 4,
-        };
-        rank(a.alpha_mode)
-            .cmp(&rank(b.alpha_mode))
-            .then_with(|| a.double_sided.cmp(&b.double_sided))
-            .then_with(|| a.unlit.cmp(&b.unlit))
-            .then_with(|| a.texture_path.cmp(&b.texture_path))
-            .then_with(|| a.material.texture_target.cmp(&b.material.texture_target))
-    });
-
     (union_aabb, out)
 }
 
@@ -2430,9 +2431,10 @@ pub(crate) fn try_build_activator(
         return None;
     }
     let is_radio = base.is_radio_object();
-    let name = base.full_name.trim();
-    // A scripted model can be unnamed. Keep its script and position, but
-    // leave the empty FULL intact so the HUD cannot offer manual activation.
+    // A placed action can be the only public label on a talking activator.
+    // OBCELL already stores this per-placement display field. Never use the
+    // editor ID or propagate a label to other placements sharing this base.
+    let name = refr.activation_prompt.as_deref().unwrap_or(&base.full_name).trim();
     if name.is_empty() && !is_radio && !talking && !esm.scripted_disabled_refs.contains_key(&refr.form_id) {
         return None;
     }
@@ -2440,7 +2442,13 @@ pub(crate) fn try_build_activator(
     if try_extract_trigger_volume(esm, refr).is_some() {
         return None;
     }
-    let display = if name.is_empty() && is_radio { "Radio" } else { name };
+    let display = if refr.parent_activate_only {
+        ""
+    } else if name.is_empty() && is_radio {
+        "Radio"
+    } else {
+        name
+    };
     Some(ActivatorInstance {
         form_id: refr.form_id,
         base_id: refr.base_id,
@@ -3771,6 +3779,8 @@ mod tests {
             form_id: 0x2001,
             base_id,
             edid: String::new(),
+            activation_prompt: None,
+            parent_activate_only: false,
             pos: [10.0, 20.0, 30.0],
             rot: [0.0; 3],
             scale: 1.0,
@@ -3790,6 +3800,33 @@ mod tests {
             radio_radius: None,
             radio_range: None,
             encounter_zone_id: None,
+        }
+    }
+
+    #[test]
+    fn unnamed_activators_require_their_own_prompt_for_manual_use() {
+        let mut esm = minimal_esm_with_light(LightRecord {
+            form_id: 1, edid: String::new(), radius: 1., color: [1.; 3], flags: 0, falloff: 1., fade: 1.,
+        });
+        for sig in [*b"ACTI", *b"TACT"] {
+            esm.base_objects.insert(11, openbryo_formats::esm::BaseObject {
+                form_id: 11, sig, edid: "NeverExposeMe".into(), full_name: String::new(),
+                desc: String::new(), model: Some("button.nif".into()), alt_textures: vec![],
+                open_sound_id: None, close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+            });
+            let mut first = placed_ref(11);
+            first.activation_prompt = Some("Request entry".into());
+            let display = |r: &PlacedRef| try_build_activator(&esm, r, Aabb::EMPTY).map(|a| a.name);
+            assert_eq!(display(&first).as_deref(), Some("Request entry"));
+            let mut second = placed_ref(11);
+            second.form_id += 1;
+            assert!(display(&second).is_none_or(|name| name.is_empty()));
+            first.parent_activate_only = true;
+            assert!(display(&first).is_none_or(|name| name.is_empty()));
+            esm.base_objects.get_mut(&11).unwrap().full_name = "Public name".into();
+            first.parent_activate_only = false;
+            assert_eq!(try_build_activator(&esm, &first, Aabb::EMPTY).unwrap().name, "Request entry");
+            assert_eq!(try_build_activator(&esm, &second, Aabb::EMPTY).unwrap().name, "Public name");
         }
     }
 

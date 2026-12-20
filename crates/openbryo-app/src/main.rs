@@ -5228,7 +5228,13 @@ fn build_hud_state(
         }
         LookHit::Activator(i) => {
             let act = &scene.activators[i];
-            let label = if act.is_vigor_tester(esm) {
+            // A placement override is a complete action, such as "Call".
+            // Avoid prefixing another verb on an already localized action.
+            let override_label = !act.is_radio() && esm.base_objects.get(&act.base_id)
+                .is_some_and(|base| base.full_name.trim() != act.name);
+            let label = if override_label {
+                format!("[A/E] {}", act.name)
+            } else if act.is_vigor_tester(esm) {
                 lang.pick(
                     "[A/E] Use Vit-o-matic Vigor Tester",
                     "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
@@ -17819,31 +17825,20 @@ fn main() {
                     now,
                 );
             }
-            for (actor_ref, idle_edid, kf_opt) in dir_out.play_idles {
-                if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
+            for idle in dir_out.play_idles {
+                if idle.actor_ref == PLAYER_REF_ID {
+                    if rpg.hp <= 0.0 { continue; }
+                    if *third_person {
+                        idle.play(&esm, &mut anim_lib, &vfs, player_anim, Some(false));
+                    } else if !rpg.weapon_holstered {
+                        if let Some(rig) = fp_rig.as_mut() {
+                            idle.play(&esm, &mut anim_lib, &vfs, &mut rig.anim_state, Some(true));
+                        }
+                    }
+                } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == idle.actor_ref) {
                     let rt = &mut runtimes[idx];
                     if rt.is_alive_active() {
-                        let idle_rec = esm
-                            .idles
-                            .values()
-                            .find(|id| id.edid.eq_ignore_ascii_case(&idle_edid));
-                        let path_opt = kf_opt
-                            .as_deref()
-                            .or_else(|| idle_rec.and_then(|r| r.kf_path.as_deref()));
-                        if let Some(p) = path_opt {
-                            if let Some(key) = anim_lib.ensure_key(p, &vfs) {
-                                let upper_only = idle_rec.is_some_and(|r| (r.anim_flags & 0x08) != 0);
-                                if upper_only {
-                                    rt.anim.trigger_upper(&key, false);
-                                } else {
-                                    let loops = idle_rec
-                                        .map(|r| r.loop_max.max(r.loop_min))
-                                        .unwrap_or(1)
-                                        .max(1);
-                                    rt.anim.trigger_idle(&key, loops);
-                                }
-                            }
-                        }
+                        idle.play(&esm, &mut anim_lib, &vfs, &mut rt.anim, None);
                     }
                 }
             }
@@ -20160,6 +20155,8 @@ mod autoplay_guard_tests;
 mod door_state_tests;
 #[cfg(test)]
 mod valley_gate_tests;
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 mod placed_note_tests;
 #[cfg(test)]

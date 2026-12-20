@@ -210,7 +210,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQHouse6" => &[72, 71, 70],
         "VMQHouse7" => &[78, 76],
         "VMQ02" => &[25],
-        "VMQYesMan02" => &[22],
+        "VMQYesMan02" => super::side_bets::ORDER,
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
         // The substation may already be marked when the courier accepts
@@ -267,6 +267,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMS29" if v.stage("VMS29") == 0 => 41,
         "VMQTops" if v.rpg.quest_stage(q.form_id) == 20 => 20,
         "VMQTops" => 10,
+        "VMQ02" if super::fort::next_briefing(v, q) => return None,
         "VMQ02" => 1,
         "VMQYesMan01" => {
             return v
@@ -493,12 +494,8 @@ impl Pilot {
         if let Some((rid, goal)) = self.substation.goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
-        if q.edid == "VMQYesMan02" {
-            let floor = match obj.map(|o| o.index) {
-                Some(20) if super::nellis::recruiting(v, q) => Some(super::lucky38::Floor::Casino),
-                Some(22) if active(v, id, 22) => Some(super::lucky38::Floor::Penthouse),
-                _ => None,
-            };
+        if matches!(q.edid.as_str(), "VMQYesMan02" | "VMQYesMan03") {
+            let floor = super::side_bets::destination(v, id, obj.map_or(-1, |o| o.index));
             if let Some(floor) = floor {
                 if let Some(waypoint) = super::lucky38::elevator(v, floor)? {
                     return Ok(Some(waypoint));

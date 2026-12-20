@@ -261,6 +261,18 @@ pub(super) fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
+    // Caesar's follow-up adds the topic, but the assignment's End script
+    // has to run before the new option appears in a fresh conversation.
+    if id == 0x129d14
+        && s.speaker_ref_id == 0x121ff0
+        && s.current_info_id == Some(0x132f57)
+        && view.rpg.completed_objectives.contains(&(id, 15))
+        && !active(view, id, 20)
+    {
+        if let Some(exit) = s.choices.iter().position(|choice| choice.is_goodbye) {
+            return Ok(row(s.selected, exit, CONTROLLER_BUTTON_A));
+        }
+    }
     // Both answers about Benny can finish the same repeatable stage. Give
     // the first answer's End script its turn by choosing the offered exit.
     if view.esm.quests[&id].edid == "VMQTops"
@@ -402,30 +414,20 @@ pub(super) fn conversation(
                     _ => {}
                 }
             }
-            // Several answers complete the same group of Side Bets markers.
-            // Report Pearl's pledge only if her own script granted it and the
-            // present speaker actually offers the corresponding response.
-            if plan.route == Route::YesMan
-                && id == 0x157322
-                && matches!(s.speaker_ref_id, 0x1164fa | 0x16a21e)
-                && active(view, id, 22)
-                && view.rpg.get_global(view.esm, 0x132f38) == 1.
-            {
-                match info.form_id {
-                    0x157c20 => rank = rank.max(29),
-                    0x157c3e | 0x157c27 | 0x157c25 => return None,
-                    _ if c.dial_id == 0x157c0e && info.linked_topics.contains(&0x157c0d) => {
-                        rank = rank.max(28);
-                    }
-                    _ => {}
-                }
+            if plan.route == Route::YesMan {
+                rank = rank.max(super::side_bets::priority(
+                    view,
+                    id,
+                    s.speaker_ref_id,
+                    info,
+                )?);
             }
             if plan.route == Route::Legion
                 && id == 0x129d14
                 && s.speaker_ref_id == 0x121ff0
                 && active(view, id, 25)
                 && view.rpg.get_global(view.esm, 0x132f38) == 1.
-                && info.form_id == 0x1529c9
+                && matches!(info.form_id, 0x144609 | 0x1529c9)
             {
                 rank = rank.max(29);
             }
@@ -444,17 +446,19 @@ pub(super) fn conversation(
                     // before departing. The original follow-up offers the task.
                     "VMQTopsVMQTopsYesManTopic014" if active(view, 0x157321, 15) => 26,
                     "VMQTopsVMQTopsYesManTopic015" if active(view, 0x157321, 15) => 27,
-                    // Once the original control panel has disconnected House,
-                    // ask the mobile robot to meet us upstairs. The return
-                    // greeting may already have completed objective 36.
-                    "VMQTopsVMQTopsYesManTopic011" | "VMQTopsVMQTopsYesManTopic049"
-                        if id == 0x157321
-                            && view.rpg.completed_objectives.contains(&(id, 50))
-                            && !view.rpg.displayed_objectives.contains(&(id, 60))
-                            && view.rpg.get_global(view.esm, 0x136fce) > 0.
-                            && view.rpg.item_count(0x1164fb) > 0 =>
+                    // The greeting may already have taught the handoff. Topic
+                    // 011 also has unrelated replies after its one-time link.
+                    _ if id == 0x157321
+                        && view.rpg.completed_objectives.contains(&(id, 50))
+                        && !view.rpg.displayed_objectives.contains(&(id, 60))
+                        && view.rpg.get_global(view.esm, 0x136fce) > 0.
+                        && view.rpg.item_count(0x1164fb) > 0 =>
                     {
-                        28
+                        match info.form_id {
+                            0x158270 => 29,
+                            0x15826b => 28,
+                            _ => 0,
+                        }
                     }
                     _ => 0,
                 });
