@@ -843,7 +843,7 @@ pub fn reconcile_scene_actors<F>(
     rpg: &RpgState,
     templates: &mut ActorTemplateCache,
     vfs: Option<&Vfs>,
-    mut packed_fallback: F,
+    packed_fallback: F,
 ) -> (usize, usize)
 where
     F: FnMut(u32, u32) -> Option<ActorInstance>,
@@ -851,7 +851,6 @@ where
     templates.absorb_scene(scene);
 
     let mut suppressed = 0usize;
-    let mut spawned = 0usize;
 
     // 1. Remove actors that moved into a DIFFERENT cell; reposition any staying in this cell.
     let mut kept = Vec::with_capacity(scene.actors.len());
@@ -874,7 +873,17 @@ where
     }
     scene.actors = kept;
 
-    // 2. Inject actors who walked INTO this cell from another cell.
+    let spawned = append_arrivals(scene, esm, rpg, templates, vfs, packed_fallback);
+    (suppressed, spawned)
+}
+
+/// Materialize missing placements only. Existing runtime, dialogue, and combat
+/// indices must stay valid when a script moves an off-screen actor into this cell.
+fn append_arrivals(
+    scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState, templates: &mut ActorTemplateCache,
+    vfs: Option<&Vfs>, mut packed_fallback: impl FnMut(u32, u32) -> Option<ActorInstance>,
+) -> usize {
+    let mut spawned = 0usize;
     let mut arrivals = rpg.world_actors.placements_for_scene(scene, esm);
     // Raw persistent groups and legacy offline cells may omit initially
     // disabled ACHR/ACREs. A script can enable one before its tile loads.
@@ -958,7 +967,27 @@ where
     }
 
     scene.stats.actors_loaded = scene.actors.len();
-    (suppressed, spawned)
+    spawned
+}
+
+/// Append arrivals without reinitializing the other actors in a live scene.
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_script_arrivals(
+    scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState, templates: &mut ActorTemplateCache,
+    vfs: Option<&Vfs>, packed_fallback: impl FnMut(u32, u32) -> Option<ActorInstance>,
+    runtimes: &mut Vec<ActorRuntime>, radiant: &mut crate::radiant::RadiantAiState,
+) -> usize {
+    let first = scene.actors.len();
+    debug_assert_eq!(first, runtimes.len());
+    let count = append_arrivals(scene, esm, rpg, templates, vfs, packed_fallback);
+    if count != 0 {
+        runtimes.extend(ActorRuntime::from_scene_actors(&scene.actors[first..], rpg));
+        for (idx, a) in scene.actors.iter().enumerate().skip(first) {
+            radiant.push_actor(idx, a.form_id, a.transform.translation);
+        }
+        restore_arrivals(scene, rpg, runtimes, radiant, first);
+    }
+    count
 }
 
 /// Milestone M12: outcome of instantiating one `PlaceAtMe`-family [`crate::script::SpawnRequest`].
@@ -1095,7 +1124,14 @@ pub fn sync_reconciled_runtimes(
     runtimes: &mut [ActorRuntime],
     radiant: &mut crate::radiant::RadiantAiState,
 ) {
-    for (i, (a, rt)) in scene.actors.iter().zip(runtimes.iter_mut()).enumerate() {
+    restore_arrivals(scene, rpg, runtimes, radiant, 0);
+}
+
+fn restore_arrivals(
+    scene: &Scene, rpg: &RpgState, runtimes: &mut [ActorRuntime],
+    radiant: &mut crate::radiant::RadiantAiState, first: usize,
+) {
+    for (i, (a, rt)) in scene.actors.iter().zip(runtimes.iter_mut()).enumerate().skip(first) {
         let placement = rpg.world_actors.get(a.form_id);
         if let Some(pl) = placement {
             rt.pos = a.transform.translation;

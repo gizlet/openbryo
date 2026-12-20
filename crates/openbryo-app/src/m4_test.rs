@@ -153,24 +153,49 @@ pub fn run_test_m4(
             i.form_id == 0x0016_74bb && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
         })
         .ok_or("Doc Mitchell healing INFO 0x001674bb not found")?;
+    let doc_scene = load_scene_any(
+        packed,
+        vfs,
+        esm,
+        world,
+        &CellTarget::Name("GSDocMitchellHouse".into()),
+        1,
+        &mut nif_cache,
+    )?;
+    let doc_actor = doc_scene
+        .actors
+        .iter()
+        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
+        .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
+
+    // The INFO charges for treatment. The placed actor's GameMode block completes
+    // it several seconds later. Exercise both with the same reference and locals.
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut ai = openbryo_world::radiant::RadiantAiState::new(&doc_scene, esm);
+    let mut live = ActorRuntime::from_scene_actors(&doc_scene.actors, &rpg);
+    let player_pos = doc_scene.default_camera.pos;
+    director.on_enter_cell(&doc_scene, esm, &mut rpg, &mut ai, &mut live, player_pos, 14.0);
     rpg.hp = 45.0;
     rpg.caps = 200;
     let caps_before_heal = rpg.caps;
-    let doc_base = esm
-        .find_npc_by_edid("DocMitchell")
-        .map(|n| n.form_id)
-        .unwrap_or(0x0010_4c0c);
     for rs in doc_heal_info.result_scripts.iter().chain(&doc_heal_info.end_scripts) {
         let ctx = ScriptContext {
             owner_id: doc_heal_info.form_id,
-            self_ref_id: doc_base,
-            self_base_id: doc_base,
+            self_ref_id: doc_actor.form_id,
+            self_base_id: doc_actor.base_id,
             current_hour: 14.0,
             ..Default::default()
         };
         let _ = ScriptVm::execute_compiled(rs, esm, &mut rpg, &ctx);
     }
-    if (rpg.hp - rpg.max_hp).abs() > 0.5 || rpg.caps >= caps_before_heal {
+    if rpg.caps + 50 != caps_before_heal || rpg.hp != 45.0 {
+        return Err(format!("expected payment before timed treatment, caps={} hp={}", rpg.caps, rpg.hp));
+    }
+    for _ in 0..48 {
+        director.step(0.25, 14.0, player_pos, &doc_scene, esm, &mut rpg, &mut ai, &mut live);
+        if rpg.hp >= rpg.max_hp { break; }
+    }
+    if (rpg.hp - rpg.max_hp).abs() > 0.5 || rpg.caps + 50 != caps_before_heal {
         return Err(format!(
             "Doc Mitchell healing INFO 0x001674bb failed: hp={:.1}/{:.1}, caps {}->{}",
             rpg.hp, rpg.max_hp, caps_before_heal, rpg.caps
@@ -224,21 +249,6 @@ pub fn run_test_m4(
     if let Some(pack) = packed {
         pack.populate_anim_library(&mut anim_lib);
     }
-
-    let doc_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Name("GSDocMitchellHouse".into()),
-        1,
-        &mut nif_cache,
-    )?;
-    let doc_actor = doc_scene
-        .actors
-        .iter()
-        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
-        .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
 
     let src_scene = load_scene_any(
         packed,

@@ -862,6 +862,8 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
+    /// A VM event may enable or move an actor that is absent from the loaded tile.
+    pending_arrivals: bool,
     /// Actual gameplay camera, supplied by the renderer before ticking. Unset in headless runs.
     pub first_person: Option<bool>,
     /// Latest resolved VATS shot, cleared by the caller when playback ends.
@@ -915,6 +917,72 @@ pub struct ScriptDirector {
 impl ScriptDirector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn take_pending_arrivals(&mut self) -> bool {
+        std::mem::take(&mut self.pending_arrivals)
+    }
+
+    /// Apply a script's actor transfer even when only the source reference record
+    /// is loaded. Disabled actors retain their destination until explicitly enabled.
+    #[allow(clippy::too_many_arguments)]
+    fn move_actor(
+        &mut self, id: u32, destination: (u32, String, String), pos: [f32; 3], yaw: Option<f32>,
+        scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, runtimes: &mut [ActorRuntime],
+        radiant: &mut RadiantAiState,
+    ) {
+        let (cell_id, cell_name, world_edid) = destination;
+        if id == 0 || cell_id == 0 || !pos.iter().all(|x| x.is_finite())
+            || yaw.is_some_and(|v| !v.is_finite()) {
+            return;
+        }
+        let index = scene.actors.iter().position(|a| a.form_id == id);
+        let live = index.and_then(|i| runtimes.get(i).map(|rt| (&scene.actors[i], rt)));
+        let old = rpg.world_actors.get(id);
+        let meta = esm.persistent_actors.get(&id);
+        let (base_id, is_creature, edid) = if let Some((a, _)) = live {
+            (a.base_id, a.is_creature, a.edid.clone())
+        } else if let Some(p) = old {
+            (p.base_id, p.is_creature, p.edid.clone())
+        } else if let Some(m) = meta {
+            (m.base_id, m.is_creature, m.edid.clone())
+        } else {
+            return;
+        };
+        let yaw_rad = yaw.or_else(|| live.map(|(_, rt)| rt.yaw_rad))
+            .or_else(|| old.map(|p| p.yaw_rad)).or_else(|| meta.map(|m| m.home_rot_z)).unwrap_or(0.0);
+        let is_dead = rpg.dead_actors.contains(&id) || old.is_some_and(|p| p.is_dead)
+            || live.is_some_and(|(_, rt)| rt.state == ActorAiState::Dead);
+        let placement = ActorWorldPlacement {
+            actor_ref_id: id, base_id, is_creature, edid, cell_id, cell_name, world_edid, pos, yaw_rad,
+            active_pack_id: crate::radiant::script_package(rpg, id).or_else(|| old.and_then(|p| p.active_pack_id)),
+            is_following_player: rpg.follows_player(id) || live.is_some_and(|(_, rt)| rt.following_player),
+            is_dead, hp: if is_dead { 0.0 } else {
+                live.map(|(_, rt)| rt.hp).or_else(|| old.map(|p| p.hp)).unwrap_or(0.0)
+            },
+        };
+        let here = crate::portal::WorldActorRegistry::placement_matches_scene(&placement, scene, esm);
+        rpg.world_actors.record(placement);
+        if let Some(i) = index {
+            let Some(rt) = runtimes.get_mut(i) else { return };
+            if !here {
+                rt.state = ActorAiState::Inactive;
+                rt.hostile = false;
+                return;
+            }
+            rt.pos = Vec3::from_array(pos);
+            rt.yaw_rad = yaw_rad;
+            rt.update_aabb_public(&scene.actors[i]);
+            if is_dead {
+                rt.state = ActorAiState::Dead;
+                rt.hp = 0.0;
+            } else if rt.state == ActorAiState::Inactive && rpg.is_ref_enabled(esm, id) {
+                rt.state = ActorAiState::Idle;
+            }
+            radiant.evaluate_package_now(i);
+        } else if here {
+            self.pending_arrivals = true;
+        }
     }
 
     /// True if any player control flag is currently locked.
@@ -3491,6 +3559,7 @@ impl ScriptDirector {
         }
         let toggled_enable = !rep.disabled_refs.is_empty() || !rep.enabled_refs.is_empty();
         if toggled_enable {
+            self.pending_arrivals = true;
             // Reconcile every touched ref from `rpg.is_ref_enabled` (and full scene when XESP chains exist)
             // so `Enable` followed by `Disable` in the same report is order-independent.
             if !esm.enable_parents.is_empty() {
@@ -3517,61 +3586,40 @@ impl ScriptDirector {
                 .fade_move_refs
                 .iter()
                 .any(|&(a, d)| a == actor_ref && d == dest_ref);
-            let owner_opt = esm.door_owners.get(&dest_ref).copied();
-            let dest_node = owner_opt.and_then(|o| PortalNode::from_owner(esm, o));
-            let is_cross_node = match (cur_node, dest_node) {
-                (Some(c), Some(d)) => c != d,
-                _ => false,
+            let local = if dest_ref == PLAYER_REF_ID { Some(player_pos) }
+                else { self.find_ref_pos(dest_ref, scene, runtimes) };
+            let destination = if let Some(target) = rpg.world_actors.get(dest_ref)
+                .filter(|p| !crate::portal::WorldActorRegistry::placement_matches_scene(p, scene, esm))
+            {
+                Some(((target.cell_id, target.cell_name.clone(), target.world_edid.clone()), target.pos))
+            } else if let Some(point) = local {
+                let p = point.to_array();
+                let info = match cur_node {
+                    Some(PortalNode::Worldspace(wid)) => esm.worlds.iter().position(|w| w.form_id == wid)
+                        .map(|world_idx| describe_owner_at_pos(esm, openbryo_formats::esm::DoorOwner::World { world_idx }, p)),
+                    _ => None,
+                }.unwrap_or_else(|| crate::portal::scene_cell_identity(scene, esm));
+                Some((info, p))
+            } else if let Some(target) = rpg.world_actors.get(dest_ref) {
+                Some(((target.cell_id, target.cell_name.clone(), target.world_edid.clone()), target.pos))
+            } else {
+                esm.door_owners.get(&dest_ref).zip(esm.persistent_positions.get(&dest_ref))
+                    .map(|(&owner, &p)| (describe_owner_at_pos(esm, owner, p), p))
             };
-            if is_cross_node {
-                if let (Some(owner), Some(&p)) =
-                    (owner_opt, esm.persistent_positions.get(&dest_ref))
-                {
-                    let (cid, cname, wedid) = describe_owner_at_pos(esm, owner, p);
-                    if actor_ref == PLAYER_REF_ID {
-                        let target = if wedid.is_empty() {
-                            DoorCellTarget::Interior { edid: cname }
-                        } else {
-                            let gx = (p[0] / crate::terrain::CELL_SIZE).floor() as i32;
-                            let gy = (p[1] / crate::terrain::CELL_SIZE).floor() as i32;
-                            DoorCellTarget::Exterior {
-                                world_edid: wedid,
-                                gx,
-                                gy,
-                            }
-                        };
-                        out.player_teleport =
-                            Some((target, Vec3::from_array(p), None, with_fade));
-                        continue;
-                    } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                        let a = &scene.actors[idx];
-                        let rt = &runtimes[idx];
-                        rpg.world_actors.record(ActorWorldPlacement {
-                            actor_ref_id: a.form_id,
-                            base_id: a.base_id,
-                            is_creature: a.is_creature,
-                            edid: a.edid.clone(),
-                            cell_id: cid,
-                            cell_name: cname,
-                            world_edid: wedid,
-                            pos: p,
-                            yaw_rad: rt.yaw_rad,
-                            active_pack_id: None,
-                            is_following_player: rt.following_player,
-                            is_dead: rt.state == ActorAiState::Dead,
-                            hp: rt.hp,
-                        });
-                        continue;
-                    }
-                }
-            }
-            if let Some(dest_pos) = self.find_ref_pos(dest_ref, scene, runtimes) {
-                if actor_ref == PLAYER_REF_ID {
-                    out.player_moved_to = Some(dest_pos);
-                } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                    runtimes[idx].pos = dest_pos;
-                    runtimes[idx].update_aabb_public(&scene.actors[idx]);
-                }
+            let Some(((cid, cname, wedid), p)) = destination else { continue };
+            if !p.iter().all(|v| v.is_finite()) { continue; }
+            if actor_ref != PLAYER_REF_ID {
+                self.move_actor(actor_ref, (cid, cname, wedid), p, None, scene, esm, rpg, runtimes, radiant);
+            } else if local.is_some() && PortalNode::from_cell_id(esm, cid) == cur_node {
+                out.player_moved_to = Some(Vec3::from_array(p));
+            } else if cid != 0 {
+                let target = if wedid.is_empty() {
+                    DoorCellTarget::Interior { edid: cname }
+                } else {
+                    let (gx, gy) = crate::streaming::world_pos_to_grid(p[0], p[1]);
+                    DoorCellTarget::Exterior { world_edid: wedid, gx, gy }
+                };
+                out.player_teleport = Some((target, Vec3::from_array(p), None, with_fade));
             }
         }
         for (actor_ref, pos, rot_z_deg, cell_or_world_id, is_world) in rep.positioned_refs {
@@ -3609,26 +3657,9 @@ impl ScriptDirector {
                     }
                 };
                 out.player_teleport = Some((target, Vec3::from_array(pos), Some(rot_z_deg), true));
-            } else if is_cross_node && actor_ref != PLAYER_REF_ID {
-                if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                    let a = &scene.actors[idx];
-                    let rt = &runtimes[idx];
-                    rpg.world_actors.record(ActorWorldPlacement {
-                        actor_ref_id: a.form_id,
-                        base_id: a.base_id,
-                        is_creature: a.is_creature,
-                        edid: a.edid.clone(),
-                        cell_id: dest_cid,
-                        cell_name: dest_cname,
-                        world_edid: dest_wedid,
-                        pos,
-                        yaw_rad: rot_z_deg.to_radians(),
-                        active_pack_id: None,
-                        is_following_player: rt.following_player,
-                        is_dead: rt.state == ActorAiState::Dead,
-                        hp: rt.hp,
-                    });
-                }
+            } else if actor_ref != PLAYER_REF_ID && dest_node.is_some() {
+                self.move_actor(actor_ref, (dest_cid, dest_cname, dest_wedid), pos,
+                    Some(rot_z_deg.to_radians()), scene, esm, rpg, runtimes, radiant);
             }
         }
         for (actor_ref, axis, val) in rep.set_positions {

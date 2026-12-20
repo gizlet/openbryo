@@ -17648,7 +17648,15 @@ fn main() {
                 }
             }
             // Milestone M12: instantiate `PlaceAtMe` / `PlaceLeveledActorAtMe` created refs.
-            let mut spawned_any_actor = false;
+            let mut spawned_any_actor = director.take_pending_arrivals()
+                && openbryo_world::portal::materialize_script_arrivals(
+                    scene, &esm, &rpg, &mut actor_templates,
+                    if packed.is_none() { Some(&vfs) } else { None },
+                    |aid, bid| packed.as_ref().and_then(|p| {
+                        p.find_actor_instance_in_packed_cells(&esm, aid, bid)
+                    }),
+                    runtimes, radiant,
+                ) > 0;
             for req in std::mem::take(&mut dir_out.spawn_requests) {
                 let outcome = openbryo_world::portal::instantiate_spawn_request(
                     &req,

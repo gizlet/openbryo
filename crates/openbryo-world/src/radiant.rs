@@ -2349,6 +2349,65 @@ mod tests {
     }
 
     #[test]
+    fn script_moves_unloaded_actor_and_waits_for_enable_before_adding_live_slot() {
+        use crate::director::ScriptDirector;
+        use crate::portal::{materialize_script_arrivals, ActorTemplateCache};
+        use crate::script::ScriptExecReport;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let id = 802;
+        let dest = 803;
+        esm.initially_disabled_refs.insert(id);
+        esm.persistent_actors.insert(id, PersistentActorMeta {
+            ref_id: id, base_id: 804, is_creature: false, edid: "Visitor".into(),
+            home_owner: DoorOwner::Interior { cell_idx: 1 }, home_pos: [40.0, 10.0, 0.0], home_rot_z: 1.25,
+        });
+        let pos = Vec3::new(312.0, 410.0, 0.0);
+        esm.door_owners.insert(dest, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(dest, pos.to_array());
+        let actor = make_test_actor(800, 801, "Host", "Host", Vec3::ZERO);
+        let mut scene = make_test_scene("room", vec![actor], vec![]);
+        scene.cell_form_id = Some(esm.interior_cells[0].form_id);
+        let mut rpg = RpgState::default();
+        let mut director = ScriptDirector::new();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        live[0].hp = 27.0;
+        live[0].pos.x = 55.0;
+        let mut templates = ActorTemplateCache::new();
+        templates.insert(make_test_actor(id, 804, "Visitor", "Visitor", Vec3::ZERO));
+        let mut report = ScriptExecReport::default();
+        report.moved_refs.extend([(id, dest), (999, dest), (id, 888)]);
+        director.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert_eq!(rpg.world_actors.len(), 1);
+        let placement = rpg.world_actors.get(id).unwrap();
+        assert_eq!((placement.pos, placement.yaw_rad), (pos.to_array(), 1.25));
+        assert!(director.take_pending_arrivals());
+        assert!(!director.take_pending_arrivals());
+        assert_eq!(materialize_script_arrivals(&mut scene, &esm, &rpg, &mut templates, None,
+            |_, _| None, &mut live, &mut ai), 0);
+        assert!(rpg.set_ref_enabled(&esm, id, true));
+        let mut enabled = ScriptExecReport::default();
+        enabled.enabled_refs.push(id);
+        director.ingest_external_report(enabled, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert!(director.take_pending_arrivals());
+        for count in [1, 0] {
+            assert_eq!(materialize_script_arrivals(&mut scene, &esm, &rpg, &mut templates, None,
+                |_, _| None, &mut live, &mut ai), count);
+        }
+        assert_eq!(live.len(), 2);
+        assert_eq!((live[0].hp, live[0].pos.x), (27.0, 55.0));
+        assert_eq!((live[1].form_id, live[1].pos), (id, pos));
+        assert!(ai.actor_snapshot(1).is_some());
+        let mut leave = ScriptExecReport::default();
+        leave.positioned_refs.push((id, [1.0, 2.0, 3.0], 90.0, Some(esm.interior_cells[1].form_id), false));
+        director.ingest_external_report(leave, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert_eq!(live[1].state, ActorAiState::Inactive);
+        assert_eq!(rpg.world_actors.get(id).unwrap().hp, 100.0);
+        assert!(!director.take_pending_arrivals());
+    }
+
+    #[test]
     fn enabled_persistent_actor_materializes_only_in_its_home_tile() {
         use crate::portal::{reconcile_scene_actors, ActorTemplateCache};
         use crate::terrain::TerrainHeightMap;
