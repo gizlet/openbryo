@@ -16,6 +16,7 @@ mod kings;
 mod lake;
 mod lucky38;
 mod nellis;
+mod republic;
 mod travel;
 mod warning;
 mod weather;
@@ -33,6 +34,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    republic: republic::Road,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
@@ -725,16 +727,7 @@ impl Pilot {
         }
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
-                // Return to the city visited during the hostage exchange,
-                // then take the dam road south of the lake. Once on that
-                // road, keep walking even as distance from the city grows.
-                ("VMQ05", Some(10), 0x0013_155f)
-                    if !w.scene.is_interior
-                        && w.world_edid == "WastelandNV"
-                        && matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) > 22000.) =>
-                {
-                    Some(travel::BOULDER[2])
-                }
+                ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 ("VMS23", Some(10), lake::REST_STOP) => Some(rid),
                 ("VMS23", Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
                 // The Strip's north gate marker is in Freeside. Walk the
@@ -754,7 +747,8 @@ impl Pilot {
             (Some(pad), _) => pad,
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
-                    || fort::on_trail(rid) =>
+                    || fort::on_trail(rid)
+                    || republic::on_road(q, rid) =>
             {
                 self.nav.follow_bend(v, point, dt)?
             }
@@ -939,6 +933,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     nellis::check(esm);
     lake::check(esm);
     kings::check(esm);
+    republic::check(esm);
     warning::check(esm);
     travel::check_strip_gates(esm);
     weather::check(esm);

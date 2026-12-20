@@ -416,6 +416,9 @@ pub(super) fn conversation(
             if view.esm.quests[&id].edid == "VMS29" {
                 rank = rank.max(super::kings::priority(edid));
             }
+            if view.esm.quests[&id].edid == "VMQ05" {
+                rank = rank.max(super::republic::priority(edid));
+            }
             // Some of the casino's legitimate opportunities are with people
             // other than the marked target. Only consider the actual eligible
             // row selected by the game's dialogue menu for this speaker.
