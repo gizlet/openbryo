@@ -211,8 +211,7 @@ pub fn mark_actor_dead(
     rt.unconscious_timer = 0.0;
     rt.combat_target = None;
     rpg.script_locals.remove(&(actor.form_id, UNCONSCIOUS_SLOT));
-    rpg.dead_actors.insert(actor.form_id);
-    rpg.dead_ref_bases.insert(actor.form_id, actor.base_id);
+    rpg.record_actor_death(esm, actor.form_id, actor.base_id, Some(actor));
     rpg.record_actor_killer(actor.form_id, actor.base_id, killer_ref);
     if rpg.companions.is_companion(actor.form_id) {
         rpg.companions.dismiss(actor.form_id);
@@ -274,10 +273,7 @@ pub fn kill_unloaded(esm: &EsmIndex, rpg: &mut RpgState, victim: u32, victim_bas
         rpg.script_locals.insert((victim, UNCONSCIOUS_SLOT), 1.0);
         return false;
     }
-    rpg.dead_actors.insert(victim);
-    if victim_base != 0 {
-        rpg.dead_ref_bases.insert(victim, victim_base);
-    }
+    rpg.record_actor_death(Some(esm), victim, victim_base, None);
     rpg.record_actor_killer(victim, victim_base, killer);
     if let Some(p) = rpg.world_actors.placements.get_mut(&victim) {
         p.is_dead = true;
@@ -1381,6 +1377,96 @@ mod tests {
         rts[2].unconscious_timer = 0.0;
         let out = apply_lethal(Some(&esm), &mut rpg, &actors[2], &mut rts[2], PLAYER_REF_ID);
         assert!(matches!(out, LethalOutcome::Killed(_)));
+    }
+
+    fn death_list(esm: &mut EsmIndex, base: u32, chance_none: u8) {
+        use openbryo_formats::esm::{LeveledItemRecord, LVL_FLAG_USE_ALL};
+        esm.actor_death_items.insert(base, 901);
+        for (list, item, count) in [(901, 902, 2), (902, WEAP_PISTOL, 3)] {
+            esm.leveled_items.insert(list, LeveledItemRecord {
+                form_id: list,
+                entries: vec![item],
+                entry_levels: vec![1],
+                entry_counts: vec![count],
+                flags: LVL_FLAG_USE_ALL,
+                chance_none,
+            });
+        }
+    }
+
+    #[test]
+    fn death_loot_merges_once_and_survives_save_reload_even_after_looting() {
+        use crate::rpg::InventoryItem;
+        use crate::save::SaveData;
+        let (mut esm, mut actors) = world();
+        death_list(&mut esm, PG, 0);
+        actors[0].loot_items = vec![(WEAP_PISTOL, 9), (999, 1)];
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&actors, &rpg);
+        // A pre-death inventory edit supersedes the baked inventory. The death
+        // list must still run, merge both nested counts and preserve condition.
+        rpg.actor_loot.insert(PG, vec![InventoryItem { form_id: WEAP_PISTOL, count: 1, condition: 43.0 }]);
+        let result = apply_lethal(Some(&esm), &mut rpg, &actors[0], &mut live[0], TOWN);
+        assert!(matches!(result, LethalOutcome::Killed(_)));
+        assert_eq!(rpg.actor_loot[&PG].len(), 1);
+        assert_eq!(rpg.actor_loot[&PG][0].condition, 43.0);
+        assert_eq!(rpg.actor_loot[&PG][0].count, 7);
+        assert_eq!(apply_lethal(Some(&esm), &mut rpg, &actors[0], &mut live[0], TOWN), LethalOutcome::Ignored);
+        assert_eq!(rpg.ensure_actor_loot_initialized(&actors[0])[0].count, 7);
+        let reload = |rpg: &RpgState| {
+            let save = SaveData::from_runtime("cell", "world", [0.0; 3], 0.0, 0.0, true, 12.0, rpg);
+            SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(&esm)
+        };
+        let mut loaded = reload(&rpg);
+        assert!(!kill_unloaded(&esm, &mut loaded, PG, PG, PLAYER_REF_ID));
+        assert_eq!(loaded.ensure_actor_loot_initialized(&actors[0])[0].count, 7);
+        loaded.actor_loot.get_mut(&PG).unwrap().clear();
+        let mut emptied = reload(&loaded);
+        assert!(!kill_unloaded(&esm, &mut emptied, PG, PG, TOWN));
+        assert!(emptied.ensure_actor_loot_initialized(&actors[0]).is_empty());
+        resurrect_actor(&mut emptied, &actors[0], &mut live[0]);
+        assert!(emptied.ensure_actor_loot_initialized(&actors[0]).is_empty());
+        assert!(kill_unloaded(&esm, &mut emptied, PG, PG, TOWN));
+        assert_eq!(emptied.actor_loot[&PG][0].count, 6);
+    }
+
+    #[test]
+    fn death_loot_respects_empty_rolls_unloaded_inventory_and_essential_actors() {
+        let (mut esm, mut actors) = world();
+        death_list(&mut esm, DOC, 0);
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&actors, &rpg);
+        assert_eq!(apply_lethal(Some(&esm), &mut rpg, &actors[2], &mut live[2], PG), LethalOutcome::Unconscious);
+        assert!(!kill_unloaded(&esm, &mut rpg, DOC, DOC, PG));
+        assert!(!rpg.actor_loot.contains_key(&DOC));
+
+        esm.npcs.get_mut(&TOWN).unwrap().item_counts = vec![(WEAP_PISTOL, 2)];
+        death_list(&mut esm, TOWN, 0);
+        assert!(kill_unloaded(&esm, &mut rpg, 991, TOWN, PG));
+        assert_eq!(rpg.actor_loot[&991][0].count, 8);
+        assert!(!kill_unloaded(&esm, &mut rpg, 991, TOWN, PG));
+        assert_eq!(rpg.actor_loot[&991][0].count, 8);
+
+        // The ash-pile opcode may follow an ordinary kill on the same body.
+        let ash = [crate::script::FN_ATTACH_ASH_PILE.to_le_bytes(), [0, 0]].concat();
+        for id in [991, 993, 993] {
+            let ctx = crate::script::ScriptContext { self_ref_id: id, self_base_id: TOWN, ..Default::default() };
+            crate::script::ScriptVm::execute(&ash, &[], &esm, &mut rpg, &ctx);
+            assert_eq!(rpg.actor_loot[&id][0].count, 8);
+        }
+
+        death_list(&mut esm, PG, 100);
+        actors[0].loot_items.clear();
+        assert!(matches!(apply_lethal(Some(&esm), &mut rpg, &actors[0], &mut live[0], TOWN), LethalOutcome::Killed(_)));
+        assert!(rpg.actor_loot[&PG].is_empty());
+        death_list(&mut esm, PG, 0);
+        rpg.advance_rng_epoch();
+        rpg.record_actor_death(Some(&esm), PG, PG, None);
+        assert!(rpg.ensure_actor_loot_initialized(&actors[0]).is_empty());
+        // A direct concrete item in an invalid INAM is not a death list.
+        esm.actor_death_items.insert(TOWN, WEAP_PISTOL);
+        assert!(kill_unloaded(&esm, &mut rpg, 992, TOWN, PG));
+        assert_eq!(rpg.ref_inventory_mut(&esm, 992).unwrap()[0].count, 2);
     }
 
     #[test]

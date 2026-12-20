@@ -4242,23 +4242,17 @@ fn exec_builtin_call(
         FN_GET_PARENT_REF => ctx.parent_ref_id.unwrap_or(0) as f64,
         FN_GET_IN_SAME_CELL => {
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
-            let a_in_scene = effective_target == PLAYER_REF_ID
-                || ctx.actor_positions.iter().any(|&(id, _)| id == effective_target);
-            let b_in_scene = other == PLAYER_REF_ID
-                || ctx.actor_positions.iter().any(|&(id, _)| id == other);
-            if a_in_scene && b_in_scene {
-                1.0
-            } else if let (Some(oa), Some(ob)) = (
-                esm.door_owners.get(&effective_target),
-                esm.door_owners.get(&other),
-            ) {
-                if oa == ob { 1.0 } else { 0.0 }
-            } else {
-                0.0
-            }
+            let cell = |id| script_location(id, ctx, esm, rpg).and_then(|p| p.cell);
+            cell(effective_target).zip(cell(other))
+                .map_or(f64::NAN, |(a, b)| u8::from(a == b) as f64)
         }
         FN_IS_IN_INTERIOR_REAL => {
-            if ctx.is_interior { 1.0 } else { 0.0 }
+            if is_player || target_ref.is_none() {
+                u8::from(ctx.is_interior) as f64
+            } else {
+                script_location(effective_target, ctx, esm, rpg).and_then(|p| p.is_interior())
+                    .map_or(f64::NAN, |inside| u8::from(inside) as f64)
+            }
         }
         FN_IS_IN_INTERIOR => {
             // `0x1135` (`CTDA 309`) is `IsXBox` (the PC build is never an Xbox).
@@ -5260,8 +5254,9 @@ fn exec_builtin_call(
                 .map(|a| a.as_i32().clamp(1, 2) as u8)
                 .unwrap_or(1);
             if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                let base = state.map(|actor| actor.base_id).unwrap_or(target_base_id);
                 rpg.ash_piles.insert(effective_target, kind);
-                rpg.dead_actors.insert(effective_target);
+                rpg.record_actor_death(Some(esm), effective_target, base, None);
                 report.ash_piles.push((effective_target, kind));
             }
             0.0
@@ -6645,6 +6640,7 @@ mod tests {
         };
         assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, here), 0.0);
         assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, away), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_SAME_CELL, PLAYER_REF_ID), 0.0);
         assert_eq!(run(&ctx, &mut rpg, activator, FN_GET_DISTANCE, PLAYER_REF_ID), 13.0);
         assert!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID) > 250.0);
         assert!(run(&ctx, &mut rpg, 999, FN_GET_IN_CELL, here).is_nan());
@@ -6655,6 +6651,7 @@ mod tests {
             active_pack_id: None, is_following_player: false, is_dead: false, hp: 100.0,
         });
         assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, here), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_SAME_CELL, PLAYER_REF_ID), 1.0);
         assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID), 13.0);
         ctx.actor_positions.push((remote, [8.0, 15.0, 0.0]));
         assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID), 17.0);
@@ -6678,6 +6675,8 @@ mod tests {
         let tile = esm.worlds[0].cells[0].form_id;
         assert_eq!(run(&ctx, &mut rpg, PLAYER_REF_ID, FN_GET_IN_CELL, tile), 1.0);
         assert_eq!(run(&ctx, &mut rpg, activator, FN_GET_IN_WORLDSPACE, esm.worlds[0].form_id), 0.0);
+        assert_eq!(run(&ctx, &mut rpg, activator, FN_IS_IN_INTERIOR_REAL, 0), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, PLAYER_REF_ID, FN_IS_IN_INTERIOR_REAL, 0), 0.0);
     }
 
     #[test]

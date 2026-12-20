@@ -2574,6 +2574,13 @@ impl ScriptDirector {
             );
         }
         for (actor, rt) in scene.actors.iter().zip(runtimes) {
+            // An inactive slot may be retained in the previous cell after MoveTo.
+            // Only a live placement supersedes the registry entry sampled above.
+            if rt.state != ActorAiState::Inactive {
+                if let Some(location) = frame.locations.get_mut(&actor.form_id) {
+                    *location = here(rt.pos);
+                }
+            }
             if let Some(a) = frame.actors.get_mut(&actor.form_id) {
                 let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
                 if crate::combat::is_player_side(rpg, actor.form_id) {
@@ -3986,9 +3993,9 @@ impl ScriptDirector {
                 runtimes[idx].hp = 0.0;
                 runtimes[idx].hostile = false;
                 runtimes[idx].death_anim_time = 2.0;
-                rpg.dead_actors.insert(actor_ref);
-                rpg.dead_ref_bases.insert(actor_ref, scene.actors[idx].base_id);
-                let _ = rpg.ensure_actor_loot_initialized(&scene.actors[idx]);
+                let actor = &scene.actors[idx];
+                rpg.record_actor_death(Some(esm), actor_ref, actor.base_id, Some(actor));
+                let _ = rpg.ensure_actor_loot_initialized(actor);
                 runtimes[idx].update_aabb_public(&scene.actors[idx]);
             }
         }

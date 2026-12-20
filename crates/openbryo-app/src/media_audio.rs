@@ -13,12 +13,14 @@ use openbryo_formats::esm::{
     fnv_voice_rel_path, EsmIndex, IMPACT_MAT_DIRT, IMPACT_MAT_GRASS, IMPACT_MAT_HOLLOW_METAL,
     IMPACT_MAT_METAL, IMPACT_MAT_STONE, IMPACT_MAT_WATER, IMPACT_MAT_WOOD,
 };
+use openbryo_formats::lip::LipTrack;
 use openbryo_formats::nif::havok_material_to_impact;
 use openbryo_gfx::audio::{
     compute_spatial_gains, decode_audio_bytes_auto, AudioBus, AudioClip, AudioEngine,
     Mp3PlaylistSource, OggStreamSource, PcmSource, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE,
 };
 use openbryo_pack::obvid::{ObvidAudioKind, ObvidReader};
+use openbryo_pack::obvox::{is_empty_vorbis, response_sound};
 use openbryo_pack::runtime::{find_file_case_insensitive, normalize_video_stem, PackedDataset};
 use openbryo_world::director::SceneSpeechStartEvent;
 use openbryo_world::music::{RadioDjLine, RadioManager};
@@ -456,6 +458,75 @@ pub fn read_voice_multi_plugin(
     Some((bytes, Some(found)))
 }
 
+/// Prefer the recorded performance. Only a missing recording or a verified
+/// zero-frame placeholder may defer to the authored TRDT sound. A sound effect
+/// has no speech visemes, even if an old pack paired a lip with its placeholder.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_response_audio(
+    esm: &EsmIndex,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    audio: &mut AudioEngine,
+    vt: Option<&str>,
+    info_id: u32,
+    resp_num: u8,
+    quest_edid: Option<&str>,
+    topic_edid: Option<&str>,
+    extra_hint: Option<&str>,
+    with_lips: bool,
+) -> Option<(AudioClip, Option<LipTrack>)> {
+    if let Some(vt) = vt.filter(|s| !s.is_empty()) {
+        if let Some((bytes, matched)) = read_voice_multi_plugin(
+            esm, packed, vfs, vt, info_id, resp_num, quest_edid, topic_edid, extra_hint,
+        ) {
+            let clip = decode_audio_bytes_auto(&bytes).ok()?;
+            if !clip.samples.is_empty() {
+                let lip = if with_lips {
+                    crate::resolve_voice_lip_track(
+                        esm,
+                        vt,
+                        info_id,
+                        resp_num,
+                        matched.as_deref(),
+                        packed,
+                        vfs,
+                        Some(&clip.samples),
+                    )
+                } else {
+                    None
+                };
+                return Some((clip, lip));
+            }
+            if !is_empty_vorbis(&bytes) {
+                return None;
+            }
+        }
+    }
+
+    let info = esm
+        .dialogue()
+        .infos
+        .iter()
+        .find(|info| info.form_id == info_id)?;
+    let (number, sound_id) = response_sound(info)?;
+    if resp_num != number {
+        return None;
+    }
+    let spec = &esm.sounds.get(&sound_id)?.filename;
+    let preferred = audio.resolve_vfs_sound_variant(vfs, spec)?;
+    let read = |path: &str| {
+        let clip = decode_audio_bytes_auto(&vfs.read(path).ok()?).ok()?;
+        (!clip.samples.is_empty()).then_some(clip)
+    };
+    let clip = read(&preferred).or_else(|| {
+        vfs.sound_variants(spec, usize::MAX)
+            .iter()
+            .filter(|path| **path != preferred)
+            .find_map(|path| read(path))
+    })?;
+    Some((clip, None))
+}
+
 /// Count hostiles actively engaged in combat (`Chase | Attack`), ignoring passive/distant `Idle` hostiles.
 pub fn count_active_combat_hostiles(runtimes: &[ActorRuntime]) -> (usize, f32) {
     let mut count = 0usize;
@@ -878,21 +949,19 @@ pub fn play_radio_dj_line(
     vfs: &Vfs,
     audio: &mut AudioEngine,
 ) -> Option<f32> {
-    let (bytes, _) = read_voice_multi_plugin(
+    let (clip, _) = resolve_response_audio(
         esm,
         packed,
         vfs,
-        &line.voice_type_edid,
+        audio,
+        Some(&line.voice_type_edid),
         line.info_id,
         line.response_num,
         Some(&line.quest_edid),
         Some(&line.topic_edid),
         None,
+        false,
     )?;
-    let clip = decode_audio_bytes_auto(&bytes).ok()?;
-    if clip.samples.is_empty() {
-        return None;
-    }
     let dur = clip.duration_secs();
     audio.play_ambient_voice_clip(clip, 0.85, 0.85, AudioBus::Radio);
     Some(dur)
@@ -954,3 +1023,6 @@ pub fn tick_active_radio_station(
         }
     }
 }
+
+#[cfg(test)]
+mod response_tests;

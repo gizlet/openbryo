@@ -26,11 +26,8 @@ pub fn run_test_script_director(
     esm: &EsmIndex,
     world: &str,
 ) -> Result<(), String> {
-    let mode_tag = if packed.is_some() {
-        "Standalone PackedData v7"
-    } else {
-        "Raw Data/"
-    };
+    let mode_tag = packed.map(|p| format!("Pack v{}", p.manifest().version))
+        .unwrap_or_else(|| "Raw Data/".to_string());
     println!("=== OpenBryo PR #13 script director fixtures ({mode_tag}) ===");
 
     let mut nif_cache = NifCache::new();
@@ -126,7 +123,7 @@ pub fn run_test_script_director(
         return Err("Expected XPRM triggers in GSGasStation".into());
     }
     println!(
-        "[PASS 1/5] REPU/QUST/XPRM Loaded: {} REPUs, {} SCPTs, DocHouse={} triggers, Saloon={} triggers, GasStation={} triggers, Goodsprings={} triggers",
+        "[PASS 1/6] REPU/QUST/XPRM Loaded: {} REPUs, {} SCPTs, DocHouse={} triggers, Saloon={} triggers, GasStation={} triggers, Goodsprings={} triggers",
         esm.reputations.len(),
         esm.scripts.len(),
         doc_scene.triggers.len(),
@@ -298,7 +295,7 @@ pub fn run_test_script_director(
     let cobb_walk_dist = saloon_runtimes[cobb_idx].pos.sub(cobb_start_pos).length();
     let _ = trudy_idx;
     println!(
-        "[PASS 2/5] Iconic Saloon Argument: Joe Cobb -> Trudy TCLT scene triggered via generic XPRM, BOTH voiced (.ogg), VMS16.bMetJoeCobb=1, Cobb moved {:.1}u",
+        "[PASS 2/6] Iconic Saloon Argument: Joe Cobb -> Trudy TCLT scene triggered via generic XPRM, BOTH voiced (.ogg), VMS16.bMetJoeCobb=1, Cobb moved {:.1}u",
         cobb_walk_dist
     );
 
@@ -324,7 +321,7 @@ pub fn run_test_script_director(
         ));
     }
     println!(
-        "[PASS 3/5] Goodsprings reputation fixture: Goodsprings={} ({}), Powder Gangers={} ({})",
+        "[PASS 3/6] Goodsprings reputation fixture: Goodsprings={} ({}), Powder Gangers={} ({})",
         gs_good.title_en, gs_good.title_zh, pg_good.title_en, pg_good.title_zh
     );
 
@@ -456,7 +453,7 @@ pub fn run_test_script_director(
         ));
     }
     println!(
-        "[PASS 4/5] Forced VMS16b raid fixture (GSRingoScript::OnDeath blocks={}): Powder Gangers={} ({}), Goodsprings={} ({})",
+        "[PASS 4/6] Forced VMS16b raid fixture (GSRingoScript::OnDeath blocks={}): Powder Gangers={} ({}), Goodsprings={} ({})",
         death_out.blocks_executed, pg_evil.title_en, pg_evil.title_zh, gs_evil.title_en, gs_evil.title_zh
     );
 
@@ -514,10 +511,64 @@ pub fn run_test_script_director(
         return Err("ScriptDirector 4 Hz GameMode loop failed to tick".into());
     }
     println!(
-        "[PASS 5/5] SaveData REPU/Evil-Route Roundtrip + 4 Hz GameMode Ticks ({} ticks, {} blocks, {} unknown opcodes skipped cleanly)",
+        "[PASS 5/6] SaveData REPU/Evil-Route Roundtrip + 4 Hz GameMode Ticks ({} ticks, {} blocks, {} unknown opcodes skipped cleanly)",
         gs_dir.total_ticks, gs_dir.total_blocks_executed, gs_dir.unknown_opcode_count
     );
 
-    println!("=== 5 SCRIPT DIRECTOR FIXTURES PASSED ({mode_tag})! ===");
+    check_gate_access(esm)?;
+    println!("=== 6 SCRIPT DIRECTOR FIXTURES PASSED ({mode_tag})! ===");
+    Ok(())
+}
+
+/// This component exercises compiled gate scripts directly. Controller routes
+/// separately have to earn the skill and choose the reply through the menu.
+fn check_gate_access(esm: &EsmIndex) -> Result<(), String> {
+    use openbryo_world::rpg::RpgState;
+    use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_ON_TRIGGER, BLOCK_ON_TRIGGER_ENTER};
+    let (blocked, permitted, gate) = (0x119797, 0x16aef1, 0x116425);
+    let guards = [0x119793, 0x119794, 0x119792, 0x119796, 0x119795];
+    let trigger = |rpg: &mut RpgState, entrant, owner, script, block| -> Result<Vec<_>, String> {
+        let sc = esm.scripts.get(&script).ok_or("missing entrance trigger script")?;
+        let ctx = ScriptContext {
+            owner_id: owner, self_ref_id: owner, action_ref_id: entrant,
+            event_param_id: Some(entrant), block_filter: Some(block), ..Default::default()
+        };
+        let result = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        if result.blocks_entered != 1 || !result.unknown_opcodes.is_empty() {
+            return Err(format!("entrance script {script:08x} was not fully dispatched"));
+        }
+        Ok(result.combat_starts)
+    };
+    let mut rpg = RpgState::default();
+    if !rpg.is_ref_enabled(esm, blocked) || rpg.is_ref_enabled(esm, permitted) {
+        return Err("wrong initial entrance volumes".into());
+    }
+    let expected = |victim| guards.map(|actor| (actor, victim));
+    if trigger(&mut rpg.clone(), PLAYER_REF_ID, blocked, 0x119786, BLOCK_ON_TRIGGER_ENTER)? != expected(PLAYER_REF_ID) {
+        return Err("guards failed to respond to unauthorized entry".into());
+    }
+    let reply = esm.dialogue().infos.iter().find(|info| info.form_id == 0x11976e)
+        .ok_or("missing entrance dialogue result")?;
+    let ctx = ScriptContext {
+        owner_id: reply.form_id, self_ref_id: guards[0], self_base_id: 0x119790, ..Default::default()
+    };
+    let mut stops = Vec::new();
+    for result in reply.result_scripts.iter().chain(&reply.end_scripts) {
+        stops.extend(ScriptVm::execute_compiled(result, esm, &mut rpg, &ctx).combat_stops);
+    }
+    if stops != guards || !rpg.unlocked_refs.contains(&gate) || rpg.is_ref_enabled(esm, blocked)
+        || !rpg.is_ref_enabled(esm, permitted) {
+        return Err("entrance result did not switch both volumes and stop all guards".into());
+    }
+    for entrant in [PLAYER_REF_ID, guards[0]] {
+        if !trigger(&mut rpg.clone(), entrant, permitted, 0x16aef3, BLOCK_ON_TRIGGER)?.is_empty() {
+            return Err(format!("permitted entrant {entrant:08x} incorrectly targeted"));
+        }
+    }
+    let outsider = 0xff00_0801;
+    if trigger(&mut rpg, outsider, permitted, 0x16aef3, BLOCK_ON_TRIGGER)? != expected(outsider) {
+        return Err("entrance no longer distinguishes unauthorized actors".into());
+    }
+    println!("[PASS 6/6] Opposite enable-parent triggers preserve access for the player and guards");
     Ok(())
 }

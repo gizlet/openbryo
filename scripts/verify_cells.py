@@ -72,11 +72,47 @@ def validate_cell(blob, version, expected):
     return indexed
 
 
+def archive_headers(root, manifest):
+    """Reject a partial sync or stale archive from another pack generation."""
+    version = manifest['version']
+    declarations = (
+        ('index.obidx', b'OBIDX01\0', 'index_bytes', None),
+        ('anims.obanim', b'OBANM01\0', 'anims_bytes', 'anim_count'),
+        ('textures*.obtex', b'OBTEX01\0', 'textures_bytes', 'texture_count'),
+        ('meshes.obmsh', b'OBMSH01\0', 'meshes_bytes', 'mesh_count'),
+        ('statics*.obstm', b'OBSTM01\0', 'statics_bytes', 'static_mesh_count'),
+        ('world_lod.oblod', b'OBLOD01\0', 'lod_bytes', 'lod_tile_count'),
+        ('voices*.obvox', b'OBVOX01\0', 'voices_bytes', 'voice_count'),
+        ('voices*.oblip', b'OBLIP01\0', 'lips_bytes', 'lip_count'),
+        ('sfx*.obvox', b'OBVOX01\0', None, None),
+        ('fp_nifs.obfp', b'OBFP01\0\0', None, None),
+    )
+    counts = {}
+    for pattern, expected, size_key, count_key in declarations:
+        size = count = 0
+        for archive in sorted(root.glob(pattern)):
+            with archive.open('rb') as f:
+                header = f.read(16)
+            check(len(header) == 16, f'{archive.name} missing archive header')
+            magic, schema, entries = struct.unpack('<8sII', header)
+            check(magic == expected and version == schema, f'{archive.name} archive type or version mismatch')
+            size += archive.stat().st_size
+            count += entries
+        if size_key:
+            check(size == manifest.get(size_key, 0), f'{pattern} size mismatch')
+        if count_key:
+            check(count == manifest.get(count_key, 0), f'{pattern} entry count mismatch')
+        if pattern != 'index.obidx':
+            counts[pattern.replace('*', '')] = count
+    return counts
+
+
 def inspect(data):
     root = Path(data) / '.openbryo'
     manifest = json.loads((root / 'pack.json').read_bytes())
     version = manifest['version']
     check((root / 'index.obidx').stat().st_size == manifest['index_bytes'], 'index size mismatch')
+    counts = archive_headers(root, manifest)
     index = read_global_index((root / 'actor_cells.bin').read_bytes())
     seen = set()
     directories = 0
@@ -93,7 +129,7 @@ def inspect(data):
     check(index.keys() <= seen and seen and index, 'orphaned or missing actor entries')
     return {'version': version, 'cells': len(seen), 'worlds': len(manifest['worlds']),
             'actor_cells': len(index), 'placements': sum(map(len, index.values())),
-            'seek_directories': directories}
+            'seek_directories': directories, 'archives': counts}
 
 
 if __name__ == '__main__':

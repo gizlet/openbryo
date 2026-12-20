@@ -65,6 +65,60 @@ pub struct VoiceEntryMeta {
     pub format: VoiceFormat,
 }
 
+/// Legacy INFO metadata stores one TRDT sound ID for the entire response list.
+/// It is safe to use only when a unique page and its authored number agree.
+pub fn response_sound(info: &openbryo_formats::esm::DialogueInfo) -> Option<(u8, u32)> {
+    if info.responses.len() != 1 {
+        return None;
+    }
+    let number = match info.response_numbers.as_slice() {
+        [] | [0] => 1,
+        &[number] => number,
+        _ => return None,
+    };
+    Some((number, info.response_sound_id.filter(|&id| id != 0)?))
+}
+
+/// Recognize a complete zero-frame Vorbis stream, never merely a short or
+/// silent recording. A decoder may accept EOF after the headers alone, so also
+/// require an audio packet and an explicit final page with granule position 0.
+pub fn is_empty_vorbis(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    let mut sequence = 0u32;
+    let mut packets = 0usize;
+    while rest.len() >= 27 {
+        let header = &rest[..27];
+        let flags = header[5];
+        if &header[..5] != b"OggS\0"
+            || (flags & 2 != 0) != (sequence == 0)
+            || header[14..18] != bytes[14..18]
+            || header[18..22] != sequence.to_le_bytes()
+        {
+            return false;
+        }
+        let data_start = 27 + usize::from(header[26]);
+        let Some(lacing) = rest.get(27..data_start) else {
+            return false;
+        };
+        let size: usize = lacing.iter().map(|&n| usize::from(n)).sum();
+        let Some(next) = rest.get(data_start + size..) else {
+            return false;
+        };
+        packets += lacing.iter().filter(|&&n| n < 255).count();
+        if flags & 4 != 0 {
+            return next.is_empty()
+                && packets >= 4
+                && lacing.last().is_some_and(|&n| n < 255)
+                && header[6..14] == [0; 8]
+                && game_kit_host::audio::decode_ogg_vorbis(bytes)
+                    .is_ok_and(|clip| clip.samples.is_empty());
+        }
+        rest = next;
+        sequence = sequence.wrapping_add(1);
+    }
+    false
+}
+
 /// Build the canonical lookup key stored in `voices.obvox`.
 pub fn make_voice_pack_key(voice_type: &str, info_id: u32, response_num: u8) -> String {
     format!(

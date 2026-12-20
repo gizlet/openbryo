@@ -7,8 +7,8 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
-from acceptance import parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import read_global_index, validate_cell
+from acceptance import autosave_state, parse_sample, validate_replay, validate_report, validate_tape
+from verify_cells import archive_headers, read_global_index, validate_cell
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -25,6 +25,22 @@ class AcceptanceTests(unittest.TestCase):
             'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': True,
                        'completed_objectives': [10, 20, 30]}}, 'bottles': 3, 'geckos': 2,
         }
+
+    def test_manifest_requires_consistent_archive_generations_and_counts(self):
+        def archive(name, version, count):
+            path = Mock()
+            path.name = name
+            path.open.return_value = io.BytesIO(struct.pack('<8sII', b'OBVOX01\0', version, count))
+            path.stat.return_value.st_size = 16
+            return path
+        def check(version, count, size):
+            root = Mock()
+            root.glob.side_effect = lambda pattern: [archive('voices.obvox', version, count)] if pattern == 'voices*.obvox' else []
+            return archive_headers(root, dict(version=34, voices_bytes=size, voice_count=2))
+        self.assertEqual(check(34, 2, 16)['voices.obvox'], 2)
+        for invalid in [(33, 2, 16), (34, 3, 16), (34, 2, 17)]:
+            with self.assertRaises(ValueError):
+                check(*invalid)
 
     def test_cell_index_checks_independent_actor_stream_and_identity(self):
         record = struct.pack('<II', 17, 19) + b'geometry'
@@ -95,6 +111,31 @@ class AcceptanceTests(unittest.TestCase):
                       dict(ending=dict(ending, faction_frame=300)), dict(ending=dict(ending, screen_frame=650))):
             with self.assertRaises(ValueError):
                 validate_report(dict(doc, campaign=dict(campaign, **patch)), 'legion', 'autoplay', 42)
+
+    def test_autosave_generation_order_and_checksum(self):
+        def save(name, seconds, date=100, hp=102):
+            state = dict(version=15, cell_spec='test', play_time_secs=seconds, saved_at_unix=date, hp=hp)
+            body = json.dumps(state)[:-1].encode()
+            h = 0xcbf29ce484222325
+            for byte in body:
+                h = (h ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+            path = Mock()
+            path.name, path.parent = name, 'profile'
+            path.read_bytes.return_value = body + f',\n  "fnv1a64": "{h:016x}"\n}}\n'.encode()
+            return path
+        def states(*rows):
+            profile = Mock()
+            profile.glob.return_value = list(rows)
+            return autosave_state(profile)
+        a, b = 'autosave.json', 'autosave.json.bak'
+        original = states(save(a, 2), save(b, 1))
+        self.assertEqual(original, states(save(a, 2, date=300), save(b, 1, date=200)))
+        self.assertNotEqual(original, states(save(a, 2), save(b, 1, hp=99)))
+        corrupt = save(b, 1)
+        corrupt.read_bytes.return_value = corrupt.read_bytes.return_value.replace(b'102', b'101', 1)
+        for pair in [(save(a, 2),), (save(a, 1), save(b, 2)), (save(a, 2), corrupt)]:
+            with self.assertRaises(ValueError):
+                states(*pair)
 
     def test_input_stream_requires_regular_checkpoints_and_trailer(self):
         header = dict(version=1, route='ch1', seed=42, fixed_dt=1/30, human=False)

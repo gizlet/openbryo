@@ -286,6 +286,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "flate2",
+ "game-kit-host",
  "game-kit-pack",
  "openbryo-formats",
  "openbryo-world",

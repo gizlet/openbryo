@@ -3341,11 +3341,11 @@ fn eval_condition_inner(
         if matches!(id, PLAYER_REF | PLAYER_BASE) {
             return Some(here(ctx.world.loaded.then_some(ctx.world.player_pos)));
         }
-        if let Some(state) = ctx.world.actors.get(&id) {
-            return Some(here(Some(state.pos)));
-        }
         if let Some(&captured) = frame.and_then(|f| f.locations.get(&id)) {
             return Some(captured);
+        }
+        if let Some(state) = ctx.world.actors.get(&id) {
+            return Some(here(Some(state.pos)));
         }
         if let Some(placed) = esm.and_then(|idx| ReferenceLocation::authored(idx, id)) {
             return Some(placed);
@@ -3874,28 +3874,7 @@ fn eval_condition_inner(
             } else {
                 PLAYER_REF
             };
-            let a_in = subj_is_player || ctx.in_scene_refs.contains(&subj_ref);
-            let b_in = other == PLAYER_REF || ctx.in_scene_refs.contains(&other);
-            if ctx.in_scene_refs.is_empty() && !subj_is_player && other != PLAYER_REF {
-                return None;
-            }
-            if a_in && b_in {
-                1.0
-            } else if let Some(idx) = esm {
-                let oa = idx
-                    .persistent_actors
-                    .get(&subj_ref)
-                    .map(|m| m.home_owner)
-                    .or_else(|| idx.door_owners.get(&subj_ref).copied());
-                let ob = idx
-                    .persistent_actors
-                    .get(&other)
-                    .map(|m| m.home_owner)
-                    .or_else(|| idx.door_owners.get(&other).copied());
-                if oa.is_some() && oa == ob { 1.0 } else { 0.0 }
-            } else {
-                0.0
-            }
+            flag(location(subj_ref)?.cell? == location(other)?.cell?)
         }
         CTDA_GET_IS_ID => {
             if subj_base == cond.param1 { 1.0 } else { 0.0 }
@@ -4002,7 +3981,11 @@ fn eval_condition_inner(
             flag(location(who)?.cell? == cond.param1)
         }
         CTDA_IS_IN_INTERIOR => {
-            if ctx.is_interior { 1.0 } else { 0.0 }
+            if subj_is_player {
+                flag(ctx.is_interior)
+            } else {
+                flag(location(subj_ref)?.is_interior()?)
+            }
         }
         // Use the same game platform as SCDA on desktop and handheld.
         CTDA_IS_XBOX | CTDA_IS_PS3 => 0.0,
@@ -5810,6 +5793,9 @@ pub struct EsmIndex {
     pub races: HashMap<u32, RaceRecord>,
     /// IsChild condition metadata. Pack v31 contains meshes but omits RACE::DATA.
     pub race_is_child: HashMap<u32, bool>,
+    /// Direct `NPC_`/`CREA` INAM -> LVLI links. Traits inheritance is resolved
+    /// after overlays, independently of carried inventory (CNTO).
+    pub actor_death_items: HashMap<u32, u32>,
     pub armors: HashMap<u32, ArmorRecord>,
     pub weapons: HashMap<u32, WeaponRecord>,
     pub alchs: HashMap<u32, AlchRecord>,
@@ -6150,6 +6136,7 @@ impl EsmIndex {
         let mut creatures = HashMap::new();
         let mut races = HashMap::new();
         let mut race_is_child = HashMap::new();
+        let mut actor_death_items = HashMap::new();
         let mut armors = HashMap::new();
         let mut weapons = HashMap::new();
         let mut alchs = HashMap::new();
@@ -6304,10 +6291,10 @@ impl EsmIndex {
                     parse_sounds_buf(&data, &mut sounds)?;
                 } else if &label == b"NPC_" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_npcs_buf(&data, &mut npcs)?;
+                    parse_npcs_buf(&data, &mut npcs, &mut actor_death_items)?;
                 } else if &label == b"CREA" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_creatures_buf(&data, &mut creatures)?;
+                    parse_creatures_buf(&data, &mut creatures, &mut actor_death_items)?;
                 } else if &label == b"RACE" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_races_buf(&data, &mut races)?;
@@ -6676,6 +6663,7 @@ impl EsmIndex {
             creatures,
             races,
             race_is_child,
+            actor_death_items,
             armors,
             weapons,
             alchs,
@@ -6954,6 +6942,7 @@ impl EsmIndex {
             creatures,
             races,
             race_is_child: HashMap::new(),
+            actor_death_items: HashMap::new(),
             armors,
             weapons,
             alchs,
@@ -7453,6 +7442,37 @@ impl EsmIndex {
             {
                 return Some(resolved);
             }
+        }
+        None
+    }
+
+    /// INAM is controlled by ACBS Use Traits, not Use Inventory. Select leveled
+    /// templates using the same reference seed as actor construction. Missing
+    /// links, cycles and invalid non-list INAMs cannot generate items.
+    pub fn actor_death_item(&self, base: u32, level: u32, reference: u32) -> Option<u32> {
+        let mut current = base;
+        for step in 0u32..8 {
+            // NPC assembly seeds its first TPLT lookup at step zero as well.
+            let seed = reference ^ step.saturating_sub(1);
+            let (id, flags, template) = if let Some(id) = self.resolve_leveled_npc(current, level, seed, 4) {
+                let npc = self.npcs.get(&id)?;
+                (id, npc.stats.template_flags, npc.template_id)
+            } else {
+                // An unresolved placed LVLC uses its level. A CREA's TPLT
+                // follows the same nested list order as resolve_creature.
+                let id = if step == 0 {
+                    self.resolve_leveled_creature_for_level(current, level, reference, 4)?
+                } else {
+                    self.resolve_leveled_creature(current, 4)?
+                };
+                let creature = self.creatures.get(&id)?;
+                (id, creature.stats.template_flags, creature.template_id)
+            };
+            if let Some(parent) = template.filter(|_| flags & TPLT_USE_TRAITS != 0) {
+                current = parent;
+                continue;
+            }
+            return self.actor_death_items.get(&id).copied().filter(|list| self.leveled_items.contains_key(list));
         }
         None
     }
@@ -9381,9 +9401,9 @@ impl EsmIndex {
                 } else if &label == b"ARMA" {
                     apply_armors_plugin(data, &remapper, &mut self.armors, &mut report)?;
                 } else if &label == b"NPC_" {
-                    apply_npcs_plugin(data, &remapper, &mut self.npcs, &mut report)?;
+                    apply_npcs_plugin(data, &remapper, &mut self.npcs, &mut self.actor_death_items, &mut report)?;
                 } else if &label == b"CREA" {
-                    apply_creatures_plugin(data, &remapper, &mut self.creatures, &mut report)?;
+                    apply_creatures_plugin(data, &remapper, &mut self.creatures, &mut self.actor_death_items, &mut report)?;
                 } else if &label == b"RACE" {
                     apply_races_plugin(data, &remapper, &mut self.races, &mut report)?;
                     read_child_flags(data, Some(&remapper), &mut self.race_is_child)?;
@@ -10900,10 +10920,26 @@ fn merge_terminal_record(
     }
 }
 
+/// A complete actor record replaces optional INAM. Sparse edits may omit it,
+/// while an explicit null always clears the previous link.
+fn apply_death_item(
+    links: &mut HashMap<u32, u32>,
+    actor: u32,
+    change: Option<Option<u32>>,
+    has_acbs: bool,
+) {
+    if let Some(Some(list)) = change {
+        links.insert(actor, list);
+    } else if has_acbs || change.is_some() {
+        links.remove(&actor);
+    }
+}
+
 fn apply_npcs_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
     out: &mut HashMap<u32, NpcRecord>,
+    death_items: &mut HashMap<u32, u32>,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -10913,10 +10949,12 @@ fn apply_npcs_plugin(
         let form_id = remapper.remap(raw_id);
         if (flags & REC_FLAG_DELETED) != 0 {
             out.remove(&form_id);
+            death_items.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
+        let mut death_item = None;
         let mut edid = String::new();
         let mut full_name = String::new();
         let mut acbs: Option<(u32, Option<i16>)> = None;
@@ -10943,6 +10981,7 @@ fn apply_npcs_plugin(
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"INAM" if sub_data.len() == 4 => death_item = Some(remapper.remap_nz(u32_le(sub_data))),
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
                 b"CNAM" if sub_data.len() >= 4 => {
@@ -11053,6 +11092,7 @@ fn apply_npcs_plugin(
             }
         }
 
+        apply_death_item(death_items, form_id, death_item, acbs.is_some());
         if let Some(existing) = out.get_mut(&form_id) {
             if !edid.is_empty() {
                 existing.edid = edid;
@@ -11187,6 +11227,7 @@ fn apply_creatures_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
     out: &mut HashMap<u32, CreaRecord>,
+    death_items: &mut HashMap<u32, u32>,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -11196,10 +11237,12 @@ fn apply_creatures_plugin(
         let form_id = remapper.remap(raw_id);
         if (flags & REC_FLAG_DELETED) != 0 {
             out.remove(&form_id);
+            death_items.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
+        let mut death_item = None;
         let mut edid = String::new();
         let mut full_name = String::new();
         let mut skeleton_model = None;
@@ -11221,6 +11264,7 @@ fn apply_creatures_plugin(
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"INAM" if sub_data.len() == 4 => death_item = Some(remapper.remap_nz(u32_le(sub_data))),
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
                 b"SCRI" if sub_data.len() >= 4 => {
@@ -11297,6 +11341,7 @@ fn apply_creatures_plugin(
             }
         }
 
+        apply_death_item(death_items, form_id, death_item, acbs_flags.is_some());
         if let Some(existing) = out.get_mut(&form_id) {
             if !edid.is_empty() {
                 existing.edid = edid;
@@ -14879,7 +14924,11 @@ fn parse_lights_buf(buf: &[u8], out: &mut HashMap<u32, LightRecord>) -> Result<(
     })
 }
 
-fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
+fn parse_npcs_buf(
+    buf: &[u8],
+    out: &mut HashMap<u32, NpcRecord>,
+    death_items: &mut HashMap<u32, u32>,
+) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"NPC_" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
@@ -14915,6 +14964,9 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"INAM" if sub_data.len() == 4 && u32_le(sub_data) != 0 => {
+                    death_items.insert(form_id, u32_le(sub_data));
+                }
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
                 b"CNAM" if sub_data.len() >= 4 => {
@@ -15078,7 +15130,11 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
     })
 }
 
-fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result<()> {
+fn parse_creatures_buf(
+    buf: &[u8],
+    out: &mut HashMap<u32, CreaRecord>,
+    death_items: &mut HashMap<u32, u32>,
+) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"CREA" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
@@ -15107,6 +15163,9 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
+                b"INAM" if sub_data.len() == 4 && u32_le(sub_data) != 0 => {
+                    death_items.insert(form_id, u32_le(sub_data));
+                }
                 b"EDID" => edid = read_cstr(sub_data),
                 b"FULL" => full_name = read_cstr(sub_data),
                 b"SCRI" if sub_data.len() >= 4 => {
@@ -23314,6 +23373,78 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn death_items_follow_actor_traits_and_remapped_plugin_records() {
+        let actor = |id, sig, list: u32, template: u32, traits: u16| {
+            let mut acbs = [0; 24];
+            acbs[22..].copy_from_slice(&traits.to_le_bytes());
+            rec(sig, REC_FLAG_COMPRESSED, id, &[
+                sub(b"ACBS", &acbs), sub(b"INAM", &list.to_le_bytes()),
+                sub(b"TPLT", &template.to_le_bytes()),
+            ].concat())
+        };
+        let npcs = [
+            actor(501, b"NPC_", 701, 0, 0),
+            actor(502, b"NPC_", 702, 501, TPLT_USE_TRAITS),
+            actor(503, b"NPC_", 0, 501, TPLT_USE_INVENTORY),
+            actor(504, b"NPC_", 0, 504, TPLT_USE_TRAITS),
+        ].concat();
+        let creatures = [
+            actor(601, b"CREA", 702, 0, 0),
+            actor(602, b"CREA", 0, 603, TPLT_USE_TRAITS),
+        ].concat();
+        let tmp = std::env::temp_dir().join(format!("openbryo_inam_{}.esm", std::process::id()));
+        std::fs::write(&tmp, [
+            rec(b"TES4", 0, 0, &[]), grup(b"NPC_", 0, &npcs), grup(b"CREA", 0, &creatures),
+            grup(b"LVLI", 0, &[rec(b"LVLI", 0, 701, &[]), rec(b"LVLI", 0, 702, &[])].concat()),
+        ].concat()).unwrap();
+        let mut esm = EsmIndex::open(&tmp).unwrap();
+        std::fs::remove_file(tmp).unwrap();
+        assert_eq!(esm.actor_death_items.len(), 3);
+        assert_eq!(esm.actor_death_item(501, 1, 9), Some(701));
+        assert_eq!(esm.actor_death_item(502, 1, 9), Some(701));
+        assert_eq!(esm.actor_death_item(503, 1, 9), None);
+        assert_eq!(esm.actor_death_item(504, 1, 9), None);
+        assert_eq!(esm.actor_death_item(602, 1, 9), None);
+        esm.leveled_creatures.insert(603, LeveledCreatureRecord {
+            form_id: 603, edid: String::new(), entries: vec![601], entry_levels: vec![1],
+        });
+        assert_eq!(esm.actor_death_item(602, 1, 9), Some(702));
+        esm.leveled_npcs.insert(505, LeveledNpcRecord {
+            form_id: 505, edid: String::new(), flags: 0,
+            entries: vec![
+                LeveledNpcEntry { level: 1, npc_id: 501, count: 1 },
+                LeveledNpcEntry { level: 2, npc_id: 503, count: 1 },
+            ],
+        });
+        esm.npcs.get_mut(&502).unwrap().template_id = Some(505);
+        assert_eq!(esm.actor_death_item(502, 1, 9), Some(701));
+        assert_eq!(esm.actor_death_item(502, 2, 9), None);
+
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        let mut report = PluginApplyReport::default();
+        let plugins = [
+            actor(501, b"NPC_", 0x0100_0001, 0, 0),
+            actor(0x0100_0002, b"NPC_", 0, 501, TPLT_USE_TRAITS),
+        ].concat();
+        apply_npcs_plugin(&plugins, &remap, &mut esm.npcs, &mut esm.actor_death_items, &mut report).unwrap();
+        assert_eq!(esm.actor_death_items[&501], 0x0300_0001);
+        assert_eq!(esm.actor_death_item(502, 1, 9), None); // dangling LVLI
+        apply_leveled_items_plugin(&rec(b"LVLI", 0, 0x0100_0001, &[]), &remap, &mut esm.leveled_items, &mut report).unwrap();
+        assert_eq!(esm.actor_death_item(0x0300_0002, 1, 9), Some(0x0300_0001));
+        assert_eq!(esm.actor_death_item(502, 1, 9), Some(0x0300_0001));
+        apply_npcs_plugin(&rec(b"NPC_", 0, 501, &sub(b"INAM", &[0; 4])), &remap,
+            &mut esm.npcs, &mut esm.actor_death_items, &mut report).unwrap();
+        assert_eq!(esm.actor_death_item(502, 1, 9), None);
+        let plugin = actor(601, b"CREA", 0x0100_0001, 0, 0);
+        apply_creatures_plugin(&plugin, &remap, &mut esm.creatures, &mut esm.actor_death_items, &mut report).unwrap();
+        assert_eq!(esm.actor_death_item(602, 1, 9), Some(0x0300_0001));
+        apply_creatures_plugin(&rec(b"CREA", REC_FLAG_DELETED, 601, &[]), &remap,
+            &mut esm.creatures, &mut esm.actor_death_items, &mut report).unwrap();
+        assert!(!esm.actor_death_items.contains_key(&601));
+        assert_eq!(esm.actor_death_item(602, 1, 9), None);
     }
 
     #[test]

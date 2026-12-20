@@ -63,6 +63,10 @@ impl ReferenceLocation {
         Self::at(Some(esm), Some(id), world, Some(pos))
     }
 
+    pub fn is_interior(self) -> Option<bool> {
+        (self.cell.is_some() || self.world.is_some()).then_some(self.world.is_none())
+    }
+
     pub fn in_world(self, world: u32) -> Option<bool> {
         if world == 0 || (self.world.is_none() && self.cell.is_none()) {
             return None;

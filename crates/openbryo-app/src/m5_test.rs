@@ -18,7 +18,7 @@ use openbryo_world::physics::{
     PlayerController, PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
 use openbryo_world::rpg::{
-    collect_hostile_compass_bearings, fire_hitscan_shot, ActorRuntime, DialogueSession, RpgState,
+    collect_hostile_compass_bearings, fire_hitscan_shot_with_esm, ActorRuntime, DialogueSession, RpgState, ShotOutcome,
     StimpakOutcome, WaypointTargetKind,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
@@ -309,7 +309,9 @@ pub fn run_test_m5(
     let aim = src_runtimes[gecko_idx].world_aabb.center().sub(eye).normalize_or_z();
     let mut killed = false;
     for _ in 0..10 {
-        if let Some(hit) = fire_hitscan_shot(eye, aim, 22.0, 2000.0, &src_scene, &mut src_runtimes, &mut rpg) {
+        if let ShotOutcome::Actor(hit) = fire_hitscan_shot_with_esm(
+            eye, aim, 22.0, 2000.0, false, Some(esm), &src_scene, &mut src_runtimes, &mut rpg,
+        ) {
             if hit.killed && hit.actor_idx == gecko_idx {
                 killed = true;
                 break;

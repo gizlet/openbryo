@@ -36,7 +36,10 @@ use crate::obstm::{
 };
 use crate::obtex::{write_texture_pack_sharded, DEFAULT_TEX_SHARD_BYTES};
 use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video, ObvidReader};
-use crate::obvox::{make_voice_pack_key, LipPackWriter, VoiceFormat, VoicePackWriter};
+use crate::obvox::{
+    is_empty_vorbis, make_voice_pack_key, response_sound, LipPackWriter, VoiceFormat, VoicePack,
+    VoicePackWriter,
+};
 use crate::optimize::{
     compute_rebatch_bucket, optimize_local_static_batch, optimize_scene, OptimizeConfig, RebatchKey,
 };
@@ -2049,27 +2052,12 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     );
     let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
-    // 3c. Selectively pack matched NPC/companion voice-acting clips into `voices.obvox`.
+    // Archive size limit for voice, effects and texture shards.
     let max_archive_bytes = cfg
         .max_archive_mb
         .filter(|&mb| mb > 0)
         .map(|mb| (mb as u64).saturating_mul(1024 * 1024));
-    let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
-        &vfs,
-        scene_voice_candidates(
-            &vfs,
-            &esm,
-            &packed_speakers,
-            full_world || cfg.voice_budget_mb == Some(0),
-        ),
-        &pack_dir.join("voices.obvox"),
-        &pack_dir.join("voices.oblip"),
-        voice_budget,
-        max_archive_bytes,
-        verbose_progress,
-    )?;
-
-    // 3c2. Optionally bake quantized multi-world exterior World LOD archive (`world_lod.oblod`).
+    // 3c. Optionally bake quantized multi-world exterior World LOD archive (`world_lod.oblod`).
     let mut packed_world_names: Vec<String> = Vec::new();
     let mut anchors_by_world: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
     for c in &packed_cells {
@@ -2260,6 +2248,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut sfx_extracted = 0usize;
     let mut sfx_packed = false;
     let mut sfx_bytes = 0u64;
+    let mut sfx_shards = Vec::new();
     match cfg.mode {
         PackMode::Standalone => {
             // Copy Credits.txt (and CreditsWacky.txt when present) for Ending/Credits overlay parity.
@@ -2321,6 +2310,16 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
             if full_world {
                 collect_world_sfx(&vfs, &esm, max_sfx_variants, &mut needed_sfx);
+            } else {
+                // Compact standalone packs still need authored sound-only replies.
+                // Radio songs are selected by the separate radio bundler.
+                for info in &esm.dialogue().infos {
+                    if let Some(sound) = response_sound(info).and_then(|(_, id)| esm.sounds.get(&id)) {
+                        if sound.filename.starts_with("sound\\fx\\") {
+                            add_sound_path(&vfs, &sound.filename, max_sfx_variants, &mut needed_sfx);
+                        }
+                    }
+                }
             }
             let mut sfx_list: Vec<String> = needed_sfx.into_iter().collect();
             sfx_list.sort_unstable();
@@ -2351,6 +2350,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
             if let Some(sw) = archive {
                 sfx_packed = true;
+                sfx_shards.extend((0..=sw.index).map(|i| shard_archive_path(&sw.base, i)));
                 sfx_bytes = sw.finish()?;
             }
             println!(
@@ -2410,6 +2410,34 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
         }
     }
+
+    // Verify fallback audio in the finished output, including any shard limits,
+    // before removing a placeholder and its paired lip from the voice plan.
+    let mut candidates = scene_voice_candidates(
+        &vfs,
+        &esm,
+        &packed_speakers,
+        full_world || cfg.voice_budget_mb == Some(0),
+    );
+    let omitted = omit_sound_placeholders(&vfs, &esm, &mut candidates, || {
+        if sfx_shards.is_empty() {
+            Vfs::open(&cfg.output)
+        } else {
+            let mut fx = Vfs::empty();
+            fx.push_extra_archive(std::sync::Arc::new(VoicePack::open_many(&sfx_shards)?));
+            Ok(fx)
+        }
+    })?;
+    println!("[voices] zero-sample placeholders with playable SOUN omitted={omitted}");
+    let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
+        &vfs,
+        candidates,
+        &pack_dir.join("voices.obvox"),
+        &pack_dir.join("voices.oblip"),
+        voice_budget,
+        max_archive_bytes,
+        verbose_progress,
+    )?;
 
     let intro_video_bytes = pack_videos(cfg, &pack_dir)?;
 
@@ -3765,6 +3793,54 @@ fn scene_voice_candidates(
     candidates
 }
 
+/// Only inspect voice payloads with an unambiguous authored sound. Keep errors
+/// and undecodable files in the archive so the full decode audit still sees them.
+fn omit_sound_placeholders(
+    source: &Vfs,
+    esm: &EsmIndex,
+    candidates: &mut Vec<VoiceCandidate>,
+    open_output: impl FnOnce() -> Result<Vfs>,
+) -> Result<usize> {
+    let sounds: HashMap<_, _> = esm
+        .dialogue()
+        .infos
+        .iter()
+        .filter_map(|info| {
+            let (number, id) = response_sound(info)?;
+            Some(((info.form_id, number), &esm.sounds.get(&id)?.filename))
+        })
+        .collect();
+    let mut placeholders = Vec::new();
+    for (index, clip) in candidates.iter().enumerate() {
+        let Some(spec) = sounds.get(&(clip.id, clip.number)) else {
+            continue;
+        };
+        if source
+            .read(&clip.path)
+            .is_ok_and(|bytes| is_empty_vorbis(&bytes))
+        {
+            placeholders.push((index, *spec));
+        }
+    }
+    if placeholders.is_empty() {
+        return Ok(0);
+    }
+    let output = open_output()?;
+    let mut omitted = 0;
+    for (index, spec) in placeholders.into_iter().rev() {
+        if output.sound_variants(spec, usize::MAX).iter().any(|path| {
+            output.read(path).is_ok_and(|bytes| {
+                game_kit_host::audio::decode_audio_auto(&bytes)
+                    .is_ok_and(|clip| !clip.samples.is_empty())
+            })
+        }) {
+            candidates.remove(index);
+            omitted += 1;
+        }
+    }
+    Ok(omitted)
+}
+
 fn pack_scene_voices(
     vfs: &Vfs,
     candidates: Vec<VoiceCandidate>,
@@ -4142,6 +4218,45 @@ mod tests {
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(children);
         out
+    }
+
+    #[test]
+    #[ignore = "requires OPENBRYO_SOURCE_DATA and OPENBRYO_DATA with matching voice/SFX data"]
+    fn only_verified_sound_placeholders_leave_the_voice_and_lip_plan() {
+        let raw = Vfs::open(std::env::var_os("OPENBRYO_SOURCE_DATA").unwrap()).unwrap();
+        let root = PathBuf::from(std::env::var_os("OPENBRYO_DATA").unwrap());
+        let pack = PackedDataset::try_open(root).unwrap().unwrap();
+        let esm = pack.load_esm_index().unwrap();
+        let mut candidates = scene_voice_candidates(&raw, &esm, &HashSet::new(), true);
+        let original = candidates.len();
+        let lips = |clips: &[VoiceCandidate]| {
+            clips
+                .iter()
+                .filter(|c| raw.find_paired_lip(&c.path).is_some())
+                .count()
+        };
+        let original_lips = lips(&candidates);
+        // A source sound alone is insufficient. It must survive the chosen pack.
+        assert_eq!(
+            omit_sound_placeholders(&raw, &esm, &mut candidates, || Ok(Vfs::empty())).unwrap(),
+            0
+        );
+        let omitted = omit_sound_placeholders(&raw, &esm, &mut candidates, || {
+            let mut fx = Vfs::empty();
+            pack.attach_to_vfs(&mut fx);
+            Ok(fx)
+        })
+        .unwrap();
+        assert!(omitted > 0, "fixture lacks playable sound-only replies");
+        assert_eq!(candidates.len() + omitted, original);
+        println!("verified placeholders={omitted}, planned voices {original} -> {}, paired lips {original_lips} -> {}", candidates.len(), lips(&candidates));
+        assert_eq!(
+            omit_sound_placeholders(&raw, &esm, &mut candidates, || panic!(
+                "no more empty replies"
+            ))
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
