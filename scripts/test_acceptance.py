@@ -8,7 +8,7 @@ import zlib
 from unittest.mock import Mock, patch
 
 from acceptance import autosave_state, faction_data, parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import (archive_headers, read_dialogue_table, read_door_index, read_global_index,
+from verify_cells import (archive_headers, read_destruction_index, read_dialogue_table, read_door_index, read_global_index,
                           read_patrol_index, validate_cell)
 
 
@@ -80,8 +80,21 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_dialogue_table(bad, False)
 
+    def test_destruction_table_requires_ordered_stages_and_exact_placement_base(self):
+        def table(slot=0, base=51, length=3):
+            header = struct.pack('<8sIIiBB', b'OBDST01\0', 1, 51, 50, 1, 1)
+            stage = struct.pack('<BBBBiIIiB', 45, slot, 1, 5, 10, 0, 0, 0, 1)
+            model = struct.pack('<I', length) + b'nif' + struct.pack('<I', 0)
+            return header + stage + model + struct.pack('<5I', 1, 123, base, 0, 0)
+        good = table()
+        self.assertEqual(read_destruction_index(good), 1)
+        for bad in [table(1), table(base=42), table(length=0xffffffff), good[:-1], good+b'x']:
+            with self.assertRaises(ValueError):
+                read_destruction_index(bad)
+
     def test_campaign_preflight_rejects_missing_and_empty_tables(self):
-        tables = dict.fromkeys(('door_bases.bin', 'patrol.bin', 'package_dialogue.bin', 'shared_infos.bin'), 5)
+        tables = dict.fromkeys(('door_bases.bin', 'patrol.bin', 'package_dialogue.bin',
+                                'shared_infos.bin', 'destruction.bin'), 5)
         with patch('acceptance.campaign_tables', return_value=tables), patch('acceptance.fingerprint', return_value='sum'):
             from pathlib import Path
             self.assertEqual(faction_data(Path('.'), 35)['shared_infos.bin']['count'], 5)

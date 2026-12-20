@@ -1042,6 +1042,9 @@ pub fn run_test_engine_b3(
         if split_esm.patrol != esm.patrol {
             return Err("split-mount patrol actions or actor links differ from input".into());
         }
+        if split_esm.destruction != esm.destruction || split_esm.destruction_refs != esm.destruction_refs {
+            return Err("split-mount object health or destruction stages differ from input".into());
+        }
         if split_esm.package_dialogues != esm.package_dialogues {
             return Err("split-mount dialogue packages differ from input".into());
         }

@@ -82,8 +82,51 @@ def read_dialogue_table(data, packages):
     return count
 
 
+def read_destruction_index(data):
+    check(20 <= len(data) <= 16 * 1024 * 1024 and data[:8] == b'OBDST01\0',
+          'invalid destruction table header')
+    end = len(data) - 4  # CRC binds the table to base record types and scripts in OBIDX.
+    pos = 8
+
+    def take(size):
+        nonlocal pos
+        check(size <= end - pos, 'truncated destruction table')
+        pos += size
+        return memoryview(data)[pos - size:pos]
+
+    def number():
+        return struct.unpack('<I', take(4))[0]
+
+    bases = set()
+    previous = 0
+    for _ in range(number()):
+        base, hp, _, stages = struct.unpack('<IiBB', take(10))
+        check(base > previous and hp >= 0, 'invalid destruction profile')
+        previous = base
+        bases.add(base)
+        health = 101
+        for index in range(stages):
+            percent, slot, _, _, rate, _, _, debris = struct.unpack('<BBBBiIIi', take(20))
+            check(percent < health and slot == index and rate >= 0 and debris >= 0,
+                  'invalid destruction stage')
+            health = percent
+            present = take(1)[0]
+            check(present <= 1, 'invalid stage model flag')
+            if present:
+                take(number())
+            take(number())
+    previous = 0
+    for _ in range(number()):
+        ref, base, _ = struct.unpack('<III', take(12))
+        check(ref > previous and base in bases, 'invalid destruction placement')
+        previous = ref
+    check(pos == end, 'extra destruction data')
+    return len(bases)
+
+
 def campaign_tables(root):
     readers = {'door_bases.bin': read_door_index, 'patrol.bin': read_patrol_index,
+               'destruction.bin': read_destruction_index,
                'package_dialogue.bin': lambda data: read_dialogue_table(data, True),
                'shared_infos.bin': lambda data: read_dialogue_table(data, False)}
     return {name: reader((root / name).read_bytes()) if (root / name).is_file() else None
