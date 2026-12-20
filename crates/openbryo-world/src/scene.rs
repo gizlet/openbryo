@@ -330,10 +330,12 @@ pub struct TerminalInstance {
     pub linked_ref_id: Option<u32>,
 }
 
-/// Shootable target bottle placed behind Prospector Saloon for Sunny Smiles' tutorial.
+/// Placed hit-sensitive prop. Scripts belong to the base, locals to the reference.
 #[derive(Clone, Debug)]
 pub struct TargetBottleInstance {
     pub form_id: u32,
+    /// Packs through v32 omitted the base. Zero means legacy resolution is needed.
+    pub base_id: u32,
     pub name: String,
     pub pos: Vec3,
     pub aabb: Aabb,
@@ -2549,10 +2551,33 @@ pub(crate) fn try_build_terminal(
     })
 }
 
-/// Generic rule: scripted `MISC` bottle references placed in the ESM (e.g. target-shooting
-/// bottles whose base `MISC` carries a `SCRI` script and a bottle `.nif` model) are promoted from
-/// loose pickable `world_items` into shootable `target_bottles` using their authentic ESM FormID,
-/// transform, and mesh — with zero hardcoded coordinates, quest names, or synthetic FormIDs.
+fn has_hit_script(esm: &EsmIndex, id: u32) -> bool {
+    use crate::script::{inspect_scda_blocks, BLOCK_ON_HIT, BLOCK_ON_HIT_WITH};
+    esm.base_objects.get(&id).filter(|b| b.sig == *b"MISC")
+        .and_then(|b| b.script_id)
+        .and_then(|sid| esm.scripts.get(&sid))
+        .is_some_and(|sc| inspect_scda_blocks(&sc.bytecode).iter()
+            .any(|&block| matches!(block, BLOCK_ON_HIT | BLOCK_ON_HIT_WITH)))
+}
+
+impl TargetBottleInstance {
+    pub fn script_base(&self, esm: &EsmIndex) -> Option<u32> {
+        if self.base_id != 0 {
+            return Some(self.base_id);
+        }
+        // Old packs saved the localized item label and removed the original
+        // pickup. Only recover an unambiguous, scripted match in that same ESM.
+        let mut matches = esm.base_objects.values().filter(|base| {
+            base.script_id.is_some() && base.sig == *b"MISC"
+                && esm.item_display_name(base.form_id) == self.name
+                && has_hit_script(esm, base.form_id)
+        });
+        let id = matches.next()?.form_id;
+        matches.next().is_none().then_some(id)
+    }
+}
+
+/// Recognize a hit target by its actual event handlers, independent of NIF name.
 pub(crate) fn try_promote_scripted_target_bottle(
     esm: &EsmIndex,
     refr: &PlacedRef,
@@ -2560,22 +2585,7 @@ pub(crate) fn try_promote_scripted_target_bottle(
     target_bottles: &mut Vec<TargetBottleInstance>,
     static_sink: Option<&mut StaticPlacementSink>,
 ) {
-    let Some(base) = esm.base_objects.get(&refr.base_id) else {
-        return;
-    };
-    if &base.sig != b"MISC" || base.script_id.is_none() {
-        return;
-    }
-    let Some(model) = base.model.as_deref() else {
-        return;
-    };
-    let low = model.to_ascii_lowercase();
-    if !low.contains("bottle")
-        || low.contains("broken")
-        || low.contains("cap")
-        || low.contains("case")
-        || low.contains("crate")
-    {
+    if !has_hit_script(esm, refr.base_id) {
         return;
     }
     if world_items
@@ -2598,6 +2608,7 @@ pub(crate) fn try_promote_scripted_target_bottle(
     }
     target_bottles.push(TargetBottleInstance {
         form_id: item.form_id,
+        base_id: item.base_id,
         name: item.name,
         pos: item.pos,
         aabb: item.aabb,
