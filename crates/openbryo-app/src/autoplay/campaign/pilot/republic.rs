@@ -201,6 +201,7 @@ impl super::Pilot {
         v: &View<'_>,
         frame: u64,
     ) -> Result<(), String> {
+        self.office.observe(v, frame);
         omertas::observe(v, frame, &mut self.republic.investigation)?;
         let side = v
             .esm

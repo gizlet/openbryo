@@ -4,6 +4,9 @@ use super::{active, lucky38, republic::omertas, row, walk::Walk, Goal, InputFram
 use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
+mod office;
+pub(super) use office::Office;
+
 const STORY: u32 = 0x110a63;
 const KEY: u32 = 0x11c54a;
 const BASE: u32 = 0x10ddbc;

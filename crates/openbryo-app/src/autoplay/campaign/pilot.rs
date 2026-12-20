@@ -77,6 +77,7 @@ pub(super) struct Pilot {
     rescue_walk: Vec<Vec3>,
     suite_walk: gomorrah::SuiteWalk,
     office_walk: gomorrah::OfficeWalk,
+    office: gomorrah::Office,
     penthouse_walk: takeover::PenthouseWalk,
     returning_to_town: bool,
     left_exit: bool,
@@ -95,6 +96,7 @@ fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
 
 impl Pilot {
     pub(super) fn observe_omertas(&mut self, v: &View<'_>, frame: u64) -> Result<(), String> {
+        self.office.observe(v, frame);
         republic::omertas::observe(v, frame, &mut self.house_investigation)
     }
 
@@ -560,6 +562,9 @@ impl Pilot {
         self.delay -= dt;
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
+        }
+        if let Some(pad) = self.office.input(v, &mut self.equip_item) {
+            return Ok(Some(pad));
         }
         // Chet supplies armor after recruitment. Put it on before the raid
         // through the same inventory tab used for returned casino equipment.
