@@ -15539,7 +15539,6 @@ fn main() {
                 }
                 let attack = openbryo_world::combat::PlayerAttack::equipped(&esm, &rpg, aiming, last_frame_movement);
                 let is_melee = attack.melee;
-                let max_range = attack.range;
                 if let Some(fired) = director.commit_player_attack(attack, scene, &esm, &mut rpg,
                     radiant, runtimes, player.foot_pos, hour) {
                     interaction_events.merge(fired);
@@ -15960,10 +15959,7 @@ fn main() {
                                 hitmarker = Some((msg.clone(), false, false, now + 0.55));
                                 toast_msg = Some((msg, now + 2.8));
                             }
-                            ShotOutcome::Miss {
-                                end_point,
-                                hit_surface,
-                            } => {
+                            ShotOutcome::Miss { end_point, surface, .. } => {
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
@@ -15972,32 +15968,18 @@ fn main() {
                                         0.12,
                                         0.12,
                                     ));
-                                    if hit_surface {
-                                        let surf_hit = scene
-                                            .collider
-                                            .raycast_hit_with_mat(cam.pos, aim_dir, max_range);
-                                        let (hit_pt, hit_n, impact_mat) = match surf_hit {
-                                            Some((hp, hn, _, m)) => {
-                                                // Prefer `LandTexture::impact_material_index()` on exterior terrain hits.
-                                                let terrain_mat = scene
-                                                    .collider
-                                                    .terrain()
-                                                    .sample(hp.x, hp.y)
-                                                    .filter(|&tz| (hp.z - tz).abs() <= 4.0)
-                                                    .and_then(|_| scene.collider.terrain().sample_ltex_id(hp.x, hp.y))
-                                                    .and_then(|lid| esm.land_textures.get(&lid))
-                                                    .map(|lt| lt.impact_material_index());
-                                                let mat = terrain_mat.unwrap_or_else(|| {
-                                                    openbryo_formats::nif::havok_material_to_impact(m)
-                                                });
-                                                (hp, hn, mat)
-                                            }
-                                            None => (
-                                                end_point,
-                                                cam.forward().scale(-1.0),
-                                                IMPACT_MAT_STONE,
-                                            ),
-                                        };
+                                    if let Some(hit) = surface {
+                                        // Material, decal and script ownership come from the same
+                                        // trace, even when an actor or terrain obscures the prop.
+                                        let hit_pt = hit.point;
+                                        let hit_n = hit.normal;
+                                        let impact_mat = scene.collider.terrain()
+                                            .sample(hit_pt.x, hit_pt.y)
+                                            .filter(|&tz| (hit_pt.z - tz).abs() <= 4.0)
+                                            .and_then(|_| scene.collider.terrain().sample_ltex_id(hit_pt.x, hit_pt.y))
+                                            .and_then(|lid| esm.land_textures.get(&lid))
+                                            .map(|lt| lt.impact_material_index())
+                                            .unwrap_or_else(|| openbryo_formats::nif::havok_material_to_impact(hit.material));
                                         live_impacts.push((
                                             hit_pt,
                                             hit_n,

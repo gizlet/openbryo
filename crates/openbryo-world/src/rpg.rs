@@ -6359,9 +6359,11 @@ pub enum ShotOutcome {
         hit_point: Vec3,
         toast: String,
     },
+    /// No actor or bottle was hit. A solid surface may still own a script.
     Miss {
         end_point: Vec3,
-        hit_surface: bool,
+        surface: Option<crate::physics::SurfaceHit>,
+        damage: f32,
     },
 }
 
@@ -6488,8 +6490,8 @@ pub fn fire_hitscan_projectile(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> ShotOutcome {
-    let wall_hit = scene.collider.raycast_distance(origin, dir, max_range);
-    let wall_dist = wall_hit.unwrap_or(max_range);
+    let surface = scene.collider.raycast_surface(origin, dir, max_range);
+    let wall_dist = surface.map_or(max_range, |hit| hit.distance);
 
     let mut best_actor: Option<(usize, f32)> = None;
     for (idx, rt) in runtimes.iter().enumerate() {
@@ -6534,8 +6536,9 @@ pub fn fire_hitscan_projectile(
 
     let Some((actor_idx, hit_t)) = best_actor else {
         return ShotOutcome::Miss {
-            end_point: origin.add(dir.scale(wall_dist)),
-            hit_surface: wall_hit.is_some(),
+            end_point: surface.map_or_else(|| origin.add(dir.scale(max_range)), |hit| hit.point),
+            surface,
+            damage: shot.base,
         };
     };
     let actor = &scene.actors[actor_idx];
