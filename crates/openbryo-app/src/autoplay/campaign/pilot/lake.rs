@@ -70,8 +70,57 @@ fn wing_approach(esm: &crate::EsmIndex, next: u32) -> Result<[Vec3; 3], String> 
     ])
 }
 
+// Unlike goal selection, this observation also runs while replaying a tape.
+#[derive(PartialEq)]
+struct Observation {
+    objective: i32,
+    carried: u32,
+    deployed: f32,
+    floated: f32,
+    shore: f32,
+    equipped: bool,
+    breathing: bool,
+}
+
+impl super::Pilot {
+    pub(in super::super) fn observe_lake(
+        &mut self,
+        v: &View<'_>,
+        frame: u64,
+        previous: InputFrame,
+    ) -> Result<(), String> {
+        let Some(w) = v.world else { return Ok(()) };
+        let quest = v
+            .esm
+            .find_quest_by_edid("VMS15")
+            .ok_or("Missing Volare quest")?;
+        let id = quest.form_id;
+        let Some(objective) = [40, 45, 50].into_iter().find(|&index| active(v, id, index)) else {
+            return Ok(());
+        };
+        let sample = Observation {
+            objective,
+            carried: v.rpg.item_count(BALLAST),
+            deployed: script_value(v, id, "BallastDeployed")?,
+            floated: script_value(v, id, "PlaneFloated")?,
+            shore: script_value(v, id, "bAtLocation")?,
+            equipped: v.rpg.equipped_weapon == Some(DETONATOR),
+            breathing: v.rpg.can_breathe_underwater(v.esm),
+        };
+        let shot = previous.rt > 0.5 && sample.equipped;
+        if self.nellis.lake.observed.as_ref() != Some(&sample) || shot {
+            println!("[lake] f={frame} QOBJ={objective} carried={} deployed={} floated={} shore={} breathing={} device={} A={} RT={shot} at {:?}",
+                sample.carried, sample.deployed, sample.floated, sample.shore, sample.breathing, sample.equipped,
+                previous.held(CONTROLLER_BUTTON_A), w.player.foot_pos);
+            self.nellis.lake.observed = Some(sample);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Lake {
+    observed: Option<Observation>,
     next_road: usize,
     next_swim: usize,
     last_wing: Option<u32>,
@@ -212,7 +261,12 @@ impl Lake {
                 .esm
                 .find_quest_by_edid("VMS15")
                 .ok_or("Missing Volare quest")?;
-            if active(v, quest.form_id, 45) && script_value(v, quest.form_id, "bAtLocation")? == 1.
+            if active(v, quest.form_id, 45)
+                && script_value(v, quest.form_id, "bAtLocation")? == 1.
+                && w.scene
+                    .triggers
+                    .iter()
+                    .any(|t| t.form_id == SHORE && t.contains_actor(p.foot_pos))
             {
                 if v.rpg.equipped_weapon != Some(DETONATOR) {
                     self.prev_weapon = v.rpg.equipped_weapon;
