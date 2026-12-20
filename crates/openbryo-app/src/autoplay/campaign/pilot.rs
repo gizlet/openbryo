@@ -979,7 +979,20 @@ impl Pilot {
                         .esm
                         .find_map_marker_by_id(reference)
                         .ok_or_else(|| format!("Missing highway map marker {reference:08X}"))?;
-                    let position = Vec3::from_array(marker.pos);
+                    // Stay between the patrol station and the dry lake,
+                    // then follow the road past the rest stop from the east.
+                    let mut position = Vec3::from_array(marker.pos);
+                    let west = v
+                        .esm
+                        .find_map_marker_by_id(STOPS[0])
+                        .ok_or("Missing highway origin")?;
+                    let east = v
+                        .esm
+                        .find_map_marker_by_id(0x0014_5d50)
+                        .ok_or("Missing dry lake")?;
+                    if self.highway_leg < 2 {
+                        position.x = west.pos[0] + 0.29 * (east.pos[0] - west.pos[0]);
+                    }
                     if dist(w.player.foot_pos, position) < 1200.0 {
                         self.highway_leg += 1;
                     } else {

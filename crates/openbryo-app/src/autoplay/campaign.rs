@@ -157,6 +157,7 @@ pub(super) struct Campaign {
     town: Option<town::Town>,
     pilot: pilot::Pilot,
     last_target: Option<(usize, u16, Option<i32>)>,
+    last_hp: Option<f32>,
     checks: Vec<String>,
     battle_frame: Option<u64>,
     faction_line: Option<(String, u64, u32)>,
@@ -207,6 +208,26 @@ impl Campaign {
         let r = view.rpg;
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
         let e = &mut self.evidence;
+        if e.chapter && self.last_hp.is_none_or(|hp| (hp - r.hp).abs() >= 10.) {
+            let nearest = w
+                .runtimes
+                .iter()
+                .filter(|a| a.hostile && a.is_alive_active())
+                .min_by(|a, b| {
+                    a.pos
+                        .sub(w.player.foot_pos)
+                        .length()
+                        .total_cmp(&b.pos.sub(w.player.foot_pos).length())
+                });
+            println!(
+                "[route-hp] f={frame} hp={:.0}/{:.0} ammo={:?} near={:?}",
+                r.hp,
+                r.max_hp,
+                r.equipped_weapon_ammo_status(view.esm),
+                nearest.map(|rt| (rt.form_id, rt.pos.sub(w.player.foot_pos).length()))
+            );
+            self.last_hp = Some(r.hp);
+        }
         if !e.chapter && chapter_done {
             if !view.quest_done("VCG01")
                 || !view.quest_done("VCG02")
