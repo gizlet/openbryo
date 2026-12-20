@@ -5,6 +5,16 @@ use std::time::{Duration, Instant};
 
 const WARM_UP: usize = 60;
 
+struct Peak {
+    total: Duration,
+    before_draw: Duration,
+    draw: Duration,
+    swap: Duration,
+    sample: usize,
+    input_frame: Option<u64>,
+    cell: Option<u32>,
+}
+
 pub(crate) struct FrameMeter {
     last: Option<Instant>,
     window: Duration,
@@ -12,6 +22,7 @@ pub(crate) struct FrameMeter {
     warm_up: usize,
     limit: usize,
     samples: Vec<Duration>,
+    peak: Option<Peak>,
     route: bool,
 }
 
@@ -24,12 +35,16 @@ impl FrameMeter {
             warm_up: WARM_UP,
             limit,
             samples: Vec::with_capacity(limit),
+            peak: None,
             route: false,
         }
     }
 
     pub(crate) fn for_route() -> Self {
-        Self { route: true, ..Self::new(0) }
+        Self {
+            route: true,
+            ..Self::new(0)
+        }
     }
 
     /// Exclude title/menu time from the first interval after reentering the world.
@@ -39,12 +54,44 @@ impl FrameMeter {
         self.frames = 0;
     }
 
+    /// Keep timing detail only for the longest interval included in the sample.
+    /// The pre-draw interval includes loading, input and simulation. Draw and
+    /// swap times are CPU wall times, not GPU execution timestamps.
+    pub(crate) fn measured_swap(
+        &mut self,
+        draw_start: Instant,
+        swap_start: Instant,
+        now: Instant,
+        input_frame: Option<u64>,
+        cell: Option<u32>,
+    ) -> Option<f64> {
+        let previous = self.last;
+        let count = self.samples.len();
+        let fps = self.presented(now);
+        if let Some(last) = previous.filter(|_| self.samples.len() > count) {
+            let total = now.duration_since(last);
+            if self.peak.as_ref().is_none_or(|best| total > best.total) {
+                self.peak = Some(Peak {
+                    total,
+                    before_draw: draw_start.duration_since(last),
+                    draw: swap_start.duration_since(draw_start),
+                    swap: now.duration_since(swap_start),
+                    sample: count + 1,
+                    input_frame,
+                    cell,
+                });
+            }
+        }
+        fps
+    }
+
     pub(crate) fn presented(&mut self, now: Instant) -> Option<f64> {
         let last = self.last.replace(now)?;
         let delta = now.duration_since(last);
         if self.warm_up != 0 {
             self.warm_up -= 1;
-        } else if self.samples.len() < self.limit || (self.route && self.samples.len() <= 1_000_000) {
+        } else if self.samples.len() < self.limit || (self.route && self.samples.len() <= 1_000_000)
+        {
             self.samples.push(delta);
         }
         self.frames += 1;
@@ -89,10 +136,27 @@ impl FrameMeter {
             .iter()
             .filter(|t| **t > Duration::from_millis(50))
             .count();
-        Ok(format!(
+        let mut line = format!(
             "FRAME_SAMPLE frames={} warmup={WARM_UP} seconds={seconds:.3} fps={fps:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} over_50ms={slow}",
             count, ms(50), ms(95), ms(99), ms(100),
-        ))
+        );
+        if let Some(p) = &self.peak {
+            let millis = |duration: Duration| duration.as_secs_f64() * 1000.0;
+            line.push_str(&format!(
+                " max_sample={} max_before_draw_ms={:.3} max_draw_ms={:.3} max_swap_ms={:.3}",
+                p.sample,
+                millis(p.before_draw),
+                millis(p.draw),
+                millis(p.swap),
+            ));
+            if let Some(frame) = p.input_frame {
+                line.push_str(&format!(" max_input_frame={frame}"));
+            }
+            if let Some(cell) = p.cell {
+                line.push_str(&format!(" max_cell_id={cell}"));
+            }
+        }
+        Ok(line)
     }
 }
 
@@ -134,6 +198,34 @@ mod tests {
         let sample = meter.report().unwrap();
         assert!(sample.contains("frames=4 "));
         assert!(sample.contains("max_ms=370.00 over_50ms=1"));
+    }
+
+    #[test]
+    fn peak_links_to_one_measured_swap_across_warmup_and_window_reset() {
+        let mut meter = FrameMeter::for_route();
+        let mut now = Instant::now();
+        for n in 0..=WARM_UP {
+            now += Duration::from_millis(400);
+            meter.measured_swap(now, now, now, Some(n as u64), None);
+        }
+        let ms = Duration::from_millis;
+        meter.measured_swap(now + ms(5), now + ms(7), now + ms(10), Some(61), None);
+        meter.reset_window();
+        now += ms(5000);
+        meter.measured_swap(now, now, now, Some(400), None);
+        meter.measured_swap(
+            now + ms(70),
+            now + ms(90),
+            now + ms(102),
+            Some(401),
+            Some(42),
+        );
+        meter.measured_swap(now + ms(104), now + ms(107), now + ms(110), Some(402), None);
+        let report = meter.report().unwrap();
+        assert!(report.contains("frames=3 "));
+        assert!(report.contains("max_ms=102.00 over_50ms=1 max_sample=2"));
+        assert!(report.contains("max_before_draw_ms=70.000 max_draw_ms=20.000 max_swap_ms=12.000"));
+        assert!(report.contains("max_input_frame=401 max_cell_id=42"));
     }
 
     #[test]

@@ -81,6 +81,17 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_sample(text, 10)
 
+    def test_peak_time_belongs_to_a_single_interval_in_the_sample(self):
+        message = ('FRAME_SAMPLE frames=10 warmup=60 seconds=1 fps=10 p50_ms=100 '
+                   'p95_ms=100 p99_ms=100 max_ms=100 over_50ms=10 max_sample=1 '
+                   'max_input_frame=321 max_before_draw_ms=70.001 max_draw_ms=29 max_swap_ms=1')
+        self.assertEqual(parse_sample(message, 10)['max_input_frame'], 321)
+        for before, after in [('max_sample=1', 'max_sample=11'), ('max_sample=1', 'max_sample=0'),
+                              ('max_swap_ms=1', ''), ('max_draw_ms=29', 'max_draw_ms=70'),
+                              ('max_input_frame=321', 'max_input_frame=0')]:
+            with self.assertRaises(ValueError):
+                parse_sample(message.replace(before, after), 10)
+
     def test_chapter_cannot_pass_on_script_output(self):
         validate_report(self.doc, 'ch1', 'autoplay', 42)
         for patch in ({'result': 'TIMEOUT'}, {'mode': 'stage-sweep'}, {'route': 'ncr'}, {'seed': 51},

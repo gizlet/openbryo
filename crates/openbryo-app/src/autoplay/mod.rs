@@ -181,6 +181,10 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    pub(crate) fn frame_number(&self) -> u64 {
+        self.frame
+    }
+
     pub(crate) fn recording_live(&self) -> bool {
         self.tape.human && self.tape.length.is_none()
     }

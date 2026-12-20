@@ -257,6 +257,16 @@ def parse_sample(text: str, n: int | None) -> dict:
     require(stats['p50_ms'] <= stats['p95_ms'] <= stats['p99_ms'] <= stats['max_ms'],
             'invalid frame time quantiles')
     require(stats['over_50ms'].is_integer() and stats['over_50ms'] <= stats['frames'], 'invalid stall count')
+    phases = ('max_before_draw_ms', 'max_draw_ms', 'max_swap_ms')
+    if any(key in stats for key in (*phases, 'max_sample', 'max_input_frame', 'max_cell_id')):
+        require(all(k in stats for k in phases) and 'max_sample' in stats
+                and stats['max_sample'].is_integer() and 1 <= stats['max_sample'] <= stats['frames'],
+                'missing or invalid longest sample')
+        require(abs(sum(stats[k] for k in phases) - stats['max_ms']) <= 0.007,
+                'longest interval differs from phase times')
+        if 'max_input_frame' in stats:
+            require(stats['max_input_frame'].is_integer() and stats['max_input_frame'] > 0,
+                    'invalid input frame for the longest interval')
     return stats
 
 
@@ -409,6 +419,9 @@ def main() -> int:
                         sample = parse_sample(_text, None)
                         require(0 < sample['frames'] <= doc['frame'] and sample.get('peak_rss_mib', 0) > 0,
                                 'missing rendered world frames or peak memory')
+                        if 'max_sample' in sample:
+                            require(0 < sample.get('max_input_frame', 0) <= doc['frame'],
+                                    'longest interval outside the replay')
                         tape_info['rendered_world'] = sample
                     return dict(tape=tape_info, **{k: doc[k] for k in ('route', 'frame', 'sim_t', 'fixed_dt',
                                 'state_hash', 'input_hash', 'seed', 'geckos', 'bottles', 'shots')})

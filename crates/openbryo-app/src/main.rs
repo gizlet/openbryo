@@ -19583,12 +19583,22 @@ fn main() {
             };
 
             if !present { continue; }
+            let profiling = measure_route || args.bench_frames != 0;
+            let draw_start = profiling.then(Instant::now);
             renderer.sync_script_textures(&director.active_swap_textures, &vfs, tex_pack,
                 args.max_tex, args.compact_tex);
             let fstats = renderer.render(&camera, dw, dh, &params);
+            let swap_start = profiling.then(Instant::now);
             window.swap();
+            let presented = Instant::now();
+            let fps = if let (Some(draw), Some(swap)) = (draw_start, swap_start) {
+                frame_meter.measured_swap(draw, swap, presented,
+                    driver.as_ref().map(|d| d.frame_number()), scene.cell_form_id)
+            } else {
+                frame_meter.presented(presented)
+            };
 
-            if let Some(fps) = frame_meter.presented(Instant::now()) {
+            if let Some(fps) = fps {
                 current_fps = fps;
                 let title = format!(
                     "openbryo | {} | {} | {:.1} FPS | {} DC | {} tris | {:.1} MiB VRAM",
