@@ -909,7 +909,7 @@ pub fn transfer_followers_through_portal(
     }
 
     // 2. Also include any creature/NPC actively accompanying a departing companion (e.g. Cheyenne -> Sunny!).
-    for (i, (a, rt)) in from_scene.actors.iter().zip(from_runtimes.iter()).enumerate() {
+    for (i, rt) in from_runtimes.iter().enumerate().take(from_scene.actors.len()) {
         if !rt.is_alive_active() || departing_indices.contains(&i) {
             continue;
         }
@@ -924,12 +924,7 @@ pub fn transfer_followers_through_portal(
                         .unwrap_or(false)
             })
             .unwrap_or(false);
-        let cheyenne_with_sunny = crate::identity::is_cheyenne(&a.edid, a.base_id, &a.name)
-            && departing_indices.iter().any(|&idx| {
-                let other = &from_scene.actors[idx];
-                crate::identity::is_sunny_smiles(&other.edid, other.base_id, &other.name)
-            });
-        if accompanies_departing || cheyenne_with_sunny {
+        if accompanies_departing {
             departing_indices.push(i);
         }
     }

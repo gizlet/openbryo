@@ -940,20 +940,11 @@ impl RadiantAiState {
                     let follow_pos = self
                         .resolve_ref_position(target_ref_id, &actor_positions, scene)
                         .or_else(|| {
-                            // Cheyenne accompanies Sunny Smiles if present in the same scene!
-                            if crate::identity::is_cheyenne(&actor.edid, actor.base_id, &actor.name) {
-                                scene.actors.iter().enumerate().find_map(|(j, a)| {
-                                    if crate::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
-                                        && actor_positions[j].3
-                                    {
-                                        Some(actor_positions[j].2)
-                                    } else {
-                                        None
-                                    }
-                                })
-                            } else {
-                                None
-                            }
+                            // `PTDT` Object ID targets name a base form: follow the loaded actor of it.
+                            scene.actors.iter().enumerate().find_map(|(j, a)| {
+                                (target_ref_id.is_some_and(|t| t != 0 && a.base_id == t) && actor_positions[j].3)
+                                    .then_some(actor_positions[j].2)
+                            })
                         })
                         .unwrap_or(player_foot_pos);
                     self.step_follow_target(
@@ -983,11 +974,15 @@ impl RadiantAiState {
                     let safe_pos = self
                         .resolve_ref_position(loc_ref_id, &actor_positions, scene)
                         .or_else(|| {
+                            // No flee location: run for the nearest door.
                             scene
                                 .doors
                                 .iter()
-                                .find(|d| crate::identity::door_targets_saloon(d))
-                                .or_else(|| scene.doors.first())
+                                .min_by(|x, y| {
+                                    let dx = x.aabb.center().sub(rt.pos).length_sq();
+                                    let dy = y.aabb.center().sub(rt.pos).length_sq();
+                                    dx.partial_cmp(&dy).unwrap_or(std::cmp::Ordering::Equal)
+                                })
                                 .map(|d| d.aabb.center())
                         })
                         .unwrap_or(rt.home_pos);
@@ -1837,14 +1832,13 @@ impl RadiantAiState {
         if suppress_barks || !is_near {
             return;
         }
-        // Only talking humanoids and talking robot creatures like Victor emit `HELLO` voice barks.
+        // Only humanoids and creatures with a `VTCK` voice type emit `HELLO` voice barks.
         let is_talking_creature = actor.is_creature
-            && (crate::identity::is_victor(&actor.edid, actor.base_id, &actor.name)
-                || esm
-                    .creatures
-                    .get(&actor.base_id)
-                    .and_then(|c| c.voice_type_id)
-                    .is_some());
+            && esm
+                .creatures
+                .get(&actor.base_id)
+                .and_then(|c| c.voice_type_id)
+                .is_some();
         if actor.is_creature && !is_talking_creature {
             return;
         }

@@ -2259,7 +2259,7 @@ fn resolve_projectile_impact(
             });
         }
         for b in &scene.target_bottles {
-            if rpg.broken_bottles.contains(&b.form_id) {
+            if rpg.destroyed_refs.contains(&b.form_id) {
                 continue;
             }
             if b.pos.sub(imp_pos).length() <= rad {

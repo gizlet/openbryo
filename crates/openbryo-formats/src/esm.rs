@@ -22484,6 +22484,41 @@ fn f32_le(b: &[u8]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M12: `WEAP::DNAM` combat fields at the offsets confirmed on `FalloutNV.esm`
+    /// (42 projectile count, 44/48 ranges, 64 auto fire rate, 92 reload, 104 skill AV,
+    /// 128/132 semi-auto delay, 168 strength req, 200 skill req).
+    #[test]
+    fn weap_dnam_combat_fields_parse_at_fnv_offsets() {
+        let mut d = vec![0u8; 204];
+        d[12] = WEAP_FLAG1_AUTOMATIC;
+        d[14] = 2;
+        d[42] = 9;
+        d[44..48].copy_from_slice(&100.0f32.to_le_bytes());
+        d[48..52].copy_from_slice(&1500.0f32.to_le_bytes());
+        d[60..64].copy_from_slice(&1.0f32.to_le_bytes());
+        d[64..68].copy_from_slice(&10.0f32.to_le_bytes());
+        d[92..96].copy_from_slice(&2.25f32.to_le_bytes());
+        d[104..108].copy_from_slice(&(AV_GUNS as i32).to_le_bytes());
+        d[116..120].copy_from_slice(&1.0f32.to_le_bytes());
+        d[128..132].copy_from_slice(&0.1f32.to_le_bytes());
+        d[132..136].copy_from_slice(&0.4f32.to_le_bytes());
+        d[168..172].copy_from_slice(&6u32.to_le_bytes());
+        d[200..204].copy_from_slice(&75u32.to_le_bytes());
+        let c = WeaponCombatData::parse_dnam(&d);
+        assert!(c.parsed && c.is_automatic());
+        assert_eq!((c.ammo_use, c.projectile_count), (2, 9));
+        assert_eq!((c.min_range, c.max_range), (100.0, 1500.0));
+        assert_eq!(c.auto_fire_rate, 10.0);
+        assert_eq!(c.anim_reload_time, 2.25);
+        assert_eq!(c.skill_av, AV_GUNS as i32);
+        assert_eq!((c.semi_auto_delay_min, c.semi_auto_delay_max), (0.1, 0.4));
+        assert_eq!((c.strength_req, c.skill_req), (6, 75));
+        // Truncated (pre-FNV / synthetic) DNAM keeps the unparsed defaults.
+        let short = WeaponCombatData::parse_dnam(&d[..100]);
+        assert!(!short.parsed);
+        assert_eq!(short.projectile_count, 1);
+    }
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;

@@ -1055,130 +1055,55 @@ impl NpcRepairSession {
     }
 }
 
+/// Initialize a merchant's stock and caps from `FalloutNV.esm` data only:
+/// the merchant reference's `ACHR::XMRC` vendor chest (`CONT::CNTO` rolled through `LVLI` with
+/// `LVLO` counts / `LVLD` chance-none), with `Caps001` entries becoming the merchant's caps and
+/// `ACBS` barter gold as the fallback caps when the chest has none.
 pub fn ensure_merchant_initialized(
     esm: &EsmIndex,
     rpg: &mut RpgState,
     merchant_base_id: u32,
-    merchant_name: &str,
+    _merchant_name: &str,
 ) {
     if rpg.merchant_stock.contains_key(&merchant_base_id) {
         return;
     }
-
-    let npc_edid = esm
-        .npcs
-        .get(&merchant_base_id)
-        .map(|n| n.edid.as_str())
-        .unwrap_or("");
-    let is_chet = crate::identity::is_chet(npc_edid, merchant_base_id, merchant_name);
-    let is_trudy = crate::identity::is_trudy(npc_edid, merchant_base_id, merchant_name);
-    let is_doc = crate::identity::is_doc_mitchell(npc_edid, merchant_base_id, merchant_name);
-    let npc_edid_low = npc_edid.to_ascii_lowercase();
-    let name_low = merchant_name.to_ascii_lowercase();
-
-    // 1. Resolve matching vendor container (`VendorContainerChet`, `VendorContainerTrudy`,
-    //    `VendorContainerDocMitchell`, etc.) from `EsmIndex::containers` using `npc.edid` FIRST.
-    let mut stock: Vec<InventoryItem> = Vec::new();
-    let push_item = |stock: &mut Vec<InventoryItem>, fid: u32, qty: u32| {
-        if fid == 0x0000_000f || qty == 0 {
-            return;
+    const CAPS: u32 = 0x0000_000f;
+    // `XMRC` links are per placed reference; pick the (lowest) ref of this base that has one.
+    let mut chest: Option<(u32, u32)> = None;
+    for (&actor_ref, &(chest_ref, chest_base)) in &esm.merchant_containers {
+        let base = esm.persistent_actors.get(&actor_ref).map(|m| m.base_id);
+        if (base == Some(merchant_base_id) || actor_ref == merchant_base_id)
+            && chest.map(|(r, _)| chest_ref < r).unwrap_or(true)
+        {
+            chest = Some((chest_ref, chest_base));
         }
-        if let Some(ex) = stock.iter_mut().find(|it| it.form_id == fid) {
-            ex.count = ex.count.saturating_add(qty);
-        } else {
+    }
+    let mut rolled: Vec<(u32, u32)> = Vec::new();
+    if let Some((chest_ref, chest_base)) = chest {
+        if let Some(cont) = esm.containers.get(&chest_base) {
+            let mut rng = chest_ref.wrapping_mul(0x9E37_79B1) | 1;
+            for &(item_id, count) in &cont.items {
+                esm.roll_leveled_items(item_id, count.max(1) as u32, rpg.level.max(1), &mut rng, &mut rolled);
+            }
+        }
+    }
+    let mut caps = 0u32;
+    let mut stock: Vec<InventoryItem> = Vec::new();
+    for (fid, qty) in rolled {
+        if fid == CAPS {
+            caps = caps.saturating_add(qty);
+        } else if qty > 0 {
             stock.push(InventoryItem::new(fid, qty));
         }
-    };
-
-    let edid_tail = npc_edid_low
-        .strip_prefix("gs")
-        .or_else(|| npc_edid_low.strip_prefix("nv"))
-        .unwrap_or(&npc_edid_low);
-    let vendor_cont = esm.containers.values().find(|c| {
-        let ce = c.edid.to_ascii_lowercase();
-        if !ce.contains("vendor") {
-            return false;
-        }
-        if is_chet && ce.contains("chet") {
-            return true;
-        }
-        if is_trudy && ce.contains("trudy") {
-            return true;
-        }
-        if is_doc && ce.contains("mitchell") {
-            return true;
-        }
-        if edid_tail.len() >= 4 && ce.contains(edid_tail) {
-            return true;
-        }
-        let short_name = name_low.split_whitespace().last().unwrap_or("");
-        !short_name.is_empty() && short_name.is_ascii() && short_name.len() >= 4 && ce.contains(short_name)
-    });
-
-    let mut initial_caps = 450u32;
-    if let Some(vc) = vendor_cont {
-        for &(item_id, count) in &vc.items {
-            if item_id == 0x0000_000f {
-                initial_caps = (count.max(100) as u32).clamp(200, 2000);
-                continue;
-            }
-            if let Some(concrete) = esm.resolve_leveled_item(item_id, 4) {
-                push_item(&mut stock, concrete, count.clamp(1, 30) as u32);
-            }
-        }
     }
-
-    // 2. Supplement with concrete Mojave supplies so merchants always offer recognizable goods.
-    let curated: &[(&str, u32)] = if is_doc {
-        initial_caps = initial_caps.max(350);
-        &[
-            ("Stimpak", 6),
-            ("RadAway", 3),
-            ("RadX", 3),
-            ("WaterPurified", 4),
-            ("DoctorBag", 2),
-        ]
-    } else if is_trudy {
-        initial_caps = initial_caps.max(450);
-        &[
-            ("SunsetSarsaparilla", 6),
-            ("NukaCola", 4),
-            ("WaterPurified", 5),
-            ("Whiskey", 3),
-            ("BrahminSteak", 3),
-            ("Stimpak", 2),
-        ]
-    } else {
-        initial_caps = initial_caps.max(650);
-        &[
-            ("Stimpak", 5),
-            ("BobbyPin", 8),
-            ("Ammo9mm", 40),
-            ("Ammo556mm", 25),
-            ("ArmorLeather", 1),
-            ("WeapNVVarmintRifle", 1),
-            ("WeapNVDynamite", 4),
-            ("WaterPurified", 4),
-            ("SunsetSarsaparilla", 4),
-        ]
-    };
-
-    for &(edid, qty) in curated {
-        let found = esm
-            .find_alch_by_edid(edid)
-            .map(|r| r.form_id)
-            .or_else(|| esm.find_ammo_by_edid(edid).map(|r| r.form_id))
-            .or_else(|| esm.find_misc_by_edid(edid).map(|r| r.form_id))
-            .or_else(|| esm.find_armor_by_edid(edid).map(|r| r.form_id))
-            .or_else(|| esm.find_weapon_by_edid(edid).map(|r| r.form_id));
-        if let Some(fid) = found {
-            if !stock.iter().any(|it| it.form_id == fid) {
-                push_item(&mut stock, fid, qty);
-            }
-        }
+    if caps == 0 {
+        caps = esm
+            .actor_base_profile(merchant_base_id)
+            .map(|p| p.stats.barter_gold as u32)
+            .unwrap_or(0);
     }
-
-    rpg.merchant_caps.insert(merchant_base_id, initial_caps);
+    rpg.merchant_caps.insert(merchant_base_id, caps);
     rpg.merchant_stock.insert(merchant_base_id, stock);
 }
 
@@ -2634,7 +2559,7 @@ pub fn detonate_dynamite_ex(
     // Dynamite blast also shatters nearby Sunset Sarsaparilla target bottles!
     let mut bottles_shattered = Vec::new();
     for b in &scene.target_bottles {
-        if rpg.broken_bottles.contains(&b.form_id) {
+        if rpg.destroyed_refs.contains(&b.form_id) {
             continue;
         }
         if b.pos.sub(blast_pos).length() <= radius {
@@ -2857,7 +2782,7 @@ pub fn detonate_placed_explosive(
 
     let mut bottles_shattered = Vec::new();
     for b in &scene.target_bottles {
-        if rpg.broken_bottles.contains(&b.form_id) {
+        if rpg.destroyed_refs.contains(&b.form_id) {
             continue;
         }
         if b.pos.sub(blast_pos).length() <= radius {
@@ -2998,6 +2923,17 @@ mod tests {
                 weight: 0.0,
             },
         );
+        miscs.insert(
+            0x0000_000f,
+            MiscRecord {
+                form_id: 0x0000_000f,
+                edid: "Caps001".into(),
+                full_name: "Bottle Cap".into(),
+                model: None,
+                value: 1,
+                weight: 0.0,
+            },
+        );
         EsmIndex::from_parts(
             PathBuf::new(),
             HashMap::new(),
@@ -3043,9 +2979,64 @@ mod tests {
         assert!((5..=95).contains(&head_close));
     }
 
+    /// Give `merchant_base` a placed reference whose `ACHR::XMRC` links a vendor chest holding
+    /// 4 Stimpaks and 250 `Caps001` (the real FNV merchant data path).
+    fn with_vendor_chest(esm: &mut EsmIndex, merchant_ref: u32, merchant_base: u32) {
+        let chest_ref = merchant_ref + 0x100;
+        let chest_base = merchant_ref + 0x200;
+        esm.persistent_actors.insert(
+            merchant_ref,
+            openbryo_formats::esm::PersistentActorMeta {
+                ref_id: merchant_ref,
+                base_id: merchant_base,
+                is_creature: false,
+                edid: "TestVendorRef".into(),
+                home_owner: openbryo_formats::esm::DoorOwner::World { world_idx: 0 },
+                home_pos: [0.0; 3],
+                home_rot_z: 0.0,
+            },
+        );
+        esm.merchant_containers.insert(merchant_ref, (chest_ref, chest_base));
+        esm.containers.insert(
+            chest_base,
+            openbryo_formats::esm::ContRecord {
+                form_id: chest_base,
+                edid: "TestVendorChest".into(),
+                full_name: String::new(),
+                model: None,
+                items: vec![(0x0001_5169, 4), (0x0000_000f, 250)],
+                open_sound_id: None,
+                flags: 0,
+            },
+        );
+    }
+
+    /// M12: merchant stock/caps come from the `ACHR::XMRC` vendor chest's `CONT` items
+    /// (`Caps001` becomes merchant caps), never from name matching or curated lists.
+    #[test]
+    fn merchant_stock_comes_from_xmrc_vendor_chest() {
+        const MERCHANT_BASE: u32 = 0x0010_F002;
+        let mut esm = test_esm();
+        with_vendor_chest(&mut esm, 0x0010_F001, MERCHANT_BASE);
+        let mut rpg = RpgState::default();
+        // The display name is irrelevant: a name of a "known" merchant must not change anything.
+        ensure_merchant_initialized(&esm, &mut rpg, MERCHANT_BASE, "Chet");
+        assert_eq!(rpg.merchant_caps.get(&MERCHANT_BASE), Some(&250));
+        let stock = &rpg.merchant_stock[&MERCHANT_BASE];
+        assert_eq!(stock.len(), 1);
+        assert_eq!((stock[0].form_id, stock[0].count), (0x0001_5169, 4));
+
+        // A base without an XMRC chest gets no curated stock.
+        ensure_merchant_initialized(&esm, &mut rpg, 0x0010_F0FF, "Chet");
+        assert!(rpg.merchant_stock[&0x0010_F0FF].is_empty());
+        assert_eq!(rpg.merchant_caps.get(&0x0010_F0FF), Some(&0));
+    }
+
     #[test]
     fn barter_buy_and_sell_transfer_items_and_caps() {
-        let esm = test_esm();
+        // Stock comes from the merchant's XMRC vendor chest (M12: no curated per-name stock).
+        let mut esm = test_esm();
+        with_vendor_chest(&mut esm, 0x0010_4C00, 0x104c78);
         let mut rpg = RpgState::default();
         rpg.caps = 300;
         let mut sess = BarterSession::open(&esm, &mut rpg, 0x104c78, "Chet", 100);

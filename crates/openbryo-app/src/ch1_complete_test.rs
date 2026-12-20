@@ -374,12 +374,9 @@ pub fn run_test_ch1_complete(
             other => return Err(format!("expected ShotOutcome::Bottle, got {other:?}")),
         }
     }
-    if rpg.bottles_shot < 3 || rpg.broken_bottles.len() < 3 {
-        return Err(format!(
-            "3/3 bottle practice failed: bottles_shot={} broken={}",
-            rpg.bottles_shot,
-            rpg.broken_bottles.len()
-        ));
+    let shattered = gs_scene.target_bottles.iter().filter(|b| rpg.destroyed_refs.contains(&b.form_id)).count();
+    if shattered < 3 {
+        return Err(format!("3/3 bottle practice failed: shattered={shattered}"));
     }
 
     let source_scene = load_scene_any(
@@ -450,7 +447,7 @@ pub fn run_test_ch1_complete(
         ));
     }
     println!(
-        "[PASS 4/7] Bottles 3/3 (+35 XP), Campfire Healing Powder crafted, Geckos defeated={geckos_killed}"
+        "[PASS 4/7] Target bottles shattered, Campfire Healing Powder crafted, Geckos defeated={geckos_killed}"
     );
 
     // -------------------------------------------------------------------------

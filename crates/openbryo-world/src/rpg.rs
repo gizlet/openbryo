@@ -31,24 +31,7 @@ use crate::stage2::{
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
-/// Exterior landmark coordinates in `WastelandNV` used for authentic on-foot location discovery.
-pub const GOODSPRINGS_GAS_STATION_EXT_POS: Vec3 = Vec3 {
-    x: -75242.0,
-    y: 4076.0,
-    z: 8802.0,
-};
-pub const GOODSPRINGS_CEMETERY_EXT_POS: Vec3 = Vec3 {
-    x: -70500.0,
-    y: 12500.0,
-    z: 9600.0,
-};
 
-/// Center of exterior cell `GoodspringsSource (-16, -5)` in WastelandNV world units.
-pub const GOODSPRINGS_SOURCE_POS: Vec3 = Vec3 {
-    x: -63488.0,
-    y: -18432.0,
-    z: 7500.0,
-};
 
 /// Gamebryo world units per meter (standard Bethesda RPG scale).
 pub const UNITS_PER_METER: f32 = 70.0;
@@ -837,9 +820,6 @@ pub struct RpgState {
     pub merchant_stock: HashMap<u32, Vec<InventoryItem>>,
     /// Phase B: Computer terminal `REFR` FormIDs unlocked via ROBCO Termlink hacking.
     pub hacked_terminals: HashSet<u32>,
-    /// Phase B: Target bottles shattered behind Prospector Saloon (`Back in the Saddle`).
-    pub broken_bottles: HashSet<u32>,
-    pub bottles_shot: u32,
     /// Phase B: Whether the player has crafted at a campfire (`By a Campfire on the Trail`).
     pub campfire_crafted: bool,
     /// Phase B: Whether Sunny Smiles & Cheyenne are actively following the player.
@@ -1093,8 +1073,6 @@ impl Default for RpgState {
             merchant_caps: HashMap::new(),
             merchant_stock: HashMap::new(),
             hacked_terminals: HashSet::new(),
-            broken_bottles: HashSet::new(),
-            bottles_shot: 0,
             campfire_crafted: false,
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
@@ -2714,29 +2692,6 @@ impl RpgState {
             .collect()
     }
 
-    /// Check proximity to exterior Mojave landmarks while exploring outdoors, returning the newly
-    /// discovered landmark key when the Courier first walks near it.
-    pub fn check_exterior_discoveries(&mut self, is_interior: bool, player_pos: Vec3) -> Option<&'static str> {
-        if is_interior {
-            return None;
-        }
-        let checks: [(&'static str, Vec3, f32); 3] = [
-            ("Goodsprings Source", GOODSPRINGS_SOURCE_POS, 2400.0),
-            ("Goodsprings Gas Station", GOODSPRINGS_GAS_STATION_EXT_POS, 1450.0),
-            ("Goodsprings Cemetery", GOODSPRINGS_CEMETERY_EXT_POS, 1850.0),
-        ];
-        for (key, center, radius) in checks {
-            if !self.discovered_locations.contains(key) {
-                let d = (player_pos.x - center.x).hypot(player_pos.y - center.y);
-                if d <= radius {
-                    self.discovered_locations.insert(key.to_string());
-                    return Some(key);
-                }
-            }
-        }
-        None
-    }
-
     /// Generic active quest title & localized ESM `QOBJ::NNAM` objective text for HUD & Pause menu.
     /// Zero hardcoded Chapter-1 stage strings — reads real `QUST::FULL` & `QOBJ::NNAM` directly from `esm`!
     pub fn active_quest_objective_text(&self, esm: &EsmIndex) -> (String, String) {
@@ -3150,19 +3105,9 @@ impl RpgState {
         self.on_entered_scene(cell_name, cell_name)
     }
 
-    /// Language-agnostic exterior location discovery when entering a scene.
-    pub fn on_entered_scene(&mut self, cell_edid: &str, display_name: &str) -> Option<String> {
-        if crate::identity::is_goodsprings_source_cell(cell_edid, display_name) {
-            let discovered_src = self.discover_location("Goodsprings Source");
-            self.discover_location("Goodsprings");
-            if discovered_src {
-                return Some("Location Discovered: Goodsprings Source".to_string());
-            }
-        } else if crate::identity::is_goodsprings_exterior_cell(cell_edid, display_name) {
-            if self.discover_location("Goodsprings") {
-                return Some("Location Discovered: Goodsprings".to_string());
-            }
-        }
+    /// Entering a scene discovers nothing by itself: FNV discovery is map-marker proximity
+    /// (`worldmap::check_map_marker_proximity_discovery`) and `ShowMap` scripts.
+    pub fn on_entered_scene(&mut self, _cell_edid: &str, _display_name: &str) -> Option<String> {
         None
     }
 
@@ -3279,25 +3224,17 @@ impl RpgState {
         }
     }
 
-    /// Record a shattered target bottle (`broken_bottles` counter).
+    /// Record a shattered target object: marks the reference destroyed (`GetDestroyed`); quest
+    /// progress is left to the object's / quest's own scripts (`OnDestructionStageChange`, `GetStage`).
     pub fn on_bottle_shattered(&mut self, bottle_ref_id: u32) -> Option<String> {
         self.on_bottle_shattered_localized(bottle_ref_id, false)
     }
 
-    pub fn on_bottle_shattered_localized(
-        &mut self,
-        bottle_ref_id: u32,
-        is_zh: bool,
-    ) -> Option<String> {
-        if !self.broken_bottles.insert(bottle_ref_id) {
+    pub fn on_bottle_shattered_localized(&mut self, bottle_ref_id: u32, is_zh: bool) -> Option<String> {
+        if !self.destroyed_refs.insert(bottle_ref_id) {
             return None;
         }
-        self.bottles_shot = self.bottles_shot.saturating_add(1);
-        Some(if is_zh {
-            format!("目标瓶子已击碎 ({})", self.bottles_shot)
-        } else {
-            format!("Target Bottle Shattered ({})", self.bottles_shot)
-        })
+        Some(if is_zh { "目标已击碎".to_string() } else { "Target Shattered".to_string() })
     }
 
     /// Record a campfire craft toast (`campfire_crafted` telemetry).
@@ -6271,7 +6208,6 @@ pub enum ShotOutcome {
         bottle_ref_id: u32,
         hit_point: Vec3,
         toast: String,
-        all_shattered: bool,
     },
     Miss {
         end_point: Vec3,
@@ -6360,7 +6296,7 @@ pub fn fire_hitscan_shot_with_esm(
 
     let mut best_bottle: Option<(usize, f32)> = None;
     for (idx, b) in scene.target_bottles.iter().enumerate() {
-        if rpg.broken_bottles.contains(&b.form_id)
+        if rpg.destroyed_refs.contains(&b.form_id)
             || esm.is_some_and(|e| !rpg.is_ref_enabled(e, b.form_id))
         {
             continue;
@@ -6379,12 +6315,10 @@ pub fn fire_hitscan_shot_with_esm(
             let toast = rpg
                 .on_bottle_shattered(bottle.form_id)
                 .unwrap_or_else(|| "Bottle Shattered!".to_string());
-            let all_shattered = rpg.bottles_shot >= 3;
             return ShotOutcome::Bottle {
                 bottle_ref_id: bottle.form_id,
                 hit_point,
                 toast,
-                all_shattered,
             };
         }
     }
@@ -6987,11 +6921,11 @@ mod tests {
         assert_eq!(wp.target_kind, WaypointTargetKind::Door);
         assert!((wp.distance_meters.unwrap() - 10.0).abs() < 0.2);
 
-        // Exterior discovery still works cleanly
+        // M12: entering a cell by name discovers nothing (discovery is map-marker proximity).
         assert!(rpg.discovered_fast_travel_targets().is_empty());
         let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
-        assert!(t2.is_some());
-        assert!(rpg.discovered_locations.contains("Goodsprings"));
+        assert!(t2.is_none());
+        assert!(!rpg.discovered_locations.contains("Goodsprings"));
     }
 
     #[test]
@@ -7047,15 +6981,8 @@ mod tests {
         assert_eq!(rpg.ap, rpg.max_ap);
         assert!(rpg.consume_equipped_shot(&esm));
 
-        // Exterior proximity discovery unlocks ONLY exterior landmarks (never unvisited interiors)
-        assert_eq!(
-            rpg.check_exterior_discoveries(true, GOODSPRINGS_SOURCE_POS),
-            None
-        );
-        assert_eq!(
-            rpg.check_exterior_discoveries(false, GOODSPRINGS_SOURCE_POS),
-            Some("Goodsprings Source")
-        );
+        // Fast travel lists only exterior landmarks discovered (by map-marker name).
+        rpg.discover_location("Goodsprings Source");
         let targets = rpg.discovered_fast_travel_targets();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].discovery_key, "Goodsprings Source");

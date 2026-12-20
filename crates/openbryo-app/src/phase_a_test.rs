@@ -79,7 +79,7 @@ pub fn run_test_phase_a(
     let vigor = doc_scene
         .activators
         .iter()
-        .find(|a| a.is_vigor_tester())
+        .find(|a| a.is_vigor_tester(esm))
         .ok_or("Vit-o-matic Vigor Tester activator not found in GSDocMitchellHouse")?;
     println!(
         "[PASS 1/9] Vit-o-matic Vigor Tester detected: '{}' (EDID={}, ref=0x{:08x}) @ ({:.1},{:.1},{:.1})",

@@ -2768,7 +2768,7 @@ fn build_craft_ui(
 
 fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSet<u32> {
     let mut set = rpg.picked_up_refs.clone();
-    set.extend(rpg.broken_bottles.iter().copied());
+    set.extend(rpg.destroyed_refs.iter().copied());
     for it in &scene.world_items {
         if !rpg.is_ref_enabled(esm, it.form_id) {
             set.insert(it.form_id);
@@ -4234,11 +4234,17 @@ fn build_pipboy_ui(
                 lang.pick("TYPE:  ", "类型:"),
                 lang.pick("Aid", "药品补给")
             ));
-            if rpg.is_hardcore && is_stimpak_item(esm, fid, &a.full_name) {
+            // Effect duration from the item's `EFID`/`EFIT` data (Hardcore applies healing over time).
+            let hot_secs = esm
+                .alch_effects
+                .get(&fid)
+                .and_then(|effs| effs.iter().map(|e| e.duration).max())
+                .unwrap_or(0);
+            if rpg.is_hardcore && hot_secs > 0 {
                 detail_lines.push(if lang.is_zh() {
-                    format!("效果: +{:.0} 生命 (硬核 6秒缓回, 不愈肢体)", heal)
+                    format!("效果: +{:.0} 生命 (硬核 {hot_secs}秒缓回)", heal)
                 } else {
-                    format!("EFFECT: +{:.0} HP (6s HoT, no limbs)", heal)
+                    format!("EFFECT: +{:.0} HP ({hot_secs}s HoT)", heal)
                 });
             } else {
                 detail_lines.push(format!(
@@ -5321,7 +5327,7 @@ fn build_hud_state(
         }
         LookHit::Activator(i) => {
             let act = &scene.activators[i];
-            let label = if act.is_vigor_tester() {
+            let label = if act.is_vigor_tester(esm) {
                 lang.pick(
                     "[A/E] Use Vit-o-matic Vigor Tester",
                     "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
@@ -20578,7 +20584,6 @@ fn main() {
                                 bottle_ref_id,
                                 hit_point,
                                 toast,
-                                all_shattered,
                             } => {
                                 let _ = director.on_destruction_damage(
                                     bottle_ref_id,
@@ -20630,27 +20635,10 @@ fn main() {
                                         make_audio_listener(player, hour),
                                     );
                                 }
-                                if all_shattered {
-                                    if let Some(sfx) = quest_done_wav.as_deref() {
-                                        audio.play_vfs_wav(&vfs, sfx, 0.82);
-                                    }
-                                    trigger_autosave = true;
-                                }
-                                let msg = if lang.is_zh() {
-                                    if all_shattered {
-                                        "3/3 击碎全部瓶子！+35 XP".to_string()
-                                    } else {
-                                        format!("击碎靶瓶 ({}/3)", rpg.bottles_shot)
-                                    }
-                                } else {
-                                    toast
-                                };
-                                hitmarker = Some((
-                                    format!("{}/3", rpg.bottles_shot),
-                                    all_shattered,
-                                    false,
-                                    now + 0.55,
-                                ));
+                                // Quest progress (VCG02) comes from the object / quest scripts run by
+                                // `on_destruction_damage`; only the hit feedback is shown here.
+                                let msg = if lang.is_zh() { "目标已击碎".to_string() } else { toast };
+                                hitmarker = Some((msg.clone(), false, false, now + 0.55));
                                 toast_msg = Some((msg, now + 2.8));
                             }
                             ShotOutcome::Miss {
@@ -21421,7 +21409,7 @@ fn main() {
                             let act_is_station = act_is_campfire
                                 || act_edid.to_ascii_lowercase().contains("workbench")
                                 || act_edid.to_ascii_lowercase().contains("reloadingbench");
-                            let act_is_vigor = act.is_vigor_tester();
+                            let act_is_vigor = act.is_vigor_tester(&esm);
                             let dir_act = director.on_activate(
                                 act_fid,
                                 act_bid,
@@ -22304,22 +22292,6 @@ fn main() {
                     }
                     corner_notifs.push((disc_msg.clone(), now + 4.5));
                     toast_msg = Some((disc_msg, now + 3.5));
-                } else if let Some(loc_key) =
-                    rpg.check_exterior_discoveries(scene.is_interior, player.foot_pos)
-                {
-                    let disc_msg = if lang.is_zh() {
-                        format!(
-                            "发现新地点: {} ({loc_key})",
-                            frontend::localized_location_name(loc_key, lang)
-                        )
-                    } else {
-                        format!("Discovered: {loc_key}")
-                    };
-                    if let Some(sfx) = quest_done_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                        audio.play_vfs_wav(&vfs, sfx, 0.72);
-                    }
-                    corner_notifs.push((disc_msg.clone(), now + 4.2));
-                    toast_msg = Some((disc_msg, now + 3.2));
                 }
             }
 

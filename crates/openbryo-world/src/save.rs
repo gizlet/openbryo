@@ -86,8 +86,6 @@ pub struct SaveData {
     pub challenge_completions: Vec<(u32, u32)>,
     pub removed_recurring_challenges: Vec<u32>,
     pub hacked_terminals: Vec<u32>,
-    pub broken_bottles: Vec<u32>,
-    pub bottles_shot: u32,
     pub campfire_crafted: bool,
     /// PR #13: Faction reputations `(rep_id, fame, infamy)` and Script Director / Evil Route state.
     pub reputations: Vec<(u32, f32, f32)>,
@@ -309,8 +307,6 @@ impl SaveData {
         passed_skill_checks.sort_unstable();
         let mut hacked_terminals: Vec<u32> = rpg.hacked_terminals.iter().copied().collect();
         hacked_terminals.sort_unstable();
-        let mut broken_bottles: Vec<u32> = rpg.broken_bottles.iter().copied().collect();
-        broken_bottles.sort_unstable();
         let perks: Vec<u8> = rpg.perks.iter().map(|p| p.id()).collect();
         let traits: Vec<u8> = rpg.traits.iter().map(|t| t.id()).collect();
 
@@ -674,8 +670,6 @@ impl SaveData {
             challenge_completions,
             removed_recurring_challenges,
             hacked_terminals,
-            broken_bottles,
-            bottles_shot: rpg.bottles_shot,
             campfire_crafted: rpg.campfire_crafted,
             reputations,
             fast_travel_enabled: rpg.fast_travel_enabled,
@@ -880,7 +874,6 @@ impl SaveData {
         }
         rm_vec(&mut self.removed_recurring_challenges);
         rm_vec(&mut self.hacked_terminals);
-        rm_vec(&mut self.broken_bottles);
         for (rid, _, _) in &mut self.reputations {
             *rid = rm(*rid);
         }
@@ -1231,8 +1224,6 @@ impl SaveData {
                 })
                 .collect(),
             hacked_terminals: self.hacked_terminals.iter().copied().collect::<HashSet<_>>(),
-            broken_bottles: self.broken_bottles.iter().copied().collect::<HashSet<_>>(),
-            bottles_shot: self.bottles_shot,
             campfire_crafted: self.campfire_crafted,
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
@@ -1673,12 +1664,11 @@ impl SaveData {
         out.push_str("],\n");
         write_u32_list(&mut out, "hacked_terminals", &self.hacked_terminals);
         out.push_str(",\n");
-        write_u32_list(&mut out, "broken_bottles", &self.broken_bottles);
+        out.push_str("  \"broken_bottles\": []");
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
-                self.bottles_shot,
+                ",\n  \"campfire_crafted\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
                 self.campfire_crafted,
                 self.fast_travel_enabled,
                 self.pc_can_use_power_armor,
@@ -2519,7 +2509,16 @@ impl SaveData {
             unlocked_refs: parse_u32s("unlocked_refs"),
             disabled_refs: parse_u32s("disabled_refs"),
             enabled_refs: parse_u32s("enabled_refs"),
-            destroyed_refs: parse_u32s("destroyed_refs"),
+            // SaveData <= v14 tracked shot target bottles separately; they are destroyed refs.
+            destroyed_refs: {
+                let mut v = parse_u32s("destroyed_refs");
+                for b in parse_u32s("broken_bottles") {
+                    if !v.contains(&b) {
+                        v.push(b);
+                    }
+                }
+                v
+            },
             said_infos: parse_u32s("said_infos"),
             known_topics: parse_u32s("known_topics"),
             script_locals,
@@ -2529,8 +2528,6 @@ impl SaveData {
             challenge_completions,
             removed_recurring_challenges,
             hacked_terminals: parse_u32s("hacked_terminals"),
-            broken_bottles: parse_u32s("broken_bottles"),
-            bottles_shot: get_u32("bottles_shot", 0),
             campfire_crafted: get_bool("campfire_crafted", false),
             reputations,
             fast_travel_enabled: get_bool("fast_travel_enabled", true),

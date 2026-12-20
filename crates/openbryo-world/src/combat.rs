@@ -1053,6 +1053,233 @@ mod tests {
         assert!(ang <= 5.0 + 1e-3 && ang > 4.0, "cone half-angle respected: {ang}");
     }
 
+    use super::test_support::{actor, esm_with, npc, FAC_PG, FAC_TOWN, WEAP_PISTOL};
+    use openbryo_formats::factions::PLAYER_FACTION_ID;
+
+    const PG: u32 = 0x00C0_0001;
+    const TOWN: u32 = 0x00C0_0002;
+    const DOC: u32 = 0x00C0_0003;
+
+    fn world() -> (EsmIndex, Vec<ActorInstance>) {
+        let esm = esm_with(vec![
+            npc(PG, &[FAC_PG], 1, false, Some(WEAP_PISTOL)),
+            npc(TOWN, &[FAC_TOWN], 1, false, None),
+            npc(DOC, &[FAC_TOWN], 0, true, None),
+        ]);
+        let actors = vec![
+            actor(PG, Vec3::new(0.0, 500.0, 0.0), Some(WEAP_PISTOL)),
+            actor(TOWN, Vec3::new(200.0, 0.0, 0.0), None),
+            actor(DOC, Vec3::new(-200.0, 0.0, 0.0), None),
+        ];
+        (esm, actors)
+    }
+
+    #[test]
+    fn essential_acbs_actor_is_knocked_unconscious_instead_of_dying() {
+        let (esm, actors) = world();
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        let out = apply_lethal(Some(&esm), &mut rpg, &actors[2], &mut rts[2], PLAYER_REF_ID);
+        assert_eq!(out, LethalOutcome::Unconscious);
+        assert!(!matches!(rts[2].state, ActorAiState::Dead));
+        assert!(rts[2].hp >= 1.0 && rts[2].unconscious_timer > 0.0);
+        assert!(!rpg.dead_actors.contains(&DOC));
+        assert!(rpg.pending_deaths.is_empty(), "no OnDeath for an essential knockdown");
+
+        // `SetEssential 0` (script override) lets the same actor die.
+        rpg.script_locals.insert((DOC, SET_ESSENTIAL_SLOT), 0.0);
+        rts[2].unconscious_timer = 0.0;
+        let out = apply_lethal(Some(&esm), &mut rpg, &actors[2], &mut rts[2], PLAYER_REF_ID);
+        assert!(matches!(out, LethalOutcome::Killed(_)));
+    }
+
+    #[test]
+    fn kill_records_death_killer_xp_and_queues_on_death_then_resurrect_restores() {
+        let (esm, actors) = world();
+        let mut rpg = RpgState::default();
+        let xp0 = rpg.xp;
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        let LethalOutcome::Killed(ev) = apply_lethal(Some(&esm), &mut rpg, &actors[0], &mut rts[0], PLAYER_REF_ID)
+        else {
+            panic!("non-essential actor must die");
+        };
+        assert!(matches!(rts[0].state, ActorAiState::Dead));
+        assert_eq!(rts[0].hp, 0.0);
+        assert!(rpg.dead_actors.contains(&PG));
+        assert_eq!(rpg.dead_ref_bases.get(&PG), Some(&PG));
+        // NPC level 5 -> FNV `iXPLevelKillOpponent` bucket (1..7) -> `iXPRewardKillOpponent` 5.
+        assert_eq!(ev.xp_awarded, kill_xp_reward(Some(&esm), 5, false));
+        assert_eq!(rpg.xp, xp0 + ev.xp_awarded);
+        assert_eq!(rpg.pending_deaths.len(), 1);
+        assert_eq!(rpg.pending_deaths[0].victim_ref, PG);
+        // A second lethal hit on a corpse is ignored.
+        assert_eq!(
+            apply_lethal(Some(&esm), &mut rpg, &actors[0], &mut rts[0], PLAYER_REF_ID),
+            LethalOutcome::Ignored
+        );
+
+        resurrect_actor(&mut rpg, &actors[0], &mut rts[0]);
+        assert!(!matches!(rts[0].state, ActorAiState::Dead));
+        assert!(rts[0].hp > 0.0);
+        assert!(!rpg.dead_actors.contains(&PG));
+    }
+
+    #[test]
+    fn kill_by_non_player_awards_no_xp() {
+        let (esm, actors) = world();
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        let LethalOutcome::Killed(ev) = apply_lethal(Some(&esm), &mut rpg, &actors[1], &mut rts[1], PG) else {
+            panic!("must die");
+        };
+        assert_eq!(ev.xp_awarded, 0);
+        assert_eq!(ev.killer_ref, PG);
+    }
+
+    #[test]
+    fn faction_reactions_drive_hostility_and_set_enemy_flips_it() {
+        let (esm, actors) = world();
+        let mut rpg = RpgState::default();
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        // FACT XNAM: Powder Gangers -> PlayerFaction = Enemy, AIDT aggression 1 (Aggressive).
+        assert!(env.attacks_player(0));
+        // Town -> PlayerFaction = Ally: never attacks.
+        assert!(!env.attacks_player(1));
+        // Town <-> Powder Gangers are enemies: they fight each other.
+        assert!(env.attacks_actor(1, 0));
+        assert!(env.attacks_actor(0, 1));
+        // Same faction members assist each other (AIDT assistance 1 = helps allies).
+        assert!(env.assists(1, 2));
+
+        // `SetEnemy TownFaction PlayerFaction` (script runtime) turns the town hostile.
+        rpg.faction_runtime.set_enemy(FAC_TOWN, PLAYER_FACTION_ID, false, false);
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        assert!(env.attacks_player(1));
+        // Unaggressive (0) members never start combat even with an enemy faction.
+        assert!(!env.attacks_player(2));
+
+        // `SetAlly PowderGangers PlayerFaction` pacifies the gangers.
+        rpg.faction_runtime.set_ally(FAC_PG, PLAYER_FACTION_ID, false, false);
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        assert!(!env.attacks_player(0));
+
+        // `RemoveFromAllFactions` + `AddToFaction` moves a ganger into the town.
+        rpg.faction_runtime.clear_all(PG);
+        rpg.faction_runtime.set_membership(PG, FAC_TOWN, Some(0));
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        assert!(!env.attacks_actor(0, 1));
+    }
+
+    #[test]
+    fn npc_weapon_damage_comes_from_weap_and_skill() {
+        let (esm, actors) = world();
+        let env = CombatEnv::without_rpg(Some(&esm), &actors);
+        let prof = env.profile(0);
+        let weap = esm.weapons.get(&WEAP_PISTOL).unwrap();
+        let dmg = npc_weapon_projectile_damage(Some(&esm), weap, &prof);
+        // 16 base damage scaled by fDamageSkillBase + Guns * fDamageSkillMult / 100 (NPC_ DNAM Guns).
+        assert!(prof.weapon_skill >= 50.0, "Guns skill from NPC_ DNAM: {}", prof.weapon_skill);
+        assert!((dmg - 16.0 * skill_damage_mult(Some(&esm), prof.weapon_skill)).abs() < 1e-3, "dmg={dmg}");
+        assert!(dmg > 0.0 && dmg < 16.0);
+    }
+
+    #[test]
+    fn has_los_is_blocked_by_collider_wall() {
+        use crate::physics::{ColliderTri, SpatialCollider};
+        use crate::terrain::TerrainHeightMap;
+        // Vertical wall in the plane y = 100 spanning x -200..200, z 0..300.
+        let a = Vec3::new(-200.0, 100.0, 0.0);
+        let b = Vec3::new(200.0, 100.0, 0.0);
+        let c = Vec3::new(200.0, 100.0, 300.0);
+        let d = Vec3::new(-200.0, 100.0, 300.0);
+        let wall = SpatialCollider::from_triangles_and_terrain(
+            vec![ColliderTri::from_vertices(a, b, c), ColliderTri::from_vertices(a, c, d)],
+            TerrainHeightMap::default(),
+        );
+        let eye = Vec3::new(0.0, 0.0, 100.0);
+        assert!(!has_los(&wall, eye, Vec3::new(0.0, 300.0, 100.0)), "wall blocks LOS");
+        // Crosses y = 100 at z = 400 (> 300 wall top).
+        assert!(has_los(&wall, eye, Vec3::new(0.0, 300.0, 1000.0)), "over the wall is visible");
+        assert!(has_los(&wall, eye, Vec3::new(0.0, 90.0, 100.0)), "target in front of the wall");
+    }
+
+    #[test]
+    fn conditions_read_the_live_world_snapshot() {
+        use openbryo_formats::esm::{
+            eval_conditions_with_esm, ActorConditionState, Condition, ConditionContext, WorldSnapshot,
+            CTDA_GET_CURRENT_AI_PACKAGE, CTDA_GET_DETECTED, CTDA_GET_FACTION_RELATION, CTDA_GET_HEALTH_PERCENTAGE,
+            CTDA_GET_IS_CURRENT_PACKAGE, CTDA_GET_LOCKED, CTDA_GET_LOS, CTDA_GET_RANDOM_PERCENT,
+        };
+        const PACK_SANDBOX: u32 = 0x00D0_0001;
+        const DOOR: u32 = 0x00D0_0100;
+        let (esm, _) = world();
+        let mut snap = WorldSnapshot { loaded: true, ..Default::default() };
+        snap.actors.insert(
+            PG,
+            ActorConditionState {
+                base_id: PG,
+                health: 20.0,
+                max_health: 80.0,
+                detects_player: true,
+                los_to_player: true,
+                los_refs: vec![TOWN],
+                current_package: PACK_SANDBOX,
+                current_package_type: 12,
+                factions: vec![(FAC_PG, 0)],
+                ..Default::default()
+            },
+        );
+        snap.actors.insert(
+            TOWN,
+            ActorConditionState {
+                base_id: TOWN,
+                health: 50.0,
+                max_health: 50.0,
+                detects_player: false,
+                los_to_player: false,
+                factions: vec![(FAC_TOWN, 0)],
+                ..Default::default()
+            },
+        );
+        snap.locks.insert(DOOR, (50, true));
+        let ctx_for = |speaker: u32| ConditionContext {
+            speaker_ref_id: speaker,
+            speaker_base_id: speaker,
+            world: std::sync::Arc::new(snap.clone()),
+            random_percent: Some(42.0),
+            ..Default::default()
+        };
+        // operator byte: comparison in bits 5..7 (0 = ==), so `== 1` is `0x00`.
+        let eq = |func_id: u16, param1: u32, v: f32| Condition {
+            operator: 0x00,
+            comp_val: v,
+            func_id,
+            param1,
+            param2: 0,
+            run_on: 0,
+            reference: 0,
+        };
+        let ok = |speaker: u32, c: Condition| eval_conditions_with_esm(&[c], &ctx_for(speaker), &esm);
+
+        assert!(ok(PG, eq(CTDA_GET_DETECTED, PLAYER_REF_ID, 1.0)));
+        assert!(ok(TOWN, eq(CTDA_GET_DETECTED, PLAYER_REF_ID, 0.0)));
+        assert!(ok(PG, eq(CTDA_GET_LOS, TOWN, 1.0)));
+        assert!(ok(TOWN, eq(CTDA_GET_LOS, PLAYER_REF_ID, 0.0)));
+        assert!(ok(PG, eq(CTDA_GET_IS_CURRENT_PACKAGE, PACK_SANDBOX, 1.0)));
+        assert!(ok(TOWN, eq(CTDA_GET_IS_CURRENT_PACKAGE, PACK_SANDBOX, 0.0)));
+        assert!(ok(PG, eq(CTDA_GET_CURRENT_AI_PACKAGE, 0, 12.0)));
+        assert!(ok(PG, eq(CTDA_GET_HEALTH_PERCENTAGE, 0, 0.25)));
+        assert!(ok(PG, eq(CTDA_GET_RANDOM_PERCENT, 0, 42.0)));
+        // FACT XNAM: Powder Gangers -> Town = Enemy (1).
+        assert!(ok(PG, eq(CTDA_GET_FACTION_RELATION, TOWN, 1.0)));
+        assert!(ok(TOWN, eq(CTDA_GET_FACTION_RELATION, PG, 1.0)));
+        // REFR XLOC lock on a loaded door.
+        let mut lock = eq(CTDA_GET_LOCKED, 0, 1.0);
+        lock.run_on = 2;
+        lock.reference = DOOR;
+        assert!(ok(PG, lock));
+    }
+
     #[test]
     fn ray_capsule_hits_and_misses() {
         let foot = Vec3::new(0.0, 100.0, 0.0);

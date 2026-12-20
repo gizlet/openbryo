@@ -311,12 +311,15 @@ pub fn run_test_phase_b(
             }
         }
     }
-    if rpg.bottles_shot != 3 || rpg.broken_bottles.len() < 3 {
-        return Err(format!(
-            "bottle tutorial did not complete cleanly: shot={}, broken={}",
-            rpg.bottles_shot,
-            rpg.broken_bottles.len()
-        ));
+    let shattered_ids: Vec<u32> = gs_scene
+        .target_bottles
+        .iter()
+        .take(3)
+        .map(|b| b.form_id)
+        .filter(|id| rpg.destroyed_refs.contains(id))
+        .collect();
+    if shattered_ids.len() != 3 {
+        return Err(format!("bottle tutorial did not complete cleanly: shattered={}", shattered_ids.len()));
     }
     println!(
         "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered (Sunny follow check -> M13)"
@@ -606,7 +609,7 @@ pub fn run_test_phase_b(
     let loaded = SaveData::read_from_file(&save_path)?;
     let rt_rpg = loaded.into_rpg_state(esm);
     if !rt_rpg.hacked_terminals.contains(&term_inst.form_id)
-        || rt_rpg.bottles_shot != 3
+        || shattered_ids.iter().any(|id| !rt_rpg.destroyed_refs.contains(id))
         || !rt_rpg.campfire_crafted
         || raiders.iter().any(|&i| !rt_rpg.dead_actors.contains(&gs_scene.actors[i].form_id))
     {
@@ -616,7 +619,7 @@ pub fn run_test_phase_b(
         "[PASS 9/9] Save JSON round-trip ({}) verified: hacked_terms={}, bottles={}/3, campfire={}, dead raiders persisted={}",
         save_path.display(),
         rt_rpg.hacked_terminals.len(),
-        rt_rpg.bottles_shot,
+        shattered_ids.len(),
         rt_rpg.campfire_crafted,
         raiders.len()
     );

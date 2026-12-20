@@ -3333,7 +3333,7 @@ mod tests {
         assert_eq!(dec.world_items.len(), 1);
         assert_eq!(dec.world_items[0].owner_id, Some(0x0010_4C78));
         assert_eq!(dec.activators.len(), 2);
-        assert!(dec.activators[0].is_vigor_tester());
+        assert_eq!(dec.activators[0].base_id, 0x0010_4c0a);
         assert!(dec.activators[1].is_radio());
         assert!(dec.activators[1].radio_starts_on);
         assert_eq!(dec.furniture.len(), 1);

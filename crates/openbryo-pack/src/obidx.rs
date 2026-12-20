@@ -7318,4 +7318,138 @@ mod tests {
         assert_eq!(note.note_type, 1);
         assert_eq!(note.text, "大门密码：101");
     }
+
+    /// Pack v32: the M12 extension block round-trips NPC_/CREA stats, WEAP combat data and
+    /// `XMRC` merchant chests.
+    #[test]
+    fn obidx_v32_roundtrip_m12_actor_stats_weapon_combat_and_merchants() {
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        let mut stats = ActorBaseStats { parsed: true, ..Default::default() };
+        stats.special = [6, 5, 4, 3, 7, 5, 8];
+        stats.skills[1] = 64;
+        stats.barter_gold = 300;
+        stats.karma = -500.0;
+        stats.confidence = 3;
+        stats.assistance = 2;
+        esm.npcs.insert(
+            0x0010_DD01,
+            NpcRecord {
+                form_id: 0x0010_DD01,
+                edid: "StatsTest".into(),
+                full_name: "Stats".into(),
+                is_female: false,
+                acbs_flags: 0x0000_0080,
+                level: 2,
+                base_health: 90,
+                aggression: 1,
+                services: 0,
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: Vec::new(),
+                script_id: None,
+                combat_style_id: None,
+                class_id: None,
+                starts_dead: false,
+                repair_skill: 0,
+                fggs: None,
+                fgga: None,
+                fgts: None,
+                stats,
+            },
+        );
+        let mut dnam = vec![0u8; 204];
+        dnam[42] = 7;
+        dnam[48..52].copy_from_slice(&900.0f32.to_le_bytes());
+        dnam[104..108].copy_from_slice(&41i32.to_le_bytes());
+        let combat = WeaponCombatData::parse_dnam(&dnam);
+        esm.weapons.insert(
+            0x0010_DD02,
+            WeaponRecord {
+                form_id: 0x0010_DD02,
+                edid: "ShotgunTest".into(),
+                full_name: "Shotgun".into(),
+                model: None,
+                ammo_id: None,
+                value: 10,
+                health: 100,
+                weight: 1.0,
+                base_damage: 50,
+                clip_size: 2,
+                anim_type: 4,
+                anim_mult: 1.0,
+                reach: 0.0,
+                min_spread: 0.0,
+                spread: 1.5,
+                fire_sound_id: None,
+                dry_fire_sound_id: None,
+                equip_sound_id: None,
+                projectile_id: None,
+                enchantment_id: None,
+                repair_list_id: None,
+                crit_damage: 0,
+                crit_mult: 1.0,
+                mod_ids: [None; 3],
+                mod_effects: [(0, 0.0); 3],
+                impact_data_set_id: None,
+                first_person_model_id: None,
+                reload_anim: 0,
+                attack_anim: 255,
+                fire_rate: 1.0,
+                embedded_ammo: None,
+                combat,
+            },
+        );
+        esm.merchant_containers.insert(0x0010_DD03, (0x0010_DD04, 0x0010_DD05));
+
+        let bytes = encode_esm_index(&esm);
+        assert!(PACK_SCHEMA_VERSION >= 32);
+        let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
+        let s = &dec.npcs[&0x0010_DD01].stats;
+        assert!(s.parsed);
+        assert_eq!(s.special, [6, 5, 4, 3, 7, 5, 8]);
+        assert_eq!(s.skills[1], 64);
+        assert_eq!((s.barter_gold, s.karma, s.confidence, s.assistance), (300, -500.0, 3, 2));
+        assert_eq!(dec.weapons[&0x0010_DD02].combat, combat);
+        assert_eq!(dec.weapons[&0x0010_DD02].combat.projectile_count, 7);
+        assert_eq!(dec.merchant_containers.get(&0x0010_DD03), Some(&(0x0010_DD04, 0x0010_DD05)));
+    }
 }

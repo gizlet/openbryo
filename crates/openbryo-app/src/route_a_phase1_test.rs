@@ -256,7 +256,7 @@ fn drive_clinic_to_couch_test(
     let vigor = scene
         .activators
         .iter()
-        .find(|a| a.is_vigor_tester())
+        .find(|a| a.is_vigor_tester(esm))
         .ok_or("Vit-o-matic Vigor Tester activator missing in GSDocMitchellHouse")?;
     ppos = vigor.pos;
     let _ = director.on_activate(

@@ -1140,6 +1140,38 @@ impl ArgVal {
     }
 }
 
+/// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.
+pub fn scda_calls_function(bytecode: &[u8], op: u16) -> bool {
+    let mut pc = 0usize;
+    let len = bytecode.len();
+    while pc + 2 <= len {
+        let cur = u16_le(bytecode, pc);
+        pc += 2;
+        if cur == OP_REF {
+            pc += 2;
+            continue;
+        }
+        if cur == op {
+            return true;
+        }
+        if pc + 2 > len {
+            break;
+        }
+        let slen = u16_le(bytecode, pc) as usize;
+        pc += 2;
+        if cur == OP_BEGIN {
+            // `Begin` header length covers only the block header; continue into the body.
+            pc += slen.min(len.saturating_sub(pc));
+            continue;
+        }
+        if pc + slen > len {
+            break;
+        }
+        pc += slen;
+    }
+    false
+}
+
 /// Inspect all `Begin <block_type>` block IDs contained inside a compiled `SCDA` stream.
 pub fn inspect_scda_blocks(bytecode: &[u8]) -> Vec<u16> {
     let mut blocks = Vec::new();
@@ -3585,10 +3617,6 @@ fn exec_builtin_call(
                     }
                 }
                 if let Some(&pos) = esm.persistent_positions.get(&marker_id) {
-                    let p = openbryo_formats::math::Vec3::from_array(pos);
-                    if rpg.check_exterior_discoveries(false, p).is_some() {
-                        discovered_any = true;
-                    }
                     if let Some(&owner) = esm.door_owners.get(&marker_id) {
                         let (_, cell_name, _) =
                             crate::portal::describe_owner_at_pos(esm, owner, pos);
@@ -3870,9 +3898,17 @@ fn exec_builtin_call(
         }
         FN_GET_LOCKED => {
             // `REFR::XLOC` + `Lock`/`Unlock`/lockpicking state of the loaded door/container.
-            let locked = match rpg.world_snapshot.locks.get(&effective_target) {
-                Some(&(_, l)) => l,
-                None => rpg.lock_state(effective_target, None).1,
+            // Same-frame `Lock`/`Unlock` (runtime state) win over the per-tick snapshot.
+            let runtime_lock = rpg.script_locals.get(&(effective_target, 0xFF04)).is_some_and(|&v| v >= 1.0);
+            let locked = if rpg.unlocked_refs.contains(&effective_target) {
+                false
+            } else if runtime_lock {
+                true
+            } else {
+                match rpg.world_snapshot.locks.get(&effective_target) {
+                    Some(&(_, l)) => l,
+                    None => rpg.lock_state(effective_target, None).1,
+                }
             };
             if locked { 1.0 } else { 0.0 }
         }
@@ -4206,9 +4242,12 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_GET_LOCK_LEVEL => match rpg.world_snapshot.locks.get(&effective_target) {
-            Some(&(lvl, _)) => lvl as f64,
-            None => rpg.lock_state(effective_target, None).0 as f64,
+        FN_GET_LOCK_LEVEL => match rpg.script_locals.get(&(effective_target, 0xFF04)) {
+            Some(&v) if v >= 1.0 => (v - 1.0).round() as f64,
+            _ => match rpg.world_snapshot.locks.get(&effective_target) {
+                Some(&(lvl, _)) => lvl as f64,
+                None => rpg.lock_state(effective_target, None).0 as f64,
+            },
         },
         FN_GET_ARMOR_RATING => {
             if is_player {
@@ -7644,5 +7683,109 @@ mod tests {
         assert_eq!(rpg.item_count(PIPBOY_FORM_ID), 1);
         assert_eq!(rpg.item_count(0x0000_433F), 0);
         assert_eq!(rpg.container_contents[&0x0010_C099].len(), 1);
+    }
+
+    /// M12: NPC/container inventory, NPC `EquipItem`/`GetEquipped`, `REFR::XLOC` lock opcodes
+    /// and `PlaceAtMe` created references all act on real runtime state.
+    #[test]
+    fn m12_npc_inventory_locks_and_place_at_me_change_runtime_state() {
+        use openbryo_formats::esm::{ActorConditionState, WorldSnapshot};
+        const NPC_REF: u32 = 0x0010_E001;
+        const DOOR_REF: u32 = 0x0010_E002;
+        const STIM: u32 = 0x0001_5169;
+        const WEAP: u32 = 0x0010_E0AA;
+        const SPAWN_BASE: u32 = 0x0010_E0BB;
+        const OWNER: u32 = 0x0010_E0FF;
+        let mut esm = empty_esm();
+        // Real item bases so `LVLI`-aware AddItem rolling recognizes them as concrete items.
+        esm.miscs.insert(
+            STIM,
+            openbryo_formats::esm::MiscRecord {
+                form_id: STIM,
+                edid: "TestMedkit".into(),
+                full_name: "Medkit".into(),
+                model: None,
+                value: 10,
+                weight: 0.0,
+            },
+        );
+        let mut rpg = RpgState::default();
+        let mut snap = WorldSnapshot { loaded: true, ..Default::default() };
+        snap.actors.insert(
+            NPC_REF,
+            ActorConditionState { base_id: 0x0010_E101, items: vec![(STIM, 2)], ..Default::default() },
+        );
+        snap.locks.insert(DOOR_REF, (25, true));
+        rpg.world_snapshot = std::sync::Arc::new(snap);
+
+        let push_call = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(payload);
+        };
+        let push_set_from = |buf: &mut Vec<u8>, var_idx: u16, op: u16, params: &[u8]| {
+            let mut expr = vec![b' ', b'X'];
+            expr.extend_from_slice(&op.to_le_bytes());
+            expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            expr.extend_from_slice(params);
+            let mut pl = vec![b'f'];
+            pl.extend_from_slice(&var_idx.to_le_bytes());
+            pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+            pl.extend_from_slice(&expr);
+            push_call(buf, OP_SET, &pl);
+        };
+        let ref_and_count = |r: u8, n: i32| {
+            let mut v = vec![2, 0, b'r', r, 0, b'n'];
+            v.extend_from_slice(&n.to_le_bytes());
+            v
+        };
+        // refs: 1 = Stimpak, 2 = weapon, 3 = spawn base
+        let refs = [STIM, WEAP, SPAWN_BASE];
+
+        // --- NPC inventory (self = NPC_REF) ---
+        let mut bc = Vec::new();
+        push_call(&mut bc, FN_ADD_ITEM, &ref_and_count(1, 3));
+        push_set_from(&mut bc, 1, FN_GET_ITEM_COUNT, &[1, 0, b'r', 1, 0]);
+        push_call(&mut bc, FN_REMOVE_ITEM, &ref_and_count(1, 4));
+        push_set_from(&mut bc, 2, FN_GET_ITEM_COUNT, &[1, 0, b'r', 1, 0]);
+        push_call(&mut bc, FN_EQUIP_ITEM, &[1, 0, b'r', 2, 0]);
+        push_set_from(&mut bc, 3, FN_GET_EQUIPPED, &[1, 0, b'r', 2, 0]);
+        push_call(&mut bc, FN_PLACE_AT_ME, &ref_and_count(3, 2));
+        let ctx = ScriptContext { owner_id: OWNER, self_ref_id: NPC_REF, ..ScriptContext::default() };
+        let next0 = rpg.next_spawn_ref_id;
+        let rep = ScriptVm::execute(&bc, &refs, &esm, &mut rpg, &ctx);
+        assert!((rpg.script_locals[&(OWNER, 1)] - 5.0).abs() < 1e-3, "2 (CNTO) + 3 (AddItem)");
+        assert!((rpg.script_locals[&(OWNER, 2)] - 1.0).abs() < 1e-3, "RemoveItem 4 leaves 1");
+        assert!((rpg.script_locals[&(OWNER, 3)] - 1.0).abs() < 1e-3, "NPC GetEquipped after EquipItem");
+        assert_eq!(rpg.ref_equipped(NPC_REF), vec![WEAP]);
+        assert!(rep.equipped_items.contains(&(NPC_REF, WEAP)));
+        // PlaceAtMe 2: two created refs with fresh ids, recorded for the app to instantiate.
+        assert_eq!(rep.spawned_objects.len(), 2);
+        assert_eq!(rep.spawned_objects[0].new_ref_id, next0);
+        assert_eq!(rep.spawned_objects[1].new_ref_id, next0 + 1);
+        assert!(rep.spawned_objects.iter().all(|s| s.base_id == SPAWN_BASE && s.anchor_ref_id == NPC_REF));
+        assert_eq!(rpg.spawned_refs.get(&next0), Some(&SPAWN_BASE));
+        assert!(rpg.next_spawn_ref_id >= 0xFF00_0800);
+
+        // --- XLOC lock state (self = DOOR_REF) ---
+        let mut lb = Vec::new();
+        push_set_from(&mut lb, 1, FN_GET_LOCKED, &[0, 0]);
+        push_set_from(&mut lb, 2, FN_GET_LOCK_LEVEL, &[0, 0]);
+        push_call(&mut lb, FN_UNLOCK, &[0, 0]);
+        push_set_from(&mut lb, 3, FN_GET_LOCKED, &[0, 0]);
+        let mut lock75 = vec![1, 0, b'n'];
+        lock75.extend_from_slice(&75i32.to_le_bytes());
+        push_call(&mut lb, FN_LOCK, &lock75);
+        push_set_from(&mut lb, 4, FN_GET_LOCKED, &[0, 0]);
+        push_set_from(&mut lb, 5, FN_GET_LOCK_LEVEL, &[0, 0]);
+        let dctx = ScriptContext { owner_id: OWNER + 1, self_ref_id: DOOR_REF, ..ScriptContext::default() };
+        let _ = ScriptVm::execute(&lb, &[], &esm, &mut rpg, &dctx);
+        let v = |i: u16| rpg.script_locals[&(OWNER + 1, i)];
+        assert_eq!(v(1), 1.0, "XLOC locked");
+        assert_eq!(v(2), 25.0, "XLOC level");
+        assert_eq!(v(3), 0.0, "Unlock takes effect in the same frame");
+        assert_eq!(v(4), 1.0, "Lock re-locks");
+        assert_eq!(v(5), 75.0, "Lock level argument");
+        assert!(rpg.effective_lock(DOOR_REF, None).is_some());
     }
 }
