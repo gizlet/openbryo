@@ -1319,6 +1319,30 @@ impl ScriptDirector {
         out
     }
 
+    /// Both XTEL portals and moving leaves can own scripts. Use the source
+    /// placement's NAME instead of a localized name or the arrival door.
+    fn extend_door_scripts(
+        targets: &mut Vec<(u32, u32, u32, [f32; 3])>,
+        scene: &Scene, esm: &EsmIndex, rpg: &RpgState, event: u16,
+    ) {
+        let portals = scene.doors.iter().filter_map(|d| {
+            Some((d.form_id, *esm.door_bases.get(&d.form_id)?, d.pos))
+        });
+        let leaves = scene.swing_doors.iter().map(|d| (d.refr_form_id, d.base_id, d.pos));
+        for (id, base, pos) in portals.chain(leaves) {
+            let Some(object) = esm.base_objects.get(&base) else { continue };
+            let Some(sid) = object.script_id else { continue };
+            let Some(script) = esm.scripts.get(&sid) else { continue };
+            if &object.sig == b"DOOR" && !rpg.destroyed_refs.contains(&id)
+                && rpg.is_ref_enabled(esm, id)
+                && crate::script::has_event_block(&script.bytecode, event)
+                && !targets.iter().any(|t| t.0 == id)
+            {
+                targets.push((id, base, sid, pos.to_array()));
+            }
+        }
+    }
+
     /// Dispatch `Begin MenuMode <menu_id>` across active quest scripts and enabled scene object/actor
     /// scripts containing a `BLOCK_MENU_MODE` block (deduplicated by owner, with real `dt`).
     #[allow(clippy::too_many_arguments)]
@@ -1428,6 +1452,7 @@ impl ScriptDirector {
                 }
             }
         }
+        Self::extend_door_scripts(&mut ref_scripts, scene, esm, rpg, BLOCK_MENU_MODE);
         for (ref_id, base_id, script_id, pos) in ref_scripts {
             if !rpg.is_ref_enabled(esm, ref_id) {
                 continue;
@@ -2312,7 +2337,7 @@ impl ScriptDirector {
 
         let mut out = DirectorTickOutput::default();
 
-        // 1. Run `Begin OnLoad` once for scripted actors & activators in the loaded cell.
+        // 1. Run `Begin OnLoad` once for scripted references in the loaded cell.
         let mut onload_targets: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
         for a in &scene.actors {
             if !rpg.is_ref_enabled(esm, a.form_id) || rpg.dead_actors.contains(&a.form_id) {
@@ -2340,6 +2365,7 @@ impl ScriptDirector {
                 }
             }
         }
+        Self::extend_door_scripts(&mut onload_targets, scene, esm, rpg, BLOCK_ON_LOAD);
         for (ref_id, base_id, script_id, pos) in onload_targets {
             if !self.fired_onload.insert(ref_id) {
                 continue;
@@ -2493,7 +2519,7 @@ impl ScriptDirector {
                 self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
             }
 
-            // 2b. Tick `Begin GameMode` on scripted cell triggers, activators, and living actors!
+            // 2b. Tick `Begin GameMode` on scripted cell references and living actors.
             //     (Drives `VCG01DocMitchellCouchTriggerSCRIPT`, `VCG01DocMitchellChairTriggerSCRIPT`,
             //      `VCG01CasualHardcoreMessageSCRIPT`, `GSDocMitchellScript`, etc. natively!)
             let mut ref_scripts: Vec<(u32, u32, u32, [f32; 3])> = Vec::new();
@@ -2523,6 +2549,7 @@ impl ScriptDirector {
                     }
                 }
             }
+            Self::extend_door_scripts(&mut ref_scripts, scene, esm, rpg, BLOCK_GAME_MODE);
             for (ref_id, base_id, script_id, pos) in ref_scripts {
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
@@ -7377,6 +7404,73 @@ mod tests {
         state.equipped_weapon = None;
         assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
         assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
+    }
+
+    #[test]
+    fn portal_and_leaf_scripts_process_only_their_own_menu_choice() {
+        use crate::script::{FN_GET_BUTTON_PRESSED, FN_SHOW_MESSAGE, FN_GET_SELF};
+        use crate::scene::{DoorInstance, SwingDoorInstance};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, mut scene) = empty_test_world();
+        let base = 11;
+        esm.base_objects.insert(base, BaseObject {
+            form_id: base, sig: *b"DOOR", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+        });
+        let bytes = [
+            event_block(BLOCK_ON_LOAD, &[], &assign_call(b's', 1, FN_GET_SELF, &[])),
+            event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 1, 0])),
+            event_block(BLOCK_MENU_MODE, &[], &assign_call(b's', 2, FN_GET_SELF, &[])),
+            event_block(BLOCK_GAME_MODE, &[], &assign_call(b's', 3, FN_GET_BUTTON_PRESSED, &[])),
+        ].concat();
+        esm.scripts.insert(21, ScriptRecord {
+            form_id: 21, edid: String::new(), script_type: 0, ref_count: 1,
+            compiled_size: bytes.len() as u32, var_count: 3, bytecode: bytes, vars: vec![], refs: vec![301],
+        });
+        for id in [101, 103, 104, 105] {
+            if id != 105 { esm.door_bases.insert(id, base); }
+            scene.doors.push(DoorInstance {
+                form_id: id, name: String::new(), pos: Vec3::ZERO, aabb: Aabb::EMPTY,
+                dest_door_ref_id: 102, dest_pos: Vec3::ZERO, dest_rot: [0.; 3], dest_target: None,
+                dest_cell_name: String::new(), open_sound_path: None, lock: None, owner_id: None,
+            });
+        }
+        let leaf = SwingDoorInstance {
+            refr_form_id: 102, base_id: base, name: String::new(), pos: Vec3::X, rot: [0.; 3],
+            rot_z: 0., scale: 1., open_duration: 1., aabb: Aabb::EMPTY, open_sound_path: None,
+            close_sound_path: None, lock: None, owner_id: None, is_open: false,
+            open_progress: 0., parts: vec![],
+        };
+        scene.swing_doors.extend([leaf.clone(), leaf]);
+        let mut state = RpgState::default();
+        state.disabled_refs.insert(103);
+        state.destroyed_refs.insert(104);
+        let mut ai = RadiantAiState::default();
+        let mut dir = ScriptDirector::new();
+        dir.on_enter_cell(&scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.);
+        dir.dispatch_menu_mode(1001, 0.03, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.);
+        for id in [101, 102] {
+            assert_eq!(state.script_locals[&(id, 1)], id as f32);
+            assert_eq!(state.script_locals[&(id, 2)], id as f32);
+        }
+        for (id, button) in [(101, 1), (102, 4)] {
+            let action = dir.on_activate(id, base, PLAYER_REF_ID, &scene, &esm, &mut state,
+                &mut ai, &mut [], Vec3::ZERO, 12.);
+            assert!(action.activation_consumed);
+            assert_eq!(dir.pop_pending_mesg(), Some(301));
+            dir.notify_mesg_button(button);
+            dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut state, &mut ai, &mut []);
+            assert_eq!(state.script_locals[&(id, 3)], button as f32);
+            assert_eq!(state.script_locals[&(203 - id, 3)], -1.);
+            assert!(!dir.has_unconsumed_button_press());
+        }
+        let mut owners = vec![];
+        ScriptDirector::extend_door_scripts(&mut owners, &scene, &esm, &state, BLOCK_GAME_MODE);
+        assert_eq!(owners.iter().map(|v| v.0).collect::<Vec<_>>(), [101, 102]);
+        for id in [103, 104, 105] {
+            assert!(!state.script_locals.keys().any(|&(owner, _)| owner == id));
+        }
     }
 
     #[test]

@@ -59,7 +59,12 @@ impl Demonstration {
         let objective =
             if !w.scene.is_interior && w.world_edid == "Lucky38World" && active(v, quest, 25) {
                 25
-            } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 26) {
+            } else if w.scene.cell_form_id == Some(BASEMENT)
+                && (active(v, quest, 26)
+                    // The last INFO completes 26 on Begin and displays 27 on End.
+                    || (v.rpg.completed_objectives.contains(&(quest, 26))
+                        && !v.rpg.displayed_objectives.contains(&(quest, 27))))
+            {
                 26
             } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 27) {
                 27
@@ -112,7 +117,8 @@ pub(super) enum Floor {
 
 fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
     match objective {
-        5 => Some(Floor::Penthouse),
+        5 | 45 | 47 => Some(Floor::Penthouse),
+        40 | 42 => Some(Floor::Casino),
         10 | 20 if has_chip => Some(Floor::Penthouse),
         10 | 12 if !has_chip => Some(Floor::Casino),
         _ => None,
@@ -135,6 +141,19 @@ pub(super) fn elevator(v: &View<'_>, floor: Floor) -> Result<Option<(u32, Goal)>
         Floor::Casino if !w.scene.is_interior && w.world_edid == "Lucky38World" => PENTHOUSE_VICTOR,
         _ => return Ok(None),
     };
+    // The second House quest retires the operator and enables the door's
+    // own OnActivate script. Its menu has a different button order.
+    if v.stage("VDialogueLucky38Entrance") == 10 && !v.rpg.is_ref_enabled(v.esm, actor) {
+        let door = match floor {
+            Floor::Penthouse => CASINO_LIFT,
+            Floor::Casino => PENTHOUSE_LIFT,
+        };
+        let Some((goal @ (Goal::Door(_) | Goal::SwingDoor(_)), _)) = target(v, door, false, false)
+        else {
+            return Err(format!("Missing scripted elevator {door:08X}"));
+        };
+        return Ok(Some((door, goal)));
+    }
     let Some((goal @ Goal::Actor(index), _)) = target(v, actor, false, false) else {
         return Err(format!(
             "No available Lucky 38 elevator operator {actor:08X}"
@@ -298,6 +317,8 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
     assert_eq!(house_destination(10, true), Some(Floor::Penthouse));
     assert_eq!(house_destination(20, true), Some(Floor::Penthouse));
     assert_eq!(house_destination(25, false), None);
+    assert_eq!(house_destination(40, true), Some(Floor::Casino));
+    assert_eq!(house_destination(45, false), Some(Floor::Penthouse));
 }
 
 #[test]

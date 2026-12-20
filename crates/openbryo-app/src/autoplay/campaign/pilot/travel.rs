@@ -198,6 +198,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         // marker is still live. Follow the offered conversation first.
         "VMQYesMan01" => &[15, 10, 36, 50, 60, 70],
         "VMQHouse1" => &[12, 20, 25, 26, 27],
+        "VMQHouse3" => &[45, 47, 40, 42],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
         "VMQYesMan03" => &[100, 90, 80, 77],
@@ -460,7 +461,7 @@ impl Pilot {
         if let Some(waypoint) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(Some(waypoint));
         }
-        if q.edid == "VMQHouse1" {
+        if matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse3") {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
             }
