@@ -137,19 +137,59 @@ fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
 #[test]
 #[ignore = "requires OPENBRYO_DATA and OPENBRYO_LIFT_SAVE in the casino after Victor retires"]
 fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
-    let (file, before, save, pack, esm, vfs) = load_fixture("OPENBRYO_LIFT_SAVE");
-    assert_eq!(save.cell_spec, "Lucky38CasinoFloor01");
-    let mut state = save.into_rpg_state(&esm);
-    assert!(!state.is_ref_enabled(&esm, 0x15725f));
-    let casino = DoorCellTarget::Interior {
-        edid: save.cell_spec.clone(),
+    exercise_lift(false);
+}
+
+/// Start from the actual terminal-confirmation save, not a manufactured
+/// unlock. Unlike the main elevator, both private doors are moving leaves.
+#[test]
+#[ignore = "requires OPENBRYO_DATA and OPENBRYO_PRIVATE_LIFT_SAVE after the inner terminal"]
+fn private_lift_offers_only_the_opposite_floor_after_the_terminal_unlock() {
+    exercise_lift(true);
+}
+
+fn exercise_lift(private: bool) {
+    let key = if private {
+        "OPENBRYO_PRIVATE_LIFT_SAVE"
+    } else {
+        "OPENBRYO_LIFT_SAVE"
     };
+    let (file, before, save, pack, esm, vfs) = load_fixture(key);
+    let mut state = save.into_rpg_state(&esm);
     let penthouse = DoorCellTarget::Exterior {
         world_edid: "Lucky38World".into(),
         gx: -1,
         gy: 1,
     };
-    let mut target = casino.clone();
+    let casino = DoorCellTarget::Interior {
+        edid: "Lucky38CasinoFloor01".into(),
+    };
+    let control = DoorCellTarget::Interior {
+        edid: "Lucky38ControlRoom".into(),
+    };
+    let (mut target, expected_menu, steps) = if private {
+        assert_eq!(save.world_edid, "Lucky38World");
+        assert!(state.unlocked_refs.contains(&0x14b266));
+        (
+            penthouse.clone(),
+            0x14b260,
+            [
+                (0x14b266, 0x14b265, 2, 0x14b25f, control),
+                (0x166664, 0x166663, 1, 0x14b267, penthouse),
+            ],
+        )
+    } else {
+        assert_eq!(save.cell_spec, "Lucky38CasinoFloor01");
+        assert!(!state.is_ref_enabled(&esm, 0x15725f));
+        (
+            casino.clone(),
+            0x116a54,
+            [
+                (0x116a5b, 0x112069, 1, 0x116a55, penthouse),
+                (0x116a56, 0x112069, 4, 0x11206b, casino),
+            ],
+        )
+    };
     let mut pos = Vec3::from_array(save.pos);
     let mut cache = NifCache::new();
     let mut dir = ScriptDirector::new();
@@ -158,10 +198,7 @@ fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
     } else {
         UiLang::En
     };
-    for (door, button, marker, destination) in [
-        (0x116a5b, 1, 0x116a55, penthouse),
-        (0x116a56, 4, 0x11206b, casino),
-    ] {
+    for (door, expected_base, button, marker, destination) in steps {
         let (scene, _) = load_door_and_streamer_filtered(
             pack.as_ref(),
             &vfs,
@@ -183,7 +220,10 @@ fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
             pos,
             save.hour,
         );
-        let hit = if scene.is_interior {
+        // In play the first simulation tick populates the current world before
+        // the menu opens. A restored save has no live snapshot on its own.
+        dir.refresh_world_snapshot(&scene, &esm, &mut state, &ai, &actors, pos, true);
+        let hit = if scene.is_interior && !private {
             LookHit::Door(scene.doors.iter().position(|d| d.form_id == door).unwrap())
         } else {
             LookHit::SwingDoor(
@@ -195,7 +235,7 @@ fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
             )
         };
         let (id, base) = hit.activation_target(&scene, &esm).unwrap();
-        assert_eq!((id, base), (door, 0x112069));
+        assert_eq!((id, base), (door, expected_base));
         let event = dir.on_activate(
             id,
             base,
@@ -210,8 +250,11 @@ fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
         );
         assert!(event.activation_consumed && event.player_teleport.is_none());
         let message = dir.pop_pending_mesg().unwrap();
-        assert_eq!(message, 0x116a54);
+        assert_eq!(message, expected_menu);
         let menu = build_mesg_from_esm(&esm, message, lang, &state, scene.cell_form_id);
+        if private {
+            assert_eq!(menu.button_indices, [0, button]);
+        }
         let row = menu
             .button_indices
             .iter()
