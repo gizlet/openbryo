@@ -527,9 +527,17 @@ impl WorldActorRegistry {
         }
     }
 
+    fn exterior_in_range(terrain: &TerrainHeightMap, camera: Vec3, pos: Vec3) -> bool {
+        // The spawn camera can be at the far edge of a multi-tile window.
+        // Keep the proximity fallback for cells with no LAND, but never drop
+        // a placement on resident terrain because the spawn is far away.
+        let grid = crate::streaming::world_pos_to_grid(pos.x, pos.y);
+        terrain.cells().contains_key(&grid) || horiz_dist(camera, pos) <= 9800.0
+    }
+
     /// Determine whether a tracked placement belongs inside `scene`:
     /// - Interior: exact `cell_id` (or case-insensitive `cell_name`) match.
-    /// - Exterior: matching exterior worldspace AND within `9800u` horizontally of `scene`'s center.
+    /// - Exterior: matching worldspace and a loaded tile or nearby spawn camera.
     pub fn placement_matches_scene(
         placement: &ActorWorldPlacement,
         scene: &Scene,
@@ -564,9 +572,11 @@ impl WorldActorRegistry {
         if scene.is_interior {
             true
         } else {
-            let center = scene.default_camera.pos;
-            let p = Vec3::from_array(placement.pos);
-            horiz_dist(center, p) <= 9800.0
+            Self::exterior_in_range(
+                scene.collider.terrain(),
+                scene.default_camera.pos,
+                Vec3::from_array(placement.pos),
+            )
         }
     }
 
@@ -1581,6 +1591,17 @@ mod tests {
         assert_eq!(path[1].door_ref_id, 0xD003);
         assert_eq!(path[1].to_node, PortalNode::InteriorCell(0x0010_6185));
         assert_eq!(path[1].dest_cell_name, "GSProspectorSaloonInterior");
+    }
+
+    #[test]
+    fn resident_terrain_keeps_walkers_far_from_exterior_spawn() {
+        let mut terrain = TerrainHeightMap::default();
+        let camera = Vec3::new(0.0, -6000.0, 0.0);
+        let actor = Vec3::new(-150.0, 5300.0, 20.0);
+        assert!(!WorldActorRegistry::exterior_in_range(&terrain, camera, actor));
+        terrain.insert(-1, 1, vec![0.0; crate::terrain::GRID_VERTS.pow(2)]);
+        assert!(WorldActorRegistry::exterior_in_range(&terrain, camera, actor));
+        assert!(!WorldActorRegistry::exterior_in_range(&terrain, camera, Vec3::new(150.0, 5300.0, 0.0)));
     }
 
     #[test]
