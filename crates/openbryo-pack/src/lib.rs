@@ -17,6 +17,7 @@ pub mod obtex;
 pub mod obvid;
 pub mod obvox;
 pub mod optimize;
+pub mod package_dialogue;
 pub mod packer;
 pub mod patrol;
 pub mod runtime;

@@ -264,6 +264,11 @@ pub struct AmbientBarkEvent {
     pub voice_hint: Option<String>,
 }
 
+/// PTDT distance 0 uses the existing ordinary dialogue reach.
+pub(crate) fn dialogue_range(distance: i32) -> f32 {
+    if distance > 0 { distance as f32 } else { 220.0 }
+}
+
 /// Generic ForceGreet event emitted by `PACK_TYPE_DIALOGUE` once an NPC reaches talk range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForceGreetEvent {
@@ -333,6 +338,8 @@ pub struct PatrolArrival {
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
     pub force_greets: Vec<ForceGreetEvent>,
+    /// Topic-specific conversations and Say To requests await a matching INFO.
+    pub dialogue_packages: Vec<ForceGreetEvent>,
     pub package_scripts: Vec<PackageScriptEvent>,
     pub patrol_arrivals: Vec<PatrolArrival>,
     /// Actor `SCRI` package lifecycle transitions (`OnPackageStart`, `OnPackageDone`, `OnPackageEnd`, `OnPackageChange`).
@@ -932,6 +939,13 @@ impl RadiantAiState {
                 }
             }
 
+            // Preserve ordinary greetings (including old indexes with no PKDD).
+            // Only a specific topic or an explicit Say To needs a new dispatch.
+            let dialogue = chosen_pack.filter(|p| p.package_type == PACK_TYPE_DIALOGUE)
+                .and_then(|p| Some((p, *esm.package_dialogues.get(&p.form_id)?)))
+                .filter(|(_, d)| d.say_to || d.topic.is_some_and(|id| {
+                    esm.dialogue().topics.get(&id).is_none_or(|t| !t.edid.eq_ignore_ascii_case("GREETING"))
+                }));
             match pack_type {
                 PACK_TYPE_PATROL => {
                     if let Some(pack) = chosen_pack {
@@ -1018,7 +1032,18 @@ impl RadiantAiState {
                         self.actors[i].finish_route(actor, chosen_pack, &mut events);
                     }
                 }
+                PACK_TYPE_DIALOGUE if dialogue.is_some() => {
+                    let (pack, data) = dialogue.unwrap();
+                    self.step_package_dialogue(i, dt, pack, data, actor, rt, &actor_positions,
+                        player_foot_pos, scene, esm, rpg, &mut events);
+                }
                 PACK_TYPE_DIALOGUE => {
+                    // A missing NPC target or an old pack lacking PKDD cannot
+                    // turn an NPC-to-NPC conversation into a greeting to the PC.
+                    if chosen_pack.and_then(|p| p.target).is_some_and(|t| t.target_type != 0 || t.target_id != PLAYER_REF_ID) {
+                        rt.state = ActorAiState::Idle;
+                        continue;
+                    }
                     // Generic Bethesda ForceGreet (`PACK_TYPE_DIALOGUE`): walk to the player/marker
                     // and emit `ForceGreetEvent` once within talk radius!
                     let greet_range = if target_dist > 60 {
@@ -1456,6 +1481,92 @@ impl RadiantAiState {
         if rt.state == ActorAiState::Walk {
             rt.state = ActorAiState::Follow;
         }
+    }
+
+    /// Respect the exact marker even if it was moved or disabled after the
+    /// speaker entered the queue. A player-targeted package cannot follow a
+    /// stale reference into a different cell.
+    pub(crate) fn at_dialogue_location(
+        &self, pack: &PackageRecord, speaker: Vec3, scene: &Scene, esm: &EsmIndex,
+        rpg: &RpgState, actors: &[ActorRuntime],
+    ) -> bool {
+        let Some(loc) = pack.location else { return true };
+        match loc.loc_type {
+            0 if rpg.is_ref_enabled(esm, loc.loc_id) => {
+                let goal = self.resolve_ref_position(Some(loc.loc_id), &[], scene)
+                    .or_else(|| actors.iter().find(|a| a.form_id == loc.loc_id && a.is_alive_active()).map(|a| a.pos))
+                    .or_else(|| Self::persistent_travel_goal(pack, scene, esm));
+                goal.is_some_and(|p| speaker.sub(p).length() <= (loc.radius as f32).max(36.0))
+            }
+            1 => scene.cell_form_id == Some(loc.loc_id),
+            2 | 3 => true,
+            _ => false,
+        }
+    }
+
+    /// An interactive package can wait behind another prompt. Only its original
+    /// actor, still in the same package, may accept or retry it.
+    pub(crate) fn accept_package_dialogue(&mut self, index: usize, pack_id: u32) -> bool {
+        let Some(st) = self.actors.get_mut(index) else { return false };
+        if st.active_pack_id != Some(pack_id) || st.pack_done_emitted { return false; }
+        st.forcegreet_done = true;
+        st.pack_done_emitted = true;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_package_dialogue(
+        &mut self, i: usize, dt: f32, pack: &PackageRecord, data: openbryo_formats::esm::PackageDialogue,
+        actor: &ActorInstance, rt: &mut ActorRuntime, positions: &[(u32, u32, Vec3, bool)],
+        player: Vec3, scene: &Scene, esm: &EsmIndex, rpg: &RpgState, events: &mut RadiantTickEvents,
+    ) {
+        rt.state = ActorAiState::Idle;
+        if self.actors[i].pack_done_emitted || !rpg.is_ref_enabled(esm, actor.form_id)
+            || pack.location.is_some_and(|loc| !matches!(loc.loc_type, 0..=3)) { return; }
+        let Some(target) = pack.target.filter(|t| t.target_type == 0 && t.target_id != 0
+            && t.target_id != actor.form_id && t.count_or_dist >= 0) else { return };
+        let listener = if target.target_id == PLAYER_REF_ID {
+            player
+        } else {
+            if !rpg.is_ref_enabled(esm, target.target_id) { return; }
+            let Some(point) = positions.iter().find(|a| a.0 == target.target_id && a.3).map(|a| a.2)
+                .or_else(|| scene.activators.iter().find(|a| a.form_id == target.target_id
+                    && esm.talking_activators.contains_key(&a.base_id)).map(|a| a.pos)) else { return };
+            point
+        };
+        // A concrete PLDT is the speaker's position. PTDT independently
+        // constrains the listener. Never replace a missing marker with home.
+        let marker = pack.location.filter(|loc| loc.loc_type == 0);
+        if let Some(loc) = marker {
+            if !rpg.is_ref_enabled(esm, loc.loc_id) { return; }
+            let Some(goal) = self.resolve_ref_position(Some(loc.loc_id), positions, scene)
+                .or_else(|| Self::persistent_travel_goal(pack, scene, esm)) else { return };
+            let tolerance = (loc.radius as f32).max(36.0);
+            if rt.pos.sub(goal).length() > tolerance {
+                self.step_travel_or_escort(i, dt, goal, false, player, 115.0, tolerance, actor, rt, &scene.collider);
+                return;
+            }
+        } else if pack.location.is_some_and(|l| l.loc_type == 1 && scene.cell_form_id != Some(l.loc_id)) {
+            return;
+        }
+        let delta = listener.sub(rt.pos);
+        if !delta.length().is_finite() { return; }
+        let range = dialogue_range(target.count_or_dist);
+        if delta.length() > range {
+            if marker.is_none() {
+                self.step_travel_or_escort(i, dt, listener, false, player, 125.0, 36.0, actor, rt, &scene.collider);
+            }
+            return;
+        }
+        self.actors[i].clear_path();
+        let yaw = actor_facing_yaw_rad(delta.x, delta.y, actor.is_creature);
+        rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, yaw, dt * 6.0);
+        rt.update_aabb_public(actor);
+        // Face the listener within the authored field of view before proposing a line.
+        if data.fov > 0.0 && wrap_angle_rad(yaw - rt.yaw_rad).abs() > 0.5 * data.fov.to_radians() { return; }
+        events.dialogue_packages.push(ForceGreetEvent {
+            actor_idx: i, actor_form_id: actor.form_id, pack_id: pack.form_id,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
