@@ -16,6 +16,7 @@ mod kings;
 mod lake;
 mod lucky38;
 mod nellis;
+mod regulators;
 mod travel;
 mod warning;
 mod weather;
@@ -752,6 +753,12 @@ impl Pilot {
         }
         let mut pad = match (lake_input, goal) {
             (Some(pad), _) => pad,
+            (None, Goal::Shoot(point)) if threat.is_none() => {
+                match regulators::aim(v, rid, point, dt) {
+                    Some(pad) => pad,
+                    None => self.nav.approach(v, goal, dt)?,
+                }
+            }
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || fort::on_trail(rid) =>
@@ -941,6 +948,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     kings::check(esm);
     warning::check(esm);
     travel::check_strip_gates(esm);
+    regulators::check(esm);
     weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
