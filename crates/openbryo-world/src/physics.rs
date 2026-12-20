@@ -975,6 +975,8 @@ pub struct PlayerController {
     pub saved_stand_foot: Vec3,
     /// Last grounded foot position for interior void fall-through recovery.
     pub last_safe_foot: Vec3,
+    /// Number of interior fall-through recoveries since spawn.
+    pub void_recoveries: u32,
     /// FNV `HavokMaterial` byte of the surface currently supporting the player (0=Stone, 2=Dirt, 5=Metal, 9=Wood).
     pub ground_material: u8,
     /// Positive downward impact speed (u/s) recorded on the tick of landing from a fall (0.0 otherwise or when swimming).
@@ -1041,6 +1043,7 @@ impl PlayerController {
             seat_eye_z: foot.z + PLAYER_STAND_EYE,
             saved_stand_foot: foot,
             last_safe_foot: foot,
+            void_recoveries: 0,
             ground_material,
             landed_impact_speed: 0.0,
             is_swimming: false,
@@ -1486,6 +1489,7 @@ impl PlayerController {
         } else if is_interior && collider.terrain().is_empty() {
             if let Some(mz) = collider.min_z() {
                 if self.foot_pos.z < mz - 256.0 {
+                    self.void_recoveries = self.void_recoveries.saturating_add(1);
                     let mut safe = self.last_safe_foot;
                     if let Some((gz, _, mat)) =
                         collider.ground_height_below_with_mat(safe.x, safe.y, safe.z + 48.0, 256.0)
@@ -2164,6 +2168,7 @@ mod tests {
         pl2.grounded = false;
         pl2.vel = Vec3::new(0.0, 0.0, -900.0);
         pl2.step(1.0 / 60.0, MoveInput::default(), true, &col);
+        assert_eq!(pl2.void_recoveries, 1);
         assert!(pl2.grounded, "void recovery must re-ground player");
         assert!(
             pl2.foot_pos.sub(Vec3::ZERO).length() < 1.0,

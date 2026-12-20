@@ -222,7 +222,7 @@ pub fn run_test_pr15_authentic(
         .map(|w| w.form_id)
         .ok_or("WeapNVVarmintRifle missing from ESM")?;
     println!(
-        "[PASS 1/5] Authentic Zero-Glue Doc Clinic Locomotion: Stage 55->Tester {:.1}u, Stage 110->Exit {:.1}u (pure PKID + NAVM)",
+        "[PASS 1/5] Doc locomotion fixture with forced stages: Stage 55->Tester {:.1}u, Stage 110->Exit {:.1}u (pure PKID + NAVM)",
         tester_dist_walked, front_door_walked
     );
 

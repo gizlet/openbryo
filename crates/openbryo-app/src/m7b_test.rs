@@ -47,7 +47,7 @@ const PLAYABLE_WORLDS_EXPECTED: &[&str] = &[
 ];
 
 #[cfg(unix)]
-fn peak_rss_mib() -> f64 {
+pub(crate) fn peak_rss_mib() -> f64 {
     #[repr(C)]
     struct Timeval {
         tv_sec: i64,
@@ -92,7 +92,7 @@ fn peak_rss_mib() -> f64 {
 }
 
 #[cfg(not(unix))]
-fn peak_rss_mib() -> f64 {
+pub(crate) fn peak_rss_mib() -> f64 {
     0.0
 }
 

@@ -1,6 +1,6 @@
 //! Milestone M11 E2E Verification (`--test-m11`).
 //!
-//! Verifies all 6 pillars of Milestone M11 cleanly with ZERO hardcoded story glue:
+//! Includes forced stages, synthetic quest completion and seeded story globals.
 //! 1. Multi-Master DLC + GB18030 ZH `.esp` + `Vfs` BSA priority + local 24-bit DLC voice lookup
 //!    + `FN_IS_DLC_INSTALLED` + Pack v29 roundtrip (plus automatic live official DLC `.esm` checks
 //!    if `DeadMoney.esm` / `HonestHearts.esm` / `OldWorldBlues.esm` / `LonesomeRoad.esm` /
@@ -14,7 +14,7 @@
 //! 4. Major Side-Quests (`VMS01`, `VMS03`, `VMS12` Three-Card Bounty intact-head vs decapitated branch,
 //!    `VFSAtomicPimp`, `VMS18`, `VMS15`, `VMS55`, `VMS29`, `VMS30`, `VMS40`, `VMS45`),
 //!    Companions (`VNPCFollowers` + Boone/Veronica/Cass/Arcade/Raul/Lily/ED-E/Rex), and
-//!    4 Ending Variants (NCR, Caesar's Legion, Mr. House, Yes Man via `VEnding` / `VEndingBinks` +
+//!    4 staged ending fixtures (NCR, Caesar's Legion, Mr. House, Yes Man via `VEnding` / `VEndingBinks` +
 //!    real narrator `DIAL`/`INFO` `CTDA` evaluation).
 //! 5. Long-Save v14 stress (50 sequential Save/Load round-trips across all 17 previously dropped
 //!    `RpgState` fields + companions + dismembered corpses + DLC refs), Load-Order permutation
@@ -1305,10 +1305,10 @@ fn verify_pillar_3_bptd_gore_and_mali(
 }
 
 // ============================================================================
-// Pillar 4: Major Side-Quests, Companion Quests & 4 Ending Variants (Zero Glue)
+// Pillar 4: Major Side-Quests, Companion Quests & 4 staged ending fixtures
 // ============================================================================
 
-fn drive_quest_zero_glue(esm: &EsmIndex, edid: &str) -> Result<(u32, usize, usize), String> {
+fn check_forced_stages(esm: &EsmIndex, edid: &str) -> Result<(u32, usize, usize), String> {
     let q = esm
         .find_quest_by_edid(edid)
         .ok_or_else(|| format!("quest '{edid}' not found in ESM"))?;
@@ -1372,7 +1372,7 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
     ];
     let mut sq_stages_total = 0usize;
     for edid in side_quests {
-        let (_, st_n, _) = drive_quest_zero_glue(esm, edid)?;
+        let (_, st_n, _) = check_forced_stages(esm, edid)?;
         sq_stages_total += st_n;
     }
 
@@ -1428,7 +1428,7 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
     ];
     let mut comp_stages_total = 0usize;
     for edid in companion_quests {
-        let (_, st_n, _) = drive_quest_zero_glue(esm, edid)?;
+        let (_, st_n, _) = check_forced_stages(esm, edid)?;
         comp_stages_total += st_n;
     }
 
@@ -1577,7 +1577,7 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
     }
 
     println!(
-        "[PASS] 4. Zero-Glue Quests/Companions/4-Endings: {} side-quests ({} stages, VMS12 IsLimbGone verified), {} companion quests ({} stages), 4 distinct endings (NCR={} Legion={} House={} YesMan={}, binks={})",
+        "[PASS] 4. Forced quest stages and seeded narrator conditions: {} side-quests ({} stages, VMS12 IsLimbGone verified), {} companion quests ({} stages), 4 distinct slide sets (NCR={} Legion={} House={} YesMan={}, binks={})",
         side_quests.len(),
         sq_stages_total,
         companion_quests.len(),
@@ -2212,7 +2212,7 @@ pub fn run_test_m11(
     data_dir: &Path,
 ) -> Result<(), String> {
     let t0 = Instant::now();
-    println!("=== Milestone M11 E2E Verification (Multi-Master DLC, 108/108 ESM, BPTD Gore, Quests/4-Endings, Save v14) ===");
+    println!("=== Milestone M11 E2E Verification (Multi-Master DLC, 108/108 ESM, BPTD Gore, Quest and ending fixtures, Save v14) ===");
 
     verify_pillar_1_multi_master_and_dlc(data_dir)?;
     verify_pillar_2_all_108_signatures(packed, vfs, esm, data_dir)?;

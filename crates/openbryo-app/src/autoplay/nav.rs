@@ -1,0 +1,310 @@
+//! Navigation returns only stick deflections and buttons. A target is an index in
+//! the current scene, re-resolved by the objective policy on each tick.
+use super::{InputFrame, View};
+use crate::{camera_from_player, compute_look_hit_filtered, LookHit, Vec3};
+use openbryo_gfx::sdl::*;
+use openbryo_world::{navmesh::NavMeshGraph, rpg::relative_bearing_deg};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Goal {
+    Door(usize),
+    Actor(usize),
+    WorldItem(usize),
+    Container(usize),
+    Terminal(usize),
+    SwingDoor(usize),
+    Activator(usize),
+    Furniture(usize),
+    Reach(Vec3),
+    Follow(usize),
+    Shoot(Vec3),
+}
+
+impl Goal {
+    fn matches(self, hit: LookHit) -> bool {
+        match (self, hit) {
+            (Self::Door(i), LookHit::Door(j))
+            | (Self::WorldItem(i), LookHit::WorldItem(j))
+            | (Self::Container(i), LookHit::Container(j))
+            | (Self::Terminal(i), LookHit::Terminal(j))
+            | (Self::SwingDoor(i), LookHit::SwingDoor(j))
+            | (Self::Activator(i), LookHit::Activator(j))
+            | (Self::Furniture(i), LookHit::Furniture(j)) => i == j,
+            (Self::Actor(i), LookHit::Actor { index, dist }) => {
+                i == index && dist <= crate::ACTOR_INTERACT_REACH
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn dist(a: Vec3, b: Vec3) -> f32 {
+    (a.x - b.x).hypot(a.y - b.y)
+}
+
+fn stick(error: f32, speed: f32, dt: f32) -> f32 {
+    let x = error / (speed * dt);
+    if x.abs() < 0.08 {
+        0.0
+    } else {
+        x.signum() * x.abs().clamp(0.16, 1.0)
+    }
+}
+
+fn aim(frame: &mut InputFrame, w: &crate::ActiveWorld, target: Vec3, dt: f32) -> (f32, f32) {
+    let p = &w.player;
+    let eye = p.eye_pos();
+    let yaw = relative_bearing_deg(p.yaw_deg, eye, target);
+    let pitch = (target.z - eye.z).atan2(dist(eye, target)).to_degrees() - p.pitch_deg;
+    frame.rx = stick(yaw, 130.0, dt);
+    frame.ry = stick(-pitch, 100.0, dt);
+    (yaw, pitch)
+}
+
+#[derive(Default)]
+pub(super) struct Nav {
+    graph: NavMeshGraph,
+    id: Option<(Option<u32>, usize)>,
+    path: Vec<Vec3>,
+    index: usize,
+    planned: Option<Vec3>,
+    age: f32,
+    anchor: Option<Vec3>,
+    stationary: f32,
+    tries: u32,
+    last_block: Option<Vec3>,
+    escape: f32,
+    pub repaths: u32,
+    pub recoveries: u32,
+}
+
+impl Nav {
+    pub(super) fn approach(
+        &mut self,
+        view: &View<'_>,
+        goal: Goal,
+        dt: f32,
+    ) -> Result<InputFrame, String> {
+        let w = view.world.ok_or("Missing world")?;
+        let p = &w.player;
+        let s = &w.scene;
+        let foot = p.foot_pos;
+        let (target, reach) = match goal {
+            Goal::Door(i) => (s.doors[i].aabb.center(), crate::DOOR_INTERACT_REACH - 30.0),
+            Goal::WorldItem(i) => (
+                s.world_items[i].aabb.center(),
+                crate::ITEM_INTERACT_REACH - 30.0,
+            ),
+            Goal::Container(i) => (
+                s.containers[i].aabb.center(),
+                crate::CONT_INTERACT_REACH - 30.0,
+            ),
+            Goal::Terminal(i) => (
+                s.terminals[i].aabb.center(),
+                crate::ACTIVATOR_INTERACT_REACH - 30.0,
+            ),
+            Goal::SwingDoor(i) => (
+                s.swing_doors[i].aabb.center(),
+                crate::DOOR_INTERACT_REACH - 30.0,
+            ),
+            Goal::Activator(i) => (
+                s.activators[i].aabb.center(),
+                crate::ACTIVATOR_INTERACT_REACH - 30.0,
+            ),
+            Goal::Furniture(i) => (
+                s.furniture[i].aabb.center(),
+                crate::FURNITURE_INTERACT_REACH - 30.0,
+            ),
+            Goal::Actor(i) => (
+                w.runtimes[i].world_aabb.center(),
+                crate::ACTOR_INTERACT_REACH - 40.0,
+            ),
+            Goal::Reach(pos) => (pos, 22.0),
+            Goal::Follow(i) => (w.runtimes[i].pos, 150.0),
+            Goal::Shoot(pos) => (pos, 400.0),
+        };
+        let mut pad = InputFrame::default();
+        let distance = dist(foot, target);
+        let mut close = distance <= reach;
+        if close {
+            let (yaw, pitch) = aim(&mut pad, w, target, dt);
+            match goal {
+                Goal::Reach(_) | Goal::Follow(_) => {
+                    self.anchor = None;
+                    return Ok(InputFrame::default());
+                }
+                Goal::Shoot(_) => {
+                    let eye = p.eye_pos();
+                    let delta = target.sub(eye);
+                    let length = delta.length();
+                    let dir = delta.normalize_or_z();
+                    let blocked = s
+                        .collider
+                        .raycast_distance(eye, dir, (length - 5.0).max(0.0))
+                        .is_some()
+                        || w.runtimes.iter().any(|rt| {
+                            rt.is_alive_active()
+                                && dist(rt.world_aabb.center(), target) > 1.0
+                                && rt
+                                    .world_aabb
+                                    .expanded(4.0)
+                                    .intersects_ray(eye, dir, length)
+                                    .is_some()
+                        });
+                    if !blocked {
+                        self.anchor = None;
+                        pad.lt = 1.0;
+                        if yaw.abs() < 0.5 && pitch.abs() < 0.5 {
+                            pad.rt = 1.0;
+                        }
+                        return Ok(pad);
+                    }
+                    close = distance < 100.0;
+                }
+                _ => {
+                    if yaw.abs() > 3.0 || pitch.abs() > 3.0 {
+                        return Ok(pad);
+                    }
+                    let cam = camera_from_player(p, s, 70.0);
+                    let hit = compute_look_hit_filtered(
+                        &cam,
+                        s,
+                        &w.runtimes,
+                        &view.rpg.picked_up_refs,
+                        |id| view.rpg.is_ref_enabled(view.esm, id),
+                    );
+                    if goal.matches(hit) && !w.director.player_controls.activate_disabled {
+                        self.anchor = None;
+                        println!("[pad] A {goal:?} {hit:?} at {foot:?} range={distance:.1}");
+                        return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
+                    }
+                    close = distance < 60.0;
+                }
+            }
+        }
+        let id = (s.cell_form_id, s.navmeshes.len());
+        if self.id != Some(id) {
+            self.graph = NavMeshGraph::from_records(&s.navmeshes);
+            self.id = Some(id);
+            self.planned = None;
+            self.anchor = None;
+        }
+        self.age += dt;
+        if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
+            self.path = self.graph.find_path(foot, target);
+            self.index = 0;
+            self.planned = Some(target);
+            self.age = 0.0;
+            self.repaths += 1;
+            if self.repaths < 8 || self.tries > 0 {
+                println!(
+                    "[nav] {goal:?} from {foot:?} to {target:?} path[{}] {:?}",
+                    self.path.len(),
+                    &self.path[..self.path.len().min(6)]
+                );
+            }
+        }
+        while self.index < self.path.len() && dist(self.path[self.index], foot) < 35.0 {
+            self.index += 1;
+        }
+        let waypoint = if distance < reach {
+            target
+        } else {
+            self.path.get(self.index).copied().unwrap_or(target)
+        };
+        let yaw = relative_bearing_deg(p.yaw_deg, foot, waypoint);
+        pad.rx = stick(yaw, 130.0, dt);
+        pad.ry = stick(p.pitch_deg, 100.0, dt);
+        if yaw.abs() < 75.0 {
+            let speed = (distance / 55.0).clamp(0.28, 1.0);
+            pad.ly = if close {
+                0.0
+            } else {
+                -speed * yaw.to_radians().cos()
+            };
+            pad.lx = if close {
+                0.8
+            } else {
+                speed * yaw.to_radians().sin()
+            };
+        }
+        if self.anchor.is_none_or(|a| dist(foot, a) > 10.0) {
+            self.anchor = Some(foot);
+            self.stationary = 0.0;
+            if self.last_block.is_some_and(|b| dist(foot, b) > 180.0) {
+                self.tries = 0;
+                self.last_block = None;
+            }
+        } else if pad.ly.abs() > 0.35 || pad.lx.abs() > 0.35 {
+            self.stationary += dt;
+        }
+        if self.stationary > 1.5 {
+            self.stationary = 0.0;
+            self.last_block = Some(foot);
+            self.tries += 1;
+            self.recoveries += 1;
+            self.planned = None;
+            println!(
+                "[nav] stuck #{} goal={goal:?} at {foot:?} waypoint={waypoint:?}",
+                self.tries
+            );
+            match self.tries {
+                1 => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
+                2 | 3 => self.escape = 0.45,
+                _ => return Err(format!("NavStuck {goal:?} at {foot:?} next={waypoint:?}")),
+            }
+        }
+        if self.escape > 0.0 {
+            self.escape -= dt;
+            pad.lx = if self.tries == 2 { 1.0 } else { -1.0 };
+            pad.ly = 0.0;
+        }
+        Ok(pad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_objects_require_the_exact_crosshair_prompt() {
+        for (goal, hit) in [
+            (Goal::WorldItem(7), LookHit::WorldItem(7)),
+            (Goal::Container(7), LookHit::Container(7)),
+            (Goal::Terminal(7), LookHit::Terminal(7)),
+            (Goal::SwingDoor(7), LookHit::SwingDoor(7)),
+        ] {
+            assert!(goal.matches(hit));
+            assert!(!goal.matches(LookHit::None));
+            assert!(!goal.matches(LookHit::Door(7)));
+            assert!(!goal.matches(LookHit::Container(8)));
+        }
+    }
+
+    #[test]
+    fn only_the_visible_intended_index_is_accepted() {
+        assert!(Goal::Door(2).matches(LookHit::Door(2)));
+        assert!(!Goal::Door(2).matches(LookHit::Door(1)));
+        assert!(!Goal::Door(2).matches(LookHit::Activator(2)));
+        assert!(!Goal::Furniture(1).matches(LookHit::None));
+        let actor = LookHit::Actor {
+            index: 3,
+            dist: 220.0,
+        };
+        assert!(Goal::Actor(3).matches(actor));
+        assert!(!Goal::Follow(3).matches(actor));
+        assert!(!Goal::Actor(3).matches(LookHit::Actor {
+            index: 3,
+            dist: 400.0
+        }));
+    }
+    #[test]
+    fn turns_respect_pad_limits_and_dead_zone() {
+        let dt = 1.0 / 30.0;
+        assert_eq!(stick(180.0, 130.0, dt), 1.0);
+        assert_eq!(stick(-180.0, 130.0, dt), -1.0);
+        assert!(stick(0.5, 130.0, dt) >= 0.15);
+        assert_eq!(stick(0.01, 130.0, dt), 0.0);
+    }
+}

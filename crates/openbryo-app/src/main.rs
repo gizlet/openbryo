@@ -1,4 +1,5 @@
 mod authentic_polish_test;
+pub mod autoplay;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
@@ -227,6 +228,7 @@ const ACTOR_INTERACT_REACH: f32 = 270.0;
 const ACTOR_AIM_REACH: f32 = 1800.0;
 
 struct CliArgs {
+    autoplay: autoplay::Options,
     data_dir: PathBuf,
     cell: String,
     world: String,
@@ -373,6 +375,7 @@ impl CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
+    let mut autoplay = autoplay::Options::default();
     let mut data_dir: Option<PathBuf> = None;
     // Empty = the new-game start cell resolved from `FalloutNV.esm` after boot.
     let mut cell = String::new();
@@ -459,6 +462,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 print_usage();
                 process::exit(0);
             }
+            "--autoplay" => {
+                autoplay.select_route(&args.next().ok_or("missing --autoplay route")?)?;
+            }
+            "--record" => autoplay.record = Some(args.next().ok_or("missing record path")?.into()),
+            "--replay" => autoplay.replay = Some(args.next().ok_or("missing replay path")?.into()),
+            "--autoplay-seed" => autoplay.seed = Some(args.next().ok_or("missing seed")?.parse().map_err(|_| "invalid seed")?),
+            "--autoplay-timeout" => autoplay.timeout = Some(args.next().ok_or("missing timeout")?.parse().map_err(|_| "invalid timeout")?),
+            "--autoplay-present" => autoplay.present = args.next().ok_or("missing interval")?.parse().map_err(|_| "invalid interval")?,
+            "--autoplay-report" => autoplay.report = Some(args.next().ok_or("missing report path")?.into()),
+            "--fixed-dt" => autoplay.step = Some(args.next().ok_or("missing step")?.parse().map_err(|_| "invalid step")?),
             "--data" => {
                 let v = args.next().ok_or("--data requires a directory path")?;
                 data_dir = Some(PathBuf::from(v));
@@ -633,6 +646,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let data_dir = data_dir.ok_or("missing required --data <DIR>")?;
     Ok(CliArgs {
+        autoplay,
         data_dir,
         cell,
         world,
@@ -859,6 +873,14 @@ fn print_usage() {
            --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
            --save-dir <DIR>        Multi-slot saves & settings.json dir (default: $GIZLET_SAVE_DIR or ./saves)\n\
            --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
+           --autoplay <ROUTE>      Continuous New Game via gamepad (ch1, goodsprings, powder, ncr, legion, house, yesman)\n\
+           --fixed-dt <S>          Simulation seconds per frame (default 1/30)\n\
+           --autoplay-seed <N>     Reproducible RPG seed\n\
+           --autoplay-timeout <S>  Simulation limit (2400s for ch1, 21600s for longer routes)\n\
+           --autoplay-present <N>  Present every N frames (default 0)\n\
+           --autoplay-report <P>   Write JSON results, including evidence on failure\n\
+           --record <P>            Record gameplay (standalone) or autoplay input\n\
+           --replay <P>            Replay recorded input with checkpoint verification\n\
            --quick-start           Skip Main Title Screen and launch straight into --cell\n\
            --cheats                Enable optional F1 / L1+R1+Select / Pause Cheats & Trainer overlay\n\
            --esm <FILE.esm>        Override master ESM path while reading BSAs/Sound/Music from --data\n\
@@ -887,13 +909,13 @@ fn print_usage() {
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
            --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
-           --test-phase-b          Run automated Phase B Goodsprings Coverage, Terminal, Stealth, Campfire & Ghost Town Gunfight tests\n\
+           --test-phase-b          Check Goodsprings components including forced-stage combat\n\
            --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
-          --test-ch1-complete     Run automated Chapter 1 Complete E2E verification\n\
+          --test-ch1-complete     Check Chapter 1 component fixtures with a forced raid stage\n\
           --test-living-world     Run automated Living World NAVM, Radiant AI, MESG & Progression tests\n\
-          --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
+          --test-script-director  Check script director fixtures including forced VMS16b combat\n\
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
-          --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
+          --test-route-a-phase1   Check clinic scripts and staged quest waypoints\n\
           --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
           --test-engine-stage1    Run automated Generic Engine Stage 1 SCDA Opcodes, Light+Noise+Witness Stealth & Pickpocket tests\n\
           --test-engine-stage2    Run automated Generic Engine Stage 2 Weapon Mods (IMOD), Special Ammo (AMEF), Disguises & Hardcore tests\n\
@@ -902,7 +924,7 @@ fn print_usage() {
           --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
           --test-engine-b2        Run automated Engine Phase B.2 Multi-WRLD Worldspaces, Cross-World Portals, LOD & Pure Spawner tests\n\
           --test-engine-b3        Run automated Engine Phase B.3 XESP, Cell Respawn, Strip Fixes & .gzla Split-Pack tests\n\
-          --test-playthrough      Run automated M6 GECK Semantic Audit, Chapter 1 & 4-Faction Main-Story Playthrough tests\n\
+          --test-playthrough      Run M6 script and scene fixtures with forced quest stages\n\
           --audit-esm             Audit all WRLDs, CELLs, QUSTs, SCDA opcodes, XTEL doors, XESP chains, respawn flags & MAP markers\n\
           --audit-nifs            (With --audit-esm) parallel-parse every .nif in the VFS and verify 0 panics\n\
           split-assets            Subcommand: split packed Data/ into Gizlet OS Schema 4 .gzla archives + assets-manifest.json\n\
@@ -2288,6 +2310,7 @@ fn build_frontend_hud_state(
 
 #[allow(clippy::too_many_arguments)]
 fn show_loading_art(
+    present: bool,
     window: &SdlWindow,
     renderer: &mut Renderer,
     picker: &mut LoadingScreenPicker,
@@ -2297,6 +2320,9 @@ fn show_loading_art(
     vfs: &Vfs,
     tex_pack: Option<&openbryo_pack::obtex::TexturePack>,
 ) {
+    if !present {
+        return;
+    }
     let (dw, dh) = window.drawable_size();
     let (tex_path, loading_ui) = picker.next_screen(esm, lang, dest_name, vfs, tex_pack);
     renderer.render_loading_screen_art(dw, dh, lang, &tex_path, vfs, tex_pack, loading_ui);
@@ -6885,6 +6911,12 @@ fn main() {
     };
 
     let t_start = Instant::now();
+    let mut driver = autoplay::prepare(&mut args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(2);
+    });
+    let automated = driver.is_some();
+    let hidden_run = driver.as_ref().is_some_and(|d| !d.recording_live());
     let is_cli_only = args.is_cli_only();
     let is_screenshot = args.screenshot.is_some();
     let mut benchmark_profile = None;
@@ -6904,13 +6936,14 @@ fn main() {
         benchmark_profile = Some(dir);
         args.quick_start = true;
     }
-    let is_interactive_gui = !is_cli_only && !is_screenshot;
+    let is_interactive_gui = !is_cli_only && !is_screenshot && !hidden_run;
     let start_in_title_screen = args.title_screen
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
     let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
     let save_path = resolve_quick_load_path(args.save_dir.as_deref(), args.save_path.as_deref());
     let mut settings = UserSettings::load_from_dir(&save_dir);
+    if automated { settings.look_sensitivity = 1.0; }
     let mut lang = if args.lang_explicit {
         args.lang
     } else if settings.lang != "auto" {
@@ -7311,7 +7344,7 @@ fn main() {
             args.save_dir.as_deref(),
             args.save_path.as_deref(),
         ) {
-            eprintln!("Chapter 1 Complete E2E verification FAILED: {e}");
+            eprintln!("Chapter 1 component checks FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7337,7 +7370,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("Script Director E2E verification FAILED: {e}");
+            eprintln!("Script director fixtures FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7377,7 +7410,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification FAILED: {e}");
+            eprintln!("Route A Phase 1 clinic and waypoint fixtures FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7608,7 +7641,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("M6 Playthrough verification FAILED: {e}");
+            eprintln!("M6 script and scene checks FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7677,7 +7710,7 @@ fn main() {
         } else {
             let t_win = Instant::now();
             let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
-            win_cfg.hidden = is_screenshot || args.bench_frames != 0;
+            win_cfg.hidden = is_screenshot || hidden_run || args.bench_frames != 0;
             let (w, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -8062,6 +8095,7 @@ fn main() {
         AppOverlay::MainMenu(MainMenuState::open(&save_dir))
     } else {
         show_loading_art(
+            true,
             &window,
             &mut renderer,
             &mut loading_picker,
@@ -8347,7 +8381,10 @@ fn main() {
     let mut running = true;
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
-    let mut last_time = window.now_seconds();
+    let mut input = autoplay::input::InputHub::default();
+    let mut autoplay_exit = None;
+    if automated { input.sim_time = Some(0.0); }
+    let mut last_time = input.now_seconds(&window);
     let start_time = last_time;
     let mut frame_meter = frame_meter::FrameMeter::new(args.bench_frames);
     let mut current_fps = 0.0f64;
@@ -8490,7 +8527,22 @@ fn main() {
     let mut gib_rng: u32 = 0xD15B_CAFE;
 
     while running {
-        let now = window.now_seconds();
+        // This boundary follows the entire preceding tick, including every modal
+        // pop and the title-screen `continue`. Only the input adapter is writable.
+        let present = if let Some(driver) = driver.as_mut() {
+            let view = || autoplay::View {
+                world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
+                wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
+            };
+            match driver.advance(&args.autoplay, &mut input, &window, view()) {
+                Ok(Some(present)) => present,
+                end => {
+                    autoplay_exit = Some(driver.finish(&args.autoplay, end.err().as_deref(), view(), &mut renderer, hour));
+                    break;
+                }
+            }
+        } else { true };
+        let now = input.now_seconds(&window);
         let dt = ((now - last_time) as f32).clamp(0.0001, 0.05);
         last_time = now;
         let elapsed = (now - start_time) as f32;
@@ -8555,14 +8607,14 @@ fn main() {
                 | AppOverlay::Ending(_)
         );
 
-        while let Some(ev) = window.poll_event() {
+        while let Some(ev) = input.poll_event(&window) {
             match ev {
                 SdlEvent::Quit => running = false,
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if modal_open {
                         if in_chargen_name_row {
-                            let shift_down = window.key_down(SCANCODE_LSHIFT)
-                                || window.key_down(SCANCODE_RSHIFT);
+                            let shift_down = input.key_down(&window, SCANCODE_LSHIFT)
+                                || input.key_down(&window, SCANCODE_RSHIFT);
                             if scancode == SCANCODE_BACKSPACE {
                                 backspace_pressed = true;
                             } else if let Some(ch) = scancode_to_ascii(scancode, shift_down) {
@@ -8751,15 +8803,15 @@ fn main() {
                 SdlEvent::ControllerButtonDown { button } => {
                     let b = button as i32;
                     // Select + Start held together ALWAYS quits immediately on handhelds!
-                    if window.controller_button(CONTROLLER_BUTTON_BACK)
-                        && window.controller_button(CONTROLLER_BUTTON_START)
+                    if input.controller_button(&window, CONTROLLER_BUTTON_BACK)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_START)
                     {
                         running = false;
                     } else if args.cheats
                         && active_world.is_some()
-                        && window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
-                        && window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
-                        && window.controller_button(CONTROLLER_BUTTON_BACK)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_RIGHTSHOULDER)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_BACK)
                     {
                         toggle_cheats = true;
                     } else if modal_open {
@@ -8828,8 +8880,8 @@ fn main() {
         }
 
         // Select + Start held together exits cleanly on handhelds
-        if window.controller_button(CONTROLLER_BUTTON_BACK)
-            && window.controller_button(CONTROLLER_BUTTON_START)
+        if input.controller_button(&window, CONTROLLER_BUTTON_BACK)
+            && input.controller_button(&window, CONTROLLER_BUTTON_START)
         {
             break;
         }
@@ -8837,8 +8889,8 @@ fn main() {
         // Left Stick menu navigation with deadzone + repeat debounce (disabled in Lockpick where
         // Left Stick rotates the bobby pin continuously).
         if modal_open && !in_lockpick {
-            let lx = window.controller_axis(CONTROLLER_AXIS_LEFTX);
-            let ly = window.controller_axis(CONTROLLER_AXIS_LEFTY);
+            let lx = input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
+            let ly = input.controller_axis(&window, CONTROLLER_AXIS_LEFTY);
             let (su, sd, sl, sr) = menu_stick.update(dt, lx, ly);
             nav_up |= su;
             nav_down |= sd;
@@ -9149,6 +9201,7 @@ fn main() {
                 overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
             } else if let Some((ng_cell, ng_world)) = new_game_target {
                 show_loading_art(
+                    present,
                     &window,
                     &mut renderer,
                     &mut loading_picker,
@@ -9159,6 +9212,9 @@ fn main() {
                     tex_pack,
                 );
                 rpg = RpgState::new_game(&esm);
+                if let Some(seed) = args.autoplay.seed {
+                    rpg.rng_seed = seed;
+                }
                 rpg.is_hardcore = args.hardcore;
                 rpg.refresh_modifiers(&esm);
                 apply_weapon_override(&mut rpg);
@@ -9296,6 +9352,7 @@ fn main() {
                             sd.cell_spec.as_str()
                         };
                         show_loading_art(
+                            present,
                             &window,
                             &mut renderer,
                             &mut loading_picker,
@@ -9482,6 +9539,7 @@ fn main() {
 
             audio.pump(&window);
             if active_world.is_none() {
+                if !present { continue; }
                 let (dw, dh) = window.drawable_size();
                 let active_toast = toast_msg
                     .as_ref()
@@ -9668,8 +9726,8 @@ fn main() {
         }
 
         // Analog L2/R2 trigger edges for firing, V.A.T.S. execute, or Pip-Boy Local Map zoom
-        let r2_now = window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35;
-        let l2_now = window.controller_trigger(CONTROLLER_AXIS_TRIGGERLEFT) > 0.35;
+        let r2_now = input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35;
+        let l2_now = input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERLEFT) > 0.35;
         let in_pipboy_map = matches!(&overlay, AppOverlay::PipBoy(pb) if pb.tab == PipBoyTab::Map);
         if r2_now && !prev_r2_pressed {
             if !modal_open && !wakeup_active {
@@ -12713,17 +12771,17 @@ fn main() {
                 if nav_back {
                     close_overlay = true;
                 } else {
-                    let mut rot_axis = window.controller_axis(CONTROLLER_AXIS_LEFTX);
-                    if window.key_down(SCANCODE_A) || window.key_down(SCANCODE_LEFT) {
+                    let mut rot_axis = input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
+                    if input.key_down(&window, SCANCODE_A) || input.key_down(&window, SCANCODE_LEFT) {
                         rot_axis -= 1.0;
                     }
-                    if window.key_down(SCANCODE_D) || window.key_down(SCANCODE_RIGHT) {
+                    if input.key_down(&window, SCANCODE_D) || input.key_down(&window, SCANCODE_RIGHT) {
                         rot_axis += 1.0;
                     }
-                    let turning = window.key_down(SCANCODE_W)
-                        || window.key_down(SCANCODE_SPACE)
-                        || window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35
-                        || window.controller_button(CONTROLLER_BUTTON_A);
+                    let turning = input.key_down(&window, SCANCODE_W)
+                        || input.key_down(&window, SCANCODE_SPACE)
+                        || input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35
+                        || input.controller_button(&window, CONTROLLER_BUTTON_A);
                     match lp.step_localized(dt, rot_axis.clamp(-1.0, 1.0), turning, &esm, &mut rpg, lang.is_zh()) {
                         LockpickOutcome::InProgress => {}
                         LockpickOutcome::Unlocked { xp_awarded } => {
@@ -14360,6 +14418,7 @@ fn main() {
                 sd.cell_spec.as_str()
             };
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -14530,6 +14589,7 @@ fn main() {
                         "Mojave Wasteland"
                     };
                     show_loading_art(
+                        present,
                         &window,
                         &mut renderer,
                         &mut loading_picker,
@@ -14667,6 +14727,7 @@ fn main() {
         // Execute World Map Fast Travel from Pip-Boy Tab 4 (advancing game clock & transferring companions!)
         if let Some(ft_dest) = pending_world_fast_travel {
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -14821,6 +14882,7 @@ fn main() {
         // Trainer teleport only. Both Pip-Boy tabs use the validated marker destination above.
         if let Some((dest_cell, dest_world, dest_label)) = pending_cheat_teleport {
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -15040,16 +15102,16 @@ fn main() {
                 ));
             }
 
-            if window.key_down(SCANCODE_LEFTBRACKET) {
+            if input.key_down(&window, SCANCODE_LEFTBRACKET) {
                 hour = (hour - 4.0 * dt).rem_euclid(24.0);
             }
-            if window.key_down(SCANCODE_RIGHTBRACKET) {
+            if input.key_down(&window, SCANCODE_RIGHTBRACKET) {
                 hour = (hour + 4.0 * dt).rem_euclid(24.0);
             }
 
             // Smooth Aim/Zoom (Right Mouse or Gamepad L2) + smooth post-dialogue FOV/angle restore
             let aiming =
-                mouse_rmb_held || window.controller_trigger(CONTROLLER_AXIS_TRIGGERLEFT) > 0.25;
+                mouse_rmb_held || input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERLEFT) > 0.25;
             let target_aim = if aiming { 1.0 } else { 0.0 };
             vm_anim.aim_blend += (target_aim - vm_anim.aim_blend) * (dt * 12.0).min(1.0);
             if let Some(dc) = dialogue_cam {
@@ -15389,7 +15451,7 @@ fn main() {
 
             // Reload / Holster / Draw (`X` / `R`: tap = reload or draw/holster; hold ~0.45s = holster/draw)
             let reload_down = !ctrl_flags.fighting_disabled
-                && (window.controller_button(CONTROLLER_BUTTON_X) || window.key_down(SCANCODE_R));
+                && (input.controller_button(&window, CONTROLLER_BUTTON_X) || input.key_down(&window, SCANCODE_R));
             if reload_down {
                 reload_hold_secs += dt;
                 if !reload_hold_fired && reload_hold_secs >= 0.45 {
@@ -16200,6 +16262,7 @@ fn main() {
                                     "Mojave Wasteland"
                                 };
                                 show_loading_art(
+                                    present,
                                     &window,
                                     &mut renderer,
                                     &mut loading_picker,
@@ -16878,8 +16941,8 @@ fn main() {
 
             // Controller look (scaled by live Look Sensitivity setting; respects `looking_disabled`!)
             if !wakeup_active && !ctrl_flags.looking_disabled {
-                let rx = window.controller_axis(CONTROLLER_AXIS_RIGHTX);
-                let ry = window.controller_axis(CONTROLLER_AXIS_RIGHTY);
+                let rx = input.controller_axis(&window, CONTROLLER_AXIS_RIGHTX);
+                let ry = input.controller_axis(&window, CONTROLLER_AXIS_RIGHTY);
                 let dyaw = rx * 130.0 * settings.look_sensitivity * dt;
                 let dpitch = -(ry * 100.0 * settings.look_sensitivity * dt);
                 player.yaw_deg += dyaw;
@@ -16894,36 +16957,36 @@ fn main() {
             let mut fly_v = 0.0f32;
 
             if !ctrl_flags.movement_disabled {
-                if window.key_down(SCANCODE_W) {
+                if input.key_down(&window, SCANCODE_W) {
                     fwd_in += 1.0;
                 }
-                if window.key_down(SCANCODE_S) {
+                if input.key_down(&window, SCANCODE_S) {
                     fwd_in -= 1.0;
                 }
-                if window.key_down(SCANCODE_D) {
+                if input.key_down(&window, SCANCODE_D) {
                     strafe_in += 1.0;
                 }
-                if window.key_down(SCANCODE_A) {
+                if input.key_down(&window, SCANCODE_A) {
                     strafe_in -= 1.0;
                 }
                 if !player.walk_mode || player.is_swimming {
-                    if window.key_down(SCANCODE_SPACE)
-                        || window.controller_button(CONTROLLER_BUTTON_Y)
-                        || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
+                    if input.key_down(&window, SCANCODE_SPACE)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_Y)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_RIGHTSHOULDER)
                     {
                         fly_v += 1.0;
                     }
-                    if window.key_down(SCANCODE_LCTRL)
-                        || window.key_down(SCANCODE_RCTRL)
-                        || window.key_down(SCANCODE_Q)
-                        || window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
+                    if input.key_down(&window, SCANCODE_LCTRL)
+                        || input.key_down(&window, SCANCODE_RCTRL)
+                        || input.key_down(&window, SCANCODE_Q)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER)
                     {
                         fly_v -= 1.0;
                     }
                 }
 
-                fwd_in -= window.controller_axis(CONTROLLER_AXIS_LEFTY);
-                strafe_in += window.controller_axis(CONTROLLER_AXIS_LEFTX);
+                fwd_in -= input.controller_axis(&window, CONTROLLER_AXIS_LEFTY);
+                strafe_in += input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
             }
 
             let moving_mag = (fwd_in * fwd_in + strafe_in * strafe_in).sqrt().min(1.0);
@@ -16940,9 +17003,9 @@ fn main() {
             if toggle_crouch && player.walk_mode && !player.is_seated && !wakeup_active {
                 crouch_toggled = !crouch_toggled;
             }
-            let sprint_held = window.key_down(SCANCODE_LSHIFT)
-                || window.key_down(SCANCODE_RSHIFT)
-                || (player.walk_mode && window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER));
+            let sprint_held = input.key_down(&window, SCANCODE_LSHIFT)
+                || input.key_down(&window, SCANCODE_RSHIFT)
+                || (player.walk_mode && input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER));
             if sprint_held && moving_mag > 0.15 {
                 crouch_toggled = false;
             }
@@ -18836,7 +18899,7 @@ fn main() {
         audio.pump(&window);
 
         let mut rendered_ingame_video = false;
-        if !return_to_main_menu {
+        if present && !return_to_main_menu {
             if let AppOverlay::IntroVideo(vid) = &mut overlay {
                 let (dw, dh) = window.drawable_size();
                 let active_toast = toast_msg
@@ -19546,6 +19609,7 @@ fn main() {
                 dynamic_props: &dynamic_prop_draws,
             };
 
+            if !present { continue; }
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
 
@@ -19622,19 +19686,27 @@ fn main() {
         }
     }
 
+    if let Some(driver) = driver.as_mut().filter(|_| autoplay_exit.is_none()) {
+        let view = autoplay::View {
+            world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
+            wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
+        };
+        autoplay_exit = Some(driver.on_quit(&args.autoplay, view, &mut renderer, hour));
+    }
     audio.shutdown(&window);
     if let Some(owned_dir) = benchmark_profile {
         if let Err(e) = std::fs::remove_dir_all(owned_dir) {
             eprintln!("failed to remove isolated benchmark profile: {e}");
         }
         match frame_meter.report() {
-            Ok(stats) => println!("{stats}"),
+            Ok(stats) => println!("{stats} peak_rss_mib={:.2}", m7b_test::peak_rss_mib()),
             Err(e) => {
                 eprintln!("frame benchmark failed: {e}");
                 process::exit(1);
             }
         }
     }
+    if let Some(code) = autoplay_exit { process::exit(code); }
 }
 
 /// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
@@ -20074,6 +20146,9 @@ fn emit_dismemberment_vfx(
         decal_ring.push(dec, max_decals);
     }
 }
+
+#[cfg(test)]
+mod autoplay_guard_tests;
 
 #[cfg(test)]
 mod tests {
