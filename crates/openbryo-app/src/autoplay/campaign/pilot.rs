@@ -33,6 +33,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
     pub(super) returns: super::returns::Returns,

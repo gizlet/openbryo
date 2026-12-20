@@ -13,6 +13,60 @@ const TERMINAL: u32 = 0x0012_7eb8;
 const TERMINAL_EXIT: u32 = 0x000f_e977;
 pub(super) const ADMISSION: u32 = 50;
 
+// Quest 10 stays visible alongside its later diplomatic objectives. Observe
+// the actual assignment, door state and package dialogue on play and replay.
+#[derive(PartialEq)]
+pub(super) struct Observation {
+    assignment: Option<i32>,
+    caps: u32,
+    door: Option<(bool, bool)>,
+    dialogue: Option<(u32, u32)>,
+    argument: Option<(u32, u8)>,
+}
+
+impl super::Pilot {
+    pub(in super::super) fn observe_kings(&mut self, v: &View<'_>, q: &QuestRecord, frame: u64) {
+        let Some(w) = v.world else { return };
+        let assignment = super::objective(v, q)
+            .filter(|o| active(v, q.form_id, o.index))
+            .map(|o| o.index);
+        let door = w
+            .scene
+            .swing_doors
+            .iter()
+            .find(|d| d.refr_form_id == STAGE_DOOR)
+            .map(|d| {
+                (
+                    v.rpg.effective_lock(STAGE_DOOR, d.lock).is_some(),
+                    d.is_open,
+                )
+            });
+        let dialogue = match v.overlay {
+            crate::AppOverlay::Dialogue(d) => {
+                d.current_info_id.map(|info| (d.speaker_ref_id, info))
+            }
+            _ => None,
+        };
+        let argument = w
+            .director
+            .current_scene_line
+            .as_ref()
+            .filter(|line| line.started && line.topic_id == 0x0015_63e9)
+            .map(|line| (line.info_form_id, line.response_num));
+        let sample = Observation {
+            assignment,
+            caps: v.rpg.caps,
+            door,
+            dialogue,
+            argument,
+        };
+        if self.kings.as_ref() != Some(&sample) {
+            println!("[kings] f={frame} assignment={assignment:?} caps={} door(locked,open)={door:?} speaker/info={dialogue:X?} argument={argument:X?}",sample.caps);
+            self.kings = Some(sample);
+        }
+    }
+}
+
 fn needs_admission(v: &View<'_>) -> bool {
     v.world.is_some_and(|w| {
         w.scene.swing_doors.iter().any(|door| {
