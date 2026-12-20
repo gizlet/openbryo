@@ -499,6 +499,9 @@ pub fn run_test_m9a(
         let hostile_npc = make_test_actor(10, Vec3::new(0.0, 0.0, 0.0), false, true);
         let rpg0 = RpgState::default();
         let mut rts = ActorRuntime::from_scene_actors(&[hostile_npc.clone()], &rpg0);
+        // M12: hostility is faction/script driven; this synthetic actor has no FACT data, so put it
+        // in combat with the player the way `StartCombat Player` does.
+        rts[0].combat_target = Some(openbryo_world::script::PLAYER_REF_ID);
         for _ in 0..6 {
             let _ = step_actors_ai(
                 0.05,

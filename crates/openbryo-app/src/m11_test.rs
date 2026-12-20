@@ -1596,8 +1596,10 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
 // ============================================================================
 
 fn verify_pillar_5_save_v14_and_compat(esm: &EsmIndex) -> Result<(), String> {
-    if SAVE_FORMAT_VERSION != 14 {
-        return Err(format!("expected SAVE_FORMAT_VERSION == 14, got {SAVE_FORMAT_VERSION}"));
+    // M12 bumped SaveData to v15 (runtime factions, created refs, NPC equipment, RNG seed);
+    // v14 and older saves still load through the backward-compatible defaults.
+    if SAVE_FORMAT_VERSION != 15 {
+        return Err(format!("expected SAVE_FORMAT_VERSION == 15, got {SAVE_FORMAT_VERSION}"));
     }
 
     let mut rpg = RpgState::new_game(esm);

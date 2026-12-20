@@ -2707,6 +2707,8 @@ pub const CTDA_GET_SHOULD_ATTACK: u16 = 66;
 pub const CTDA_GET_IS_ALERTED: u16 = 91;
 pub const CTDA_GET_KNOCKED_STATE: u16 = 107;
 pub const CTDA_GET_CURRENT_AI_PACKAGE: u16 = 110;
+/// `GetWeaponAnimType` (confirmed on `FalloutNV.esm`: compiled as opcode `0x106C`).
+pub const CTDA_GET_WEAPON_ANIM_TYPE: u16 = 108;
 pub const CTDA_GET_OPEN_STATE: u16 = 157;
 pub const CTDA_GET_IS_CURRENT_PACKAGE: u16 = 161;
 pub const CTDA_IS_SNEAKING: u16 = 286;
@@ -2722,7 +2724,7 @@ pub fn note_unimplemented_ctda(func_id: u16) -> bool {
     let bit = 1u64 << (idx % 64);
     let prev = UNIMPLEMENTED_CTDA_LOGGED[idx / 64].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
     if prev & bit == 0 {
-        eprintln!("[ctda] unimplemented condition function {func_id}: evaluating as 0");
+        eprintln!("[ctda] condition function {func_id} unimplemented or lacking runtime data: evaluating as 0");
         true
     } else {
         false
@@ -3000,7 +3002,8 @@ fn eval_condition_inner(
                         let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
                         (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
                     }
-                    _ => return None,
+                    // Either reference is not loaded near the player: treat as far away.
+                    _ => 1_000_000.0,
                 }
             }
         }
@@ -3127,6 +3130,11 @@ fn eval_condition_inner(
             if subj_state.map(|s| s.alerted || s.in_combat).unwrap_or(false) { 1.0 } else { 0.0 }
         }
         CTDA_GET_KNOCKED_STATE => subj_state.map(|s| s.knocked_state as f32).unwrap_or(0.0),
+        CTDA_GET_WEAPON_ANIM_TYPE => match subj_state {
+            // Equipped weapon `DNAM` animation type; unarmed / no weapon reads as `0` (Hand to Hand).
+            Some(s) if !subj_is_player => s.weapon_anim_type.max(0) as f32,
+            _ => return None,
+        },
         CTDA_IS_SNEAKING => {
             let sn = if subj_is_player {
                 ctx.world.player_sneaking
