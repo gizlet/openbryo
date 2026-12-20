@@ -117,13 +117,46 @@ impl Narration {
     }
 }
 
+// The same pledge has four separate result branches. In particular Legion
+// objective 22 targets Pearl too, but asks for the opposite outcome.
+pub(super) fn boomer_assignment(edid: &str) -> Option<(i32, i32)> {
+    match edid {
+        "VMS23" => Some((10, 30)),
+        "VMQHouse3" => Some((40, 45)),
+        "VMQ02" => Some((20, 25)),
+        "VMQYesMan02" => Some((20, 22)),
+        _ => None,
+    }
+}
+
+// The result of a pledge can coexist with the optional hostile objective.
+// Only consider objectives actually displayed and uncompleted this frame.
+pub(super) fn preferred_live(edid: &str, live: impl Iterator<Item = i32>) -> Option<i32> {
+    let report = boomer_assignment(edid).map(|(_, index)| index);
+    let mut first = None;
+    for index in live {
+        first.get_or_insert(index);
+        if report.is_none() || report == Some(index) {
+            return Some(index);
+        }
+    }
+    first
+}
+
+#[derive(Clone, Copy, Default)]
+struct Observations {
+    first: Option<(i32, u64)>,
+    current: Option<(i32, u64)>,
+    pledge: Option<(i32, u64)>,
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) chapter: bool,
     pub(super) index: usize,
     // One entry per position in the immutable quest itinerary. Several quests
     // can have active objectives before the previous quest has finished.
-    objectives: Vec<Option<(i32, u64)>>,
+    objectives: Vec<Observations>,
     pub(super) battle: Vec<(i32, u64)>,
     pub(super) faction_slide: bool,
     pub(super) conclusion: bool,
@@ -135,6 +168,7 @@ pub(super) struct Sample {
     pub(super) active_objective: Option<i32>,
     pub(super) completed: bool,
     pub(super) completion_stage: bool,
+    pub(super) stage: u16,
     pub(super) failed: bool,
 }
 
@@ -159,7 +193,15 @@ impl Evidence {
     }
 
     pub(super) fn observed(&self, index: usize) -> Option<(i32, u64)> {
-        self.objectives.get(index).copied().flatten()
+        self.objectives.get(index)?.current
+    }
+
+    pub(super) fn first_observed(&self, index: usize) -> Option<(i32, u64)> {
+        self.objectives.get(index)?.first
+    }
+
+    pub(super) fn pledge(&self, index: usize) -> Option<(i32, u64)> {
+        self.objectives.get(index)?.pledge
     }
 
     pub(super) fn record_live(&mut self, route: Route, index: usize, frame: u64, objective: i32) {
@@ -172,10 +214,14 @@ impl Evidence {
         {
             return;
         }
-        self.objectives.resize(len, None);
+        self.objectives.resize(len, Observations::default());
         let entry = &mut self.objectives[index];
-        if entry.is_none_or(|(id, _)| id != objective) {
-            *entry = Some((objective, frame));
+        entry.first.get_or_insert((objective, frame));
+        if entry.current.is_none_or(|(id, _)| id != objective) {
+            entry.current = Some((objective, frame));
+        }
+        if boomer_assignment(route.quests()[index]).is_some_and(|(_, report)| report == objective) {
+            entry.pledge.get_or_insert((objective, frame));
         }
     }
 
@@ -196,6 +242,16 @@ impl Evidence {
                 return Err(format!(
                     "{current} completed without prior live objective or successful QSDT stage"
                 ));
+            }
+            // House's successful alliance has a distinct stage from the
+            // alternative resolution. A simultaneous 42 is no proof of 45.
+            if current == "VMQHouse3"
+                && sample.stage == 100
+                && self
+                    .pledge(self.index)
+                    .is_none_or(|(id, at)| id != 45 || at >= frame)
+            {
+                return Err("VMQHouse3 stage 100 without earlier live pledge objective 45".into());
             }
             self.index += 1;
         } else if let Some(objective) = sample.active_objective {
@@ -349,6 +405,7 @@ mod tests {
             completion_stage: true,
             active_objective: Some(10),
             failed: false,
+            stage: 100,
         };
         assert!(e.quest(Route::Ncr, 7, complete()).is_err());
         e.chapter = true;
@@ -389,6 +446,59 @@ mod tests {
         assert!(e
             .ending(Route::Ncr, &[Route::Ncr], 61., true, None, true)
             .is_err());
+    }
+
+    #[test]
+    fn a_parallel_hostile_objective_cannot_prove_the_alliance() {
+        let route = Route::House;
+        let index = route
+            .quests()
+            .iter()
+            .position(|&q| q == "VMQHouse3")
+            .unwrap();
+        let mut e = Evidence {
+            chapter: true,
+            index,
+            ..Default::default()
+        };
+        let finish = || Sample {
+            completed: true,
+            completion_stage: true,
+            stage: 100,
+            ..Default::default()
+        };
+        e.record_live(route, index, 4, 40);
+        e.record_live(route, index, 9, 42);
+        assert_eq!(e.pledge(index), None);
+        assert!(e.quest(route, 10, finish()).is_err());
+        let live = preferred_live("VMQHouse3", [42, 45].into_iter()).unwrap();
+        assert_eq!(live, 45);
+        e.record_live(route, index, 11, live);
+        assert!(e.quest(route, 11, finish()).is_err());
+        e.record_live(route, index, 12, live);
+        assert_eq!(e.first_observed(index), Some((40, 4)));
+        assert_eq!(e.observed(index), Some((45, 11)));
+        assert_eq!(e.pledge(index), Some((45, 11)));
+        e.quest(route, 13, finish()).unwrap();
+        assert_eq!(e.checkpoint(route), "VMQHouse4");
+    }
+
+    #[test]
+    fn pledge_preference_never_creates_an_objective() {
+        for (edid, other, report) in [
+            ("VMQHouse3", 42, 45),
+            ("VMQ02", 22, 25),
+            ("VMQYesMan02", 28, 22),
+            ("VMS23", 35, 30),
+        ] {
+            assert_eq!(preferred_live(edid, [].into_iter()), None);
+            assert_eq!(preferred_live(edid, [other].into_iter()), Some(other));
+            assert_eq!(
+                preferred_live(edid, [other, report].into_iter()),
+                Some(report)
+            );
+        }
+        assert_eq!(preferred_live("VMQTops", [42, 45].into_iter()), Some(42));
     }
 
     #[test]

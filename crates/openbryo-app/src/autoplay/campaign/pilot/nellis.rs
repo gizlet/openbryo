@@ -1,5 +1,6 @@
 //! Each faction can ask for support from Pearl behind a locked gate. Follow the
 //! normal entrance and its conversations before asking her for support.
+use super::super::evidence::boomer_assignment as assignment;
 use super::{active, dist, target, Goal, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
 
@@ -19,18 +20,6 @@ const PATIENTS: [(u32, u32, u8); 3] = [
     (0x0010_09f5, 0x0010_09fe, 50),
     (0x0010_09f4, 0x0010_09ff, 60),
 ];
-
-// The same pledge has four separate result branches. In particular Legion
-// objective 22 targets Pearl too, but asks for the opposite outcome.
-fn assignment(edid: &str) -> Option<(i32, i32)> {
-    match edid {
-        "VMS23" => Some((10, 30)),
-        "VMQHouse3" => Some((40, 45)),
-        "VMQ02" => Some((20, 25)),
-        "VMQYesMan02" => Some((20, 22)),
-        _ => None,
-    }
-}
 
 fn request(
     edid: &str,
@@ -162,7 +151,7 @@ pub(super) fn prompt(
     let record = v.esm.messages.get(&message)?;
     if v.rpg.skill(crate::Skill::Medicine) < threshold
         || local(v, target, "PlayerMayAttempt") != Some(1.)
-        || record.cleaned_desc() != m.body
+        || !m.matches_record(record)
         || local(v, target, "BoomerHealed") != Some(0.)
     {
         return None;

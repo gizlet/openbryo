@@ -1,0 +1,127 @@
+//! The casino's XTEL records describe the physical paths, but activation
+//! opens a scripted floor selector. Its row numbers vary by source floor.
+use super::{active, lucky38, republic::omertas, row, Goal, InputFrame, View};
+use openbryo_formats::esm::QuestRecord;
+use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
+
+const STORY: u32 = 0x110a63;
+const KEY: u32 = 0x11c54a;
+const BASE: u32 = 0x10ddbc;
+const MENU: u32 = 0x10ddbd;
+const MAIN: u32 = 0x10cc8f;
+const LOWER: u32 = 0x10d629;
+const SUITES: u32 = 0x10da71;
+const LIFTS: [(u32, u32); 4] = [
+    (0x10d6ac, MAIN),
+    (0x10d6ae, MAIN),
+    (0x10ddb4, SUITES),
+    (0x10da76, LOWER),
+];
+
+pub(super) fn lift_door(id: u32) -> bool {
+    LIFTS.iter().any(|&(rid, _)| rid == id)
+}
+
+// The final target may be an actor on another floor. Remember the actual
+// lift for its menu and retry budget. Other portals keep the normal QSTA.
+pub(super) fn owner(v: &View<'_>, goal: Goal) -> Option<u32> {
+    let Goal::Door(i) = goal else { return None };
+    let w = v.world?;
+    let id = w.scene.doors.get(i)?.form_id;
+    lift_door(id).then_some(id)
+}
+
+fn floor(source: u32, has_key: bool, ledger: bool, live: impl Fn(i32) -> bool) -> Option<usize> {
+    // Troike's original lead stays active while Sal's release is pending.
+    let step = [20, 66, 62, 57, 55, 51, 32, 31, 30]
+        .into_iter()
+        .find(|&i| live(i))?;
+    match step {
+        20 if source != SUITES && has_key && !ledger => Some(4),
+        30 | 31 | 51 | 62 | 66 if source != MAIN => Some(2),
+        32 | 55 | 57 if source != LOWER => Some(1),
+        _ => None,
+    }
+}
+
+pub(super) fn prompt(
+    v: &View<'_>,
+    q: &QuestRecord,
+    rid: u32,
+    m: &crate::MessageBoxState,
+) -> Result<Option<InputFrame>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    let Some(&(_, source)) = LIFTS
+        .iter()
+        .find(|&&(id, cell)| id == rid && w.scene.cell_form_id == Some(cell))
+    else {
+        return Ok(None);
+    };
+    if !(lucky38::investigating(v, q.form_id) || (q.edid == "VMQ05" && active(v, q.form_id, 30)))
+        || v.rpg.failed_quests.contains(&STORY)
+        || v.rpg.stopped_quests.contains(&STORY)
+        || v.esm.door_bases.get(&rid) != Some(&BASE)
+        || !w.scene.doors.iter().any(|door| door.form_id == rid)
+        || !v.rpg.is_ref_enabled(v.esm, rid)
+    {
+        return Ok(None);
+    }
+    let record = v
+        .esm
+        .messages
+        .get(&MENU)
+        .ok_or("Missing Gomorrah lift menu")?;
+    if !m.matches_record(record) {
+        return Ok(None);
+    }
+    let index = floor(
+        source,
+        v.rpg.item_count(KEY) > 0,
+        v.rpg.has_note(v.esm, omertas::LEDGER),
+        |i| active(v, STORY, i),
+    )
+    .ok_or_else(|| format!("No live investigation destination from Gomorrah lift {rid:08X}"))?;
+    let choice = lucky38::offered_floor(m, &record.buttons, index).ok_or_else(|| {
+        format!(
+            "Gomorrah floor {index} unavailable, offered {:?}",
+            m.button_indices
+        )
+    })?;
+    if choice == m.selected {
+        println!("[route] Gomorrah lift={rid:08X} message={MENU:08X} floor={index} row={choice}");
+    }
+    Ok(Some(row(m.selected, choice, CONTROLLER_BUTTON_A)))
+}
+
+#[test]
+fn floor_needs_the_right_story_step_and_inventory() {
+    assert_eq!(floor(MAIN, true, false, |i| i == 20), Some(4));
+    assert_eq!(floor(MAIN, false, false, |i| i == 20), None);
+    assert_eq!(floor(MAIN, true, true, |i| i == 20), None);
+    assert_eq!(floor(SUITES, true, true, |i| i == 30), Some(2));
+    assert_eq!(floor(MAIN, true, true, |i| i == 32), Some(1));
+    assert_eq!(floor(LOWER, true, true, |i| matches!(i, 32 | 51)), Some(2));
+    assert_eq!(floor(MAIN, true, true, |i| matches!(i, 32 | 51)), None);
+    assert_eq!(floor(MAIN, true, true, |i| i == 55), Some(1));
+    assert_eq!(floor(LOWER, true, true, |i| i == 57), None);
+    assert_eq!(floor(LOWER, true, true, |i| i == 62), Some(2));
+    assert_eq!(floor(SUITES, true, true, |_| false), None);
+    assert!(!lift_door(0x10ecd7)); // Ordinary stairs between the same two floors.
+}
+
+#[cfg(test)]
+pub(super) fn check(esm: &crate::EsmIndex) {
+    let script = esm.resolve_object_script(BASE).unwrap();
+    let refs = &esm.scripts[&script].refs;
+    assert!(refs.contains(&MENU));
+    for (floor, marker, cell, name) in [
+        (1, 0x10ddbe, LOWER, "Gomorrah00"),
+        (2, 0x10ddbf, MAIN, "Gomorrah01"),
+        (4, 0x10ddc1, SUITES, "Gomorrah03"),
+    ] {
+        assert_eq!(esm.find_interior_cell(name).unwrap().form_id, cell);
+        assert!(refs.contains(&marker));
+        assert!(esm.persistent_positions.contains_key(&marker));
+        assert!(!esm.messages[&MENU].buttons[floor].trim().is_empty());
+    }
+}

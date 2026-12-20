@@ -2018,6 +2018,8 @@ struct DialogueCamState {
 /// Modal Fallout `MESG` dialog box state (Pip-Boy grant, V.A.T.S. tip, tutorial boxes).
 #[derive(Clone, Debug)]
 pub(crate) struct MessageBoxState {
+    /// Present only for a modal built from an actual MESG record.
+    pub record_id: Option<u32>,
     pub title: String,
     pub body: String,
     pub buttons: Vec<String>,
@@ -2027,6 +2029,16 @@ pub(crate) struct MessageBoxState {
 }
 
 impl MessageBoxState {
+    fn record_body(m: &openbryo_formats::esm::MessageRecord) -> String {
+        let body = m.cleaned_desc();
+        if body.is_empty() { m.edid.clone() } else { body }
+    }
+
+    fn matches_record(&self, m: &openbryo_formats::esm::MessageRecord) -> bool {
+        self.record_id == Some(m.form_id) && self.body == Self::record_body(m)
+            && (m.title.trim().is_empty() || self.title == m.title.trim())
+    }
+
     fn to_ui(&self) -> MessageBoxUiState {
         MessageBoxUiState {
             title: self.title.clone(),
@@ -2208,12 +2220,7 @@ pub(crate) fn build_mesg_from_esm(
         } else {
             lang.pick("Notice", "提示").to_string()
         };
-        let desc = m.cleaned_desc();
-        let body = if !desc.is_empty() {
-            desc
-        } else {
-            m.edid.clone()
-        };
+        let body = MessageBoxState::record_body(m);
         // MESG evaluates its buttons against the player, including item-count gates.
         let ctx = rpg.build_condition_context(openbryo_world::polish::PLAYER_BASE_ID, None, false, cell_id);
         let visible = m.visible_button_indices(esm, &ctx);
@@ -2226,6 +2233,7 @@ pub(crate) fn build_mesg_from_esm(
         }
         let icon_path = esm.resolve_message_icon(m).map(str::to_string);
         MessageBoxState {
+            record_id: Some(mesg_id),
             title,
             body,
             buttons,
@@ -2235,6 +2243,7 @@ pub(crate) fn build_mesg_from_esm(
         }
     } else {
         MessageBoxState {
+            record_id: None,
             title: lang.pick("Mojave Notice", "莫哈韦提示").to_string(),
             body: format!("Message 0x{mesg_id:08x}"),
             buttons: vec![lang.pick("OK", "确定").to_string()],
@@ -20149,6 +20158,8 @@ fn emit_dismemberment_vfx(
 mod autoplay_guard_tests;
 #[cfg(test)]
 mod door_state_tests;
+#[cfg(test)]
+mod placed_note_tests;
 #[cfg(test)]
 mod waypoint_tests;
 

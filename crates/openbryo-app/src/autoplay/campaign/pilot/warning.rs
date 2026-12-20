@@ -20,7 +20,7 @@ pub(super) fn prompt(
         let Some(warning) = esm.messages.get(&id) else {
             continue;
         };
-        if warning.cleaned_desc() != m.body || m.body.trim().is_empty() {
+        if !m.matches_record(warning) || m.body.trim().is_empty() {
             continue;
         }
         // The final assignment's completion can be in the script that

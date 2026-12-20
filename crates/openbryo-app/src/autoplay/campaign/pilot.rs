@@ -13,6 +13,7 @@ use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 mod debrief;
 mod dialogue;
 mod fort;
+mod gomorrah;
 mod kings;
 mod lake;
 mod lucky38;
@@ -262,6 +263,9 @@ impl Pilot {
                         if let Some(pad) = lucky38::prompt(v, rid, m)? {
                             return Ok(Some(pad));
                         }
+                    }
+                    if let Some(pad) = gomorrah::prompt(v, q, rid, m)? {
+                        return Ok(Some(pad));
                     }
                     if nellis::recruiting(v, q) {
                         if let Some(pad) =
@@ -769,6 +773,7 @@ impl Pilot {
             }
             return Ok(Some(InputFrame::default()));
         };
+        let rid = gomorrah::owner(v, goal).unwrap_or(rid);
         let key = (id, obj.map_or(-1, |o| o.index), rid);
         if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
             self.waiting += dt;
@@ -916,7 +921,8 @@ impl Pilot {
     // XTEL travel can retain the same QSTA through many cells.
     fn blocked_interaction(&mut self, rid: u32, goal: Goal) -> Option<u32> {
         let actual = self.nav.intermediate_door.take().or_else(|| {
-            (!matches!(goal, Goal::Door(_)) || lucky38::lift_door(rid)).then_some(rid)
+            (!matches!(goal, Goal::Door(_)) || lucky38::lift_door(rid) || gomorrah::lift_door(rid))
+                .then_some(rid)
         })?;
         let attempts = self.attempts.entry(actual).or_default();
         *attempts += 1;
@@ -952,6 +958,15 @@ fn a_scripted_lift_must_respond_even_when_it_also_has_a_portal() {
         pilot.blocked_interaction(lucky38::CASINO_LIFT, Goal::Door(1)),
         Some(lucky38::CASINO_LIFT)
     );
+    for door in [0x10d6ac, 0x10d6ae, 0x10da76, 0x10ddb4] {
+        for _ in 0..4 {
+            assert_eq!(pilot.blocked_interaction(door, Goal::Door(1)), None);
+        }
+        assert_eq!(pilot.blocked_interaction(door, Goal::Door(1)), Some(door));
+    }
+    for _ in 0..8 {
+        assert_eq!(pilot.blocked_interaction(0x10ecd7, Goal::Door(1)), None);
+    }
     assert_eq!(pilot.blocked_interaction(51, Goal::Door(1)), None);
 }
 
@@ -1090,6 +1105,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
+    gomorrah::check(esm);
     takeover::check(esm);
     debrief::check(esm);
     fort::check(esm);

@@ -237,7 +237,7 @@ pub(super) fn prompt(
         .messages
         .get(&message)
         .ok_or("Missing Lucky 38 floor menu")?;
-    if record.cleaned_desc() != m.body {
+    if !m.matches_record(record) {
         return Ok(None);
     }
     // CTDAs can hide intermediate rows. Check both the original index and
@@ -365,6 +365,7 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
 fn floor_selection_requires_an_offered_button_and_matching_label() {
     let buttons = ["Stay", "B", "C", "S", "L", "P"].map(String::from);
     let mut m = crate::MessageBoxState {
+        record_id: None,
         title: String::new(),
         body: String::new(),
         buttons: vec![buttons[0].clone(), buttons[5].clone()],

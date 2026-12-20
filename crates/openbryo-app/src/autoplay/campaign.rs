@@ -86,6 +86,16 @@ fn active(view: &View<'_>, quest: u32, objective: i32) -> bool {
         && !view.rpg.completed_objectives.contains(&(quest, objective))
 }
 
+fn live_objective(v: &View<'_>, q: &QuestRecord) -> Option<i32> {
+    evidence::preferred_live(
+        &q.edid,
+        q.objectives
+            .iter()
+            .map(|o| o.index)
+            .filter(|&index| active(v, q.form_id, index)),
+    )
+}
+
 /// A displayed objective can point at someone in an unloaded interior.
 /// Use the same physical door path for the idle watchdog and the pilot, even
 /// during replay when the pilot is not generating inputs.
@@ -285,12 +295,9 @@ impl Campaign {
             // An offered objective can disappear before its quest becomes the
             // pilot's next destination. Watch those live quests on replay too.
             if e.chapter && i > e.index && i + 1 < plan.quests.len() && e.observed(i).is_none() {
-                if let Some(o) = q.objectives.iter().find(|o| active(view, id, o.index)) {
-                    e.record_live(route, i, frame, o.index);
-                    println!(
-                        "[route] f={frame} concurrent {} objective={}",
-                        q.edid, o.index
-                    );
+                if let Some(index) = live_objective(view, q) {
+                    e.record_live(route, i, frame, index);
+                    println!("[route] f={frame} concurrent {} objective={index}", q.edid);
                 }
             }
         }
@@ -390,11 +397,7 @@ impl Campaign {
                         local("bRunTimer"), local("fTimer"), flag("BennyAmbush"), flag("bElevatorDisabled"));
                 }
             }
-            let objective = q
-                .objectives
-                .iter()
-                .find(|o| active(view, id, o.index))
-                .map(|o| o.index);
+            let objective = live_objective(view, q);
             let target = (e.index, r.quest_stage(id), objective);
             if self.last_target != Some(target) || completed {
                 println!(
@@ -414,18 +417,27 @@ impl Campaign {
                     active_objective: objective,
                     completed,
                     completion_stage: completed && successful(view, q),
+                    stage: r.quest_stage(id),
                     failed: r.failed_quests.contains(&id),
                 },
             )?;
             if completed {
                 let (seen, objective_frame) = seen.ok_or("Missing observed objective")?;
                 let edid = route.quests()[e.index - 1];
+                let (first, first_frame) = e
+                    .first_observed(e.index - 1)
+                    .ok_or("Missing first live objective")?;
+                let pledge = e
+                    .pledge(e.index - 1)
+                    .map_or_else(String::new, |(index, at)| {
+                        format!(r#","pledge_objective":{index},"pledge_frame":{at}"#)
+                    });
                 let stage = r.quest_stage(id);
                 if !route.local() && e.index == plan.quests.len() {
                     self.battle_frame = Some(frame);
                 }
                 self.checks.push(format!(
-                    r#"{{"edid":"{edid}","objective":{seen},"objective_frame":{objective_frame},"stage":{stage},"frame":{frame}}}"#
+                    r#"{{"edid":"{edid}","first_objective":{first},"first_objective_frame":{first_frame},"objective":{seen},"objective_frame":{objective_frame}{pledge},"stage":{stage},"frame":{frame}}}"#
                 ));
             }
         }
@@ -627,6 +639,9 @@ mod tests {
         assert_eq!(esm.door_bases.len(), esm.door_portals.len());
         assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
         assert_eq!(esm.door_bases.get(&0x116a5b), Some(&0x112069));
+        for id in [0x10d6ac, 0x10d6ae, 0x10da76, 0x10ddb4] {
+            assert_eq!(esm.door_bases.get(&id), Some(&0x10ddbc));
+        }
         assert!(!esm.door_bases.contains_key(&0x116a56)); // upper leaf has no XTEL
         assert_eq!(esm.package_dialogues[&0x156420].topic, Some(0x1563ed));
         let dialogue = esm.dialogue();
