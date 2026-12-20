@@ -146,6 +146,21 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
 pub(super) fn check_persuasion(esm: &crate::EsmIndex) {
     let db = esm.dialogue();
     let id = |edid: &str| db.topics.values().find(|t| t.edid == edid).unwrap().form_id;
+    for (source, answer, learned) in [
+        (0x1164ee, "VMQTopsVMQTopsYesManTopic000", false),
+        (0x1164f0, "YesManChip", true),
+        (0x1164ec, "YesManBenny", true),
+        (0x1164e6, "VMQTopsVMQTopsYesManTopic008", true),
+        (0x157c46, "VMQTopsVMQTopsYesManTopic009", true),
+    ] {
+        let reply = db.infos.iter().find(|i| i.form_id == source).unwrap();
+        let links = if learned {
+            &reply.add_topics
+        } else {
+            &reply.linked_topics
+        };
+        assert!(links.contains(&id(answer)), "missing topic {answer}");
+    }
     let swank = esm.persistent_actors[&super::travel::SWANK].base_id;
     let speech = |topic, threshold| {
         db.topic_infos[&topic]
@@ -320,6 +335,30 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            let edid = topic.map_or("", |t| t.edid.as_str());
+            if plan.route == Route::YesMan && s.speaker_ref_id == 0x1164fa {
+                // Ask about the chip before the general question about Benny.
+                // Both lead to the repeatable casino reward. Only this path also
+                // teaches the player the takeover topic in the same exchange.
+                rank = rank.max(match edid {
+                    "YesManIntro" => 20,
+                    "VMQTopsVMQTopsYesManTopic000" => 21,
+                    "YesManChip" => 22,
+                    "YesManBenny" => 23,
+                    "VMQTopsVMQTopsYesManTopic008" => 24,
+                    "VMQTopsVMQTopsYesManTopic009" => 25,
+                    _ => 0,
+                });
+            }
+            if plan.route == Route::Legion
+                && matches!(
+                    edid,
+                    "VFreeformTheFortVVulpesIncultaStripTopic002"
+                        | "VFreeformTheFortvVMQ02AlerioStripTopic002"
+                )
+            {
+                rank = rank.max(24);
+            }
             if view.esm.quests[&id].edid == "VMS23" {
                 if let Some(topic) = topic {
                     rank = rank.max(super::nellis::dialogue_priority(&topic.edid));
@@ -329,7 +368,6 @@ pub(super) fn conversation(
             // other than the marked target. Only consider the actual eligible
             // row selected by the game's dialogue menu for this speaker.
             if view.esm.quests[&id].edid == "VMQTops" {
-                let edid = topic.map_or("", |t| t.edid.as_str());
                 rank = rank.max(match edid {
                     // Ask for the hostages' release and honor the agreement.
                     "VFreeformBoulderCityBCJessupTopic022"

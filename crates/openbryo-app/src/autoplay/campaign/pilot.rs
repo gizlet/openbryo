@@ -430,7 +430,7 @@ impl Pilot {
         }
         // After the casino returns the weapons, select one from the ordinary
         // Items tab. Use the pistol or rifle with the most rounds available.
-        if q.edid == "VMS23"
+        if v.quest_done("VMQTops")
             && !self.checked_equipment
             && !w.scene.is_interior
             && w.world_edid == "TheStripWorldNew"

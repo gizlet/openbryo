@@ -293,6 +293,61 @@ impl Pilot {
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
         }
+        // The Legion invitation happens on leaving the Tops. The distant barge
+        // has no reachable quest marker inside Benny's suite. Take the regular
+        // Strip exit, then speak to the emissary the exit script enabled.
+        if q.edid == "VMQ02" && v.rpg.quest_stage(id) == 0 && v.quest_done("VMQTops") {
+            if w.scene.is_interior {
+                let exit = v
+                    .esm
+                    .door_portals
+                    .iter()
+                    .find(|p| p.door_ref_id == 0x12858d)
+                    .ok_or("Missing Tops exit portal")?;
+                if let Some(i) = w
+                    .scene
+                    .doors
+                    .iter()
+                    .position(|d| d.form_id == exit.door_ref_id)
+                {
+                    return Ok(Some((exit.door_ref_id, Goal::Door(i))));
+                }
+                let graph = w
+                    .radiant
+                    .portal_graph
+                    .as_ref()
+                    .ok_or("Missing interior route graph")?;
+                if let (Some(from), Some(to)) = (
+                    PortalNode::from_scene(&w.scene, v.esm),
+                    PortalNode::from_owner(v.esm, exit.source_owner),
+                ) {
+                    if let Some(hop) = graph
+                        .find_portal_path_nodes(
+                            from,
+                            to,
+                            Some(w.player.foot_pos),
+                            Some(Vec3::from_array(exit.source_pos)),
+                        )
+                        .and_then(|p| p.first().cloned())
+                    {
+                        if let Some(i) = w
+                            .scene
+                            .doors
+                            .iter()
+                            .position(|d| d.form_id == hop.door_ref_id)
+                        {
+                            return Ok(Some((exit.door_ref_id, Goal::Door(i))));
+                        }
+                    }
+                }
+            } else if w.world_edid == "TheStripWorldNew" {
+                for messenger in [0x131f78, 0x13a5ff] {
+                    if let Some((goal @ Goal::Actor(_), _)) = target(v, messenger, false, false) {
+                        return Ok(Some((messenger, goal)));
+                    }
+                }
+            }
+        }
         // The testimony completes VMQ01, but the hostage exchange can still
         // be active. Resolve its actual Jessup and Monroe targets before the
         // long walk to Freeside, and let the game issue the outcome reward.
