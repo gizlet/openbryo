@@ -3952,29 +3952,14 @@ fn eval_condition_inner(
             if (cond.param1 == 1) == ctx.player_is_female { 1.0 } else { 0.0 }
         }
         CTDA_GET_IN_FACTION | CTDA_GET_FACTION_RANK => {
-            let base_fs = if subj_is_player {
-                None
-            } else {
-                esm.and_then(|e| {
-                    e.npcs
-                        .get(&subj_base)
-                        .map(|n| n.factions.as_slice())
-                        .or_else(|| e.creatures.get(&subj_base).map(|c| c.factions.as_slice()))
-                })
-            };
-            let mut rank =
-                effective_faction_rank(subj_ref, cond.param1, &ctx.script_locals, base_fs);
-            // Fall back to pre-populated `ctx.speaker_factions` when `esm` is `None` in unit tests.
-            if rank < 0
-                && base_fs.is_none()
-                && !subj_is_player
-                && subj_ref == ctx.speaker_ref_id
-                && !ctx.script_locals.contains_key(&(subj_ref, faction_local_slot(cond.param1)))
-                && ctx.script_locals.get(&(subj_ref, FACTION_CLEARED_SLOT)).copied().unwrap_or(0.0) <= 0.5
-                && ctx.speaker_factions.contains(&cond.param1)
+            let actor = if subj_is_player { PLAYER_REF } else { subj_ref };
+            let mut memberships = subj_factions();
+            if !subj_is_player && subj_ref == ctx.speaker_ref_id && subj_state.is_none()
+                && !esm.is_some_and(|e| e.npcs.contains_key(&subj_base) || e.creatures.contains_key(&subj_base))
             {
-                rank = 0;
+                memberships.extend(ctx.speaker_factions.iter().map(|&f| (f, 0)));
             }
+            let rank = ctx.faction_runtime.rank_for_query(actor, cond.param1, &ctx.script_locals, &memberships);
             if cond.func_id == CTDA_GET_FACTION_RANK {
                 rank as f32
             } else if rank >= 0 {

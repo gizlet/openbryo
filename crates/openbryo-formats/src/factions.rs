@@ -204,6 +204,33 @@ impl FactionRuntime {
         self.effective_factions(player_ref, &[(PLAYER_FACTION_ID, 0)])
     }
 
+    /// Resolve a script or condition query against the same memberships as combat.
+    /// Edits have full form IDs. Only consult legacy local slots when an unrelated
+    /// faction's edit did not reuse the same short slot.
+    pub fn rank_for_query(
+        &self,
+        actor: u32,
+        faction: u32,
+        locals: &HashMap<(u32, u16), f32>,
+        memberships: &[(u32, i8)],
+    ) -> i8 {
+        use crate::esm::{effective_faction_rank, faction_local_slot};
+        if faction == 0 {
+            return -1;
+        }
+        let edits = self.memberships.get(&actor).map(Vec::as_slice).unwrap_or_default();
+        if let Some(&(_, rank)) = edits.iter().find(|&&(id, _)| id == faction) {
+            return rank;
+        }
+        if self.cleared.contains(&actor) {
+            return -1;
+        }
+        if edits.iter().any(|&(id, _)| faction_local_slot(id) == faction_local_slot(faction)) {
+            return memberships.iter().find(|&&(id, _)| id == faction).map_or(-1, |&(_, rank)| rank);
+        }
+        effective_faction_rank(actor, faction, locals, Some(memberships))
+    }
+
     /// Directional combat reaction of `from` faction members toward `to` faction members.
     pub fn reaction(&self, esm: Option<&EsmIndex>, from: u32, to: u32) -> u8 {
         if from == to {
