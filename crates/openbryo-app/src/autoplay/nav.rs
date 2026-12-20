@@ -178,6 +178,7 @@ impl Nav {
                         .and_then(|rt| rt.world_aabb.intersects_ray(eye, dir, length))
                         .unwrap_or((length - 5.0).max(0.0));
                     if clear(dir, center_range) {
+                        self.bypass.clear();
                         self.anchor = None;
                         pad.lt = 1.0;
                         let lined_up = if let Some(rt) = enemy {
@@ -259,7 +260,9 @@ impl Nav {
         while self.index < self.path.len() && dist(self.path[self.index], foot) < 35.0 {
             self.index += 1;
         }
-        if self.detours && self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0) {
+        if (!self.detours && enemy.is_none())
+            || self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0)
+        {
             self.bypass.clear();
         }
         while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
@@ -310,7 +313,9 @@ impl Nav {
             );
             match self.tries {
                 1 => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
-                2 | 3 if self.detours && p.grounded => {
+                // A blocked shot can be within weapon range but have no clear
+                // sight line. Walk around the obstacle instead of pushing closer.
+                2 | 3 if (self.detours || enemy.is_some()) && p.grounded => {
                     let dest = if self.tries == 2 {
                         target
                     } else {
