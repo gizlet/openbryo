@@ -406,7 +406,8 @@ impl NavMeshGraph {
     }
 
     /// Find the nearest NavMesh triangle and projected point on it for world position `pos`.
-    /// Prefers triangles directly containing `(pos.x, pos.y)` with minimum vertical distance.
+    /// Prefer the surface underfoot within one step. At a mesh boundary an
+    /// overlapping balcony must not take precedence over a nearby floor edge.
     pub fn find_nearest_triangle(&self, pos: Vec3) -> Option<(usize, Vec3)> {
         if self.triangles.is_empty() {
             return None;
@@ -447,7 +448,19 @@ impl NavMeshGraph {
             }
         }
 
-        if let Some((_, ti, p)) = best_inside {
+        if let Some((dz, ti, p)) = best_inside {
+            // Walls and doorways often leave a narrow strip outside the floor
+            // triangles. Compare the nearest edge in the same metric as the
+            // fallback search, while keeping the current ramp or stair tread.
+            if dz > crate::physics::PLAYER_STEP_HEIGHT {
+                if let Some((d2, edge, q)) = best_near {
+                    if (q.z - pos.z).abs() <= crate::physics::PLAYER_STEP_HEIGHT
+                        && d2 <= 384.0 * 384.0 && d2 < weighted_dist_sq(pos, p)
+                    {
+                        return Some((edge, q));
+                    }
+                }
+            }
             return Some((ti, p));
         }
         if let Some((d2, ti, p)) = best_near {
@@ -886,6 +899,39 @@ mod tests {
     use super::*;
     use openbryo_formats::esm::{EsmIndex, NavMeshExtConn, NavMeshTriangle};
     use std::path::Path;
+
+    #[test]
+    fn nearest_triangle_prefers_same_floor_edge_over_remote_overlapping_floor() {
+        let surface = |id, x, z| NavMeshRecord {
+            form_id: id,
+            version: 11,
+            cell_id: 1,
+            vertices: vec![[x, -128., z], [x, 128., z], [x - 256., 0., z]],
+            triangles: vec![NavMeshTriangle { verts: [0, 1, 2], neighbors: [0xffff; 3], flags: 0 }],
+            external_conns: Vec::new(),
+            door_portals: Vec::new(),
+        };
+        for reverse in [false, true] {
+            let mut layers = [surface(11, 0., 448.), surface(12, 128., 768.)];
+            if reverse { layers.reverse(); }
+            let mut graph = NavMeshGraph::from_records(&layers);
+            let lower = Vec3::new(13.5, 0., 448.);
+            let upper = Vec3::new(13.5, 0., 768.);
+            assert_eq!(graph.find_nearest_triangle(lower).unwrap().1, Vec3::new(0., 0., 448.));
+            assert_eq!(graph.find_nearest_triangle(upper).unwrap().1, upper);
+            assert_eq!(graph.find_path(lower, Vec3::new(-64., 0., 448.)), [Vec3::new(-64., 0., 448.)]);
+            graph.set_navmesh_enabled(11, false);
+            assert_eq!(graph.find_nearest_triangle(lower).unwrap().1, upper);
+        }
+        // An ordinary step directly under the actor stays preferable to the
+        // adjacent landing even though the latter's edge is closer in 3D.
+        let stairs = NavMeshGraph::from_records(&[surface(11, 0., 0.), surface(12, 128., 12.)]);
+        let (_, p) = stairs.find_nearest_triangle(Vec3::new(2., 0., 0.)).unwrap();
+        assert_eq!(p, Vec3::new(2., 0., 12.));
+        let higher = NavMeshGraph::from_records(&[surface(11, 0., 0.), surface(12, 128., 32.)]);
+        let (_, p) = higher.find_nearest_triangle(Vec3::new(90., 0., 0.)).unwrap();
+        assert_eq!(p, Vec3::new(90., 0., 32.));
+    }
 
     #[test]
     fn astar_and_funnel_route_around_l_shaped_corridor() {

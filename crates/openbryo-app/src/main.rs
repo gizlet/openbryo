@@ -18255,9 +18255,12 @@ fn main() {
                             ));
                         }
                     }
-                } else if let Some((aidx, sess, _)) = director.take_force_greet_dialogue(
+                } else if let Some((aidx, sess, effects)) = director.take_force_greet_dialogue(
                     scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
                 ) {
+                    // This menu opens after the current tick's world events have
+                    // drained. Preserve its greeting and package completion events.
+                    pending_world_events.get_or_insert_with(Default::default).merge(effects);
                     println!("[FG] open ref=0x{:08x} ({})", sess.speaker_ref_id, scene.actors[aidx].edid);
                     play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
                     dialogue_cam = Some(DialogueCamState {

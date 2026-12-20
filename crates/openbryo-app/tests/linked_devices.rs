@@ -262,6 +262,18 @@ fn two_linked_placements_and_one_shore_fire() {
             .unwrap();
         assert!(!state.completed_objectives.contains(&(quest, 45)));
     }
+    const MODEL: u32 = 0x105868;
+    assert!(!state.is_ref_enabled(&esm, MODEL));
+    let animated: Vec<_> = shore
+        .batches
+        .iter()
+        .filter(|batch| batch.material.visibility_ref == MODEL)
+        .collect();
+    assert!(
+        !animated.is_empty(),
+        "rebuild the shore tile and its controlled model"
+    );
+    assert!(animated.iter().all(|batch| batch.material.motion.is_some()));
     assert_ne!(state.script_locals.get(&(weapon, 1)), Some(&1.0));
     assert_ne!(state.script_locals.get(&(panel.form_id, 2)), Some(&1.0));
     for shot in 0..2 {
@@ -291,5 +303,45 @@ fn two_linked_placements_and_one_shore_fire() {
         );
         assert_eq!(state.quest_stage(quest), 40);
     }
-    println!("Two linked placements, decline, save, shore enter/leave, guarded OnFire and one scripted activation passed");
+    // Continue the actual activation. No manual Enable or PlayGroup call.
+    assert!(state.is_ref_enabled(&esm, MODEL));
+    let mut sounds = 0;
+    let mut rise = 0.0_f32;
+    for _ in 0..48 {
+        let tick = director.step(
+            0.25,
+            12.,
+            trigger.pos,
+            &shore,
+            &esm,
+            &mut state,
+            &mut ai,
+            &mut actors,
+        );
+        for sound in tick.sounds.iter().filter(|s| s.sound_id == 0x10904c) {
+            assert!(sound.is_3d && sound.emitter_ref_id == Some(MODEL) && sound.pos.is_some());
+            sounds += 1;
+        }
+        let &(group, elapsed) = director.object_groups.get(&MODEL).expect("model group");
+        if group != 3 {
+            continue;
+        }
+        for batch in &animated {
+            let binding = batch.material.motion.as_ref().unwrap();
+            let center = batch.aabb.center();
+            let before = binding.sample(group, 0.).unwrap().transform_point(center);
+            let now = binding
+                .sample(group, elapsed)
+                .unwrap()
+                .transform_point(center);
+            assert!(now.to_array().iter().all(|axis| axis.is_finite()));
+            rise = rise.max(now.z - before.z);
+        }
+    }
+    assert_eq!(sounds, 1);
+    assert!(
+        rise > 1000.,
+        "the controlled model did not rise, max delta {rise}"
+    );
+    println!("Two linked placements, decline, save, shore enter/leave and guarded OnFire passed. {} moving batches, rise={rise:.1}, one spatial sound", animated.len());
 }
