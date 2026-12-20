@@ -59,7 +59,7 @@ use openbryo_formats::math::{Aabb, Frustum, Vec3};
 use openbryo_formats::nif::parse_nif;
 use openbryo_formats::Result as FormatResult;
 use openbryo_gfx::audio::{
-    compute_spatial_gains, decode_audio_bytes_auto, AudioBus, AudioEngine,
+    compute_spatial_gains, AudioBus, AudioEngine,
     RadioStation, OUTPUT_SAMPLE_RATE,
 };
 use openbryo_gfx::font::{FontAtlas, FontConfig};
@@ -216,7 +216,7 @@ use crate::frontend::{
 use crate::media_audio::{
     apply_settings_volumes, build_ending_state, build_scene_speech_hint,
     count_active_combat_hostiles, footstep_sfx_for_state, is_intro_bink_filename,
-    play_soun_or_path, play_sound_request, read_voice_multi_plugin, resolve_cutscene_video_path,
+    play_soun_or_path, play_sound_request, resolve_cutscene_video_path, resolve_response_audio,
     start_obvid_audio, tick_active_radio_station, AudioListener, WorldAmbienceState,
 };
 
@@ -6104,48 +6104,18 @@ fn play_dialogue_voice_line(
     let Some((quest_id, dial_id, info_id, resp_num)) = sess.current_voice_line() else {
         return false;
     };
-    let Some(vt) = esm.resolve_actor_voice_type(sess.speaker_base_id, sess.speaker_is_creature)
-    else {
-        return false;
-    };
+    let vt = esm.resolve_actor_voice_type(sess.speaker_base_id, sess.speaker_is_creature);
     let q_edid = esm.quests.get(&quest_id).map(|q| q.edid.as_str());
     let t_edid = esm.dialogue().topics.get(&dial_id).map(|t| t.edid.as_str());
-    let resolved = read_voice_multi_plugin(
-        esm,
-        packed,
-        vfs,
-        vt,
-        info_id,
-        resp_num,
-        q_edid,
-        t_edid,
-        None,
-    );
-
-    if let Some((bytes, matched_ogg)) = resolved {
-        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
-            if !clip.samples.is_empty() {
-                let lip = resolve_voice_lip_track(
-                    esm,
-                    vt,
-                    info_id,
-                    resp_num,
-                    matched_ogg.as_deref(),
-                    packed,
-                    vfs,
-                    Some(&clip.samples),
-                );
-                audio.play_dialogue_clip(clip, lip, info_id, resp_num);
-                return true;
-            }
-        }
+    if let Some((clip, lip)) = resolve_response_audio(
+        esm, packed, vfs, audio, vt, info_id, resp_num, q_edid, t_edid, None, true,
+    ) {
+        audio.play_dialogue_clip(clip, lip, info_id, resp_num);
+        return true;
     }
-    println!(
-        "[VOICE] miss dlg {}:{:08x}:{}",
-        vt.to_ascii_lowercase(),
-        info_id,
-        resp_num
-    );
+    if let Some(vt) = vt {
+        println!("[VOICE] miss dlg {}:{info_id:08x}:{resp_num}", vt.to_ascii_lowercase());
+    }
     false
 }
 
@@ -6160,35 +6130,19 @@ fn play_ambient_bark_voice(
     listener: AudioListener,
     emitter_pos: Option<[f32; 3]>,
 ) -> bool {
-    let Some(vt) = bark.voice_type_edid.as_deref() else {
-        return false;
-    };
-    let resolved = read_voice_multi_plugin(
-        esm,
-        packed,
-        vfs,
-        vt,
-        bark.info_id,
-        bark.response_num,
-        None,
-        None,
-        bark.voice_hint.as_deref(),
-    );
-
-    if let Some((bytes, _matched_ogg)) = resolved {
-        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
-            if !clip.samples.is_empty() {
-                let (gl, gr) = if let Some(ep) = emitter_pos {
-                    compute_spatial_gains(listener.pos, listener.yaw_rad, ep, 160.0, 1400.0, 0.82)
-                } else {
-                    (0.82, 0.82)
-                };
-                if gl > 0.004 || gr > 0.004 {
-                    audio.play_ambient_voice_clip(clip, gl, gr, AudioBus::Voice);
-                }
-                return true;
-            }
+    if let Some((clip, _)) = resolve_response_audio(
+        esm, packed, vfs, audio, bark.voice_type_edid.as_deref(), bark.info_id,
+        bark.response_num, None, None, bark.voice_hint.as_deref(), false,
+    ) {
+        let (gl, gr) = if let Some(ep) = emitter_pos {
+            compute_spatial_gains(listener.pos, listener.yaw_rad, ep, 160.0, 1400.0, 0.82)
+        } else {
+            (0.82, 0.82)
+        };
+        if gl > 0.004 || gr > 0.004 {
+            audio.play_ambient_voice_clip(clip, gl, gr, AudioBus::Voice);
         }
+        return true;
     }
     false
 }
@@ -6202,7 +6156,7 @@ fn play_scene_speech_voice(
     vfs: &Vfs,
     audio: &mut AudioEngine,
 ) -> Option<f32> {
-    let vt = ev.voice_type.as_deref()?;
+    let vt = ev.voice_type.as_deref();
     let topic_edid = esm
         .dialogue()
         .topics
@@ -6215,44 +6169,21 @@ fn play_scene_speech_voice(
         Some(ev.quest_edid.as_str())
     };
     let hint = build_scene_speech_hint(esm, ev);
-    let resolved = read_voice_multi_plugin(
-        esm,
-        packed,
-        vfs,
-        vt,
-        ev.info_form_id,
-        ev.response_num,
-        quest_edid,
-        topic_edid,
-        hint.as_deref(),
-    );
-
-    if let Some((bytes, matched_ogg)) = resolved {
-        if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
-            if !clip.samples.is_empty() {
-                let dur = clip.duration_secs();
-                let lip = resolve_voice_lip_track(
-                    esm,
-                    vt,
-                    ev.info_form_id,
-                    ev.response_num,
-                    matched_ogg.as_deref(),
-                    packed,
-                    vfs,
-                    Some(&clip.samples),
-                );
-                audio.play_voice_clip(clip, 0.90);
-                audio.set_voice_lip_track(lip);
-                return Some(dur);
-            }
-        }
+    if let Some((clip, lip)) = resolve_response_audio(
+        esm, packed, vfs, audio, vt, ev.info_form_id, ev.response_num,
+        quest_edid, topic_edid, hint.as_deref(), true,
+    ) {
+        let dur = clip.duration_secs();
+        audio.play_voice_clip(clip, 0.90);
+        audio.set_voice_lip_track(lip);
+        return Some(dur);
     }
-    println!(
-        "[VOICE] miss scene {}:{:08x}:{}",
-        vt.to_ascii_lowercase(),
-        ev.info_form_id,
-        ev.response_num
-    );
+    if let Some(vt) = vt {
+        println!(
+            "[VOICE] miss scene {}:{:08x}:{}",
+            vt.to_ascii_lowercase(), ev.info_form_id, ev.response_num
+        );
+    }
     None
 }
 
@@ -18719,7 +18650,9 @@ fn main() {
                     director_speaker_ref == Some(actor.form_id), |speaker| speaker == i,
                 );
                 let mut pose = LipPose::default();
-                if primary && audio.active_lip_track().is_some() {
+                // Real speech has a paired track or a PCM envelope. A playing
+                // sound-only reply has neither and should keep a neutral mouth.
+                if primary && (audio.active_lip_track().is_some() || audio.is_voice_playing()) {
                     pose = audio.sample_voice_lip_pose(rt.speaking_phase);
                 } else {
                     let p = rt.speaking_phase;

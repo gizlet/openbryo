@@ -19,7 +19,7 @@ repository = "https://github.com/gizlet/openbryo"
 encoding_rs = "0.8"
 flate2 = "1.0"
 game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.0", default-features = false, features = ["gl", "vk", "sdl", "font"] }
-game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.0", default-features = false, features = ["sdl", "font", "audio"] }
+game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.0", default-features = false }
 game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.0" }
 openbryo-formats = { path = "crates/openbryo-formats" }
 openbryo-world = { path = "crates/openbryo-world" }
