@@ -24,7 +24,7 @@ use crate::radiant::{actor_facing_yaw_rad, actor_forward_xy, slerp_yaw_rad};
 use crate::scene::{ContainerInstance, Scene};
 use crate::script::{ScriptContext, ScriptExecReport, ScriptVm};
 use crate::stage2::{
-    ammo_short_badge, compute_ammo_combat_modifiers, compute_damage_with_ammo,
+    ammo_short_badge, compute_ammo_combat_modifiers,
     compute_effective_weapon_stats, resolve_armor_disguise, AmmoCombatModifiers, AmmoSwapOutcome,
     DisguiseChangeEvent,
 };
@@ -655,9 +655,7 @@ pub const EXTERIOR_FAST_TRAVEL_TARGETS: &[FastTravelTarget] = &[
 /// Authentic Fallout: New Vegas Damage Threshold (DT) combat formula:
 /// `dmg = max(base_dmg * 0.2, base_dmg - target_dt) * (2.0 if headshot else 1.0)`.
 pub fn compute_damage(base_dmg: f32, target_dt: f32, headshot: bool) -> f32 {
-    let base = base_dmg.max(1.0);
-    let dt = target_dt.max(0.0);
-    let mitigated = (base - dt).max(base * 0.2);
+    let mitigated = crate::combat::mitigate_dt(None, base_dmg, target_dt);
     if headshot {
         mitigated * 2.0
     } else {
@@ -1304,16 +1302,9 @@ impl RpgState {
         self.refresh_modifiers(esm);
     }
 
-    /// Movement speed multiplier factoring crippled legs (`0.68×`) and run-speed `PERK`s (`Travel Light`).
+    /// Leg condition and run-speed perks such as Travel Light.
     pub fn leg_speed_multiplier(&self) -> f32 {
-        let leg_mult = if self.limb_conditions[Limb::LeftLeg.index()] <= 0.0
-            || self.limb_conditions[Limb::RightLeg.index()] <= 0.0
-        {
-            0.68
-        } else {
-            1.0
-        };
-        leg_mult * self.cached_perk_mods.run_speed_mult.clamp(0.5, 1.5)
+        self.gmst.leg_speed(&self.limb_conditions) * self.cached_perk_mods.run_speed_mult.max(0.0)
     }
 
     pub fn has_crippled_arm(&self) -> bool {
@@ -1485,6 +1476,10 @@ impl RpgState {
         amount: f32,
         limb: Limb,
     ) -> (f32, bool) {
+        self.apply_weapon_hit(esm, amount, limb, 1.0)
+    }
+
+    pub fn apply_weapon_hit(&mut self, esm: &EsmIndex, amount: f32, limb: Limb, limb_mult: f32) -> (f32, bool) {
         if self.god_mode {
             self.hp = self.max_hp;
             return (0.0, false);
@@ -1500,7 +1495,8 @@ impl RpgState {
                 hp_dmg,
                 self.max_hp,
                 hpct,
-                self.cached_perk_mods.incoming_limb_damage_mult,
+                self.cached_perk_mods.incoming_limb_damage_mult * limb_mult
+                    * esm.gmst_float("fCombatPlayerLimbDamageMult", 0.5),
             );
             if newly_crippled && limb == Limb::Head {
                 self.head_cripple_blur_timer = 1.6;
@@ -2055,13 +2051,16 @@ impl RpgState {
         } else {
             self.skill(Skill::Guns)
         };
-        let base = 0.80 + (sk as f32 / 100.0) * 0.60;
+        crate::combat::skill_damage_mult(None, sk as f32) * self.weapon_bonuses(is_melee)
+    }
+
+    pub(crate) fn weapon_bonuses(&self, is_melee: bool) -> f32 {
         let trait_mult = if is_melee && self.has_trait(Trait::HeavyHanded) {
             1.20
         } else {
             1.0
         };
-        base * trait_mult * self.cached_perk_mods.weapon_damage_mult
+        trait_mult * self.cached_perk_mods.weapon_damage_mult
     }
 
     /// Weapon damage multiplier including `GMST` weapon condition scaling (`0..=100%`).
@@ -2203,7 +2202,7 @@ impl RpgState {
     pub fn active_weapon_ammo_badge(&self, esm: &EsmIndex) -> Option<String> {
         let wid = self.equipped_weapon?;
         let weap = esm.weapons.get(&wid)?;
-        if weap.is_melee() || weap.is_explosive() {
+        if weap.is_melee() || crate::combat::is_thrown(weap) {
             return None;
         }
         let aid = self.active_weapon_ammo_id(esm, wid)?;
@@ -2215,7 +2214,7 @@ impl RpgState {
     pub fn select_weapon_ammo(&mut self, esm: &EsmIndex, target_ammo_id: u32) -> Option<AmmoSwapOutcome> {
         let wid = self.equipped_weapon?;
         let weap = esm.weapons.get(&wid)?;
-        if weap.is_melee() || weap.is_explosive() {
+        if weap.is_melee() || crate::combat::is_thrown(weap) {
             return None;
         }
         let variants = esm.resolve_weapon_ammo_variants(weap);
@@ -2341,22 +2340,7 @@ impl RpgState {
             }
             self.equipped_weapon = Some(form_id);
             self.weapon_holstered = false;
-            let clip_cap = self.effective_weapon_clip_size(esm, form_id);
-            if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&form_id) {
-                // Auto-chamber from active/reserve ammo variant if available
-                let loaded = if let Some(ammo_id) = self.active_weapon_ammo_id(esm, form_id) {
-                    self.selected_ammo_by_weapon.entry(form_id).or_insert(ammo_id);
-                    let avail = self.item_count(ammo_id);
-                    let take = avail.min(clip_cap);
-                    if take > 0 {
-                        self.remove_item(ammo_id, take);
-                    }
-                    take
-                } else {
-                    clip_cap
-                };
-                self.ammo_in_clip.insert(form_id, loaded);
-            }
+            self.chamber_on_equip(esm, weap);
             self.refresh_modifiers(esm);
             return UseItemOutcome::EquippedWeapon(name);
         }
@@ -2403,7 +2387,7 @@ impl RpgState {
         } else {
             weap.edid.clone()
         };
-        if weap.is_explosive() {
+        if crate::combat::is_thrown(weap) {
             let count = self.item_count(wid);
             return Some((name, count, 0, false));
         }
@@ -2418,7 +2402,7 @@ impl RpgState {
         Some((name, in_clip, reserve, false))
     }
 
-    /// Consume 1 round from equipped weapon (returns `true` if allowed to fire).
+    /// Consume the entire WEAP ammo cost atomically, once per trigger pull.
     /// When `god_mode` (`--cheats` TGM) is active, ammo is infinite and always succeeds.
     /// Honors `WEAP_MOD_REGENERATE_AMMO` (refunds 1 round every 4th shot).
     pub fn consume_equipped_shot(&mut self, esm: &EsmIndex) -> bool {
@@ -2431,7 +2415,7 @@ impl RpgState {
         let Some(weap) = esm.weapons.get(&wid) else {
             return true;
         };
-        if weap.is_explosive() {
+        if crate::combat::is_thrown(weap) {
             return self.remove_item(wid, 1);
         }
         if weap.is_melee() {
@@ -2440,13 +2424,16 @@ impl RpgState {
         let recycles = compute_effective_weapon_stats(esm, self, wid)
             .map(|s| s.regenerates_ammo)
             .unwrap_or(false);
+        let cost = crate::combat::rounds_per_attack(weap);
+        if cost == 0 { return true; }
+        let recycled_id = recycles.then(|| self.active_weapon_ammo_id(esm, wid)).flatten();
         let entry = self.ammo_in_clip.entry(wid).or_insert(0);
-        if *entry > 0 {
-            *entry -= 1;
+        if *entry >= cost {
+            *entry -= cost;
             if recycles {
                 self.ammo_recycle_counter = self.ammo_recycle_counter.wrapping_add(1);
                 if self.ammo_recycle_counter % 4 == 0 {
-                    if let Some(aid) = self.active_weapon_ammo_id(esm, wid) {
+                    if let Some(aid) = recycled_id {
                         self.add_item(esm, aid, 1);
                     }
                 }
@@ -2454,6 +2441,19 @@ impl RpgState {
             true
         } else {
             false
+        }
+    }
+
+    fn chamber_on_equip(&mut self, esm: &EsmIndex, w: &openbryo_formats::esm::WeaponRecord) {
+        if w.is_melee() || crate::combat::is_thrown(w) || self.ammo_in_clip.contains_key(&w.form_id) {
+            return;
+        }
+        // A legacy weapon with no AMMO link still gets its initial internal magazine.
+        if !w.combat.parsed && w.ammo_id.is_none() {
+            self.ammo_in_clip.insert(w.form_id, self.effective_weapon_clip_size(esm, w.form_id));
+        } else {
+            self.reload_equipped(esm);
+            self.ammo_in_clip.entry(w.form_id).or_default();
         }
     }
 
@@ -2465,7 +2465,7 @@ impl RpgState {
         let Some(weap) = esm.weapons.get(&wid) else {
             return 0;
         };
-        if weap.is_melee() || weap.is_explosive() {
+        if weap.is_melee() || crate::combat::is_thrown(weap) {
             return 0;
         }
         let clip_cap = self.effective_weapon_clip_size(esm, wid);
@@ -2548,20 +2548,7 @@ impl RpgState {
         self.weapon_holstered = false;
         if let Some(wid) = next {
             if let Some(weap) = esm.weapons.get(&wid) {
-                let clip_cap = self.effective_weapon_clip_size(esm, wid);
-                if !weap.is_melee() && !weap.is_explosive() && !self.ammo_in_clip.contains_key(&wid) {
-                    let loaded = if let Some(ammo_id) = self.active_weapon_ammo_id(esm, wid) {
-                        self.selected_ammo_by_weapon.entry(wid).or_insert(ammo_id);
-                        let take = self.item_count(ammo_id).min(clip_cap);
-                        if take > 0 {
-                            self.remove_item(ammo_id, take);
-                        }
-                        take
-                    } else {
-                        clip_cap
-                    };
-                    self.ammo_in_clip.insert(wid, loaded);
-                }
+                self.chamber_on_equip(esm, weap);
             }
             (Some(wid), esm.item_display_name(wid))
         } else {
@@ -4651,7 +4638,48 @@ pub fn compute_stealth_light_factor(
     (base + light_pen).clamp(0.25, 1.60)
 }
 
-/// Compute player acoustic noise factor (`0.0` still/silent .. `1.5+` sprinting/heavy armor/gunfire pulse).
+/// Ambient and direct light at the player, sampled once per perception update.
+pub(crate) fn scene_light(scene: &Scene, pos: Vec3, hour: f32, lamp: bool) -> f32 {
+    let luma = |rgb: [f32; 3]| rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+    let mut light = luma(scene.ambient_color);
+    if !scene.is_interior {
+        let daylight = compute_stealth_light_factor(hour, false, false);
+        light = (light + luma(scene.sun_color) * scene.sun_dir.z.max(0.0)) * daylight;
+    }
+    for src in &scene.point_lights {
+        let d2 = src.pos.sub(pos).length_sq();
+        if d2 >= src.radius * src.radius || src.radius <= 0.0 {
+            continue;
+        }
+        // Match the renderer's light-radius attenuation. Visibility uses normalized luma.
+        let falloff = (1.0 - d2.sqrt() / src.radius).powf(1.0 + src.falloff.clamp(0.25, 4.0));
+        if crate::combat::has_los(&scene.collider, src.pos, pos) {
+            light += luma(src.color) * src.intensity * falloff;
+        }
+    }
+    light.clamp(0.0, 1.0) + if lamp { 0.55 } else { 0.0 }
+}
+
+fn movement_noise(movement: StealthMovementKind, weight: f32, g: &GmstRules) -> f32 {
+    let pace = match movement {
+        StealthMovementKind::Still => 0.0,
+        StealthMovementKind::SneakWalk => crate::physics::PLAYER_CROUCH_MULT,
+        StealthMovementKind::Walk => 1.0,
+        StealthMovementKind::Run => g.sneak_running_mult,
+        StealthMovementKind::Sprint => g.sneak_running_mult * crate::physics::PLAYER_SPRINT_MULT,
+    };
+    (pace * (g.sneak_boot_weight_base + weight.max(0.0) * g.sneak_boot_weight_mult)).max(0.0)
+}
+
+fn player_pulses(events: &[DetectionNoiseEvent]) -> impl Iterator<Item = &DetectionNoiseEvent> {
+    events.iter().filter(|e| {
+        e.ttl_secs > 0.0
+            && e.sound_level > 0.0
+            && (e.owner_ref_id == crate::script::PLAYER_REF_ID || e.owner_ref_id == 0)
+    })
+}
+
+/// Relative noise at the specified position. Observer scoring below also applies occlusion.
 pub fn compute_stealth_noise_factor(
     movement: StealthMovementKind,
     armor_weight: f32,
@@ -4659,216 +4687,203 @@ pub fn compute_stealth_noise_factor(
     noise_events: &[DetectionNoiseEvent],
     gmst: &GmstRules,
 ) -> f32 {
-    let run_scale = (gmst.sneak_running_mult / 1.5).clamp(0.6, 2.0);
-    let move_noise = match movement {
-        StealthMovementKind::Still => 0.0,
-        StealthMovementKind::SneakWalk => 0.18,
-        StealthMovementKind::Walk => 0.42,
-        StealthMovementKind::Run => 0.72 * run_scale,
-        StealthMovementKind::Sprint => 1.10 * run_scale,
-    };
-    let boot_noise = if movement == StealthMovementKind::Still {
-        0.0
-    } else {
-        let denom = (gmst.sneak_boot_weight_base.max(4.0)) * 2.5;
-        ((armor_weight.max(0.0) * gmst.sneak_boot_weight_mult) / denom).clamp(0.0, 0.85)
-    };
-    let mut pulse_noise = 0.0f32;
-    for ev in noise_events {
-        if ev.ttl_secs <= 0.0 || ev.sound_level <= 0.0 {
-            continue;
-        }
-        let d = ev.pos.sub(player_pos).length();
-        if d <= 1600.0 {
-            let atten = (1.0 - d / 1600.0).clamp(0.15, 1.0);
-            let contrib = (ev.sound_level / 100.0) * 1.15 * atten;
-            pulse_noise = pulse_noise.max(contrib);
-        }
-    }
-    (move_noise + boot_noise + pulse_noise).clamp(0.0, 2.2)
+    let action = player_pulses(noise_events)
+        .map(|ev| ev.sound_level * attenuation(ev.pos.sub(player_pos).length(), gmst.sneak_max_distance))
+        .fold(0.0, f32::max);
+    (movement_noise(movement, armor_weight, gmst) + action) * gmst.sneak_action_mult / 100.0
 }
 
-/// Resolve an actor's effective Perception (`1..=10`, default `5`) from ESM NPC/CREA metadata.
+/// Template-resolved NPC/creature SPECIAL. Old indexes have no stats and use neutral PER.
 pub fn actor_perception(esm: Option<&EsmIndex>, actor: &ActorInstance) -> u8 {
-    if actor.is_creature {
-        return esm
-            .and_then(|e| e.creatures.get(&actor.base_id))
-            .map(|c| (4 + (c.level.clamp(1, 24) / 6)) as u8)
-            .unwrap_or(5)
-            .clamp(3, 9);
-    }
-    esm.and_then(|e| e.npcs.get(&actor.base_id))
-        .map(|n| (4 + (n.level.clamp(1, 24) / 6)) as u8)
-        .unwrap_or(5)
-        .clamp(3, 9)
+    crate::combat::actor_profile(esm, actor)
+        .filter(|p| p.stats.parsed)
+        .map_or(5, |p| p.stats.special[1])
 }
 
-/// Evaluate live Fallout Light + Noise + Witness Stealth Detection from illumination, acoustic
-/// noise pulses, target Perception, player Sneak skill, `GMST` multipliers, distance, facing cone,
-/// and LOS raycasts!
-pub fn evaluate_stealth(q: &StealthQuery<'_>) -> StealthEvaluation {
-    let light_factor = compute_stealth_light_factor(q.game_hour, q.is_interior, q.pipboy_light_on);
-    let noise_factor = compute_stealth_noise_factor(
-        q.movement,
-        q.equipped_armor_weight,
-        q.player_pos,
-        q.noise_events,
-        q.gmst,
-    );
-    if !q.crouching {
-        return StealthEvaluation {
-            state: StealthState::Standing,
-            light_factor,
-            noise_factor,
-            max_detection_score: 0.0,
-            detected_by_hostile: false,
-            detected_by_witness: false,
-        };
+pub(crate) fn effective_perception(esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance) -> f32 {
+    rpg.script_locals.get(&(actor.form_id, 0x8006)).copied()
+        .unwrap_or_else(|| actor_perception(Some(esm), actor) as f32)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Observation {
+    pub los: bool,
+    pub seen: bool,
+    pub heard: Option<Vec3>,
+    teammate: bool,
+    score: f32,
+    light: f32,
+}
+
+fn attenuation(distance: f32, range: f32) -> f32 {
+    if range <= 0.0 || distance >= range {
+        return 0.0;
+    }
+    (1.0 - distance / range).powi(2)
+}
+
+impl StealthQuery<'_> {
+    fn range(&self) -> f32 {
+        self.gmst.detection_range(self.is_interior)
     }
 
-    let skill_coeff = (q.gmst.sneak_skill_mult * 0.0124).clamp(0.004, 0.012);
-    let sneak_factor = (1.0 - (q.sneak_skill.min(100) as f32) * skill_coeff).clamp(0.28, 1.0);
-    let light_mult = (light_factor * (q.gmst.sneak_light_mult / 1.4)).clamp(0.25, 2.0);
-    let max_dist = if q.is_interior {
-        q.gmst.sneak_max_distance.min(1450.0)
-    } else {
-        q.gmst.sneak_max_distance.clamp(1400.0, 2600.0)
-    };
-    let sound_los_mult = q.gmst.sneak_sound_los_mult.clamp(0.05, 0.50);
-
-    let mut best = StealthState::Hidden;
-    let mut max_score = 0.0f32;
-    let mut detected_by_hostile = false;
-    let mut detected_by_witness = false;
-
-    for (actor, rt) in q.actors.iter().zip(q.runtimes.iter()) {
-        if !rt.is_alive_active() {
-            continue;
-        }
-        let is_threat = rt.hostile;
-        let is_witness = !is_threat && !actor.is_creature;
-        if !is_threat && !is_witness {
-            continue;
-        }
-
-        let to_player = q.player_pos.sub(rt.pos);
-        let dist = to_player.length();
-        if dist > max_dist {
-            continue;
-        }
-
-        let target_per = actor_perception(q.esm, actor);
-        let perc_mult = 0.70 + (target_per as f32) * 0.06;
-
-        let actor_eye = Vec3::new(
-            rt.pos.x,
-            rt.pos.y,
-            rt.pos.z + (actor.local_height * 0.82).max(40.0),
-        );
-        let eye_delta = q.player_eye.sub(actor_eye);
-        let eye_dist = eye_delta.length().max(1.0);
-        let dir = eye_delta.scale(1.0 / eye_dist);
-        let has_los = q
-            .collider
-            .raycast_distance(actor_eye, dir, (eye_dist - 24.0).max(1.0))
-            .map(|hit_d| hit_d >= eye_dist - 26.0)
-            .unwrap_or(true);
-
-        let (fx, fy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
-        let fwd = Vec3::new(fx, fy, 0.0);
-        let horiz = Vec3::new(to_player.x, to_player.y, 0.0).normalize_or_z();
-        let facing_dot = fwd.dot(horiz);
-        let facing_mult = if facing_dot > 0.35 {
-            1.30
-        } else if facing_dot > -0.2 {
-            0.85
-        } else {
-            0.48
+    // Visibility and hearing are separate. A loud event can reveal a search position, never
+    // a shootable target on the far side of cover. Scores are in detection points.
+    pub(crate) fn observe(&self, actor: &ActorInstance, rt: &ActorRuntime, light: f32, los: bool, per: f32) -> Observation {
+        let g = self.gmst;
+        let range = self.range();
+        let offset = self.player_pos.sub(rt.pos);
+        let dist = offset.length();
+        let mut result = Observation {
+            los,
+            light,
+            ..Default::default()
         };
-
-        // Acoustic proximity to any active 3D noise event (even if emitted away from player)
-        let mut local_noise = noise_factor;
-        for ev in q.noise_events {
-            if ev.ttl_secs <= 0.0 || ev.sound_level <= 0.0 {
+        if !rt.is_alive_active() || rt.unconscious_timer > 0.0 || rt.knocked_timer > 0.0 || dist > range {
+            return result;
+        }
+        let (fx, fy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
+        let dot = Vec3::new(fx, fy, 0.0).dot(Vec3::new(offset.x, offset.y, 0.0).normalize_or_z());
+        let facing = ((1.0 + dot.clamp(-1.0, 1.0)) * 0.5).sqrt();
+        let falloff = attenuation(dist, range);
+        let sensitivity = 0.5 + per / 10.0;
+        let skill = if self.crouching {
+            self.sneak_skill as f32 * g.sneak_skill_mult
+        } else {
+            0.0
+        };
+        let base = g.sneak_base_value - skill;
+        let visual = 100.0 * g.sneak_light_mult * light * facing * falloff;
+        let transmission = |clear| if clear { 1.0 } else { g.sneak_sound_los_mult };
+        let steps = movement_noise(self.movement, self.equipped_armor_weight, g) * falloff * transmission(los);
+        let mut noise = steps;
+        let mut source = self.player_pos;
+        for ev in player_pulses(self.noise_events) {
+            let volume = ev.sound_level * attenuation(ev.pos.sub(rt.pos).length(), range);
+            if volume <= noise {
                 continue;
             }
-            let ed = ev.pos.sub(rt.pos).length();
-            if ed <= 1600.0 {
-                let atten = (1.0 - ed / 1600.0).clamp(0.15, 1.0);
-                let heard = (ev.sound_level / 100.0) * 1.25 * atten;
-                local_noise = local_noise.max(heard);
+            let clear = if ev.pos.sub(self.player_pos).length_sq() < 1.0 {
+                los
+            } else {
+                crate::combat::has_los(self.collider, crate::combat::actor_eye(actor, rt), ev.pos)
+            };
+            let heard = volume * transmission(clear);
+            if heard > noise {
+                noise = heard;
+                source = ev.pos;
             }
         }
-        let acoustic_los = if has_los { 1.0 } else { (sound_los_mult * 4.5).clamp(0.30, 0.85) };
-        let acoustic_reach = (local_noise * 760.0 * perc_mult * sneak_factor * acoustic_los).max(0.0);
-        let visual_mult = if has_los {
-            light_mult * facing_mult * perc_mult
+        // Apply the action multiplier once to the loudest source, including footsteps.
+        // A source in complete darkness can be heard without providing visual confirmation.
+        let sight_score = base + sensitivity * visual;
+        let sound_score = base + sensitivity * g.sneak_action_mult * noise;
+        result.seen = los && (!self.crouching || sight_score >= 0.0);
+        result.heard = (noise > 0.0 && sound_score >= 0.0).then_some(source);
+        result.score = sound_score.max(if los { sight_score } else { 0.0 }).clamp(0.0, 100.0);
+        result
+    }
+}
+
+/// Cache the same per-actor observation for combat, the HUD and script conditions.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_player_perception(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    pos: Vec3,
+    eye: Vec3,
+    hour: f32,
+    movement: StealthMovementKind,
+    lamp: bool,
+) {
+    let light = scene_light(scene, eye, hour, lamp);
+    let q = StealthQuery {
+        player_eye: eye,
+        player_pos: pos,
+        game_hour: hour,
+        movement,
+        pipboy_light_on: lamp,
+        is_interior: scene.is_interior,
+        crouching: rpg.player_sneaking,
+        sneak_skill: rpg.skill(Skill::Sneak),
+        equipped_armor_weight: rpg.equipped_armor_weight(esm),
+        noise_events: &rpg.active_noise_events,
+        gmst: &rpg.gmst,
+        esm: Some(esm),
+        actors: &scene.actors,
+        runtimes: &[],
+        collider: &scene.collider,
+    };
+    for (a, rt) in scene.actors.iter().zip(runtimes) {
+        let los = rt.is_alive_active()
+            && rt.pos.sub(pos).length() <= q.range()
+            && crate::combat::has_los(&scene.collider, crate::combat::actor_eye(a, rt), eye);
+        let per = effective_perception(esm, rpg, a);
+        let mut obs = q.observe(a, rt, light, los, per);
+        obs.teammate = crate::combat::is_player_side(rpg, a.form_id);
+        rt.observation = Some(obs);
+    }
+}
+
+pub fn evaluate_stealth(q: &StealthQuery<'_>) -> StealthEvaluation {
+    let light = compute_stealth_light_factor(q.game_hour, q.is_interior, q.pipboy_light_on);
+    let mut out = StealthEvaluation {
+        state: if q.crouching {
+            StealthState::Hidden
         } else {
-            0.18 * perc_mult
-        };
-
-        if is_threat {
-            let danger_dist = (320.0 * sneak_factor * visual_mult).max(
-                if local_noise >= 0.85 && has_los {
-                    (acoustic_reach * 0.42).min(340.0)
-                } else {
-                    0.0
-                },
-            );
-            let caution_dist = (780.0 * sneak_factor * visual_mult).max(acoustic_reach);
-            let score = if caution_dist > 1.0 {
-                (1.0 - dist / (caution_dist * 1.2)).clamp(0.0, 1.0) * 100.0
-            } else {
-                0.0
-            };
-            max_score = max_score.max(score);
-
-            if has_los
-                && (dist <= danger_dist
-                    || (rt.state == ActorAiState::Attack && dist <= caution_dist))
+            StealthState::Standing
+        },
+        light_factor: light,
+        noise_factor: compute_stealth_noise_factor(
+            q.movement,
+            q.equipped_armor_weight,
+            q.player_pos,
+            q.noise_events,
+            q.gmst,
+        ),
+        max_detection_score: 0.0,
+        detected_by_hostile: false,
+        detected_by_witness: false,
+    };
+    if !q.crouching {
+        return out;
+    }
+    for (actor, rt) in q.actors.iter().zip(q.runtimes) {
+        if !rt.is_alive_active() || rt.unconscious_timer > 0.0 || rt.knocked_timer > 0.0 {
+            continue;
+        }
+        let obs = rt.observation.unwrap_or_else(|| {
+            let los = rt.pos.sub(q.player_pos).length() <= q.range()
+                && crate::combat::has_los(q.collider, crate::combat::actor_eye(actor, rt), q.player_eye);
+            q.observe(actor, rt, light, los, actor_perception(q.esm, actor) as f32)
+        });
+        out.light_factor = obs.light;
+        if obs.teammate || rt.following_player {
+            continue;
+        }
+        out.max_detection_score = out.max_detection_score.max(obs.score);
+        if rt.hostile {
+            if obs.seen {
+                out.state = StealthState::Danger;
+                out.detected_by_hostile = true;
+            } else if obs.heard.is_some()
+                || (rt.combat_target == Some(crate::script::PLAYER_REF_ID) && rt.search_secs > 0.0)
             {
-                return StealthEvaluation {
-                    state: StealthState::Danger,
-                    light_factor,
-                    noise_factor: local_noise,
-                    max_detection_score: 100.0,
-                    detected_by_hostile: true,
-                    detected_by_witness,
-                };
-            }
-            if dist <= caution_dist
-                || (rt.state == ActorAiState::Chase && dist <= caution_dist * 1.25)
-            {
-                detected_by_hostile = true;
-                best = StealthState::Caution;
-            }
-        } else if is_witness {
-            // Living non-hostile witnesses produce `[DETECTED]` when spotting or hearing the sneaking player.
-            let witness_visual = if has_los {
-                460.0 * sneak_factor * light_mult * facing_mult * perc_mult
-            } else {
-                0.0
-            };
-            let witness_reach = witness_visual.max(acoustic_reach * 0.88);
-            if witness_reach > 1.0 && dist <= witness_reach {
-                let score = (1.0 - dist / (witness_reach * 1.25)).clamp(0.0, 1.0) * 85.0;
-                max_score = max_score.max(score);
-                detected_by_witness = true;
-                if best == StealthState::Hidden {
-                    best = StealthState::Detected;
+                out.detected_by_hostile |= obs.heard.is_some();
+                if out.state != StealthState::Danger {
+                    out.state = StealthState::Caution;
                 }
             }
+        } else if !actor.is_creature && (obs.seen || obs.heard.is_some()) {
+            out.detected_by_witness = true;
+            if out.state == StealthState::Hidden {
+                out.state = StealthState::Detected;
+            }
         }
     }
-
-    StealthEvaluation {
-        state: best,
-        light_factor,
-        noise_factor,
-        max_detection_score: max_score,
-        detected_by_hostile,
-        detected_by_witness,
-    }
+    out
 }
 
 /// Full Light + Noise + Witness Stealth helper returning the live `StealthState`.
@@ -5041,6 +5056,13 @@ pub struct ActorRuntime {
     pub flee_timer: f32,
     /// Milestone M12: rounds fired since the last reload (`WEAP::DATA` clip size).
     pub shots_fired: u16,
+    /// Scene-local perception and search memory, cleared on actor reconstruction.
+    pub(crate) observation: Option<Observation>,
+    pub(crate) search_secs: f32,
+    last_target: Option<u32>,
+    automatic_target: bool,
+    last_known_pos: Vec3,
+    cover_goal: Option<Vec3>,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -5067,6 +5089,10 @@ pub struct ActorRenderPose {
 }
 
 impl ActorRuntime {
+    pub fn has_observation(&self) -> bool {
+        self.observation.is_some()
+    }
+
     pub fn is_alive_active(&self) -> bool {
         !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
     }
@@ -5364,7 +5390,7 @@ impl ActorRuntime {
                     death_anim_time: if is_dead { 2.0 } else { 0.0 },
                     flinch_timer: 0.0,
                     attack_cooldown: 0.35 + ((idx % 5) as f32) * 0.22,
-                    strafe_dir: if idx % 2 == 0 { 1.0 } else { -1.0 },
+                    strafe_dir: 0.0,
                     hurt_flash: 0.0,
                     world_aabb: a.aabb,
                     kf_animated: false,
@@ -5373,7 +5399,7 @@ impl ActorRuntime {
                     lip_pose: LipPose::default(),
                     current_furniture_ref_id: None,
                     active_idle_edid: None,
-                    limb_conditions: [100.0; 6],
+                    limb_conditions: comp_state.map_or([100.0; 6], |c| c.limb_conditions),
                     pitch_rad: pitch_rad_eff,
                     roll_rad: roll_rad_eff,
                     scale_override: scale_ov,
@@ -5396,6 +5422,12 @@ impl ActorRuntime {
                     combat_target: None,
                     flee_timer: 0.0,
                     shots_fired: 0,
+                    observation: None,
+                    search_secs: 0.0,
+                    last_target: None,
+                    automatic_target: false,
+                    last_known_pos: Vec3::ZERO,
+                    cover_goal: None,
                 };
                 if (scale_ov - 1.0).abs() > 1e-3 || saved_angles.is_some() {
                     rt.update_aabb(a);
@@ -5512,6 +5544,7 @@ pub struct PlayerHitEvent {
     pub damage: f32,
     pub limb: Limb,
     pub attacker_idx: usize,
+    pub limb_mult: f32,
     pub hit_point: Vec3,
 }
 
@@ -5593,10 +5626,15 @@ pub fn step_actors_ai_with_esm(
 /// Legacy-pack fallback ranges (Pack v13..=v31 `.obidx` lacks `WEAP::DNAM[44..52]`).
 const LEGACY_PACK_RANGED_MIN: f32 = 340.0;
 const LEGACY_PACK_RANGED_MAX: f32 = 920.0;
-/// Base melee contact distance (units) multiplied by `WEAP::DNAM` reach.
-const MELEE_BASE_REACH: f32 = 125.0;
-/// Seconds between unarmed swings when no `WEAP` record backs the attack.
-const UNARMED_ATTACK_INTERVAL: f32 = 0.55;
+struct Combatant {
+    id: u32,
+    pos: Vec3,
+    eye: Vec3,
+    bounds: Aabb,
+    yaw: f32,
+    active: bool,
+    target: Option<u32>,
+}
 
 #[derive(Clone, Copy)]
 enum AiTarget {
@@ -5628,31 +5666,39 @@ pub fn step_actors_ai_rpg(
     esm: Option<&EsmIndex>,
     rpg: &mut RpgState,
 ) -> CombatTickEvents {
-    use crate::combat::{gmst_f, CombatEnv};
+    use crate::combat::{gmst_f, has_los, CombatEnv};
+    use crate::script::PLAYER_REF_ID;
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = CombatTickEvents::default();
     let mut env = CombatEnv::new(esm, rpg, actors);
 
     const CHASE_SPEED: f32 = 175.0;
-    const FOLLOW_SPACING: f32 = 185.0;
-    let detect_max = gmst_f(esm, "fSneakMaxDistance", 2500.0);
+    let interior = !rpg.world_snapshot.loaded || rpg.world_snapshot.is_interior;
+    let detect_max = rpg.gmst.detection_range(interior);
     let abs_range_mult = gmst_f(esm, "fCombatCurrentWeaponAbsoluteMaxRangeMult", 1.25);
-
-    let n = actors.len().min(runtimes.len());
-    let snap: Vec<(Vec3, f32, bool, Option<u32>, u32)> = (0..n)
-        .map(|i| {
-            (
-                runtimes[i].pos,
-                actors[i].local_height,
-                runtimes[i].is_alive_active() && runtimes[i].unconscious_timer <= 0.0,
-                runtimes[i].combat_target,
-                actors[i].form_id,
-            )
-        })
-        .collect();
-    let idx_of = |r: u32| snap.iter().position(|s| s.4 == r);
-
-    // (target_idx, damage, attacker_idx, limb)
+    // Bound pursuit by the time to search the configured radius for the allowed attempts.
+    let radius = if interior {
+        gmst_f(esm, "fCombatSearchInteriorMinRadius", 256.0)
+    } else {
+        gmst_f(esm, "fCombatSearchExteriorMinRadius", 512.0)
+    };
+    let search_duration = radius * crate::combat::gmst_i(esm, "iCombatTargetLostRemoveSearchCount", 2) as f32 / CHASE_SPEED;
+    let (player_height, eye_height) = if rpg.player_sneaking {
+        (crate::physics::PLAYER_CROUCH_HEIGHT, crate::physics::PLAYER_CROUCH_EYE)
+    } else {
+        (crate::physics::PLAYER_STAND_HEIGHT, crate::physics::PLAYER_STAND_EYE)
+    };
+    let player_eye = player_foot_pos.add(Vec3::Z.scale(eye_height));
+    let snap: Vec<_> = actors.iter().zip(runtimes.iter()).map(|(actor, rt)| Combatant {
+        id: actor.form_id, pos: rt.pos, eye: crate::combat::actor_eye(actor, rt),
+        bounds: rt.world_aabb, yaw: rt.yaw_rad,
+        active: rt.is_alive_active() && rt.unconscious_timer <= 0.0
+            && !rpg.companions.get(actor.form_id).is_some_and(|c| c.is_unconscious()),
+        target: rt.combat_target,
+    }).collect();
+    let n = snap.len();
+    let by_ref: HashMap<_, _> = snap.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+    let idx_of = |r: u32| by_ref.get(&r).copied();
     let mut actor_damage_queue: Vec<(usize, f32, usize, Limb)> = Vec::new();
 
     for i in 0..n {
@@ -5730,91 +5776,121 @@ pub fn step_actors_ai_rpg(
         }
 
         let profile = env.profile(i);
-        // ---- Target selection ----
-        let mut target: Option<AiTarget> = None;
-        if let Some(t) = rt.combat_target {
-            if t == crate::script::PLAYER_REF_ID {
-                target = Some(AiTarget::Player);
-            } else if let Some(j) = idx_of(t).filter(|&j| j != i && snap[j].2) {
-                target = Some(AiTarget::Actor(j));
-            } else {
-                rt.combat_target = None;
-            }
+        let companion = rpg.companions.get(actor.form_id);
+        let waiting = companion.is_some_and(|c| c.stance_wait);
+        if companion.is_some_and(|c| c.is_unconscious()) {
+            rt.state = ActorAiState::Idle;
+            continue;
         }
-        let attacks_player = !profile.is_teammate && env.attacks_player(i);
-        if target.is_none() && attacks_player {
-            let d = player_foot_pos.sub(rt.pos).length();
-            let detected = match env.detects_player.get(i).copied().flatten() {
-                Some(v) => v,
-                None => {
-                    d <= detect_max && {
-                        let eye = Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (actor.local_height * 0.82).max(40.0));
-                        let peye = Vec3::new(player_foot_pos.x, player_foot_pos.y, player_foot_pos.z + 96.0);
-                        let dv = peye.sub(eye);
-                        let dl = dv.length().max(1.0);
-                        collider
-                            .raycast_distance(eye, dv.scale(1.0 / dl), (dl - 24.0).max(1.0))
-                            .map(|wd| wd >= dl - 26.0)
-                            .unwrap_or(true)
+        let eye = crate::combat::actor_eye(actor, rt);
+        let actor_visible = |j: usize| {
+            snap[j].pos.sub(rt.pos).length_sq() <= detect_max * detect_max && has_los(collider, eye, snap[j].eye)
+        };
+        let attacks_player = env.attacks_player(i);
+        // Resolve allies once per helper, outside the candidate loop.
+        let mut assisted = HashSet::new();
+        if !profile.is_teammate && profile.assistance > 0 {
+            for (k, ally) in snap.iter().enumerate() {
+                if let Some(enemy) = ally.target {
+                    if k != i && ally.active && ally.pos.sub(rt.pos).length_sq() <= detect_max * detect_max
+                        && env.assists(i, k)
+                    {
+                        assisted.insert(enemy);
                     }
                 }
-            };
-            if detected {
-                target = Some(AiTarget::Player);
+            }
+        }
+        let ally_in_combat = assisted.contains(&PLAYER_REF_ID);
+        let engage = |j: usize| {
+            let other_target = snap[j].target;
+            if profile.is_teammate {
+                if env.profiles[j].is_teammate {
+                    return false;
+                }
+                let defending = other_target.is_some_and(|id| {
+                    id == PLAYER_REF_ID || idx_of(id).is_some_and(|k| env.profiles[k].is_teammate)
+                });
+                return defending
+                    || (companion.is_none_or(|c| c.aggressive)
+                        && !rpg.player_sneaking
+                        && (env.attacks_player(j) || env.attacks_actor(i, j)));
+            }
+            env.attacks_actor(i, j) || assisted.contains(&snap[j].id)
+                || (profile.assistance > 0 && other_target.and_then(idx_of)
+                    .is_some_and(|k| snap[k].active && env.assists(i, k)))
+        };
+        // Script orders and retaliation take precedence. Recheck faction-acquired targets so
+        // an alliance, disguise or companion stance change takes effect during combat.
+        let changed = rt.last_target != rt.combat_target;
+        if changed {
+            rt.automatic_target = false;
+            rt.cover_goal = None;
+        }
+        let mut target = rt.combat_target.and_then(|id| {
+            if id == PLAYER_REF_ID {
+                return (!profile.is_teammate && (!rt.automatic_target || attacks_player || ally_in_combat))
+                    .then_some(AiTarget::Player);
+            }
+            let j = idx_of(id)?;
+            (j != i
+                && snap[j].active
+                && !(profile.is_teammate && env.profiles[j].is_teammate)
+                && (!rt.automatic_target || engage(j)))
+            .then_some(AiTarget::Actor(j))
+        });
+        let mut seen_player = false;
+        let mut heard_player = None;
+        if matches!(target, Some(AiTarget::Player)) || (target.is_none() && (attacks_player || ally_in_combat)) {
+            if let Some(obs) = rt.observation {
+                seen_player = obs.seen;
+                heard_player = obs.heard;
+            } else {
+                seen_player = env.detects_player[i].unwrap_or(true)
+                    && player_foot_pos.sub(rt.pos).length() <= detect_max
+                    && has_los(collider, eye, player_eye);
             }
         }
         if target.is_none() {
-            let mut best: Option<(f32, usize)> = None;
-            for j in 0..n {
-                if j == i || !snap[j].2 {
-                    continue;
-                }
-                let d = snap[j].0.sub(rt.pos).length();
-                if d > detect_max || best.map(|(bd, _)| d >= bd).unwrap_or(false) {
-                    continue;
-                }
-                let engage = env.attacks_actor(i, j)
-                    // Assistance: defend allies/friends already fighting someone.
-                    || snap.iter().enumerate().any(|(k, s)| {
-                        k != i && s.2 && s.3 == Some(snap[j].4) && env.assists(i, k)
-                    })
-                    // Teammates fight whoever is in combat with the player.
-                    || (profile.is_teammate && snap[j].3 == Some(crate::script::PLAYER_REF_ID));
-                if engage {
-                    best = Some((d, j));
-                }
-            }
-            if let Some((_, j)) = best {
-                target = Some(AiTarget::Actor(j));
-            }
-            if target.is_none() && !profile.is_teammate {
-                // Assist allies who are fighting the player.
-                let helps = (0..n).any(|k| {
-                    k != i
-                        && snap[k].2
-                        && snap[k].3 == Some(crate::script::PLAYER_REF_ID)
-                        && snap[k].0.sub(rt.pos).length() <= detect_max
-                        && env.assists(i, k)
-                });
-                if helps {
-                    rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-                    target = Some(AiTarget::Player);
+            rt.automatic_target = true;
+            if seen_player || heard_player.is_some() {
+                target = Some(AiTarget::Player);
+            } else {
+                let mut best = detect_max * detect_max;
+                for (j, other) in snap.iter().enumerate() {
+                    if j == i || !other.active {
+                        continue;
+                    }
+                    let d2 = other.pos.sub(rt.pos).length_sq();
+                    if d2 <= best && engage(j) && actor_visible(j) {
+                        best = d2;
+                        target = Some(AiTarget::Actor(j));
+                    }
                 }
             }
         }
-        rt.hostile = rt.combat_target == Some(crate::script::PLAYER_REF_ID) || attacks_player;
+        rt.combat_target = target.map(|t| match t {
+            AiTarget::Player => PLAYER_REF_ID,
+            AiTarget::Actor(j) => snap[j].id,
+        });
+        rt.hostile = rt.combat_target == Some(PLAYER_REF_ID) || attacks_player;
+        if target.is_none() {
+            rt.last_target = None;
+            rt.cover_goal = None;
+            rt.search_secs = 0.0;
+        }
 
         let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
         let Some(target) = target else {
-            if rt.following_player {
+            if rt.following_player && !waiting {
                 if steer_followers {
+                    let follow_spacing = companion.map_or(185.0, |c| c.follow_distance_units());
                     let to_p = player_foot_pos.sub(rt.pos);
                     let hdist = (to_p.x * to_p.x + to_p.y * to_p.y).sqrt();
-                    if hdist > FOLLOW_SPACING * 1.15 && hdist < 2600.0 {
+                    if hdist > follow_spacing * 1.15 && hdist < 2600.0 {
                         rt.state = ActorAiState::Follow;
                         let desired_yaw = actor_facing_yaw_rad(to_p.x, to_p.y, actor.is_creature);
                         rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * 6.5);
-                        let step = (CHASE_SPEED * 1.12 * dt).min((hdist - FOLLOW_SPACING).max(0.0));
+                        let step = (CHASE_SPEED * 1.12 * dt).min((hdist - follow_spacing).max(0.0));
                         if step > 1e-3 && hdist > 1e-3 {
                             let nx = to_p.x / hdist;
                             let ny = to_p.y / hdist;
@@ -5838,10 +5914,34 @@ pub fn step_actors_ai_rpg(
             continue;
         };
 
-        let (target_pos, target_height, target_ref) = match target {
-            AiTarget::Player => (player_foot_pos, crate::physics::PLAYER_STAND_HEIGHT, crate::script::PLAYER_REF_ID),
-            AiTarget::Actor(j) => (snap[j].0, snap[j].1.max(40.0), snap[j].4),
+        let (actual_pos, target_height, visible, heard) = match target {
+            AiTarget::Player => (player_foot_pos, player_height, seen_player, heard_player),
+            AiTarget::Actor(j) => (
+                snap[j].pos,
+                snap[j].bounds.max.z - snap[j].pos.z,
+                actor_visible(j),
+                None,
+            ),
         };
+        if visible || heard.is_some() || rt.last_target != rt.combat_target {
+            rt.last_known_pos = if visible {
+                actual_pos
+            } else {
+                heard.unwrap_or(actual_pos)
+            };
+            rt.search_secs = search_duration;
+        } else {
+            rt.search_secs = (rt.search_secs - dt).max(0.0);
+            if rt.search_secs == 0.0 {
+                rt.combat_target = None;
+                rt.last_target = None;
+                rt.hostile = attacks_player;
+                rt.state = ActorAiState::Idle;
+                continue;
+            }
+        }
+        rt.last_target = rt.combat_target;
+        let target_pos = rt.last_known_pos;
         let to_target = target_pos.sub(rt.pos);
         let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
         let target_dist = to_target.length();
@@ -5853,22 +5953,16 @@ pub fn step_actors_ai_rpg(
             let turn_rate = if actor.is_creature { 8.5 } else { 9.5 };
             rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * turn_rate);
         }
-        let leg_mult = if rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0
-            || rt.limb_conditions[Limb::RightLeg.index()] <= 0.0
-        {
-            0.55
-        } else {
-            1.0
-        };
+        let leg_mult = rpg.gmst.leg_speed(&rt.limb_conditions);
         let speed_mult = env
             .esm
             .and_then(|e| e.actor_base_profile(actor.base_id))
-            .map(|p| (p.stats.speed_mult as f32 / 100.0).max(0.1))
+            .map(|p| p.stats.speed_mult as f32 / 100.0)
             .unwrap_or(1.0);
 
         let move_step = |rt: &mut ActorRuntime, dir: Vec3, spd: f32| {
             let mlen = dir.length();
-            if mlen <= 1e-3 {
+            if waiting || mlen <= 1e-3 || spd <= 0.0 {
                 return;
             }
             let step = spd * dt;
@@ -5892,16 +5986,24 @@ pub fn step_actors_ai_rpg(
             continue;
         }
 
-        let weapon_id = actor.equipped_weapon_id.or_else(|| {
-            if actor.is_creature {
-                None
-            } else {
-                env.esm
-                    .and_then(|e| e.npcs.get(&actor.base_id).map(|n| (e, n)))
-                    .and_then(|(e, n)| crate::actors::resolve_npc_equipped_weapon(e, n))
-            }
-        });
-        let weapon = weapon_id.and_then(|w| env.esm.and_then(|e| e.weapons.get(&w)));
+        if rt.attack_cooldown <= 0.0 {
+            rt.cover_goal = None;
+        }
+        if let Some(goal) = rt.cover_goal {
+            let offset = goal.sub(rt.pos);
+            let spd = (CHASE_SPEED * leg_mult * speed_mult).min(offset.length() / dt);
+            move_step(rt, offset, spd);
+            rt.state = ActorAiState::Chase;
+            continue;
+        }
+        if !visible {
+            // Move only to the last known location. Do not track the target through cover.
+            rt.state = ActorAiState::Chase;
+            let spd = (CHASE_SPEED * leg_mult * speed_mult).min(horiz_dist / dt);
+            move_step(rt, Vec3::new(to_target.x, to_target.y, 0.0), spd);
+            continue;
+        }
+        let weapon = profile.weapon_id.and_then(|id| esm.and_then(|e| e.weapons.get(&id)));
         let ranged = weapon.map(|w| !w.is_melee()).unwrap_or(false);
 
         if ranged {
@@ -5917,6 +6019,9 @@ pub fn step_actors_ai_rpg(
                 (LEGACY_PACK_RANGED_MIN, LEGACY_PACK_RANGED_MAX)
             };
             let fire_range = max_range * abs_range_mult;
+            let preferred = csty.map_or(1.0, |c| c.ranged_mult.max(0.0));
+            let max_range = (max_range * preferred).min(fire_range);
+            let min_range = (min_range * preferred).min(max_range);
 
             let (mfx, mfy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
             let muzzle = Vec3::new(
@@ -5928,10 +6033,7 @@ pub fn step_actors_ai_rpg(
             let shot_vec = aim_pt.sub(muzzle);
             let shot_dist = shot_vec.length().max(1.0);
             let shot_dir = shot_vec.scale(1.0 / shot_dist);
-            let has_los = collider
-                .raycast_distance(muzzle, shot_dir, (shot_dist - 24.0).max(1.0))
-                .map(|wd| wd >= shot_dist - 28.0)
-                .unwrap_or(true);
+            let has_los = has_los(collider, eye, muzzle) && has_los(collider, muzzle, aim_pt);
 
             let mut move_dir = Vec3::ZERO;
             if horiz_dist > max_range || !has_los {
@@ -5952,22 +6054,23 @@ pub fn step_actors_ai_rpg(
                 }
                 rt.state = ActorAiState::Attack;
             }
-            let spd = if rt.state == ActorAiState::Chase { CHASE_SPEED * 0.92 } else { CHASE_SPEED * 0.5 };
+            let spd = if rt.state == ActorAiState::Chase { CHASE_SPEED * 0.92 }
+                else { CHASE_SPEED * 0.5 * move_dir.length() };
             move_step(rt, move_dir, spd * leg_mult * speed_mult);
 
             if has_los && target_dist <= fire_range && rt.attack_cooldown <= 0.0 {
                 rt.state = ActorAiState::Attack;
-                rt.strafe_dir = -rt.strafe_dir;
                 let arm_cond = rt.limb_conditions[Limb::LeftArm.index()].min(rt.limb_conditions[Limb::RightArm.index()]);
-                let spread = crate::combat::weapon_spread_deg(env.esm, weap, profile.weapon_skill, arm_cond);
+                let penalty = esm.map_or(0.0, |e| crate::combat::requirement_penalty(e, weap, profile.special[0], profile.weapon_skill));
+                let spread = crate::combat::weapon_spread_deg(esm, weap, profile.weapon_skill, arm_cond) * (1.0 + penalty);
                 let per_proj = crate::combat::npc_weapon_projectile_damage(env.esm, weap, &profile);
-                let pellets = weap.combat.projectile_count.max(1) as usize;
+                let pellets = esm.map_or(1, |e| crate::combat::projectile_count(e, weap, e.resolve_weapon_ammo(weap)));
                 let mut tracer_end = aim_pt;
                 let mut any_hit = false;
                 for _ in 0..pellets {
                     let (u1, u2) = (env.next_unit(), env.next_unit());
                     let dir = crate::combat::perturb_dir(shot_dir, spread, u1, u2);
-                    let max_t = fire_range.max(shot_dist + 64.0);
+                    let max_t = fire_range;
                     let wall = collider.raycast_distance(muzzle, dir, max_t).unwrap_or(max_t);
                     let hit_t = match target {
                         AiTarget::Player => crate::combat::ray_capsule(
@@ -5976,15 +6079,9 @@ pub fn step_actors_ai_rpg(
                             wall,
                             player_foot_pos,
                             crate::physics::PLAYER_RADIUS,
-                            crate::physics::PLAYER_STAND_HEIGHT,
+                            player_height,
                         ),
-                        AiTarget::Actor(j) => {
-                            let tb = Aabb {
-                                min: Vec3::new(snap[j].0.x - 22.0, snap[j].0.y - 22.0, snap[j].0.z),
-                                max: Vec3::new(snap[j].0.x + 22.0, snap[j].0.y + 22.0, snap[j].0.z + snap[j].1.max(40.0)),
-                            };
-                            tb.intersects_ray(muzzle, dir, wall)
-                        }
+                        AiTarget::Actor(j) => snap[j].bounds.intersects_ray(muzzle, dir, wall),
                     };
                     match hit_t {
                         Some(t) => {
@@ -5993,25 +6090,18 @@ pub fn step_actors_ai_rpg(
                             tracer_end = hp;
                             match target {
                                 AiTarget::Player => {
-                                    let pa = Aabb {
-                                        min: Vec3::new(player_foot_pos.x - 22.0, player_foot_pos.y - 22.0, player_foot_pos.z),
-                                        max: Vec3::new(
-                                            player_foot_pos.x + 22.0,
-                                            player_foot_pos.y + 22.0,
-                                            player_foot_pos.z + crate::physics::PLAYER_STAND_HEIGHT,
-                                        ),
-                                    };
+                                    let pa = runtimes_snapshot_aabb(player_foot_pos, player_height);
                                     // Player assumed to face the shooter for left/right resolution.
                                     let face_yaw = actor_facing_yaw_rad(-dir.x, -dir.y, false);
                                     let limb = resolve_hit_limb(hp, pa, face_yaw, false);
-                                    let dmg = crate::combat::mitigate_dt(env.esm, per_proj, player_dt);
+                                    let mult = esm.map_or(1.0, |e| bptd_part_stats(e, 7, false, limb).0);
+                                    let dmg = crate::combat::mitigate_dt(env.esm, per_proj, player_dt) * mult;
                                     events.player_damage_taken += dmg;
                                     events.attacker_name = Some(actor.name.clone());
-                                    events.player_hits.push(PlayerHitEvent { damage: dmg, limb, attacker_idx: i, hit_point: hp });
+                                    events.player_hits.push(PlayerHitEvent { damage: dmg, limb, attacker_idx: i, hit_point: hp, limb_mult: weap.combat.limb_damage_mult });
                                 }
                                 AiTarget::Actor(j) => {
-                                    let tb = runtimes_snapshot_aabb(snap[j].0, snap[j].1);
-                                    let limb = resolve_hit_limb(hp, tb, 0.0, false);
+                                    let limb = resolve_hit_limb(hp, snap[j].bounds, snap[j].yaw, actors[j].is_creature);
                                     actor_damage_queue.push((j, per_proj, i, limb));
                                 }
                             }
@@ -6028,19 +6118,41 @@ pub fn step_actors_ai_rpg(
                     shooter_idx: i,
                     hit_player: any_hit && matches!(target, AiTarget::Player),
                 });
-                let rt = &mut runtimes[i];
-                rt.shots_fired = rt.shots_fired.saturating_add(weap.combat.ammo_use.max(1) as u16);
-                let mut cd = weap.refire_interval_secs().unwrap_or_else(|| weap.fire_cooldown_secs());
-                if weap.clip_size > 0 && rt.shots_fired >= weap.clip_size as u16 {
-                    rt.shots_fired = 0;
-                    cd += weap.combat.anim_reload_time.max(0.0);
+                let cost = crate::combat::rounds_per_attack(weap) as u16;
+                rt.shots_fired = rt.shots_fired.saturating_add(cost);
+                let mut cd = crate::combat::refire_interval(weap);
+                if let Some(style) = csty {
+                    rt.strafe_dir = if env.next_unit() * 100.0 < style.dodge_chance as f32 {
+                        if env.next_unit() * 100.0 < style.lr_chance as f32 {
+                            -1.0
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        0.0
+                    };
                 }
-                rt.attack_cooldown = cd.max(0.02);
+                if weap.clip_size > 0 && rt.shots_fired.saturating_add(cost) > weap.clip_size as u16 {
+                    rt.shots_fired = 0;
+                    let reload = weap.combat.anim_reload_time;
+                    cd += reload;
+                    if let Some(style) =
+                        csty.filter(|s| !waiting && reload > 0.0 && env.next_unit() * 100.0 < s.take_cover_chance)
+                    {
+                        let radius = style
+                            .cover_search_radius
+                            .min(CHASE_SPEED * speed_mult * leg_mult * reload);
+                        let side = if rt.strafe_dir < 0.0 { -1.0 } else { 1.0 };
+                        rt.cover_goal = crate::combat::reload_cover(collider, eye, aim_pt, radius, side)
+                            .map(|offset| rt.pos.add(offset));
+                    }
+                }
+                rt.attack_cooldown = cd;
             }
         } else {
-            let reach = MELEE_BASE_REACH * weapon.map(|w| w.reach.max(0.1)).unwrap_or(1.0)
+            let reach = crate::combat::melee_reach(weapon)
                 + cap_r.max(0.0) * if actor.is_creature { 1.0 } else { 0.0 };
-            if horiz_dist <= reach && to_target.z.abs() < 120.0 {
+            if target_dist <= reach && has_los(collider, eye, target_pos.add(Vec3::Z.scale(target_height * 0.6))) {
                 rt.state = ActorAiState::Attack;
                 if rt.attack_cooldown <= 0.0 {
                     let raw = if let Some(w) = weapon {
@@ -6059,14 +6171,15 @@ pub fn step_actors_ai_rpg(
                                 damage: dmg,
                                 limb: Limb::Torso,
                                 attacker_idx: i,
-                                hit_point: Vec3::new(player_foot_pos.x, player_foot_pos.y, player_foot_pos.z + 70.0),
+                                hit_point: player_foot_pos.add(Vec3::Z.scale(player_height * 0.6)),
+                                limb_mult: weapon.map_or(1.0, |w| w.combat.limb_damage_mult),
                             });
                         }
                         AiTarget::Actor(j) => actor_damage_queue.push((j, raw, i, Limb::Torso)),
                     }
                     rt.attack_cooldown = weapon
-                        .and_then(|w| w.refire_interval_secs())
-                        .unwrap_or(UNARMED_ATTACK_INTERVAL);
+                        .map(crate::combat::refire_interval)
+                        .unwrap_or(crate::combat::UNARMED_ATTACK_INTERVAL);
                 }
             } else {
                 rt.state = ActorAiState::Chase;
@@ -6077,7 +6190,6 @@ pub fn step_actors_ai_rpg(
                 }
             }
         }
-        let _ = target_ref;
     }
 
     for (tgt_idx, raw_dmg, attacker_idx, limb) in actor_damage_queue {
@@ -6090,17 +6202,18 @@ pub fn step_actors_ai_rpg(
         if !tgt_rt.is_alive_active() || tgt_rt.unconscious_timer > 0.0 {
             continue;
         }
-        let (part_mult, part_hpct) = match env.esm {
-            Some(e) => bptd_part_stats(e, tgt_actor.base_id, tgt_actor.is_creature, limb),
-            None => (1.0, 50.0),
-        };
+        let (part_mult, part_hpct) = env.esm.map(|e| bptd_part_stats(e, tgt_actor.base_id, tgt_actor.is_creature, limb))
+            .unwrap_or_else(|| crate::layer3::default_part_stats(limb));
         let dmg = crate::combat::mitigate_dt(env.esm, raw_dmg, tgt_actor.dt) * part_mult;
-        let _ = apply_limb_damage(&mut tgt_rt.limb_conditions, limb, dmg, tgt_rt.max_hp, part_hpct, 1.0);
+        let limb_mult = env.profiles[attacker_idx].weapon_id.and_then(|id| esm?.weapons.get(&id))
+            .map_or(1.0, |w| w.combat.limb_damage_mult);
+        let _ = apply_limb_damage(&mut tgt_rt.limb_conditions, limb, dmg, tgt_rt.max_hp, part_hpct, limb_mult);
         tgt_rt.hp = (tgt_rt.hp - dmg).max(0.0);
         tgt_rt.hurt_flash = 1.0;
         tgt_rt.flinch_timer = 0.30;
         // Retaliate against the attacker.
         tgt_rt.combat_target = Some(attacker_ref);
+        tgt_rt.automatic_target = false;
         if tgt_rt.hp <= 0.0 {
             match crate::combat::apply_lethal(env.esm, rpg, tgt_actor, tgt_rt, attacker_ref) {
                 crate::combat::LethalOutcome::Killed(_) => {
@@ -6133,6 +6246,7 @@ pub struct ShotHit {
     pub limb: Limb,
     pub crippled_limb: bool,
     pub sneak_crit: bool,
+    pub critical: bool,
     pub hit_point: Vec3,
     pub killed: bool,
     pub xp_awarded: u32,
@@ -6203,29 +6317,88 @@ pub fn fire_hitscan_shot_with_esm(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> ShotOutcome {
-    // Gently wear equipped weapon on fire & scale damage by `GMST` condition curve when `esm` is provided
-    let eff_base_dmg = if let Some(esm_ref) = esm {
-        if let Some(wid) = rpg.equipped_weapon {
-            let is_melee = esm_ref
-                .weapons
-                .get(&wid)
-                .map(|w| w.is_melee())
-                .unwrap_or(false);
-            let cond = degrade_weapon_condition(esm_ref, rpg, wid);
-            base_dmg * rpg.gmst.weapon_condition_damage_mult(cond, is_melee)
-        } else {
-            base_dmg
-        }
-    } else {
-        base_dmg
-    };
+    // Compatibility entry point for callers supplying a single pre-scaled shot.
+    let mut base = base_dmg;
+    if let Some((e, wid)) = esm.zip(rpg.equipped_weapon) {
+        let melee = e.weapons.get(&wid).is_some_and(|w| w.is_melee());
+        base *= rpg.gmst.weapon_condition_damage_mult(rpg.item_condition(wid), melee);
+        degrade_weapon_condition(e, rpg, wid);
+    }
+    let shot = crate::combat::ShotDamage::single(esm, rpg, rpg.equipped_weapon, base, sneak_crit);
+    fire_hitscan_projectile(origin, dir, shot, max_range, esm, scene, runtimes, rpg)
+}
 
+/// Emit one paid attack. Direct fire reports one script/UI event per victim, even for buckshot.
+#[allow(clippy::too_many_arguments)]
+pub fn fire_player_volley(
+    attack: crate::combat::PlayerAttack,
+    origin: Vec3,
+    forward: Vec3,
+    sneak: bool,
+    esm: &EsmIndex,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+    projectiles: &mut Vec<crate::layer3::ActiveProjectile>,
+) -> Vec<(Vec3, ShotOutcome)> {
+    let live = attack.weapon.and_then(|id| crate::layer3::live_projectile_for_weapon(esm, id));
+    let mut events = Vec::new();
+    for _ in 0..attack.pellets {
+        let dir = attack.direction(forward, rpg);
+        let damage = attack.roll_damage(esm, rpg, sneak, false);
+        if let Some(proj) = live {
+            let mut p = crate::layer3::spawn_projectile_from_esm(
+                esm, proj, attack.weapon, origin, dir, damage.base, sneak, true, None,
+            );
+            p.vel = p.vel.scale(attack.speed_mult);
+            p.shot = Some(damage);
+            projectiles.push(p);
+            continue;
+        }
+        let outcome = fire_hitscan_projectile(origin, dir, damage, attack.range, Some(esm), scene, runtimes, rpg);
+        if let ShotOutcome::Actor(ref hit) = outcome {
+            if let Some((_, ShotOutcome::Actor(prev))) = events.iter_mut().find(|(_, ev)| {
+                matches!(ev, ShotOutcome::Actor(h) if h.actor_idx == hit.actor_idx)
+            }) {
+                prev.damage += hit.damage;
+                prev.critical |= hit.critical;
+                prev.headshot |= hit.headshot;
+                if hit.crippled_limb {
+                    prev.crippled_limb = true;
+                    prev.limb = hit.limb;
+                }
+                if hit.killed {
+                    prev.killed = true;
+                    prev.dismemberment = hit.dismemberment.clone();
+                    prev.xp_awarded = hit.xp_awarded;
+                    prev.level_up_toast = hit.level_up_toast.clone();
+                }
+                continue;
+            }
+        }
+        events.push((dir, outcome));
+    }
+    events
+}
+
+/// Fire one already-rolled pellet. Inventory and weapon condition belong to the trigger pull.
+#[allow(clippy::too_many_arguments)]
+pub fn fire_hitscan_projectile(
+    origin: Vec3,
+    dir: Vec3,
+    shot: crate::combat::ShotDamage,
+    max_range: f32,
+    esm: Option<&EsmIndex>,
+    scene: &Scene,
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> ShotOutcome {
     let wall_hit = scene.collider.raycast_distance(origin, dir, max_range);
     let wall_dist = wall_hit.unwrap_or(max_range);
 
     let mut best_actor: Option<(usize, f32)> = None;
     for (idx, rt) in runtimes.iter().enumerate() {
-        if !rt.is_alive_active() {
+        if !rt.is_alive_active() || rt.unconscious_timer > 0.0 {
             continue;
         }
         if let Some(t) = rt.world_aabb.expanded(4.0).intersects_ray(origin, dir, wall_dist) {
@@ -6266,7 +6439,7 @@ pub fn fire_hitscan_shot_with_esm(
 
     let Some((actor_idx, hit_t)) = best_actor else {
         return ShotOutcome::Miss {
-            end_point: origin.add(dir.scale(wall_dist.min(1800.0))),
+            end_point: origin.add(dir.scale(wall_dist)),
             hit_surface: wall_hit.is_some(),
         };
     };
@@ -6275,40 +6448,34 @@ pub fn fire_hitscan_shot_with_esm(
 
     let hit_point = origin.add(dir.scale(hit_t));
     let limb = resolve_hit_limb(hit_point, rt.world_aabb, rt.yaw_rad, actor.is_creature);
+    ShotOutcome::Actor(apply_player_hit(esm, rpg, actor_idx, actor, rt, hit_point, limb, shot))
+}
+
+/// Single actor impact path shared by VATS, hitscan and simulated projectiles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_player_hit(
+    esm: Option<&EsmIndex>,
+    rpg: &mut RpgState,
+    actor_idx: usize,
+    actor: &ActorInstance,
+    rt: &mut ActorRuntime,
+    hit_point: Vec3,
+    limb: Limb,
+    shot: crate::combat::ShotDamage,
+) -> ShotHit {
     let headshot = limb == Limb::Head;
 
-    let (bptd_mult, bptd_hpct) = match esm {
-        Some(e) => bptd_part_stats(e, actor.base_id, actor.is_creature, limb),
-        None => {
-            if headshot {
-                (2.0, 20.0)
-            } else {
-                (1.0, 50.0)
-            }
-        }
-    };
+    let (bptd_mult, bptd_hpct) = esm.map(|e| bptd_part_stats(e, actor.base_id, actor.is_creature, limb))
+        .unwrap_or_else(|| crate::layer3::default_part_stats(limb));
 
-    let ammo_mods = match (esm, rpg.equipped_weapon) {
-        (Some(e), Some(wid)) => rpg.active_weapon_ammo_modifiers(e, wid),
-        _ => AmmoCombatModifiers::default(),
-    };
-    let base_body = compute_damage_with_ammo(eff_base_dmg, actor.dt, false, &ammo_mods);
-    let part_mult = if headshot {
-        rpg.adjust_crit_multiplier(bptd_mult)
-    } else {
-        bptd_mult
-    };
-    let sneak_mult = if sneak_crit {
-        rpg.adjust_crit_multiplier(rpg.gmst.sneak_crit_mult)
-    } else {
-        1.0
-    };
-    let dmg = base_body * part_mult * sneak_mult;
-    let crippled_limb = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, bptd_hpct, 1.0);
+    let dmg = shot.resolve(esm, actor.dt, bptd_mult);
+    let crippled_limb = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, rt.max_hp, bptd_hpct, shot.limb_mult);
     rt.hp = (rt.hp - dmg).max(0.0);
-    // Being attacked makes the victim fight back against the player (FNV assault response).
-    rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-    rt.hostile = true;
+    if !crate::combat::is_player_side(rpg, actor.form_id) && !rt.following_player {
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
+        rt.automatic_target = false;
+        rt.hostile = true;
+    }
     rt.hurt_flash = 1.0;
     rt.flinch_timer = 0.34;
     if crippled_limb && matches!(limb, Limb::LeftLeg | Limb::RightLeg) && rt.hp > 0.0 {
@@ -6344,7 +6511,7 @@ pub fn fire_hitscan_shot_with_esm(
                     actor.max_hp,
                     limb,
                     dmg,
-                    sneak_crit || headshot,
+                    shot.critical || headshot,
                     false,
                     &mut rng_seed,
                 );
@@ -6353,21 +6520,22 @@ pub fn fire_hitscan_shot_with_esm(
         }
     }
 
-    ShotOutcome::Actor(ShotHit {
+    ShotHit {
         actor_idx,
         actor_name: actor.name.clone(),
         damage: dmg,
         headshot,
         limb,
         crippled_limb,
-        sneak_crit,
+        sneak_crit: shot.sneak,
+        critical: shot.critical,
         hit_point,
         killed,
         xp_awarded,
         level_up_toast,
         quest_toast,
         dismemberment,
-    })
+    }
 }
 
 /// Apply a resolved [`DismemberOutcome`] to both live `ActorRuntime::dismembered_mask` and
@@ -7164,11 +7332,541 @@ mod tests {
         assert!(cam.npc_yaw_rad.abs() < 1e-3);
     }
 
+    fn combat_scene(actors: Vec<ActorInstance>) -> Scene {
+        use crate::scene::{CameraSpawn, SceneStats};
+        Scene {
+            name: "GS".into(),
+            display_name: "GS".into(),
+            cell_form_id: None,
+            cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.5; 3],
+            fog_color: [0.5; 3],
+            fog_near: 1000.0,
+            fog_far: 5000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors,
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
+            collider: SpatialCollider::default(),
+            default_camera: CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        }
+    }
+
+    use crate::combat::{test_support as ts, PlayerAttack};
+    use crate::gameplay::{weapon_vats_ap_cost, VatsSession};
+    use crate::script::PLAYER_REF_ID;
+    use openbryo_formats::esm::{BodyPartEntry, BptdRecord, GmstValue};
+
+    fn test_weapon() -> (EsmIndex, RpgState) {
+        let esm = ts::esm_with(vec![]);
+        let mut rpg = RpgState::default();
+        rpg.add_item(&esm, ts::WEAP_PISTOL, 1);
+        rpg.equipped_weapon = Some(ts::WEAP_PISTOL);
+        rpg.ammo_in_clip.insert(ts::WEAP_PISTOL, 2);
+        (esm, rpg)
+    }
+
+    fn wall(y: f32, height: f32) -> SpatialCollider {
+        let mut c = SpatialCollider::default();
+        let a = Vec3::new(-200.0, y, 0.0);
+        let b = Vec3::new(200.0, y, 0.0);
+        let d = Vec3::new(-200.0, y, height);
+        let e = Vec3::new(200.0, y, height);
+        c.add_triangle(a, b, d);
+        c.add_triangle(d, b, e);
+        c
+    }
+
+    #[test]
+    fn pellet_damage_pays_dt_per_hit_but_costs_one_trigger_pull() {
+        let (mut esm, mut rpg) = test_weapon();
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.base_damage = 4;
+        w.crit_mult = 0.0;
+        w.combat.projectile_count = 7;
+        w.combat.ammo_use = 2;
+        w.combat.limb_damage_mult = 0.0;
+        esm.gmst_by_name
+            .insert("fmindammultiplier".into(), GmstValue::Float(0.125));
+        let mut actor = ts::actor(2, Vec3::Y.scale(150.0), None);
+        actor.dt = 1.0;
+        let scene = combat_scene(vec![actor]);
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let attack = PlayerAttack::equipped(&esm, &rpg, false, StealthMovementKind::Still);
+        assert_eq!(attack.pellets, 7);
+        let raw = 4.0 * crate::combat::skill_damage_mult(Some(&esm), rpg.skill(Skill::Guns) as f32);
+        assert!((attack.damage.base * 7.0 - raw).abs() < 1e-5);
+        assert!(attack.consume(&esm, &mut rpg));
+        let worn = rpg.equipped_weapon_condition();
+        assert!(worn < 100.0);
+        let events = fire_player_volley(
+            attack,
+            Vec3::Z.scale(60.0),
+            Vec3::Y,
+            false,
+            &esm,
+            &scene,
+            &mut rts,
+            &mut rpg,
+            &mut vec![],
+        );
+        assert_eq!(events.len(), 1);
+        let ShotOutcome::Actor(hit) = &events[0].1 else {
+            panic!("expected hitscan")
+        };
+        assert!((hit.damage - raw * 0.125).abs() < 1e-5);
+        assert_eq!(rts[0].limb_conditions, [100.0; 6]);
+        assert_eq!(rpg.ammo_in_clip[&ts::WEAP_PISTOL], 0);
+        rpg.ammo_in_clip.insert(ts::WEAP_PISTOL, 1);
+        assert!(!attack.consume(&esm, &mut rpg));
+        assert_eq!(rpg.ammo_in_clip[&ts::WEAP_PISTOL], 1);
+        assert_eq!(rpg.equipped_weapon_condition(), worn);
+    }
+
+    #[test]
+    fn spread_crit_and_cooldown_follow_weapon_and_player_stats() {
+        let (mut esm, mut rpg) = test_weapon();
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.min_spread = 0.5;
+        w.spread = 1.5;
+        w.combat.skill_av = Skill::EnergyWeapons.av_index() as i32;
+        w.combat.skill_req = 70;
+        w.combat.strength_req = 8;
+        w.crit_damage = 7;
+        w.crit_mult = 2.0;
+        let attack = |rpg: &RpgState, aim| PlayerAttack::equipped(&esm, rpg, aim, StealthMovementKind::Still);
+        let novice = attack(&rpg, false);
+        assert!((novice.cooldown - 0.47).abs() < 1e-5);
+        assert!(attack(&rpg, true).spread < novice.spread);
+        rpg.skill_points_spent[Skill::EnergyWeapons.index()] = 85;
+        let expert = attack(&rpg, false);
+        assert!(expert.damage.base > novice.damage.base && expert.spread < novice.spread);
+        rpg.limb_conditions[Limb::LeftArm.index()] = 0.0;
+        assert!(attack(&rpg, false).spread > expert.spread);
+        let mut replay = rpg.clone();
+        let dir = expert.direction(Vec3::Y, &mut rpg);
+        assert_eq!(dir, expert.direction(Vec3::Y, &mut replay));
+        assert_ne!(dir, expert.direction(Vec3::Y, &mut rpg));
+        rpg.cached_stat_mods.crit_chance_bonus = 95.0;
+        let crit = attack(&rpg, false).roll_damage(&esm, &mut rpg, false, false);
+        assert!(crit.critical && !crit.sneak);
+        assert_eq!(crit.resolve(Some(&esm), 0.0, 2.0), (expert.damage.base + 7.0) * 2.0);
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.combat = Default::default();
+        let legacy = PlayerAttack::equipped(&esm, &rpg, false, StealthMovementKind::Still);
+        assert!((legacy.cooldown - 0.32).abs() < 1e-5);
+        assert_eq!(legacy.pellets, 1);
+        assert_eq!(legacy.skill, rpg.skill(Skill::Guns));
+        assert_eq!(weapon_vats_ap_cost(&esm, &rpg), 20.0);
+    }
+
+    #[test]
+    fn vats_part_cover_ap_and_damage_match_execution() {
+        let (mut esm, mut rpg) = test_weapon();
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.combat.ap_override = 56.0;
+        w.combat.vats_to_hit = 5;
+        w.crit_mult = 0.0;
+        esm.body_part_datas.insert(
+            0x1d,
+            BptdRecord {
+                form_id: 0x1d,
+                edid: String::new(),
+                model: None,
+                ragdoll_id: None,
+                parts: vec![BodyPartEntry {
+                    actor_value: 25,
+                    part_type: 1,
+                    to_hit_chance: 12,
+                    damage_mult: 0.25,
+                    health_percent: 2,
+                    ..Default::default()
+                }],
+            },
+        );
+        let mut scene = combat_scene(vec![ts::actor(2, Vec3::Y.scale(200.0), None)]);
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let origin = Vec3::Z.scale(100.0);
+        rpg.ap = 100.0;
+        rpg.rng_seed = 1;
+        rpg.gmst.vats_crit_bonus = 0.0;
+        let mut session = VatsSession::try_open(origin, Vec3::Y, &esm, &scene, &rts, &rpg).unwrap();
+        let stats = session.part_stats_with_esm(Some(&esm), origin, &scene, &rts, &rpg);
+        assert!(stats[0].hit_chance < stats[1].hit_chance);
+        assert_eq!(stats[0].damage_mult, 0.25);
+        assert_eq!(stats[0].projected_damage, stats[1].projected_damage * 0.25);
+        scene.collider = wall(100.0, 95.0);
+        assert!(session
+            .queue_selected_with_esm(Some(&esm), origin, &scene, &rts, &rpg)
+            .is_err());
+        session.selected_part = 0;
+        let shot = session
+            .queue_selected_with_esm(Some(&esm), origin, &scene, &rts, &rpg)
+            .unwrap();
+        assert_eq!(shot.hit_chance, stats[0].hit_chance);
+        assert_eq!(shot.ap_cost, 56.0);
+        assert!(session.start_execution());
+        let (event, done) = session.step_execution(0.1, &esm, &scene, &mut rts, &mut rpg);
+        let hit = event.unwrap();
+        assert!(done && hit.hit && !hit.crit && !hit.crippled_legs);
+        assert_eq!(hit.damage, shot.expected_damage);
+        assert_eq!(rpg.ap, 44.0);
+        // An empty trigger must not burn AP or wear the weapon, even if the clip changed after queueing.
+        let mut dry = VatsSession::try_open(origin, Vec3::Y, &esm, &scene, &rts, &rpg).unwrap();
+        rpg.ap = 100.0;
+        dry.selected_part = 0;
+        dry.queue_selected_with_esm(Some(&esm), origin, &scene, &rts, &rpg).unwrap();
+        rpg.ammo_in_clip.insert(ts::WEAP_PISTOL, 0);
+        let cond = rpg.equipped_weapon_condition();
+        assert!(dry.start_execution());
+        let (event, done) = dry.step_execution(0.1, &esm, &scene, &mut rts, &mut rpg);
+        assert!(done && event.is_none());
+        assert_eq!(rpg.ap, 100.0);
+        assert_eq!(rpg.equipped_weapon_condition(), cond);
+        assert_eq!(rts[0].limb_conditions[Limb::Head.index()], 0.0);
+        assert_eq!(rts[0].combat_target, Some(PLAYER_REF_ID));
+    }
+
+    #[test]
+    fn observer_perception_light_sound_and_alert_decay_are_independent() {
+        let mut npc = ts::npc(1, &[ts::FAC_PG], 1, false, Some(ts::WEAP_PISTOL));
+        npc.stats.special[1] = 2;
+        let esm = ts::esm_with(vec![npc]);
+        let mut scene = combat_scene(vec![ts::actor(1, Vec3::new(0.0, 300.0, 0.0), Some(ts::WEAP_PISTOL))]);
+        scene.is_interior = true;
+        scene.ambient_color = [0.4; 3];
+        let mut rpg = RpgState::default();
+        rpg.player_sneaking = true;
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        rts[0].yaw_rad = actor_facing_yaw_rad(0.0, -1.0, false);
+        assert_eq!(actor_perception(Some(&esm), &scene.actors[0]), 2);
+        let sample = |scene: &Scene, rpg: &RpgState, rts: &mut [ActorRuntime], movement| {
+            sample_player_perception(
+                &esm,
+                rpg,
+                scene,
+                rts,
+                Vec3::ZERO,
+                Vec3::Z.scale(64.0),
+                12.0,
+                movement,
+                false,
+            );
+            rts[0].observation.unwrap()
+        };
+        let still = StealthMovementKind::Still;
+        assert!(!sample(&scene, &rpg, &mut rts, still).seen);
+        rpg.script_locals.insert((1, 0x8006), 10.0);
+        assert!(sample(&scene, &rpg, &mut rts, still).seen);
+        scene.ambient_color = [0.0; 3];
+        assert!(!sample(&scene, &rpg, &mut rts, still).seen);
+        let sprint = sample(&scene, &rpg, &mut rts, StealthMovementKind::Sprint);
+        assert!(sprint.heard.is_some());
+        assert!(!sprint.seen);
+        scene.point_lights.push(crate::scene::PointLight {
+            pos: Vec3::Z.scale(75.0),
+            color: [1.0; 3],
+            radius: 200.0,
+            intensity: 1.0,
+            falloff: 1.0,
+            flicker: false,
+            phase: 0.0,
+            flags: 0,
+        });
+        assert!(sample(&scene, &rpg, &mut rts, still).seen);
+        let tick = |scene: &Scene, rpg: &mut RpgState, rts: &mut [ActorRuntime], pos| {
+            step_actors_ai_rpg(
+                0.05,
+                pos,
+                0.0,
+                &scene.actors,
+                rts,
+                &scene.collider,
+                true,
+                Some(&esm),
+                rpg,
+            )
+        };
+        tick(&scene, &mut rpg, &mut rts, Vec3::ZERO);
+        assert_eq!(rts[0].combat_target, Some(PLAYER_REF_ID));
+        scene.collider = wall(50.0, 180.0);
+        let obs = sample(&scene, &rpg, &mut rts, still);
+        assert!(!obs.los && !obs.seen && obs.heard.is_none());
+        rpg.push_noise_event(Vec3::ZERO, 1, 100.0, 1.0);
+        assert!(sample(&scene, &rpg, &mut rts, still).heard.is_none());
+        rpg.push_noise_event(Vec3::ZERO, PLAYER_REF_ID, 100.0, 1.0);
+        assert!(sample(&scene, &rpg, &mut rts, still).heard.is_none());
+        rpg.gmst.sneak_sound_los_mult = 1.0;
+        let obs = sample(&scene, &rpg, &mut rts, still);
+        assert!(!obs.seen && obs.heard == Some(Vec3::ZERO));
+        rpg.active_noise_events.clear();
+        sample(&scene, &rpg, &mut rts, still);
+        for _ in 0..70 {
+            let events = tick(&scene, &mut rpg, &mut rts, Vec3::new(700.0, 0.0, 0.0));
+            assert!(events.tracers.is_empty());
+        }
+        assert_eq!(rts[0].last_known_pos, Vec3::ZERO);
+        assert_eq!(rts[0].combat_target, None);
+    }
+
+    #[test]
+    fn passive_companions_defend_only_visible_threats_and_respect_wait() {
+        let esm = ts::esm_with(vec![
+            ts::npc(1, &[ts::FAC_TOWN], 1, false, Some(ts::WEAP_PISTOL)),
+            ts::npc(2, &[ts::FAC_PG], 1, false, None),
+        ]);
+        let actors = vec![ts::actor(1, Vec3::ZERO, None), ts::actor(2, Vec3::Y.scale(400.0), None)];
+        let mut rpg = RpgState::default();
+        rpg.companions
+            .recruit(&esm, 1, 1, false, "", "", 0, "", "", [0.0; 3], 80.0);
+        let c = rpg.companions.get_mut(1).unwrap();
+        c.aggressive = false;
+        c.stance_wait = true;
+        c.equipped_weapon = Some(ts::WEAP_PISTOL);
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        rts[0].attack_cooldown = 0.0;
+        let tick = |rpg: &mut RpgState, rts: &mut [ActorRuntime], collider: &SpatialCollider| {
+            step_actors_ai_rpg(
+                0.05,
+                Vec3::Y.scale(1000.0),
+                0.0,
+                &actors,
+                rts,
+                collider,
+                true,
+                Some(&esm),
+                rpg,
+            )
+        };
+        let clear = SpatialCollider::default();
+        tick(&mut rpg, &mut rts, &clear);
+        assert_eq!(rts[0].combat_target, None);
+        assert_eq!(rts[1].combat_target, Some(PLAYER_REF_ID));
+        tick(&mut rpg, &mut rts, &wall(100.0, 200.0));
+        assert_eq!(rts[0].combat_target, None);
+        let events = tick(&mut rpg, &mut rts, &clear);
+        assert_eq!(rts[0].combat_target, Some(2));
+        assert!(!rts[0].hostile);
+        assert_eq!(rts[0].pos, Vec3::ZERO);
+        assert!(events.tracers.iter().any(|t| t.shooter_idx == 0 && !t.hit_player));
+        assert!(rts[1].hp < actors[1].max_hp);
+    }
+
+    #[test]
+    fn scripted_target_beats_nearer_enemies_and_melee_cannot_cross_cover() {
+        let actors = vec![
+            ts::actor(1, Vec3::ZERO, None),
+            ts::actor(2, Vec3::Y.scale(80.0), None),
+            ts::actor(3, Vec3::X.scale(40.0), None),
+        ];
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        rts[0].attack_cooldown = 0.0;
+        rts[0].combat_target = Some(2);
+        step_actors_ai(0.05, Vec3::Y.scale(20.0), 0.0, &actors, &mut rts, &wall(30.0, 200.0));
+        assert_eq!(rts[1].hp, 80.0);
+        let events = step_actors_ai_rpg(
+            0.05,
+            Vec3::Y.scale(20.0),
+            0.0,
+            &actors,
+            &mut rts,
+            &SpatialCollider::default(),
+            true,
+            None,
+            &mut rpg,
+        );
+        assert!(events.player_hits.is_empty());
+        assert!(rts[1].hp < 80.0);
+        assert_eq!(rts[2].hp, 80.0);
+        assert_eq!(rts[1].combat_target, Some(1));
+    }
+
+    #[test]
+    fn reload_uses_remaining_rounds_and_reachable_csty_cover() {
+        use openbryo_formats::esm::CstyRecord;
+        let mut esm = ts::esm_with(vec![ts::npc(1, &[], 0, false, Some(ts::WEAP_PISTOL))]);
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.combat.ammo_use = 2;
+        w.clip_size = 3;
+        esm.combat_styles.insert(
+            3,
+            CstyRecord {
+                form_id: 3,
+                edid: String::new(),
+                dodge_chance: 100,
+                lr_chance: 100,
+                strafe_mult: 1.0,
+                ranged_mult: 1.0,
+                cover_search_radius: 140.0,
+                take_cover_chance: 100.0,
+            },
+        );
+        let actors = [ts::actor(1, Vec3::ZERO, Some(ts::WEAP_PISTOL))];
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        rts[0].combat_target = Some(PLAYER_REF_ID);
+        rts[0].combat_style_override = Some(3);
+        rts[0].attack_cooldown = 0.0;
+        rts[0].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false);
+        let mut collider = SpatialCollider::default();
+        collider.add_triangle(
+            Vec3::new(20.0, 100.0, 0.0),
+            Vec3::new(230.0, 100.0, 0.0),
+            Vec3::new(20.0, 100.0, 240.0),
+        );
+        let ev = step_actors_ai_rpg(
+            0.05,
+            Vec3::Y.scale(400.0),
+            0.0,
+            &actors,
+            &mut rts,
+            &collider,
+            true,
+            Some(&esm),
+            &mut rpg,
+        );
+        assert_eq!(ev.tracers.len(), 1);
+        assert_eq!(rts[0].shots_fired, 0);
+        assert!((rts[0].attack_cooldown - (0.47 + 1.6)).abs() < 1e-4);
+        assert_eq!(rts[0].strafe_dir, -1.0);
+        let goal = rts[0].cover_goal.expect("cover available to the right");
+        assert!(goal.x > 0.0 && goal.sub(rts[0].pos).length() <= 140.0);
+        let x = rts[0].pos.x;
+        step_actors_ai_rpg(
+            0.05,
+            Vec3::Y.scale(400.0),
+            0.0,
+            &actors,
+            &mut rts,
+            &collider,
+            true,
+            Some(&esm),
+            &mut rpg,
+        );
+        assert!(rts[0].pos.x > x);
+    }
+
+    #[test]
+    fn projectile_preserves_launch_damage_and_stops_at_cover() {
+        use openbryo_formats::esm::{AmmoRecord, ProjRecord};
+        let (mut esm, mut rpg) = test_weapon();
+        let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
+        w.combat.projectile_count = 7;
+        w.crit_mult = 0.0;
+        w.ammo_id = Some(8);
+        w.projectile_id = Some(9);
+        esm.ammos.insert(
+            8,
+            AmmoRecord {
+                form_id: 8,
+                edid: String::new(),
+                full_name: String::new(),
+                short_name: String::new(),
+                abbr: String::new(),
+                model: None,
+                speed: 0.0,
+                flags: 0,
+                value: 0,
+                clip_rounds: 0,
+                weight: 0.0,
+                proj_per_shot: 1,
+                ammo_effect_ids: vec![],
+            },
+        );
+        esm.projectiles.insert(
+            9,
+            ProjRecord {
+                form_id: 9,
+                edid: String::new(),
+                full_name: String::new(),
+                flags: 0,
+                proj_type: 1,
+                gravity: 0.0,
+                speed: 10000.0,
+                range: 200.0,
+                light_id: None,
+                explosion_id: None,
+                impact_force: 0.0,
+                explosion_proximity: 0.0,
+                explosion_timer: 0.0,
+            },
+        );
+        let mut scene = combat_scene(vec![ts::actor(2, Vec3::Y.scale(150.0), None)]);
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut proj = Vec::new();
+        let attack = PlayerAttack::equipped(&esm, &rpg, true, StealthMovementKind::Still);
+        assert_eq!(attack.pellets, 1, "AMMO slug overrides WEAP buckshot");
+        for blocked in [true, false] {
+            scene.collider = if blocked {
+                wall(10.0, 120.0)
+            } else {
+                SpatialCollider::default()
+            };
+            rpg.equipped_weapon = Some(ts::WEAP_PISTOL);
+            assert!(attack.consume(&esm, &mut rpg));
+            let direct = fire_player_volley(
+                attack,
+                Vec3::Z.scale(60.0),
+                Vec3::Y,
+                false,
+                &esm,
+                &scene,
+                &mut rts,
+                &mut rpg,
+                &mut proj,
+            );
+            assert!(direct.is_empty());
+            assert_eq!(proj.len(), 1);
+            rpg.equipped_weapon = None;
+            let events = crate::layer3::step_active_projectiles(
+                0.05,
+                &mut proj,
+                &esm,
+                &scene,
+                &scene.actors,
+                &mut rts,
+                &mut rpg,
+            );
+            assert!(proj.is_empty());
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].hits.is_empty(), blocked);
+            if !blocked {
+                assert_eq!(events[0].hits[0].damage, attack.damage.base);
+            }
+        }
+    }
+
     #[test]
     fn stealth_states_sneak_crit_ranged_allies_and_ghost_town_gunfight_chain() {
-        use crate::scene::{CameraSpawn, SceneStats};
-
-        use crate::combat::test_support as ts;
         let esm = ts::esm_with(vec![
             ts::npc(1, &[ts::FAC_PG], 1, false, Some(ts::WEAP_PISTOL)),
             ts::npc(2, &[ts::FAC_TOWN], 1, false, Some(ts::WEAP_PISTOL)),
@@ -7222,50 +7920,7 @@ mod tests {
         assert!(!runtimes[1].hostile, "town faction (XNAM Ally to PlayerFaction) must not be hostile");
 
         // 2x Sneak Attack Critical doubles hitscan damage cleanly
-        let scene = Scene {
-            name: "GS".into(),
-            display_name: "GS".into(),
-            cell_form_id: None,
-            cell_owner_id: None,
-            encounter_zone_id: None,
-            acoustic_space_id: None,
-            is_interior: false,
-            sun_dir: Vec3::Z,
-            sun_color: [1.0; 3],
-            ambient_color: [0.5; 3],
-            sky_color: [0.5; 3],
-            ground_color: [0.5; 3],
-            fog_color: [0.5; 3],
-            fog_near: 1000.0,
-            fog_far: 5000.0,
-            batches: Vec::new(),
-            point_lights: Vec::new(),
-            doors: Vec::new(),
-            actors: actors.clone(),
-            world_items: Vec::new(),
-            containers: Vec::new(),
-            activators: Vec::new(),
-            terminals: Vec::new(),
-            furniture: Vec::new(),
-            target_bottles: Vec::new(),
-            navmeshes: Vec::new(),
-            markers: Vec::new(),
-            triggers: Vec::new(),
-            sound_emitters: Vec::new(),
-            grass_patches: Vec::new(),
-            particle_emitters: Vec::new(),
-            placed_explosives: Vec::new(),
-            building_footprints: Vec::new(),
-            water: None,
-            extra_water_planes: Vec::new(), swing_doors: Vec::new(),
-            collider: SpatialCollider::default(),
-            default_camera: CameraSpawn {
-                pos: Vec3::ZERO,
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-            },
-            stats: SceneStats::default(),
-        };
+        let scene = combat_scene(actors);
         let mut rpg = RpgState::default();
         let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
         let out = fire_hitscan_shot_ex(

@@ -139,9 +139,9 @@ use openbryo_world::gameplay::{
     DYNAMITE_FUSE_SECS,
 };
 use openbryo_world::layer3::{
-    apply_limb_damage, degrade_weapon_condition, eligible_esm_perks, eligible_esm_traits,
-    find_repair_donor, live_projectile_for_weapon, localized_esm_perk_name, repair_inventory_item,
-    resolve_gib_models, spawn_projectile_from_esm, step_active_projectiles, ActiveProjectile,
+    apply_limb_damage, eligible_esm_perks, eligible_esm_traits,
+    find_repair_donor, localized_esm_perk_name, repair_inventory_item,
+    resolve_gib_models, step_active_projectiles, ActiveProjectile,
     Limb, RadiationStage, RepairOutcome, WeatherEngine,
 };
 use openbryo_world::identity::has_non_ascii;
@@ -171,7 +171,7 @@ use openbryo_world::radiant::{
 use openbryo_world::rpg::{
     actor_perception, collect_hostile_compass_bearings, compute_base_skill,
     compute_dialogue_camera_target, compute_stealth_state_full, evaluate_scene_cell_respawn,
-    fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai,
+    fire_hitscan_shot, fire_player_volley, step_actors_ai,
     sync_actor_enable_states, ActorAiState,
     ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
     Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
@@ -2361,7 +2361,7 @@ fn build_vats_ui(
     let rt = &runtimes[aidx];
     let cam_pos = player.eye_pos();
     let dist = rt.world_aabb.center().sub(cam_pos).length();
-    let stats = vats.part_stats(cam_pos, scene, runtimes, rpg);
+    let stats = vats.part_stats_with_esm(Some(esm), cam_pos, scene, runtimes, rpg);
     let parts = stats
         .iter()
         .map(|st| {
@@ -2370,11 +2370,7 @@ fn build_vats_ui(
                 .iter()
                 .filter(|q| q.actor_idx == aidx && q.part == st.part)
                 .count();
-            let mult_label = match st.part {
-                VatsBodyPart::Head => "2.0x".to_string(),
-                VatsBodyPart::Torso => "1.0x".to_string(),
-                _ => "0.85x".to_string(),
-            };
+            let mult_label = format!("{:.2}x", st.damage_mult);
             VatsPartRow {
                 label: st.part.label().to_string(),
                 hit_chance: st.hit_chance,
@@ -5605,7 +5601,12 @@ fn weapon_reload_duration(esm: &EsmIndex, rpg: &RpgState, anim_lib: &mut AnimLib
     let Some(weap) = esm.weapons.get(&wid) else {
         return 1.1;
     };
-    let mult = weap.anim_mult.clamp(0.4, 3.0);
+    let speed = rpg.cached_perk_mods.reload_speed_mult;
+    let speed = if speed > 0.0 { speed } else { 1.0 };
+    if weap.combat.anim_reload_time > 0.0 {
+        return weap.combat.anim_reload_time / speed;
+    }
+    let mult = weap.anim_mult.clamp(0.4, 3.0) * speed;
     if let Some(key) =
         FirstPersonRig::resolve_clip(weap.anim_prefix(), "reload", weap.reload_anim_letter(), anim_lib, vfs)
     {
@@ -8414,6 +8415,7 @@ fn main() {
     let mut hint_dismissed_by_action = false;
 
     let mut fire_cooldown = 0.0f32;
+    let mut perception_delay = 0.0f32;
     let mut vm_anim = ViewmodelAnim::default();
     let mut vm_spring = ViewmodelFeelSpring::default();
     let mut frame_look_delta = [0.0f32; 2];
@@ -8491,6 +8493,8 @@ fn main() {
     let mut dialogue_text_page = 0usize;
     let mut dialogue_text_key: (Option<u32>, usize) = (None, 0);
     let mut mouse_rmb_held = false;
+    let mut mouse_fire_held = false;
+    let mut trigger_fire_held = false;
     let mut aim_fov = 68.0f32;
     let mut dialogue_cam: Option<DialogueCamState> = None;
     let mut anim_accum = 0.0f32;
@@ -8724,8 +8728,10 @@ fn main() {
                         window.set_relative_mouse(true);
                     } else {
                         fire_pressed = true;
+                        mouse_fire_held = true;
                     }
                 }
+                SdlEvent::MouseButtonUp { button: 1, .. } => mouse_fire_held = false,
                 SdlEvent::MouseButtonDown { button: 3, .. } if !modal_open => {
                     mouse_rmb_held = true;
                 }
@@ -9686,6 +9692,7 @@ fn main() {
         let in_pipboy_map = matches!(&overlay, AppOverlay::PipBoy(pb) if pb.tab == PipBoyTab::Map);
         if r2_now && !prev_r2_pressed {
             if !modal_open && !wakeup_active {
+                trigger_fire_held = true;
                 fire_pressed = true;
             } else if in_vats {
                 vats_execute = true;
@@ -9701,6 +9708,16 @@ fn main() {
             } else if modal_open && !in_lockpick {
                 nav_page_up = true;
             }
+        }
+        // Require a gameplay press. A held menu/VATS trigger must not fire on exit.
+        trigger_fire_held &= r2_now;
+        if modal_open || wakeup_active || director.player_controls.fighting_disabled {
+            mouse_fire_held = false;
+            trigger_fire_held = false;
+        }
+        if trigger_fire_held || (mouse_fire_held && mouse_captured) {
+            fire_pressed |= rpg.equipped_weapon.and_then(|id| esm.weapons.get(&id))
+                .is_some_and(|w| w.combat.is_automatic());
         }
         prev_r2_pressed = r2_now;
         prev_l2_pressed = l2_now;
@@ -12350,7 +12367,7 @@ fn main() {
                     &scene.collider,
                 );
                 // Smoothly slew camera toward current V.A.T.S. target & body part
-                let (tyaw, tpitch) = session.aim_angles_for_current(player.eye_pos(), runtimes);
+                let (tyaw, tpitch) = session.aim_in_scene(player.eye_pos(), scene, runtimes);
                 player.yaw_deg = slew_angle_deg(player.yaw_deg, tyaw, dt * 8.0);
                 player.pitch_deg =
                     (player.pitch_deg + (tpitch - player.pitch_deg) * (dt * 8.0).min(1.0))
@@ -12394,13 +12411,8 @@ fn main() {
                         let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.88);
                         if shot.hit {
-                            if let Some(rt) = runtimes.get(shot.actor_idx) {
-                                let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(16.0);
-                                let hit_pt = Vec3::new(
-                                    (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
-                                    (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
-                                    rt.world_aabb.min.z + h * shot.part.height_fraction(),
-                                );
+                            {
+                                let hit_pt = shot.hit_point;
                                 let hit_n = player.eye_pos().sub(hit_pt).normalize_or_z();
                                 live_impacts.push((
                                     hit_pt,
@@ -12560,7 +12572,7 @@ fn main() {
                         status.clear();
                     }
                     if nav_accept {
-                        match session.queue_selected(player.eye_pos(), &scene, &runtimes, &rpg) {
+                        match session.queue_selected_with_esm(Some(&esm), player.eye_pos(), &scene, &runtimes, &rpg) {
                             Ok(q) => {
                                 *status =
                                     format!("Queued {} ({}%)", q.part.label(), q.hit_chance);
@@ -12584,7 +12596,7 @@ fn main() {
                     if vats_execute {
                         if session.queued.is_empty() {
                             let _ =
-                                session.queue_selected(player.eye_pos(), &scene, &runtimes, &rpg);
+                                session.queue_selected_with_esm(Some(&esm), player.eye_pos(), &scene, &runtimes, &rpg);
                         }
                         if !session.start_execution() {
                             *status = "Not enough AP to fire".to_string();
@@ -15090,7 +15102,12 @@ fn main() {
             }
 
             // Decay weapon & damage animations (2nd-order damped springs for recoil/sway/land/sprint)
-            fire_cooldown = (fire_cooldown - dt).max(0.0);
+            // Carry the fractional frame on sustained fire so rounding does not slow automatics.
+            fire_cooldown = if fire_cooldown > 0.0 && fire_pressed {
+                fire_cooldown - dt
+            } else {
+                (fire_cooldown - dt).max(0.0)
+            };
             vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 16.0).max(0.0);
             damage_flash = (damage_flash - dt * 2.2).max(0.0);
             if reload_timer > 0.0 {
@@ -15497,7 +15514,20 @@ fn main() {
             }
 
             // Fire weapon / hitscan combat (`R2` / Left Click — auto-draws if holstered!)
-            if fire_pressed && fire_cooldown <= 0.0 && reload_timer <= 0.0 {
+            // Sample before making noise so this trigger pull can still earn a sneak critical.
+            let firing = fire_pressed && fire_cooldown <= 0.0 && reload_timer <= 0.0;
+            perception_delay -= dt;
+            if perception_delay <= 0.0 || rpg.player_sneaking != player.crouching || (firing && player.crouching)
+                || runtimes.first().is_some_and(|rt| !rt.has_observation())
+            {
+                rpg.player_sneaking = player.crouching;
+                openbryo_world::rpg::sample_player_perception(
+                    &esm, &rpg, scene, runtimes, player.foot_pos, player.eye_pos(), hour,
+                    last_frame_movement, pipboy_light_on,
+                );
+                perception_delay = 0.25;
+            }
+            if firing {
                 if rpg.draw_weapon() {
                     renderer.set_viewmodel_weapon(
                         &vfs,
@@ -15510,28 +15540,14 @@ fn main() {
                 } else if rpg.equipped_weapon.is_none() && rpg.weapon_holstered {
                     rpg.weapon_holstered = false;
                 }
-                let (base_dmg, cooldown, max_range, is_melee, is_explosive, proj_speed_mult) = rpg
-                    .equipped_weapon
-                    .and_then(|wid| {
-                        let w = esm.weapons.get(&wid)?;
-                        let eff = compute_effective_weapon_stats(&esm, &rpg, wid);
-                        Some((
-                            eff.map(|e| e.base_damage.max(8.0))
-                                .unwrap_or(w.base_damage.max(8) as f32),
-                            eff.map(|e| e.fire_cooldown_secs)
-                                .unwrap_or_else(|| w.fire_cooldown_secs()),
-                            if w.is_melee() { 140.0 } else { 3600.0 },
-                            w.is_melee(),
-                            w.is_explosive(),
-                            eff.map(|e| e.projectile_speed_mult).unwrap_or(1.0),
-                        ))
-                    })
-                    .unwrap_or((10.0, 0.45, 130.0, true, false, 1.0));
-
-                if rpg.consume_equipped_shot(&esm) {
-                    fire_cooldown = cooldown * rpg.fire_cooldown_multiplier(is_melee);
-                    let (shot_pfx, shot_edid) = rpg
-                        .equipped_weapon
+                let attack = openbryo_world::combat::PlayerAttack::equipped(&esm, &rpg, aiming, last_frame_movement);
+                let is_melee = attack.melee;
+                let max_range = attack.range;
+                if attack.consume(&esm, &mut rpg) {
+                    fire_cooldown = (fire_cooldown + attack.cooldown).max(0.0);
+                    let cam = camera_from_player(&player, &scene, aim_fov);
+                    let (shot_pfx, shot_edid) = attack
+                        .weapon
                         .and_then(|id| esm.weapons.get(&id))
                         .map(|w| (w.anim_prefix(), w.edid.as_str()))
                         .unwrap_or(("h2h", ""));
@@ -15556,25 +15572,11 @@ fn main() {
                             player_anim.trigger_upper(&k, false);
                         }
                     }
-                    let cam = camera_from_player(&player, &scene, aim_fov);
 
-                    if is_explosive {
-                        let dyn_proj = if let Some(wid) = rpg.equipped_weapon {
-                            throw_explosive_from_esm(
-                                &esm,
-                                wid,
-                                openbryo_world::script::PLAYER_REF_ID,
-                                cam.pos,
-                                cam.forward(),
-                                rpg.skill(Skill::Explosives),
-                            )
-                        } else {
-                            throw_dynamite(
-                                cam.pos,
-                                cam.forward(),
-                                rpg.skill(Skill::Explosives),
-                            )
-                        };
+                    if let Some(wid) = attack.explosive_throw(&esm) {
+                        let dyn_proj = throw_explosive_from_esm(
+                            &esm, wid, PLAYER_REF_ID, cam.pos, cam.forward(), attack.skill,
+                        );
                         let toast_text = match dyn_proj.kind {
                             ExplosiveKind::ProximityMine => lang
                                 .pick("Proximity Mine Tossed! (arms in 1.5s)", "已投掷感应地雷！(1.5秒后启动)")
@@ -15648,7 +15650,7 @@ fn main() {
                         let shot_noise =
                             weapon_fire_noise_level(&esm, &rpg, rpg.equipped_weapon, is_melee);
                         rpg.push_noise_event(player.foot_pos, PLAYER_REF_ID, shot_noise, 3.0);
-                        let scaled_dmg = base_dmg * rpg.weapon_damage_multiplier(is_melee);
+                        if player.crouching { perception_delay = 0.0; }
                         let (muzzle_start, eject_pos) =
                             renderer.viewmodel_muzzle_and_eject_world(&cam, vm_anim);
                         if !is_melee {
@@ -15663,53 +15665,14 @@ fn main() {
                                 );
                             }
                         }
-                        // Route A Phase 3: Launch real simulated `PROJ` for non-hitscan/energy/explosive weapons!
-                        let live_proj = rpg
-                            .equipped_weapon
-                            .and_then(|wid| live_projectile_for_weapon(&esm, wid).map(|p| (wid, p)));
-                        if let Some((wid, proj_rec)) = live_proj {
-                            let cond = degrade_weapon_condition(&esm, &mut rpg, wid);
-                            let cond_dmg = scaled_dmg * rpg.gmst.weapon_condition_damage_mult(cond, is_melee);
-                            let aim_dir = if rpg.has_crippled_arm() {
-                                let sw = (now as f32 * 5.3).sin() * 0.022;
-                                cam.forward().add(cam.right().scale(sw)).normalize_or_z()
-                            } else {
-                                cam.forward()
-                            };
-                            let mut spawned_proj = spawn_projectile_from_esm(
-                                &esm,
-                                proj_rec,
-                                Some(wid),
-                                muzzle_start,
-                                aim_dir,
-                                cond_dmg,
-                                sneak_crit,
-                                true,
-                                None,
-                            );
-                            spawned_proj.vel = spawned_proj.vel.scale(proj_speed_mult);
-                            active_projectiles.push(spawned_proj);
-                        } else {
-                        let aim_dir = if rpg.has_crippled_arm() && !is_melee {
-                            let sw = (now as f32 * 5.3).sin() * 0.022;
-                            cam.forward().add(cam.right().scale(sw)).normalize_or_z()
-                        } else {
-                            cam.forward()
-                        };
-                        match fire_hitscan_shot_with_esm(
-                            cam.pos,
-                            aim_dir,
-                            scaled_dmg,
-                            max_range,
-                            sneak_crit,
-                            Some(&esm),
-                            scene,
-                            runtimes,
-                            &mut rpg,
+                        for (aim_dir, outcome) in fire_player_volley(
+                            attack, cam.pos, cam.forward(), sneak_crit, &esm, scene, runtimes,
+                            &mut rpg, &mut active_projectiles,
                         ) {
+                        match outcome {
                             ShotOutcome::Actor(hit) => {
                                 if !is_melee {
-                                    let col = if hit.sneak_crit {
+                                    let col = if hit.critical {
                                         [1.0, 0.78, 0.18]
                                     } else {
                                         [1.0, 0.92, 0.52]
@@ -15773,7 +15736,7 @@ fn main() {
                                     );
                                 }
                                 if hit.killed
-                                    && (hit.sneak_crit || hit.headshot)
+                                    && (hit.critical || hit.headshot)
                                     && settings.kill_cam_enabled
                                 {
                                     let kind = if is_melee {
@@ -15818,16 +15781,18 @@ fn main() {
                                 };
                                 let label = if hit.sneak_crit && hit.headshot {
                                     if lang.is_zh() {
-                                        format!("潜行爆头 2.0x{crip_tag} -{:.0}", hit.damage)
+                                        format!("潜行爆头{crip_tag} -{:.0}", hit.damage)
                                     } else {
-                                        format!("SNEAK HEADSHOT 2.0x{crip_tag} -{:.0}", hit.damage)
+                                        format!("SNEAK HEADSHOT{crip_tag} -{:.0}", hit.damage)
                                     }
                                 } else if hit.sneak_crit {
                                     if lang.is_zh() {
-                                        format!("潜行暴击 2.0x{crip_tag} -{:.0}", hit.damage)
+                                        format!("潜行暴击{crip_tag} -{:.0}", hit.damage)
                                     } else {
-                                        format!("SNEAK CRIT 2.0x{crip_tag} -{:.0}", hit.damage)
+                                        format!("SNEAK CRIT{crip_tag} -{:.0}", hit.damage)
                                     }
+                                } else if hit.critical {
+                                    format!("{}{crip_tag} -{:.0}", lang.pick("CRITICAL", "暴击"), hit.damage)
                                 } else if hit.headshot {
                                     if lang.is_zh() {
                                         format!("爆头{crip_tag} -{:.0}", hit.damage)
@@ -15841,8 +15806,8 @@ fn main() {
                                 };
                                 hitmarker = Some((
                                     label,
-                                    hit.headshot || hit.sneak_crit,
-                                    hit.sneak_crit,
+                                    hit.headshot || hit.critical,
+                                    hit.critical,
                                     now + 0.65,
                                 ));
                                 if hit.sneak_crit {
@@ -15913,9 +15878,9 @@ fn main() {
                                 } else if hit.sneak_crit {
                                     toast_msg = Some((
                                         if lang.is_zh() {
-                                            format!("潜行暴击 2.0×！(-{:.0})", hit.damage)
+                                            format!("潜行暴击！(-{:.0})", hit.damage)
                                         } else {
-                                            format!("SNEAK ATTACK CRITICAL 2.0x! (-{:.0})", hit.damage)
+                                            format!("SNEAK ATTACK CRITICAL! (-{:.0})", hit.damage)
                                         },
                                         now + 2.4,
                                     ));
@@ -16103,6 +16068,8 @@ fn main() {
                                 now + 1.5,
                             ));
                     } else {
+                        trigger_fire_held = false;
+                        mouse_fire_held = false;
                         let dry_sid = rpg
                             .equipped_weapon
                             .and_then(|wid| esm.weapons.get(&wid))
@@ -18465,7 +18432,7 @@ fn main() {
             for ph in &ai_events.player_hits {
                 // Limb resolved geometrically from the NPC shot's ray vs the player capsule.
                 let hit_limb = ph.limb;
-                let (taken, newly_crippled) = rpg.apply_player_damage_with_limbs(&esm, ph.damage, hit_limb);
+                let (taken, newly_crippled) = rpg.apply_weapon_hit(&esm, ph.damage, hit_limb, ph.limb_mult);
                 if taken > 0.0 {
                     damage_flash = 1.0;
                     if newly_crippled {
