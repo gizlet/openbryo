@@ -98,7 +98,7 @@ pub fn evaluate_actor_pose_blended(
         time: active_base_time,
         looping: active_base_loop,
         weight: if state.prev_base_clip_key.is_some() {
-            state.blend_alpha.clamp(0.0, 1.0)
+            smooth_weight(state.blend_alpha)
         } else {
             1.0
         },
@@ -503,6 +503,11 @@ impl Default for ActorAnimState {
     }
 }
 
+fn smooth_weight(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl ActorAnimState {
     pub fn with_initial_phase(phase: f32) -> Self {
         Self {
@@ -523,15 +528,20 @@ impl ActorAnimState {
             self.base_looping = looping;
             return;
         }
-        if !self.base_clip_key.is_empty() && blend_secs > 1e-3 {
-            self.prev_base_clip_key = Some(self.base_clip_key.clone());
-            self.prev_base_time = self.base_time;
-            self.prev_base_looping = self.base_looping;
-            self.blend_duration = blend_secs.clamp(0.05, 0.5);
-            self.blend_alpha = 0.0;
-        } else {
-            self.prev_base_clip_key = None;
-            self.blend_alpha = 1.0;
+        // Changing the underlying locomotion must not interrupt a visible scripted idle
+        // or discard its outgoing pose when walking cancels it on this same tick.
+        let just_started = self.prev_base_clip_key.is_some() && self.blend_alpha == 0.0;
+        if self.oneshot_idle_key.is_none() {
+            if blend_secs <= 1e-3 {
+                self.prev_base_clip_key = None;
+                self.blend_alpha = 1.0;
+            } else if !just_started && !self.base_clip_key.is_empty() {
+                self.prev_base_clip_key = Some(self.base_clip_key.clone());
+                self.prev_base_time = self.base_time;
+                self.prev_base_looping = self.base_looping;
+                self.blend_duration = blend_secs.clamp(0.05, 0.5);
+                self.blend_alpha = 0.0;
+            }
         }
         self.base_kind = kind;
         self.base_clip_key.clear();
@@ -546,7 +556,7 @@ impl ActorAnimState {
     pub fn trigger_upper(&mut self, clip_key: &str, looping: bool) {
         self.upper_clip_key = Some(clip_key.to_string());
         self.upper_time = 0.0;
-        self.upper_blend = 1.0;
+        self.upper_blend = 0.0;
         self.upper_looping = looping;
     }
 
@@ -561,7 +571,9 @@ impl ActorAnimState {
     /// Trigger a full-body `PlayIdle` / `PlayGroup` clip starting at `t = 0.0`.
     /// When `loops == 0`, loops continuously until cleared; otherwise plays `loops` times.
     pub fn trigger_idle(&mut self, clip_key: &str, loops: u8) {
-        if !self.base_clip_key.is_empty() {
+        if self.oneshot_idle_key.is_some() {
+            self.clear_idle();
+        } else if !self.base_clip_key.is_empty() {
             self.prev_base_clip_key = Some(self.base_clip_key.clone());
             self.prev_base_time = self.base_time;
             self.prev_base_looping = self.base_looping;
@@ -575,7 +587,13 @@ impl ActorAnimState {
     }
 
     pub fn clear_idle(&mut self) {
-        self.oneshot_idle_key = None;
+        if let Some(key) = self.oneshot_idle_key.take() {
+            self.prev_base_clip_key = Some(key);
+            self.prev_base_time = self.oneshot_idle_time;
+            self.prev_base_looping = self.oneshot_idle_loop;
+            self.blend_duration = 0.18;
+            self.blend_alpha = 0.0;
+        }
         self.oneshot_idle_time = 0.0;
         self.oneshot_idle_loop = false;
         self.oneshot_idle_loops_left = 0;
@@ -602,21 +620,27 @@ impl ActorAnimState {
         }
 
         // Advance active one-shot idle if set; otherwise advance base clip.
-        if let Some(ref ikey) = self.oneshot_idle_key.clone() {
-            let dur = lib
-                .peek_by_key(ikey)
-                .map(|c| c.duration.max(0.05))
-                .unwrap_or(1.0);
-            self.oneshot_idle_time += dt;
-            if self.oneshot_idle_time >= dur {
-                if self.oneshot_idle_loop {
-                    self.oneshot_idle_time = self.oneshot_idle_time.rem_euclid(dur);
-                } else if self.oneshot_idle_loops_left > 1 {
-                    self.oneshot_idle_loops_left -= 1;
-                    self.oneshot_idle_time -= dur;
-                } else {
-                    self.clear_idle();
-                }
+        if let Some(ikey) = &self.oneshot_idle_key {
+            let clip = lib.peek_by_key(ikey);
+            let dur = clip.map(|c| c.duration.max(0.05)).unwrap_or(1.0);
+            let prev = self.oneshot_idle_time;
+            let elapsed = prev + dt;
+            let cycles = (elapsed / dur) as u8;
+            let done = !self.oneshot_idle_loop && cycles >= self.oneshot_idle_loops_left;
+            self.oneshot_idle_time = if done { dur } else { elapsed.rem_euclid(dur) };
+            if let Some(clip) = clip {
+                collect_crossed_text_keys(
+                    clip,
+                    prev,
+                    self.oneshot_idle_time,
+                    !done && cycles > 0,
+                    &mut events,
+                );
+            }
+            if done {
+                self.clear_idle();
+            } else if !self.oneshot_idle_loop {
+                self.oneshot_idle_loops_left -= cycles;
             }
         } else if !self.base_clip_key.is_empty() {
             let prev_t = self.base_time;
@@ -666,14 +690,18 @@ impl ActorAnimState {
                     self.upper_time.min(dur)
                 };
                 collect_crossed_text_keys(clip, prev_u, new_u, self.upper_looping && new_u < prev_u, &mut events);
-                if self.upper_looping {
-                    self.upper_time = new_u;
-                } else if self.upper_time >= dur {
+                if !self.upper_looping && self.upper_time >= dur {
                     self.clear_upper();
                 } else {
-                    // Quick smooth fade-out over the final 0.08s of one-shot upper-body clips.
-                    let rem = dur - self.upper_time;
-                    self.upper_blend = if rem < 0.08 { (rem / 0.08).clamp(0.0, 1.0) } else { 1.0 };
+                    // Fast attack, smooth release. Loop wraps must not retrigger the attack.
+                    let attack = smooth_weight(self.upper_time / (dur * 0.3).min(0.06));
+                    if self.upper_looping {
+                        self.upper_blend = self.upper_blend.max(attack);
+                    } else {
+                        let release = smooth_weight((dur - new_u) / (dur * 0.3).min(0.08));
+                        self.upper_blend = attack.min(release);
+                    }
+                    self.upper_time = new_u;
                 }
             } else if self.upper_time > 0.6 && !self.upper_looping {
                 self.clear_upper();
@@ -1456,7 +1484,7 @@ pub fn reskin_actor_blended_with_tri(
         time: active_base_time,
         looping: active_base_loop,
         weight: if state.prev_base_clip_key.is_some() {
-            state.blend_alpha.clamp(0.0, 1.0)
+            smooth_weight(state.blend_alpha)
         } else {
             1.0
         },
@@ -2664,7 +2692,7 @@ impl FirstPersonRig {
                 time: self.anim_state.base_time,
                 looping: self.anim_state.base_looping,
                 weight: if self.anim_state.prev_base_clip_key.is_some() {
-                    self.anim_state.blend_alpha.clamp(0.0, 1.0)
+                    smooth_weight(self.anim_state.blend_alpha)
                 } else {
                     1.0
                 },
@@ -2823,7 +2851,7 @@ impl FirstPersonRig {
                 time: self.anim_state.base_time,
                 looping: self.anim_state.base_looping,
                 weight: if self.anim_state.prev_base_clip_key.is_some() {
-                    self.anim_state.blend_alpha.clamp(0.0, 1.0)
+                    smooth_weight(self.anim_state.blend_alpha)
                 } else {
                     1.0
                 },
@@ -4658,4 +4686,42 @@ pub fn apply_facegen_to_head_meshes(
     }
 
     max_disp
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    #[test]
+    fn scripted_idle_emits_keys_and_fades_into_locomotion() {
+        let mut lib = AnimLibrary::new();
+        lib.insert_prebaked(
+            "pose".into(),
+            KfClip {
+                duration: 1.0,
+                text_keys: vec![(0.4, "footleft".into())],
+                ..Default::default()
+            },
+        );
+        let mut state = ActorAnimState::default();
+        state.set_base_clip(ActorAnimKind::Idle, "base", true, 0.18);
+        state.trigger_idle("pose", 1);
+        assert_eq!(state.advance(0.5, &lib), ["footleft"]);
+        assert!(state.advance(0.5, &lib).is_empty());
+        state.set_base_clip(ActorAnimKind::Walk, "walk", true, 0.18);
+        assert_eq!(state.prev_base_clip_key.as_deref(), Some("pose"));
+        assert!(!state.prev_base_looping);
+        assert_eq!(state.prev_base_time, 1.0);
+        state.advance(0.2, &lib);
+        assert!(state.prev_base_clip_key.is_none());
+        state.trigger_upper("pose", false);
+        state.advance(0.03, &lib);
+        assert!((state.upper_blend - 0.5).abs() < 1e-5);
+        state.advance(0.2, &lib);
+        assert_eq!(state.upper_blend, 1.0);
+        state.advance(0.73, &lib);
+        assert!((state.upper_blend - 0.5).abs() < 1e-4);
+        state.advance(0.1, &lib);
+        assert!(state.upper_clip_key.is_none());
+    }
 }

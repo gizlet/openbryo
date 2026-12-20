@@ -104,6 +104,31 @@ impl LipPose {
             .unwrap_or("BMP")
     }
 
+    /// Ease speech onsets and releases in real time. Preserve the independent eye blink
+    /// envelope and retire the pose once the residual motion is imperceptible.
+    pub fn approach(self, target: Self, dt: f32) -> Self {
+        if !self.active && !target.active {
+            return target;
+        }
+        let tau = if target.active { 0.022 } else { 0.045 };
+        let mut pose = self.lerp(target, 1.0 - (-dt.max(0.0) / tau).exp());
+        pose.blink = target.blink;
+        if !target.active
+            && pose
+                .jaw_open
+                .max(pose.lip_round)
+                .max(pose.lip_wide)
+                .max(pose.brow_raise)
+                .max(pose.head_pitch.abs())
+                .max(pose.head_roll.abs())
+                .max(pose.head_yaw.abs())
+                < 0.005
+        {
+            return target;
+        }
+        pose
+    }
+
     #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let u = t.clamp(0.0, 1.0);
@@ -733,6 +758,26 @@ mod tests {
             let d_open = decoded.sample(10.0 / 30.0);
             assert!(d_open.jaw_open > 0.45, "roundtrip jaw={}", d_open.jaw_open);
         }
+    }
+
+    #[test]
+    fn pose_release_is_frame_rate_independent_and_keeps_blinks() {
+        let open = LipPose {
+            active: true,
+            jaw_open: 1.0,
+            ..Default::default()
+        };
+        let rest = LipPose {
+            blink: 0.8,
+            ..Default::default()
+        };
+        let half = open.approach(rest, 0.03);
+        assert!(half.active && half.jaw_open > 0.0 && half.jaw_open < 1.0);
+        assert_eq!(half.blink, 0.8);
+        assert!(
+            (half.approach(rest, 0.03).jaw_open - open.approach(rest, 0.06).jaw_open).abs() < 1e-5
+        );
+        assert_eq!(half.approach(rest, 0.3), rest);
     }
 
     #[test]

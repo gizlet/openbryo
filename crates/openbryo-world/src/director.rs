@@ -636,6 +636,8 @@ pub struct ActiveSceneLine {
     pub quest_edid: String,
     pub voice_type: Option<String>,
     pub text: String,
+    /// Further TRDT/NAM1 pairs in this INFO. Script hooks run once for the whole INFO.
+    pub remaining_responses: VecDeque<(u8, String)>,
     pub duration_secs: f32,
     pub elapsed_secs: f32,
     /// `INFO` Begin scripts executed when the line starts speaking.
@@ -645,6 +647,27 @@ pub struct ActiveSceneLine {
     pub is_say_once: bool,
     pub linked_topics: Vec<u32>,
     pub started: bool,
+}
+
+fn subtitle_duration(text: &str) -> f32 {
+    (text.chars().count() as f32 * 0.055).clamp(1.8, 4.8)
+}
+
+impl ActiveSceneLine {
+    fn speech_event(&self) -> SceneSpeechStartEvent {
+        SceneSpeechStartEvent {
+            speaker_ref_id: self.speaker_ref_id,
+            speaker_name: self.speaker_name.clone(),
+            target_ref_id: self.target_ref_id,
+            topic_id: self.topic_id,
+            info_form_id: self.info_form_id,
+            response_num: self.response_num,
+            quest_edid: self.quest_edid.clone(),
+            voice_type: self.voice_type.clone(),
+            text: self.text.clone(),
+            duration_secs: self.duration_secs,
+        }
+    }
 }
 
 /// Emitted once when a `Say` / `SayTo` scene line begins speaking so `openbryo-app` plays the
@@ -939,6 +962,20 @@ impl ScriptDirector {
             }
         }
         clamped
+    }
+
+    /// A decoded recording replaces the text-length estimate. Start timing at dispatch,
+    /// since the director may have already consumed part of the first simulation tick.
+    pub fn sync_speech_audio(&mut self, info_id: u32, response: u8, duration: f32) {
+        if let Some(line) = &mut self.current_scene_line {
+            if line.info_form_id == info_id
+                && line.response_num == response
+                && duration.is_finite()
+                && duration > 0.0
+            {
+                line.duration_secs = line.elapsed_secs + duration;
+            }
+        }
     }
 
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
@@ -2405,18 +2442,7 @@ impl ScriptDirector {
                         line.begin_scripts.clone(),
                     ));
                 }
-                out.speech_starts.push(SceneSpeechStartEvent {
-                    speaker_ref_id: line.speaker_ref_id,
-                    speaker_name: line.speaker_name.clone(),
-                    target_ref_id: line.target_ref_id,
-                    topic_id: line.topic_id,
-                    info_form_id: line.info_form_id,
-                    response_num: line.response_num,
-                    quest_edid: line.quest_edid.clone(),
-                    voice_type: line.voice_type.clone(),
-                    text: line.text.clone(),
-                    duration_secs: line.duration_secs,
-                });
+                out.speech_starts.push(line.speech_event());
             }
 
             // Smoothly orient speaker head (and root only when idle & >42°) toward target (and vice versa).
@@ -2478,7 +2504,15 @@ impl ScriptDirector {
 
             line.elapsed_secs += dt;
             if line.elapsed_secs >= line.duration_secs {
-                finished_line = self.current_scene_line.take();
+                if let Some((number, text)) = line.remaining_responses.pop_front() {
+                    line.response_num = number;
+                    line.text = text;
+                    line.duration_secs = subtitle_duration(&line.text);
+                    line.elapsed_secs = 0.0;
+                    out.speech_starts.push(line.speech_event());
+                } else {
+                    finished_line = self.current_scene_line.take();
+                }
             }
         }
 
@@ -3815,14 +3849,21 @@ fn resolve_scene_line(
                 })
         })?;
 
-    let text = info
-        .responses
-        .iter()
-        .map(|r| openbryo_formats::esm::strip_dialogue_stage_tags(r))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let response_num = info.response_numbers.first().copied().unwrap_or(1);
+    // Preserve record order and non-contiguous response numbers. A stage direction may
+    // have no visible subtitle and still have a recording.
+    let mut responses = info.responses.iter().enumerate().map(|(i, raw)| {
+        let number = info
+            .response_numbers
+            .get(i)
+            .copied()
+            .filter(|&n| n > 0)
+            .unwrap_or((i + 1).min(255) as u8);
+        (
+            number,
+            openbryo_formats::esm::strip_dialogue_stage_tags(raw),
+        )
+    });
+    let (response_num, text) = responses.next()?;
     let quest_edid = esm
         .quests
         .get(&info.quest_id)
@@ -3831,8 +3872,7 @@ fn resolve_scene_line(
     let voice_type = esm
         .resolve_actor_voice_type(speaker_base_id, is_creature)
         .map(|s| s.to_string());
-    let char_count = text.chars().count();
-    let duration_secs = ((char_count as f32) * 0.055).clamp(1.8, 4.8);
+    let duration_secs = subtitle_duration(&text);
 
     Some(ActiveSceneLine {
         kind: req.kind.clone(),
@@ -3846,6 +3886,7 @@ fn resolve_scene_line(
         quest_edid,
         voice_type,
         text,
+        remaining_responses: responses.collect(),
         duration_secs,
         elapsed_secs: 0.0,
         begin_scripts: info.result_scripts.clone(),
@@ -4044,6 +4085,9 @@ mod tests {
             result_scripts: Vec::new(),
             end_scripts: Vec::new(),
         });
+        // Exercise a second response before the linked topic, with a gap in TRDT IDs.
+        dlg.infos[0].responses.push("Second response".into());
+        dlg.infos[0].response_numbers.push(4);
         dlg.topic_infos.insert(DIAL_JOE_COBB_INTRO, vec![0]);
         dlg.topic_infos.insert(DIAL_TRUDY_TO_JOE, vec![1]);
 
@@ -4191,6 +4235,9 @@ mod tests {
         assert!(!dir.is_talking(REF_TRUDY_SALOON));
 
         // Advancing time past Joe Cobb's line automatically chains via `TCLT` to Trudy's reply!
+        assert_eq!(enter_out.speech_starts[0].response_num, 1);
+        assert!(!enter_out.speech_starts[0].text.contains("Second response"));
+        let mut responses = Vec::new();
         let mut trudy_spoke = false;
         for _ in 0..30 {
             let step_out = dir.step(
@@ -4203,11 +4250,21 @@ mod tests {
                 &mut radiant,
                 &mut runtimes,
             );
+            for event in &step_out.speech_starts {
+                responses.push((event.speaker_ref_id, event.response_num));
+                if event.response_num == 4 {
+                    assert_eq!(event.text, "Second response");
+                    assert_eq!(dir.total_scenes_played, 1);
+                    dir.sync_speech_audio(event.info_form_id, 4, 0.6);
+                    assert_eq!(dir.current_scene_line.as_ref().unwrap().duration_secs, 0.6);
+                }
+            }
             if step_out.speech_starts.iter().any(|s| s.speaker_name == "Trudy") {
                 trudy_spoke = true;
             }
         }
         assert!(trudy_spoke, "Trudy must automatically reply to Joe Cobb via TCLT");
+        assert_eq!(responses, [(REF_JOE_COBB_SALOON, 4), (REF_TRUDY_SALOON, 1)]);
     }
 
     #[test]
@@ -5157,6 +5214,7 @@ mod tests {
             quest_edid: "VCG01".into(),
             voice_type: Some("MaleUniqueDocMitchell".into()),
             text: "醒了。".into(),
+            remaining_responses: VecDeque::new(),
             is_say_once: true,
             begin_scripts: Vec::new(),
             end_scripts: Vec::new(),
