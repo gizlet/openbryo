@@ -2,7 +2,7 @@
 //! open supplied save files read-only and never inject quest state.
 use super::*;
 
-fn load_fixture(
+pub(super) fn load_fixture(
     env: &str,
 ) -> (
     PathBuf,

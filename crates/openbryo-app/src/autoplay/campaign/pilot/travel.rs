@@ -206,6 +206,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQHouse1" => &[12, 20, 25, 26, 27],
         "VMQHouse3" => &[45, 47, 40, 42],
         "VMQHouse4" => &[52, 53, 50],
+        "VMQHouse5" => &[64, 62, 60],
         "VMQ02" => &[25],
         "VMQYesMan02" => &[22],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
@@ -470,7 +471,10 @@ impl Pilot {
         if let Some((rid, goal)) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
-        if matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse3" | "VMQHouse4") {
+        if matches!(
+            q.edid.as_str(),
+            "VMQHouse1" | "VMQHouse3" | "VMQHouse4" | "VMQHouse5"
+        ) {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
             }
@@ -493,6 +497,9 @@ impl Pilot {
             }
         }
         if let Some(waypoint) = self.nellis.goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
+        if let Some(waypoint) = self.valley.goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(Some(waypoint));
         }
         if let Some((rid, goal)) = self.republic.goal(v, q, obj)? {
