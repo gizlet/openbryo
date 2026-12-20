@@ -51,6 +51,8 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
   -- --ignored --nocapture --test-threads=1
 ```
 
+To check the crossing separately, set `OPENBRYO_FERRY_SAVE` to a save made after the invitation while VMQ02 objective 1 is still active. Run `cargo test --locked --release -p openbryo-app --test river_crossing -- --ignored --nocapture` with that variable and `OPENBRYO_DATA` set. The check loads the departure area directly, selects the boatman's offered reply, follows the destination requested by his quest and checks that entering the trigger advances the objective once. It does not cover the walk to the dock.
+
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
 
 ## Controller runs
