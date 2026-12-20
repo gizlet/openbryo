@@ -2364,6 +2364,23 @@ impl ScriptDirector {
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
                 self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
             }
+            // An inventory armor script can pair OnEquip/AddSpell with a GameMode
+            // GetEquipped/RemoveSpell check. Tick each granting base once, including
+            // one final cleanup after the last copy leaves the player's inventory.
+            for item in rpg.water_ability_armors() {
+                let script = esm.resolve_object_script(item).and_then(|id| esm.scripts.get(&id));
+                if let Some(sc) = script.filter(|s| inspect_scda_blocks(&s.bytecode).contains(&BLOCK_GAME_MODE)) {
+                    let mut ctx = self.build_context(
+                        item, item, item, player_pos.to_array(), player_pos, scene, runtimes,
+                        hour, seconds_passed, Some(BLOCK_GAME_MODE), None, None, PLAYER_REF_ID, None,
+                    );
+                    ctx.container_ref_id = (rpg.item_count(item) > 0).then_some(PLAYER_REF_ID);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    *self.block_type_counts.entry(BLOCK_GAME_MODE).or_default() += rep.blocks_entered as u64;
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+                }
+                rpg.retire_unworn_abilities(item);
+            }
             // Match GECK semantics: once every active quest and cell-ref `GameMode` script has had
             // a chance to observe `GetButtonPressed`, drop any unread button (e.g. from a 1-button
             // informational tutorial `ShowMessage`) so it cannot block future modals forever.
@@ -2538,7 +2555,7 @@ impl ScriptDirector {
             .map_markers
             .extend(rpg.visible_map_markers.iter().chain(&rpg.shown_map_markers).map(|&id| (id, 1)));
         frame.map_markers.extend(rpg.discovered_map_markers.iter().map(|&id| (id, 2)));
-        frame.effects.extend(crate::script::active_condition_effects(rpg));
+        frame.effects.extend(crate::script::active_condition_effects(rpg, esm));
         frame.destruction_stages.extend(rpg.destruction_stages.iter().map(|(&id, &(_, s))| (id, s)));
         frame.casino_stages.extend(esm.casinos.keys().map(|&id| (id, rpg.casino_winnings_level(esm, id))));
         frame.linked_refs.extend(scene.markers.iter().filter_map(|m| Some((m.form_id, m.linked_ref_id?))));
