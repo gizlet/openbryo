@@ -91,6 +91,8 @@ pub struct ConditionFrame {
     pub owners: HashMap<u32, Option<u32>>,
     /// Scene and spawned references outside the actor, lock and ownership tables.
     pub other_refs: HashSet<u32>,
+    /// Moved actors and loaded activators whose placement can differ from their ESM record.
+    pub locations: HashMap<u32, crate::location::ReferenceLocation>,
     /// Companions, teammates and followers as identified by the combat system.
     pub player_allies: HashSet<u32>,
     /// Active warning number by witness. Absence means no alarm was sampled.

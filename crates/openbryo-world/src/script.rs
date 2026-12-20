@@ -2132,6 +2132,32 @@ fn parse_call_args(
     out
 }
 
+/// Never use a previous scene's actor snapshot in an OnLoad or OnTriggerEnter
+/// block. The director supplies the live slots for this invocation.
+fn script_location(
+    id: u32, ctx: &ScriptContext, esm: &EsmIndex, rpg: &RpgState,
+) -> Option<openbryo_formats::location::ReferenceLocation> {
+    use openbryo_formats::location::ReferenceLocation;
+    if id == 0 { return None; }
+    let current = |position| ReferenceLocation::at(Some(esm), ctx.current_cell_id,
+        ctx.current_worldspace_id, Some(position));
+    if id == PLAYER_REF_ID || id == crate::polish::PLAYER_BASE_ID {
+        return Some(current(ctx.player_pos));
+    }
+    if let Some(&(_, pos)) = ctx.actor_positions.iter().find(|(rid, _)| *rid == id) {
+        return Some(current(pos));
+    }
+    if let Some(p) = rpg.world_actors.get(id) {
+        return Some(ReferenceLocation::recorded(esm, p.cell_id, &p.world_edid, p.pos));
+    }
+    if id == ctx.self_ref_id && ctx.block_filter.is_some() && !esm.quests.contains_key(&id) {
+        return Some(current(ctx.self_pos));
+    }
+    ReferenceLocation::authored(esm, id).or_else(|| {
+        (id == ctx.self_ref_id && ctx.current_cell_id.is_some()).then(|| current(ctx.self_pos))
+    })
+}
+
 fn lookup_ref_pos(ref_id: u32, ctx: &ScriptContext) -> Option<[f32; 3]> {
     if ref_id == PLAYER_REF_ID {
         return Some(ctx.player_pos);
@@ -4139,7 +4165,9 @@ fn exec_builtin_call(
         }
         FN_GET_POS => {
             let axis = args.first().map(|a| a.as_axis()).unwrap_or(b'Z');
-            let p = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.self_pos);
+            let Some(p) = script_location(effective_target, ctx, esm, rpg).and_then(|p| p.position) else {
+                return f64::NAN;
+            };
             match axis {
                 b'X' => p[0] as f64,
                 b'Y' => p[1] as f64,
@@ -4198,17 +4226,10 @@ fn exec_builtin_call(
         }
         FN_GET_DISTANCE => {
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
-            if let (Some(a), Some(b)) = (
-                lookup_ref_pos(effective_target, ctx),
-                lookup_ref_pos(other, ctx),
-            ) {
-                let dx = a[0] - b[0];
-                let dy = a[1] - b[1];
-                let dz = a[2] - b[2];
-                ((dx * dx + dy * dy + dz * dz) as f64).sqrt()
-            } else {
-                1_000_000.0
-            }
+            script_location(effective_target, ctx, esm, rpg)
+                .zip(script_location(other, ctx, esm, rpg))
+                .and_then(|(a, b)| a.distance(b))
+                .map_or(f64::NAN, f64::from)
         }
         FN_GET_ACTION_REF => ctx.action_ref_id as f64,
         FN_IS_ACTION_REF => {
@@ -4764,13 +4785,14 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_GET_IN_CELL => {
-            let cid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if ctx.current_cell_id == Some(cid) { 1.0 } else { 0.0 }
-        }
-        FN_GET_IN_WORLDSPACE => {
-            let wid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if ctx.current_worldspace_id == Some(wid) { 1.0 } else { 0.0 }
+        FN_GET_IN_CELL | FN_GET_IN_WORLDSPACE => {
+            let Some(id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) else {
+                return f64::NAN;
+            };
+            let result = script_location(effective_target, ctx, esm, rpg).and_then(|p| {
+                if func_op == FN_GET_IN_CELL { p.cell.map(|cell| cell == id) } else { p.in_world(id) }
+            });
+            result.map_or(f64::NAN, |hit| u8::from(hit) as f64)
         }
         FN_GET_WEAPON_ANIM_TYPE => {
             if is_player || rpg.actor_equipped.contains_key(&effective_target) {
@@ -6598,6 +6620,64 @@ mod tests {
         expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
         expr.extend_from_slice(params);
         expr
+    }
+
+    #[test]
+    fn remote_cell_and_distance_queries_follow_real_placement() {
+        use crate::portal::ActorWorldPlacement;
+        use openbryo_formats::esm::{eval_condition_with_esm, Condition, DoorOwner, CTDA_GET_DISTANCE, CTDA_GET_IN_CELL};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let here = esm.interior_cells[0].form_id;
+        let away = esm.interior_cells[1].form_id;
+        let (speaker, remote, activator) = (51, 52, 53);
+        esm.door_owners.insert(remote, DoorOwner::Interior { cell_idx: 1 });
+        esm.door_owners.insert(activator, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(remote, [3.0, 4.0, 0.0]);
+        esm.persistent_positions.insert(activator, [3.0, 4.0, 12.0]);
+        let mut rpg = RpgState::default();
+        let mut ctx = ScriptContext {
+            owner_id: speaker, self_ref_id: speaker, self_pos: [99.0; 3], current_cell_id: Some(here),
+            is_interior: true, block_filter: Some(BLOCK_ON_TRIGGER_ENTER), ..Default::default()
+        };
+        let run = |ctx: &ScriptContext, rpg: &mut RpgState, who, op, arg| {
+            exec_builtin_call(op, &[1, 0, b'r', 1, 0], Some(who), &[arg], &esm, rpg, ctx,
+                &mut ScriptExecReport::default(), &mut 0)
+        };
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, here), 0.0);
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, away), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, activator, FN_GET_DISTANCE, PLAYER_REF_ID), 13.0);
+        assert!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID) > 250.0);
+        assert!(run(&ctx, &mut rpg, 999, FN_GET_IN_CELL, here).is_nan());
+        assert!(run(&ctx, &mut rpg, 999, FN_GET_DISTANCE, PLAYER_REF_ID).is_nan());
+        rpg.world_actors.record(ActorWorldPlacement {
+            actor_ref_id: remote, base_id: 501, is_creature: false, edid: String::new(), cell_id: here,
+            cell_name: String::new(), world_edid: String::new(), pos: [5.0, 12.0, 0.0], yaw_rad: 0.0,
+            active_pack_id: None, is_following_player: false, is_dead: false, hp: 100.0,
+        });
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_IN_CELL, here), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID), 13.0);
+        ctx.actor_positions.push((remote, [8.0, 15.0, 0.0]));
+        assert_eq!(run(&ctx, &mut rpg, remote, FN_GET_DISTANCE, PLAYER_REF_ID), 17.0);
+        let mut scene = crate::radiant::test_room_for_guards();
+        scene.cell_form_id = Some(here);
+        let ai = crate::radiant::RadiantAiState::new(&scene, &esm);
+        crate::director::ScriptDirector::new().refresh_world_snapshot(
+            &scene, &esm, &mut rpg, &ai, &[], openbryo_formats::math::Vec3::ZERO, false);
+        let conditions = rpg.build_condition_context(speaker, None, false, Some(here));
+        for (who, op, arg, expected) in [(remote, CTDA_GET_IN_CELL, here, 1.0),
+            (remote, CTDA_GET_DISTANCE, PLAYER_REF_ID, 13.0), (activator, CTDA_GET_DISTANCE, PLAYER_REF_ID, 13.0)] {
+            let c = Condition { operator: 0, comp_val: expected, func_id: op, param1: arg,
+                param2: 0, run_on: 2, reference: who };
+            assert_eq!(eval_condition_with_esm(&c, &conditions, &esm), Some(true));
+            assert_eq!(eval_condition_with_esm(&Condition { reference: 999, ..c }, &conditions, &esm), None);
+        }
+        ctx.current_cell_id = None;
+        ctx.current_worldspace_id = Some(esm.worlds[0].form_id);
+        ctx.is_interior = false;
+        ctx.player_pos = [-72500., 100., 300.];
+        let tile = esm.worlds[0].cells[0].form_id;
+        assert_eq!(run(&ctx, &mut rpg, PLAYER_REF_ID, FN_GET_IN_CELL, tile), 1.0);
+        assert_eq!(run(&ctx, &mut rpg, activator, FN_GET_IN_WORLDSPACE, esm.worlds[0].form_id), 0.0);
     }
 
     #[test]

@@ -482,6 +482,112 @@ impl Pilot {
                     .min_by(|a, b| a.2.total_cmp(&b.2))
                     .map(|(rid, g, _)| (rid, g))
             });
-        Ok(candidate)
+        Ok(candidate
+            .and_then(|(_, goal)| strip_gate(v, goal))
+            .or(candidate))
+    }
+}
+
+// The Strip's two sets of gates split one WRLD into three walkable blocks.
+// The cross-world portal graph deliberately has no self-edges. Select the
+// nearest intervening gate by its actual XTEL direction and use the prompt.
+fn strip_crossing(from: f32, to: f32, gate: f32, arrival: f32) -> bool {
+    let boundary = (gate + arrival) * 0.5;
+    if arrival < gate {
+        from > boundary && to < boundary
+    } else {
+        arrival > gate && from < boundary && to > boundary
+    }
+}
+
+fn strip_gate(v: &View<'_>, goal: Goal) -> Option<(u32, Goal)> {
+    use openbryo_world::scene::DoorCellTarget;
+    let w = v.world?;
+    if w.scene.is_interior || w.world_edid != "TheStripWorldNew" {
+        return None;
+    }
+    let to = match goal {
+        Goal::Door(i) => w.scene.doors.get(i)?.pos,
+        Goal::Actor(i) => w.runtimes.get(i)?.pos,
+        Goal::Reach(pos) => pos,
+        _ => return None,
+    };
+    let foot = w.player.foot_pos;
+    w.scene
+        .doors
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            let Some(DoorCellTarget::Exterior { world_edid, .. }) = &d.dest_target else {
+                return false;
+            };
+            world_edid == &w.world_edid
+                && strip_crossing(foot.y, to.y, d.pos.y, d.dest_pos.y)
+                && v.rpg.is_ref_enabled(v.esm, d.form_id)
+        })
+        .min_by(|(_, a), (_, b)| {
+            (a.pos.y - foot.y)
+                .abs()
+                .total_cmp(&(b.pos.y - foot.y).abs())
+        })
+        .map(|(i, d)| (d.form_id, Goal::Door(i)))
+}
+
+#[cfg(test)]
+pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
+    let strip = PortalNode::Worldspace(esm.find_world("TheStripWorldNew").unwrap().form_id);
+    let door = |id| {
+        esm.door_portals
+            .iter()
+            .find(|d| d.door_ref_id == id)
+            .unwrap()
+    };
+    let entry = door(STRIP_GATE).dest_pos[1];
+    let casino = door(0x0013_bad9).source_pos[1];
+    let embassy = door(0x0013_bb0e).source_pos[1];
+    for (from, to) in [(entry, casino), (casino, embassy)] {
+        let gates: Vec<_> = esm
+            .door_portals
+            .iter()
+            .filter(|d| {
+                PortalNode::from_owner(esm, d.source_owner) == Some(strip)
+                    && esm
+                        .door_owners
+                        .get(&d.dest_door_ref_id)
+                        .and_then(|&o| PortalNode::from_owner(esm, o))
+                        == Some(strip)
+                    && strip_crossing(from, to, d.source_pos[1], d.dest_pos[1])
+            })
+            .collect();
+        assert_eq!(gates.len(), 1);
+        let gate = gates[0];
+        let reverse = door(gate.dest_door_ref_id);
+        assert!(strip_crossing(
+            to,
+            from,
+            reverse.source_pos[1],
+            reverse.dest_pos[1]
+        ));
+        assert!(!strip_crossing(
+            gate.dest_pos[1],
+            to,
+            gate.source_pos[1],
+            gate.dest_pos[1]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_gate_is_directional_and_stops_after_the_crossing() {
+        assert!(strip_crossing(8., 1., 5., 4.));
+        assert!(!strip_crossing(8., 1., 4., 5.));
+        assert!(!strip_crossing(4., 1., 5., 4.));
+        assert!(!strip_crossing(8., 6., 5., 4.));
+        assert!(strip_crossing(1., 8., 4., 5.));
+        assert!(!strip_crossing(1., 8., 5., 4.));
     }
 }

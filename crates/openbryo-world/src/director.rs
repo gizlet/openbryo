@@ -2511,6 +2511,15 @@ impl ScriptDirector {
         frame.other_refs.extend(scene.markers.iter().map(|m| m.form_id));
         frame.other_refs.extend(scene.activators.iter().map(|a| a.form_id));
         frame.other_refs.extend(scene.triggers.iter().map(|t| t.form_id));
+        use openbryo_formats::location::ReferenceLocation;
+        frame.locations.extend(rpg.world_actors.placements.iter().map(|(&id, p)| {
+            (id, ReferenceLocation::recorded(esm, p.cell_id, &p.world_edid, p.pos))
+        }));
+        let here = |pos: Vec3| ReferenceLocation::at(Some(esm), scene.cell_form_id,
+            self.current_worldspace_id(), Some(pos.to_array()));
+        frame.locations.extend(scene.activators.iter().map(|a| (a.form_id, here(a.pos))));
+        frame.locations.extend(scene.terminals.iter().map(|a| (a.form_id, here(a.pos))));
+        frame.locations.extend(scene.triggers.iter().map(|t| (t.form_id, here(t.pos))));
 
         // Keep transient animation and hit history only for references still in this scene.
         let mut sample =
@@ -3619,7 +3628,10 @@ impl ScriptDirector {
         let mut playing_anims = Vec::new();
         let mut playing_idles = Vec::new();
         for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
-            actor_positions.push((a.form_id, rt.pos.to_array()));
+            // A script may already have moved an actor away while its slot is retained.
+            if rt.state != ActorAiState::Inactive {
+                actor_positions.push((a.form_id, rt.pos.to_array()));
+            }
             actor_angles.push((
                 a.form_id,
                 [
@@ -3649,6 +3661,9 @@ impl ScriptDirector {
                 }
             }
         }
+        // OnLoad and trigger-enter blocks can run before the first world snapshot.
+        actor_positions.extend(scene.activators.iter().map(|a| (a.form_id, a.pos.to_array())));
+        actor_positions.extend(scene.terminals.iter().map(|t| (t.form_id, t.pos.to_array())));
         let active_imods = self.imad_state.active_ids();
         let terminal = scene.terminals.iter().find(|t| t.form_id == self_ref_id);
         ScriptContext {
