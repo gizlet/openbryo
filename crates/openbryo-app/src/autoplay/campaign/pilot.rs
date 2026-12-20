@@ -271,6 +271,9 @@ impl Pilot {
                             return Ok(Some(pad));
                         }
                     }
+                    if let Some(pad) = republic::grant::prompt(v, q, rid, m)? {
+                        return Ok(Some(pad));
+                    }
                     if let Some(pad) = gomorrah::prompt(v, q, rid, m)? {
                         return Ok(Some(pad));
                     }
@@ -348,6 +351,7 @@ impl Pilot {
                         },
                     ),
                     (Skill::Science, 100),
+                    (Skill::Repair, if q.edid == "VMQ05" { 50 } else { 0 }),
                     (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
@@ -766,6 +770,11 @@ impl Pilot {
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
         }
+        // A tap reloads first if necessary, then holsters on release.
+        if threat.is_none() && republic::grant::holster(v, q) {
+            self.delay = 0.65;
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_X)));
+        }
         let candidate = threat.or(self.travel(v, q, obj)?);
         let Some((rid, goal)) = candidate else {
             self.waiting += dt;
@@ -855,6 +864,7 @@ impl Pilot {
                 {
                     Some(0x13a66a)
                 }
+                _ if republic::grant::outbound(v, q) => republic::return_marker(v, rid, goal),
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 (_, _, lake::REST_STOP) if recruiting => Some(rid),
                 (_, _, lake::FRONT_ROAD) if recruiting && v.stage("VMS15") >= 40 => Some(rid),

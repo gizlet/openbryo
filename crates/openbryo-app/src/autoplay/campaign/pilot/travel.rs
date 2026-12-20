@@ -213,6 +213,9 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQYesMan02" => &[22],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
+        // The substation may already be marked when the courier accepts
+        // protection duty. Finish the visit before leaving the dam.
+        "VMQYesMan03" if super::republic::grant::duty(v, q) => &[75],
         "VMQYesMan03" => &[100, 90, 80, 77],
         _ => &[],
     };

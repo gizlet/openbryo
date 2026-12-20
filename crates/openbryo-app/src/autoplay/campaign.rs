@@ -304,6 +304,9 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if matches!(q.edid.as_str(), "VMQ05" | "VMQHouse6" | "VMQYesMan03") {
+                self.pilot.observe_protection(view, frame)?;
+            }
             let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
             if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;
