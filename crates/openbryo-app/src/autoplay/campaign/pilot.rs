@@ -16,6 +16,7 @@ mod lake;
 mod lucky38;
 mod nellis;
 mod travel;
+mod warning;
 use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
@@ -231,6 +232,9 @@ impl Pilot {
                 return Ok(self.goal.and_then(|(_, _, rid)| {
                     nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
                 }));
+            }
+            AppOverlay::MessageBox(m) if !plan.route.local() => {
+                return warning::prompt(v.esm, plan.route, proof.index, m);
             }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
@@ -897,6 +901,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     nellis::check(esm);
     lake::check(esm);
     kings::check(esm);
+    warning::check(esm);
     travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
