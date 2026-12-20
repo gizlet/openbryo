@@ -28,6 +28,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
     attempts: usize,
@@ -152,6 +153,11 @@ impl Pilot {
         let Some(w) = v.world else {
             return Err("No world after chapter".into());
         };
+        if let AppOverlay::PipBoy(pb) = v.overlay {
+            if let Some(pad) = self.returns.menu(v, pb) {
+                return Ok(Some(pad));
+            }
+        }
         match v.overlay {
             AppOverlay::Dialogue(s)
                 if !self.bought_supplies
@@ -656,6 +662,19 @@ impl Pilot {
         } else {
             None
         };
+        if q.edid == "VMS23" && threat.is_none() && lake_input.is_none() {
+            let marker = match (obj.map(|o| o.index), rid) {
+                (Some(10), lake::REST_STOP) => Some(rid),
+                (Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
+                // The Strip's north gate marker is in Freeside. Walk the
+                // actual gate and the southbound Strip doors from there.
+                (Some(30), _) if w.world_edid == "WastelandNV" => Some(0x0015_ec3f),
+                _ => None,
+            };
+            if let Some(pad) = marker.and_then(|m| self.returns.request(v, m)) {
+                return Ok(Some(pad));
+            }
+        }
         let mut pad = match lake_input {
             Some(pad) => pad,
             None => self.nav.approach(v, goal, dt)?,

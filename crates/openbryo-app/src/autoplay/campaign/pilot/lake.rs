@@ -4,9 +4,9 @@ use super::{active, dist, row, target, Goal, InputFrame, Vec3, View};
 use crate::{camera_from_player, compute_look_hit_filtered, LookHit};
 use openbryo_gfx::sdl::*;
 
-const FRONT_ROAD: u32 = 0x000c_defa;
-const RAULS_SHACK: u32 = 0x0015_a6a4;
-const CALLVILLE: u32 = 0x0013_6a0e;
+pub(super) const FRONT_ROAD: u32 = 0x000c_defa;
+pub(super) const REST_STOP: u32 = 0x000f_4cbd;
+const LAKE_LAS_VEGAS: u32 = 0x000c_deff;
 const CRASH: u32 = 0x0010_0636;
 const WINGS: [u32; 2] = [0x0010_063a, 0x0010_0637];
 const BALLAST: u32 = 0x0010_0634;
@@ -80,13 +80,12 @@ impl Lake {
         match objective {
             40 if offered.contains(&CRASH) => {
                 // Leave by Raquel's gate. The southeast rail siding is fenced.
-                // Retrace the approach past Fields' Shack before heading
-                // south. The direct line to the lake climbs a canyon wall.
+                // Return to the roadside stop visited on the way to Freeside.
+                // Follow the west shore below the canyon and gypsum quarry.
                 let roads = [
                     (FRONT_ROAD, 170.),
-                    (super::nellis::SHACK, 1800.),
-                    (RAULS_SHACK, 1500.),
-                    (CALLVILLE, 850.),
+                    (REST_STOP, 850.),
+                    (LAKE_LAS_VEGAS, 1200.),
                 ];
                 while let Some(&(rid, radius)) = roads.get(self.next_road) {
                     if w.scene.is_interior || dist(foot, marker(rid)?) > radius {
@@ -269,7 +268,7 @@ impl Lake {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
-    for id in [FRONT_ROAD, RAULS_SHACK, CALLVILLE, CRASH] {
+    for id in [FRONT_ROAD, REST_STOP, LAKE_LAS_VEGAS, CRASH] {
         assert!(esm.find_map_marker_by_id(id).is_some());
     }
     let q = esm.find_quest_by_edid("VMS15").unwrap();

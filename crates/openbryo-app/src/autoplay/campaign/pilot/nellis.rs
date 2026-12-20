@@ -3,7 +3,7 @@
 use super::{active, dist, target, Goal, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
 
-pub(super) const SHACK: u32 = 0x0015_78f1;
+const SHACK: u32 = 0x0015_78f1;
 const ENTRANCE: u32 = 0x000f_f57a;
 const GUARD: u32 = 0x000f_f57c;
 const RAQUEL: u32 = 0x000f_f269;
