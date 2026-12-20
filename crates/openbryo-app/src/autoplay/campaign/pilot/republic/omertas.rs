@@ -288,6 +288,15 @@ pub(in super::super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String
             contract_route(index, next, lobby)
         }));
     }
+    // Cachino's report closes 62 on leaving dialogue. His newly available
+    // top-level question appears on the next greeting, before there is a 66.
+    if v.rpg.quest_stage(VMS21) == 10
+        && !v.rpg.stopped_quests.contains(&VMS21)
+        && v.rpg.completed_objectives.contains(&(VMS21, 62))
+        && contract::progress(v)?[2] == 1
+    {
+        return Ok(approach(CACHINO).filter(|(_, goal)| matches!(goal, Goal::Actor(_))));
+    }
     Ok(None)
 }
 

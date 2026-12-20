@@ -27,7 +27,9 @@ pub(super) const TASKS: &[(i32, u32)] = &[
 pub(super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
     match (speaker, info) {
         (TROIKE, 0x116f03 | 0x119453 | 0x119451)
-            if active(v, VMS21, 32) && !active(v, VMS21, 51) =>
+            if active(v, VMS21, 32)
+                && !active(v, VMS21, 51)
+                && !v.rpg.completed_objectives.contains(&(VMS21, 55)) =>
         {
             19
         }
@@ -174,6 +176,25 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             "Missing link between {from:08X} and {to:08X}"
         );
     }
+    let ready = esm.scripts[&q.script_id.unwrap()]
+        .find_var_index("iBossesReady")
+        .unwrap();
+    assert!(info(0x11bc69).conditions.iter().any(|c| {
+        c.func_id == openbryo_formats::esm::CTDA_GET_QUEST_VARIABLE
+            && c.param1 == VMS21
+            && c.param2 == u32::from(ready)
+            && c.cmp_op() == 0
+            && c.comp_val == 1.
+    }));
+    let mut report = false;
+    for script in &info(0x11bc73).end_scripts {
+        super::super::super::dialogue::effects(script, |op, id, number| {
+            report |= op == openbryo_world::script::FN_SET_OBJECTIVE_COMPLETED
+                && id == VMS21
+                && number == Some(62);
+        });
+    }
+    assert!(report, "Cachino finishes the report in his End script");
     assert!(info(0x11a97d)
         .result_scripts
         .iter()
