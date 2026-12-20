@@ -2498,10 +2498,58 @@ impl PackageSchedule {
 /// `PACK` `PLDT`/`PLD2` location subrecord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackageLocation {
-    /// `0=NearRef, 1=InCell, 2=NearCurrentLoc, 3=NearEditorLoc, 4=ObjectID, 5=ObjectType, 6=NearLinkedRef`
+    /// `0=NearRef, 1=InCell, 2=NearCurrentLoc, 3=NearEditorLoc, 4=ObjectID, 5=ObjectType, 6=NearLinkedRef, 7=AtPackageLocation`
     pub loc_type: i32,
     pub loc_id: u32,
     pub radius: i32,
+}
+
+impl PackageLocation {
+    fn parse(data: &[u8], remapper: Option<&FormIdRemapper>) -> Self {
+        let loc_type = i32_le(data);
+        let raw = u32_le(&data[4..]);
+        let loc_id = if matches!(loc_type, 0 | 1 | 4) { remap_opt_id(raw, remapper) } else { raw };
+        Self { loc_type, loc_id, radius: i32_le(&data[8..]) }
+    }
+
+    pub fn is_valid_dialogue_area(self) -> bool {
+        self.radius >= 0 && match self.loc_type {
+            0 | 1 | 4 => self.loc_id != 0,
+            2 | 3 | 6 | 7 => self.loc_id == 0,
+            5 => self.loc_id <= 28, // FNV package object type enum, through Actors: Any.
+            _ => false,
+        }
+    }
+}
+
+/// FNV dialogue PACKs can repeat PLD2 before the schedule and after PKDD.
+/// They describe one target location. Never pick between conflicting copies.
+#[derive(Default)]
+struct AlternateLocation {
+    location: Option<PackageLocation>,
+    invalid: bool,
+}
+
+impl AlternateLocation {
+    fn record(&mut self, data: &[u8], remapper: Option<&FormIdRemapper>) {
+        self.invalid |= data.len() != 12;
+        if data.len() >= 12 {
+            let next = PackageLocation::parse(data, remapper);
+            self.invalid |= self.location.replace(next).is_some_and(|prev| prev != next);
+        }
+    }
+
+    fn resolve(self, package_type: u8, primary: Option<PackageLocation>)
+        -> Result<(Option<PackageLocation>, Option<PackageLocation>)> {
+        if package_type != PACK_TYPE_DIALOGUE {
+            // Retain the existing alternate-location fallback for other packages.
+            return Ok((primary.or(self.location), None));
+        }
+        if self.invalid || self.location.is_some_and(|l| !l.is_valid_dialogue_area()) {
+            return Err(FormatError::InvalidData("invalid or conflicting dialogue PLD2".into()));
+        }
+        Ok((primary, self.location))
+    }
 }
 
 /// FNV PACK::PKDD. The 32-bit field after the unused word distinguishes
@@ -6106,6 +6154,8 @@ pub struct EsmIndex {
     pub packages: HashMap<u32, PackageRecord>,
     /// Optional PKDD metadata, kept separate for published OBIDX layouts.
     pub package_dialogues: HashMap<u32, PackageDialogue>,
+    /// Dialogue PACK::PLD2 area for the target, independent of the speaker's PLDT.
+    pub dialogue_target_locations: HashMap<u32, PackageLocation>,
     pub messages: HashMap<u32, MessageRecord>,
     pub reputations: HashMap<u32, ReputationRecord>,
     pub imads: HashMap<u32, ImadRecord>,
@@ -6458,6 +6508,7 @@ impl EsmIndex {
         let mut factions = HashMap::new();
         let mut packages = HashMap::new();
         let mut package_dialogues = HashMap::new();
+        let mut dialogue_target_locations = HashMap::new();
         let mut messages = HashMap::new();
         let mut reputations = HashMap::new();
         let mut imads = HashMap::new();
@@ -6646,7 +6697,8 @@ impl EsmIndex {
                     parse_loading_screens_buf(&data, &mut loading_screens)?;
                 } else if &label == b"PACK" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_packages_buf(&data, &mut packages, &mut enable_idx.patrol, &mut package_dialogues)?;
+                    parse_packages_buf(&data, &mut packages, &mut enable_idx.patrol,
+                        &mut package_dialogues, &mut dialogue_target_locations)?;
                 } else if &label == b"MESG" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_messages_buf(&data, &mut messages)?;
@@ -7015,6 +7067,7 @@ impl EsmIndex {
             factions,
             packages,
             package_dialogues,
+            dialogue_target_locations,
             messages,
             reputations,
             imads,
@@ -7305,6 +7358,7 @@ impl EsmIndex {
             factions: HashMap::new(),
             packages: HashMap::new(),
             package_dialogues: HashMap::new(),
+            dialogue_target_locations: HashMap::new(),
             messages: HashMap::new(),
             reputations: HashMap::new(),
             imads: HashMap::new(),
@@ -9848,7 +9902,8 @@ impl EsmIndex {
                     apply_globals_plugin(data, &remapper, &mut self.globals, &mut report)?;
                 } else if &label == b"PACK" {
                     apply_packages_plugin(data, &remapper, &mut self.packages,
-                        &mut self.patrol, &mut self.package_dialogues, &mut report)?;
+                        &mut self.patrol, &mut self.package_dialogues,
+                        &mut self.dialogue_target_locations, &mut report)?;
                 } else if &label == b"SCPT" {
                     apply_scripts_plugin(data, &remapper, &mut self.scripts, &mut report)?;
                 } else if &label == b"VTYP" {
@@ -12902,6 +12957,7 @@ fn apply_packages_plugin(
     out: &mut HashMap<u32, PackageRecord>,
     patrol: &mut PatrolData,
     dialogues: &mut HashMap<u32, PackageDialogue>,
+    areas: &mut HashMap<u32, PackageLocation>,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -12913,6 +12969,7 @@ fn apply_packages_plugin(
             out.remove(&form_id);
             patrol.repeatable.remove(&form_id);
             dialogues.remove(&form_id);
+            areas.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
@@ -12923,7 +12980,7 @@ fn apply_packages_plugin(
         let mut dialogue = None;
         let mut schedule: Option<PackageSchedule> = None;
         let mut location: Option<PackageLocation> = None;
-        let mut location_alt: Option<PackageLocation> = None;
+        let mut alternate = AlternateLocation::default();
         let mut target: Option<PackageTarget> = None;
         let mut conditions = Vec::new();
 
@@ -12950,33 +13007,9 @@ fn apply_packages_plugin(
                     });
                 }
                 b"PLDT" if sub_data.len() >= 12 => {
-                    let loc_type = i32_le(&sub_data[0..4]);
-                    let raw_loc = u32_le(&sub_data[4..8]);
-                    let loc_id = if matches!(loc_type, 0 | 1 | 4) && raw_loc != 0 {
-                        remapper.remap(raw_loc)
-                    } else {
-                        raw_loc
-                    };
-                    location = Some(PackageLocation {
-                        loc_type,
-                        loc_id,
-                        radius: i32_le(&sub_data[8..12]),
-                    });
+                    location = Some(PackageLocation::parse(sub_data, Some(remapper)));
                 }
-                b"PLD2" if sub_data.len() >= 12 => {
-                    let loc_type = i32_le(&sub_data[0..4]);
-                    let raw_loc = u32_le(&sub_data[4..8]);
-                    let loc_id = if matches!(loc_type, 0 | 1 | 4) && raw_loc != 0 {
-                        remapper.remap(raw_loc)
-                    } else {
-                        raw_loc
-                    };
-                    location_alt = Some(PackageLocation {
-                        loc_type,
-                        loc_id,
-                        radius: i32_le(&sub_data[8..12]),
-                    });
-                }
+                b"PLD2" => alternate.record(sub_data, Some(remapper)),
                 b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
                     let target_type = i32_le(&sub_data[0..4]);
                     let raw_tid = u32_le(&sub_data[4..8]);
@@ -12999,7 +13032,10 @@ fn apply_packages_plugin(
                 _ => {}
             }
         }
-        let final_loc = location.or(location_alt);
+        // A PLD2-only override inherits PKDT and must never move the speaker.
+        let package_type = pkdt.map(|(_, ty)| ty).or_else(|| out.get(&form_id).map(|p| p.package_type))
+            .unwrap_or(PACK_TYPE_SANDBOX);
+        let (final_loc, area) = alternate.resolve(package_type, location)?;
         if let Some(existing) = out.get_mut(&form_id) {
             if !edid.is_empty() {
                 existing.edid = edid;
@@ -13039,10 +13075,14 @@ fn apply_packages_plugin(
                 },
             );
         }
-        if out[&form_id].package_type != PACK_TYPE_DIALOGUE {
+        if package_type != PACK_TYPE_DIALOGUE {
             dialogues.remove(&form_id);
-        } else if let Some(data) = dialogue {
-            dialogues.insert(form_id, PackageDialogue::parse(data, Some(remapper))?);
+            areas.remove(&form_id);
+        } else {
+            if let Some(data) = dialogue {
+                dialogues.insert(form_id, PackageDialogue::parse(data, Some(remapper))?);
+            }
+            if let Some(area) = area { areas.insert(form_id, area); }
         }
         // A partial plugin override can omit PKDT while replacing just PKPT.
         if out[&form_id].package_type != PACK_TYPE_PATROL {
@@ -18589,6 +18629,7 @@ fn parse_loading_screens_buf(buf: &[u8], out: &mut Vec<LoadingScreenRecord>) -> 
 fn parse_packages_buf(
     buf: &[u8], out: &mut HashMap<u32, PackageRecord>, patrol: &mut PatrolData,
     dialogues: &mut HashMap<u32, PackageDialogue>,
+    areas: &mut HashMap<u32, PackageLocation>,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"PACK" || (flags & REC_FLAG_DELETED) != 0 {
@@ -18602,7 +18643,7 @@ fn parse_packages_buf(
         let mut package_type = PACK_TYPE_SANDBOX;
         let mut schedule = PackageSchedule::default();
         let mut location: Option<PackageLocation> = None;
-        let mut location_alt: Option<PackageLocation> = None;
+        let mut alternate = AlternateLocation::default();
         let mut target: Option<PackageTarget> = None;
         let mut conditions = Vec::new();
         let mut on_begin_script: Option<CompiledScript> = None;
@@ -18665,19 +18706,9 @@ fn parse_packages_buf(
                     };
                 }
                 b"PLDT" if sub_data.len() >= 12 => {
-                    location = Some(PackageLocation {
-                        loc_type: i32_le(&sub_data[0..4]),
-                        loc_id: u32_le(&sub_data[4..8]),
-                        radius: i32_le(&sub_data[8..12]),
-                    });
+                    location = Some(PackageLocation::parse(sub_data, None));
                 }
-                b"PLD2" if sub_data.len() >= 12 => {
-                    location_alt = Some(PackageLocation {
-                        loc_type: i32_le(&sub_data[0..4]),
-                        loc_id: u32_le(&sub_data[4..8]),
-                        radius: i32_le(&sub_data[8..12]),
-                    });
-                }
+                b"PLD2" => alternate.record(sub_data, None),
                 b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
                     target = Some(PackageTarget {
                         target_type: i32_le(&sub_data[0..4]),
@@ -18743,9 +18774,8 @@ fn parse_packages_buf(
             &mut on_end_script,
             &mut on_change_script,
         );
-        // If PLDT has loc_type 3/2 with no ref but PLD2 specifies a concrete ref (like SunnyMeetPlayer),
-        // prefer concrete location when location is None.
-        let final_loc = location.or(location_alt);
+        let (final_loc, area) = alternate.resolve(package_type, location)?;
+        if let Some(area) = area { areas.insert(form_id, area); }
         if let Some(data) = dialogue.filter(|_| package_type == PACK_TYPE_DIALOGUE) {
             dialogues.insert(form_id, PackageDialogue::parse(data, None)?);
         }
@@ -25514,11 +25544,68 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_pack_keeps_target_area_separate_across_partial_plugins() {
+        let loc = |tag, kind: i32, id: u32, radius: i32| {
+            sub(tag, &[kind.to_le_bytes(), id.to_le_bytes(), radius.to_le_bytes()].concat())
+        };
+        let kind = |ty| sub(b"PKDT", &[0, 0, 0, 0, ty]);
+        let area = loc(b"PLD2", 0, 0xa46cc, 0);
+        let mut packages = HashMap::new();
+        let mut patrol = PatrolData::default();
+        let mut dialogues = HashMap::new();
+        let mut areas = HashMap::new();
+        let id = 0xa46dd;
+        let raw = [
+            rec(b"PACK", REC_FLAG_COMPRESSED, id, &[kind(PACK_TYPE_DIALOGUE),
+                loc(b"PLDT", 0, 0xa46cd, 0), area.clone(), loc(b"PTDT", 0, 20, 300),
+                sub(b"PKDD", &[0; 24]), area.clone()].concat()),
+            rec(b"PACK", 0, 2, &[kind(PACK_TYPE_DIALOGUE), area.clone()].concat()),
+            rec(b"PACK", 0, 3, &[kind(PACK_TYPE_EAT), area.clone()].concat()),
+            rec(b"PACK", 0, 4, &[kind(PACK_TYPE_DIALOGUE), loc(b"PLDT", 3, 0, 15)].concat()),
+        ].concat();
+        parse_packages_buf(&raw, &mut packages, &mut patrol, &mut dialogues, &mut areas).unwrap();
+        let speaker = PackageLocation { loc_type: 0, loc_id: 0xa46cd, radius: 0 };
+        let target = PackageLocation { loc_id: 0xa46cc, ..speaker };
+        assert_eq!(packages[&id].location, Some(speaker));
+        assert_eq!(packages[&id].target.unwrap().count_or_dist, 300);
+        assert_eq!(areas, HashMap::from([(id, target), (2, target)]));
+        assert_eq!(packages[&2].location, None);
+        assert_eq!(packages[&3].location, Some(target));
+        let rm = FormIdRemapper { master_map: vec![0, 4], plugin_slot: 7 };
+        let apply = |packages: &mut HashMap<_, _>, areas: &mut HashMap<_, _>, raw_id, flags, data: &[u8]| {
+            apply_packages_plugin(&rec(b"PACK", flags, raw_id, data), &rm, packages,
+                &mut PatrolData::default(), &mut HashMap::new(), areas, &mut PluginApplyReport::default())
+        };
+        for ty in [0, 1, 4] {
+            apply(&mut packages, &mut areas, id, 0, &loc(b"PLD2", ty, 0x0100_1001, 42)).unwrap();
+            assert_eq!(packages[&id].location, Some(speaker));
+            assert_eq!(areas[&id], PackageLocation { loc_type: ty, loc_id: 0x0400_1001, radius: 42 });
+        }
+        apply(&mut packages, &mut areas, id, 0, &loc(b"PLDT", 0, 0x0200_1203, 500)).unwrap();
+        assert_eq!(packages[&id].location.unwrap().loc_id, 0x0700_1203);
+        assert_eq!(areas[&id].loc_id, 0x0400_1001);
+        let unchanged = areas[&id];
+        for malformed in [sub(b"PLD2", &[0;11]), sub(b"PLD2", &[0;13]), loc(b"PLD2", 0, 0, 10),
+            loc(b"PLD2", 2, 0, -1), loc(b"PLD2", 8, 0, 20), [area, loc(b"PLD2", 3, 0, 1)].concat()] {
+            assert!(apply(&mut packages, &mut areas, id, 0, &malformed).is_err());
+            assert_eq!(areas[&id], unchanged);
+        }
+        apply(&mut packages, &mut areas, id, 0, &kind(PACK_TYPE_TRAVEL)).unwrap();
+        assert!(!areas.contains_key(&id));
+        let new = [kind(PACK_TYPE_DIALOGUE), loc(b"PLD2", 5, 28, 512)].concat();
+        apply(&mut packages, &mut areas, 0x0200_1030, 0, &new).unwrap();
+        assert_eq!(areas[&0x0700_1030], PackageLocation { loc_type: 5, loc_id: 28, radius: 512 });
+        apply(&mut packages, &mut areas, 0x0200_1030, REC_FLAG_DELETED, &[]).unwrap();
+        assert!(!areas.contains_key(&0x0700_1030));
+    }
+
+    #[test]
     fn dialogue_pack_reads_pkdd_topic_mode_and_plugin_overrides() {
         let id = 0x1100;
         let mut packages = HashMap::new();
         let mut patrol = PatrolData::default();
         let mut dialogues = HashMap::new();
+        let mut areas = HashMap::new();
         let body = |topic: u32, mode: u32| {
             let mut data = [0; 24];
             data[..4].copy_from_slice(&100.0f32.to_le_bytes());
@@ -25528,13 +25615,13 @@ mod tests {
             data[20..].copy_from_slice(&2u32.to_le_bytes()); // Different field from mode.
             [sub(b"PKDT", &[0, 0, 0, 0, PACK_TYPE_DIALOGUE]), sub(b"PKDD", &data)].concat()
         };
-        parse_packages_buf(&rec(b"PACK", 0, id, &body(0, 0)), &mut packages, &mut patrol, &mut dialogues).unwrap();
+        parse_packages_buf(&rec(b"PACK", 0, id, &body(0, 0)), &mut packages, &mut patrol, &mut dialogues, &mut areas).unwrap();
         assert_eq!(dialogues[&id], PackageDialogue { topic: None, flags: 0x100, fov: 100.0, say_to: false });
         let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
         for flags in [0, REC_FLAG_DELETED] {
             let bytes = rec(b"PACK", flags, id, &body(0x0100_1234, 1));
             apply_packages_plugin(&bytes, &mapper, &mut packages, &mut patrol, &mut dialogues,
-                &mut PluginApplyReport::default()).unwrap();
+                &mut areas, &mut PluginApplyReport::default()).unwrap();
             if flags == 0 {
                 assert_eq!(dialogues[&id].topic, Some(0x0500_1234));
                 assert!(dialogues[&id].say_to);
@@ -25544,7 +25631,7 @@ mod tests {
         }
         assert!(PackageDialogue::parse(&[0; 19], None).is_err());
         assert!(parse_packages_buf(&rec(b"PACK", 0, id, &body(91, 2)), &mut packages,
-            &mut patrol, &mut dialogues).is_err());
+            &mut patrol, &mut dialogues, &mut areas).is_err());
     }
 
     #[test]
@@ -25819,7 +25906,7 @@ mod tests {
         for flags in [0, REC_FLAG_DELETED] {
             let body = rec(b"PACK", flags, 0x0016_addc, &sub(b"PKPT", &[1]));
             apply_packages_plugin(&body, &remapper, &mut esm.packages, &mut esm.patrol,
-                &mut esm.package_dialogues, &mut PluginApplyReport::default()).unwrap();
+                &mut esm.package_dialogues, &mut esm.dialogue_target_locations, &mut PluginApplyReport::default()).unwrap();
             assert_eq!(esm.patrol.repeatable.get(&0x0016_addc), (flags == 0).then_some(&true));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -25859,6 +25946,10 @@ mod tests {
                 "expected non-empty PKID packages for {edid}"
             );
         }
+        assert_eq!(esm.dialogue_target_locations.len(), 94);
+        assert_eq!(esm.packages[&0xa46dd].location.unwrap().loc_id, 0xa46cd);
+        assert_eq!(esm.dialogue_target_locations[&0xa46dd],
+            PackageLocation { loc_type: 0, loc_id: 0xa46cc, radius: 0 });
         let victor_patrol = esm
             .find_package_by_edid("VGSVictorCircuitPatrol")
             .expect("VGSVictorCircuitPatrol");
