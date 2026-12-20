@@ -3,12 +3,18 @@
 use super::lucky38::CASINO_LIFT;
 use super::{active, lucky38, row, target, AppOverlay, Goal, InputFrame, Pilot, View};
 use openbryo_formats::esm::QuestRecord;
+use openbryo_formats::factions::{PLAYER_FACTION_ID, REACTION_ALLY, REACTION_FRIEND};
 use openbryo_gfx::sdl::{CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B};
+use openbryo_world::script::get_quest_var;
 
 const CASINO: u32 = 0x10d512;
 const CONTROL: u32 = 0x10f23b;
 const WALL: u32 = 0x14b0a7;
 const WALL_DOOR: u32 = 0x116657;
+const SECURITY: u32 = 0x15f8c9;
+const SECURITY_PAGE: u32 = 0x15f8c7;
+const SECURITY_FACTION: u32 = 0x1267ab;
+const TIMER: u32 = 0x17a66d;
 const INNER: u32 = 0x15d879;
 const INNER_LIFT: u32 = 0x14b266;
 const PANEL: u32 = 0x14b271;
@@ -24,6 +30,40 @@ fn assignment(edid: &str) -> Option<i32> {
         "VMQ05" => Some(40),
         _ => None,
     }
+}
+
+pub(super) fn prepare(v: &View<'_>, q: &QuestRecord) -> bool {
+    assignment(&q.edid).is_some_and(|task| active(v, q.form_id, task))
+        && (q.edid == "VMQ05" || v.rpg.completed_objectives.contains(&(0x129d14, 7)))
+}
+
+fn stood_down(v: &View<'_>) -> bool {
+    matches!(
+        v.rpg
+            .faction_runtime
+            .reaction(Some(v.esm), SECURITY_FACTION, PLAYER_FACTION_ID),
+        REACTION_ALLY | REACTION_FRIEND
+    )
+}
+
+// Run past the alerted guards to the security station, but only if this
+// character can actually use the override and the antechamber is open.
+pub(super) fn seeking_override(v: &View<'_>, q: &QuestRecord) -> bool {
+    let Some(w) = v.world else { return false };
+    !w.scene.is_interior
+        && w.world_edid == "Lucky38World"
+        && prepare(v, q)
+        && v.rpg.skill(crate::Skill::Science) >= 85
+        && !stood_down(v)
+        && w.scene
+            .swing_doors
+            .iter()
+            .any(|d| d.refr_form_id == WALL_DOOR && d.is_open)
+        && w.scene
+            .terminals
+            .iter()
+            .any(|t| t.form_id == SECURITY && t.base_id == SECURITY_PAGE)
+        && v.rpg.is_ref_enabled(v.esm, SECURITY)
 }
 
 fn requested(v: &View<'_>, q: &QuestRecord, objective: i32) -> bool {
@@ -57,9 +97,22 @@ pub(super) fn goal(
             return lucky38::elevator(v, lucky38::Floor::Penthouse);
         }
     } else if w.scene.cell_form_id == Some(CONTROL) {
+        // Wait off the terminal while the chamber animation's quest runs.
+        // The usual stationary watchdog still bounds a stalled script.
+        if get_quest_var(v.esm, v.rpg, TIMER, "open") == Some(0.)
+            && v.rpg
+                .quests
+                .iter()
+                .any(|quest| quest.quest_id == TIMER && !quest.completed)
+            && !v.rpg.stopped_quests.contains(&TIMER)
+        {
+            return Ok(Some((TIMER, Goal::Reach(w.player.foot_pos))));
+        }
         PANEL
     } else if !w.scene.is_interior && w.world_edid == "Lucky38World" {
-        if v.rpg.unlocked_refs.contains(&INNER_LIFT) {
+        if seeking_override(v, q) {
+            SECURITY
+        } else if v.rpg.unlocked_refs.contains(&INNER_LIFT) {
             INNER_LIFT
         } else if w
             .scene
@@ -97,6 +150,46 @@ impl Pilot {
         let Some((id, objective, rid)) = self.goal else {
             return Ok(None);
         };
+        if rid == SECURITY && id == q.form_id {
+            if let AppOverlay::Terminal(term) = v.overlay {
+                if term.terminal_ref_id != SECURITY
+                    || term.terminal_base_id != SECURITY_PAGE
+                    || term.menu_id != SECURITY_PAGE
+                    || !term.unlocked
+                {
+                    return Err("Unexpected penthouse security terminal".into());
+                }
+                if stood_down(v) || !requested(v, q, objective) {
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+                }
+                let entry = term
+                    .entry_indices
+                    .iter()
+                    .position(|&index| {
+                        v.esm.terminals[&SECURITY_PAGE]
+                            .items
+                            .get(index)
+                            .is_some_and(|m| {
+                                m.result_refs.contains(&SECURITY_FACTION)
+                                    && m.result_refs.contains(&PLAYER_FACTION_ID)
+                                    && openbryo_world::script::scda_calls_function(
+                                        &m.result_script,
+                                        openbryo_world::script::FN_SET_ALLY,
+                                    )
+                            })
+                    })
+                    .ok_or("No visible security override")?;
+                if term.selected_entry == entry {
+                    let key = (rid, SECURITY_PAGE, term.entry_indices[entry]);
+                    if self.last_terminal == Some(key) {
+                        return Err("Security override failed".into());
+                    }
+                    self.last_terminal = Some(key);
+                    println!("[route] Lucky 38 security override row={entry}");
+                }
+                return Ok(Some(row(term.selected_entry, entry, CONTROLLER_BUTTON_A)));
+            }
+        }
         let Some((root, allowed)) = commands(rid) else {
             return Ok(None);
         };
@@ -179,6 +272,15 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| Some(o.index) == assignment(name) && o.target_refs.contains(&rid)));
     }
+    assert!(esm.terminals[&SECURITY_PAGE].items.iter().any(|m| {
+        m.conditions.iter().any(|c| {
+            c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+                && c.param1 == crate::Skill::Science.av_index()
+                && c.comp_val == 85.
+        }) && m.result_refs.contains(&SECURITY_FACTION)
+            && m.result_refs.contains(&PLAYER_FACTION_ID)
+    }));
+    assert!(super::super::variable(esm, TIMER, "open").is_ok());
     for rid in [WALL, INNER, PANEL] {
         let (root, children) = commands(rid).unwrap();
         for &child in children {
