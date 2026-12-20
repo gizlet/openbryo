@@ -32,6 +32,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     pub(super) returns: super::returns::Returns,
     delay: f32,

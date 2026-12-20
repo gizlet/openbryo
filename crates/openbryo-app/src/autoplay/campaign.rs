@@ -281,7 +281,10 @@ impl Campaign {
             if e.chapter && i > e.index && i + 1 < plan.quests.len() && e.observed(i).is_none() {
                 if let Some(o) = q.objectives.iter().find(|o| active(view, id, o.index)) {
                     e.record_live(route, i, frame, o.index);
-                    println!("[route] f={frame} concurrent {} objective={}", q.edid, o.index);
+                    println!(
+                        "[route] f={frame} concurrent {} objective={}",
+                        q.edid, o.index
+                    );
                 }
             }
         }
@@ -290,6 +293,8 @@ impl Campaign {
             let completed = done(id);
             if q.edid == "VMS23" {
                 self.pilot.observe_lake(view, frame, previous)?;
+            } else if q.edid == "VMS29" {
+                self.pilot.observe_kings(view, q, frame);
             }
             if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
