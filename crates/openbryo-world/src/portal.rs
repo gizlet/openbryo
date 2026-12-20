@@ -529,7 +529,7 @@ impl WorldActorRegistry {
 
     /// Determine whether a tracked placement belongs inside `scene`:
     /// - Interior: exact `cell_id` (or case-insensitive `cell_name`) match.
-    /// - Exterior: matching exterior worldspace AND within `9800u` horizontally of `scene`'s center.
+    /// - Exterior: same world and loaded terrain tile. Use spawn distance only on maps without LAND.
     pub fn placement_matches_scene(
         placement: &ActorWorldPlacement,
         scene: &Scene,
@@ -564,9 +564,17 @@ impl WorldActorRegistry {
         if scene.is_interior {
             true
         } else {
-            let center = scene.default_camera.pos;
             let p = Vec3::from_array(placement.pos);
-            horiz_dist(center, p) <= 9800.0
+            if !placement.pos.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            // The chosen camera may be a door on the opposite side of the grid.
+            let tiles = scene.collider.terrain().cells();
+            if tiles.is_empty() {
+                horiz_dist(scene.default_camera.pos, p) <= 9800.0
+            } else {
+                tiles.contains_key(&crate::streaming::world_pos_to_grid(p.x, p.y))
+            }
         }
     }
 
@@ -701,7 +709,39 @@ where
     scene.actors = kept;
 
     // 2. Inject actors who walked INTO this cell from another cell.
-    let arrivals = rpg.world_actors.placements_for_scene(scene, esm);
+    let mut arrivals = rpg.world_actors.placements_for_scene(scene, esm);
+    // Raw persistent groups and legacy offline cells may omit initially
+    // disabled ACHR/ACREs. A script can enable one before its tile loads.
+    // Use the original placement and ordinary actor builder in that case.
+    // An explicit dynamic placement (even in another cell) takes precedence.
+    for &id in &rpg.enabled_refs {
+        if rpg.world_actors.get(id).is_some() || rpg.dead_actors.contains(&id)
+            || scene.actors.iter().any(|a| a.form_id == id)
+        {
+            continue;
+        }
+        let Some(meta) = esm.persistent_actors.get(&id) else { continue };
+        let (cell_id, cell_name, world_edid) = describe_owner_at_pos(esm, meta.home_owner, meta.home_pos);
+        let home = ActorWorldPlacement {
+            actor_ref_id: id,
+            base_id: meta.base_id,
+            is_creature: meta.is_creature,
+            edid: meta.edid.clone(),
+            cell_id,
+            cell_name,
+            world_edid,
+            pos: meta.home_pos,
+            yaw_rad: meta.home_rot_z,
+            active_pack_id: None,
+            is_following_player: false,
+            is_dead: false,
+            hp: 0.0, // use the actor base stats
+        };
+        if WorldActorRegistry::placement_matches_scene(&home, scene, esm) {
+            arrivals.push(home);
+        }
+    }
+    arrivals.sort_unstable_by_key(|p| p.actor_ref_id);
     let empty_terrain = TerrainHeightMap::default();
     for pl in arrivals {
         if scene.actors.iter().any(|a| a.form_id == pl.actor_ref_id) {
@@ -1391,14 +1431,14 @@ fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openbryo_formats::esm::{CellMeta, DoorPortalRecord, WorldMeta};
 
     const WASTELAND_NV_WORLD_ID: u32 = 0x000D_A726;
     use std::path::PathBuf;
 
-    fn make_two_interior_esm() -> EsmIndex {
+    pub(crate) fn make_two_interior_esm() -> EsmIndex {
         let doc_cell = CellMeta {
             form_id: 0x0010_4C18,
             edid: "GSDocMitchellHouse".into(),
