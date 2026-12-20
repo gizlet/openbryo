@@ -16122,7 +16122,7 @@ fn main() {
                     rpg.is_ref_enabled(&esm, rid)
                 })
             };
-            let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
+            let mut pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
                 LookHit::None
             } else {
                 sticky_look.fallback_if_valid(raw_pre_hit, &scene, &runtimes, &rpg.picked_up_refs)
@@ -16144,7 +16144,21 @@ fn main() {
                 ));
             }
 
+            let mut interaction_events = DirectorTickOutput::default();
             if interact_pressed && !wakeup_active {
+                if let LookHit::Terminal(index) = pre_hit {
+                    let terminal = &scene.terminals[index];
+                    let id = terminal.form_id;
+                    let event = director.on_activate(id, terminal.base_id, PLAYER_REF_ID, scene, &esm,
+                        &mut rpg, radiant, runtimes, player.foot_pos, hour);
+                    if event.activation_consumed || !rpg.is_ref_enabled(&esm, id)
+                        || rpg.destroyed_refs.contains(&id) || event.player_teleport.is_some()
+                    {
+                        hint_dismissed_by_action = true;
+                        pre_hit = LookHit::None;
+                    }
+                    interaction_events.merge(event);
+                }
                 match pre_hit {
                     LookHit::Door(door_idx) => {
                         let door = scene.doors[door_idx].clone();
@@ -17734,6 +17748,7 @@ fn main() {
                 runtimes,
             );
             dir_out.merge(rad_dir_out);
+            dir_out.merge(interaction_events);
             // Milestone M12: `SetOpenState` drives the real in-cell swing doors.
             for &(door_ref, open) in &dir_out.open_state_changes {
                 if let Some(sd) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {

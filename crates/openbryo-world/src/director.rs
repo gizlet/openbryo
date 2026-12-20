@@ -708,6 +708,9 @@ fn resolve_ref_world_pos(
 /// Aggregated events emitted by one `ScriptDirector` tick or event dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct DirectorTickOutput {
+    /// Result of the direct OnActivate call only. Nested triggers do not decide
+    /// whether the caller should perform this object's normal interaction.
+    pub activation_consumed: bool,
     pub speech_starts: Vec<SceneSpeechStartEvent>,
     pub reputation_banners: Vec<ReputationBannerEvent>,
     pub queued_messages: Vec<u32>,
@@ -2262,7 +2265,15 @@ impl ScriptDirector {
             activator_id,
             None,
         );
-        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        let mut rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        // Activate on the current object requests its default behavior. Re-entering
+        // the same block here would duplicate quest effects and recurse.
+        let mut run_default = rep.blocks_entered == 0;
+        rep.activate_requests.retain(|&(target, _)| {
+            run_default |= target == ref_id;
+            target != ref_id
+        });
+        out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
     }
