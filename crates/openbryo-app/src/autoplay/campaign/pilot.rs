@@ -263,6 +263,20 @@ fn conversation(
                     rank = 60;
                 }
             }
+            // Some perk or skill checks lead directly into an NPC response
+            // whose result advances the quest. Only rank the offered opener.
+            if !plan.route.local() && !leave {
+                for next in &info.follow_up_infos {
+                    let Some(reply) = dialogue.infos.iter().find(|i| i.form_id == *next) else {
+                        continue;
+                    };
+                    if eligible(reply) {
+                        if let Some(value) = score(reply, view, plan, id) {
+                            rank = rank.max(value.saturating_sub(1));
+                        }
+                    }
+                }
+            }
             // Menus can lead to a second topic before any quest result is attached.
             for linked in &info.linked_topics {
                 for &index in dialogue.topic_infos.get(linked).into_iter().flatten() {
@@ -368,14 +382,20 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
             .find(|o| o.index == *index)
         {
             if q.edid == "VMQ01" && o.index == 40 {
-                // The displayed maps end at town markers. On reaching Novac
-                // use the named witness QSTA to continue the conversation.
+                // Town markers lead to Novac. Follow the witness's actual
+                // cell after arrival, even when he walks indoors mid-approach.
                 if let Some(witness) = q.objectives.iter().find(|o| o.index == 45) {
-                    if v.world.is_some_and(|w| {
-                        w.runtimes.iter().any(|rt| {
-                            witness.target_refs.contains(&rt.form_id) && rt.is_alive_active()
+                    let arrived = v
+                        .esm
+                        .find_map_marker_by_edid_or_name("NovacMapMarker")
+                        .is_some_and(|m| v.rpg.discovered_map_markers.contains(&m.form_id));
+                    if arrived
+                        || v.world.is_some_and(|w| {
+                            w.runtimes.iter().any(|rt| {
+                                witness.target_refs.contains(&rt.form_id) && rt.is_alive_active()
+                            })
                         })
-                    }) {
+                    {
                         return Some(witness);
                     }
                 }
@@ -717,17 +737,28 @@ impl Pilot {
                 return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
-                // Prefer a defensive perk if one of the eligible rows offers it.
-                let next = lu
-                    .esm_perks
-                    .iter()
-                    .position(|row| {
-                        v.esm
-                            .perks
-                            .get(&row.form_id)
-                            .is_some_and(|p| p.edid.eq_ignore_ascii_case("Toughness"))
+                // Manny has a perk-gated reply about the Khans. Choose it at
+                // level two if offered, then use later perks for protection.
+                let next = ["ConfirmedBachelor", "Toughness"]
+                    .into_iter()
+                    .find_map(|edid| {
+                        lu.esm_perks.iter().position(|row| {
+                            v.esm
+                                .perks
+                                .get(&row.form_id)
+                                .is_some_and(|p| p.edid.eq_ignore_ascii_case(edid))
+                        })
                     })
                     .unwrap_or(0);
+                if next == lu.perk_selected {
+                    if let Some(p) = lu
+                        .esm_perks
+                        .get(next)
+                        .and_then(|row| v.esm.perks.get(&row.form_id))
+                    {
+                        println!("[route] choosing offered perk {}", p.edid);
+                    }
+                }
                 return Ok(Some(row(lu.perk_selected, next, CONTROLLER_BUTTON_A)));
             }
             AppOverlay::Vats { session, .. } => {
