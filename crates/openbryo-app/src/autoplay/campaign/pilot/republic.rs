@@ -110,13 +110,64 @@ pub(super) struct Road {
     dam: Option<usize>,
     west: Option<usize>,
     assignment: Option<i32>,
-    discussion: Option<(i32, i32, u32, i32)>,
+    discussion: Option<Discussion>,
     visits: visits::Visits,
     room: Option<(u32, bool)>,
     dose: Option<u32>,
 }
 
+// The counter alone cannot tell which parts of the request were fulfilled.
+// Retain the three authored objective receipts on both play and replay.
+#[derive(PartialEq)]
+struct Discussion {
+    step: i32,
+    talk: i32,
+    journal: u32,
+    note: bool,
+    votes: i32,
+    completed: [bool; 3],
+    stage: u16,
+}
+
+impl Discussion {
+    fn read(v: &View<'_>, id: u32) -> Result<Self, String> {
+        let var = |s| {
+            openbryo_world::script::get_quest_var(v.esm, v.rpg, id, s)
+                .ok_or_else(|| format!("Missing VMS45.{s}"))
+        };
+        Ok(Self {
+            step: [55, 65, 60, 30, 40, 35]
+                .into_iter()
+                .find(|&o| active(v, id, o))
+                .unwrap_or_default(),
+            talk: var("RegisCaesarTalk")? as i32,
+            journal: v.rpg.item_count(JOURNAL),
+            note: v.rpg.notes.contains(&0x0014_4eb9),
+            votes: var("NumObjectivesComplete")? as i32,
+            completed: [30, 40, 50].map(|o| v.rpg.completed_objectives.contains(&(id, o))),
+            stage: v.rpg.quest_stage(id),
+        })
+    }
+}
+
 impl super::Pilot {
+    pub(in super::super) fn observe_khans(
+        &mut self,
+        v: &View<'_>,
+        frame: u64,
+    ) -> Result<(), String> {
+        let side = v
+            .esm
+            .find_quest_by_edid("VMS45")
+            .ok_or("Missing Oh My Papa")?;
+        let current = Discussion::read(v, side.form_id)?;
+        if self.republic.discussion.as_ref() != Some(&current) {
+            println!("[khans] f={frame} stage={} task={} offer={} votes={} completed(30,40,50)={:?} journal={} note={} speech={} hp={:.0}/{:.0}", current.stage,current.step,current.talk,current.votes,current.completed,current.journal,current.note,v.rpg.skill(crate::Skill::Speech),v.rpg.hp,v.rpg.max_hp);
+            self.republic.discussion = Some(current);
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn observe_water(&mut self, v: &View<'_>, frame: u64) {
         let Some(w) = v.world else { return };
         let room = w
@@ -226,7 +277,6 @@ impl Road {
     // The cabin's front exit starts Regis's offer only after Papa explains
     // the alliance. Listen to the offer, then gather three distinct votes.
     fn persuasion(&mut self, v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
-        use openbryo_world::script::get_quest_var;
         let w = v.world.ok_or("Missing Red Rock world")?;
         let side = v
             .esm
@@ -237,19 +287,12 @@ impl Road {
             return Err("Red Rock persuasion no longer available".into());
         }
         let approach = |who| target(v, who, false, false).map(|(g, _)| (who, g));
-        let var =
-            |s| get_quest_var(v.esm, v.rpg, id, s).ok_or_else(|| format!("Missing VMS45.{s}"));
-        let talk = var("RegisCaesarTalk")? as i32;
-        let votes = var("NumObjectivesComplete")? as i32;
-        let journal = v.rpg.item_count(JOURNAL);
-        let step = [55, 65, 60, 30, 40, 35]
-            .into_iter()
-            .find(|&o| active(v, id, o))
-            .unwrap_or_default();
-        if self.discussion != Some((step, talk, journal, votes)) {
-            self.discussion = Some((step, talk, journal, votes));
-            println!("[route] VMS45 stage={} task={step} offer={talk} votes={votes} journal={journal} speech={}",v.rpg.quest_stage(id),v.rpg.skill(crate::Skill::Speech));
-        }
+        let Discussion {
+            step,
+            talk,
+            journal,
+            ..
+        } = Discussion::read(v, id)?;
         let inside = w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT);
         if step == 0 {
             return match talk {
@@ -377,6 +420,21 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     assert!(esm.persistent_actors.contains_key(&REGIS));
     let side = esm.find_quest_by_edid("VMS45").unwrap();
+    for (reply, objective) in [(0x14466f, 30), (0x144662, 40), (0x144ea0, 50)] {
+        let info = db.infos.iter().find(|i| i.form_id == reply).unwrap();
+        let mut completes = false;
+        for script in info.result_scripts.iter().chain(&info.end_scripts) {
+            super::dialogue::effects(script, |op, q, n| {
+                completes |= op == openbryo_world::script::FN_SET_OBJECTIVE_COMPLETED
+                    && q == side.form_id
+                    && n == Some(objective);
+            });
+        }
+        assert!(completes, "Missing persuasion result on {reply:08X}");
+    }
+    let source = &esm.scripts[&esm.resolve_object_script(JOURNAL).unwrap()];
+    assert!(source.refs.contains(&0x0014_4eb9));
+    assert!(source.refs.contains(&side.form_id));
     for (step, id) in [
         (10, PAPA),
         (20, REGIS),

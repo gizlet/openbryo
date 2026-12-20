@@ -297,6 +297,9 @@ impl Campaign {
                 self.pilot.observe_kings(view, q, frame);
             } else if matches!(q.edid.as_str(), "VMQTops" | "VMQ05") {
                 self.pilot.observe_water(view, frame);
+                if q.edid == "VMQ05" {
+                    self.pilot.observe_khans(view, frame)?;
+                }
             }
             if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
