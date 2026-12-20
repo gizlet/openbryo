@@ -29,7 +29,7 @@ pub(super) struct Pilot {
     waiting: f32,
     attempts: usize,
     last_terminal: Option<(u32, u32, usize)>,
-    goal: Option<(u32, i32, u32)>,
+    pub(super) goal: Option<(u32, i32, u32)>,
 }
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
@@ -279,7 +279,7 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
     q.objectives.iter().find(|o| o.index == index)
 }
 
-fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
+pub(super) fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
     let w = v.world?;
     let scene = &w.scene;
     let foot = w.player.foot_pos;
@@ -428,6 +428,33 @@ impl Pilot {
         dt: f32,
     ) -> Result<Option<InputFrame>, String> {
         if !proof.chapter {
+            // After all three wells, the authored alternative to starting the
+            // campfire tutorial sends the player back to Trudy. Her greeting
+            // completes the same VCG02 quest and opens the actual town scene.
+            if plan.route.local() {
+                if let Some(q) = v.esm.find_quest_by_edid("VCG02") {
+                    if v.rpg.completed_objectives.contains(&(q.form_id, 60))
+                        && !v.quest_done("VCG02")
+                    {
+                        if let AppOverlay::Dialogue(s) = v.overlay {
+                            if !s.has_more_pages() {
+                                if let Some(i) = s.choices.iter().position(|c| {
+                                    v.esm
+                                        .dialogue()
+                                        .topics
+                                        .get(&c.dial_id)
+                                        .is_some_and(|t| t.edid == "VCG02GSSunnySmilesTopic007")
+                                }) {
+                                    return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                                }
+                            }
+                        }
+                        if active(v, q.form_id, 70) && matches!(v.overlay, AppOverlay::None) {
+                            return self.world_input(v, q, dt);
+                        }
+                    }
+                }
+            }
             if let AppOverlay::CharGen(cg) = v.overlay {
                 if plan.route == Route::Goodsprings
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::TagSkills { .. }))
@@ -479,12 +506,12 @@ impl Pilot {
             }
             AppOverlay::Terminal(term) if term.unlocked => {
                 let page = v.esm.terminals.get(&term.menu_id)
-                    .ok_or_else(|| format!("Unknown page at {}", term.terminal_edid))?;
+                    .ok_or_else(|| format!("Unknown page at {}", term.terminal_name))?;
                 let entry = term.entry_indices.iter().position(|&index| {
                     page.items.get(index).is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
                 });
                 let Some(entry) = entry else {
-                    return Err(format!("No actionable entry at {}", term.terminal_edid));
+                    return Err(format!("No actionable entry at {}", term.terminal_name));
                 };
                 let key = (term.terminal_ref_id, term.menu_id, term.entry_indices[entry]);
                 if self.last_terminal == Some(key) {
@@ -498,12 +525,25 @@ impl Pilot {
             AppOverlay::Terminal(term) => {
                 return Err(format!(
                     "Quest terminal {} requires access, Science {}/{}",
-                    term.terminal_edid, term.player_science, term.required_science
+                    term.terminal_name, term.player_science, term.required_science
                 ))
             }
             AppOverlay::None => {}
             _ => return Ok(None),
         }
+        self.world_input(v, &v.esm.quests[&id], dt)
+    }
+
+    fn world_input(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        dt: f32,
+    ) -> Result<Option<InputFrame>, String> {
+        let Some(w) = v.world else {
+            return Ok(None);
+        };
+        let id = q.form_id;
         self.delay -= dt;
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
@@ -513,7 +553,6 @@ impl Pilot {
         if w.player.crouching && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
-        let q = &v.esm.quests[&id];
         let obj = objective(v, q);
         let threat = w
             .runtimes
@@ -526,8 +565,8 @@ impl Pilot {
         let candidate = threat.or_else(|| {
             let o = obj?;
             let attack = matches!(
-                (plan.route, o.index),
-                (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+                (q.edid.as_str(), o.index),
+                ("VMS16b", 10 | 70) | ("VMS16", 70)
             );
             let ctx = o
                 .target_conditions
@@ -585,6 +624,7 @@ impl Pilot {
             self.last_terminal = None;
             self.attempts = 0;
         }
+        self.nav.enable_detours();
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
             pad = self.combat.engage(v, pad, dt)?;

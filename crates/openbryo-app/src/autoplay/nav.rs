@@ -1,5 +1,6 @@
 //! Navigation returns only stick deflections and buttons. A target is an index in
 //! the current scene, re-resolved by the objective policy on each tick.
+mod detour;
 use super::{InputFrame, View};
 use crate::{camera_from_player, compute_look_hit_filtered, LookHit, Vec3};
 use openbryo_gfx::sdl::*;
@@ -74,11 +75,17 @@ pub(super) struct Nav {
     tries: u32,
     last_block: Option<Vec3>,
     escape: f32,
+    detours: bool,
+    bypass: Vec<Vec3>,
     pub repaths: u32,
     pub recoveries: u32,
 }
 
 impl Nav {
+    pub(super) fn enable_detours(&mut self) {
+        self.detours = true;
+    }
+
     pub(super) fn approach(
         &mut self,
         view: &View<'_>,
@@ -233,7 +240,11 @@ impl Nav {
         self.age += dt;
         if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
             self.path = self.graph.find_path(foot, target);
-            self.index = 0;
+            self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
+                detour::rejoin(foot, &self.path)
+            } else {
+                0
+            };
             self.planned = Some(target);
             self.age = 0.0;
             self.repaths += 1;
@@ -248,7 +259,15 @@ impl Nav {
         while self.index < self.path.len() && dist(self.path[self.index], foot) < 35.0 {
             self.index += 1;
         }
-        let waypoint = if distance < reach {
+        if self.detours && self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0) {
+            self.bypass.clear();
+        }
+        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
+            self.bypass.pop();
+        }
+        let waypoint = if let Some(&next) = self.bypass.last() {
+            next
+        } else if distance < reach {
             target
         } else {
             self.path.get(self.index).copied().unwrap_or(target)
@@ -291,6 +310,26 @@ impl Nav {
             );
             match self.tries {
                 1 => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
+                2 | 3 if self.detours && p.grounded => {
+                    let dest = if self.tries == 2 {
+                        target
+                    } else {
+                        self.path
+                            .iter()
+                            .copied()
+                            .skip(self.index)
+                            .find(|&p| dist(foot, p) > 300.0)
+                            .unwrap_or(target)
+                    };
+                    self.bypass = detour::around(&s.collider, foot, dest);
+                    println!(
+                        "[nav] collision detour {} steps towards {dest:?}",
+                        self.bypass.len()
+                    );
+                    if self.bypass.is_empty() {
+                        self.escape = 0.45;
+                    }
+                }
                 2 | 3 => self.escape = 0.45,
                 _ => return Err(format!("NavStuck {goal:?} at {foot:?} next={waypoint:?}")),
             }
