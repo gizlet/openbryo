@@ -189,13 +189,19 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let stock = session.merchant_stock(v.rpg);
+                // Keep the King's school admission fee in reserve on the NCR run.
+                let budget = if plan.route == Route::Ncr {
+                    v.rpg.caps.saturating_sub(kings::ADMISSION)
+                } else {
+                    v.rpg.caps
+                };
                 let best = stock
                     .iter()
                     .enumerate()
                     .filter_map(|(i, item)| {
                         let food = v.esm.alchs.get(&item.form_id)?;
                         let price = session.buy_price(v.esm, v.rpg, item.form_id);
-                        (food.heal_hp > 0. && item.count > 0 && price <= v.rpg.caps)
+                        (food.heal_hp > 0. && item.count > 0 && price <= budget)
                             .then_some((i, food.heal_hp / price.max(1) as f32))
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1));
