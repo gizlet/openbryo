@@ -1,6 +1,6 @@
 //! The Fort's weather station and bunker. The chip opens a hatch and later
 //! installs an upgrade, through two different offers on physical consoles.
-use super::{active, row, target, AppOverlay, Goal, InputFrame, View};
+use super::{active, dist, row, target, AppOverlay, Goal, InputFrame, View};
 use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
@@ -13,6 +13,7 @@ const UPGRADE: u32 = 0x132f3c;
 const HOUSE_OFFLINE: u32 = 0x136fce;
 const STATION: u32 = 0x12428f;
 const ENTRY: u32 = 0x125216;
+const STOOP: u32 = 0x1630ed;
 const EXIT: u32 = 0x125215;
 const GUARD: u32 = 0x156fb0;
 const STATION_CONSOLE: u32 = 0x125217;
@@ -120,6 +121,16 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
             && w.world_edid == "WastelandNV"
             && super::travel::arrived_at_fort(v) =>
         {
+            // The guard stands just east of the station door. Step onto
+            // the stoop from the south before aiming at the real door.
+            if let Some(stoop) = w.scene.triggers.iter().find(|t| t.form_id == STOOP) {
+                let mut point = stoop.pos;
+                let foot = w.player.foot_pos;
+                if dist(foot, point) < 750. && foot.x > point.x + 36. {
+                    point.z = foot.z;
+                    return Ok(Some((STOOP, Goal::Reach(point))));
+                }
+            }
             ENTRY
         }
         _ => return Ok(None),
