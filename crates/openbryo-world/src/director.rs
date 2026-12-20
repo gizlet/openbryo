@@ -1492,6 +1492,30 @@ impl ScriptDirector {
             );
             out.merge(sub);
         }
+        // A patrol result's implicit Self is the patrolling actor. Keep that
+        // identity through SayTo, INFO scripts and the actor's SayToDone block.
+        for arrival in &events.patrol_arrivals {
+            let Some(action) = esm.patrol.actions.get(&arrival.marker_ref_id) else { continue };
+            let id = arrival.actor_ref_id;
+            let Some(rt) = runtimes.iter().find(|rt| rt.form_id == id && rt.is_alive_active()) else { continue };
+            let mut rep = ScriptExecReport::default();
+            if let Some(script) = &action.script {
+                let ctx = self.build_context(
+                    id, id, arrival.actor_base_id, rt.pos.to_array(), player_pos, scene, runtimes,
+                    hour, 0.0, None, None, None, PLAYER_REF_ID, None,
+                );
+                rep = ScriptVm::execute_compiled(script, esm, rpg, &ctx);
+            }
+            if let Some(idle) = action.idle.and_then(|idle| esm.idles.get(&idle)) {
+                rep.play_idles.push((id, idle.edid.clone()));
+            }
+            if let Some(topic_id) = action.topic {
+                rep.say_requests.push(SayRequest {
+                    kind: SayKind::Say, speaker_ref_id: id, target_ref_id: None, topic_id,
+                });
+            }
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
         // 2c. Persist cross-cell `XTEL` NPC portal crossings into `rpg.world_actors` & play door audio!
         for tr in &events.portal_transitions {
             rpg.world_actors.record(ActorWorldPlacement {
@@ -6146,6 +6170,85 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn patrol_result_runs_as_the_actor_and_say_to_done_releases_only_that_speaker() {
+        use crate::script::{FN_SAY_TO, FN_SET_RESTRAINED, RESTRAINED_SLOT};
+        use openbryo_formats::esm::{PackageLocation, PackageRecord, PatrolAction, PACK_TYPE_PATROL};
+        let (_, mut scene) = empty_test_world();
+        let mut db = DialogueDatabase::default();
+        for (idx, topic_id) in [71, 72].into_iter().enumerate() {
+            db.topic_infos.insert(topic_id, vec![idx]);
+            db.infos.push(DialogueInfo {
+                form_id: topic_id + 100, dial_id: topic_id, quest_id: 0, flags: 0, prev_info_id: None,
+                prompt_override: None, responses: vec!["Line".into()], response_numbers: vec![1],
+                response_sound_id: None, conditions: vec![], linked_topics: vec![], follow_up_infos: vec![],
+                add_topics: vec![], speaker_id: Some(503), result_scripts: vec![], end_scripts: vec![],
+            });
+        }
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        let mut npc = crate::combat::test_support::npc(503, &[], 0, false, None);
+        npc.script_id = Some(601);
+        esm.npcs.insert(503, npc);
+        let actor = 0x0300_0101;
+        scene.actors.push(make_actor(actor, 503, "Patroller", Vec3::ZERO));
+        scene.actors.push(make_actor(502, 503, "Other", Vec3::X.scale(250.0)));
+        scene.markers.push(crate::scene::SceneMarker {
+            form_id: 801, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other, linked_ref_id: None,
+            patrol_idle_secs: Some(0.5), is_patrol_point: true,
+        });
+        esm.packages.insert(951, PackageRecord {
+            form_id: 951, edid: String::new(), package_type: PACK_TYPE_PATROL, flags: 0,
+            schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 801, radius: 0 }),
+            target: None, conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+        });
+        esm.patrol.repeatable.insert(951, false);
+        let say_to = |slot| statement(FN_SAY_TO, &[3, 0, b'r', 1, 0, b'r', slot, 0, b'n', 1, 0, 0, 0]);
+        let hold = |value| statement(FN_SET_RESTRAINED, &[1, 0, b'n', value, 0, 0, 0]);
+        esm.patrol.actions.insert(801, PatrolAction {
+            script: Some(CompiledScript { bytecode: [hold(1), say_to(2)].concat(), refs: vec![PLAYER_REF_ID, 71] }),
+            ..Default::default()
+        });
+        let bytecode = [
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 2, 0], &say_to(3)),
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 3, 0], &hold(0)),
+        ].concat();
+        esm.scripts.insert(601, ScriptRecord {
+            form_id: 601, edid: String::new(), script_type: 0, ref_count: 3,
+            compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![PLAYER_REF_ID, 71, 72],
+        });
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        ai.set_override_package(0, Some(951));
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let mut lines = Vec::new();
+        let mut stops = 0;
+        let mut done = Vec::new();
+        for frame in 0..55 {
+            let events = ai.step(0.05, 12.0, Vec3::X, true, None, &scene, &esm, &rpg, &mut live);
+            stops += events.patrol_arrivals.len();
+            for lifecycle in &events.package_lifecycle {
+                if lifecycle.kind == crate::radiant::PackageLifecycleKind::Done { done.push(frame); }
+            }
+            let mut out = dir.apply_radiant_events(&events, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::X, 12.0);
+            out.merge(dir.step(0.05, 12.0, Vec3::X, &scene, &esm, &mut rpg, &mut ai, &mut live));
+            for speech in out.speech_starts {
+                assert_eq!((speech.speaker_ref_id, speech.target_ref_id), (actor, Some(PLAYER_REF_ID)));
+                lines.push(speech.topic_id);
+                dir.sync_speech_audio(speech.info_form_id, speech.response_num, 0.9);
+            }
+            if frame < 35 { assert_eq!(rpg.script_locals[&(actor, RESTRAINED_SLOT)], 1.0); }
+        }
+        assert_eq!(stops, 1);
+        assert_eq!(lines, [71, 72]);
+        assert!(done.len() == 1 && done[0] > 35);
+        assert_eq!(rpg.script_locals[&(actor, RESTRAINED_SLOT)], 0.0);
+        for other in [502, 503, 801, PLAYER_REF_ID] {
+            assert!(!rpg.script_locals.contains_key(&(other, RESTRAINED_SLOT)));
+        }
     }
 
     #[test]

@@ -815,6 +815,9 @@ impl PackedDataset {
         if let Some(path) = self.pack_file_map.get(crate::door_bases::FILE_NAME) {
             crate::door_bases::load(&mut esm, path)?;
         }
+        if let Some(path) = self.pack_file_map.get(crate::patrol::FILE_NAME) {
+            crate::patrol::load(&mut esm, path)?;
+        }
         Ok(esm)
     }
 
@@ -1301,6 +1304,45 @@ mod tests {
     }
 
     #[test]
+    fn patrol_sidecar_preserves_reference_slots_and_rejects_incomplete_or_mismatched_data() {
+        use openbryo_formats::esm::{CompiledScript, PackageLocation, PackageRecord, PatrolAction,
+            PACK_TYPE_PATROL, SCRV_REF_TAG};
+        let mut esm = empty_index();
+        esm.packages.insert(44, PackageRecord {
+            form_id: 44, edid: String::new(), flags: 0, package_type: PACK_TYPE_PATROL,
+            schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 87, radius: 0 }),
+            target: None, conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+        });
+        esm.patrol.repeatable.insert(44, false);
+        esm.patrol.actor_links.insert(96, 87);
+        esm.patrol.actions.insert(87, PatrolAction {
+            script: Some(CompiledScript { bytecode: vec![0x33, 0x10, 0, 0], refs: vec![0, SCRV_REF_TAG | 3, 0x0500_0003] }),
+            idle: Some(90), topic: None,
+        });
+        esm.patrol.actions.insert(88, PatrolAction { topic: Some(100), ..Default::default() });
+        let bytes = crate::patrol::encode(&esm).unwrap();
+        let expected = std::mem::take(&mut esm.patrol);
+        let file = std::env::temp_dir().join(format!("openbryo-patrol-{}.bin", std::process::id()));
+        for offset in [0, 12, bytes.len() - 6, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            fs::write(&file, bad).unwrap();
+            assert!(crate::patrol::load(&mut esm, &file).is_err());
+            assert!(esm.patrol.actions.is_empty() && esm.patrol.repeatable.is_empty());
+        }
+        fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(crate::patrol::load(&mut esm, &file).is_err());
+        fs::write(&file, &bytes).unwrap();
+        crate::patrol::load(&mut esm, &file).unwrap();
+        assert_eq!(esm.patrol, expected);
+        assert_eq!(crate::patrol::encode(&esm).unwrap(), bytes);
+        esm.packages.get_mut(&44).unwrap().location.as_mut().unwrap().loc_id += 1;
+        assert!(crate::patrol::load(&mut esm, &file).is_err());
+        assert_eq!(esm.patrol, expected);
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn door_bases_validate_every_portal_and_resolve_localized_activation() {
         use openbryo_formats::esm::{BaseObject, DoorOwner, DoorPortalRecord};
         use openbryo_formats::math::{Aabb, Vec3};
@@ -1433,6 +1475,15 @@ mod tests {
         assert!(broken.load_esm_index().is_err());
         fs::write(doors, crate::door_bases::encode(&esm).unwrap()).unwrap();
         assert!(broken.load_esm_index().unwrap().door_bases.is_empty());
+        assert!(loaded.patrol.actions.is_empty());
+        let patrol = core_pack.join(crate::patrol::FILE_NAME);
+        fs::write(&patrol, b"truncated").unwrap();
+        let ds = PackedDataset::try_open(&tmp).unwrap().unwrap();
+        assert!(ds.load_esm_index().is_err());
+        let mut esm = esm;
+        esm.patrol.actor_links.insert(9, 10);
+        fs::write(patrol, crate::patrol::encode(&esm).unwrap()).unwrap();
+        assert_eq!(ds.load_esm_index().unwrap().patrol, esm.patrol);
 
         // Verify shard-only Credits.txt + Sound/ + sfx.obvox + sharded voices + actor_cells.bin + VFS key hygiene.
         let voices_sfx = tmp.join("voices").join("Sound").join("fx").join("ui");

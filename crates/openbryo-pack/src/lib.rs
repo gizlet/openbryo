@@ -18,6 +18,7 @@ pub mod obvid;
 pub mod obvox;
 pub mod optimize;
 pub mod packer;
+pub mod patrol;
 pub mod runtime;
 
 pub const PACK_SCHEMA_VERSION: u32 = 35;
