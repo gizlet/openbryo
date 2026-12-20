@@ -327,7 +327,8 @@ pub(super) fn conversation(
                 return None;
             }
             if s.visited_dials.contains(&c.dial_id)
-                && !(view.esm.quests[&id].edid == "VMQ05"
+                && !((view.esm.quests[&id].edid == "VMQ05"
+                    || super::lucky38::investigating(view, id))
                     && s.current_linked.contains(&c.dial_id)
                     && super::republic::counteroffer(
                         view,
@@ -345,7 +346,7 @@ pub(super) fn conversation(
             let mut rank = score(info, view, plan, id)?;
             if matches!(
                 view.esm.quests[&id].edid.as_str(),
-                "VMQHouse1" | "VMQHouse2"
+                "VMQHouse1" | "VMQHouse2" | "VMQHouse3" | "VMQHouse4"
             ) {
                 rank = rank.max(super::lucky38::priority(
                     view,
@@ -414,16 +415,17 @@ pub(super) fn conversation(
             {
                 rank = rank.max(24);
             }
-            if view.esm.quests[&id].edid == "VMS23" {
+            if super::nellis::recruiting(view, &view.esm.quests[&id]) {
                 rank = rank.max(super::nellis::dialogue_priority(edid));
-                if active(view, id, 30)
-                    && matches!(
-                        edid,
-                        "VMS23VStreetDennisCrockerTopic006" | "VMS23VStreetDennisCrockerTopic021"
-                    )
-                {
-                    rank = rank.max(15);
-                }
+            }
+            if view.esm.quests[&id].edid == "VMS23"
+                && active(view, id, 30)
+                && matches!(
+                    edid,
+                    "VMS23VStreetDennisCrockerTopic006" | "VMS23VStreetDennisCrockerTopic021"
+                )
+            {
+                rank = rank.max(15);
             }
             if view.esm.quests[&id].edid == "VMS29" {
                 rank = rank.max(super::kings::priority(edid));
@@ -431,6 +433,13 @@ pub(super) fn conversation(
             if view.esm.quests[&id].edid == "VMQ05" {
                 rank = rank.max(super::republic::priority(edid));
                 rank = rank.max(super::republic::offer(view, s.speaker_ref_id, info.form_id));
+            } else if super::lucky38::investigating(view, id) {
+                rank = rank.max(super::republic::omertas::priority(edid));
+                rank = rank.max(super::republic::omertas::offer(
+                    view,
+                    s.speaker_ref_id,
+                    info.form_id,
+                ));
             }
             // Some of the casino's legitimate opportunities are with people
             // other than the marked target. Only consider the actual eligible
