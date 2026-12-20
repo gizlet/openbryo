@@ -24,6 +24,87 @@ pub const REACTION_ENEMY: u8 = 1;
 pub const REACTION_ALLY: u8 = 2;
 pub const REACTION_FRIEND: u8 = 3;
 
+/// Actor activity sampled by the director. The speaker set is also populated by
+/// the combat-only snapshot builder, which has no access to script events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneActivity {
+    pub speakers: HashSet<u32>,
+    /// Shared across dialogue candidates. None until the director samples the scene.
+    pub frame: Option<std::sync::Arc<ConditionFrame>>,
+}
+
+impl FromIterator<u32> for SceneActivity {
+    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
+        Self { speakers: iter.into_iter().collect(), frame: None }
+    }
+}
+
+impl std::ops::Deref for SceneActivity {
+    type Target = HashSet<u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.speakers
+    }
+}
+
+impl std::ops::DerefMut for SceneActivity {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.speakers
+    }
+}
+
+/// Supplemental, transient CTDA input. No save slots or FormIDs encoded as floats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConditionFrame {
+    pub actors: HashMap<u32, ActorActivity>,
+    pub first_person: Option<bool>,
+    pub active_menu: Option<u32>,
+    /// Runtime map marker visibility (1 visible, 2 discovered).
+    pub map_markers: HashMap<u32, u8>,
+    pub effects: Vec<ActiveConditionEffect>,
+    pub destruction_stages: HashMap<u32, u8>,
+    pub casino_stages: HashMap<u32, u8>,
+    pub linked_refs: HashMap<u32, u32>,
+    pub vats: Option<VatsConditionState>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActorActivity {
+    pub moving: Option<bool>,
+    pub fleeing: bool,
+    pub finished_package: Option<u32>,
+    pub idle_playing: bool,
+    pub last_idle: Option<u32>,
+    pub furniture_ref: Option<u32>,
+    pub furniture_base: Option<u32>,
+    pub furniture_marker: Option<u8>,
+    /// Body part enum (BPTD), not the engine's compact limb index.
+    pub hit_location: Option<i32>,
+    pub friend_hits: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveConditionEffect {
+    pub target: u32,
+    pub source: u32,
+    pub effect: u32,
+}
+
+/// Only facts known for the particular queued/resolved VATS attack may be supplied.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VatsConditionState {
+    pub weapon: Option<u32>,
+    pub target_base: Option<u32>,
+    pub distance: Option<f32>,
+    pub target_part_av: Option<u32>,
+    pub action: Option<u32>,
+    pub success: Option<bool>,
+    pub critical: Option<bool>,
+    pub fatal: Option<bool>,
+    pub exploded: Option<bool>,
+    pub dismembered: Option<bool>,
+    pub crippled: Option<bool>,
+}
+
 /// Runtime faction state mutated by scripts (persisted in `SaveData`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FactionRuntime {
