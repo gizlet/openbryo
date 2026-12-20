@@ -883,12 +883,15 @@ impl Pilot {
         }
         self.vats_wait -= dt;
         let obj = objective(v, q);
+        let travelling =
+            q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40);
         let threat = w
             .runtimes
             .iter()
             .filter(|a| {
                 a.hostile
                     && a.is_alive_active()
+                    && !travelling
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
                     && (!(sneak || return_walk) || visible(a))
             })
@@ -1086,6 +1089,16 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
             }
             pad = self.combat.engage(v, pad, dt)?;
+        }
+        if travelling
+            && pad.ly < -0.65
+            && w.player.grounded
+            && pad.buttons == 0
+            && w.runtimes
+                .iter()
+                .any(|a| a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1550.)
+        {
+            pad.buttons |= 1 << CONTROLLER_BUTTON_LEFTSHOULDER;
         }
         if pad.held(CONTROLLER_BUTTON_A) {
             self.delay = 0.65;
