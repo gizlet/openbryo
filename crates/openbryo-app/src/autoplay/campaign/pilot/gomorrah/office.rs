@@ -1,7 +1,7 @@
 //! The meeting locker and the casino's checkroom belong to different scripts.
 //! Track the original participants through the greeting, chair and aftermath.
 use super::{active, InputFrame, View, MAIN, NERO, STORY};
-use openbryo_gfx::sdl::{CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B};
+use openbryo_gfx::sdl::{CONTROLLER_BUTTON_A, CONTROLLER_BUTTON_B, CONTROLLER_BUTTON_X};
 use openbryo_world::script::get_quest_var;
 
 const CACHINO: u32 = 0x11118d;
@@ -86,6 +86,8 @@ pub(in super::super) struct Office {
     last: Option<Status>,
     answered: bool,
     opened_items: bool,
+    loaded: bool,
+    attackers: [bool; 2],
 }
 
 impl Office {
@@ -123,6 +125,18 @@ impl Office {
                     .map(|hp| *hp as i32),
             })
         });
+        if self.answered && active(v, STORY, 66) {
+            // Both bosses can turn on Cachino while the dialogue camera is
+            // still restoring. Keep the witnessed participants for this fight.
+            for (seen, actor) in self.attackers.iter_mut().zip(&actors[1..]) {
+                *seen |= actor.as_ref().is_some_and(|a| {
+                    matches!(
+                        a.target,
+                        Some(openbryo_world::script::PLAYER_REF_ID | CACHINO)
+                    )
+                });
+            }
+        }
         let status = Status {
             dialogue,
             actors,
@@ -159,6 +173,24 @@ impl Office {
         self.last = Some(status);
     }
 
+    pub(in super::super) fn assailant(&self, v: &View<'_>, actor: u32) -> bool {
+        let seen = match actor {
+            SAL => self.attackers[0],
+            NERO_ACTOR => self.attackers[1],
+            _ => false,
+        };
+        seen && self.answered
+            && active(v, STORY, 66)
+            && v.rpg.quest_stage(STORY) == 20
+            && !v.rpg.failed_quests.contains(&STORY)
+            && !v.rpg.stopped_quests.contains(&STORY)
+            && v.world.is_some_and(|w| {
+                w.scene.cell_form_id == Some(MAIN)
+                    && !w.player.is_seated
+                    && !w.director.player_controls.fighting_disabled
+            })
+    }
+
     pub(in super::super) fn input(
         &mut self,
         v: &View<'_>,
@@ -185,6 +217,19 @@ impl Office {
             self.opened_items = true;
             *equip = Some(SHOTGUN);
             return Some(InputFrame::press(CONTROLLER_BUTTON_B));
+        }
+        if self.opened_items
+            && !self.loaded
+            && !status.seated
+            && !controls.fighting_disabled
+            && status.allowed
+            && status.equipped == Some(SHOTGUN)
+            && v.rpg
+                .equipped_weapon_ammo_status(v.esm)
+                .is_some_and(|(_, clip, spare, _)| clip == 0 && spare > 0)
+        {
+            self.loaded = true;
+            return Some(InputFrame::press(CONTROLLER_BUTTON_X));
         }
         None
     }

@@ -766,7 +766,7 @@ impl Pilot {
                 !evacuating
                     && !approach_security
                     && !crossfire
-                    && a.hostile
+                    && (a.hostile || self.office.assailant(v, a.form_id))
                     && a.is_alive_active()
                     && (!travelling
                         || (self.highway_leg >= 3
