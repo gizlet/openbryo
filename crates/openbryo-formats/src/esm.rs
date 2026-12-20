@@ -2838,6 +2838,8 @@ pub const CTDA_GET_DISPOSITION: u16 = 76;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
 pub const CTDA_IS_OWNER: u16 = 278;
 pub const CTDA_EXISTS: u16 = 415;
+pub const CTDA_GET_GROUP_MEMBER_COUNT: u16 = 416;
+pub const CTDA_GET_GROUP_TARGET_COUNT: u16 = 417;
 
 // One bit per u16 (including extender IDs) and a hard cap on actual stderr output.
 static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 1024] =
@@ -3085,6 +3087,71 @@ fn vats_value(
     })
 }
 
+/// The live AI records individual combat targets. A group is one side of the
+/// current engagement. Allied combatants join through a common opponent, so a
+/// second fight involving the same faction elsewhere in the scene stays separate.
+/// Incoming attacks count too (the player has no AI target). Only run the graph
+/// walk on demand, never during ordinary scene sampling or AI ticks.
+fn combat_group_counts(ctx: &ConditionContext, esm: Option<&EsmIndex>, subject: u32) -> Option<(usize, usize)> {
+    use crate::factions::{REACTION_ALLY, REACTION_FRIEND};
+    const PLAYER: u32 = 0x14;
+    let world = &ctx.world;
+    let active = |id| {
+        !ctx.disabled_refs.contains(&id) && !ctx.dead_actors.contains(&id)
+            && (id == PLAYER || world.actors.get(&id).is_some_and(|a| !a.dead && !a.unconscious))
+    };
+    if !world.loaded || !active(subject) {
+        return None;
+    }
+    let mut encounters: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&id, actor) in &world.actors {
+        if !actor.in_combat || !active(id) {
+            continue;
+        }
+        let target = actor.combat_target;
+        if target == id || target == 0 || !active(target) {
+            if id == subject {
+                return None;
+            }
+            continue;
+        }
+        encounters.entry(id).or_default().push(target);
+        encounters.entry(target).or_default().push(id);
+    }
+    let player_side = |id| id == PLAYER || world.condition_frame().is_some_and(|f| f.player_allies.contains(&id));
+    let ally = |id| {
+        if player_side(subject) && player_side(id) {
+            return true;
+        }
+        let (Some(a), Some(b)) = (world.actors.get(&subject), world.actors.get(&id)) else {
+            return false;
+        };
+        matches!(ctx.faction_runtime.reaction_between(esm, &a.factions, &b.factions), REACTION_ALLY | REACTION_FRIEND)
+    };
+    let mut members = HashSet::from([subject]);
+    let mut opponents = HashSet::new();
+    let mut pending = vec![subject];
+    while let Some(member) = pending.pop() {
+        for &enemy in encounters.get(&member)? {
+            if members.contains(&enemy) {
+                return None; // conflicting combat orders within one side
+            }
+            if opponents.insert(enemy) {
+                for &other in encounters.get(&enemy)? {
+                    if !members.contains(&other) && ally(other) {
+                        if opponents.contains(&other) {
+                            return None;
+                        }
+                        members.insert(other);
+                        pending.push(other);
+                    }
+                }
+            }
+        }
+    }
+    Some((members.len(), opponents.len()))
+}
+
 fn eval_condition_inner(
     cond: &Condition,
     ctx: &ConditionContext,
@@ -3205,6 +3272,10 @@ fn eval_condition_inner(
                 90 => pos[2],
                 _ => return None,
             }
+        }
+        CTDA_GET_GROUP_MEMBER_COUNT | CTDA_GET_GROUP_TARGET_COUNT => {
+            let (members, targets) = combat_group_counts(ctx, esm, subj_ref)?;
+            if cond.func_id == CTDA_GET_GROUP_MEMBER_COUNT { members as f32 } else { targets as f32 }
         }
         CTDA_EXISTS => {
             // A missing operand uses the actual calling reference. A default context
@@ -23053,6 +23124,40 @@ mod tests {
         assert!(note_unimplemented_ctda(0xfeee));
         assert!(note_unimplemented_ctda(0xeeee));
         assert!(!note_unimplemented_ctda(0xfeee));
+    }
+
+    #[test]
+    fn ctda_groups_follow_live_engagements_and_distinct_opponents() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        world.loaded = true;
+        let player = 0x14;
+        // 91 and 92 fight the player. 93 attacks 92 in support of the player.
+        // 94 and 95 are fighting a different battle. 96 is unrelated to 91.
+        for (id, faction, target) in [
+            (91, 1, player), (92, 2, player), (93, 3, 92), (94, 1, 95), (95, 3, 94),
+            (96, 4, player), (97, 1, 0), (98, 1, player), (99, 1, player),
+        ] {
+            world.actors.insert(id, ActorConditionState {
+                in_combat: target != 0,
+                combat_target: target,
+                dead: id == 98,
+                unconscious: id == 99,
+                factions: vec![(faction, 0)],
+                ..Default::default()
+            });
+        }
+        world.condition_frame_mut().player_allies.insert(93);
+        let count = |id, run_on, expected| Condition { run_on, ..condition(id, 0, expected) };
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        ctx.faction_runtime.set_ally(1, 2, false, false);
+        assert!(eval_conditions(&[count(416, 0, 2.0), count(417, 0, 2.0)], &ctx));
+        assert!(eval_conditions(&[count(416, 3, 2.0), count(417, 3, 3.0)], &ctx));
+        ctx.disabled_refs.insert(92);
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        for id in [97, 98, 99, 100] {
+            assert_eq!(eval_condition(&Condition { reference: id, ..count(416, 2, 0.0) }, &ctx), None);
+        }
     }
 
     #[test]

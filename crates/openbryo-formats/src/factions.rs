@@ -68,6 +68,8 @@ pub struct ConditionFrame {
     pub owners: HashMap<u32, Option<u32>>,
     /// Scene and spawned references outside the actor, lock and ownership tables.
     pub other_refs: HashSet<u32>,
+    /// Companions, teammates and followers as identified by the combat system.
+    pub player_allies: HashSet<u32>,
     pub vats: Option<VatsConditionState>,
 }
 

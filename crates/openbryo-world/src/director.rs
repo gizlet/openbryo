@@ -2482,6 +2482,9 @@ impl ScriptDirector {
         for (actor, rt) in scene.actors.iter().zip(runtimes) {
             if let Some(a) = frame.actors.get_mut(&actor.form_id) {
                 let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
+                if crate::combat::is_player_side(rpg, actor.form_id) {
+                    frame.player_allies.insert(actor.form_id);
+                }
                 a.forward_xy = Some([fx, fy]);
                 a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
             }
