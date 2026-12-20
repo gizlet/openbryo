@@ -21141,7 +21141,15 @@ fn parse_micn_single(form_id: u32, body: &[u8]) -> MicnRecord {
             b"ICON" => {
                 let s = read_cstr(sub_data);
                 if !s.is_empty() {
-                    icon = ensure_textures_prefix(&s);
+                    let path = normalize_vfs_path(&s);
+                    // MICN accepts TypeIcons relative to Interface/Icons as well
+                    // as fully qualified texture paths. The VFS key is shared
+                    // by the raw renderer and the offline packer.
+                    icon = if path.starts_with("typeicons\\") {
+                        format!("textures\\interface\\icons\\{path}")
+                    } else {
+                        ensure_textures_prefix(&path)
+                    };
                 }
             }
             _ => {}
@@ -23410,6 +23418,18 @@ mod tests {
         assert_eq!(persist[0].base_id, 0x300);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn menu_icon_resolves_relative_and_qualified_paths_once() {
+        for (src, expected) in [
+            ("TypeIcons/Example.dds", "textures/interface/icons/typeicons/example.dds"),
+            ("Interface/Icons/Other.dds", "textures/interface/icons/other.dds"),
+            ("Textures/Mods/Example.dds", "textures/mods/example.dds"),
+        ] {
+            let record = parse_micn_single(5, &sub(b"ICON", src.as_bytes()));
+            assert_eq!(record.icon, normalize_vfs_path(expected));
+        }
     }
 
     #[test]
