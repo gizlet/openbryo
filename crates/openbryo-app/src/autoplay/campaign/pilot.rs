@@ -865,9 +865,9 @@ impl Pilot {
             );
             self.nav.retrace(steps);
         }
-        if let Some(steps) = self.office_walk.return_steps(v, goal) {
+        if let Some(steps) = self.office_walk.return_steps(v, q, goal) {
             println!(
-                "[route] retrace {} observed office stairs to the meeting",
+                "[route] retrace {} observed office steps towards {goal:?}",
                 steps.len()
             );
             self.nav.retrace(steps);
