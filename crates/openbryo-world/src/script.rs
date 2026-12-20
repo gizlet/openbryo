@@ -2376,29 +2376,8 @@ fn exec_builtin_call(
             }
             0.0
         }
-        FN_REMOVE_ALL_ITEMS => {
-            let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if is_player {
-                let mut moved = Vec::new();
-                let mut kept = Vec::new();
-                for it in std::mem::take(&mut rpg.inventory) {
-                    if it.form_id == PIPBOY_FORM_ID || it.form_id == PIPBOY_GLOVE_FORM_ID {
-                        kept.push(it);
-                    } else {
-                        moved.push(it);
-                    }
-                }
-                rpg.inventory = kept;
-                rpg.equipped_weapon = None;
-                rpg.equipped_armor = None;
-                let _ = rpg.sync_armor_disguise(esm);
-                if dest_cont != 0 && !moved.is_empty() {
-                    rpg.container_contents
-                        .entry(dest_cont)
-                        .or_default()
-                        .extend(moved);
-                }
-            }
+        FN_REMOVE_ALL_ITEMS | FN_REMOVE_ALL_TYPED_ITEMS => {
+            transfer_script_items(esm, rpg, report, effective_target, &args);
             0.0
         }
         FN_GET_ITEM_COUNT => {
@@ -2531,62 +2510,6 @@ fn exec_builtin_call(
                     rpg.remove_item(item_id, count);
                 }
                 report.dropped_items.push((effective_target, item_id));
-            }
-            0.0
-        }
-        FN_REMOVE_ALL_TYPED_ITEMS => {
-            // `RemoveAllTypedItems [destContainer] [retainOwnership] [allowQuest] [formType] [exceptionFormList]`
-            // Common FNV form types: 24=ARMO, 26=CLOT, 31=MISC, 40=WEAP, 41=AMMO, 47=ALCH
-            let dest_cont = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let form_type = args.get(3).map(|a| a.as_i32()).unwrap_or(0);
-            let exc_flst = args.get(4).map(|a| a.as_u32()).unwrap_or(0);
-            if is_player {
-                let mut moved = Vec::new();
-                let mut kept = Vec::new();
-                for it in std::mem::take(&mut rpg.inventory) {
-                    let matches_type = match form_type {
-                        24 | 26 => esm.armors.contains_key(&it.form_id),
-                        31 => esm.miscs.contains_key(&it.form_id),
-                        40 => esm.weapons.contains_key(&it.form_id),
-                        41 => esm.ammos.contains_key(&it.form_id),
-                        47 => esm.alchs.contains_key(&it.form_id),
-                        0 => true,
-                        _ => false,
-                    };
-                    let is_exempt = exc_flst != 0
-                        && (esm
-                            .form_lists
-                            .get(&exc_flst)
-                            .map(|fl| fl.entries.contains(&it.form_id))
-                            .unwrap_or(false)
-                            || rpg
-                                .dynamic_form_lists
-                                .get(&exc_flst)
-                                .map(|v| v.contains(&it.form_id))
-                                .unwrap_or(false));
-                    if matches_type
-                        && !is_exempt
-                        && it.form_id != PIPBOY_FORM_ID
-                        && it.form_id != PIPBOY_GLOVE_FORM_ID
-                    {
-                        if rpg.equipped_weapon == Some(it.form_id) {
-                            rpg.equipped_weapon = None;
-                        }
-                        if rpg.equipped_armor == Some(it.form_id) {
-                            rpg.equipped_armor = None;
-                        }
-                        moved.push(it);
-                    } else {
-                        kept.push(it);
-                    }
-                }
-                rpg.inventory = kept;
-                if dest_cont != 0 && !moved.is_empty() {
-                    rpg.container_contents
-                        .entry(dest_cont)
-                        .or_default()
-                        .extend(moved);
-                }
             }
             0.0
         }
@@ -5639,6 +5562,122 @@ fn exec_builtin_call(
     }
 }
 
+/// Both RemoveAll variants move existing stacks. Going through AddItem's
+/// reward path would equip a returned gun and grant a full clip on every visit.
+fn transfer_script_items(
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    report: &mut ScriptExecReport,
+    source: u32,
+    args: &[ArgVal],
+) {
+    use crate::rpg::InventoryItem;
+
+    // An omitted destination discards items. An unresolved reference must not.
+    let destination = match args.first() {
+        Some(ArgVal::Form(0)) => return,
+        Some(arg) => arg.as_u32(),
+        None => 0,
+    };
+    if source == 0 || source == destination {
+        return;
+    }
+    let include_quest = args.get(2).is_some_and(|v| v.as_i32() != 0);
+    let form_type = args.get(3).map_or(0, ArgVal::as_i32);
+    let exceptions = args.get(4).map_or(0, ArgVal::as_u32);
+    let source_items = if source == PLAYER_REF_ID {
+        &mut rpg.inventory
+    } else if let Some(items) = rpg.ref_inventory_mut(esm, source) {
+        items
+    } else {
+        return;
+    };
+    let items = std::mem::take(source_items);
+    let eligible = |it: &InventoryItem| {
+        let id = it.form_id;
+        let matches_type = match form_type {
+            0 => true,
+            24 | 26 => esm.armors.contains_key(&id),
+            31 => esm.miscs.contains_key(&id),
+            40 => esm.weapons.contains_key(&id),
+            41 => esm.ammos.contains_key(&id),
+            47 => esm.alchs.contains_key(&id),
+            _ => false,
+        };
+        matches_type && !matches!(id, PIPBOY_FORM_ID | PIPBOY_GLOVE_FORM_ID)
+            && (include_quest || !rpg.is_quest_item(id))
+            && !esm.form_lists.get(&exceptions).is_some_and(|fl| fl.entries.contains(&id))
+            && !rpg.dynamic_form_lists.get(&exceptions).is_some_and(|fl| fl.contains(&id))
+    };
+    let (moved, kept): (Vec<_>, Vec<_>) = items.into_iter().partition(eligible);
+    let moved_id = |id: u32| moved.iter().any(|it| it.form_id == id);
+    if source == PLAYER_REF_ID {
+        rpg.inventory = kept;
+        if let Some(id) = rpg.equipped_weapon.filter(|&id| moved_id(id)) {
+            rpg.equipped_weapon = None;
+            report.unequipped_items.push((source, id));
+        }
+        if let Some(id) = rpg.equipped_armor.filter(|&id| moved_id(id)) {
+            rpg.equipped_armor = None;
+            let _ = rpg.sync_armor_disguise(esm);
+            report.unequipped_items.push((source, id));
+        }
+    } else {
+        // Keep a materialized empty source so subsequent calls cannot re-roll CNTO.
+        *rpg.ref_inventory_mut(esm, source).expect("source was materialized") = kept;
+        let mut equipped = rpg.ref_equipped(source);
+        if equipped.iter().copied().any(moved_id) {
+            equipped.retain(|&id| {
+                if moved_id(id) {
+                    report.unequipped_items.push((source, id));
+                    false
+                } else {
+                    true
+                }
+            });
+            rpg.actor_equipped.insert(source, equipped);
+        }
+    }
+    if moved.is_empty() || destination == 0 {
+        return;
+    }
+    if destination == PLAYER_REF_ID {
+        for it in moved {
+            let id = it.form_id;
+            let before = rpg.caps;
+            let existing = rpg.item_count(id) != 0;
+            rpg.add_item(esm, id, it.count);
+            if rpg.caps != before {
+                let delta = (rpg.caps - before).min(i32::MAX as u32) as i32;
+                report.caps_delta = report.caps_delta.saturating_add(delta);
+            } else if !existing {
+                // Legacy container records store counts only. Preserve a player's
+                // per-form wear across a save taken while the weapon was stored.
+                let wear = rpg.item_conditions.get(&id).copied().unwrap_or(it.condition);
+                if wear != 100.0 {
+                    rpg.set_item_condition(id, wear);
+                }
+            }
+            report.added_items.push((destination, id));
+        }
+    } else {
+        // Resolve actor loot and existing chests before creating an unloaded locker.
+        let target = if let Some(inv) = rpg.ref_inventory_mut(esm, destination) {
+            inv
+        } else {
+            rpg.container_contents.entry(destination).or_default()
+        };
+        for it in moved {
+            report.added_items.push((destination, it.form_id));
+            if let Some(stack) = target.iter_mut().find(|stack| stack.form_id == it.form_id) {
+                stack.count = stack.count.saturating_add(it.count);
+            } else {
+                target.push(it);
+            }
+        }
+    }
+}
+
 fn grant_player_script_item(
     esm: &EsmIndex,
     rpg: &mut RpgState,
@@ -8281,6 +8320,58 @@ mod tests {
         assert_eq!(rpg.item_count(PIPBOY_FORM_ID), 1);
         assert_eq!(rpg.item_count(0x0000_433F), 0);
         assert_eq!(rpg.container_contents[&0x0010_C099].len(), 1);
+    }
+
+    #[test]
+    fn transfers_keep_exclusions_and_move_existing_stacks_without_regranting_them() {
+        use crate::rpg::InventoryItem;
+        let esm = empty_esm();
+        let mut state = RpgState::default();
+        let (actor, locker, gear, task, exempt, list) = (301, 302, 400, 401, 402, 501);
+        state.actor_loot.insert(actor, vec![
+            InventoryItem { form_id: gear, count: 2, condition: 36.0 },
+            InventoryItem::new(task, 1), InventoryItem::new(exempt, 1),
+        ]);
+        state.actor_equipped.insert(actor, vec![gear, exempt]);
+        state.quest_object_overrides.insert(task, true);
+        state.dynamic_form_lists.entry(list).or_default().push(exempt);
+        state.container_contents.insert(locker, vec![InventoryItem::new(CAPS_FORM_ID, 3)]);
+        let mut report = ScriptExecReport::default();
+        for to in [actor, 0] {
+            transfer_script_items(&esm, &mut state, &mut report, actor, &[ArgVal::Form(to)]);
+        }
+        assert_eq!(state.ref_item_count(&esm, actor, gear), 2);
+        assert!(report.added_items.is_empty());
+        let args = [ArgVal::Form(locker), ArgVal::Num(1.0), ArgVal::Num(0.0),
+            ArgVal::Num(0.0), ArgVal::Form(list)];
+        transfer_script_items(&esm, &mut state, &mut report, actor, &args);
+        assert_eq!(state.ref_item_count(&esm, actor, gear), 0);
+        assert_eq!(state.ref_item_count(&esm, actor, task), 1);
+        assert_eq!(state.ref_item_count(&esm, actor, exempt), 1);
+        assert_eq!(state.ref_equipped(actor), vec![exempt]);
+        assert_eq!(report.unequipped_items, [(actor, gear)]);
+        assert_eq!(report.added_items, [(locker, gear)]);
+        let back = [ArgVal::Form(PLAYER_REF_ID)];
+        let before = state.caps;
+        for _ in 0..2 {
+            transfer_script_items(&esm, &mut state, &mut report, locker, &back);
+        }
+        assert!(state.container_contents[&locker].is_empty());
+        assert_eq!(state.item_count(gear), 2);
+        assert_eq!(state.item_condition(gear), 36.0);
+        assert_eq!(state.caps, before + 3);
+        assert_eq!(report.caps_delta, 3);
+        assert_eq!(report.added_items.len(), 3);
+        assert_eq!(state.equipped_weapon, None);
+        state.add_item(&esm, PIPBOY_FORM_ID, 1);
+        state.add_item(&esm, exempt, 2);
+        transfer_script_items(&esm, &mut state, &mut report, PLAYER_REF_ID, &[ArgVal::Form(actor)]);
+        assert_eq!(state.ref_item_count(&esm, actor, exempt), 3);
+        assert_eq!(state.ref_item_count(&esm, actor, gear), 2);
+        assert_eq!(state.item_count(PIPBOY_FORM_ID), 1);
+        assert!(!state.container_contents.contains_key(&actor));
+        transfer_script_items(&esm, &mut state, &mut report, actor, &[]);
+        assert_eq!(state.actor_loot[&actor], [InventoryItem::new(task, 1)]);
     }
 
     /// M12: NPC/container inventory, NPC `EquipItem`/`GetEquipped`, `REFR::XLOC` lock opcodes

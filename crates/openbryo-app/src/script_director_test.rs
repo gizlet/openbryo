@@ -20,6 +20,7 @@ use openbryo_world::script::{get_quest_var, PLAYER_REF_ID};
 
 use crate::load_scene_any;
 
+mod locker;
 mod stages;
 
 pub fn run_test_script_director(
@@ -520,6 +521,7 @@ pub fn run_test_script_director(
     check_gate_access(esm)?;
     if packed.is_none_or(|p| p.manifest().version >= 35) {
         stages::check(esm)?;
+        locker::check(packed, vfs, esm)?;
     } else {
         println!("[SKIP] Conditional QSDT results require source data or pack v35+");
     }
