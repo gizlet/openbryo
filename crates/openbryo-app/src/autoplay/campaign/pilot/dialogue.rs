@@ -53,6 +53,14 @@ pub(super) fn effects(script: &CompiledScript, mut visit: impl FnMut(u16, u32, O
     }
 }
 
+fn finishes_tops(script: &CompiledScript, quest: u32) -> bool {
+    let mut finish = false;
+    effects(script, |op, id, number| {
+        finish |= op == FN_SET_STAGE && id == quest && number == Some(80);
+    });
+    finish
+}
+
 fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Option<u8> {
     let mut rank = if info.quest_id == current { 3 } else { 1 };
     let mut reject = false;
@@ -82,6 +90,13 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
                         Some(i32::from(s.index)) == number && s.has_flag(QUEST_STAGE_FAIL)
                     }));
             let on_path = plan.quests.contains(&id);
+            if q.edid == "VMQTops"
+                && op == FN_SET_STAGE
+                && number == Some(80)
+                && view.rpg.completed_stages.contains(&(id, 80))
+            {
+                reject = true;
+            }
             if failure {
                 reject |= on_path;
                 return;
@@ -201,6 +216,14 @@ pub(super) fn check_persuasion(esm: &crate::EsmIndex) {
     let resolution = speech(id("VDialogueBennyBennyTopic024"), 50.);
     assert!(challenge.linked_topics.contains(&resolution.dial_id));
     let quest = esm.find_quest_by_edid("VMQTops").unwrap();
+    for topic in ["TopsAllSeenBenny", "YesManBenny"] {
+        assert!(db.topic_infos[&id(topic)].iter().any(|&i| {
+            db.infos[i]
+                .end_scripts
+                .iter()
+                .any(|s| finishes_tops(s, quest.form_id))
+        }));
+    }
     let mut search_suite = false;
     for result in resolution
         .result_scripts
@@ -225,6 +248,23 @@ pub(super) fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
+    // Both answers about Benny can finish the same repeatable stage. Give
+    // the first answer's End script its turn by choosing the offered exit.
+    if view.esm.quests[&id].edid == "VMQTops"
+        && s.current_end_scripts
+            .iter()
+            .any(|script| finishes_tops(script, id))
+    {
+        if let Some(exit) = s.choices.iter().position(|choice| choice.is_goodbye) {
+            if s.selected == exit {
+                println!(
+                    "[route] finish VMQTops conversation at {:?}",
+                    s.current_info_id
+                );
+            }
+            return Ok(row(s.selected, exit, CONTROLLER_BUTTON_A));
+        }
+    }
     // Check present and linked replies with the game's read-only context,
     // including any device carrying the current speaker's voice.
     let ctx = s.condition_context(view.esm, view.rpg);
