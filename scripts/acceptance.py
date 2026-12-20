@@ -353,6 +353,8 @@ def main() -> int:
                     require('[PASS] Synthetic SCRV' in text, 'missing script and navigation checks')
                 if suite == 'script-director' and (not manifest.is_file() or fields['version'] >= 35):
                     require('[PASS] Conditional QSDT results' in text, 'missing independent quest entry checks')
+                    require(text.count('[PASS] Door returned ') >= 2, 'missing normal or holdout inventory transfer')
+                    require('[PASS] Three simultaneous GameMode listeners' in text, 'missing message isolation checks')
                 if suite == 'engine-b2':
                     require('companion+SaveData OK' in text, 'missing cross-world companion restoration')
                 if suite == 'm7b' and manifest.is_file():
@@ -361,6 +363,7 @@ def main() -> int:
                 require('panicked at' not in text and '[FAIL' not in text, 'failure in component log')
                 return [line for line in text.splitlines() if marker in line or 'skipped' in line.lower()
                         or '[SKIP]' in line or '[PASS] Conditional QSDT results' in line
+                        or '[PASS] Door returned ' in line or '[PASS] Three simultaneous GameMode listeners' in line
                         or 'synthetic' in line.lower() or 'exact hits' in line]
             check(suite, ['--test-' + suite], verify_component)
     if args.group in ('frames', 'all'):
@@ -369,6 +372,12 @@ def main() -> int:
                   lambda text: parse_sample(text, args.frames))
     if args.group in ('routes', 'all'):
         for route in dict.fromkeys(args.route or ROUTES):
+            if manifest.is_file() and route in NARRATION:
+                if fields['version'] < 35 or not (manifest.parent / 'door_bases.bin').is_file():
+                    reason = 'faction acceptance needs separate quest entries and exact placed doors'
+                    report['checks'][route + '-data'] = {'pass': False, 'reason': reason}
+                    print(route, 'FAIL', reason, flush=True)
+                    continue
             tape = out / (route + '.obinput')
             original = None
             recorded_sha = None

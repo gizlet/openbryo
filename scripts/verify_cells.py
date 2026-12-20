@@ -15,6 +15,19 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def read_door_index(data):
+    # The runtime verifies the trailing CRC with each destination from OBIDX.
+    check(len(data) >= 20, 'truncated door index')
+    magic, version, count = struct.unpack_from('<8sII', data)
+    check(magic == b'OBDRB01\0' and version == 1, 'unknown door index')
+    check(len(data) == 20 + count * 8 and count > 0, 'invalid door index length')
+    previous = 0
+    for ref, base in struct.iter_unpack('<II', data[16:-4]):
+        check(ref > previous and base != 0, 'invalid placed door or base')
+        previous = ref
+    return count
+
+
 def read_global_index(data):
     magic, version, count = struct.unpack_from('<8sII', data)
     check(magic == b'OBACM01\0' and version == 1, 'unknown actor index')
@@ -111,7 +124,12 @@ def inspect(data):
     root = Path(data) / '.openbryo'
     manifest = json.loads((root / 'pack.json').read_bytes())
     version = manifest['version']
-    check((root / 'index.obidx').stat().st_size == manifest['index_bytes'], 'index size mismatch')
+    index_file = root / 'index.obidx'
+    check(index_file.stat().st_size == manifest['index_bytes'], 'index size mismatch')
+    with index_file.open('rb') as stream:
+        check(stream.read(12) == struct.pack('<8sI', b'OBIDX01\0', version), 'index schema mismatch')
+    doors = root / 'door_bases.bin'
+    door_count = read_door_index(doors.read_bytes()) if doors.exists() else None
     counts = archive_headers(root, manifest)
     index = read_global_index((root / 'actor_cells.bin').read_bytes())
     seen = set()
@@ -129,7 +147,7 @@ def inspect(data):
     check(index.keys() <= seen and seen and index, 'orphaned or missing actor entries')
     return {'version': version, 'cells': len(seen), 'worlds': len(manifest['worlds']),
             'actor_cells': len(index), 'placements': sum(map(len, index.values())),
-            'seek_directories': directories, 'archives': counts}
+            'seek_directories': directories, 'door_bases': door_count, 'archives': counts}
 
 
 if __name__ == '__main__':

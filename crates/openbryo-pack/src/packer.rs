@@ -2481,8 +2481,11 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         cells: packed_cells,
     };
     let manifest_path = pack_dir.join("pack.json");
-    manifest.write_to_file(&manifest_path)?;
-    manifest.packed_output_bytes = dir_size_bytes(&cfg.output);
+    // The size field counts its own decimal digits. Account for an older
+    // manifest on a repeated bake and write the final manifest only once.
+    let previous = fs::metadata(&manifest_path).map_or(0, |m| m.len());
+    let other_files = dir_size_bytes(&cfg.output).saturating_sub(previous);
+    manifest.packed_output_bytes = total_with_size_field(other_files + manifest.to_json().len() as u64 - 1);
     manifest.write_to_file(&manifest_path)?;
 
     Ok(PackReport {
@@ -4180,6 +4183,17 @@ fn hardlink_or_copy(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn total_with_size_field(bytes_except_digits: u64) -> u64 {
+    let mut total = bytes_except_digits + 1;
+    loop {
+        let next = bytes_except_digits + u64::from(total.ilog10()) + 1;
+        if next == total {
+            return total;
+        }
+        total = next;
+    }
+}
+
 pub fn dir_size_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(rd) = fs::read_dir(dir) else {
@@ -4367,6 +4381,13 @@ mod tests {
     }
 
     #[test]
+    fn pack_total_includes_its_own_decimal_digits() {
+        for (base, expected) in [(0, 1), (9, 11), (98, 101), (4_119_350_062, 4_119_350_072)] {
+            assert_eq!(total_with_size_field(base), expected);
+        }
+    }
+
+    #[test]
     fn pack_standalone_v9_bakes_gb18030_chinese_esp_plugin_overrides() {
         let to_gbk = |s: &str| -> Vec<u8> {
             let mut v = encoding_rs::GB18030.encode(s).0.into_owned();
@@ -4534,6 +4555,7 @@ mod tests {
 
         let report = run_pack(&cfg).unwrap();
         assert_eq!(report.manifest.version, crate::PACK_SCHEMA_VERSION);
+        assert_eq!(report.manifest.packed_output_bytes, dir_size_bytes(&cfg.output));
         assert!(!out_dir.join("FalloutNV.esm").exists());
         assert!(!out_dir.join("FNV_ZH_Synthetic.esp").exists());
 

@@ -8,7 +8,7 @@ import zlib
 from unittest.mock import Mock, patch
 
 from acceptance import autosave_state, parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import archive_headers, read_global_index, validate_cell
+from verify_cells import archive_headers, read_door_index, read_global_index, validate_cell
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -41,6 +41,16 @@ class AcceptanceTests(unittest.TestCase):
         for invalid in [(33, 2, 16), (34, 3, 16), (34, 2, 17)]:
             with self.assertRaises(ValueError):
                 check(*invalid)
+
+    def test_door_index_requires_ordered_nonzero_placements(self):
+        def make(a, b, c, d):
+            return struct.pack('<8s7I', b'OBDRB01\0', 1, 2, a, b, c, d, 0)
+        valid = make(1, 3, 2, 3)
+        self.assertEqual(read_door_index(valid), 2)
+        for bad in (valid[:-1], valid + b'?', b'?' + valid[1:], make(2, 3, 1, 3),
+                    make(1, 2, 1, 4), make(0, 2, 1, 3), make(1, 3, 2, 0)):
+            with self.assertRaises(ValueError):
+                read_door_index(bad)
 
     def test_cell_index_checks_independent_actor_stream_and_identity(self):
         record = struct.pack('<II', 17, 19) + b'geometry'
