@@ -28,6 +28,7 @@ pub(super) struct Pilot {
     delay: f32,
     waiting: f32,
     attempts: usize,
+    vats_wait: f32,
     primm_leg: usize,
     first_exit: Option<Vec3>,
     returning_to_town: bool,
@@ -558,6 +559,54 @@ impl Pilot {
         };
         match v.overlay {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::Vats { session, .. } => {
+                if session.executing {
+                    return Ok(Some(InputFrame::default()));
+                }
+                let Some((_, _, rid)) = self.goal else {
+                    return Err("Unsolicited targeting menu".into());
+                };
+                let selected = session.targets.iter().position(|&index| {
+                    w.runtimes
+                        .get(index)
+                        .is_some_and(|rt| rt.form_id == rid && rt.hostile && rt.is_alive_active())
+                });
+                let button = if let Some(target) = selected {
+                    if target != session.selected_target {
+                        CONTROLLER_BUTTON_DPAD_RIGHT
+                    } else if !session.queued.is_empty()
+                        && (session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                            || session.queued.len() >= 3
+                            || session.projected_damage_on_target(session.current_actor_idx())
+                                >= w.runtimes[session.current_actor_idx()].hp)
+                    {
+                        CONTROLLER_BUTTON_X
+                    } else {
+                        let parts = session.part_stats_with_esm(
+                            Some(v.esm),
+                            w.player.eye_pos(),
+                            &w.scene,
+                            &w.runtimes,
+                            v.rpg,
+                        );
+                        let (part, stat) = parts
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, p)| (p.hit_chance as f32 * p.projected_damage) as i32)
+                            .unwrap();
+                        if stat.hit_chance == 0
+                            || session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                        {
+                            CONTROLLER_BUTTON_B
+                        } else {
+                            return Ok(Some(row(session.selected_part, part, CONTROLLER_BUTTON_A)));
+                        }
+                    }
+                } else {
+                    CONTROLLER_BUTTON_B
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
             AppOverlay::Loot(loot) => {
                 let (rid, items) = match loot.source {
                     LootSource::Actor(i) => {
@@ -636,6 +685,7 @@ impl Pilot {
         if w.player.crouching && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
+        self.vats_wait -= dt;
         let obj = objective(v, q);
         let threat = w
             .runtimes
@@ -771,6 +821,19 @@ impl Pilot {
         self.nav.enable_detours();
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
+            if q.edid == "VMQ01"
+                && !w.scene.is_interior
+                && self.vats_wait <= 0.0
+                && v.rpg.ap >= openbryo_world::gameplay::weapon_vats_ap_cost(v.esm, v.rpg)
+                && !v.rpg.weapon_holstered
+                && pad.lt > 0.35
+                && w.runtimes.iter().any(|a| {
+                    a.form_id == rid && a.hostile && dist(a.pos, w.player.foot_pos) < 980.0
+                })
+            {
+                self.vats_wait = 3.0;
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
+            }
             pad = self.combat.engage(v, pad, dt)?;
         }
         if pad.held(CONTROLLER_BUTTON_A) {
