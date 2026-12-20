@@ -6368,6 +6368,70 @@ mod tests {
     }
 
     #[test]
+    fn destruction_is_per_reference_and_skips_missing_inert_and_invalid_targets() {
+        use crate::script::{FN_CLEAR_DESTRUCTION, FN_DAMAGE_OBJECT, FN_GET_DESTRUCTION_STAGE};
+        use openbryo_formats::esm::{DestructionPlacement, DestructionProfile, DestructionStage};
+        let (mut esm, mut scene) = empty_test_world();
+        let mut rpg = RpgState::default();
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let (id, base) = (301, 401);
+        let mut terminal = test_terminal(id);
+        terminal.base_id = base;
+        let profile = DestructionProfile {
+            health: 40, flags: 0, stages: vec![
+                DestructionStage { health_percent: 75, damage_stage: 5, self_damage_per_second: 4, ..Default::default() },
+                DestructionStage { index: 1, health_percent: 50, flags: DestructionStage::DISABLE, ..Default::default() },
+            ],
+        };
+        let hit = |dir: &mut ScriptDirector, ai: &mut RadiantAiState, rpg: &mut RpgState, esm: &EsmIndex, amount| {
+            dir.on_destruction_damage(id, base, amount, &scene, esm, rpg, ai, &mut [], Vec3::ZERO, 12.0)
+        };
+        hit(&mut dir, &mut ai, &mut rpg, &esm, 100.0);
+        for invalid in [DestructionProfile { health: 0, ..profile.clone() },
+            DestructionProfile { stages: vec![], ..profile.clone() }] {
+            esm.destruction.insert(base, invalid);
+            hit(&mut dir, &mut ai, &mut rpg, &esm, 100.0);
+        }
+        esm.destruction.insert(base, profile);
+        for amount in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            hit(&mut dir, &mut ai, &mut rpg, &esm, amount);
+        }
+        esm.destruction_refs.insert(id, DestructionPlacement { base_id: base + 1, linked_ref_id: None });
+        hit(&mut dir, &mut ai, &mut rpg, &esm, 100.0);
+        assert!(rpg.destruction_stages.is_empty() && rpg.destroyed_refs.is_empty());
+        esm.destruction_refs.get_mut(&id).unwrap().base_id = base;
+        let ctx = ScriptContext { owner_id: id, self_ref_id: id, self_base_id: base, ..Default::default() };
+        let observe = assign_call(b's', 2, FN_GET_DESTRUCTION_STAGE, &[]);
+        ScriptVm::execute(&observe, &[], &esm, &mut rpg, &ctx);
+        assert_eq!(rpg.script_locals[&(id, 2)], 0.0);
+        let malformed = statement(FN_DAMAGE_OBJECT, &[]);
+        ScriptVm::execute(&malformed, &[], &esm, &mut rpg, &ctx);
+        assert!(rpg.destruction_stages.is_empty());
+        hit(&mut dir, &mut ai, &mut rpg, &esm, 10.0);
+        ScriptVm::execute(&observe, &[], &esm, &mut rpg, &ctx);
+        assert_eq!(rpg.script_locals[&(id, 2)], 1.0);
+        let tick = |dir: &mut ScriptDirector, ai: &mut RadiantAiState, rpg: &mut RpgState, scene: &Scene| {
+            dir.step(0.25, 12.0, Vec3::ZERO, scene, &esm, rpg, ai, &mut [])
+        };
+        tick(&mut dir, &mut ai, &mut rpg, &scene); // Not loaded.
+        scene.terminals.push(terminal);
+        rpg.disabled_refs.insert(id);
+        tick(&mut dir, &mut ai, &mut rpg, &scene);
+        assert_eq!(rpg.destruction_stages[&id], (10.0, 1));
+        rpg.disabled_refs.remove(&id);
+        for _ in 0..12 { tick(&mut dir, &mut ai, &mut rpg, &scene); }
+        assert_eq!(rpg.destruction_stages[&id], (20.0, 2));
+        assert!(rpg.disabled_refs.contains(&id));
+        assert!(!rpg.destroyed_refs.contains(&id));
+        ScriptVm::execute(&statement(FN_CLEAR_DESTRUCTION, &[]), &[], &esm, &mut rpg, &ctx);
+        assert!(rpg.is_ref_enabled(&esm, id) && !rpg.destruction_stages.contains_key(&id));
+        let absent = ScriptContext { self_ref_id: 302, self_base_id: base + 1, ..ctx };
+        ScriptVm::execute(&observe, &[], &esm, &mut rpg, &absent);
+        assert_eq!(rpg.script_locals[&(id, 2)], 1.0, "missing profile must not assign zero");
+    }
+
+    #[test]
     fn dialogue_package_revalidates_actor_topic_and_range_before_running_any_info_script() {
         use crate::script::{FN_SET_RESTRAINED, RESTRAINED_SLOT};
         use openbryo_formats::esm::{Condition, PackageDialogue, PackageLocation, PackageRecord,
