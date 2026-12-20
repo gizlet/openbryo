@@ -33,6 +33,8 @@ pub(super) struct Pilot {
     bought_supplies: bool,
     primm_leg: usize,
     first_exit: Option<Vec3>,
+    rescue_cell: Option<u32>,
+    rescue_walk: Vec<Vec3>,
     returning_to_town: bool,
     left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
@@ -835,6 +837,30 @@ impl Pilot {
                 .raycast_distance(eye, direction, reach)
                 .is_none()
         };
+        // Record the actual inbound walk so the return route doesn't assume
+        // that a parallel maintenance door is unlocked.
+        if q.edid == "VMQ01" && active(v, id, 34) && w.scene.is_interior {
+            if self.rescue_cell != w.scene.cell_form_id {
+                self.rescue_cell = w.scene.cell_form_id;
+                self.rescue_walk.clear();
+            }
+            let foot = w.player.foot_pos;
+            if self.rescue_walk.last().is_none_or(|&p| dist(foot, p) > 24.) {
+                if let Some(i) = self
+                    .rescue_walk
+                    .iter()
+                    .rposition(|&p| dist(foot, p) < 22. && (p.z - foot.z).abs() < 32.)
+                {
+                    self.rescue_walk.truncate(i + 1);
+                } else {
+                    self.rescue_walk.push(foot);
+                }
+            }
+        }
+        let return_walk = q.edid == "VMQ01"
+            && active(v, id, 40)
+            && w.scene.is_interior
+            && self.rescue_cell == w.scene.cell_form_id;
         let sneak = q.edid == "VMQ01"
             && active(v, id, 34)
             && w.scene.is_interior
@@ -863,7 +889,7 @@ impl Pilot {
                 a.hostile
                     && a.is_alive_active()
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
-                    && (!sneak || visible(a))
+                    && (!(sneak || return_walk) || visible(a))
             })
             .min_by(|a, b| {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
@@ -1009,6 +1035,13 @@ impl Pilot {
             self.attempts = 0;
         }
         self.nav.enable_detours();
+        if return_walk && matches!(goal, Goal::Door(_)) && !self.rescue_walk.is_empty() {
+            println!(
+                "[route] retrace {} observed points to exit",
+                self.rescue_walk.len()
+            );
+            self.nav.retrace(std::mem::take(&mut self.rescue_walk));
+        }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
             if q.edid == "VMQ01"

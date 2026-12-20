@@ -86,6 +86,11 @@ pub(super) struct Nav {
 }
 
 impl Nav {
+    pub(super) fn retrace(&mut self, path: Vec<Vec3>) {
+        self.bypass = path;
+        self.planned = None;
+    }
+
     pub(super) fn enable_detours(&mut self) {
         self.detours = true;
     }
