@@ -5,7 +5,15 @@ use std::time::{Duration, Instant};
 
 const WARM_UP: usize = 60;
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FrameWork {
+    pub input: Duration,
+    pub door: Duration,
+    pub streaming: Duration,
+}
+
 struct Peak {
+    work: FrameWork,
     total: Duration,
     before_draw: Duration,
     draw: Duration,
@@ -23,6 +31,7 @@ pub(crate) struct FrameMeter {
     limit: usize,
     samples: Vec<Duration>,
     peak: Option<Peak>,
+    pub(crate) work: FrameWork,
     route: bool,
 }
 
@@ -36,6 +45,7 @@ impl FrameMeter {
             limit,
             samples: Vec::with_capacity(limit),
             peak: None,
+            work: FrameWork::default(),
             route: false,
         }
     }
@@ -72,6 +82,7 @@ impl FrameMeter {
             let total = now.duration_since(last);
             if self.peak.as_ref().is_none_or(|best| total > best.total) {
                 self.peak = Some(Peak {
+                    work: self.work,
                     total,
                     before_draw: draw_start.duration_since(last),
                     draw: swap_start.duration_since(draw_start),
@@ -149,6 +160,12 @@ impl FrameMeter {
                 millis(p.draw),
                 millis(p.swap),
             ));
+            line.push_str(&format!(
+                " max_driver_ms={:.3} max_door_ms={:.3} max_stream_ms={:.3}",
+                millis(p.work.input),
+                millis(p.work.door),
+                millis(p.work.streaming),
+            ));
             if let Some(frame) = p.input_frame {
                 line.push_str(&format!(" max_input_frame={frame}"));
             }
@@ -213,6 +230,11 @@ mod tests {
         meter.reset_window();
         now += ms(5000);
         meter.measured_swap(now, now, now, Some(400), None);
+        meter.work = FrameWork {
+            input: ms(3),
+            door: ms(50),
+            streaming: ms(8),
+        };
         meter.measured_swap(
             now + ms(70),
             now + ms(90),
@@ -220,11 +242,13 @@ mod tests {
             Some(401),
             Some(42),
         );
+        meter.work = FrameWork::default();
         meter.measured_swap(now + ms(104), now + ms(107), now + ms(110), Some(402), None);
         let report = meter.report().unwrap();
         assert!(report.contains("frames=3 "));
         assert!(report.contains("max_ms=102.00 over_50ms=1 max_sample=2"));
         assert!(report.contains("max_before_draw_ms=70.000 max_draw_ms=20.000 max_swap_ms=12.000"));
+        assert!(report.contains("max_driver_ms=3.000 max_door_ms=50.000 max_stream_ms=8.000"));
         assert!(report.contains("max_input_frame=401 max_cell_id=42"));
     }
 

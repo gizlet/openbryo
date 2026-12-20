@@ -185,6 +185,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let mat = MaterialProps {
+            visibility_ref: 0,
             texture_target: None,
             normal_map: Some("textures\\weapons\\1handpistol\\9mmpistol_n.dds".into()),
             glow_map: None,

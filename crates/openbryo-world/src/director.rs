@@ -1492,6 +1492,30 @@ impl ScriptDirector {
             );
             out.merge(sub);
         }
+        // A patrol result's implicit Self is the patrolling actor. Keep that
+        // identity through SayTo, INFO scripts and the actor's SayToDone block.
+        for arrival in &events.patrol_arrivals {
+            let Some(action) = esm.patrol.actions.get(&arrival.marker_ref_id) else { continue };
+            let id = arrival.actor_ref_id;
+            let Some(rt) = runtimes.iter().find(|rt| rt.form_id == id && rt.is_alive_active()) else { continue };
+            let mut rep = ScriptExecReport::default();
+            if let Some(script) = &action.script {
+                let ctx = self.build_context(
+                    id, id, arrival.actor_base_id, rt.pos.to_array(), player_pos, scene, runtimes,
+                    hour, 0.0, None, None, None, PLAYER_REF_ID, None,
+                );
+                rep = ScriptVm::execute_compiled(script, esm, rpg, &ctx);
+            }
+            if let Some(idle) = action.idle.and_then(|idle| esm.idles.get(&idle)) {
+                rep.play_idles.push((id, idle.edid.clone()));
+            }
+            if let Some(topic_id) = action.topic {
+                rep.say_requests.push(SayRequest {
+                    kind: SayKind::Say, speaker_ref_id: id, target_ref_id: None, topic_id,
+                });
+            }
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
         // 2c. Persist cross-cell `XTEL` NPC portal crossings into `rpg.world_actors` & play door audio!
         for tr in &events.portal_transitions {
             rpg.world_actors.record(ActorWorldPlacement {
@@ -1682,6 +1706,49 @@ impl ScriptDirector {
             player_pos,
             hour,
         )
+    }
+
+    /// Commit one ordinary player attack. Empty magazines and canceled attacks
+    /// must not run a weapon script. A volley has only one firing event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_player_attack(
+        &mut self,
+        attack: crate::combat::PlayerAttack,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> Option<DirectorTickOutput> {
+        if !attack.consume(esm, rpg) {
+            return None;
+        }
+        Some(self.on_weapon_fire(attack.weapon, PLAYER_REF_ID, scene, esm, rpg,
+            radiant, runtimes, player_pos, hour))
+    }
+
+    /// V.A.T.S. and AI already commit their shots before delivering their events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_weapon_fire(
+        &mut self,
+        weapon_id: Option<u32>,
+        shooter: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let Some(id) = weapon_id.filter(|id| shooter != 0 && esm.weapons.contains_key(id)
+            && crate::script::has_fire_event(esm, *id)) else {
+            return DirectorTickOutput::default();
+        };
+        self.dispatch_item_lifecycle_block(crate::script::BLOCK_ON_FIRE, id, shooter, None,
+            scene, esm, rpg, radiant, runtimes, player_pos, hour)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2102,6 +2169,18 @@ impl ScriptDirector {
             .map(|l| (l.speaker_name.as_str(), l.text.as_str()))
     }
 
+    /// A small class of unparented ACTIs starts disabled and uses its own
+    /// GameMode code to become available. Runtime Disable / MarkForDelete
+    /// overrides are final here. OnLoad may set Destroyed until that gate opens.
+    fn awaiting_self_enable(esm: &EsmIndex, rpg: &RpgState, id: u32, base: u32) -> bool {
+        esm.initially_disabled_refs.contains(&id)
+            && !esm.enable_parents.contains_key(&id)
+            && !rpg.disabled_refs.contains(&id)
+            && esm.base_objects.get(&base).is_some_and(|b| &b.sig == b"ACTI")
+            && esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid))
+                .is_some_and(|sc| sc.self_enables_in_game_mode())
+    }
+
     /// Reset per-cell trigger/load state when entering a new cell, fire `Begin OnLoad` on scripted
     /// cell refs, and run an immediate generic `XPRM` `TriggerVolume` containment check (so entry
     /// triggers like `GSJoeCobbTriggerRef` in Prospector Saloon fire naturally with zero special-casing!).
@@ -2157,7 +2236,9 @@ impl ScriptDirector {
             }
         }
         for act in &scene.activators {
-            if !rpg.is_ref_enabled(esm, act.form_id) {
+            if !rpg.is_ref_enabled(esm, act.form_id)
+                && !Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+            {
                 continue;
             }
             if let Some(sid) = esm.resolve_object_script(act.base_id) {
@@ -2318,7 +2399,9 @@ impl ScriptDirector {
                 }
             }
             for act in &scene.activators {
-                if rpg.is_ref_enabled(esm, act.form_id) {
+                if rpg.is_ref_enabled(esm, act.form_id)
+                    || Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+                {
                     if let Some(sid) = esm.resolve_object_script(act.base_id) {
                         ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
                     }
@@ -2339,12 +2422,28 @@ impl ScriptDirector {
                 }
             }
             for (ref_id, base_id, script_id, pos) in ref_scripts {
-                if !rpg.is_ref_enabled(esm, ref_id) {
-                    continue;
-                }
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
                 };
+                if !rpg.is_ref_enabled(esm, ref_id) {
+                    if !Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
+                        || !scene.activators.iter().any(|a| a.form_id == ref_id)
+                    {
+                        continue;
+                    }
+                    // Walking into a new exterior tile does not re-enter the cell.
+                    // Initialize just this new placement before its first tick.
+                    if self.fired_onload.insert(ref_id) {
+                        let ctx = self.build_context(ref_id, ref_id, base_id, pos, player_pos,
+                            scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                            PLAYER_REF_ID, None);
+                        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+                        if rpg.disabled_refs.contains(&ref_id) {
+                            continue;
+                        }
+                    }
+                }
                 let ctx = self.build_context(
                     ref_id,
                     ref_id,
@@ -2691,6 +2790,29 @@ impl ScriptDirector {
     /// Dispatch `Begin OnActivate` on a scripted object/actor/activator reference.
     #[allow(clippy::too_many_arguments)]
     pub fn on_activate(
+        &mut self,
+        ref_id: u32,
+        base_id: u32,
+        activator_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        if esm.base_objects.get(&base_id).is_some_and(|b| &b.sig == b"ACTI")
+            && (!rpg.is_ref_enabled(esm, ref_id) || rpg.destroyed_refs.contains(&ref_id))
+        {
+            return DirectorTickOutput { activation_consumed: true, ..Default::default() };
+        }
+        self.dispatch_activation(ref_id, base_id, activator_id, scene, esm, rpg, radiant,
+            runtimes, player_pos, hour)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_activation(
         &mut self,
         ref_id: u32,
         base_id: u32,
@@ -4316,6 +4438,27 @@ impl ScriptDirector {
                     } else {
                         rpg.record_item_use(activator_ref, tact.base_id, true);
                         self.queue_talking_activator(target_ref, tact.base_id, activator_ref, esm, rpg);
+                    }
+                    continue;
+                }
+                // A bare Activate requests the native action. Only Activate actor 1
+                // may dispatch OnActivate on an initially hidden script target. Do
+                // not bypass parent control, destruction or a runtime Disable.
+                if let Some(act) = device.filter(|a| {
+                    esm.base_objects.get(&a.base_id).is_some_and(|b| &b.sig == b"ACTI")
+                }) {
+                    let enabled = rpg.is_ref_enabled(esm, target_ref);
+                    let dormant = esm.initially_disabled_refs.contains(&target_ref)
+                        && !esm.enable_parents.contains_key(&target_ref)
+                        && !rpg.disabled_refs.contains(&target_ref);
+                    if rpg.destroyed_refs.contains(&target_ref) || (!enabled && !(scripted && dormant)) {
+                        continue;
+                    }
+                    if scripted {
+                        out.merge(self.dispatch_activation(target_ref, act.base_id, activator_ref,
+                            scene, esm, rpg, radiant, runtimes, player_pos, hour));
+                    } else {
+                        rpg.record_item_use(activator_ref, act.base_id, true);
                     }
                     continue;
                 }
@@ -6106,6 +6249,85 @@ mod tests {
     }
 
     #[test]
+    fn patrol_result_runs_as_the_actor_and_say_to_done_releases_only_that_speaker() {
+        use crate::script::{FN_SAY_TO, FN_SET_RESTRAINED, RESTRAINED_SLOT};
+        use openbryo_formats::esm::{PackageLocation, PackageRecord, PatrolAction, PACK_TYPE_PATROL};
+        let (_, mut scene) = empty_test_world();
+        let mut db = DialogueDatabase::default();
+        for (idx, topic_id) in [71, 72].into_iter().enumerate() {
+            db.topic_infos.insert(topic_id, vec![idx]);
+            db.infos.push(DialogueInfo {
+                form_id: topic_id + 100, dial_id: topic_id, quest_id: 0, flags: 0, prev_info_id: None,
+                prompt_override: None, responses: vec!["Line".into()], response_numbers: vec![1],
+                response_sound_id: None, conditions: vec![], linked_topics: vec![], follow_up_infos: vec![],
+                add_topics: vec![], speaker_id: Some(503), result_scripts: vec![], end_scripts: vec![],
+            });
+        }
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        let mut npc = crate::combat::test_support::npc(503, &[], 0, false, None);
+        npc.script_id = Some(601);
+        esm.npcs.insert(503, npc);
+        let actor = 0x0300_0101;
+        scene.actors.push(make_actor(actor, 503, "Patroller", Vec3::ZERO));
+        scene.actors.push(make_actor(502, 503, "Other", Vec3::X.scale(250.0)));
+        scene.markers.push(crate::scene::SceneMarker {
+            form_id: 801, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other, linked_ref_id: None,
+            patrol_idle_secs: Some(0.5), is_patrol_point: true,
+        });
+        esm.packages.insert(951, PackageRecord {
+            form_id: 951, edid: String::new(), package_type: PACK_TYPE_PATROL, flags: 0,
+            schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 801, radius: 0 }),
+            target: None, conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+        });
+        esm.patrol.repeatable.insert(951, false);
+        let say_to = |slot| statement(FN_SAY_TO, &[3, 0, b'r', 1, 0, b'r', slot, 0, b'n', 1, 0, 0, 0]);
+        let hold = |value| statement(FN_SET_RESTRAINED, &[1, 0, b'n', value, 0, 0, 0]);
+        esm.patrol.actions.insert(801, PatrolAction {
+            script: Some(CompiledScript { bytecode: [hold(1), say_to(2)].concat(), refs: vec![PLAYER_REF_ID, 71] }),
+            ..Default::default()
+        });
+        let bytecode = [
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 2, 0], &say_to(3)),
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 3, 0], &hold(0)),
+        ].concat();
+        esm.scripts.insert(601, ScriptRecord {
+            form_id: 601, edid: String::new(), script_type: 0, ref_count: 3,
+            compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![PLAYER_REF_ID, 71, 72],
+        });
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        ai.set_override_package(0, Some(951));
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let mut lines = Vec::new();
+        let mut stops = 0;
+        let mut done = Vec::new();
+        for frame in 0..55 {
+            let events = ai.step(0.05, 12.0, Vec3::X, true, None, &scene, &esm, &rpg, &mut live);
+            stops += events.patrol_arrivals.len();
+            for lifecycle in &events.package_lifecycle {
+                if lifecycle.kind == crate::radiant::PackageLifecycleKind::Done { done.push(frame); }
+            }
+            let mut out = dir.apply_radiant_events(&events, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::X, 12.0);
+            out.merge(dir.step(0.05, 12.0, Vec3::X, &scene, &esm, &mut rpg, &mut ai, &mut live));
+            for speech in out.speech_starts {
+                assert_eq!((speech.speaker_ref_id, speech.target_ref_id), (actor, Some(PLAYER_REF_ID)));
+                lines.push(speech.topic_id);
+                dir.sync_speech_audio(speech.info_form_id, speech.response_num, 0.9);
+            }
+            if frame < 35 { assert_eq!(rpg.script_locals[&(actor, RESTRAINED_SLOT)], 1.0); }
+        }
+        assert_eq!(stops, 1);
+        assert_eq!(lines, [71, 72]);
+        assert!(done.len() == 1 && done[0] > 35);
+        assert_eq!(rpg.script_locals[&(actor, RESTRAINED_SLOT)], 0.0);
+        for other in [502, 503, 801, PLAYER_REF_ID] {
+            assert!(!rpg.script_locals.contains_key(&(other, RESTRAINED_SLOT)));
+        }
+    }
+
+    #[test]
     fn weapon_on_hit_sees_the_exact_impact_ref_without_a_victim_script() {
         use crate::combat::test_support::{pistol, WEAP_PISTOL};
         use crate::script::{FN_GET_CONTAINER, FN_GET_OWNER_LAST_TARGET};
@@ -6249,6 +6471,84 @@ mod tests {
             director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
+        }
+    }
+
+    #[test]
+    fn disabled_activators_wake_only_themselves_and_keep_forced_activation_separate() {
+        use crate::scene::{ActivatorInstance, SceneMarker};
+        use crate::script::{FN_ENABLE, FN_GET_LINKED_REF, FN_SET_DESTROYED, FN_UNLOCK};
+        use openbryo_formats::esm::{BaseObject, FurnitureKind, SCRV_REF_TAG};
+        let (mut esm, mut scene) = empty_test_world();
+        let destroyed = |flag| statement(FN_SET_DESTROYED, &[1, 0, b'n', flag, 0, 0, 0]);
+        let enable = statement(FN_ENABLE, &[0, 0]);
+        let linked = assign_call(b'f', 1, FN_GET_LINKED_REF, &[]);
+        let load = event_block(BLOCK_ON_LOAD, &[], &destroyed(1));
+        let game = event_block(BLOCK_GAME_MODE, &[], &[
+            enable.clone(), destroyed(0), linked, vec![0x1c, 0, 1, 0], enable.clone(),
+        ].concat());
+        let activate = event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_UNLOCK, &[0, 0]));
+        let dotted = event_block(BLOCK_GAME_MODE, &[], &[vec![0x1c, 0, 1, 0], enable].concat());
+        for (base, bytecode) in [(11, [load.clone(), game].concat()), (12, [load, dotted, activate].concat())] {
+            esm.base_objects.insert(base, BaseObject {
+                form_id: base, sig: *b"ACTI", edid: String::new(), full_name: "Relay".into(),
+                desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+                close_sound_id: None, script_id: Some(base + 10), furn_marker_flags: 0,
+            });
+            esm.scripts.insert(base + 10, ScriptRecord {
+                form_id: base + 10, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![],
+                refs: vec![SCRV_REF_TAG | 1],
+            });
+        }
+        for (id, base) in [(101, 11), (102, 11), (103, 11), (104, 12)] {
+            scene.activators.push(ActivatorInstance {
+                form_id: id, base_id: base, edid: String::new(), name: "Relay".into(),
+                pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+            });
+            scene.markers.push(SceneMarker {
+                form_id: id, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.,
+                is_furniture: false, furniture_kind: FurnitureKind::Other, linked_ref_id: Some(id + 100),
+                is_patrol_point: false, patrol_idle_secs: None,
+            });
+            esm.initially_disabled_refs.extend([id, id + 100]);
+        }
+        esm.initially_disabled_refs.insert(900);
+        esm.enable_parents.insert(102, (900, false));
+        for streamed in [false, true] {
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::default();
+            let mut rpg = RpgState::default();
+            rpg.disabled_refs.insert(103);
+            if !streamed {
+                dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+                assert_eq!(rpg.destroyed_refs, HashSet::from([101]));
+            }
+            dir.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(dir.fired_onload.contains(&101));
+            assert!(rpg.destroyed_refs.is_empty());
+            assert_eq!(rpg.enabled_refs, HashSet::from([101, 201]));
+            rpg.set_ref_enabled(&esm, 101, false);
+            dir.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(!rpg.is_ref_enabled(&esm, 101));
+            dir.on_activate(104, 12, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai,
+                &mut [], Vec3::ZERO, 12.0);
+            assert!(rpg.unlocked_refs.is_empty());
+            let mut request = |rpg: &mut RpgState, scripted| {
+                let mut report = ScriptExecReport::default();
+                report.activate_requests.push((104, PLAYER_REF_ID, scripted));
+                dir.ingest_external_report(report, &scene, &esm, rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+            };
+            request(&mut rpg, false);
+            assert!(rpg.unlocked_refs.is_empty());
+            request(&mut rpg, true);
+            assert!(rpg.unlocked_refs.remove(&104));
+            rpg.destroyed_refs.insert(104);
+            request(&mut rpg, true);
+            rpg.destroyed_refs.remove(&104);
+            rpg.disabled_refs.insert(104);
+            request(&mut rpg, true);
+            assert!(rpg.unlocked_refs.is_empty());
         }
     }
 
@@ -6463,6 +6763,60 @@ mod tests {
         ScriptVm::execute(&statement(FN_SET_TALKING_ACTIVATOR_ACTOR, &[]), &[], &esm, &mut rpg, &ctx);
         assert_eq!(rpg.talking_activator_actor(DEVICE), None);
         assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).is_none());
+    }
+
+    #[test]
+    fn weapon_fire_requires_a_committed_volley_and_does_not_depend_on_hits() {
+        use crate::combat::{test_support, PlayerAttack};
+        use crate::script::{BLOCK_ON_FIRE, FN_GET_CONTAINER, FN_SHOW_MESSAGE};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, scene) = empty_test_world();
+        let mut gun = test_support::pistol();
+        let id = gun.form_id;
+        gun.combat.projectile_count = 7;
+        esm.weapons.insert(id, gun);
+        esm.base_objects.insert(id, BaseObject {
+            form_id: id, sig: *b"WEAP", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(100), furn_marker_flags: 0,
+        });
+        let bytecode = event_block(BLOCK_ON_FIRE, &[], &[
+            assign_call(b's', 1, FN_GET_CONTAINER, &[]),
+            statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 1, 0]),
+        ].concat());
+        esm.scripts.insert(100, ScriptRecord {
+            form_id: 100, edid: String::new(), script_type: 0, ref_count: 1,
+            compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![], refs: vec![101],
+        });
+        let mut dir = ScriptDirector::new();
+        let mut state = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        state.add_item(&esm, id, 1);
+        state.equipped_weapon = Some(id);
+        state.ammo_in_clip.insert(id, 1);
+        let preview = |e: &EsmIndex, r: &RpgState| PlayerAttack::equipped(e, r, false, crate::rpg::StealthMovementKind::Still);
+        let attack = preview(&esm, &state);
+        assert_eq!(attack.pellets, 7);
+        assert!(dir.block_type_counts.is_empty());
+        let event = dir.commit_player_attack(attack, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).unwrap();
+        assert_eq!(state.ammo_in_clip[&id], 0);
+        assert_eq!(event.queued_messages, [101]);
+        assert_eq!(state.script_locals[&(id, 1)], PLAYER_REF_ID as f32);
+        assert!(dir.commit_player_attack(attack, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 1);
+        let event = dir.on_weapon_fire(Some(id), 909, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(state.script_locals[&(id, 1)], 909.0);
+        assert_eq!(event.queued_messages, [101]);
+        let weapon = esm.weapons.get_mut(&id).unwrap();
+        weapon.combat.ammo_use = 0;
+        weapon.base_damage = 0;
+        let remote = preview(&esm, &state);
+        assert_eq!(remote.pellets, 0);
+        assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_some());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
+        state.equipped_weapon = None;
+        assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
     }
 
     #[test]

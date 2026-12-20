@@ -44,6 +44,7 @@ pub(super) struct Pilot {
     motel_leg: usize,
     boulder_leg: usize,
     freeside_leg: usize,
+    cove_leg: usize,
     witness_room: Option<u32>,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
@@ -287,10 +288,17 @@ impl Pilot {
                 return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
-                // Manny has a perk-gated reply about the Khans. Choose it at
-                // level two if offered, then use later perks for protection.
-                let next = ["ConfirmedBachelor", "Toughness"]
-                    .into_iter()
+                // The NCR route also needs earned Medicine points after the
+                // casino. Educated adds two points on each later level-up.
+                let wish: &[&str] = if plan.route == Route::Ncr && v.rpg.level == 5 {
+                    &["SwiftLearner", "Toughness"]
+                } else if plan.route == Route::Ncr {
+                    &["ConfirmedBachelor", "Educated", "Toughness"]
+                } else {
+                    &["ConfirmedBachelor", "Toughness"]
+                };
+                let next = wish
+                    .iter()
                     .find_map(|edid| {
                         lu.esm_perks.iter().position(|row| {
                             v.esm
@@ -546,12 +554,14 @@ impl Pilot {
         }
         self.vats_wait -= dt;
         let obj = objective(v, q);
+        let fort_bound = travel::to_cove(v, q);
         let travelling = !w.scene.is_interior
             && w.world_edid == "WastelandNV"
-            && matches!(
-                (q.edid.as_str(), obj.map(|o| o.index)),
-                ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMS23", Some(10))
-            );
+            && (fort_bound
+                || matches!(
+                    (q.edid.as_str(), obj.map(|o| o.index)),
+                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMS23", Some(10))
+                ));
         self.last_meal -= dt;
         if (travelling || q.edid == "VMQTops")
             && v.rpg.hp < v.rpg.max_hp * 0.75
@@ -590,6 +600,7 @@ impl Pilot {
             self.level_menu_attempts = 0;
         }
         if ((q.edid == "VMQ01" && w.scene.is_interior)
+            || fort_bound
             || matches!(q.edid.as_str(), "VMQTops" | "VMS23"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
@@ -650,7 +661,8 @@ impl Pilot {
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
-            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops" | "VMS23")
+            let under_fire = (fort_bound
+                || matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops" | "VMS23"))
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)
@@ -662,7 +674,7 @@ impl Pilot {
                 && pad.lt > 0.35
                 && w.runtimes.iter().zip(&w.scene.actors).any(|(a, actor)| {
                     a.form_id == rid
-                        && !actor.is_creature
+                        && (fort_bound || !actor.is_creature)
                         && a.hostile
                         && dist(a.pos, w.player.foot_pos) < 980.0
                 })

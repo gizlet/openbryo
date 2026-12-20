@@ -170,6 +170,7 @@ pub const FN_EQUIP_ITEM: u16 = 0x10EE;
 pub const FN_UNEQUIP_ITEM: u16 = 0x10EF;
 pub const FN_SET_UNCONSCIOUS: u16 = 0x10F1;
 pub const FN_GET_UNCONSCIOUS: u16 = 0x10F2;
+pub(crate) const RESTRAINED_SLOT: u16 = 0xFF16;
 pub const FN_SET_RESTRAINED: u16 = 0x10F3;
 pub const FN_GET_RESTRAINED: u16 = 0x10F4;
 pub const FN_FORCE_ACTOR_VALUE: u16 = 0x110E;
@@ -1173,16 +1174,17 @@ impl ArgVal {
 }
 
 /// Walk instruction boundaries, including statements inside Begin blocks.
-/// OP_REF has a two-byte operand in place of the usual payload length.
-fn statements(mut code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    std::iter::from_fn(move || {
-        let header = code.get(..4)?;
-        let op = u16_le(header, 0);
-        let size = if op == OP_REF { 0 } else { u16_le(header, 2) as usize };
-        let payload = code.get(4..4 + size)?;
-        code = &code[4 + size..];
-        Some((op, payload))
-    })
+fn statements(code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    openbryo_formats::esm::scda_statements(code).map(|(op, _, args)| (op, args))
+}
+
+/// Test the block header, not bytes inside a string, argument or expression.
+pub fn has_fire_event(esm: &EsmIndex, weapon: u32) -> bool {
+    esm.resolve_object_script(weapon)
+        .and_then(|id| esm.scripts.get(&id))
+        .is_some_and(|script| statements(&script.bytecode).any(|(op, args)| {
+            op == OP_BEGIN && args.len() >= 6 && u16_le(args, 0) == BLOCK_ON_FIRE
+        }))
 }
 
 /// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.
@@ -2921,10 +2923,10 @@ fn exec_builtin_call(
         FN_GET_UNCONSCIOUS => *rpg.script_locals.get(&(effective_target, 0xFF15)).unwrap_or(&0.0) as f64,
         FN_SET_RESTRAINED => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
-            rpg.script_locals.insert((effective_target, 0xFF16), v as f32);
+            rpg.script_locals.insert((effective_target, RESTRAINED_SLOT), v as f32);
             0.0
         }
-        FN_GET_RESTRAINED => *rpg.script_locals.get(&(effective_target, 0xFF16)).unwrap_or(&0.0) as f64,
+        FN_GET_RESTRAINED => *rpg.script_locals.get(&(effective_target, RESTRAINED_SLOT)).unwrap_or(&0.0) as f64,
         FN_SET_PLAYER_TEAMMATE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.script_locals.insert((effective_target, 0xFF17), v as f32);
@@ -6209,6 +6211,9 @@ fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
     for item in esm.terminals.values().flat_map(|term| &term.items) {
         visit(&item.result_script);
     }
+    for sc in esm.patrol.actions.values().filter_map(|a| a.script.as_ref()) {
+        visit(&sc.bytecode);
+    }
     for pk in esm.packages.values() {
         for sc in [
             pk.on_begin_script.as_ref(),
@@ -6224,7 +6229,7 @@ fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
 }
 
 /// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
-/// result scripts, `TERM` menu entries, and `PACK` `POBA`/`POEA`/`POCA` scripts. These counts describe static
+/// result scripts, `TERM` menu entries, `XPPA` patrol points and `PACK` lifecycle scripts. These counts describe static
 /// dispatch, independent of runtime data availability or the branches actually executed.
 pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
     let mut total_blobs = 0usize;

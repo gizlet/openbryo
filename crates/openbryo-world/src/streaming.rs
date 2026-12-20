@@ -1100,6 +1100,9 @@ impl WorldStreamer {
                 None,
             );
             if !init_enabled {
+                if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
+                    activators.push(act);
+                }
                 if refr_aabb.is_some() {
                     try_promote_scripted_target_bottle(
                         esm,
@@ -1291,7 +1294,12 @@ impl WorldStreamer {
                     extra_water_planes.push(wp);
                 }
             }
-            batches.extend(ch.batches.iter().cloned());
+            for batch in &ch.batches {
+                if batch.material.visibility_ref != 0 {
+                    collider.set_ref_disabled(batch.material.visibility_ref, true);
+                }
+                batches.push(batch.clone());
+            }
             for &([v0, v1, v2], mat, rid) in &ch.collider_tris {
                 collider.add_triangle_tagged(v0, v1, v2, mat, rid);
             }

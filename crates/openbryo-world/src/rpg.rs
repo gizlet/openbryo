@@ -5581,6 +5581,8 @@ pub struct CombatTickEvents {
     pub player_damage_taken: f32,
     pub attacker_name: Option<String>,
     pub tracers: Vec<TracerEvent>,
+    /// (shooter reference, weapon base) for committed scripted shots, including misses.
+    pub scripted_shots: Vec<(u32, u32)>,
     /// `(actor_idx, ref, name)` of actors killed by NPC fire this tick.
     pub npc_kills: Vec<(usize, u32, String)>,
     /// Milestone M12: per-hit player damage with the geometrically resolved limb.
@@ -6097,6 +6099,13 @@ pub fn step_actors_ai_rpg(
 
             if has_los && target_dist <= fire_range && rt.attack_cooldown <= 0.0 {
                 rt.state = ActorAiState::Attack;
+                if let Some(index) = esm.filter(|index| crate::script::has_fire_event(index, weap.form_id)) {
+                    events.scripted_shots.push((actor.form_id, weap.form_id));
+                    if crate::combat::is_scripted_device(index, weap) {
+                        rt.attack_cooldown = crate::combat::refire_interval(weap);
+                        continue;
+                    }
+                }
                 let arm_cond = rt.limb_conditions[Limb::LeftArm.index()].min(rt.limb_conditions[Limb::RightArm.index()]);
                 let penalty = esm.map_or(0.0, |e| crate::combat::requirement_penalty(e, weap, profile.special[0], profile.weapon_skill));
                 let spread = crate::combat::weapon_spread_deg(esm, weap, profile.weapon_skill, arm_cond) * (1.0 + penalty);

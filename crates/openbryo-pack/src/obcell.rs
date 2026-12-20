@@ -1578,6 +1578,19 @@ fn decode_cell(
                     ".obcell v17 contains static mesh instances but statics.obstm is absent".into(),
                 )
             })?;
+            // A scripted, initially hidden ACTI and its linked placement must
+            // remain independently drawable when GameMode changes visibility.
+            let mut script_refs: HashSet<u32> = activators.iter().filter_map(|a| {
+                static_instances.iter().any(|i| i.initially_disabled && i.refr_form_id == a.form_id)
+                    .then_some(a.form_id)
+            }).collect();
+            for a in &activators {
+                if script_refs.contains(&a.form_id) {
+                    if let Some(link) = markers.iter().find(|m| m.form_id == a.form_id).and_then(|m| m.linked_ref_id) {
+                        script_refs.insert(link);
+                    }
+                }
+            }
             let inst_active = |inst: &StaticMeshInstance| -> bool {
                 if let Some(pred) = is_enabled {
                     inst.refr_form_id == 0 || pred(inst.refr_form_id)
@@ -1645,7 +1658,10 @@ fn decode_cell(
             }
 
             for inst in &static_instances {
-                if !inst_active(inst) {
+                let visibility_ref = if inst.initially_disabled && script_refs.contains(&inst.refr_form_id) {
+                    inst.refr_form_id
+                } else { 0 };
+                if visibility_ref == 0 && !inst_active(inst) {
                     continue;
                 }
                 let mesh = sp.get(inst.mesh_id)?;
@@ -1805,6 +1821,7 @@ fn decode_cell(
                         sb.layer,
                     );
                     let mut material_key = sb.material.key();
+                    material_key.visibility_ref = visibility_ref;
                     if let Some(target) = &mut material_key.texture_target {
                         target.reference = inst.refr_form_id;
                     }
@@ -1831,6 +1848,7 @@ fn decode_cell(
                         max_draw_dist,
                         material: {
                             let mut material = sb.material.clone();
+                            material.visibility_ref = visibility_ref;
                             if let Some(target) = &mut material.texture_target {
                                 target.reference = inst.refr_form_id;
                             }
@@ -1894,7 +1912,13 @@ fn decode_cell(
             sort_rebatched(&mut out);
             out
         };
-        let collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+        let mut collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+        for batch in &batches {
+            let id = batch.material.visibility_ref;
+            if id != 0 && !is_enabled.is_some_and(|pred| pred(id)) {
+                collider.set_ref_disabled(id, true);
+            }
+        }
         (batches, collider)
     } else {
         (unique_batches, legacy_collider.unwrap_or_default())
@@ -2763,6 +2787,7 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
         let max_draw_dist = r.read_f32()?;
         let material = if has_material {
             MaterialProps {
+                visibility_ref: 0,
                 texture_target: None,
                 normal_map: r.read_opt_str()?,
                 glow_map: r.read_opt_str()?,
@@ -4039,6 +4064,31 @@ mod tests {
         .unwrap();
         assert!(all_on.stats.total_triangles > unfiltered.stats.total_triangles);
         assert!(unfiltered.stats.total_triangles > only_first.stats.total_triangles);
+
+        // A dormant ACTI and its XLKR keep separate geometry and collision
+        // state even when both reference the same shared mesh. An unrelated
+        // disabled instance must still be omitted by the normal filter.
+        let mut scripted = v17_scene.clone();
+        for inst in &mut gated { inst.initially_disabled = true; }
+        let device = gated[0].refr_form_id;
+        let linked = gated[1].refr_form_id;
+        scripted.activators.push(ActivatorInstance {
+            form_id: device, base_id: 11, edid: String::new(), name: "Relay".into(),
+            pos: Vec3::from_array(gated[0].pos), aabb: local_aabb, is_radio: false, radio_starts_on: false,
+        });
+        scripted.markers.push(SceneMarker {
+            form_id: device, edid: String::new(), pos: Vec3::from_array(gated[0].pos), rot_z: 0.,
+            is_furniture: false, furniture_kind: FurnitureKind::Other, linked_ref_id: Some(linked),
+            is_patrol_point: false, patrol_idle_secs: None,
+        });
+        let bytes = encode_scene_with_statics(&scripted, &gated, Some(&item_refs), &[]);
+        let off = decode_scene_with_statics_filtered(&bytes, Some(&pack), |_| false).unwrap();
+        let refs: HashSet<_> = off.batches.iter().map(|b| b.material.visibility_ref).collect();
+        assert_eq!(refs, HashSet::from([device, linked]));
+        assert_eq!(off.markers[0].linked_ref_id, Some(linked));
+        assert!(off.collider.is_ref_disabled(device) && off.collider.is_ref_disabled(linked));
+        let on = decode_scene_with_statics_filtered(&bytes, Some(&pack), |id| id == linked).unwrap();
+        assert!(on.collider.is_ref_disabled(device) && !on.collider.is_ref_disabled(linked));
 
         let _ = fs::remove_file(&obstm_path);
     }

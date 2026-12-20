@@ -319,12 +319,22 @@ pub struct PortalTransitionEvent {
     pub door_sound_path: Option<String>,
 }
 
+/// A placed patrol marker was reached by this actor. Executed after PACK
+/// startup in the actor's context, before the next movement decision.
+#[derive(Clone, Copy, Debug)]
+pub struct PatrolArrival {
+    pub actor_ref_id: u32,
+    pub actor_base_id: u32,
+    pub marker_ref_id: u32,
+}
+
 /// Output events emitted from a single `RadiantAiState::step` call.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
     pub force_greets: Vec<ForceGreetEvent>,
     pub package_scripts: Vec<PackageScriptEvent>,
+    pub patrol_arrivals: Vec<PatrolArrival>,
     /// Actor `SCRI` package lifecycle transitions (`OnPackageStart`, `OnPackageDone`, `OnPackageEnd`, `OnPackageChange`).
     pub package_lifecycle: Vec<PackageLifecycleEvent>,
     /// Cross-cell `XTEL` door crossings executed by Radiant AI NPCs walking out of the current scene.
@@ -363,7 +373,7 @@ struct RadiantActorState {
     last_progress_pos: Vec3,
     patrol_chain: Vec<usize>,
     patrol_cursor: usize,
-    patrol_seed_ref: Option<u32>,
+    patrol_dwell: Option<f32>,
     claimed_furniture_idx: Option<usize>,
     seated_furniture_ref_id: Option<u32>,
     is_seated: bool,
@@ -401,7 +411,7 @@ impl RadiantActorState {
             last_progress_pos: initial_pos,
             patrol_chain: Vec::new(),
             patrol_cursor: 0,
-            patrol_seed_ref: None,
+            patrol_dwell: None,
             claimed_furniture_idx: None,
             seated_furniture_ref_id: None,
             is_seated: false,
@@ -429,7 +439,7 @@ impl RadiantActorState {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    /// Travel and escort finish upon reaching their destination. Their POEA may
+    /// Travel, escort and finite patrols finish on arrival or after the last dwell. POEA may
     /// change the condition that selects the next package, so waiting for a
     /// package switch would keep the completed package selected indefinitely.
     fn finish_route(
@@ -443,7 +453,7 @@ impl RadiantActorState {
             return;
         }
         self.pack_done_emitted = true;
-        if matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT) {
+        if matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_PATROL) {
             if let Some(script) = &pack.on_end_script {
                 events.package_scripts.push(PackageScriptEvent {
                     actor_ref_id: actor.form_id,
@@ -795,7 +805,7 @@ impl RadiantAiState {
                 if let Some(old_pid) = self.actors[i].active_pack_id {
                     if let Some(old_pack) = esm.packages.get(&old_pid) {
                         let ended_at_arrival = self.actors[i].pack_done_emitted
-                            && matches!(old_pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT);
+                            && matches!(old_pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_PATROL);
                         if let Some(sc) = old_pack.on_end_script.as_ref().filter(|_| !ended_at_arrival) {
                             events.package_scripts.push(PackageScriptEvent {
                                 actor_ref_id: actor.form_id,
@@ -844,6 +854,9 @@ impl RadiantAiState {
                 self.actors[i].waiting_for_player = false;
                 self.actors[i].forcegreet_done = false;
                 self.actors[i].pack_done_emitted = false;
+                self.actors[i].patrol_chain.clear();
+                self.actors[i].patrol_cursor = 0;
+                self.actors[i].patrol_dwell = None;
                 self.actors[i].is_seated = false;
                 self.actors[i].seated_furniture_ref_id = None;
                 self.actors[i].claimed_furniture_idx = None;
@@ -921,7 +934,9 @@ impl RadiantAiState {
 
             match pack_type {
                 PACK_TYPE_PATROL => {
-                    self.step_patrol(i, dt, loc_ref_id, actor, rt, scene);
+                    if let Some(pack) = chosen_pack {
+                        self.step_patrol(i, dt, pack, actor, rt, scene, esm, rpg, &mut events);
+                    }
                 }
                 PACK_TYPE_TRAVEL | PACK_TYPE_GUARD | PACK_TYPE_USE_ITEM_AT => {
                     let target_furn_id = loc_ref_id
@@ -1443,138 +1458,117 @@ impl RadiantAiState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_patrol(
         &mut self,
-        actor_idx: usize,
+        i: usize,
         dt: f32,
-        seed_ref: Option<u32>,
+        pack: &PackageRecord,
         actor: &ActorInstance,
         rt: &mut ActorRuntime,
         scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        events: &mut RadiantTickEvents,
     ) {
-        if self.actors[actor_idx].patrol_chain.is_empty()
-            || self.actors[actor_idx].patrol_seed_ref != seed_ref
-        {
-            let chain = self.build_patrol_chain(seed_ref, rt.home_pos, scene);
-            self.actors[actor_idx].patrol_chain = chain;
-            self.actors[actor_idx].patrol_cursor = 0;
-            self.actors[actor_idx].patrol_seed_ref = seed_ref;
-            self.actors[actor_idx].clear_path();
-            // Allow a short orientation pause before starting the circuit.
-            self.actors[actor_idx].pause_timer = 0.25;
-        }
-
-        if self.actors[actor_idx].patrol_chain.is_empty() {
-            // Fallback to wide NavMesh sandbox if no patrol markers exist in this scene.
-            let empty_claims = HashSet::new();
-            self.step_sandbox(actor_idx, dt, rt.home_pos, 480.0, &empty_claims, actor, rt, scene);
+        rt.state = ActorAiState::Idle;
+        if self.actors[i].pack_done_emitted {
             return;
         }
-
-        if self.actors[actor_idx].pause_timer > 0.0 {
-            self.actors[actor_idx].pause_timer = (self.actors[actor_idx].pause_timer - dt).max(0.0);
-            rt.state = ActorAiState::Idle;
-            return;
-        }
-
-        let cursor = self.actors[actor_idx].patrol_cursor % self.actors[actor_idx].patrol_chain.len();
-        let marker_idx = self.actors[actor_idx].patrol_chain[cursor];
-        let marker = &scene.markers[marker_idx];
-        let goal = marker.pos;
-
-        if horiz_dist(rt.pos, goal) <= 48.0 {
-            let idle_secs = marker.patrol_idle_secs.unwrap_or(2.2).clamp(1.0, 6.0);
-            self.actors[actor_idx].pause_timer = idle_secs;
-            self.actors[actor_idx].patrol_cursor =
-                (cursor + 1) % self.actors[actor_idx].patrol_chain.len();
-            self.actors[actor_idx].clear_path();
-            rt.state = ActorAiState::Idle;
-            return;
-        }
-
-        self.ensure_path_to(actor_idx, rt.pos, goal, dt);
-        let speed = if actor.is_creature { 118.0 } else { 104.0 };
-        self.advance_along_path(actor_idx, dt, speed, actor, rt, &scene.collider);
-    }
-
-    fn build_patrol_chain(
-        &self,
-        seed_ref: Option<u32>,
-        home_pos: Vec3,
-        scene: &Scene,
-    ) -> Vec<usize> {
-        let mut chain = Vec::new();
-        let mut visited = HashSet::new();
-
-        let start_idx = seed_ref
-            .and_then(|id| self.marker_by_id.get(&id).copied())
-            .or_else(|| {
-                self.patrol_indices
-                    .iter()
-                    .copied()
-                    .min_by(|&a, &b| {
-                        horiz_dist(scene.markers[a].pos, home_pos)
-                            .total_cmp(&horiz_dist(scene.markers[b].pos, home_pos))
+        let held = rpg.script_locals.get(&(actor.form_id, crate::script::RESTRAINED_SLOT))
+            .is_some_and(|&v| v != 0.0);
+        if self.actors[i].patrol_chain.is_empty() {
+            let seed = match pack.location {
+                Some(loc) if loc.loc_type == 0 => self.marker_by_id.get(&loc.loc_id).copied(),
+                Some(loc) if loc.loc_type == 6 => esm.patrol.actor_links.get(&actor.form_id)
+                    .and_then(|id| self.marker_by_id.get(id)).copied(),
+                Some(loc) if matches!(loc.loc_type, 2 | 3) => {
+                    let pos = if loc.loc_type == 2 { self.actors[i].package_origin } else { rt.home_pos };
+                    self.patrol_indices.iter().copied().filter(|&idx| {
+                        let m = &scene.markers[idx];
+                        m.is_patrol_point && (loc.radius <= 0 || horiz_dist(m.pos, pos) <= loc.radius as f32)
+                    }).min_by(|&a, &b| {
+                        horiz_dist(scene.markers[a].pos, pos).total_cmp(&horiz_dist(scene.markers[b].pos, pos))
                     })
-            });
-
-        let Some(mut cur_idx) = start_idx else {
-            return chain;
-        };
-
-        for _ in 0..32 {
-            if !visited.insert(cur_idx) {
-                break;
-            }
-            chain.push(cur_idx);
-            let cur = &scene.markers[cur_idx];
-            if let Some(next_id) = cur.linked_ref_id {
-                if let Some(&next_idx) = self.marker_by_id.get(&next_id) {
-                    cur_idx = next_idx;
-                    continue;
                 }
+                _ => None,
+            };
+            let Some(mut idx) = seed else {
+                // Retain ordinary sandbox motion for a location-only package
+                // without nearby points. Never substitute for a missing link.
+                if !held && pack.location.is_some_and(|loc| matches!(loc.loc_type, 2 | 3)) {
+                    self.step_sandbox(i, dt, rt.home_pos, 480.0, &HashSet::new(), actor, rt, scene);
+                }
+                return;
+            };
+            // Only follow XLKR. Proximity cannot establish the next stop and
+            // might run another actor's result script in the current actor.
+            let mut seen = HashSet::new();
+            while seen.insert(idx) {
+                self.actors[i].patrol_chain.push(idx);
+                let Some(next) = scene.markers[idx].linked_ref_id.and_then(|id| self.marker_by_id.get(&id))
+                    else { break };
+                idx = *next;
             }
-            // Linked ref exited the loaded cell ring — hop to another nearby unvisited patrol point
-            // in the same scene (e.g. Victor's second half of Goodsprings circuit) before looping!
-            let cur_pos = cur.pos;
-            let next_in_scene = self
-                .patrol_indices
-                .iter()
-                .copied()
-                .filter(|idx| {
-                    !visited.contains(idx)
-                        && scene.markers[*idx].is_patrol_point
-                        && horiz_dist(scene.markers[*idx].pos, cur_pos) < 3200.0
-                })
-                .min_by(|&a, &b| {
-                    horiz_dist(scene.markers[a].pos, cur_pos)
-                        .total_cmp(&horiz_dist(scene.markers[b].pos, cur_pos))
-                });
-            if let Some(ni) = next_in_scene {
-                cur_idx = ni;
+        }
+
+        let st = &mut self.actors[i];
+        if let Some(remaining) = &mut st.patrol_dwell {
+            *remaining = (*remaining - dt).max(0.0);
+            // A SayToDone block may release the restraint or queue another
+            // response. Let the director handle it before advancing the route.
+            if *remaining > 1e-6 || held || rpg.world_snapshot.condition_frame()
+                .and_then(|f| f.speech).is_some_and(|s| s.speaker == actor.form_id) {
+                return;
+            }
+            let marker = &scene.markers[st.patrol_chain[st.patrol_cursor]];
+            if st.patrol_cursor + 1 < st.patrol_chain.len() {
+                st.patrol_cursor += 1;
             } else {
-                break;
+                let next = match marker.linked_ref_id {
+                    Some(id) => {
+                        // An unloaded link is neither a loop nor a completed route.
+                        let Some(next) = st.patrol_chain.iter().position(|&idx| scene.markers[idx].form_id == id)
+                            else { return };
+                        next
+                    }
+                    None => 0,
+                };
+                if esm.patrol.repeatable.get(&pack.form_id) == Some(&false) {
+                    st.finish_route(actor, Some(pack), events);
+                    return;
+                }
+                // A zero-duration single point is still just one arrival while
+                // the actor stands on it, even on a repeatable package.
+                if next == st.patrol_cursor && marker.patrol_idle_secs.unwrap_or_default() == 0.0
+                    && rt.pos.sub(marker.pos).length() <= 48.0 {
+                    return;
+                }
+                st.patrol_cursor = next;
             }
+            st.patrol_dwell = None;
         }
-
-        // If chain only had 1 in-scene point, include any other nearby patrol markers so the actor moves.
-        if chain.len() == 1 {
-            let origin = scene.markers[chain[0]].pos;
-            let mut extras: Vec<(f32, usize)> = self
-                .patrol_indices
-                .iter()
-                .copied()
-                .filter(|&idx| idx != chain[0])
-                .map(|idx| (horiz_dist(scene.markers[idx].pos, origin), idx))
-                .filter(|&(d, _)| d >= 120.0 && d <= 2600.0)
-                .collect();
-            extras.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, idx) in extras.into_iter().take(5) {
-                chain.push(idx);
+        let marker = &scene.markers[st.patrol_chain[st.patrol_cursor]];
+        if held || !rpg.is_ref_enabled(esm, marker.form_id) {
+            return;
+        }
+        let goal = marker.pos;
+        if rt.pos.sub(goal).length() <= 48.0 {
+            st.clear_path();
+            st.patrol_dwell = Some(marker.patrol_idle_secs.unwrap_or(0.0));
+            // An editor/current-location search supplies a movement goal only.
+            // Running a placed script requires a specific reference or actor link.
+            if pack.location.is_some_and(|loc| matches!(loc.loc_type, 0 | 6))
+                && esm.patrol.actions.contains_key(&marker.form_id) {
+                events.patrol_arrivals.push(PatrolArrival {
+                    actor_ref_id: actor.form_id, actor_base_id: actor.base_id, marker_ref_id: marker.form_id,
+                });
             }
+            return;
         }
-
-        chain
+        self.ensure_path_to(i, rt.pos, goal, dt);
+        let speed = if actor.is_creature { 118.0 } else { 104.0 };
+        self.advance_along_path(i, dt, speed, actor, rt, &scene.collider);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2603,6 +2597,102 @@ mod tests {
         assert_eq!(goal(&esm), Some(Vec3::new(16000.0, -8100.0, 2.0)));
         esm.persistent_positions.insert(79, [f32::NAN, -8100.0, 2.0]);
         assert_eq!(goal(&esm), None);
+    }
+
+    #[test]
+    fn patrol_respects_fractional_and_long_dwell_and_only_follows_authored_links() {
+        use openbryo_formats::esm::PatrolAction;
+        let mut esm = crate::portal::make_two_interior_esm();
+        let origin = Vec3::new(300.0, 200.0, 0.0);
+        let marker = |form_id, next, seconds| SceneMarker {
+            form_id, edid: String::new(), pos: origin, rot_z: 0.0, is_furniture: false,
+            furniture_kind: FurnitureKind::Other, linked_ref_id: next,
+            patrol_idle_secs: Some(seconds), is_patrol_point: true,
+        };
+        let actor = make_test_actor(400, 401, "Guard", "Guard", origin);
+        let scene = make_test_scene("room", vec![actor], vec![
+            marker(82, Some(83), 0.0), // An unrelated point links into this patrol.
+            marker(81, Some(83), 0.5), marker(83, None, 8.0),
+        ]);
+        for id in [81, 82, 83] {
+            esm.patrol.actions.insert(id, PatrolAction { topic: Some(970), ..Default::default() });
+        }
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        for (id, kind, seed, repeat) in [(65, 0, 81, false), (66, 6, 0, true), (67, 0, 99, false)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_PATROL,
+                flags: 0, schedule: PackageSchedule::default(),
+                location: Some(PackageLocation { loc_type: kind, loc_id: seed, radius: 0 }),
+                target: None, conditions: vec![], on_begin_script: None,
+                on_end_script: Some(CompiledScript { bytecode: vec![0x19, 0, 0, 0], refs: vec![] }),
+                on_change_script: None,
+            });
+            esm.patrol.repeatable.insert(id, repeat);
+        }
+        esm.patrol.actor_links.insert(400, 81);
+        let tick = |ai: &mut RadiantAiState, live: &mut [ActorRuntime], rpg: &RpgState| {
+            ai.step(0.05, 12.0, origin, true, None, &scene, &esm, rpg, live)
+        };
+        ai.set_override_package(0, Some(65));
+        let mut stops = Vec::new();
+        let mut done = Vec::new();
+        for frame in 0..240 {
+            if frame == 4 { ai.evaluate_package_now(0); }
+            let events = tick(&mut ai, &mut live, &rpg);
+            for arrived in events.patrol_arrivals { stops.push((frame, arrived.marker_ref_id)); }
+            for event in events.package_lifecycle {
+                if event.kind == PackageLifecycleKind::Done { done.push(frame); }
+            }
+            assert_eq!(events.package_scripts.len(), usize::from(frame == 170));
+        }
+        assert_eq!(stops, [(0, 81), (10, 83)]);
+        assert_eq!(done, [170]);
+        ai.set_override_package(0, Some(66));
+        let mut stops = Vec::new();
+        for frame in 0..185 {
+            let events = tick(&mut ai, &mut live, &rpg);
+            assert!(events.package_scripts.is_empty(), "no duplicate POEA on switching packages");
+            for arrived in events.patrol_arrivals { stops.push((frame, arrived.marker_ref_id)); }
+        }
+        assert_eq!(stops, [(0, 81), (10, 83), (170, 81), (180, 83)]);
+        ai.set_override_package(0, Some(67));
+        assert!(tick(&mut ai, &mut live, &rpg).patrol_arrivals.is_empty());
+        ai.set_override_package(0, Some(65));
+        rpg.disabled_refs.insert(81);
+        assert!(tick(&mut ai, &mut live, &rpg).patrol_arrivals.is_empty());
+        rpg.disabled_refs.remove(&81);
+        assert_eq!(tick(&mut ai, &mut live, &rpg).patrol_arrivals[0].marker_ref_id, 81);
+    }
+
+    #[test]
+    fn patrol_rejects_guessed_arrivals_and_does_not_replay_zero_dwell_every_frame() {
+        let mut esm = crate::portal::make_two_interior_esm();
+        let pos = Vec3::new(300.0, 200.0, 0.0);
+        let marker = SceneMarker {
+            form_id: 81, edid: String::new(), pos, rot_z: 0.0, is_furniture: false,
+            furniture_kind: FurnitureKind::Other, linked_ref_id: None,
+            patrol_idle_secs: Some(0.0), is_patrol_point: true,
+        };
+        let scene = make_test_scene("room", vec![make_test_actor(51, 52, "A", "A", pos)], vec![marker]);
+        esm.patrol.actions.insert(81, openbryo_formats::esm::PatrolAction { topic: Some(101), ..Default::default() });
+        let rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        for (id, kind) in [(60, 2), (61, 6), (62, 0)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_PATROL, flags: 0,
+                schedule: PackageSchedule::default(), location: Some(PackageLocation { loc_type: kind, loc_id: 81, radius: 0 }),
+                target: None, conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+            });
+            esm.patrol.repeatable.insert(id, true);
+            ai.set_override_package(0, Some(id));
+            let arrivals: usize = (0..30).map(|_| {
+                ai.step(0.05, 12.0, pos, true, None, &scene, &esm, &rpg, &mut live).patrol_arrivals.len()
+            }).sum();
+            assert_eq!(arrivals, usize::from(kind == 0));
+        }
     }
 
     #[test]

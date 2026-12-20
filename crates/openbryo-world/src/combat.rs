@@ -861,6 +861,14 @@ impl ShotDamage {
     }
 }
 
+/// An equipped remote can play a firing animation and run OnFire without
+/// launching a damaging projectile. A zero damage field alone is insufficient.
+pub fn is_scripted_device(esm: &EsmIndex, weapon: &WeaponRecord) -> bool {
+    weapon.base_damage == 0 && weapon.projectile_id.is_none()
+        && !weapon.is_melee() && !is_thrown(weapon)
+        && crate::script::has_fire_event(esm, weapon.form_id)
+}
+
 /// Pure preview of one attack. Consume ammo and apply wear once, then roll the projectiles.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerAttack {
@@ -962,7 +970,7 @@ impl PlayerAttack {
             range,
             spread,
             speed_mult: stats.projectile_speed_mult * if is_thrown(w) { rpg.trait_throw_speed_mult() } else { 1.0 },
-            pellets,
+            pellets: if is_scripted_device(esm, w) { 0 } else { pellets },
             damage: ShotDamage::new(raw, pellets, ammo, Some(w)),
             crit_chance: chance * w.crit_mult.max(0.0) / rate,
             vats_bonus: stats.vats_hit_bonus,

@@ -316,6 +316,9 @@ impl VatsSession {
         rpg: &RpgState,
     ) -> Option<Self> {
         let attack = PlayerAttack::equipped(esm, rpg, true, crate::rpg::StealthMovementKind::Still);
+        if attack.pellets == 0 {
+            return None;
+        }
         let aim = VatsAim::new(esm, rpg, attack);
         let mut front_candidates: Vec<(bool, f32, usize)> = Vec::new();
         let mut any_candidates: Vec<(bool, f32, usize)> = Vec::new();

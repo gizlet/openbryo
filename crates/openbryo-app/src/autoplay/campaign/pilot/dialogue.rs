@@ -336,6 +336,12 @@ pub(super) fn conversation(
             }
             let mut rank = score(info, view, plan, id)?;
             let edid = topic.map_or("", |t| t.edid.as_str());
+            if super::travel::to_cove(view, &view.esm.quests[&id])
+                && s.speaker_ref_id == 0x12fcb4
+                && matches!(info.form_id, 0x133030 | 0x13a675)
+            {
+                rank = rank.max(24);
+            }
             if plan.route == Route::YesMan && s.speaker_ref_id == 0x1164fa {
                 // Ask about the chip before the general question about Benny.
                 // Both lead to the repeatable casino reward. Only this path also

@@ -323,7 +323,10 @@ impl Progress {
             11 => {
                 view.quest_done("VCG02")
                     && view.quest_done("VCG01")
-                    && (!shown(50) || done(50))
+                    && done(50)
+                    && done(60)
+                    && self.target_geckos.len() >= 8
+                    && !self.player_kills.is_empty()
                     && self.gecko_deaths == self.target_geckos
             }
             _ => false,

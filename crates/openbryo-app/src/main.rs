@@ -2715,6 +2715,12 @@ fn build_craft_ui(
 fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSet<u32> {
     let mut set = rpg.picked_up_refs.clone();
     set.extend(rpg.destroyed_refs.iter().copied());
+    for batch in &scene.batches {
+        let id = batch.material.visibility_ref;
+        if id != 0 && !rpg.is_ref_enabled(esm, id) {
+            set.insert(id);
+        }
+    }
     for it in &scene.world_items {
         if !rpg.is_ref_enabled(esm, it.form_id) {
             set.insert(it.form_id);
@@ -2732,6 +2738,12 @@ fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSe
 /// and currently open non-`XTEL` swinging doors in `scene` (synced to physical `open_progress > 0.35`).
 fn sync_collider_disabled_refs(scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState) {
     scene.collider.clear_disabled_refs();
+    for batch in &scene.batches {
+        let id = batch.material.visibility_ref;
+        if id != 0 && !rpg.is_ref_enabled(esm, id) {
+            scene.collider.set_ref_disabled(id, true);
+        }
+    }
     for &rid in rpg.disabled_refs.iter().chain(&rpg.destroyed_refs).chain(&rpg.picked_up_refs) {
         scene.collider.set_ref_disabled(rid, true);
     }
@@ -8453,6 +8465,8 @@ fn main() {
     while running {
         // This boundary follows the entire preceding tick, including every modal
         // pop and the title-screen `continue`. Only the input adapter is writable.
+        frame_meter.work = frame_meter::FrameWork::default();
+        let input_start = measure_route.then(Instant::now);
         let present = if let Some(driver) = driver.as_mut() {
             let view = || autoplay::View {
                 world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
@@ -8469,6 +8483,9 @@ fn main() {
                 }
             }
         } else { true };
+        if let Some(start) = input_start {
+            frame_meter.work.input = start.elapsed();
+        }
         let now = input.now_seconds(&window);
         if let Some(result) = saves.poll() {
             match result {
@@ -12338,9 +12355,15 @@ fn main() {
                 vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 12.0).max(0.0);
 
                 if session.executing {
+                    let firing_weapon = rpg.equipped_weapon;
                     let (ev, done) =
                         session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
+                        if firing_weapon.is_some_and(|id| openbryo_world::script::has_fire_event(&esm, id)) {
+                            pending_world_events.get_or_insert_with(Default::default).merge(
+                                director.on_weapon_fire(firing_weapon, PLAYER_REF_ID, scene, &esm,
+                                    &mut rpg, radiant, runtimes, player.foot_pos, hour));
+                        }
                         director.set_vats_shot(&mut rpg, Some(&shot), runtimes, player.foot_pos);
                         let (pfx, edid) = rpg
                             .equipped_weapon
@@ -15513,7 +15536,9 @@ fn main() {
                 let attack = openbryo_world::combat::PlayerAttack::equipped(&esm, &rpg, aiming, last_frame_movement);
                 let is_melee = attack.melee;
                 let max_range = attack.range;
-                if attack.consume(&esm, &mut rpg) {
+                if let Some(fired) = director.commit_player_attack(attack, scene, &esm, &mut rpg,
+                    radiant, runtimes, player.foot_pos, hour) {
+                    interaction_events.merge(fired);
                     fire_cooldown = (fire_cooldown + attack.cooldown).max(0.0);
                     let cam = camera_from_player(&player, &scene, aim_fov);
                     let (shot_pfx, shot_edid) = attack
@@ -15523,7 +15548,7 @@ fn main() {
                         .unwrap_or(("h2h", ""));
                     let cls_scale =
                         ViewmodelFeelSpring::weapon_class_scale(shot_pfx, shot_edid, is_melee);
-                    let cam_punch = vm_spring.trigger_shot(cls_scale, is_melee);
+                    let cam_punch = if attack.pellets == 0 { 0.0 } else { vm_spring.trigger_shot(cls_scale, is_melee) };
                     if cam_punch > 0.0 {
                         player.pitch_deg = (player.pitch_deg + cam_punch).clamp(-89.0, 89.0);
                     }
@@ -15543,7 +15568,13 @@ fn main() {
                         }
                     }
 
-                    if let Some(wid) = attack.explosive_throw(&esm) {
+                    if attack.pellets == 0 {
+                        // Use the device's own sound only. It has no muzzle, shell or physical shot.
+                        if let Some(sound) = attack.weapon.and_then(|id| esm.weapons.get(&id)).and_then(|w| w.fire_sound_id) {
+                            play_soun_or_path(&mut audio, &vfs, &esm, Some(sound), None, None, false,
+                                0.88, AudioBus::Sfx, make_audio_listener(player, hour));
+                        }
+                    } else if let Some(wid) = attack.explosive_throw(&esm) {
                         let dyn_proj = throw_explosive_from_esm(
                             &esm, wid, PLAYER_REF_ID, cam.pos, cam.forward(), attack.skill,
                         );
@@ -16191,6 +16222,7 @@ fn main() {
                                 );
                             }
                             if let Some(dest_target) = &door.dest_target {
+                                let transition_start = (measure_route || args.bench_frames != 0).then(Instant::now);
                                 // Authentic Fallout Loading Screen artwork BEFORE blocking on scene load!
                                 let dest_lbl = if !door.dest_cell_name.is_empty() {
                                     door.dest_cell_name.as_str()
@@ -16342,6 +16374,9 @@ fn main() {
                                         );
                                         world_ambience.reset_for_cell(&mut audio);
                                         interaction_events.merge(dir_door);
+                                        if let Some(start) = transition_start {
+                                            frame_meter.work.door = start.elapsed();
+                                        }
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         let discovered_before = rpg.discovered_locations.clone();
                                         if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
@@ -17285,6 +17320,7 @@ fn main() {
             // Seamless exterior worldspace streaming across Mojave cell boundaries (Raw & Packed v13 1×1 tiles)!
             if !scene.is_interior {
                 if let Some(streamer) = world_streamer.as_mut() {
+                    let stream_start = (measure_route || args.bench_frames != 0).then(Instant::now);
                     let gpu_bytes = renderer.texture_cache_bytes();
                     let stream_res = if streamer.is_packed_mode {
                         if let Some(ds) = packed.as_ref() {
@@ -17361,6 +17397,9 @@ fn main() {
                                 toast_msg = Some((scene.display_name.clone(), now + 2.2));
                             }
                         }
+                    }
+                    if let Some(start) = stream_start {
+                        frame_meter.work.streaming = start.elapsed();
                     }
                 } else if esm.path().is_file() {
                     // Promote packed hybrid exterior into live WorldStreamer if player walks outside loaded grid
@@ -17476,6 +17515,10 @@ fn main() {
                 &mut rpg,
             );
 
+            for &(shooter, weapon) in &ai_events.scripted_shots {
+                interaction_events.merge(director.on_weapon_fire(Some(weapon), shooter, scene, &esm,
+                    &mut rpg, radiant, runtimes, player.foot_pos, hour));
+            }
             // Dispatch hits before the director drains OnDeath for this tick.
             for hit in &ai_events.npc_hits {
                 interaction_events.merge(director.on_hit_with_limb(
