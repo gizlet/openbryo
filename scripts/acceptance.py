@@ -155,25 +155,28 @@ def validate_report(doc: dict, route: str, mode: str, seed: int) -> None:
     require({'Name', 'Race', 'Special', 'TagSkills', 'Traits'} <= set(doc['hooks']), 'character creation skipped')
     quest = doc['quests']['VCG02']
     require(doc['quests']['VCG01']['completed'] is True and quest['completed'] is True
-            and {10, 20, 30} <= set(quest['completed_objectives']), 'tutorial incomplete')
+            and {10, 20, 30, 50, 60} <= set(quest['completed_objectives']), 'tutorial incomplete')
     require(doc['bottles'] >= 3 and doc['shots'] >= 3 and doc['tutorial_weapon']
             and doc['guide_package'] and 64 <= doc['sunny_distance'] < math.inf,
             'missing target practice or escort')
     targets = doc['gecko_targets']
     killed = doc.get('geckos_killed_by_player') or []
-    require(len(set(doc.get('broken_bottles', []))) == doc['bottles'], 'missing broken target references')
-    require(len(set(targets)) == len(targets) == doc['geckos'] and len(targets) >= 2
-            and sorted(targets) == sorted(doc['gecko_deaths']) and killed and set(killed) <= set(targets),
+    bottles = doc.get('broken_bottles', [])
+    require(len(set(bottles)) == len(bottles) == doc['bottles'] and not set(bottles).intersection(targets),
+            'missing or repeated broken target references')
+    require(all(type(ref) is int and 0 < ref < 2**32 for ref in [*targets, *killed, *bottles, *doc['gecko_deaths']]),
+            'invalid chapter reference')
+    require(len(set(targets)) == len(targets) == doc['geckos'] and len(targets) >= 8
+            and sorted(targets) == sorted(doc['gecko_deaths']) and killed
+            and len(set(killed)) == len(killed) and set(killed) <= set(targets),
             'missing quest targets or no player combat')
-    if 50 in quest.get('displayed', []):
-        require(50 in quest['completed_objectives'] and len(targets) >= 8, 'additional wells incomplete')
     if route != 'ch1':
         validate_campaign(doc, route, times[-1])
 
 
 def validate_replay(original: dict, replay: dict) -> None:
     for key in ('route', 'seed', 'frame', 'fixed_dt', 'state_hash', 'input_hash', 'quests',
-                'gecko_deaths', 'geckos_killed_by_player', 'broken_bottles', 'bottles', 'shots',
+                'gecko_targets', 'gecko_deaths', 'geckos_killed_by_player', 'broken_bottles', 'bottles', 'shots',
                 'guide_package', 'tutorial_weapon'):
         require(original[key] == replay[key], f'replay differed at {key}')
     require(original.get('campaign') == replay.get('campaign'), 'different campaign evidence')
@@ -390,8 +393,9 @@ def main() -> int:
     if args.group in ('routes', 'all'):
         for route in dict.fromkeys(args.route or ROUTES):
             if manifest.is_file() and route in NARRATION:
-                if fields['version'] < 35 or not (manifest.parent / 'door_bases.bin').is_file():
-                    reason = 'faction acceptance needs separate quest entries and exact placed doors'
+                if fields['version'] < 35 or not (manifest.parent / 'door_bases.bin').is_file() \
+                        or not (manifest.parent / 'patrol.bin').is_file():
+                    reason = 'faction acceptance needs separate quest entries, exact placed doors and patrol records'
                     report['checks'][route + '-data'] = {'pass': False, 'reason': reason}
                     print(route, 'FAIL', reason, flush=True)
                     continue

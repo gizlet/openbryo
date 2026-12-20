@@ -1039,6 +1039,9 @@ pub fn run_test_engine_b3(
         if split_esm.door_bases != esm.door_bases {
             return Err("split-mount XTEL identities differ from input".into());
         }
+        if split_esm.patrol != esm.patrol {
+            return Err("split-mount patrol actions or actor links differ from input".into());
+        }
         let mut split_vfs = Vfs::open_with_extra_roots(&split_data, split_ds.extra_data_dirs())
             .map_err(|e| e.to_string())?;
         split_ds.attach_to_vfs(&mut split_vfs);

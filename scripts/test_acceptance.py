@@ -18,12 +18,12 @@ class AcceptanceTests(unittest.TestCase):
             'sim_t': 700 / 30, 'fixed_dt': 1 / 30, 'pass': True, 'result': 'PASS', 'version': 1,
             'input_hash': '0123456789abcdef', 'guide_package': 123, 'sunny_distance': 15000,
             'hooks': ['Name', 'Race', 'Special', 'TagSkills', 'Traits'], 'shots': 9,
-            'tutorial_weapon': 42, 'gecko_targets': [11, 12], 'gecko_deaths': [11, 12],
-            'geckos_killed_by_player': [11], 'broken_bottles': [13, 14, 15],
+            'tutorial_weapon': 42, 'gecko_targets': list(range(11, 19)), 'gecko_deaths': list(range(11, 19)),
+            'geckos_killed_by_player': [11], 'broken_bottles': [31, 32, 33],
             'maxima': {'void_recoveries': 0}, 'state_hash': 'abcd0123abcd0123',
             'milestones': [{'id': f'M{i}', 'frame': 20 * (i + 1)} for i in range(12)],
             'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': True,
-                       'completed_objectives': [10, 20, 30]}}, 'bottles': 3, 'geckos': 2,
+                       'completed_objectives': [10, 20, 30, 50, 60]}}, 'bottles': 3, 'geckos': 8,
         }
 
     def test_manifest_requires_consistent_archive_generations_and_counts(self):
@@ -103,7 +103,12 @@ class AcceptanceTests(unittest.TestCase):
                       {'milestones': self.doc['milestones'][:-1]}, {'maxima': {'void_recoveries': 1}},
                       {'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': False}}},
                       {'geckos': 0}, {'gecko_deaths': [11, 13]}, {'bottles': 2}, {'shots': 2},
-                      {'geckos_killed_by_player': []}, {'broken_bottles': [13, 13, 14]},
+                      {'geckos_killed_by_player': []}, {'broken_bottles': [31, 31, 32]},
+                      {'geckos': 2, 'gecko_targets': [11, 12], 'gecko_deaths': [11, 12]},
+                      {'geckos_killed_by_player': [11, 11]}, {'broken_bottles': [0, 32, 33]},
+                      {'broken_bottles': [11, 32, 33]}, {'broken_bottles': [31, 32, 33, 33]},
+                      {'quests': {'VCG01': {'completed': True}, 'VCG02': {
+                          'completed': True, 'completed_objectives': [10, 20, 30]}}},
                       {'input_hash': None}, {'sim_t': 42}, {'hooks': ['Special']}):
             with self.assertRaises(ValueError, msg=str(patch)):
                 validate_report({**self.doc, **patch}, 'ch1', 'autoplay', 42)
