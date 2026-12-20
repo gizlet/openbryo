@@ -181,6 +181,30 @@ def validate_replay(original: dict, replay: dict) -> None:
             'different chapter timing')
 
 
+def autosave_state(profile: Path) -> list[dict]:
+    """Check both durable generations written by this route's private profile."""
+    files = sorted(profile.glob('*/autosave.json*'), key=lambda path: path.name)
+    require([p.name for p in files] == ['autosave.json', 'autosave.json.bak']
+            and files[0].parent == files[1].parent, 'expected one autosave and its backup')
+    generations = []
+    for path in files:
+        raw = path.read_bytes()
+        payload, marker, tail = raw.rpartition(b',\n  "fnv1a64": "')
+        require(marker and payload, 'missing autosave checksum')
+        checksum = 0xcbf29ce484222325
+        for byte in payload:
+            checksum = (checksum ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+        require(tail == f'{checksum:016x}"\n}}\n'.encode(), 'autosave checksum mismatch')
+        state = json.loads(raw)
+        require(type(state['version']) is int and state['version'] >= 15 and state['cell_spec']
+                and state['saved_at_unix'] > 0, 'missing autosave state')
+        del state['fnv1a64'], state['saved_at_unix']
+        generations.append(state)
+    require(generations[0]['play_time_secs'] >= generations[1]['play_time_secs'],
+            'reversed autosave generations')
+    return generations
+
+
 def validate_tape(path: Path, doc: dict) -> dict:
     frame = 0
     checkpoints = 0
@@ -345,6 +369,7 @@ def main() -> int:
             tape = out / (route + '.obinput')
             original = None
             recorded_sha = None
+            recorded_saves = None
             for mode in ('autoplay', 'replay'):
                 name = f'{route}-{mode}'
                 evidence = out / name / 'route.json'
@@ -355,9 +380,16 @@ def main() -> int:
                     flags += ['--autoplay-present', '1']
 
                 def verify_route(_text):
+                    nonlocal recorded_saves
                     doc = json.loads(evidence.read_text(encoding='utf-8'))
                     validate_report(doc, route, mode, args.seed)
                     tape_info = validate_tape(tape, doc)
+                    saves = autosave_state(evidence.parent / 'profile')
+                    if mode == 'autoplay':
+                        recorded_saves = saves
+                    else:
+                        require(recorded_saves == saves, 'autosave state changed during replay')
+                    tape_info['autosaves'] = [dict(cell=s['cell_spec'], seconds=s['play_time_secs']) for s in saves]
                     if mode == 'replay':
                         require(recorded_sha == tape_info['sha256'], 'recording changed during replay')
                         validate_replay(original, doc)

@@ -7,7 +7,7 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
-from acceptance import parse_sample, validate_replay, validate_report, validate_tape
+from acceptance import autosave_state, parse_sample, validate_replay, validate_report, validate_tape
 from verify_cells import read_global_index, validate_cell
 
 
@@ -95,6 +95,31 @@ class AcceptanceTests(unittest.TestCase):
                       dict(ending=dict(ending, faction_frame=300)), dict(ending=dict(ending, screen_frame=650))):
             with self.assertRaises(ValueError):
                 validate_report(dict(doc, campaign=dict(campaign, **patch)), 'legion', 'autoplay', 42)
+
+    def test_autosave_generation_order_and_checksum(self):
+        def save(name, seconds, date=100, hp=102):
+            state = dict(version=15, cell_spec='test', play_time_secs=seconds, saved_at_unix=date, hp=hp)
+            body = json.dumps(state)[:-1].encode()
+            h = 0xcbf29ce484222325
+            for byte in body:
+                h = (h ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+            path = Mock()
+            path.name, path.parent = name, 'profile'
+            path.read_bytes.return_value = body + f',\n  "fnv1a64": "{h:016x}"\n}}\n'.encode()
+            return path
+        def states(*rows):
+            profile = Mock()
+            profile.glob.return_value = list(rows)
+            return autosave_state(profile)
+        a, b = 'autosave.json', 'autosave.json.bak'
+        original = states(save(a, 2), save(b, 1))
+        self.assertEqual(original, states(save(a, 2, date=300), save(b, 1, date=200)))
+        self.assertNotEqual(original, states(save(a, 2), save(b, 1, hp=99)))
+        corrupt = save(b, 1)
+        corrupt.read_bytes.return_value = corrupt.read_bytes.return_value.replace(b'102', b'101', 1)
+        for pair in [(save(a, 2),), (save(a, 1), save(b, 2)), (save(a, 2), corrupt)]:
+            with self.assertRaises(ValueError):
+                states(*pair)
 
     def test_input_stream_requires_regular_checkpoints_and_trailer(self):
         header = dict(version=1, route='ch1', seed=42, fixed_dt=1/30, human=False)
