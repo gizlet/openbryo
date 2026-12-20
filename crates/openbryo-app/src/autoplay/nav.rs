@@ -43,6 +43,16 @@ pub(super) fn dist(a: Vec3, b: Vec3) -> f32 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
+// A door or actor on a balcony can have the same map position as the
+// player below. Keep following the stair path until the floors agree.
+fn within_floor(a: Vec3, b: Vec3, indoor: bool) -> bool {
+    !indoor || (a.z - b.z).abs() < openbryo_world::physics::PLAYER_STAND_HEIGHT
+}
+
+fn waypoint_reached(foot: Vec3, point: Vec3, radius: f32, indoor: bool) -> bool {
+    dist(foot, point) < radius && within_floor(foot, point, indoor)
+}
+
 fn stick(error: f32, speed: f32, dt: f32) -> f32 {
     let x = error / (speed * dt);
     if x.abs() < 0.08 {
@@ -199,7 +209,15 @@ impl Nav {
         };
         let mut pad = InputFrame::default();
         let distance = dist(foot, target);
-        let mut close = distance <= reach;
+        let indoor = self.detours && s.is_interior;
+        let base = match goal {
+            Goal::Actor(i) | Goal::Follow(i) => w.runtimes[i].pos,
+            Goal::Door(i) => s.doors[i].pos,
+            Goal::SwingDoor(i) => s.swing_doors[i].pos,
+            _ => foot,
+        };
+        let same_level = within_floor(foot, base, indoor);
+        let mut close = distance <= reach && same_level;
         if close {
             let (yaw, pitch) = aim(&mut pad, w, target, dt);
             match goal {
@@ -318,7 +336,11 @@ impl Nav {
         }
         // Finish a local detour against a fresh path. Retaining the old first
         // waypoint takes the player straight back into the original obstacle.
-        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
+        while self
+            .bypass
+            .last()
+            .is_some_and(|&p| waypoint_reached(foot, p, 14.0, indoor))
+        {
             self.bypass.pop();
             if self.bypass.is_empty() {
                 self.planned = None;
@@ -329,7 +351,11 @@ impl Nav {
             self.path.clear();
             self.planned = None;
             self.index = 0;
-        } else if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
+        } else if self.age > 1.25
+            || self
+                .planned
+                .is_none_or(|g| dist(g, target) > 48.0 || !within_floor(g, target, indoor))
+        {
             self.path = self.graph.find_path(foot, target);
             self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
                 let previous = self
@@ -350,18 +376,23 @@ impl Nav {
                 );
             }
         }
-        while self.index < self.path.len() && dist(self.path[self.index], foot) < 35.0 {
+        while self.index < self.path.len()
+            && waypoint_reached(foot, self.path[self.index], 35.0, indoor)
+        {
             self.index += 1;
         }
         if (!self.detours && enemy.is_none())
-            || self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0)
+            || self
+                .bypass
+                .last()
+                .is_some_and(|&p| dist(foot, p) > 120.0 || !within_floor(foot, p, indoor))
         {
             self.bypass.clear();
         }
         self.resume = self.path.get(self.index).copied();
         let waypoint = if let Some(&next) = self.bypass.last() {
             next
-        } else if distance < reach {
+        } else if distance < reach && same_level {
             target
         } else {
             self.path.get(self.index).copied().unwrap_or(target)
@@ -398,7 +429,11 @@ impl Nav {
         pad.rx = stick(yaw, 130.0, dt);
         pad.ry = stick(p.pitch_deg, 100.0, dt);
         if yaw.abs() < 75.0 {
-            let speed = (distance / 55.0).clamp(0.28, 1.0);
+            let speed = if same_level {
+                (distance / 55.0).clamp(0.28, 1.0)
+            } else {
+                1.0
+            };
             pad.ly = if close {
                 0.0
             } else {
@@ -481,6 +516,20 @@ impl Nav {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_stories_keep_the_stairs_in_the_walking_path() {
+        let foot = Vec3::new(13.52, -2726., 448.);
+        let edge = Vec3::new(13.35, -2740.26, 448.);
+        let upstairs = Vec3::new(foot.x, foot.y, 768.);
+        assert!(waypoint_reached(foot, edge, 35., true));
+        assert!(!waypoint_reached(foot, upstairs, 35., true));
+        assert!(!within_floor(foot, upstairs, true));
+        assert!(!within_floor(upstairs, foot, true));
+        assert!(within_floor(foot, edge.add(Vec3::Z.scale(28.)), true));
+        // Outdoor landmarks use map distance, including the bridge bend.
+        assert!(waypoint_reached(foot, upstairs, 35., false));
+    }
 
     #[test]
     fn quest_objects_require_the_exact_crosshair_prompt() {
