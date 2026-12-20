@@ -6,9 +6,9 @@
 //! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (`+25 XP`),
 //!    persisted in `rpg.hacked_terminals`, and unlocks linked Schoolhouse Safe (`XLKR`).
 //! 4. Sunny Smiles Follow-Along (`ActorAiState::Follow`) + 3 Shootable Sunset Sarsaparilla target
-//!    bottles behind Prospector Saloon (`3/3 +35 XP`).
+//!    bottles behind Prospector Saloon with authored hit handlers.
 //! 5. Forageable Herbs (`BrocFlower` / `XanderRoot`) + Campfire Crafting (`Healing Powder` +
-//!    `Gecko Steak`) completing *By a Campfire on the Trail* (`VCG03`, `+50 XP`).
+//!    `Gecko Steak`) without synthetic quest rewards.
 //! 6. Stealth / Sneak detection (`Hidden` / `Caution` / `Danger`) + `2.0×` Sneak Attack Critical.
 //! 7. Full Townsfolk Recruitment (Easy Pete `[Explosives 25]` 4× Dynamite, Chet `[Barter 25]`,
 //!    Doc Mitchell `[Medicine 25]`, Trudy `[Speech 25]`) + Throwable Dynamite ballistic arc & AOE!
@@ -297,12 +297,22 @@ pub fn run_test_phase_b(
             gs_scene.target_bottles.len()
         ));
     }
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(&gs_scene, esm);
+    let weapon = rpg.equipped_weapon.or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol").map(|w| w.form_id));
     for b in gs_scene.target_bottles.iter().take(3) {
         let c = b.aabb.center();
         let eye = Vec3::new(c.x, c.y - 120.0, c.z + 6.0);
         let dir = c.sub(eye).normalize_or_z();
         match fire_hitscan_shot_ex(eye, dir, 25.0, 500.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
-            ShotOutcome::Bottle { .. } => {}
+            ShotOutcome::Bottle { bottle_ref_id, .. } => {
+                let base = b.scripted_base(esm).ok_or("Missing scripted target base form")?;
+                let out = director.on_hit(bottle_ref_id, base, openbryo_world::script::PLAYER_REF_ID,
+                    weapon, &gs_scene, esm, &mut rpg, &mut radiant, &mut gs_runtimes, eye, 12.0);
+                if bottle_ref_id != b.form_id || out.blocks_executed == 0 {
+                    return Err(format!("Expected authored hit handler on {:08x}", b.form_id));
+                }
+            }
             other => {
                 return Err(format!(
                     "expected ShotOutcome::Bottle for bottle 0x{:08x}, got {other:?}",
@@ -327,14 +337,8 @@ pub fn run_test_phase_b(
 
     // 5. Forageable Herbs & Campfire Crafting (natively placed by FalloutNV.esm around GoodspringsSource)
     let all_acts = || gs_scene.activators.iter().chain(source_scene.activators.iter());
-    let has_campfire = all_acts().any(|a| a.is_campfire());
-    let has_broc = all_acts().any(|a| a.forage_herb_alch_edid() == Some("BrocFlower"));
-    let has_xander = all_acts().any(|a| a.forage_herb_alch_edid() == Some("XanderRoot"));
-    if !has_campfire || !has_broc || !has_xander {
-        return Err(format!(
-            "Goodsprings missing campfire/herbs: campfire={has_campfire}, broc={has_broc}, xander={has_xander}"
-        ));
-    }
+    let has_campfire = all_acts().any(|a| a.is_campfire(esm));
+    if !has_campfire { return Err("Missing campfire recipe script".into()); }
     let broc_id = esm
         .find_alch_by_edid("BrocFlower")
         .ok_or("BrocFlower ALCH missing")?
@@ -347,8 +351,24 @@ pub fn run_test_phase_b(
         .find_alch_by_edid("NVGeckoMeat")
         .ok_or("NVGeckoMeat ALCH missing")?
         .form_id;
-    rpg.add_item(esm, broc_id, 1);
-    rpg.add_item(esm, xander_id, 1);
+    for item in [broc_id, xander_id] {
+        use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_ON_ACTIVATE, PLAYER_REF_ID};
+        let (act, script) = all_acts().find_map(|a| {
+            let sc = esm.scripts.get(&esm.resolve_object_script(a.base_id)?)?;
+            sc.refs.contains(&item).then_some((a, sc))
+        }).ok_or_else(|| format!("Missing herb activation for {item:08x}"))?;
+        let before = rpg.item_count(item);
+        for _ in 0..2 {
+            ScriptVm::execute_script_record(script, esm, &mut rpg, ScriptContext {
+                owner_id: act.form_id, self_ref_id: act.form_id, self_base_id: act.base_id,
+                block_filter: Some(BLOCK_ON_ACTIVATE), event_param_id: Some(PLAYER_REF_ID),
+                ..Default::default()
+            });
+            if rpg.item_count(item) != before + 1 {
+                return Err(format!("Herb {item:08x} should be harvested exactly once"));
+            }
+        }
+    }
     rpg.add_item(esm, meat_id, 1);
     // Real FalloutNV.esm `RecipeGeckoSteak` requires Survival 25!
     rpg.skill_points_spent[Skill::Survival.index()] = 15;
@@ -362,10 +382,10 @@ pub fn run_test_phase_b(
     craft.selected = hp_idx;
     match craft.craft_selected(esm, &mut rpg) {
         CraftOutcome::Crafted {
-            quest_completed: true,
+            quest_completed: false,
             ..
         } => {}
-        other => return Err(format!("expected Healing Powder craft quest completion, got {other:?}")),
+        other => return Err(format!("expected Healing Powder without automatic quest completion, got {other:?}")),
     }
     let steak_idx = craft
         .recipes
@@ -389,7 +409,7 @@ pub fn run_test_phase_b(
         return Err("crafted Healing Powder / Gecko Steak missing in inventory".into());
     }
     println!(
-        "[PASS 5/9] Campfire & Herbs verified | Crafted Healing Powder & Gecko Steak -> 'By a Campfire on the Trail' completed (+50 XP)!"
+        "[PASS 5/9] Campfire & Herbs verified | Harvested once and crafted Healing Powder & Gecko Steak"
     );
 
     // 6. Ringo ESM Dialogue + All 4 Townsfolk Allies Recruitment!

@@ -1180,11 +1180,31 @@ pub enum LockpickOutcome {
 /// Minimum FNV `Lockpick` skill required to attempt a lock of the given `XLOC` level.
 pub fn required_lockpick_skill(lock_level: u8) -> u8 {
     match lock_level {
-        0..=25 => 0,
-        26..=50 => 25,
-        51..=75 => 50,
-        76..=99 => 75,
+        0..=24 => 0,
+        25..=49 => 25,
+        50..=74 => 50,
+        75..=99 => 75,
         _ => 100,
+    }
+}
+
+/// Display a *present* XLOC or Lock command, including level zero.
+pub fn lock_label(level: u8, zh: bool) -> &'static str {
+    let (en, cn) = if level >= 250 {
+        ("Requires Key", "需要钥匙")
+    } else {
+        match required_lockpick_skill(level) {
+            0 => ("Very Easy", "非常简单"),
+            25 => ("Easy", "简单"),
+            50 => ("Average", "中等"),
+            75 => ("Hard", "困难"),
+            _ => ("Very Hard", "非常困难"),
+        }
+    };
+    if zh {
+        cn
+    } else {
+        en
     }
 }
 
@@ -1218,11 +1238,11 @@ impl LockpickSession {
         is_zh: bool,
     ) -> Self {
         let sweet_spot_deg = deterministic_sweet_spot(ref_id);
-        let base_width = match lock.level {
-            0..=25 => 20.0,
-            26..=50 => 15.0,
-            51..=75 => 11.5,
-            76..=99 => 9.0,
+        let base_width = match required_lockpick_skill(lock.level) {
+            0 => 20.0,
+            25 => 15.0,
+            50 => 11.5,
+            75 => 9.0,
             _ => 7.0,
         };
         let skill_bonus = ((lockpick_skill as f32 - 15.0).max(0.0) * 0.14).min(12.0);
@@ -1428,9 +1448,22 @@ pub struct TerminalEntryMeta {
     pub result_script: Vec<u8>,
 }
 
-fn bytecode_contains_unlock(scda: &[u8]) -> bool {
-    const FN_UNLOCK_BYTES: [u8; 2] = crate::script::FN_UNLOCK.to_le_bytes();
-    scda.windows(2).any(|w| w == FN_UNLOCK_BYTES)
+/// A terminal may have arbitrary logs and conditional quest scripts. Only
+/// accept a standalone Unlock command or the simple linked-reference idiom
+/// `set ref to GetLinkedRef` followed by `ref.Unlock`. A byte pair inside
+/// another argument, a branch, or a text label does not authorize an unlock.
+fn linked_unlock_command(scda: &[u8]) -> bool {
+    use crate::script::{FN_GET_LINKED_REF, FN_UNLOCK};
+    let command = match scda {
+        [0x15, 0, 11, 0, b'f', _, _, 6, 0, b' ', b'X', lo, hi, 0, 0, 0x1c, 0, _, _, rest @ ..]
+            if u16::from_le_bytes([*lo, *hi]) == FN_GET_LINKED_REF =>
+        {
+            rest
+        }
+        other => other,
+    };
+    matches!(command, [lo, hi, 0, 0] | [lo, hi, 2, 0, 0, 0]
+        if u16::from_le_bytes([*lo, *hi]) == FN_UNLOCK)
 }
 
 #[derive(Clone, Debug)]
@@ -1531,21 +1564,6 @@ impl TerminalHackSession {
                 });
             }
         }
-        if entries.is_empty() {
-            if term_inst.linked_ref_id.is_some() {
-                entries.push((
-                    "Disengage Safe Lock".to_string(),
-                    "Clearance granted. Linked security safe unlocked!".to_string(),
-                ));
-                entry_meta.push(TerminalEntryMeta::default());
-            }
-            entries.push((
-                "System Status Log".to_string(),
-                "Terminal subsystems nominal.".to_string(),
-            ));
-            entry_meta.push(TerminalEntryMeta::default());
-        }
-
         let safe_unlocked = term_inst
             .linked_ref_id
             .map(|lid| rpg.unlocked_refs.contains(&lid))
@@ -1636,7 +1654,10 @@ impl TerminalHackSession {
                 0
             };
             let mut linked_safe_unlocked = false;
-            if let Some(lid) = self.linked_ref_id {
+            // A single-purpose unlock terminal can run its sole command on success.
+            let auto_unlock = matches!(self.entry_meta.as_slice(), [entry]
+                if linked_unlock_command(&entry.result_script));
+            if let Some(lid) = self.linked_ref_id.filter(|_| auto_unlock) {
                 if rpg.unlocked_refs.insert(lid) {
                     linked_safe_unlocked = true;
                 }
@@ -1689,7 +1710,7 @@ impl TerminalHackSession {
 
         let meta = self.entry_meta.get(sel_idx);
         let has_unlock_scda = meta
-            .map(|m| bytecode_contains_unlock(&m.result_script))
+            .map(|m| linked_unlock_command(&m.result_script))
             .unwrap_or(false);
         if let Some(m) = meta {
             if (m.flags & 0x01) != 0 {
@@ -1698,25 +1719,7 @@ impl TerminalHackSession {
                 }
             }
         }
-        let is_unlock_term_edid = crate::identity::contains_ascii_ci(&self.terminal_edid, "unlock")
-            || crate::identity::contains_ascii_ci(&self.terminal_edid, "safe");
-        const ZH_UNLOCK_KEYWORDS: &[&str] = &[
-            "解锁", "打开", "开启", "保险箱", "解除", "门锁", "开锁", "释放",
-        ];
-        let has_zh_unlock = ZH_UNLOCK_KEYWORDS
-            .iter()
-            .any(|kw| label.contains(kw) || body.contains(kw));
-        let is_unlock_text = crate::identity::contains_ascii_ci(&label, "unlock")
-            || crate::identity::contains_ascii_ci(&label, "disengage")
-            || crate::identity::contains_ascii_ci(&label, "safe")
-            || crate::identity::contains_ascii_ci(&body, "unlock")
-            || has_zh_unlock;
-        if self.linked_ref_id.is_some()
-            && (has_unlock_scda
-                || is_unlock_term_edid
-                || is_unlock_text
-                || (self.entries.len() == 1 && sel_idx == 0))
-        {
+        if has_unlock_scda {
             if let Some(lid) = self.linked_ref_id {
                 rpg.unlocked_refs.insert(lid);
                 self.safe_unlocked = true;
@@ -1745,6 +1748,7 @@ pub enum CraftStationKind {
     Campfire,
     Workbench,
     ReloadingBench,
+    Category(u32),
 }
 
 impl CraftStationKind {
@@ -1753,6 +1757,7 @@ impl CraftStationKind {
             Self::Campfire => "CampfireRecipes",
             Self::Workbench => "WorkbenchRecipes",
             Self::ReloadingBench => "ReloadingBenchRecipes",
+            Self::Category(_) => "",
         }
     }
 
@@ -1761,6 +1766,7 @@ impl CraftStationKind {
             Self::Campfire => "CAMPFIRE CRAFTING",
             Self::Workbench => "WORKBENCH CRAFTING",
             Self::ReloadingBench => "RELOADING BENCH",
+            Self::Category(_) => "CRAFTING",
         }
     }
 
@@ -1769,18 +1775,26 @@ impl CraftStationKind {
             Self::Campfire => "篝火制作台",
             Self::Workbench => "工作台制作",
             Self::ReloadingBench => "弹药复装台",
+            Self::Category(_) => "制作",
         }
     }
 
-    pub fn from_activator_edid(edid: &str) -> Self {
-        let low = edid.to_ascii_lowercase();
-        if low.contains("reload") {
-            Self::ReloadingBench
-        } else if low.contains("workbench") || low.contains("bench") {
-            Self::Workbench
-        } else {
-            Self::Campfire
+    /// ShowRecipeMenu passes an RCCT FormID. Never infer it from the activator name.
+    pub fn from_menu(esm: &EsmIndex, category_id: u32) -> Self {
+        [Self::Campfire, Self::Workbench, Self::ReloadingBench]
+            .into_iter()
+            .find(|kind| {
+                esm.find_recipe_category_by_edid(kind.rcct_edid()).is_some_and(|c| c.form_id == category_id)
+            })
+            .unwrap_or(Self::Category(category_id))
+    }
+
+    fn category_id(self, esm: &EsmIndex) -> Option<u32> {
+        match self {
+            Self::Category(id) => esm.recipe_categories.get(&id),
+            _ => esm.find_recipe_category_by_edid(self.rcct_edid()),
         }
+        .map(|c| c.form_id)
     }
 }
 
@@ -1936,9 +1950,7 @@ impl CampfireCraftSession {
 
     /// Populate/refresh live `RCPE` recipe list from `esm.recipes` filtered by `self.station`'s `RCCT` category.
     pub fn refresh_recipes(&mut self, esm: &EsmIndex, rpg: &RpgState) {
-        let target_cat_id = esm
-            .find_recipe_category_by_edid(self.station.rcct_edid())
-            .map(|c| c.form_id);
+        let target_cat_id = self.station.category_id(esm);
         let ctx = rpg.build_condition_context(0x0000_0007, None, false, None);
 
         let mut list: Vec<DynamicCraftRecipe> = esm
@@ -1948,10 +1960,8 @@ impl CampfireCraftSession {
                 if r.inputs.is_empty() || r.outputs.is_empty() {
                     return false;
                 }
-                if let Some(cid) = target_cat_id {
-                    if r.category_id != cid {
-                        return false;
-                    }
+                if Some(r.category_id) != target_cat_id {
+                    return false;
                 }
                 r.conditions.is_empty() || eval_conditions_with_esm(&r.conditions, &ctx, esm)
             })
@@ -2056,12 +2066,18 @@ impl CampfireCraftSession {
             rpg.add_item(esm, out_id, qty);
         }
         let crafted_name = recipe.display_name(esm, is_zh);
-        let was_crafted = rpg.campfire_crafted;
-        let toast = rpg.on_campfire_crafted_localized(esm, &crafted_name, is_zh);
+        let toast = if self.station == CraftStationKind::Campfire {
+            rpg.on_campfire_crafted_localized(esm, &crafted_name, is_zh)
+        } else if is_zh {
+            format!("已制作 {crafted_name}")
+        } else {
+            format!("Crafted {crafted_name}")
+        };
         self.status_line = toast.clone();
         CraftOutcome::Crafted {
             item_name: crafted_name,
-            quest_completed: !was_crafted && rpg.campfire_crafted,
+            // Quest advancement belongs to the authored scripts.
+            quest_completed: false,
             toast,
         }
     }
@@ -3175,9 +3191,12 @@ mod tests {
             key_form_id: None,
             flags: 0,
         };
-        assert_eq!(required_lockpick_skill(25), 0);
-        assert_eq!(required_lockpick_skill(50), 25);
-        assert_eq!(required_lockpick_skill(75), 50);
+        for level in [0, 25, 50, 75, 100] {
+            assert_eq!(required_lockpick_skill(level), level);
+            if level != 0 {
+                assert_eq!(required_lockpick_skill(level - 1), level - 25);
+            }
+        }
         let s_low = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 15);
         let s_high = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 75);
         assert!(s_high.sweet_half_width > s_low.sweet_half_width);
@@ -3213,6 +3232,7 @@ mod tests {
                 label: "Disengage Lock".into(),
                 result_text: "Clearance granted, Unlocking...".into(),
                 note_id: None,
+                result_script: [crate::script::FN_UNLOCK.to_le_bytes(), [0, 0]].concat(),
                 ..Default::default()
             }],
         };
@@ -3221,6 +3241,16 @@ mod tests {
         let mut sess = TerminalHackSession::open(&inst, Some(&rec), &rpg);
         assert_eq!(sess.attempts_left, 4);
         assert!(!sess.unlocked);
+
+        let mut log_only = sess.clone();
+        log_only.entry_meta[0].result_script = vec![0x15, 0, 2, 0, 0x73, 0x10];
+        log_only.selected = log_only.password_idx;
+        let mut separate = rpg.clone();
+        assert!(matches!(log_only.submit_guess(&mut separate),
+            TerminalGuessOutcome::Unlocked { linked_safe_unlocked: false, .. }));
+        log_only.activate_entry(&mut separate);
+        assert!(!separate.unlocked_refs.contains(&0x0011_64c0));
+        assert!(!log_only.safe_unlocked);
 
         // Wrong guess decrements attempts and returns accurate likeness
         let wrong_idx = (sess.password_idx + 1) % sess.words.len();
@@ -3248,7 +3278,7 @@ mod tests {
     }
 
     #[test]
-    fn campfire_crafting_makes_healing_powder_and_completes_quest() {
+    fn crafting_respects_menu_category_and_leaves_quest_state_to_scripts() {
         let mut alchs = HashMap::new();
         for (fid, edid, name, heal) in [
             (0x0013_b2ba, "BrocFlower", "Broc Flower", 2.0),
@@ -3334,6 +3364,24 @@ mod tests {
         rpg.add_item(&esm, 0x0013_b2ba, 1);
         rpg.add_item(&esm, 0x0013_b2b9, 1);
 
+        let unknown = CraftStationKind::from_menu(&esm, 77);
+        assert!(CampfireCraftSession::from_esm(&esm, &rpg, unknown).recipes.is_empty());
+        assert!(CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Workbench).recipes.is_empty());
+        assert_eq!(CraftStationKind::from_menu(&esm, 0x0013_b2c0), CraftStationKind::Campfire);
+        let mut other = esm.recipes[&0x0013_b2c2].clone();
+        other.category_id = 77;
+        other.form_id = 88;
+        esm.recipes.insert(88, other);
+        esm.recipe_categories.insert(77, openbryo_formats::esm::RcctRecord {
+            form_id: 77, edid: "ModRecipes".into(), full_name: "Mod".into(), flags: 0,
+        });
+        let mut separate = CampfireCraftSession::from_esm(&esm, &rpg, unknown);
+        assert_eq!(separate.recipes.len(), 1);
+        assert_eq!(separate.recipes[0].form_id, 88);
+        let mut other_state = rpg.clone();
+        assert!(matches!(separate.craft_selected(&esm, &mut other_state),
+            CraftOutcome::Crafted { quest_completed: false, .. }));
+        assert!(!other_state.campfire_crafted);
         let mut craft = CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Campfire);
         assert!(CampfireCraftSession::can_craft_recipe(&rpg, &craft.recipes[0]));
         let res = craft.craft_selected(&esm, &mut rpg);

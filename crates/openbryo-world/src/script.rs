@@ -1744,6 +1744,13 @@ fn eval_rpn(
                     .unwrap_or(0.0);
                 stack.push(known(v));
             }
+            // A form used as an expression value (e.g. GetActionRef == Player)
+            // is a Z + 1-based SCRO/SCRV index, not a dotted call prefix.
+            b'Z' if pos + 3 <= n => {
+                let idx = u16_le(expr, pos + 1);
+                pos += 3;
+                stack.push(resolve_scro_with_rpg(refs, idx, rpg, ctx.owner_id).unwrap_or(0) as f64);
+            }
             b'r' if pos + 3 <= n => {
                 let scro_idx = u16_le(expr, pos + 1);
                 let ref_id = resolve_scro_with_rpg(refs, scro_idx, rpg, ctx.owner_id);
@@ -2765,6 +2772,9 @@ fn exec_builtin_call(
             if let Some(pkg_id) = args.first().map(|a| a.as_u32()) {
                 if pkg_id != 0 {
                     rpg.script_locals.insert((effective_target, 0xFF10), pkg_id as f32);
+                    if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
+                        pl.active_pack_id = Some(pkg_id);
+                    }
                     report.script_packages.push((effective_target, Some(pkg_id)));
                 }
             }
@@ -2772,6 +2782,9 @@ fn exec_builtin_call(
         }
         FN_REMOVE_SCRIPT_PACKAGE => {
             rpg.script_locals.remove(&(effective_target, 0xFF10));
+            if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
+                pl.active_pack_id = None;
+            }
             report.script_packages.push((effective_target, None));
             0.0
         }
@@ -2912,6 +2925,9 @@ fn exec_builtin_call(
         FN_SET_PLAYER_TEAMMATE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.script_locals.insert((effective_target, 0xFF17), v as f32);
+            if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
+                pl.is_following_player = v != 0;
+            }
             if v != 0 {
                 rpg.player_teammates.insert(effective_target);
                 if effective_target != 0 && effective_target != PLAYER_REF_ID {
@@ -3675,9 +3691,6 @@ fn exec_builtin_call(
             let can_travel = args.get(1).map(|a| a.as_i32()).unwrap_or(1) != 0;
             if reveal {
                 crate::worldmap::reveal_all_map_markers(esm, rpg, can_travel);
-                for loc in crate::rpg::EXTERIOR_FAST_TRAVEL_TARGETS {
-                    rpg.discover_location(loc.discovery_key);
-                }
                 rpg.script_locals.insert((PLAYER_REF_ID, 0xFF29), 1.0);
             }
             0.0
@@ -6775,6 +6788,30 @@ mod tests {
         rpg.active_script_effects[0].elapsed_secs = 11.0;
         check(&mut rpg, PLAYER_REF_ID, 214, FN_HAS_MAGIC_EFFECT, 22, 0.0);
         check(&mut rpg, 31, 223, FN_IS_SPELL_TARGET, 51, 0.0);
+    }
+
+    #[test]
+    fn activation_reference_literal_compares_the_action_ref() {
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let mut expr = vec![b'X'];
+        expr.extend_from_slice(&FN_GET_ACTION_REF.to_le_bytes());
+        expr.extend_from_slice(&[0, 0, b' ', b'Z', 2, 0, b' ', b'=', b'=']);
+        for (activator, expected) in [(PLAYER_REF_ID, 1.0), (123, 0.0)] {
+            let ctx = ScriptContext { action_ref_id: activator, ..Default::default() };
+            assert_eq!(
+                eval_rpn(
+                    &expr,
+                    &[123, PLAYER_REF_ID],
+                    &esm,
+                    &mut rpg,
+                    &ctx,
+                    &mut ScriptExecReport::default(),
+                    &mut 1
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
-    eval_conditions_with_esm, DoorOwner, EsmIndex, PackageRecord, PlacedActor, PACK_TYPE_ACCOMPANY,
+    DoorOwner, EsmIndex, PackageRecord, PlacedActor, PACK_TYPE_ACCOMPANY,
     PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW,
     PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL,
 };
@@ -98,6 +98,20 @@ pub struct PortalHop {
     pub dest_world_edid: String,
     pub dest_pos: Vec3,
     pub dest_yaw_rad: f32,
+}
+
+impl PortalHop {
+    /// Authored XLOC is available for loaded doors. Script locks and disabled
+    /// links also apply to unloaded hops in the offscreen simulation.
+    pub(crate) fn available(&self, scene: &Scene, esm: &EsmIndex, rpg: &RpgState) -> bool {
+        let id = self.door_ref_id;
+        let lock = scene.doors.iter().find(|d| d.form_id == id).and_then(|d| d.lock);
+        !rpg.disabled_path_links.contains(&id)
+            && !rpg.destroyed_refs.contains(&id)
+            && rpg.is_ref_enabled(esm, id)
+            && rpg.is_ref_enabled(esm, self.dest_door_ref_id)
+            && rpg.effective_lock(id, lock).is_none()
+    }
 }
 
 /// Resolved destination cell/world info for a `PACK` location or target.
@@ -664,6 +678,110 @@ pub fn reposition_actor_instance(inst: &mut ActorInstance, pos: Vec3, yaw_rad: f
     }
 }
 
+/// A patrol's first PLDT marker can be inside the loaded tiles while its
+/// persistent ACHR/ACRE belongs to an adjacent tile. Match the raw scene
+/// loader without reading a whole extra ring of baked cells. Only resolve
+/// meshes after checking world, reference, schedule and waypoint.
+pub fn include_streamed_patrols(
+    scene: &mut Scene,
+    streamer: &crate::streaming::WorldStreamer,
+    esm: &EsmIndex,
+    state: Option<&RpgState>,
+    vfs: Option<&Vfs>,
+    mut packed_actor: impl FnMut(u32, u32) -> Option<ActorInstance>,
+) {
+    use crate::streaming::world_pos_to_grid;
+    use openbryo_formats::esm::PACK_TYPE_PATROL;
+    let Some(world) = esm.find_world(&streamer.world_edid) else { return };
+    let (cx, cy) = streamer.center_grid;
+    let mut pending = Vec::new();
+    for (&id, meta) in &esm.persistent_actors {
+        let DoorOwner::World { world_idx } = meta.home_owner else { continue };
+        let [x, y, _] = meta.home_pos;
+        let (gx, gy) = world_pos_to_grid(x, y);
+        if gx.abs_diff(cx).max(gy.abs_diff(cy)) != streamer.radius.max(0) as u32 + 1
+            || esm.worlds.get(world_idx).map(|w| w.form_id) != Some(world.form_id)
+            || scene.actors.iter().any(|a| a.form_id == id)
+        {
+            continue;
+        }
+        let pack = if let Some(rpg) = state {
+            if !rpg.is_ref_enabled(esm, id)
+                || rpg.dead_actors.contains(&id)
+                || rpg.world_actors.get(id).is_some()
+                || rpg.companions.is_companion(id)
+            {
+                continue;
+            }
+            let race = esm.npcs.get(&meta.base_id).and_then(|n| n.race_id);
+            let home_cell = world.grid_index.get(&(gx, gy)).map(|&i| world.cells[i].form_id);
+            crate::radiant::scheduled_package(
+                esm,
+                rpg,
+                rpg.game_hour,
+                id,
+                meta.base_id,
+                race,
+                meta.is_creature,
+                home_cell,
+                None,
+            )
+        } else {
+            // Unbound scenes supply actor templates. PKID conditions are evaluated
+            // when the scene is bound to the live state, just as for native actors.
+            if !esm.is_ref_initially_enabled(id) {
+                continue;
+            }
+            esm.resolve_actor_packages(meta.base_id, meta.is_creature)
+                .into_iter()
+                .filter_map(|pid| esm.packages.get(&pid))
+                .find(|p| p.package_type == PACK_TYPE_PATROL)
+        };
+        let Some(loc) = pack
+            .filter(|p| p.package_type == PACK_TYPE_PATROL)
+            .and_then(|p| p.location)
+            .filter(|l| l.loc_type == 0)
+        else {
+            continue;
+        };
+        let Some(marker) = scene.markers.iter().find(|m| m.form_id == loc.loc_id) else { continue };
+        if state.is_some_and(|rpg| !rpg.is_ref_enabled(esm, loc.loc_id)) {
+            continue;
+        }
+        pending.push((id, meta, marker.pos));
+    }
+    pending.sort_unstable_by_key(|p| p.0);
+    for (id, meta, pos) in pending {
+        let actor = if let Some(vfs) = vfs {
+            let [x, y, _] = meta.home_pos;
+            let Some(mut placed) = esm
+                .load_persistent_in_bounds(world, x - 1.0, x + 1.0, y - 1.0, y + 1.0)
+                .ok()
+                .and_then(|c| c.actors.into_iter().find(|a| a.form_id == id))
+            else {
+                continue;
+            };
+            placed.pos = pos.to_array();
+            build_actor_instances_for_level(
+                vfs,
+                esm,
+                &[placed],
+                scene.collider.terrain(),
+                state.map_or(1, |rpg| rpg.level),
+            )
+            .into_iter()
+            .next()
+        } else {
+            packed_actor(id, meta.base_id)
+        };
+        if let Some(mut a) = actor.filter(|a| a.form_id == id && !a.initially_dead) {
+            reposition_actor_instance(&mut a, snap_to_scene_ground(scene, pos), meta.home_rot_z);
+            scene.actors.push(a);
+        }
+    }
+    scene.stats.actors_loaded = scene.actors.len();
+}
+
 /// Reconcile a newly loaded `Scene` against `rpg.world_actors`:
 /// 1. Caches all native scene actors into `templates`;
 /// 2. Suppresses/removes actors who have walked into another cell (zero duplication!);
@@ -892,34 +1010,62 @@ pub fn sync_reconciled_runtimes(
     radiant: &mut crate::radiant::RadiantAiState,
 ) {
     for (i, (a, rt)) in scene.actors.iter().zip(runtimes.iter_mut()).enumerate() {
-        if let Some(pl) = rpg.world_actors.get(a.form_id) {
+        let placement = rpg.world_actors.get(a.form_id);
+        if let Some(pl) = placement {
             rt.pos = a.transform.translation;
             rt.yaw_rad = pl.yaw_rad;
-            rt.following_player = pl.is_following_player || rpg.player_teammates.contains(&a.form_id);
             if pl.is_dead || rpg.dead_actors.contains(&a.form_id) {
                 rt.state = ActorAiState::Dead;
                 rt.hp = 0.0;
-            } else {
-                if rt.following_player && rt.state == ActorAiState::Inactive {
-                    rt.state = ActorAiState::Follow;
-                }
-                if pl.hp > 0.0 {
-                    rt.hp = pl.hp.min(rt.max_hp);
-                }
+            } else if pl.hp > 0.0 && rt.state != ActorAiState::Dead {
+                rt.hp = pl.hp.min(rt.max_hp);
             }
             rt.update_aabb_public(a);
-            if let Some(pid) = pl.active_pack_id {
-                radiant.set_override_package(i, Some(pid));
-            }
-        } else if rpg.player_teammates.contains(&a.form_id) {
-            rt.following_player = true;
         }
+        rt.following_player = rt.is_alive_active() && rt.unconscious_timer <= 0.0
+            && rpg.follows_player(a.form_id);
+        if !rt.following_player && rt.state == ActorAiState::Follow {
+            rt.state = ActorAiState::Idle;
+        }
+        let package = crate::radiant::script_package(rpg, a.form_id)
+            .or_else(|| placement.and_then(|p| p.active_pack_id));
+        radiant.set_override_package(i, package);
     }
 }
 
-/// Transfer all active followers/teammates (e.g. Sunny Smiles + Cheyenne, or any future companion)
-/// seamlessly through an `XTEL` door into `dest_scene`, landing them on valid `NAVM` right behind
-/// the player! Returns the list of transferred actor FormIDs.
+/// Cache the actual waiting point, including health and yaw. The most recent
+/// door landing may be several cells away by the time the order is given.
+pub fn record_companion_position(
+    scene: &Scene,
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    idx: usize,
+    rt: &ActorRuntime,
+) {
+    let Some(a) = scene.actors.get(idx) else { return };
+    if !rt.is_alive_active() || !rpg.companions.is_companion(a.form_id) {
+        return;
+    }
+    let (cell_id, cell_name, world_edid) = scene_cell_identity(scene, esm);
+    rpg.world_actors.record(ActorWorldPlacement {
+        actor_ref_id: a.form_id,
+        base_id: a.base_id,
+        is_creature: a.is_creature,
+        edid: a.edid.clone(),
+        cell_id,
+        cell_name,
+        world_edid,
+        pos: rt.pos.to_array(),
+        yaw_rad: rt.yaw_rad,
+        active_pack_id: crate::radiant::script_package(rpg, a.form_id),
+        is_following_player: rt.following_player,
+        is_dead: false,
+        hp: rt.hp,
+    });
+}
+
+/// Transfer active teammates and their follow chains through a door or between worldspaces.
+/// Returns the references moved into the destination scene.
 #[allow(clippy::too_many_arguments)]
 pub fn transfer_followers_through_portal(
     from_scene: &Scene,
@@ -934,202 +1080,192 @@ pub fn transfer_followers_through_portal(
 ) -> Vec<u32> {
     templates.absorb_scene(from_scene);
 
-    // 1. Identify direct player followers / teammates in `from_scene`.
-    let mut departing_indices: Vec<usize> = Vec::new();
-    let mut departing_ids: HashSet<u32> = HashSet::new();
-    for (i, (a, rt)) in from_scene.actors.iter().zip(from_runtimes.iter()).enumerate() {
-        if !rt.is_alive_active() {
+    // Resolve the active package even before the first AI tick after a load.
+    // Keep reference targets separate from ObjectID (base form) targets.
+    let mut refs = HashSet::from([PLAYER_REF_ID]);
+    let mut bases = HashSet::from([crate::polish::PLAYER_BASE_ID]);
+    let mut departing = Vec::new();
+    let mut dependents = Vec::new();
+    for (i, (a, rt)) in from_scene.actors.iter().zip(from_runtimes).enumerate() {
+        let id = a.form_id;
+        let companion = rpg.companions.get(id);
+        if !rt.is_alive_active()
+            || rt.unconscious_timer > 0.0
+            || rt.hostile
+            || rpg.dead_actors.contains(&id)
+            || !rpg.is_ref_enabled(esm, id)
+            || companion.is_some_and(|c| c.stance_wait || c.is_unconscious() || c.hp <= 0.0)
+        {
             continue;
         }
-        let active_follow_pack = from_radiant
-            .actor_snapshot(i)
-            .map(|s| {
-                matches!(s.active_pack_type, PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY)
-                    && s.active_pack_id
-                        .and_then(|pid| esm.packages.get(&pid))
-                        .and_then(|p| p.target)
-                        .map(|t| t.target_id == PLAYER_REF_ID || t.target_id == 0)
-                        .unwrap_or(true)
-            })
-            .unwrap_or(false);
-        let is_waiting_companion = rpg
-            .companions
-            .get(a.form_id)
-            .map(|c| c.stance_wait)
-            .unwrap_or(false);
-        let is_follower = !is_waiting_companion
-            && (rt.following_player
-                || rpg.companions.is_companion(a.form_id)
-                || rpg.player_teammates.contains(&a.form_id)
-                || active_follow_pack);
-        if is_follower {
-            departing_indices.push(i);
-            departing_ids.insert(a.form_id);
-            departing_ids.insert(a.base_id);
+        if rpg.follows_player(id)
+            || (rt.following_player && !rpg.script_locals.contains_key(&(id, 0xFF17)))
+        {
+            departing.push((i, true));
+            refs.insert(id);
+            bases.insert(a.base_id);
+        } else if let Some(target) = from_radiant
+            .select_active_package(i, rpg.game_hour, a, from_scene, esm, rpg)
+            .filter(|p| matches!(p.package_type, PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY))
+            .and_then(|p| p.target)
+        {
+            dependents.push((i, target));
         }
     }
-
-    // 2. Also include any creature/NPC actively accompanying a departing companion (e.g. Cheyenne -> Sunny!).
-    for (i, rt) in from_runtimes.iter().enumerate().take(from_scene.actors.len()) {
-        if !rt.is_alive_active() || departing_indices.contains(&i) {
+    // A companion outside the streamed grid can catch up, but never revive
+    // a dead or inactive actor that was explicitly skipped above.
+    let mut extra = Vec::new();
+    for c in &rpg.companions.active {
+        if c.stance_wait
+            || c.is_unconscious()
+            || c.hp <= 0.0
+            || from_scene.actors.iter().any(|a| a.form_id == c.ref_id)
+            || !rpg.is_ref_enabled(esm, c.ref_id)
+            || rpg.dead_actors.contains(&c.ref_id)
+            || rpg.world_actors.get(c.ref_id).is_some_and(|p| p.is_dead)
+        {
             continue;
         }
-        let accompanies_departing = from_radiant
-            .actor_snapshot(i)
-            .and_then(|s| s.active_pack_id)
-            .and_then(|pid| esm.packages.get(&pid))
-            .map(|p| {
-                matches!(p.package_type, PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY)
-                    && p.target
-                        .map(|t| departing_ids.contains(&t.target_id))
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if accompanies_departing {
-            departing_indices.push(i);
+        extra.push(c);
+        refs.insert(c.ref_id);
+        bases.insert(c.base_id);
+    }
+    // Fixed point handles chains in either actor order. Unconnected cycles stay put.
+    loop {
+        let before = departing.len();
+        dependents.retain(|&(i, target)| {
+            let follows = match target.target_type {
+                0 => refs.contains(&target.target_id),
+                1 => bases.contains(&target.target_id),
+                _ => false,
+            };
+            if follows && target.target_id != 0 {
+                let a = &from_scene.actors[i];
+                refs.insert(a.form_id);
+                bases.insert(a.base_id);
+                // Package followers must resume their own package, not a permanent Follow override.
+                departing.push((i, false));
+            }
+            !follows
+        });
+        if departing.len() == before {
+            break;
         }
     }
-
-    let dest_nav = NavMeshGraph::from_records(&dest_scene.navmeshes);
-    let (dest_cell_id, dest_cell_name, dest_world_edid) =
-        scene_cell_identity(dest_scene, esm);
-
-    // Also include any active non-waiting companions tracked in `rpg.companions` even if they
-    // lagged behind in another cell/tile before Fast Travel or door entry!
-    let mut staged_ids: HashSet<u32> = HashSet::new();
-    for &idx in &departing_indices {
-        staged_ids.insert(from_scene.actors[idx].form_id);
-    }
-    let extra_companions: Vec<u32> = rpg
-        .companions
-        .active
-        .iter()
-        .filter(|c| !c.stance_wait && !staged_ids.contains(&c.ref_id))
-        .map(|c| c.ref_id)
-        .collect();
-    if departing_indices.is_empty() && extra_companions.is_empty() {
+    if departing.is_empty() && extra.is_empty() {
         return Vec::new();
     }
+    let mut nav = NavMeshGraph::from_records(&dest_scene.navmeshes);
+    nav.disabled_navmeshes.clone_from(&rpg.disabled_navmeshes);
+    nav.disabled_path_links.clone_from(&rpg.disabled_path_links);
+    let (cell_id, cell_name, world_edid) = scene_cell_identity(dest_scene, esm);
+    let mut transferred = Vec::new();
+    let mut occupied = vec![dest_player_pos];
+    let loaded = departing.into_iter().map(|(idx, direct)| {
+        let a = &from_scene.actors[idx];
+        (
+            a.form_id,
+            a.base_id,
+            a.is_creature,
+            &a.edid,
+            from_runtimes[idx].hp,
+            direct,
+            from_radiant.override_package(idx),
+        )
+    });
+    let unloaded =
+        extra.into_iter().map(|c| (c.ref_id, c.base_id, c.is_non_humanoid, &c.edid, c.hp, true, None));
+    for (id, base_id, is_creature, edid, hp, direct, package) in loaded.chain(unloaded) {
+        let landed = follower_landing(dest_scene, &nav, dest_player_pos, dest_player_yaw_rad, &occupied);
+        occupied.push(landed);
+        rpg.world_actors.record(ActorWorldPlacement {
+            actor_ref_id: id,
+            base_id,
+            is_creature,
+            edid: edid.clone(),
+            cell_id,
+            cell_name: cell_name.clone(),
+            world_edid: world_edid.clone(),
+            pos: landed.to_array(),
+            yaw_rad: dest_player_yaw_rad,
+            active_pack_id: package.or_else(|| crate::radiant::script_package(rpg, id)),
+            is_following_player: direct,
+            is_dead: false,
+            hp,
+        });
+        transferred.push(id);
+    }
+    transferred
+}
 
-    // Facing direction of the door landing (`forward = (sin(yaw), cos(yaw))`).
-    // Inside interiors, `dest_player_pos` sits right in front of the closed entry door facing INWARD,
-    // so followers step slightly INWARD & beside the Courier onto open interior `NAVM` rather than
-    // clipping behind the closed door leaf!
-    let mut fwd_x = dest_player_yaw_rad.sin();
-    let mut fwd_y = dest_player_yaw_rad.cos();
-    if dest_scene.is_interior {
-        let to_center = dest_scene.default_camera.pos.sub(dest_player_pos);
-        let hlen = to_center.x.hypot(to_center.y);
-        if hlen > 24.0 {
-            fwd_x = to_center.x / hlen;
-            fwd_y = to_center.y / hlen;
+/// Prefer nearby connected floor on the player's side of the doorway. Never
+/// project a follower onto a remote island, another storey, or through a wall.
+fn follower_landing(scene: &Scene, nav: &NavMeshGraph, player: Vec3, yaw: f32, occupied: &[Vec3]) -> Vec3 {
+    use crate::physics::{PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT};
+    let heading = if scene.is_interior { yaw } else { yaw + std::f32::consts::PI };
+    let start = nav.find_nearest_triangle(player).map(|(_, p)| p);
+    for radius in [76.0, 124.0, 180.0] {
+        for turn in [0.6, -0.6, 1.4, -1.4, 0.0, 2.2, -2.2, std::f32::consts::PI] {
+            let (dx, dy) = (heading + turn).sin_cos();
+            let desired = player.add(Vec3::new(dx * radius, dy * radius, 0.0));
+            let p = if let Some(anchor) = start {
+                let Some((_, p)) = nav.find_nearest_triangle(desired) else { continue };
+                if horiz_dist(p, desired) > 44.0
+                    || (p.z - player.z).abs() > 48.0
+                    || !nav.find_path(anchor, p).last().is_some_and(|q| q.sub(p).length() < 8.0)
+                {
+                    continue;
+                }
+                p
+            } else if let Some((z, _)) = scene.collider.ground_height_below(
+                desired.x,
+                desired.y,
+                player.z + PLAYER_STEP_HEIGHT,
+                72.0,
+            ) {
+                Vec3::new(desired.x, desired.y, z)
+            } else {
+                continue;
+            };
+            if occupied.iter().any(|&other| horiz_dist(other, p) < PLAYER_RADIUS * 2.0)
+                || scene
+                    .collider
+                    .ceiling_height_above_capsule(
+                        p.x,
+                        p.y,
+                        PLAYER_RADIUS,
+                        p.z + 4.0,
+                        PLAYER_STAND_HEIGHT - 4.0,
+                    )
+                    .is_some()
+                || horiz_dist(
+                    p,
+                    scene.collider.resolve_capsule_horizontal(
+                        p,
+                        PLAYER_RADIUS,
+                        PLAYER_STAND_HEIGHT,
+                        PLAYER_STEP_HEIGHT,
+                    ),
+                ) > 1.0
+            {
+                continue;
+            }
+            let delta = p.sub(player);
+            if scene
+                .collider
+                .raycast_distance(
+                    player.add(Vec3::new(0.0, 0.0, 64.0)),
+                    delta.normalize_or_z(),
+                    delta.length(),
+                )
+                .is_none()
+            {
+                return p;
+            }
         }
     }
-    let right_x = fwd_y;
-    let right_y = -fwd_x;
-
-    let mut transferred = Vec::with_capacity(departing_indices.len());
-    for (slot, &idx) in departing_indices.iter().enumerate() {
-        let a = &from_scene.actors[idx];
-        let rt = &from_runtimes[idx];
-        let side = if slot % 2 == 0 { 1.0f32 } else { -1.0f32 };
-        let desired = if dest_scene.is_interior {
-            let inward_dist = 64.0 + (slot as f32) * 18.0;
-            let side_dist = side * (42.0 + ((slot / 2) as f32) * 28.0);
-            Vec3::new(
-                dest_player_pos.x + fwd_x * inward_dist + right_x * side_dist,
-                dest_player_pos.y + fwd_y * inward_dist + right_y * side_dist,
-                dest_player_pos.z,
-            )
-        } else {
-            let back_dist = 72.0 + (slot as f32) * 32.0;
-            let side_dist = side * (38.0 + ((slot / 2) as f32) * 28.0);
-            Vec3::new(
-                dest_player_pos.x - fwd_x * back_dist + right_x * side_dist,
-                dest_player_pos.y - fwd_y * back_dist + right_y * side_dist,
-                dest_player_pos.z,
-            )
-        };
-        let landed = if !dest_nav.is_empty() {
-            dest_nav
-                .find_nearest_triangle(desired)
-                .map(|(_, p)| p)
-                .or_else(|| dest_nav.find_nearest_triangle(dest_player_pos).map(|(_, p)| p))
-                .unwrap_or(desired)
-        } else {
-            snap_to_scene_ground(dest_scene, desired)
-        };
-        rpg.world_actors.record(ActorWorldPlacement {
-            actor_ref_id: a.form_id,
-            base_id: a.base_id,
-            is_creature: a.is_creature,
-            edid: a.edid.clone(),
-            cell_id: dest_cell_id,
-            cell_name: dest_cell_name.clone(),
-            world_edid: dest_world_edid.clone(),
-            pos: landed.to_array(),
-            yaw_rad: dest_player_yaw_rad,
-            active_pack_id: None,
-            is_following_player: true,
-            is_dead: false,
-            hp: rt.hp.max(1.0),
-        });
-        transferred.push(a.form_id);
-    }
-
-    // Also place any active non-waiting companions tracked in `rpg.companions` that weren't in `from_scene`
-    let base_slot = departing_indices.len();
-    for (extra_i, comp_id) in extra_companions.into_iter().enumerate() {
-        let Some(c) = rpg.companions.get(comp_id).cloned() else {
-            continue;
-        };
-        let slot = base_slot + extra_i;
-        let side = if slot % 2 == 0 { 1.0f32 } else { -1.0f32 };
-        let desired = if dest_scene.is_interior {
-            let inward_dist = 64.0 + (slot as f32) * 18.0;
-            let side_dist = side * (42.0 + ((slot / 2) as f32) * 28.0);
-            Vec3::new(
-                dest_player_pos.x + fwd_x * inward_dist + right_x * side_dist,
-                dest_player_pos.y + fwd_y * inward_dist + right_y * side_dist,
-                dest_player_pos.z,
-            )
-        } else {
-            let back_dist = 72.0 + (slot as f32) * 32.0;
-            let side_dist = side * (38.0 + ((slot / 2) as f32) * 28.0);
-            Vec3::new(
-                dest_player_pos.x - fwd_x * back_dist + right_x * side_dist,
-                dest_player_pos.y - fwd_y * back_dist + right_y * side_dist,
-                dest_player_pos.z,
-            )
-        };
-        let landed = if !dest_nav.is_empty() {
-            dest_nav
-                .find_nearest_triangle(desired)
-                .map(|(_, p)| p)
-                .or_else(|| dest_nav.find_nearest_triangle(dest_player_pos).map(|(_, p)| p))
-                .unwrap_or(desired)
-        } else {
-            snap_to_scene_ground(dest_scene, desired)
-        };
-        rpg.world_actors.record(ActorWorldPlacement {
-            actor_ref_id: c.ref_id,
-            base_id: c.base_id,
-            is_creature: c.is_non_humanoid,
-            edid: c.edid.clone(),
-            cell_id: dest_cell_id,
-            cell_name: dest_cell_name.clone(),
-            world_edid: dest_world_edid.clone(),
-            pos: landed.to_array(),
-            yaw_rad: dest_player_yaw_rad,
-            active_pack_id: None,
-            is_following_player: true,
-            is_dead: false,
-            hp: c.hp.max(1.0),
-        });
-        transferred.push(c.ref_id);
-    }
-
-    transferred
+    // No supported slot: use the actual landing and let actor separation run.
+    player
 }
 
 /// Off-screen background Radiant AI schedule simulator: evaluates scheduled `PACK`s at `game_hour`
@@ -1221,7 +1357,7 @@ pub fn simulate_scheduled_portal_transitions(
     let mut moved = 0usize;
     for aid in candidates {
         // Don't pull active player followers/teammates away from the Courier!
-        if rpg.player_teammates.contains(&aid) {
+        if rpg.player_teammates.contains(&aid) || rpg.companions.is_companion(aid) {
             continue;
         }
         if rpg
@@ -1235,11 +1371,6 @@ pub fn simulate_scheduled_portal_transitions(
         let Some(meta) = esm.persistent_actors.get(&aid) else {
             continue;
         };
-        let pkg_ids = esm.resolve_actor_packages(meta.base_id, meta.is_creature);
-        if pkg_ids.is_empty() {
-            continue;
-        }
-
         // Determine actor's current node & cell
         let (cur_node, cur_cell_id, cur_pos) = if let Some(pl) = rpg.world_actors.get(aid) {
             let n = PortalNode::from_cell_id(esm, pl.cell_id)
@@ -1255,37 +1386,9 @@ pub fn simulate_scheduled_portal_transitions(
         };
 
         let race_id = esm.npcs.get(&meta.base_id).and_then(|n| n.race_id);
-        let mut cond_ctx = rpg.build_condition_context_for_actor(
-            esm,
-            meta.base_id,
-            race_id,
-            meta.is_creature,
-            Some(cur_cell_id),
-        );
-        cond_ctx.speaker_ref_id = aid;
-
-        // Check override package (script slot 0xFF10) first, then ordered `PKID` schedule.
-        let override_pid = rpg
-            .script_locals
-            .get(&(aid, 0xFF10))
-            .map(|&v| v as u32)
-            .filter(|&id| id != 0);
-
-        let chosen_pack = override_pid
-            .and_then(|pid| esm.packages.get(&pid))
-            .or_else(|| {
-                pkg_ids.iter().find_map(|&pid| {
-                    let pack = esm.packages.get(&pid)?;
-                    if !pack.schedule.is_active_at_hour(game_hour) {
-                        return None;
-                    }
-                    if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, esm) {
-                        return None;
-                    }
-                    Some(pack)
-                })
-            });
-
+        let override_pid = crate::radiant::script_package(rpg, aid);
+        let chosen_pack = crate::radiant::scheduled_package(esm, rpg, game_hour, aid,
+            meta.base_id, race_id, meta.is_creature, Some(cur_cell_id), override_pid);
         let Some(pack) = chosen_pack else {
             continue;
         };
@@ -1311,6 +1414,9 @@ pub fn simulate_scheduled_portal_transitions(
         else {
             continue;
         };
+        if !path.iter().all(|hop| hop.available(anchor_scene, esm, rpg)) {
+            continue;
+        }
         let Some(last_hop) = path.last() else {
             continue;
         };
@@ -1386,12 +1492,12 @@ pub fn scene_cell_identity(scene: &Scene, esm: &EsmIndex) -> (u32, String, Strin
 fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
     if let Some((gz, _)) = scene
         .collider
-        .ground_height_below(p.x, p.y, p.z + 96.0, 260.0)
+        .ground_height_below(p.x, p.y, p.z + crate::physics::PLAYER_STEP_HEIGHT, 96.0)
     {
         return Vec3::new(p.x, p.y, gz);
     }
     if let Some(tz) = scene.collider.terrain().sample(p.x, p.y) {
-        if (tz - p.z).abs() < 320.0 {
+        if (tz - p.z).abs() < 64.0 {
             return Vec3::new(p.x, p.y, tz);
         }
     }

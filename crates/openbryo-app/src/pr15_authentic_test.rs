@@ -268,35 +268,26 @@ pub fn run_test_pr15_authentic(
     // 3. Discovered-Only Exterior Fast Travel + SaveData Roundtrip
     // -------------------------------------------------------------------------
     let mut ft_rpg = RpgState::new_game(esm);
-    if !ft_rpg.discovered_fast_travel_targets().is_empty() {
+    if !ft_rpg.discovered_fast_travel_targets(esm).is_empty() {
         return Err("Fresh clinic RpgState must have 0 discovered Fast Travel targets".into());
     }
     // M12: discovery comes from real `XMRK` map-marker proximity (no cell-name matching).
-    let gs_marker = esm
-        .map_markers
-        .iter()
-        .find(|m| m.full_name.trim().eq_ignore_ascii_case("Goodsprings"))
-        .map(|m| (m.world_edid.clone(), openbryo_formats::math::Vec3::from_array(m.pos)))
-        .ok_or("Goodsprings map marker missing")?;
-    let _ = openbryo_world::worldmap::check_map_marker_proximity_discovery(esm, &mut ft_rpg, &gs_marker.0, false, gs_marker.1);
-    let after_gs = ft_rpg.discovered_fast_travel_targets();
-    if after_gs.len() != 1 || after_gs[0].discovery_key != "Goodsprings" || !after_gs[0].is_exterior
-    {
-        return Err(format!("Expected only exterior Goodsprings discovered, got {:?}", after_gs.len()));
-    }
-    let src_marker = esm
-        .map_markers
-        .iter()
-        .find(|m| m.full_name.trim().eq_ignore_ascii_case("Goodsprings Source"))
-        .map(|m| (m.world_edid.clone(), openbryo_formats::math::Vec3::from_array(m.pos)))
-        .ok_or("Goodsprings Source map marker missing")?;
-    let src_disc = openbryo_world::worldmap::check_map_marker_proximity_discovery(esm, &mut ft_rpg, &src_marker.0, false, src_marker.1);
-    if src_disc.as_ref().map(|e| e.name.as_str()) != Some("Goodsprings Source") {
-        return Err(format!("Expected Goodsprings Source map-marker discovery, got {:?}", src_disc.map(|e| e.name)));
-    }
-    let after_src = ft_rpg.discovered_fast_travel_targets();
-    if after_src.len() != 2 || after_src.iter().any(|t| !t.is_exterior) {
-        return Err("Discovered Fast Travel must contain 2 exterior-only targets".into());
+    // These two original XMRKs have no EDID. Their FULL names are localized.
+    let gs_marker = esm.find_map_marker_by_id(0x000C_DF51).ok_or("Goodsprings map marker missing")?;
+    let src_marker = esm.find_map_marker_by_id(0x000E_3938).ok_or("Goodsprings Source map marker missing")?;
+    for (index, marker) in [gs_marker, src_marker].into_iter().enumerate() {
+        let event = openbryo_world::worldmap::check_map_marker_proximity_discovery(
+            esm, &mut ft_rpg, &marker.world_edid, false, openbryo_formats::math::Vec3::from_array(marker.pos),
+        ).ok_or("Expected proximity discovery")?;
+        if event.form_id != marker.form_id || event.name != marker.full_name.trim() || event.name.is_empty() {
+            return Err(format!("Unexpected discovered marker: {event:?}"));
+        }
+        let targets = ft_rpg.discovered_fast_travel_targets(esm);
+        if targets.len() != index + 1 || !targets.iter().any(|t| t.form_id == marker.form_id)
+            || targets.iter().any(|t| t.world_edid != gs_marker.world_edid || t.world_id == 0)
+        {
+            return Err(format!("Incorrect exterior destinations after discovery: {targets:?}"));
+        }
     }
     ft_rpg.completed_stages.insert((vcg01_id, 55));
     let sd = SaveData::from_runtime(
@@ -312,8 +303,11 @@ pub fn run_test_pr15_authentic(
     let sd_rt = SaveData::from_json(&sd.to_json())?;
     let restored = sd_rt.into_rpg_state(esm);
     if !restored.completed_stages.contains(&(vcg01_id, 55))
-        || !restored.discovered_locations.contains("Goodsprings")
-        || !restored.discovered_locations.contains("Goodsprings Source")
+        || restored.discovered_fast_travel_targets(esm).len() != 2
+        || [gs_marker, src_marker].iter().any(|m| {
+            !restored.discovered_locations.contains(m.full_name.trim())
+                || !restored.discovered_map_markers.contains(&m.form_id)
+        })
     {
         return Err("SaveData JSON roundtrip lost completed_stages or discovered_locations".into());
     }

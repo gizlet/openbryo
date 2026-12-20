@@ -913,6 +913,7 @@ pub fn run_test_engine_stage1(
     // 3c. Caught pickpocketing on Chet -> witness alert + Goodsprings infamy + blocked retry!
     let mut store_rts2 = ActorRuntime::from_scene_actors(&store_scene.actors, &pp_rpg);
     let _ = ensure_npc_pickpocket_inventory(esm, &mut pp_rpg, &store_scene.actors[chet_idx]);
+    let before_reputations = pp_rpg.reputations.clone();
     let caught_res = attempt_pickpocket_steal(
         chet_idx,
         0,
@@ -925,9 +926,9 @@ pub fn run_test_engine_stage1(
         Some(99), // guaranteed caught roll
     );
     match caught_res {
-        PickpocketOutcome::Caught { rep_banner, .. } => {
-            if rep_banner.is_positive {
-                return Err("Caught pickpocket should grant infamy, not fame".into());
+        PickpocketOutcome::Caught { target_idx, .. } => {
+            if target_idx != chet_idx || pp_rpg.reputations != before_reputations {
+                return Err("Caught pickpocket should identify the victim without an implicit reputation change".into());
             }
         }
         other => return Err(format!("Expected Caught pickpocket on Chet, got {other:?}")),

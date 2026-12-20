@@ -626,7 +626,7 @@ pub(crate) fn run_scene_screenshot<F>(
                 }
             }
             if args.cam_override.is_none() {
-                if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire()) {
+                if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire(&esm)) {
                     let c = cf.aabb.center();
                     let eye = Vec3::new(c.x - 105.0, c.y - 120.0, c.z + 78.0);
                     let dir = c.sub(eye).normalize_or_z();
@@ -1644,7 +1644,7 @@ pub(crate) fn run_scene_screenshot<F>(
                 }
             }
             if args.cam_override.is_none() {
-                if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire()) {
+                if let Some(cf) = scene.activators.iter().find(|a| a.is_campfire(&esm)) {
                     let c = cf.aabb.center();
                     let eye = Vec3::new(c.x - 105.0, c.y - 120.0, c.z + 78.0);
                     let dir = c.sub(eye).normalize_or_z();

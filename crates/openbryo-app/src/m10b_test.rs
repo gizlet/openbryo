@@ -837,7 +837,7 @@ fn capture_m10b_screenshots(
             let fp = camp_scene
                 .activators
                 .iter()
-                .find(|a| a.is_campfire())
+                .find(|a| a.is_campfire(esm))
                 .map(|a| {
                     let c = a.aabb.center();
                     Vec3::new(c.x, c.y, a.aabb.min.z + 12.0)
