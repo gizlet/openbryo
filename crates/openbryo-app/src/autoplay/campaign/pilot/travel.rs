@@ -23,15 +23,23 @@ const ECHO: u32 = 0x1132cb;
 const COVE: u32 = 0x12b3c7;
 const COVE_ROAD: &[(u32, f32, f32)] = &[
     (HIGHWAYMAN, 0., 0.),
-    // Leave the wreck on its northern side and stay east of the herd.
-    // The old southern turn crossed several clustered bighorner spawns.
+    // Climb north of the wreck onto the saddle between the geckos and
+    // both bighorner herds. Stay on the eastern ridge past the scrub,
+    // then turn down the wash toward Snyder Prospector Camp.
     (HIGHWAYMAN, 1216., 944.),
     (HIGHWAYMAN, 1824., 976.),
-    (HIGHWAYMAN, 1984., 784.),
-    (HIGHWAYMAN, 2816., -1232.),
-    (SNYDER, 1072., 5040.),
-    (SNYDER, -432., 1968.),
-    (SNYDER, -464., 1552.),
+    (HIGHWAYMAN, 2080., 1148.),
+    (HIGHWAYMAN, 2272., 2832.),
+    (HIGHWAYMAN, 2784., 3792.),
+    (HIGHWAYMAN, 6880., 4432.),
+    (HIGHWAYMAN, 8416., 3920.),
+    (HIGHWAYMAN, 9184., 3792.),
+    (HIGHWAYMAN, 10336., 2256.),
+    (HIGHWAYMAN, 10336., 336.),
+    (HIGHWAYMAN, 9952., -48.),
+    (HIGHWAYMAN, 9568., -176.),
+    (SNYDER, 2256., 1744.),
+    (SNYDER, 1872., -48.),
     (SNYDER, 400., -112.),
     (SNYDER, 720., -3120.),
     (SNYDER, 1104., -3504.),
