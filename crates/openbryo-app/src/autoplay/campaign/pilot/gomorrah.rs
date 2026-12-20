@@ -11,6 +11,8 @@ const MENU: u32 = 0x10ddbd;
 const MAIN: u32 = 0x10cc8f;
 const LOWER: u32 = 0x10d629;
 const SUITES: u32 = 0x10da71;
+const ZOARA: u32 = 0x10dafa;
+const NERO: u32 = 0x11c230;
 const LIFTS: [(u32, u32); 4] = [
     (0x10d6ac, MAIN),
     (0x10d6ae, MAIN),
@@ -41,6 +43,101 @@ impl SuiteWalk {
         }
         None
     }
+}
+
+// The path from Cachino clips the jamb on the east side of Zoara's door.
+// Aim at its own prompt. Upstairs, enter Nero's office before the meeting
+// locks it. Keep the same key and lock checks as for an incidental door.
+pub(super) fn meeting_gate(v: &View<'_>, ready: u8) -> Option<(u32, Goal)> {
+    let w = v.world?;
+    let foot = w.player.foot_pos;
+    if w.scene.cell_form_id != Some(MAIN) || !active(v, STORY, 66) {
+        return None;
+    }
+    w.scene.swing_doors.iter().enumerate().find_map(|(i, d)| {
+        let id = d.refr_form_id;
+        let outside = match id {
+            ZOARA => foot.y > d.pos.y,
+            NERO => ready == 2 && foot.x < d.pos.x,
+            _ => return None,
+        };
+        (outside
+            && (foot.z - d.pos.z).abs() < 48.
+            && !d.is_open
+            && v.rpg.is_ref_enabled(v.esm, id)
+            && v.rpg.effective_lock(id, d.lock).is_none_or(|lock| {
+                lock.key_form_id
+                    .is_some_and(|key| v.rpg.item_count(key) > 0)
+            }))
+        .then_some((id, Goal::SwingDoor(i)))
+    })
+}
+
+// Sal's release sends us down this staircase on the way to the lift.
+// Keep only the actual descent, including its turn on the middle landing.
+// The next trip to the main floor enters through a different portal.
+#[derive(Default)]
+pub(super) struct OfficeWalk {
+    trail: Walk,
+    upstairs: bool,
+    landed: bool,
+}
+
+impl OfficeWalk {
+    fn descend(&mut self, foot: Vec3, door: Vec3, open: bool) {
+        self.upstairs |= foot.z > door.z + 2. * openbryo_world::physics::PLAYER_STAND_HEIGHT;
+        if !self.upstairs || self.landed {
+            return;
+        }
+        self.trail.record(foot);
+        self.landed = open && (foot.z - door.z).abs() < 32. && foot.y > door.y + 64.;
+    }
+
+    pub(super) fn return_steps(&mut self, v: &View<'_>, goal: Goal) -> Option<Vec<Vec3>> {
+        let w = v.world?;
+        if w.scene.cell_form_id != Some(MAIN) {
+            return None;
+        }
+        let door = w
+            .scene
+            .swing_doors
+            .iter()
+            .find(|d| d.refr_form_id == ZOARA)?;
+        if !self.landed && active(v, STORY, 55) && owner(v, goal).is_some() {
+            self.descend(w.player.foot_pos, door.pos, door.is_open);
+        } else if self.landed
+            && door.is_open
+            && active(v, STORY, 66)
+            && matches!(goal, Goal::Reach(_) | Goal::Furniture(_))
+        {
+            return self.trail.take_at_landing(w.player.foot_pos);
+        }
+        None
+    }
+}
+
+#[test]
+fn the_office_stairs_end_at_the_first_open_lower_landing() {
+    let mut stairs = OfficeWalk::default();
+    let door = Vec3::new(0., 0., 0.);
+    let lobby = Vec3::new(32., 74., 0.);
+    let top = Vec3::new(0., 0., 320.);
+    let turn = Vec3::new(40., -100., 152.);
+    stairs.descend(lobby, door, true);
+    assert!(!stairs.landed);
+    stairs.descend(top, door, false);
+    stairs.descend(turn, door, false);
+    stairs.descend(door, door, false);
+    assert!(!stairs.landed);
+    stairs.descend(lobby, door, true);
+    stairs.descend(Vec3::new(300., 900., 0.), door, true);
+    assert!(stairs.landed);
+    assert!(stairs.trail.take_at_landing(top).is_none());
+    assert_eq!(
+        stairs.trail.take_at_landing(lobby).unwrap(),
+        [top, turn, door, lobby]
+    );
+    assert!(stairs.trail.take_at_landing(lobby).is_none());
 }
 
 pub(super) fn lift_door(id: u32) -> bool {

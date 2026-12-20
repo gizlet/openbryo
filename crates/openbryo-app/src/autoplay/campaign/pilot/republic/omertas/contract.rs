@@ -116,6 +116,9 @@ pub(super) fn storage(v: &View<'_>, step: &QuestObjective) -> Result<Option<(u32
 pub(super) fn meeting(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     let w = v.world.ok_or("Missing Gomorrah office")?;
     let [_, _, ready, sitting] = progress(v)?;
+    if let Some(door) = super::super::super::gomorrah::meeting_gate(v, ready) {
+        return Ok(Some(door));
+    }
     let hold = |id| Some((id, Goal::Reach(w.player.foot_pos)));
     if ready == 3 {
         if sitting != 0 || w.player.is_seated {
