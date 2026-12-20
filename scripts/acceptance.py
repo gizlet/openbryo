@@ -40,6 +40,24 @@ COMPONENTS = {
     'ch1-complete': '7/7 Chapter 1 component checks PASSED',
     'living-world': 'ALL 5 PR #12 LIVING WORLD CHECKS PASSED',
     'engine-stage1': 'ALL GENERIC ENGINE STAGE 1 CHECKS PASSED',
+    'engine-stage2': 'ALL 4 GENERIC ENGINE STAGE 2 CHECKS PASSED',
+    'engine-stage3': 'ALL GENERIC ENGINE STAGE 3 CHECKS PASSED',
+    'engine-stage4': 'Generic Engine Stage 4 E2E: ALL CHECKS PASSED',
+    'engine-b1': '--test-engine-b1 ALL 3/3 CHECKS PASSED',
+    'engine-b2': 'ALL Engine Phase B · Part 2 checks PASSED',
+    'engine-b3': 'ALL Engine Phase B · Part 3 checks PASSED',
+    'script-director': '5 SCRIPT DIRECTOR FIXTURES PASSED',
+    'authentic-polish': 'ALL PR #14 AUTHENTIC POLISH E2E CHECKS PASSED',
+    'pr15-authentic': '--test-pr15-authentic ALL 5/5 CHECKS PASSED',
+    'route-a-phase1': 'ROUTE A PHASE 1 FIXTURE CHECKS PASSED (6/6)',
+    'route-a-phase2': 'Route A · Phase 2 E2E: ALL 6 CHECKS PASSED',
+    'route-a-phase3': 'Route A · Phase 3 Layer-3 Systems E2E PASSED (7/7)',
+    'route-a-phase4': 'Route A · Phase 4 Mojave World & Companions E2E: ALL 5/5 CHECKS PASSED',
+    'walk-door': 'ALL M2 WALK + DOOR + ACTOR CHECKS PASSED',
+    'rpg': 'ALL M3 RPG + DIALOGUE + COMBAT + SAVE/LOAD + PERF CHECKS PASSED',
+    'm5': 'ALL M5 INTRO + COMPASS + QUEST CHAIN + CONTROLS CHECKS PASSED',
+    'm7': 'Milestone M7a ALL CHECKS PASSED',
+    'm9b': 'Milestone M9b ALL 9 CHECKS PASSED',
 }
 ROUTES = ('ch1', 'goodsprings', 'powder', 'ncr', 'legion', 'house', 'yesman')
 
@@ -299,8 +317,16 @@ def main() -> int:
 
     if args.group in ('components', 'all'):
         for suite, marker in COMPONENTS.items():
+            # M7a audits raw record counts. The standalone path explicitly returns
+            # after opening its manifest and running the synthetic checks.
+            if suite == 'm7' and manifest.is_file() and not (data / fields['source_plugin']).is_file():
+                marker = f"[PASS] Packed schema v{fields['version']} opened cleanly"
             def verify_component(text):
                 require(marker in text, f'missing completion marker {marker}')
+                if suite == 'm7':
+                    require('[PASS] Synthetic SCRV' in text, 'missing script and navigation checks')
+                if suite == 'engine-b2':
+                    require('companion+SaveData OK' in text, 'missing cross-world companion restoration')
                 if suite == 'm7b' and manifest.is_file():
                     require('[PASS 6/8]' in text and '[PASS 7/8]' in text and '10 exact hits' in text,
                             'missing real packed actor lookups or streaming')
