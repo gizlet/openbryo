@@ -738,9 +738,10 @@ pub fn script_ref_factions(esm: &EsmIndex, rpg: &RpgState, ref_id: u32, base_hin
 
 /// Timed effects are player-only. Script effects carry their own target and may
 /// already have been dispelled even though Finish has not run yet.
-pub(crate) fn active_condition_effects(
-    rpg: &RpgState,
-) -> impl Iterator<Item = openbryo_formats::factions::ActiveConditionEffect> + '_ {
+pub(crate) fn active_condition_effects<'a>(
+    rpg: &'a RpgState,
+    esm: &'a EsmIndex,
+) -> impl Iterator<Item = openbryo_formats::factions::ActiveConditionEffect> + 'a {
     use openbryo_formats::factions::ActiveConditionEffect;
     let timed = rpg.active_effects.iter().filter(|e| e.remaining_secs > 0.0).map(|e| ActiveConditionEffect {
         target: PLAYER_REF_ID,
@@ -756,7 +757,7 @@ pub(crate) fn active_condition_effects(
             source: e.source_form_id,
             effect: e.mgef_id,
         });
-    timed.chain(scripted)
+    timed.chain(scripted).chain(rpg.constant_water_effects(esm))
 }
 
 /// Runtime context supplied to `ScriptVm::execute`.
@@ -3727,7 +3728,9 @@ fn exec_builtin_call(
             let Some(av) = args.first().map(|arg| arg.as_i32()).filter(|av| *av >= 0) else {
                 return f64::NAN;
             };
-            if is_player {
+            if is_player && func_op == FN_GET_ACTOR_VALUE && av == crate::rpg::breath::WATER_BREATHING {
+                u8::from(rpg.can_breathe_underwater(esm)) as f64
+            } else if is_player {
                 player_actor_value(rpg, av).map_or(f64::NAN, f64::from)
             } else if let Some(&v) = rpg.script_locals.get(&(effective_target, 0x8000 | (av as u16 & 0x7FFF))) {
                 v as f64
@@ -4390,12 +4393,15 @@ fn exec_builtin_call(
             // The director temporarily drains scripted effects while running their callbacks.
             let in_callback =
                 matches!(ctx.block_filter, Some(BLOCK_SCRIPT_EFFECT_START | BLOCK_SCRIPT_EFFECT_UPDATE));
-            let has = active_condition_effects(rpg).any(matches)
+            let has = active_condition_effects(rpg, esm).any(matches)
                 || (in_callback && frame.is_some_and(|f| f.effects.iter().copied().any(matches)));
             u8::from(has) as f64
         }
         FN_DISPEL => {
             let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if is_player {
+                rpg.remove_water_spell(esm, spell_id, true);
+            }
             for eff in &mut rpg.active_script_effects {
                 if eff.target_ref_id == effective_target
                     && (spell_id == 0 || eff.source_form_id == spell_id || eff.mgef_id == spell_id)
@@ -4406,6 +4412,9 @@ fn exec_builtin_call(
             0.0
         }
         FN_DISPEL_ALL_SPELLS => {
+            if is_player {
+                rpg.remove_water_spell(esm, 0, true);
+            }
             for eff in &mut rpg.active_script_effects {
                 if eff.target_ref_id == effective_target {
                     eff.elapsed_secs = eff.duration_secs + 1.0;
@@ -4416,12 +4425,29 @@ fn exec_builtin_call(
         FN_CAST_IMMEDIATE_ON_SELF | FN_ADD_SPELL => {
             let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if spell_id != 0 {
+                if is_player {
+                    if let Some(spell) = esm.spells.get(&spell_id) {
+                        let owner = (func_op == FN_ADD_SPELL).then(|| {
+                            if ctx.block_filter == Some(BLOCK_ON_EQUIP) && esm.armors.contains_key(&ctx.self_base_id) {
+                                ctx.self_base_id
+                            } else {
+                                PLAYER_REF_ID
+                            }
+                        });
+                        for effect in &spell.effects {
+                            rpg.apply_water_effect(esm, spell_id, &spell.full_name, effect, owner);
+                        }
+                    }
+                }
                 report.cast_script_effects.push((effective_target, spell_id));
             }
             0.0
         }
         FN_REMOVE_SPELL => {
             let spell_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            if is_player {
+                rpg.remove_water_spell(esm, spell_id, false);
+            }
             for eff in &mut rpg.active_script_effects {
                 if eff.target_ref_id == effective_target && eff.source_form_id == spell_id {
                     eff.elapsed_secs = eff.duration_secs + 1.0;
@@ -7018,6 +7044,65 @@ mod tests {
     }
 
     #[test]
+    fn water_abilities_require_a_live_player_grant_and_timed_casts_expire() {
+        use crate::save::SaveData;
+        use openbryo_formats::esm::{MagicEffectRecord, SpellEffectEntry, SpellRecord};
+        let mut esm = empty_esm();
+        let (ability, timed, effect, npc) = (0x0200_2501, 0x0200_2502, 0x0200_2503, 0x0200_2504);
+        esm.magic_effects.insert(effect, MagicEffectRecord {
+            form_id: effect, edid: String::new(), full_name: String::new(), flags: 0,
+            base_cost: 0.0, associated_item: 0, archetype: 0, actor_value: 53, script_id: None,
+        });
+        for (form_id, duration) in [(ability, 0), (timed, 1)] {
+            esm.spells.insert(form_id, SpellRecord {
+                form_id, edid: String::new(), full_name: String::new(),
+                effects: vec![SpellEffectEntry {
+                    mgef_id: effect, magnitude: 0.0, area: 0, duration, actor_value: -1,
+                }],
+            });
+        }
+        let mut rpg = RpgState::default();
+        let call = |rpg: &mut RpgState, target, op, id| {
+            let params: &[u8] = match op {
+                FN_GET_ACTOR_VALUE => &[1, 0, 53, 0],
+                FN_DISPEL_ALL_SPELLS => &[],
+                _ => &[1, 0, b'r', 1, 0],
+            };
+            exec_builtin_call(op, params, Some(target), &[id], &esm, rpg,
+                &ScriptContext::default(), &mut ScriptExecReport::default(), &mut 0)
+        };
+        call(&mut rpg, npc, FN_ADD_SPELL, ability);
+        call(&mut rpg, PLAYER_REF_ID, FN_CAST_IMMEDIATE_ON_SELF, ability);
+        assert!(!rpg.can_breathe_underwater(&esm));
+        for _ in 0..2 { call(&mut rpg, PLAYER_REF_ID, FN_ADD_SPELL, ability); }
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_HAS_MAGIC_EFFECT, effect), 1.0);
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_IS_SPELL_TARGET, ability), 1.0);
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_GET_ACTOR_VALUE, 0), 1.0);
+        assert_eq!(active_condition_effects(&rpg, &esm).count(), 1);
+        call(&mut rpg, npc, FN_REMOVE_SPELL, ability);
+        for _ in 0..8 { rpg.step_active_effects(0.25, &esm); }
+        assert!(rpg.can_breathe_underwater(&esm));
+        for _ in 0..2 { call(&mut rpg, PLAYER_REF_ID, FN_CAST_IMMEDIATE_ON_SELF, timed); }
+        assert_eq!(rpg.active_effects.len(), 1);
+        let save = SaveData::from_runtime("test", "", [0.0; 3], 0.0, 0.0, false, 12.0, &rpg);
+        let mut rpg = SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(&esm);
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_IS_SPELL_TARGET, ability), 1.0);
+        call(&mut rpg, PLAYER_REF_ID, FN_REMOVE_SPELL, ability);
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_IS_SPELL_TARGET, ability), 0.0);
+        for _ in 0..3 { rpg.step_active_effects(0.25, &esm); }
+        assert!(rpg.can_breathe_underwater(&esm));
+        rpg.step_active_effects(0.25, &esm);
+        assert_eq!(call(&mut rpg, PLAYER_REF_ID, FN_GET_ACTOR_VALUE, 0), 0.0);
+        assert!(!rpg.can_breathe_underwater(&esm));
+        for (op, id) in [(FN_DISPEL, effect), (FN_DISPEL_ALL_SPELLS, 0)] {
+            call(&mut rpg, PLAYER_REF_ID, FN_ADD_SPELL, ability);
+            call(&mut rpg, PLAYER_REF_ID, FN_CAST_IMMEDIATE_ON_SELF, timed);
+            call(&mut rpg, PLAYER_REF_ID, op, id);
+            assert!(!rpg.can_breathe_underwater(&esm));
+        }
+    }
+
+    #[test]
     fn effect_conditions_distinguish_sources_targets_and_expiration() {
         use openbryo_formats::esm::{eval_condition, Condition};
         let esm = empty_esm();
@@ -7048,7 +7133,7 @@ mod tests {
         let mut check = |rpg: &mut RpgState, target, id, op, arg, expected| {
             let mut ctx = rpg.build_condition_context(target, None, false, None);
             let frame = std::sync::Arc::make_mut(&mut ctx.world).condition_frame_mut();
-            frame.effects.extend(active_condition_effects(rpg));
+            frame.effects.extend(active_condition_effects(rpg, &esm));
             let cond = Condition {
                 func_id: id,
                 param1: arg,

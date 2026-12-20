@@ -201,7 +201,7 @@ use openbryo_world::minigames::{
     CaravanSession, CaravanSide, CaravanTarget, CardRank, CardSuit, CasinoGame, CasinoSession,
     RouletteBetKind,
 };
-use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
+use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
 use openbryo_world::worldmap::{
     check_map_marker_proximity_discovery, reveal_all_map_markers, reveal_map_marker,
     validate_fast_travel_from_world, FastTravelDestination, WorldMapData,
@@ -17189,14 +17189,8 @@ fn main() {
 
             // Underwater breath drain/refill + `WATR` contact damage & radiation.
             if !wakeup_active && matches!(overlay, AppOverlay::None) {
-                let max_breath = rpg.max_breath_secs();
-                if player.is_underwater {
-                    rpg.breath_secs = (rpg.breath_secs - dt).max(0.0);
-                    if rpg.breath_secs <= 0.0 && rpg.apply_player_damage(8.0 * dt) > 0.0 {
-                        damage_flash = damage_flash.max(0.38);
-                    }
-                } else {
-                    rpg.breath_secs = (rpg.breath_secs + 12.0 * dt).min(max_breath);
+                if rpg.step_breath(&esm, player.is_underwater, dt) {
+                    damage_flash = damage_flash.max(0.38);
                 }
                 if player.submerged_depth > openbryo_world::physics::WATER_CONTACT_DEPTH {
                     if let Some(wid) = player.water_id {
@@ -17330,11 +17324,9 @@ fn main() {
                                 &mut nif_cache,
                                 gpu_bytes,
                                 |tx, ty| {
-                                    Ok(ds
-                                        .load_exterior_tile_filtered(&w_edid, tx, ty, |rid| {
-                                            rpg.is_ref_enabled(&esm, rid)
-                                        })?
-                                        .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                                    ds.load_exterior_chunk_filtered(&w_edid, tx, ty, |rid| {
+                                        rpg.is_ref_enabled(&esm, rid)
+                                    })
                                 },
                             )
                         } else {
@@ -19387,10 +19379,7 @@ fn main() {
                         .unwrap_or([22, 68, 72, 95]);
                     hs.underwater_tint_rgba = Some(tint);
                 }
-                let max_b = rpg.max_breath_secs().max(1.0);
-                if rpg.breath_secs < max_b - 0.05 {
-                    hs.breath_fraction = Some((rpg.breath_secs / max_b).clamp(0.0, 1.0));
-                }
+                hs.breath_fraction = rpg.breath_fraction(&esm);
                 if matches!(overlay, AppOverlay::None)
                     && (wakeup_active
                         || kill_cam_active_this_frame

@@ -313,6 +313,10 @@ impl Driver {
             }
         };
         invariants::check_answer(&view, self.previous, next)?;
+        if config.campaign.is_some() {
+            self.campaign
+                .check_input(&view, self.previous, next, self.frame + 1)?;
+        }
         self.tape.record(self.frame + 1, next, None)?;
         self.frame += 1;
         self.previous = next;

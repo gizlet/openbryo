@@ -336,11 +336,28 @@ pub(super) fn conversation(
             }
             let mut rank = score(info, view, plan, id)?;
             let edid = topic.map_or("", |t| t.edid.as_str());
-            if super::travel::to_cove(view, &view.esm.quests[&id])
-                && s.speaker_ref_id == 0x12fcb4
-                && matches!(info.form_id, 0x133030 | 0x13a675)
+            if s.speaker_ref_id == super::travel::FERRYMAN {
+                // Both offers run the same crossing quest. Only the outward
+                // trip belongs to the approach to the Fort.
+                if info.form_id == 0x13a675
+                    && super::travel::seeking_fort(view, &view.esm.quests[&id])
+                {
+                    return None;
+                }
+                if info.form_id == 0x133030 && super::travel::to_cove(view, &view.esm.quests[&id]) {
+                    rank = rank.max(24);
+                }
+            }
+            if s.speaker_ref_id == 0x139b6a
+                && super::travel::seeking_fort(view, &view.esm.quests[&id])
             {
-                rank = rank.max(24);
+                match info.form_id {
+                    // Accept the gate check and let the quest handle storage.
+                    0x139b57 | 0x13a6f6 => rank = rank.max(24),
+                    // Turning back here restarts the boat trip.
+                    0x139b56 => return None,
+                    _ => {}
+                }
             }
             if plan.route == Route::YesMan && s.speaker_ref_id == 0x1164fa {
                 // Ask about the chip before the general question about Benny.
@@ -356,7 +373,7 @@ pub(super) fn conversation(
                     _ => 0,
                 });
             }
-            if plan.route == Route::Legion
+            if matches!(plan.route, Route::Legion | Route::YesMan | Route::House)
                 && matches!(
                     edid,
                     "VFreeformTheFortVVulpesIncultaStripTopic002"
