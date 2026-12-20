@@ -958,6 +958,18 @@ pub fn run_test_engine_b3(
                 .map_err(|e| e.to_string())?
                 .as_nanos()
         ));
+        // This full-world fixture can otherwise leave several GiB on an I/O
+        // error. Guard only a directory this invocation created successfully.
+        struct Scratch<'a>(&'a Path);
+        impl Drop for Scratch<'_> {
+            fn drop(&mut self) {
+                if let Err(e) = fs::remove_dir_all(self.0) {
+                    eprintln!("failed to clean split verification directory: {e}");
+                }
+            }
+        }
+        fs::create_dir(&tmp_root).map_err(|e| format!("create split verification directory: {e}"))?;
+        let _scratch = Scratch(&tmp_root);
         let out_dir = tmp_root.join("gzla");
         let app_root = tmp_root.join("app");
         let input_bytes = packed
@@ -980,7 +992,6 @@ pub fn run_test_engine_b3(
         .map_err(|e| format!("split_packed_assets failed: {e}"))?;
 
         if rep.parts.is_empty() || rep.parts.len() > GZLA_MAX_ASSETS {
-            let _ = fs::remove_dir_all(&tmp_root);
             return Err(format!(
                 "expected 1..={GZLA_MAX_ASSETS} .gzla parts, got {}",
                 rep.parts.len()
@@ -989,29 +1000,28 @@ pub fn run_test_engine_b3(
         let mut mounts = BTreeSet::new();
         for p in &rep.parts {
             if p.size > budget_mb * 1024 * 1024 {
-                let _ = fs::remove_dir_all(&tmp_root);
                 return Err(format!(
                     ".gzla part {} ({} bytes) exceeded {} MiB budget",
                     p.file_name, p.size, budget_mb
                 ));
             }
             if !mounts.insert(p.mount.clone()) {
-                let _ = fs::remove_dir_all(&tmp_root);
                 return Err(format!("duplicate .gzla mount '{}'", p.mount));
             }
             let vr = verify_gzla_archive(&p.path)
                 .map_err(|e| format!("verify_gzla_archive({}) failed: {e}", p.file_name))?;
             if vr.sha256 != p.sha256 || vr.size != p.size || vr.mount != p.mount {
-                let _ = fs::remove_dir_all(&tmp_root);
                 return Err(format!("verified metadata mismatch on {}", p.file_name));
             }
             extract_gzla_into_app_root(&p.path, &app_root)
                 .map_err(|e| format!("extract_gzla({}) failed: {e}", p.file_name))?;
+            // Keep all extracted mounts available for the runtime load. The
+            // verified archive itself is no longer needed after this point.
+            fs::remove_file(&p.path).map_err(|e| format!("retire {}: {e}", p.file_name))?;
         }
         let manifest_text = fs::read_to_string(&rep.manifest_path)
             .map_err(|e| format!("read assets-manifest.json failed: {e}"))?;
         if !manifest_text.contains("\"schema\": 4") || !manifest_text.contains("\"assets\": [") {
-            let _ = fs::remove_dir_all(&tmp_root);
             return Err("assets-manifest.json missing Schema 4 assets array".into());
         }
 
@@ -1024,8 +1034,10 @@ pub fn run_test_engine_b3(
             .load_esm_index()
             .map_err(|e| format!("load_esm_index on split mount failed: {e}"))?;
         if split_esm.base_objects.len() != esm.base_objects.len() {
-            let _ = fs::remove_dir_all(&tmp_root);
             return Err("split-mount EsmIndex base_objects count mismatch".into());
+        }
+        if split_esm.door_bases != esm.door_bases {
+            return Err("split-mount XTEL identities differ from input".into());
         }
         let mut split_vfs = Vfs::open_with_extra_roots(&split_data, split_ds.extra_data_dirs())
             .map_err(|e| e.to_string())?;
@@ -1042,7 +1054,6 @@ pub fn run_test_engine_b3(
         )
         .map_err(|e| format!("failed to load GSDocMitchellHouse from split mount: {e}"))?;
         if doc_sc.batches.is_empty() || doc_sc.actors.is_empty() {
-            let _ = fs::remove_dir_all(&tmp_root);
             return Err("split-mount GSDocMitchellHouse loaded empty".into());
         }
         let strip_sc = load_scene_any(
@@ -1056,10 +1067,8 @@ pub fn run_test_engine_b3(
         )
         .map_err(|e| format!("failed to load StripLucky38 from split mount: {e}"))?;
         if strip_sc.batches.is_empty() {
-            let _ = fs::remove_dir_all(&tmp_root);
             return Err("split-mount StripLucky38 loaded empty".into());
         }
-        let _ = fs::remove_dir_all(&tmp_root);
         println!(
             "[PASS 4/4] Gizlet Schema 4 .gzla split-pack: {} parts (<= {GZLA_MAX_ASSETS}, <= {budget_mb} MiB/part, {:.2} MiB total), all CHECKSUMS/SHA-256 verified, split-mount PackedDataset loaded index + GSDocMitchellHouse + StripLucky38",
             rep.parts.len(),
