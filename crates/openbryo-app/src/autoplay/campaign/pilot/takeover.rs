@@ -109,7 +109,13 @@ pub(super) fn goal(
         (q.edid.as_str(), objective),
         ("VMQ02", 15) | ("VMQ05", 45) | ("VMQYesMan01", 36)
     ) && active(v, q.form_id, objective);
-    let rid = if w.scene.cell_form_id == Some(CONTROL) && finished {
+    let meeting = q.edid == "VMQYesMan01"
+        && finished
+        && active(v, q.form_id, 60)
+        && get_quest_var(v.esm, v.rpg, q.form_id, "YesManL38") == Some(1.);
+    let rid = if meeting && w.scene.cell_form_id == Some(CASINO) {
+        return lucky38::elevator(v, lucky38::Floor::Penthouse);
+    } else if w.scene.cell_form_id == Some(CONTROL) && finished {
         BACK
     } else if finished && report && !w.scene.is_interior && w.world_edid == "Lucky38World" {
         return lucky38::elevator(v, lucky38::Floor::Casino);
@@ -345,6 +351,13 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         }) && m.result_refs.contains(&SECURITY_FACTION)
             && m.result_refs.contains(&PLAYER_FACTION_ID)
     }));
+    let db = esm.dialogue();
+    let handoff = db.infos.iter().find(|i| i.form_id == 0x158270).unwrap();
+    assert!(db
+        .infos
+        .iter()
+        .any(|i| i.form_id == 0x15826b && i.linked_topics.contains(&handoff.dial_id)));
+    assert!(super::super::variable(esm, 0x157321, "YesManL38").is_ok());
     assert!(esm.find_map_marker_by_id(FORT).is_some());
     assert_eq!(esm.messages[&INNER_MENU].buttons.len(), 3);
     for base in [0x14b265, 0x166663] {
