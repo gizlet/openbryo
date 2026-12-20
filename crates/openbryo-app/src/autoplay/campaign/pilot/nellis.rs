@@ -4,6 +4,8 @@ use super::{active, dist, target, Goal, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
 
 const SHACK: u32 = 0x0015_78f1;
+const FRONT_ROAD: u32 = 0x000c_defa;
+const CALLVILLE: u32 = 0x0013_6a0e;
 const ENTRANCE: u32 = 0x000f_f57a;
 const GUARD: u32 = 0x000f_f57c;
 const RAQUEL: u32 = 0x000f_f269;
@@ -60,6 +62,7 @@ pub(super) fn prompt(
 #[derive(Default)]
 pub(super) struct Nellis {
     passed_shack: bool,
+    passed_front_road: bool,
     last: Option<(u16, i32, u32)>,
     lecture_idle: f32,
     lecture_line: Option<(u32, u8)>,
@@ -249,11 +252,22 @@ impl Nellis {
             }
             30 | 35 | 42 | 43 | 50 | 55 => return Ok(offered.into_iter().find_map(approach)),
             40 => {
-                let landing = v
-                    .esm
-                    .find_map_marker_by_id(0x0013_6a0e)
-                    .ok_or("Missing Callville Bay marker")?;
-                return Ok(approach(landing.form_id));
+                // The rail gate to the southeast is fenced off. Head for the
+                // road immediately outside Raquel's gate and let navigation
+                // use the ordinary Activate prompt on the way through.
+                if !self.passed_front_road {
+                    let road = v
+                        .esm
+                        .find_map_marker_by_id(FRONT_ROAD)
+                        .ok_or("Missing Nellis road marker")?;
+                    if w.scene.is_interior
+                        || dist(w.player.foot_pos, Vec3::from_array(road.pos)) > 170.
+                    {
+                        return Ok(approach(FRONT_ROAD));
+                    }
+                    self.passed_front_road = true;
+                }
+                return Ok(approach(CALLVILLE));
             }
             _ => return Ok(None),
         };
@@ -294,7 +308,9 @@ pub(super) fn dialogue_priority(topic: &str) -> u8 {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
-    assert!(esm.find_map_marker_by_id(SHACK).is_some());
+    for marker in [SHACK, FRONT_ROAD, CALLVILLE] {
+        assert!(esm.find_map_marker_by_id(marker).is_some());
+    }
     assert!(esm.persistent_positions.contains_key(&ENTRANCE));
     for actor in [GUARD, RAQUEL, PEARL, DOCTOR, PETE] {
         assert!(esm.persistent_actors.contains_key(&actor));
