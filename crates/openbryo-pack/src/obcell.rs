@@ -332,6 +332,7 @@ fn encode_cell(
     w.write_u32(scene.target_bottles.len() as u32);
     for tb in &scene.target_bottles {
         w.write_u32(tb.form_id);
+        w.write_u32(tb.base_id);
         w.write_str(&tb.name);
         w.write_vec3(tb.pos);
         w.write_aabb(&tb.aabb);
@@ -1137,6 +1138,7 @@ fn decode_cell(
     for _ in 0..tb_len {
         target_bottles.push(TargetBottleInstance {
             form_id: r.read_u32()?,
+            base_id: if version >= 33 { r.read_u32()? } else { 0 },
             name: r.read_str()?,
             pos: r.read_vec3()?,
             aabb: r.read_aabb()?,
@@ -3336,7 +3338,10 @@ mod tests {
                 owner_id: None,
                 markers: Vec::new(),
             }],
-            target_bottles: Vec::new(),
+            target_bottles: vec![TargetBottleInstance {
+                form_id: 90, base_id: 42, name: "test prop".into(), pos: Vec3::ZERO,
+                aabb: Aabb::EMPTY, batches: Vec::new(),
+            }],
             navmeshes: vec![NavMeshRecord {
                 form_id: 0x0010_8724,
                 version: 11,
@@ -3478,6 +3483,8 @@ mod tests {
         assert_eq!(stored_len, raw_bytes.len());
         let dec = decode_scene(&bytes).unwrap();
         assert_eq!(dec.name, "TestCell");
+        assert_eq!(dec.target_bottles[0].form_id, 90);
+        assert_eq!(dec.target_bottles[0].base_id, 42);
         assert_eq!(dec.batches.len(), 1);
         assert_eq!(dec.batches[0].indices, vec![0, 1, 2]);
         assert_eq!(dec.doors.len(), 1);

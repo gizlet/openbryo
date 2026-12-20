@@ -474,9 +474,62 @@ impl WorldActorRegistry {
         self.placements.len()
     }
 
+    /// Snapshot walkers before replacing exterior tiles. A tile shift has no door landing.
+    /// Keep explicit transfers into other worlds and interiors authoritative, even if
+    /// the departing scene still contains a copy of the reference for this frame.
+    pub fn capture_exterior_walkers(&mut self, scene: &Scene, runtimes: &[ActorRuntime], esm: &EsmIndex) {
+        use crate::streaming::world_pos_to_grid;
+        if scene.is_interior {
+            return;
+        }
+        let Some(world) = scene.cell_form_id.and_then(|id| esm.world_for_cell_id(id)) else {
+            return;
+        };
+        let Some(world_idx) = esm.worlds.iter().position(|w| w.form_id == world.form_id) else {
+            return;
+        };
+        let owner = DoorOwner::World { world_idx };
+        let node = Some(PortalNode::Worldspace(world.form_id));
+        for (a, rt) in scene.actors.iter().zip(runtimes) {
+            let pos = rt.pos.to_array();
+            if a.form_id == 0 || rt.form_id != a.form_id || !rt.is_alive_active()
+                || !rt.hp.is_finite() || !rt.yaw_rad.is_finite() || !pos.iter().all(|x| x.is_finite())
+            {
+                continue;
+            }
+            let active_pack_id = if let Some(old) = self.get(a.form_id) {
+                if old.is_dead || old.base_id != a.base_id
+                    || PortalNode::from_cell_id(esm, old.cell_id) != node
+                {
+                    continue;
+                }
+                old.active_pack_id
+            } else {
+                // Add native persistent actors only once they leave their original tile.
+                // Untracked followers may also have a non-persistent home reference.
+                if !rt.following_player {
+                    let Some(meta) = esm.persistent_actors.get(&a.form_id) else { continue };
+                    if meta.base_id != a.base_id || PortalNode::from_owner(esm, meta.home_owner) != node
+                        || world_pos_to_grid(meta.home_pos[0], meta.home_pos[1]) == world_pos_to_grid(pos[0], pos[1])
+                    {
+                        continue;
+                    }
+                }
+                None
+            };
+            let (cell_id, cell_name, world_edid) = describe_owner_at_pos(esm, owner, pos);
+            self.record(ActorWorldPlacement {
+                actor_ref_id: a.form_id, base_id: a.base_id, is_creature: a.is_creature,
+                edid: a.edid.clone(), cell_id, cell_name, world_edid, pos,
+                yaw_rad: rt.yaw_rad, active_pack_id, is_following_player: rt.following_player,
+                is_dead: false, hp: rt.hp,
+            });
+        }
+    }
+
     /// Determine whether a tracked placement belongs inside `scene`:
     /// - Interior: exact `cell_id` (or case-insensitive `cell_name`) match.
-    /// - Exterior: matching exterior worldspace AND within `9200u` horizontally of `scene`'s center.
+    /// - Exterior: same world and loaded terrain tile. Use spawn distance only on maps without LAND.
     pub fn placement_matches_scene(
         placement: &ActorWorldPlacement,
         scene: &Scene,
@@ -511,9 +564,17 @@ impl WorldActorRegistry {
         if scene.is_interior {
             true
         } else {
-            let center = scene.default_camera.pos;
             let p = Vec3::from_array(placement.pos);
-            horiz_dist(center, p) <= 9800.0
+            if !placement.pos.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            // The chosen camera may be a door on the opposite side of the grid.
+            let tiles = scene.collider.terrain().cells();
+            if tiles.is_empty() {
+                horiz_dist(scene.default_camera.pos, p) <= 9800.0
+            } else {
+                tiles.contains_key(&crate::streaming::world_pos_to_grid(p.x, p.y))
+            }
         }
     }
 
@@ -1338,14 +1399,14 @@ fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openbryo_formats::esm::{CellMeta, DoorPortalRecord, WorldMeta};
 
     const WASTELAND_NV_WORLD_ID: u32 = 0x000D_A726;
     use std::path::PathBuf;
 
-    fn make_two_interior_esm() -> EsmIndex {
+    pub(crate) fn make_two_interior_esm() -> EsmIndex {
         let doc_cell = CellMeta {
             form_id: 0x0010_4C18,
             edid: "GSDocMitchellHouse".into(),

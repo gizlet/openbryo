@@ -15943,10 +15943,10 @@ fn main() {
                                 hit_point,
                                 toast,
                             } => {
-                                let _ = director.on_destruction_damage(
+                                let event = director.on_target_shattered(
                                     bottle_ref_id,
-                                    bottle_ref_id,
-                                    100.0,
+                                    openbryo_world::script::PLAYER_REF_ID,
+                                    rpg.equipped_weapon,
                                     scene,
                                     &esm,
                                     &mut rpg,
@@ -15955,6 +15955,9 @@ fn main() {
                                     player.foot_pos,
                                     hour,
                                 );
+                                for rb in event.reputation_banners {
+                                    reputation_banner = Some((rb, now + 4.5));
+                                }
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
@@ -15993,8 +15996,7 @@ fn main() {
                                         make_audio_listener(player, hour),
                                     );
                                 }
-                                // Quest progress (VCG02) comes from the object / quest scripts run by
-                                // `on_destruction_damage`; only the hit feedback is shown here.
+                                // The object script owns progression. The HUD only reports the impact.
                                 let msg = if lang.is_zh() { "目标已击碎".to_string() } else { toast };
                                 hitmarker = Some((msg.clone(), false, false, now + 0.55));
                                 toast_msg = Some((msg, now + 2.8));
@@ -17539,17 +17541,8 @@ fn main() {
                     if let Ok((upd, Some(mut next_scene))) = stream_res {
                         if upd.shifted {
                             let prev_label = scene.display_name.clone();
-                            let _ = transfer_followers_through_portal(
-                                scene,
-                                runtimes,
-                                radiant,
-                                &next_scene,
-                                player.foot_pos,
-                                player.yaw_deg.to_radians(),
-                                &esm,
-                                &mut rpg,
-                                &mut actor_templates,
-                            );
+                            rpg.world_actors.capture_exterior_walkers(scene, runtimes, &esm);
+                            actor_templates.absorb_scene(scene);
                             let _ = reconcile_scene_actors(
                                 &mut next_scene,
                                 &esm,
@@ -17603,7 +17596,7 @@ fn main() {
                     // Promote packed hybrid exterior into live WorldStreamer if player walks outside loaded grid
                     let cur_grid = world_pos_to_grid(player.foot_pos.x, player.foot_pos.y);
                     if !scene.collider.terrain().cells().contains_key(&cur_grid) {
-                        if let Ok((streamer, next_scene)) = WorldStreamer::open(
+                        if let Ok((streamer, mut next_scene)) = WorldStreamer::open(
                             &vfs,
                             &esm,
                             world_edid,
@@ -17612,6 +17605,14 @@ fn main() {
                             args.radius,
                             &mut nif_cache,
                         ) {
+                            rpg.world_actors.capture_exterior_walkers(scene, runtimes, &esm);
+                            actor_templates.absorb_scene(scene);
+                            reconcile_scene_actors(
+                                &mut next_scene, &esm, &rpg, &mut actor_templates, Some(&vfs),
+                                |aid, bid| packed.as_ref().and_then(|p| {
+                                    p.find_actor_instance_in_packed_cells(&esm, aid, bid)
+                                }),
+                            );
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
                             sync_actor_enable_states(&next_scene, &esm, &rpg, runtimes);
