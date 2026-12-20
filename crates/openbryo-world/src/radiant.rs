@@ -349,7 +349,7 @@ pub struct PatrolArrival {
 pub struct RadiantTickEvents {
     pub barks: Vec<AmbientBarkEvent>,
     pub force_greets: Vec<ForceGreetEvent>,
-    /// Topic-specific conversations and Say To requests await a matching INFO.
+    /// Topic-specific conversations, scripted greetings and Say To await a matching INFO.
     pub dialogue_packages: Vec<ForceGreetEvent>,
     pub package_scripts: Vec<PackageScriptEvent>,
     pub patrol_arrivals: Vec<PatrolArrival>,
@@ -1081,18 +1081,18 @@ impl RadiantAiState {
                                 if target_ref_id == Some(PLAYER_REF_ID) && esm.package_dialogues.contains_key(&pid)
                                     && self.is_override(i, actor.form_id, pid, rpg) {
                                     events.dialogue_packages.push(event);
-                                    continue;
-                                }
-                                self.actors[i].forcegreet_done = true;
-                                events.force_greets.push(event);
-                                if !self.actors[i].pack_done_emitted {
-                                    self.actors[i].pack_done_emitted = true;
-                                    events.package_lifecycle.push(PackageLifecycleEvent {
-                                        actor_ref_id: actor.form_id,
-                                        actor_base_id: actor.base_id,
-                                        pack_id: pid,
-                                        kind: PackageLifecycleKind::Done,
-                                    });
+                                } else {
+                                    self.actors[i].forcegreet_done = true;
+                                    events.force_greets.push(event);
+                                    if !self.actors[i].pack_done_emitted {
+                                        self.actors[i].pack_done_emitted = true;
+                                        events.package_lifecycle.push(PackageLifecycleEvent {
+                                            actor_ref_id: actor.form_id,
+                                            actor_base_id: actor.base_id,
+                                            pack_id: pid,
+                                            kind: PackageLifecycleKind::Done,
+                                        });
+                                    }
                                 }
                             }
                         } else if dist_to_player < 950.0 {

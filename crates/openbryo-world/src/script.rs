@@ -2811,7 +2811,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
+                .or_else(|| crate::radiant::script_package(rpg, effective_target))
                 .unwrap_or(0);
             if pkg_id != 0 && active == pkg_id { 1.0 } else { 0.0 }
         }
@@ -2822,7 +2822,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
+                .or_else(|| crate::radiant::script_package(rpg, effective_target))
                 .unwrap_or(0);
             if pkg_id == 0 {
                 -1.0
