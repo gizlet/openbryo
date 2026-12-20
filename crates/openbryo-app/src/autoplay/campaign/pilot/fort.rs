@@ -149,6 +149,15 @@ pub(super) fn priority(v: &View<'_>, quest: &QuestRecord, speaker: u32, info: u3
             }
             (MARJORIE, 0x140e2c) if live(40) => return 28,
             (MORTIMER, 0x125ad9 | 0x125ada) if live(41) => return 28,
+            (CAESAR, 0x16458c) if live(60) => return 24,
+            (CAESAR, 0x164581 | 0x16459b)
+                if v.rpg.completed_objectives.contains(&(INVITATION, 60))
+                    && get_quest_var(v.esm, v.rpg, INVITATION, "ResolvedWGS") == Some(1.)
+                    && !v.rpg.displayed_objectives.contains(&(INVITATION, 70)) =>
+            {
+                return 28
+            }
+            (CAESAR, 0x144626) if live(75) && v.rpg.get_global(v.esm, 0x132f36) == 2. => return 28,
             (CAESAR, 0x1529d4 | 0x1529c7)
                 if live(60)
                     && get_quest_var(v.esm, v.rpg, WHITE_GLOVE, "bCanReportWGSRejection")
@@ -177,6 +186,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (DIALOGUE, "BoomerQuest"),
         (DIALOGUE, "WGSQuest"),
         (DIALOGUE, "BoSQuest"),
+        (INVITATION, "ResolvedWGS"),
         (WHITE_GLOVE, "bCanReportWGSRejection"),
     ] {
         assert!(super::super::variable(esm, quest, field).is_ok());
@@ -199,6 +209,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (41, MORTIMER),
         (55, CAESAR),
         (60, CAESAR),
+        (75, CAESAR),
     ] {
         assert!(esm.quests[&INVITATION]
             .objectives
@@ -218,6 +229,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x125ada, MORTIMER, COMPLETE, 41),
         (0x1529d4, CAESAR, COMPLETE, 60),
         (0x1529c7, CAESAR, COMPLETE, 60),
+        (0x16459b, CAESAR, STAGE, 70),
+        (0x144626, CAESAR, COMPLETE, 75),
     ] {
         let info = db.infos.iter().find(|i| i.form_id == id).unwrap();
         assert_eq!(

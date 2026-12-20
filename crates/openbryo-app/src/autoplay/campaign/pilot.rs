@@ -10,6 +10,7 @@ use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
+mod dam;
 mod debrief;
 mod dialogue;
 mod fort;
@@ -24,6 +25,7 @@ mod side_bets;
 mod substation;
 mod takeover;
 mod travel;
+mod ultra_luxe;
 mod valley;
 mod walk;
 mod warning;
@@ -47,6 +49,8 @@ pub(super) struct Pilot {
     valley: valley::Road,
     valley_visit: valley::Visit,
     substation: substation::Visit,
+    power: dam::Receipt,
+    terrace: ultra_luxe::Approach,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -270,6 +274,9 @@ impl Pilot {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
             AppOverlay::MessageBox(m) if !plan.route.local() => {
                 let q = &v.esm.quests[&id];
+                if let Some(pad) = dam::prompt(v, q, self.goal, m)? {
+                    return Ok(Some(pad));
+                }
                 if let Some(pad) = substation::prompt(v, q, self.goal, m)? {
                     return Ok(Some(pad));
                 }
@@ -901,7 +908,7 @@ impl Pilot {
                 {
                     Some(rid)
                 }
-                ("VMQ02", Some(15 | 25 | 55 | 60), _)
+                ("VMQ02", Some(15 | 25 | 55 | 60 | 75), _)
                     if !w.scene.is_interior
                         && matches!(
                             w.world_edid.as_str(),
@@ -968,6 +975,7 @@ impl Pilot {
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || (valley_bound && self.valley.on_bend(rid))
                     || self.substation.bend(rid)
+                    || ultra_luxe::bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1229,7 +1237,9 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     weather::check(esm);
     valley::check(esm);
     substation::check(esm);
+    dam::check(esm);
     side_bets::check(esm);
+    ultra_luxe::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [

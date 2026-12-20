@@ -3049,10 +3049,11 @@ impl RpgState {
         })
     }
 
-    /// Record that the player spoke to an NPC (`talked_to_npcs`).
-    /// Quest progression is driven strictly by real ESM `INFO`/`QUST` `SCDA` scripts!
-    pub fn on_talked_to_npc(&mut self, npc_base_id: u32, _npc_name: &str) -> Option<String> {
-        self.talked_to_npcs.insert(npc_base_id);
+    /// Record the speaker reference. Legacy callers and saves may supply a base ID.
+    pub fn on_talked_to_npc(&mut self, speaker_id: u32, _npc_name: &str) -> Option<String> {
+        if speaker_id != 0 {
+            self.talked_to_npcs.insert(speaker_id);
+        }
         None
     }
 
@@ -3700,6 +3701,11 @@ impl DialogueSession {
         if let Some(info_id) = self.current_info_id {
             let db = esm.dialogue();
             if let Some(info) = db.infos.iter().find(|i| i.form_id == info_id) {
+                // Choose the first greeting against the previous history. Only an
+                // accepted INFO counts, including a package or a remote speaker.
+                if self.talking_activator_ref != Some(self.speaker_ref_id) {
+                    let _ = rpg.on_talked_to_npc(self.speaker_ref_id, &self.speaker_name);
+                }
                 if info.is_say_once() {
                     rpg.said_infos.insert(info.form_id);
                 }
@@ -6830,6 +6836,42 @@ mod tests {
             HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
             vec![], vec![], HashMap::new(), None, Some(db),
         )
+    }
+
+    #[test]
+    fn only_an_accepted_opener_marks_its_speaker_as_met() {
+        use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, CTDA_GET_TALKED_TO_PC};
+        let mut db = DialogueDatabase::default();
+        db.topics.insert(700, DialogueTopic {
+            form_id: 700, edid: "GREETING".into(), full_name: String::new(), dialogue_type: 0, flags: 0,
+        });
+        for met in [false, true] {
+            db.infos.push(DialogueInfo {
+                form_id: 801 + u32::from(met), dial_id: 700, quest_id: 0, flags: 0, prev_info_id: None,
+                prompt_override: None, responses: vec!["Hello".into()], response_numbers: vec![1],
+                response_sound_id: None, conditions: vec![Condition {
+                    operator: 0, comp_val: if met { 1. } else { 0. }, func_id: CTDA_GET_TALKED_TO_PC,
+                    param1: 0, param2: 0, run_on: 0, reference: 0,
+                }],
+                linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(41),
+                result_scripts: vec![], end_scripts: vec![],
+            });
+        }
+        db.topic_infos.insert(700, vec![0, 1]);
+        db.speaker_infos.insert(41, vec![0, 1]);
+        let esm = test_dialogue_esm(db);
+        let mut rpg = RpgState::default();
+        let open = |r: &mut RpgState, id, base| {
+            DialogueSession::start_interactive(&esm, r, id, base, "Test", None, false, None, 12.).0.current_info_id
+        };
+        let preview = DialogueSession::start(&esm, &rpg, 41, "Test", None, false, None);
+        assert_eq!(preview.current_info_id, Some(801));
+        assert_eq!(open(&mut rpg, 103, 42), None);
+        assert!(rpg.talked_to_npcs.is_empty());
+        assert_eq!(open(&mut rpg, 101, 41), Some(801));
+        assert_eq!(open(&mut rpg, 101, 41), Some(802));
+        assert_eq!(open(&mut rpg, 102, 41), Some(801));
+        assert_eq!(rpg.talked_to_npcs, HashSet::from([101, 102]));
     }
 
     #[test]

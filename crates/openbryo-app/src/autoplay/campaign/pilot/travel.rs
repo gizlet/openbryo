@@ -462,6 +462,9 @@ impl Pilot {
                 Goal::Reach(w.player.foot_pos),
             )));
         }
+        if let Some(waypoint) = super::dam::goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = super::debrief::goal(v, q)? {
             return Ok(Some(waypoint));
         }
@@ -511,6 +514,9 @@ impl Pilot {
             if let Some((rid, goal)) = super::republic::omertas::goal(v)? {
                 return Ok(strip_gate(v, goal).or(Some((rid, goal))));
             }
+        }
+        if let Some(waypoint) = self.terrace.goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(Some(waypoint));
         }
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));

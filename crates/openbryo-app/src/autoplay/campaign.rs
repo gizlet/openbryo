@@ -308,6 +308,7 @@ impl Campaign {
                 self.pilot.observe_protection(view, frame)?;
             }
             self.pilot.observe_valley(view, q, frame)?;
+            self.pilot.observe_power(view, q, frame, previous)?;
             self.pilot.observe_substation(view, q, frame, previous)?;
             if q.edid == "VMQYesMan01" {
                 self.pilot.observe_gallery(view, frame)?;
