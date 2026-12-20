@@ -120,11 +120,11 @@ impl Driver {
             "autoplay"
         };
         let report=format!(concat!(
-            "{{\"version\":1,\"route\":\"ch1\",\"mode\":\"{}\",\"pass\":{},\"result\":\"{}\",",
+            "{{\"version\":1,\"route\":{},\"campaign\":{},\"mode\":\"{}\",\"pass\":{},\"result\":\"{}\",",
             "\"frame\":{},\"sim_t\":{},\"seed\":{},\"fixed_dt\":{},\"reason\":{},\"state_hash\":\"{:016x}\",",
             "{},\"quests\":{{{}}},\"maxima\":{},\"nav\":{{\"distance\":{},\"repaths\":{},\"recoveries\":{}}},",
             "\"input_path\":{},\"input_hash\":{},\"snapshot\":{},\"last_300_inputs\":[{}],\"ppm\":{}}}\n"
-        ),mode,code==0,result,frame,seconds,config.seed.unwrap(),dt,reason.map_or_else(||"null".into(),quote),hash,self.progress.evidence(),quests(&v),self.watch.maxima(),self.progress.distance,self.nav.repaths,self.nav.recoveries,input_path,input_hash,quote(&snapshot),recent,ppm);
+        ),quote(config.route()),self.campaign.report(),mode,code==0,result,frame,seconds,config.seed.unwrap(),dt,reason.map_or_else(||"null".into(),quote),hash,self.progress.evidence(),quests(&v),self.watch.maxima(),self.progress.distance,self.nav.repaths,self.nav.recoveries,input_path,input_hash,quote(&snapshot),recent,ppm);
         if let Some(path) = &config.report {
             if let Err(e) = std::fs::write(path, report) {
                 eprintln!("Cannot write {}: {e}", path.display());

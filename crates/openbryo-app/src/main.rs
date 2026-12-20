@@ -461,8 +461,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 process::exit(0);
             }
             "--autoplay" => {
-                if args.next().as_deref() != Some("ch1") { return Err("expected --autoplay ch1".into()); }
-                autoplay.ch1 = true;
+                autoplay.select_route(&args.next().ok_or("missing --autoplay route")?)?;
             }
             "--record" => autoplay.record = Some(args.next().ok_or("missing record path")?.into()),
             "--replay" => autoplay.replay = Some(args.next().ok_or("missing replay path")?.into()),
@@ -866,10 +865,10 @@ fn print_usage() {
            --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
            --save-dir <DIR>        Multi-slot saves & settings.json dir (default: $GIZLET_SAVE_DIR or ./saves)\n\
            --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
-           --autoplay ch1          Play from New Game via a gamepad in a hidden window\n\
+           --autoplay <ROUTE>      Continuous New Game via gamepad (ch1, goodsprings, powder, ncr, legion, house, yesman)\n\
            --fixed-dt <S>          Simulation seconds per frame (default 1/30)\n\
            --autoplay-seed <N>     Reproducible RPG seed\n\
-           --autoplay-timeout <S>  Hard limit in simulation seconds (default 2400)\n\
+           --autoplay-timeout <S>  Simulation limit (2400s for ch1, 21600s for longer routes)\n\
            --autoplay-present <N>  Present every N frames (default 0)\n\
            --autoplay-report <P>   Write JSON results, including evidence on failure\n\
            --record <P>            Record gamepad input and 300-frame checkpoints\n\

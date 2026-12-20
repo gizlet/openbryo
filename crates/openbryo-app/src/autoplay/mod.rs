@@ -1,5 +1,6 @@
 //! Fixed-step input testing. The driver only receives a shared view of the state
 //! the player saw after the preceding frame and returns ordinary gamepad input.
+mod campaign;
 mod combat;
 mod goals;
 pub mod input;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(crate) struct Options {
     pub ch1: bool,
+    campaign: Option<String>,
     pub seed: Option<u64>,
     pub step: Option<f64>,
     pub timeout: Option<f64>,
@@ -23,6 +25,24 @@ pub(crate) struct Options {
     pub report: Option<PathBuf>,
     pub record: Option<PathBuf>,
     pub replay: Option<PathBuf>,
+}
+
+impl Options {
+    pub(crate) fn select_route(&mut self, name: &str) -> Result<(), String> {
+        if self.ch1 {
+            return Err("Multiple --autoplay routes".into());
+        }
+        if name != "ch1" {
+            campaign::validate(name)?;
+            self.campaign = Some(name.to_owned());
+        }
+        self.ch1 = true;
+        Ok(())
+    }
+
+    fn route(&self) -> &str {
+        self.campaign.as_deref().unwrap_or("ch1")
+    }
 }
 
 pub(crate) fn prepare(args: &mut CliArgs) -> Result<Option<Driver>, String> {
@@ -35,7 +55,7 @@ pub(crate) fn prepare(args: &mut CliArgs) -> Result<Option<Driver>, String> {
             || opts.step.is_some()
             || opts.present > 0
         {
-            return Err("input test flags require --autoplay ch1 or --replay".into());
+            return Err("input test flags require --autoplay <ROUTE> or --replay".into());
         }
         return Ok(None);
     }
@@ -135,6 +155,7 @@ pub(crate) struct Driver {
     ui: ui::Menus,
     nav: nav::Nav,
     progress: progress::Progress,
+    campaign: campaign::Campaign,
     combat: combat::Combat,
     watch: invariants::Watch,
     delay: f32,
@@ -162,7 +183,14 @@ impl Driver {
         let chapter_done = self
             .progress
             .observe(&view, self.previous, self.frame, elapsed)?;
-        if chapter_done {
+        let done = if let Some(name) = config.campaign.as_deref() {
+            self.campaign
+                .observe(name, &view, self.frame, self.previous, chapter_done)?;
+            self.campaign.complete(name, &view)
+        } else {
+            chapter_done
+        };
+        if done {
             if self.tape.length.is_some_and(|n| n != self.frame)
                 || self.tape.outcome.is_some_and(|c| c != 0)
             {
@@ -170,8 +198,21 @@ impl Driver {
             }
             return Ok(None);
         }
-        if elapsed >= config.timeout.unwrap_or(2400.0) {
-            return Err("Timeout".into());
+        let limit = if config.campaign.is_some() {
+            21600.0
+        } else {
+            2400.0
+        };
+        if elapsed >= config.timeout.unwrap_or(limit) {
+            return Err(if config.campaign.is_some() {
+                format!(
+                    "Timeout {} awaiting {}",
+                    config.route(),
+                    self.campaign.checkpoint()
+                )
+            } else {
+                "Timeout".into()
+            });
         }
         if self.tape.length == Some(self.frame) {
             return Err(if self.tape.outcome == Some(2) {
@@ -184,7 +225,17 @@ impl Driver {
         let next = if self.tape.length.is_some() {
             self.tape.take(self.frame + 1)
         } else {
-            self.decide(&view, dt as f32)?
+            if let Some(name) = config.campaign.as_deref() {
+                if self.previous.buttons != 0 {
+                    InputFrame::default()
+                } else if let Some(pad) = self.campaign.decide(name, &view, dt as f32)? {
+                    pad
+                } else {
+                    self.decide(&view, dt as f32)?
+                }
+            } else {
+                self.decide(&view, dt as f32)?
+            }
         };
         self.tape.record(self.frame + 1, next)?;
         self.frame += 1;

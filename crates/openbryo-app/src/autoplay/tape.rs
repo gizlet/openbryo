@@ -140,6 +140,27 @@ fn number<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
         .and_then(|(_, b)| b.split([',', '}']).next())
         .ok_or_else(|| format!("Missing {key} in recorded input"))
 }
+fn recorded_route(header: &str) -> Result<&str, String> {
+    // Version 1 originally only recorded ch1. Never infer a campaign from
+    // free-form argv strings in a header without an explicit route.
+    let Some((_, value)) = header.split_once(r#""route":"#) else {
+        return Ok("ch1");
+    };
+    if value.contains(r#""route":"#) {
+        return Err("Duplicate replay route".into());
+    }
+    let name = value
+        .split([',', '}'])
+        .next()
+        .and_then(|s| s.strip_prefix('"'))
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or("Invalid replay route")?;
+    if name != "ch1" {
+        super::campaign::validate(name)?;
+    }
+    Ok(name)
+}
+
 fn integer(s: &str, key: &str) -> Result<u64, String> {
     number(s, key)?
         .parse()
@@ -192,6 +213,16 @@ impl Tape {
             {
                 return Err("Replay version or game data differs".into());
             }
+            let route = recorded_route(&head)?;
+            if opts.ch1 && opts.route() != route {
+                return Err(format!(
+                    "Replay route {route} differs from requested {}",
+                    opts.route()
+                ));
+            }
+            if !opts.ch1 {
+                opts.select_route(route)?;
+            }
             let step = number(&head, "fixed_dt")?
                 .parse::<f64>()
                 .map_err(|_| "Invalid recorded step")?;
@@ -212,7 +243,7 @@ impl Tape {
                 .map(|s| quote(&s))
                 .collect::<Vec<_>>()
                 .join(",");
-            writeln!(writer,r#"{{"version":1,"git_sha":{},"pack_manifest_hash":{pack_hash},"esm_hash":{data_hash},"seed":{},"fixed_dt":{},"args":[{argv}]}}"#,quote(ver),opts.seed.unwrap(),opts.step.unwrap()).map_err(|e|e.to_string())?;
+            writeln!(writer,r#"{{"version":1,"route":{},"git_sha":{},"pack_manifest_hash":{pack_hash},"esm_hash":{data_hash},"seed":{},"fixed_dt":{},"args":[{argv}]}}"#,quote(opts.route()),quote(ver),opts.seed.unwrap(),opts.step.unwrap()).map_err(|e|e.to_string())?;
             tape.writer = Some(writer);
         }
         Ok(tape)
