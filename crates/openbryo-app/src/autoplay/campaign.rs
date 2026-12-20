@@ -47,7 +47,7 @@ impl Plan {
             let qid = id(name)?;
             let q = &esm.quests[&qid];
             if q.objectives.is_empty()
-                || !q.stages.iter().any(|s| s.flags & QUEST_STAGE_COMPLETE != 0)
+                || !q.stages.iter().any(|s| s.has_flag(QUEST_STAGE_COMPLETE))
             {
                 return Err(format!("{name} has no objectives or successful QSDT stage"));
             }
@@ -102,10 +102,12 @@ pub(super) fn travel_goal(
 }
 
 fn successful(view: &View<'_>, q: &QuestRecord) -> bool {
-    q.stages.iter().any(|s| {
-        s.flags & QUEST_STAGE_COMPLETE != 0
-            && view.rpg.completed_stages.contains(&(q.form_id, s.index))
-    })
+    !view.rpg.failed_quests.contains(&q.form_id)
+        && view.rpg.quests.iter().any(|p| p.quest_id == q.form_id && p.completed)
+        && q.stages.iter().any(|s| {
+            s.has_flag(QUEST_STAGE_COMPLETE)
+                && view.rpg.completed_stages.contains(&(q.form_id, s.index))
+        })
 }
 
 #[derive(Default)]

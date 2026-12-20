@@ -113,7 +113,7 @@ pub fn run_audit_esm(
     }
     for q in esm.quests.values() {
         for st in &q.stages {
-            for rs in &st.result_scripts {
+            for rs in st.result_scripts() {
                 check_one(&format!("QUST:{}:{}", q.edid, st.index), &rs.bytecode);
             }
         }

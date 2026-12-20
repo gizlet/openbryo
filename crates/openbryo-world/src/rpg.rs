@@ -7064,6 +7064,7 @@ mod tests {
         quests.insert(
             0x0010_A214,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0010_A214,
                 edid: "VCG02".into(),
                 full_name: "Back in the Saddle".into(),

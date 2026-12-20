@@ -23,7 +23,7 @@ use openbryo_formats::esm::{
     MuscRecord, NaviConnInfo, NaviMeshInfo, NaviRecord, NeedStageRecord, NoteRecord, NpcRecord,
     PackageLocation, PackageRecord, PackageSchedule, PackageTarget, PerkEffectEntry, PerkEntryKind,
     PerkRecord, PersistentActorMeta, ProjRecord, PwatRecord, QuestObjective, QuestRecord,
-    QuestStage, RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
+    QuestStage, QuestStageEntry, RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
     RegionSoundEntry, RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord,
     ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TactRecord, TerminalMenuItem,
     TerminalRecord, TextureSet, WatrRecord, WeaponCombatData, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
@@ -423,16 +423,21 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u8(r.flags);
         w.write_u8(r.priority);
         w.write_opt_u32(r.script_id);
+        write_conditions(&mut w, &r.conditions);
         w.write_u32(r.stages.len() as u32);
         for st in &r.stages {
             w.write_i16(st.index);
-            w.write_str(&st.log_entry);
-            w.write_u8(st.flags);
-            w.write_u32(st.result_scripts.len() as u32);
-            for rs in &st.result_scripts {
-                w.write_u32(rs.bytecode.len() as u32);
-                w.write_bytes(&rs.bytecode);
-                write_u32_vec(&mut w, &rs.refs);
+            w.write_u32(st.entries.len() as u32);
+            for entry in &st.entries {
+                w.write_str(&entry.log_entry);
+                w.write_u8(entry.flags);
+                write_conditions(&mut w, &entry.conditions);
+                w.write_u32(entry.result_scripts.len() as u32);
+                for rs in &entry.result_scripts {
+                    w.write_u32(rs.bytecode.len() as u32);
+                    w.write_bytes(&rs.bytecode);
+                    write_u32_vec(&mut w, &rs.refs);
+                }
             }
         }
         w.write_u32(r.objectives.len() as u32);
@@ -2796,26 +2801,35 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let flags = r.read_u8()?;
         let priority = r.read_u8()?;
         let script_id = r.read_opt_u32()?;
+        let conditions = if version >= 35 { read_conditions(&mut r, version)? } else { Vec::new() };
         let sn = r.read_u32()? as usize;
         let mut stages = Vec::with_capacity(sn);
         for _ in 0..sn {
             let index = r.read_i16()?;
-            let log_entry = r.read_str()?;
-            let flags = if version >= 20 { r.read_u8()? } else { 0 };
-            let rsn = r.read_u32()? as usize;
-            let mut result_scripts = Vec::with_capacity(rsn);
-            for _ in 0..rsn {
-                let bcl = r.read_u32()? as usize;
-                let bytecode = r.read_slice(bcl)?.to_vec();
-                let refs = read_u32_vec(&mut r)?;
-                result_scripts.push(CompiledScript { bytecode, refs });
+            // Before v35 the index stored one flattened, unconditional row.
+            let count = if version >= 35 { r.read_u32()? as usize } else { 1 };
+            if version >= 35 && count > r.remaining() / 13 {
+                return Err(FormatError::InvalidData("invalid QSDT entry count".into()));
             }
-            stages.push(QuestStage {
-                index,
-                log_entry,
-                flags,
-                result_scripts,
-            });
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let log_entry = r.read_str()?;
+                let flags = if version >= 20 { r.read_u8()? } else { 0 };
+                let conditions = if version >= 35 { read_conditions(&mut r, version)? } else { Vec::new() };
+                let rsn = r.read_u32()? as usize;
+                if rsn > r.remaining() / 8 {
+                    return Err(FormatError::InvalidData("invalid quest result count".into()));
+                }
+                let mut result_scripts = Vec::with_capacity(rsn);
+                for _ in 0..rsn {
+                    let bcl = r.read_u32()? as usize;
+                    let bytecode = r.read_slice(bcl)?.to_vec();
+                    let refs = read_u32_vec(&mut r)?;
+                    result_scripts.push(CompiledScript { bytecode, refs });
+                }
+                entries.push(QuestStageEntry { log_entry, flags, conditions, result_scripts });
+            }
+            stages.push(QuestStage { index, entries });
         }
         let on = r.read_u32()? as usize;
         let mut objectives = Vec::with_capacity(on);
@@ -2846,6 +2860,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 flags,
                 priority,
                 script_id,
+                conditions,
                 stages,
                 objectives,
             },
@@ -5917,6 +5932,10 @@ fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
 
 fn read_conditions(r: &mut BinReader<'_>, version: u32) -> Result<Vec<Condition>> {
     let n = r.read_u32()? as usize;
+    let width = if version >= 20 { 23 } else { 19 };
+    if n > r.remaining() / width {
+        return Err(FormatError::InvalidData("invalid CTDA count".into()));
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(Condition {
@@ -7311,11 +7330,34 @@ mod tests {
             None,
             None,
         );
-        esm.quests.insert(0x0010_5555, openbryo_formats::esm::QuestRecord { form_id: 0x0010_5555, edid: "Q20".into(), full_name: "Q20".into(), flags: 0, priority: 50, script_id: None, stages: vec![openbryo_formats::esm::QuestStage { index: 10, log_entry: String::new(), flags: 0x03, result_scripts: Vec::new() }], objectives: vec![openbryo_formats::esm::QuestObjective { index: 1, text: String::new(), target_refs: Vec::new(), target_conditions: Vec::new() }] });
+        let condition = Condition {
+            operator: 0, comp_val: 1.0, func_id: 79, param1: 0x0010_5555,
+            param2: 35, run_on: 0, reference: 0,
+        };
+        let stages = vec![
+            QuestStage { index: 0, entries: Vec::new() },
+            QuestStage {
+                index: 10,
+                entries: vec![
+                    QuestStageEntry {
+                        flags: 1, conditions: vec![condition], log_entry: "A".into(),
+                        result_scripts: vec![CompiledScript { bytecode: vec![1, 2, 3], refs: vec![8, 9] }],
+                    },
+                    QuestStageEntry {
+                        flags: 2, conditions: vec![Condition { comp_val: 2.0, ..condition }],
+                        log_entry: "B".into(), result_scripts: Vec::new(),
+                    },
+                ],
+            },
+        ];
+        esm.quests.insert(0x0010_5555, QuestRecord {
+            form_id: 0x0010_5555, edid: "Q20".into(), full_name: "Q20".into(),
+            flags: 0, priority: 50, script_id: None, conditions: vec![condition], stages: stages.clone(),
+            objectives: vec![QuestObjective {
+                index: 1, text: String::new(), target_refs: Vec::new(), target_conditions: Vec::new(),
+            }],
+        });
         if let Some(q) = esm.quests.values_mut().next() {
-            if let Some(st) = q.stages.first_mut() {
-                st.flags = 0x03; // Complete + Fail bits
-            }
             if let Some(obj) = q.objectives.first_mut() {
                 obj.target_conditions.push((
                     0x0010_0001,
@@ -7335,9 +7377,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), PACK_SCHEMA_VERSION);
         let dec = decode_esm_index(&bytes, PathBuf::new()).unwrap();
         let q = dec.quests.values().next().unwrap();
-        if let Some(st) = q.stages.first() {
-            assert_eq!(st.flags, 0x03);
-        }
+        assert_eq!(q.conditions, [condition]);
+        assert_eq!(q.stages, stages);
         if let Some(obj) = q.objectives.first() {
             let last_c = obj.target_conditions.last().unwrap().1.last().unwrap();
             assert_eq!(last_c.run_on, 2);

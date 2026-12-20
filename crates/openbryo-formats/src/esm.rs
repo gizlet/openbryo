@@ -1777,14 +1777,31 @@ pub const QUEST_STAGE_COMPLETE: u8 = 0x01;
 /// `QSDT[0]` flag bit: reaching this quest stage marks the quest failed.
 pub const QUEST_STAGE_FAIL: u8 = 0x02;
 
-#[derive(Clone, Debug)]
+/// One QSDT entry, including its own condition list, journal text and results.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuestStageEntry {
+    pub flags: u8,
+    pub conditions: Vec<Condition>,
+    pub log_entry: String,
+    pub result_scripts: Vec<CompiledScript>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuestStage {
     pub index: i16,
-    pub log_entry: String,
-    /// `QSDT[0]` stage flags (`0x01` = Complete Quest, `0x02` = Fail Quest).
-    pub flags: u8,
-    /// Stage result scripts (`SCDA` + `SCRO`) executed when `SetStage` transitions to this stage.
-    pub result_scripts: Vec<CompiledScript>,
+    /// INDX can be a marker with no entries, or have several independent QSDTs.
+    pub entries: Vec<QuestStageEntry>,
+}
+
+impl QuestStage {
+    /// Static inspection only. Runtime outcomes depend on the matching entries.
+    pub fn has_flag(&self, flag: u8) -> bool {
+        self.entries.iter().any(|entry| entry.flags & flag != 0)
+    }
+
+    pub fn result_scripts(&self) -> impl Iterator<Item = &CompiledScript> {
+        self.entries.iter().flat_map(|entry| &entry.result_scripts)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1818,6 +1835,8 @@ pub struct QuestRecord {
     pub priority: u8,
     /// `SCRI` quest script FormID (runs `Begin GameMode` while quest is active).
     pub script_id: Option<u32>,
+    /// Quest-wide CTDA constraints, separate from stage entries and objective targets.
+    pub conditions: Vec<Condition>,
     pub stages: Vec<QuestStage>,
     pub objectives: Vec<QuestObjective>,
 }
@@ -4032,9 +4051,17 @@ fn eval_condition_inner(
                 .unwrap_or(&0.0)
         }
         CTDA_GET_QUEST_VARIABLE => {
-            *ctx.script_locals
-                .get(&(cond.param1, cond.param2 as u16))
-                .unwrap_or(&0.0)
+            let slot = u16::try_from(cond.param2).ok()?;
+            if let Some(&value) = ctx.script_locals.get(&(cond.param1, slot)) {
+                value
+            } else {
+                // A declared local starts at zero. A missing quest, script or
+                // variable cannot satisfy a comparison against zero.
+                let index = esm?;
+                let script = index.quests.get(&cond.param1)?.script_id?;
+                index.scripts.get(&script)?.var_name(slot)?;
+                0.0
+            }
         }
         CTDA_GET_QUEST_RUNNING => {
             if ctx.running_quests.contains(&cond.param1) {
@@ -6548,7 +6575,7 @@ impl EsmIndex {
                 }
             }
             for st in &q.stages {
-                for rs in &st.result_scripts {
+                for rs in st.result_scripts() {
                     for &r in &rs.refs {
                         needed_refs.insert(r);
                     }
@@ -11459,215 +11486,211 @@ fn apply_quests_plugin(
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
-        let mut edid = String::new();
-        let mut full_name = String::new();
-        let mut qflags: Option<u8> = None;
-        let mut qprio: Option<u8> = None;
-        let mut script_id = None;
-        let mut stages: Vec<QuestStage> = Vec::new();
-        let mut objectives: Vec<QuestObjective> = Vec::new();
-        let mut cur_stage_idx: Option<usize> = None;
-        let mut cur_scda: Option<Vec<u8>> = None;
-        let mut cur_scro: Vec<u32> = Vec::new();
-        let mut cur_obj_idx: Option<usize> = None;
-        let mut cur_qsta_target: Option<u32> = None;
-
-        let flush_stage_script = |stages: &mut [QuestStage],
-                                  cur_stage_idx: Option<usize>,
-                                  cur_scda: &mut Option<Vec<u8>>,
-                                  cur_scro: &mut Vec<u32>| {
-            if let Some(bytecode) = cur_scda.take() {
-                if !bytecode.is_empty() {
-                    if let Some(si) = cur_stage_idx {
-                        stages[si].result_scripts.push(CompiledScript {
-                            bytecode,
-                            refs: std::mem::take(cur_scro),
-                        });
-                        return;
-                    }
-                }
-            }
-            cur_scro.clear();
-        };
-
-        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            match &sub_sig {
-                b"EDID" => edid = read_cstr(sub_data),
-                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
-                b"DATA" if !sub_data.is_empty() => {
-                    qflags = Some(sub_data[0]);
-                    if sub_data.len() >= 2 {
-                        qprio = Some(sub_data[1]);
-                    }
-                }
-                b"SCRI" if sub_data.len() >= 4 => {
-                    script_id = remapper.remap_nz(u32_le(&sub_data[0..4]));
-                }
-                b"INDX" if sub_data.len() >= 2 => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    let idx = i16::from_le_bytes([sub_data[0], sub_data[1]]);
-                    if let Some(existing) = stages.iter().position(|s| s.index == idx) {
-                        cur_stage_idx = Some(existing);
-                    } else {
-                        stages.push(QuestStage {
-                            index: idx,
-                            log_entry: String::new(),
-                            flags: 0,
-                            result_scripts: Vec::new(),
-                        });
-                        cur_stage_idx = Some(stages.len() - 1);
-                    }
-                }
-                b"CNAM" => {
-                    if let Some(si) = cur_stage_idx {
-                        let txt = read_cstr(sub_data);
-                        if !txt.is_empty() && stages[si].log_entry.is_empty() {
-                            stages[si].log_entry = txt;
-                        }
-                    }
-                }
-                b"QSDT" => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    if let (Some(si), Some(&fl)) = (cur_stage_idx, sub_data.first()) {
-                        stages[si].flags |= fl;
-                    }
-                }
-                b"SCHR" | b"NEXT" => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                }
-                b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
-                    cur_scda = Some(sub_data.to_vec());
-                }
-                b"SCRO" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
-                    cur_scro.push(remapper.remap(u32_le(&sub_data[0..4])));
-                }
-                b"SCRV" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
-                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
-                }
-                b"QOBJ" if sub_data.len() >= 4 => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    cur_stage_idx = None;
-                    cur_qsta_target = None;
-                    let idx = i32_le(&sub_data[0..4]);
-                    objectives.push(QuestObjective {
-                        index: idx,
-                        text: String::new(),
-                        target_refs: Vec::new(),
-                        target_conditions: Vec::new(),
-                    });
-                    cur_obj_idx = Some(objectives.len() - 1);
-                }
-                b"NNAM" => {
-                    if let Some(oi) = cur_obj_idx {
-                        let txt = read_cstr(sub_data);
-                        if !txt.is_empty() {
-                            objectives[oi].text = txt;
-                        }
-                    }
-                }
-                b"QSTA" if sub_data.len() >= 4 => {
-                    if let Some(oi) = cur_obj_idx {
-                        if let Some(tref) = remapper.remap_nz(u32_le(&sub_data[0..4])) {
-                            cur_qsta_target = Some(tref);
-                            if !objectives[oi].target_refs.contains(&tref) {
-                                objectives[oi].target_refs.push(tref);
-                            }
-                        } else {
-                            cur_qsta_target = None;
-                        }
-                    }
-                }
-                b"CTDA" if sub_data.len() >= 20 => {
-                    if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
-                        let Some(raw_cond) = parse_ctda_subrecord(sub_data) else {
-                            continue;
-                        };
-                        let cond = remapper.remap_condition(raw_cond);
-                        if let Some((_, list)) = objectives[oi]
-                            .target_conditions
-                            .iter_mut()
-                            .find(|(r, _)| *r == tref)
-                        {
-                            list.push(cond);
-                        } else {
-                            objectives[oi].target_conditions.push((tref, vec![cond]));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-        objectives.retain(|o| !o.text.is_empty() || !o.target_refs.is_empty());
-
-        if let Some(existing) = out.get_mut(&form_id) {
-            if !edid.is_empty() {
-                existing.edid = edid;
-            }
-            if !full_name.is_empty() {
-                existing.full_name = full_name;
-            }
-            if let Some(f) = qflags {
-                existing.flags = f;
-            }
-            if let Some(p) = qprio {
-                existing.priority = p;
-            }
-            if let Some(s) = script_id {
-                existing.script_id = Some(s);
-            }
-            for st in stages {
-                if let Some(ex) = existing.stages.iter_mut().find(|s| s.index == st.index) {
-                    if !st.log_entry.is_empty() {
-                        ex.log_entry = st.log_entry;
-                    }
-                    ex.flags |= st.flags;
-                    if !st.result_scripts.is_empty() {
-                        ex.result_scripts = st.result_scripts;
-                    }
-                } else {
-                    existing.stages.push(st);
-                }
-            }
-            existing.stages.sort_by_key(|s| s.index);
-            for obj in objectives {
-                if let Some(ex) = existing.objectives.iter_mut().find(|o| o.index == obj.index) {
-                    if !obj.text.is_empty() {
-                        ex.text = obj.text;
-                    }
-                    if !obj.target_refs.is_empty() {
-                        ex.target_refs = obj.target_refs;
-                    }
-                    if !obj.target_conditions.is_empty() {
-                        ex.target_conditions = obj.target_conditions;
-                    }
-                } else {
-                    existing.objectives.push(obj);
-                }
-            }
-            existing.objectives.sort_by_key(|o| o.index);
-        } else {
-            stages.sort_by_key(|s| s.index);
-            objectives.sort_by_key(|o| o.index);
-            out.insert(
-                form_id,
-                QuestRecord {
-                    form_id,
-                    edid,
-                    full_name,
-                    flags: qflags.unwrap_or(0),
-                    priority: qprio.unwrap_or(0),
-                    script_id,
-                    stages,
-                    objectives,
-                },
-            );
-        }
+        read_quest_body(&body, form_id, Some(remapper), out)?;
         report.records_applied += 1;
         Ok(())
     })
 }
 
+/// Use the same entry boundaries for base files and plugin overrides. CTDA
+/// before INDX is quest-wide, after QSDT it belongs to the current entry,
+/// and after QSTA it belongs to an objective target.
+fn read_quest_body(
+    body: &[u8],
+    form_id: u32,
+    remapper: Option<&FormIdRemapper>,
+    out: &mut HashMap<u32, QuestRecord>,
+) -> Result<()> {
+    let mut edid = String::new();
+    let mut full_name = String::new();
+    let mut qflags = None;
+    let mut qprio = None;
+    let mut script_id = None;
+    let mut conditions = Vec::new();
+    let mut stages: Vec<QuestStage> = Vec::new();
+    let mut objectives: Vec<QuestObjective> = Vec::new();
+    let mut stage_idx: Option<usize> = None;
+    let mut explicit_stages = HashSet::new();
+    let mut entry: Option<QuestStageEntry> = None;
+    let mut script: Option<CompiledScript> = None;
+    let mut target = None;
+
+    for (tag, data) in SubrecordIter::new(body) {
+        if matches!(&tag, b"INDX" | b"QSDT" | b"QOBJ" | b"SCHR" | b"NEXT" | b"SCDA") {
+            if let Some(sc) = script.take() {
+                entry.get_or_insert_with(Default::default).result_scripts.push(sc);
+            }
+        }
+        if matches!(&tag, b"INDX" | b"QSDT" | b"QOBJ") {
+            if let (Some(i), Some(row)) = (stage_idx, entry.take()) {
+                stages[i].entries.push(row);
+            }
+            target = None;
+        }
+        match &tag {
+            b"EDID" => edid = read_cstr(data),
+            b"FULL" if full_name.is_empty() => full_name = read_cstr(data),
+            b"DATA" if !data.is_empty() => {
+                qflags = Some(data[0]);
+                qprio = data.get(1).copied();
+            }
+            b"SCRI" if data.len() >= 4 => script_id = remap_opt_nz(u32_le(data), remapper),
+            b"INDX" if data.len() >= 2 => {
+                let index = i16::from_le_bytes([data[0], data[1]]);
+                stage_idx = Some(stages.iter().position(|s| s.index == index).unwrap_or_else(|| {
+                    stages.push(QuestStage { index, entries: Vec::new() });
+                    stages.len() - 1
+                }));
+            }
+            b"QSDT" if stage_idx.is_some() => {
+                if let Some(i) = stage_idx {
+                    explicit_stages.insert(stages[i].index);
+                }
+                entry = Some(QuestStageEntry {
+                    flags: data.first().copied().unwrap_or(0),
+                    ..Default::default()
+                });
+            }
+            b"CNAM" if stage_idx.is_some() => {
+                entry.get_or_insert_with(Default::default).log_entry = read_cstr(data);
+            }
+            b"SCDA" if stage_idx.is_some() && !data.is_empty() => {
+                script = Some(CompiledScript { bytecode: data.to_vec(), refs: Vec::new() });
+            }
+            b"SCRO" | b"SCRV" if data.len() >= 4 => {
+                if let Some(sc) = &mut script {
+                    let id = u32_le(data);
+                    sc.refs.push(if &tag == b"SCRO" {
+                        remap_opt_id(id, remapper)
+                    } else {
+                        SCRV_REF_TAG | (id & 0xFFFF)
+                    });
+                }
+            }
+            b"QOBJ" if data.len() >= 4 => {
+                stage_idx = None;
+                objectives.push(QuestObjective {
+                    index: i32_le(data),
+                    text: String::new(),
+                    target_refs: Vec::new(),
+                    target_conditions: Vec::new(),
+                });
+            }
+            b"NNAM" if stage_idx.is_none() => {
+                if let Some(obj) = objectives.last_mut() {
+                    obj.text = read_cstr(data);
+                }
+            }
+            b"QSTA" if stage_idx.is_none() && data.len() >= 4 => {
+                target = remap_opt_nz(u32_le(data), remapper);
+                if let (Some(obj), Some(id)) = (objectives.last_mut(), target) {
+                    if !obj.target_refs.contains(&id) {
+                        obj.target_refs.push(id);
+                    }
+                }
+            }
+            b"CTDA" if entry.is_some() || target.is_some() || (stages.is_empty() && objectives.is_empty()) => {
+                let raw = parse_ctda_subrecord(data).ok_or_else(|| {
+                    FormatError::InvalidData(format!("truncated QUST {form_id:08x} condition"))
+                })?;
+                let cond = remapper.map_or(raw, |m| m.remap_condition(raw));
+                if let Some(row) = &mut entry {
+                    row.conditions.push(cond);
+                } else if let (Some(obj), Some(id)) = (objectives.last_mut(), target) {
+                    if let Some((_, list)) = obj.target_conditions.iter_mut().find(|(r, _)| *r == id) {
+                        list.push(cond);
+                    } else {
+                        obj.target_conditions.push((id, vec![cond]));
+                    }
+                } else {
+                    conditions.push(cond);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sc) = script {
+        entry.get_or_insert_with(Default::default).result_scripts.push(sc);
+    }
+    if let (Some(i), Some(row)) = (stage_idx, entry) {
+        stages[i].entries.push(row);
+    }
+    objectives.retain(|o| !o.text.is_empty() || !o.target_refs.is_empty());
+
+    if let Some(existing) = out.get_mut(&form_id) {
+        if !edid.is_empty() {
+            existing.edid = edid;
+        }
+        if !full_name.is_empty() {
+            existing.full_name = full_name;
+        }
+        if let Some(f) = qflags {
+            existing.flags = f;
+        }
+        if let Some(p) = qprio {
+            existing.priority = p;
+        }
+        if let Some(s) = script_id {
+            existing.script_id = Some(s);
+        }
+        if !conditions.is_empty() {
+            existing.conditions = conditions;
+        }
+        for st in stages {
+            if let Some(ex) = existing.stages.iter_mut().find(|s| s.index == st.index) {
+                // Some translations patch just INDX + CNAM. Retain the original
+                // conditions and scripts unless an actual QSDT group replaces them.
+                if explicit_stages.contains(&st.index) || ex.entries.is_empty() {
+                    *ex = st;
+                } else if let Some(row) = st.entries.into_iter().next() {
+                    if !row.log_entry.is_empty() {
+                        ex.entries[0].log_entry = row.log_entry;
+                    }
+                    if !row.result_scripts.is_empty() {
+                        ex.entries[0].result_scripts = row.result_scripts;
+                    }
+                }
+            } else {
+                existing.stages.push(st);
+            }
+        }
+        existing.stages.sort_by_key(|s| s.index);
+        for obj in objectives {
+            if let Some(ex) = existing.objectives.iter_mut().find(|o| o.index == obj.index) {
+                if !obj.text.is_empty() {
+                    ex.text = obj.text;
+                }
+                if !obj.target_refs.is_empty() {
+                    ex.target_refs = obj.target_refs;
+                }
+                if !obj.target_conditions.is_empty() {
+                    ex.target_conditions = obj.target_conditions;
+                }
+            } else {
+                existing.objectives.push(obj);
+            }
+        }
+        existing.objectives.sort_by_key(|o| o.index);
+    } else {
+        stages.sort_by_key(|s| s.index);
+        objectives.sort_by_key(|o| o.index);
+        out.insert(
+            form_id,
+            QuestRecord {
+                form_id,
+                edid,
+                full_name,
+                flags: qflags.unwrap_or(0),
+                priority: qprio.unwrap_or(0),
+                script_id,
+                conditions,
+                stages,
+                objectives,
+            },
+        );
+    }
+    Ok(())
+}
 
 fn apply_dialogue_plugin(
     buf: &[u8],
@@ -17537,165 +17560,7 @@ fn parse_quests_buf(buf: &[u8], out: &mut HashMap<u32, QuestRecord>) -> Result<(
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
-        let mut edid = String::new();
-        let mut full_name = String::new();
-        let mut qflags: Option<u8> = None;
-        let mut qprio: Option<u8> = None;
-        let mut script_id = None;
-        let mut stages: Vec<QuestStage> = Vec::new();
-        let mut objectives: Vec<QuestObjective> = Vec::new();
-        let mut cur_stage_idx: Option<usize> = None;
-        let mut cur_scda: Option<Vec<u8>> = None;
-        let mut cur_scro: Vec<u32> = Vec::new();
-        let mut cur_obj_idx: Option<usize> = None;
-        let mut cur_qsta_target: Option<u32> = None;
-
-        let flush_stage_script = |stages: &mut [QuestStage],
-                                  cur_stage_idx: Option<usize>,
-                                  cur_scda: &mut Option<Vec<u8>>,
-                                  cur_scro: &mut Vec<u32>| {
-            if let Some(bytecode) = cur_scda.take() {
-                if !bytecode.is_empty() {
-                    if let Some(si) = cur_stage_idx {
-                        stages[si].result_scripts.push(CompiledScript {
-                            bytecode,
-                            refs: std::mem::take(cur_scro),
-                        });
-                        return;
-                    }
-                }
-            }
-            cur_scro.clear();
-        };
-
-        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            match &sub_sig {
-                b"EDID" => edid = read_cstr(sub_data),
-                b"FULL" if full_name.is_empty() => full_name = read_cstr(sub_data),
-                b"DATA" if !sub_data.is_empty() => {
-                    qflags = Some(sub_data[0]);
-                    if sub_data.len() >= 2 {
-                        qprio = Some(sub_data[1]);
-                    }
-                }
-                b"SCRI" if sub_data.len() >= 4 => {
-                    let id = u32_le(&sub_data[0..4]);
-                    if id != 0 {
-                        script_id = Some(id);
-                    }
-                }
-                b"INDX" if sub_data.len() >= 2 => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    let idx = i16::from_le_bytes([sub_data[0], sub_data[1]]);
-                    if let Some(existing) = stages.iter().position(|s| s.index == idx) {
-                        cur_stage_idx = Some(existing);
-                    } else {
-                        stages.push(QuestStage {
-                            index: idx,
-                            log_entry: String::new(),
-                            flags: 0,
-                            result_scripts: Vec::new(),
-                        });
-                        cur_stage_idx = Some(stages.len() - 1);
-                    }
-                }
-                b"CNAM" => {
-                    if let Some(si) = cur_stage_idx {
-                        let txt = read_cstr(sub_data);
-                        if !txt.is_empty() && stages[si].log_entry.is_empty() {
-                            stages[si].log_entry = txt;
-                        }
-                    }
-                }
-                b"QSDT" => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    if let (Some(si), Some(&fl)) = (cur_stage_idx, sub_data.first()) {
-                        stages[si].flags |= fl;
-                    }
-                }
-                b"SCHR" | b"NEXT" => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                }
-                b"SCDA" if !sub_data.is_empty() && cur_stage_idx.is_some() => {
-                    cur_scda = Some(sub_data.to_vec());
-                }
-                b"SCRO" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
-                    cur_scro.push(u32_le(&sub_data[0..4]));
-                }
-                b"SCRV" if sub_data.len() >= 4 && cur_stage_idx.is_some() => {
-                    cur_scro.push(SCRV_REF_TAG | (u32_le(&sub_data[0..4]) & 0xFFFF));
-                }
-                b"QOBJ" if sub_data.len() >= 4 => {
-                    flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-                    cur_stage_idx = None;
-                    cur_qsta_target = None;
-                    let idx = i32_le(&sub_data[0..4]);
-                    objectives.push(QuestObjective {
-                        index: idx,
-                        text: String::new(),
-                        target_refs: Vec::new(),
-                        target_conditions: Vec::new(),
-                    });
-                    cur_obj_idx = Some(objectives.len() - 1);
-                }
-                b"NNAM" => {
-                    if let Some(oi) = cur_obj_idx {
-                        let txt = read_cstr(sub_data);
-                        if !txt.is_empty() {
-                            objectives[oi].text = txt;
-                        }
-                    }
-                }
-                b"QSTA" if sub_data.len() >= 4 => {
-                    if let Some(oi) = cur_obj_idx {
-                        let target_ref = u32_le(&sub_data[0..4]);
-                        if target_ref != 0 {
-                            cur_qsta_target = Some(target_ref);
-                            if !objectives[oi].target_refs.contains(&target_ref) {
-                                objectives[oi].target_refs.push(target_ref);
-                            }
-                        } else {
-                            cur_qsta_target = None;
-                        }
-                    }
-                }
-                b"CTDA" if sub_data.len() >= 20 => {
-                    if let (Some(oi), Some(tref)) = (cur_obj_idx, cur_qsta_target) {
-                        let Some(cond) = parse_ctda_subrecord(sub_data) else {
-                            continue;
-                        };
-                        if let Some((_, list)) = objectives[oi]
-                            .target_conditions
-                            .iter_mut()
-                            .find(|(r, _)| *r == tref)
-                        {
-                            list.push(cond);
-                        } else {
-                            objectives[oi].target_conditions.push((tref, vec![cond]));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        flush_stage_script(&mut stages, cur_stage_idx, &mut cur_scda, &mut cur_scro);
-        objectives.retain(|o| !o.text.is_empty() || !o.target_refs.is_empty());
-        objectives.sort_by_key(|o| o.index);
-        stages.sort_by_key(|s| s.index);
-        out.insert(
-            form_id,
-            QuestRecord {
-                form_id,
-                edid,
-                full_name,
-                flags: qflags.unwrap_or(0),
-                priority: qprio.unwrap_or(0),
-                script_id,
-                stages,
-                objectives,
-            },
-        );
-        Ok(())
+        read_quest_body(&body, form_id, None, out)
     })
 }
 
@@ -24983,6 +24848,72 @@ mod tests {
     }
 
     #[test]
+    fn quest_entries_keep_conditions_scripts_and_objective_targets_separate() {
+        let qid: u32 = 0x0100_8001;
+        let mut condition = [0u8; 28];
+        condition[0] = 4;
+        condition[4..8].copy_from_slice(&0x0100_8002u32.to_le_bytes());
+        condition[8..10].copy_from_slice(&CTDA_GET_QUEST_VARIABLE.to_le_bytes());
+        condition[12..16].copy_from_slice(&qid.to_le_bytes());
+        condition[16..20].copy_from_slice(&35u32.to_le_bytes());
+        condition[20..24].copy_from_slice(&2u32.to_le_bytes());
+        condition[24..28].copy_from_slice(&0x0100_8003u32.to_le_bytes());
+        let body = [
+            sub(b"CTDA", &condition),
+            sub(b"INDX", &10i16.to_le_bytes()),
+            sub(b"QSDT", &[1]),
+            sub(b"CTDA", &condition),
+            sub(b"CNAM", b"first\0"),
+            sub(b"SCDA", &[1]),
+            sub(b"SCRO", &qid.to_le_bytes()),
+            sub(b"SCRV", &4u32.to_le_bytes()),
+            sub(b"NEXT", &[]),
+            sub(b"SCDA", &[2]),
+            sub(b"QSDT", &[2]),
+            sub(b"CNAM", b"second\0"),
+            sub(b"QOBJ", &20i32.to_le_bytes()),
+            sub(b"QSTA", &qid.to_le_bytes()),
+            sub(b"CTDA", &condition),
+        ].concat();
+        let record = rec(b"QUST", 0, qid, &body);
+        let mut quests = HashMap::new();
+        parse_quests_buf(&record, &mut quests).unwrap();
+        let entries = &quests[&qid].stages[0].entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].conditions.len(), 1);
+        assert_eq!(entries[0].conditions[0].param1, qid);
+        assert_eq!(entries[0].result_scripts[0].refs, [qid, SCRV_REF_TAG | 4]);
+        assert_eq!(entries[0].result_scripts[1].bytecode, [2]);
+        assert_eq!(entries[1].flags, 2);
+        assert_eq!(entries[1].log_entry, "second");
+        assert!(entries[1].conditions.is_empty() && entries[1].result_scripts.is_empty());
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 7 };
+        let mut report = PluginApplyReport::default();
+        apply_quests_plugin(&record, &remap, &mut quests, &mut report).unwrap();
+        let mapped = 0x0700_8001;
+        let quest = &quests[&mapped];
+        let first = &quest.stages[0].entries[0];
+        assert_eq!(first.result_scripts[0].refs, [mapped, SCRV_REF_TAG | 4]);
+        let c = first.conditions[0];
+        assert_eq!((c.param1, c.param2), (mapped, 35));
+        assert_eq!((c.comp_val.to_bits(), c.reference), (mapped + 1, mapped + 2));
+        assert_eq!(quest.conditions, [c]);
+        assert_eq!(quest.objectives[0].target_conditions, [(mapped, vec![c])]);
+        let patch = [sub(b"INDX", &10i16.to_le_bytes()), sub(b"CNAM", b"localized\0")].concat();
+        apply_quests_plugin(&rec(b"QUST", 0, qid, &patch), &remap, &mut quests, &mut report).unwrap();
+        let updated = &quests[&mapped].stages[0].entries;
+        assert_eq!(updated[0].log_entry, "localized");
+        assert_eq!(updated[0].conditions, [c]);
+        assert_eq!(updated[0].result_scripts.len(), 2);
+        assert_eq!(updated.len(), 2);
+        let replace = [sub(b"INDX", &10i16.to_le_bytes()), sub(b"QSDT", &[0])].concat();
+        apply_quests_plugin(&rec(b"QUST", 0, qid, &replace), &remap, &mut quests, &mut report).unwrap();
+        assert_eq!(quests[&mapped].stages[0].entries, [QuestStageEntry::default()]);
+        let truncated = [replace, sub(b"CTDA", &[0; 3])].concat();
+        assert!(parse_quests_buf(&rec(b"QUST", 0, qid, &truncated), &mut quests).is_err());
+    }
+
+    #[test]
     fn esm_scpt_qust_stage_scripts_xprm_scri_and_repu_parse_cleanly() {
         let mut esm_bytes = Vec::new();
         esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
@@ -25108,8 +25039,8 @@ mod tests {
         assert_eq!(q.script_id, Some(0x0010_521F));
         assert_eq!(q.stages.len(), 1);
         assert_eq!(q.stages[0].index, 100);
-        assert_eq!(q.stages[0].result_scripts.len(), 1);
-        assert_eq!(q.stages[0].result_scripts[0].refs, vec![0x0015_58E6]);
+        assert_eq!(q.stages[0].entries[0].result_scripts.len(), 1);
+        assert_eq!(q.stages[0].entries[0].result_scripts[0].refs, vec![0x0015_58E6]);
         assert_eq!(q.objectives[0].target_refs, vec![0x0010_4C70]);
 
         let rep = esm.find_reputation_by_edid("RepNVGoodsprings").unwrap();
@@ -25146,12 +25077,12 @@ mod tests {
         let vms16 = esm.find_quest_by_edid("VMS16").expect("VMS16");
         assert!(vms16.script_id.is_some());
         let st100 = vms16.stages.iter().find(|s| s.index == 100).expect("VMS16 stage 100");
-        assert!(!st100.result_scripts.is_empty(), "VMS16 stage 100 has SCDA result script");
+        assert!(st100.result_scripts().next().is_some(), "VMS16 stage 100 has SCDA result script");
 
         let vms16b = esm.find_quest_by_edid("VMS16b").expect("VMS16b");
         assert!(vms16b.script_id.is_some());
         let st100b = vms16b.stages.iter().find(|s| s.index == 100).expect("VMS16b stage 100");
-        assert!(!st100b.result_scripts.is_empty(), "VMS16b stage 100 has SCDA result script");
+        assert!(st100b.result_scripts().next().is_some(), "VMS16b stage 100 has SCDA result script");
 
         let saloon = esm.find_interior_cell("GSProspectorSaloonInterior").unwrap();
         let sc = esm.load_cell_contents(saloon.child_grup.unwrap()).unwrap();
@@ -25689,7 +25620,7 @@ mod tests {
 
         let q = &esm.quests[&0x0010_4C1C];
         assert_eq!(q.full_name, "当头一棒");
-        assert_eq!(q.stages[0].log_entry, "与米切尔医生交谈。");
+        assert_eq!(q.stages[0].entries[0].log_entry, "与米切尔医生交谈。");
         assert_eq!(q.objectives[0].text, "跟随米切尔医生前往活力测试机。");
 
         let db = esm.dialogue();
