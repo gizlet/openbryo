@@ -582,7 +582,10 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
-        if q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)? {
+        if (q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)?)
+            || (matches!(q.edid.as_str(), "VMQYesMan01" | "VMQYesMan02")
+                && self.demo.independent(v, dt)?)
+        {
             return Ok(Some(InputFrame::default()));
         }
         let recruiting = nellis::recruiting(v, q);

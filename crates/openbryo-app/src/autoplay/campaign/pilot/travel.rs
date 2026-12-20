@@ -474,6 +474,11 @@ impl Pilot {
         if let Some(waypoint) = super::regulators::goal(v, q)? {
             return Ok(Some(waypoint));
         }
+        if q.edid == "VMQYesMan01" {
+            if let Some(waypoint) = super::lucky38::gallery(v)? {
+                return Ok(Some(waypoint));
+            }
+        }
         if let Some((rid, goal)) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }

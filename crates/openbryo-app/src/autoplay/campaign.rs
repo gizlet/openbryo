@@ -309,6 +309,9 @@ impl Campaign {
             }
             self.pilot.observe_valley(view, q, frame)?;
             self.pilot.observe_substation(view, q, frame, previous)?;
+            if q.edid == "VMQYesMan01" {
+                self.pilot.observe_gallery(view, frame)?;
+            }
             let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
             if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;

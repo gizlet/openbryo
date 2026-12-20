@@ -8,6 +8,10 @@ const PENTHOUSE_SCREEN: u32 = 0x0012_64c5;
 const BASEMENT: u32 = 0x0012_21c4;
 const BASEMENT_SCREEN: u32 = 0x0017_1b46;
 const DEMONSTRATION: u32 = 0x0015_64f7;
+const INDEPENDENT: u32 = 0x157321;
+const ROBOT_SCREEN: u32 = 0x171b45;
+const ROBOT_UPGRADE: u32 = 0x160705;
+const GALLERY: u32 = 0x122c2d;
 const CASINO_VICTOR: u32 = 0x0015_725f;
 const PENTHOUSE_VICTOR: u32 = 0x0015_7262;
 const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
@@ -71,9 +75,123 @@ pub(super) struct Demonstration {
     objective: i32,
     heard: std::collections::BTreeSet<(u32, u8)>,
     quiet: f32,
+    independent_demo: bool,
+    robot_line: Option<u32>,
+}
+
+// Only walk through the trigger on the assigned basement visit. The trigger
+// itself starts the upgrade timer and the script drives both transitions.
+pub(super) fn gallery(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    if w.scene.cell_form_id != Some(BASEMENT)
+        || v.rpg.quest_stage(INDEPENDENT) != 75
+        || !active(v, INDEPENDENT, 30)
+    {
+        return Ok(None);
+    }
+    let trigger = w
+        .scene
+        .triggers
+        .iter()
+        .find(|t| {
+            t.form_id == GALLERY
+                && t.base_id == 0x122c2c
+                && t.script_id == 0x1285cc
+                && v.rpg.is_ref_enabled(v.esm, t.form_id)
+        })
+        .ok_or("Missing active Securitron gallery entrance")?;
+    Ok(Some((GALLERY, Goal::Reach(trigger.pos))))
+}
+
+impl super::Pilot {
+    // Record actual spoken lines on both input and independent replay. An
+    // already-upgraded tower uses a different greeting and skips this tour.
+    pub(in super::super) fn observe_gallery(
+        &mut self,
+        v: &View<'_>,
+        frame: u64,
+    ) -> Result<(), String> {
+        let Some(w) = v.world.filter(|w| w.scene.cell_form_id == Some(BASEMENT)) else {
+            return Ok(());
+        };
+        let stage = v.rpg.quest_stage(INDEPENDENT);
+        if stage == 75 && active(v, INDEPENDENT, 30) && !self.demo.independent_demo {
+            println!("[gallery] f={frame} entered basement objective=30");
+            self.demo.independent_demo = true;
+        }
+        if !self.demo.independent_demo {
+            return Ok(());
+        }
+        if let Some(line) = w.director.current_scene_line.as_ref().filter(|l| {
+            l.started && l.speaker_ref_id == ROBOT_SCREEN && l.topic_id == ROBOT_UPGRADE
+        }) {
+            if self.demo.track_robot_line(line.info_form_id)? {
+                println!(
+                    "[gallery] f={frame} stage={stage} speaker={ROBOT_SCREEN:08X} info={:08X}",
+                    line.info_form_id
+                );
+            }
+        }
+        if stage == 100
+            && (self.demo.robot_line != Some(0x160732)
+                || !v.rpg.completed_objectives.contains(&(INDEPENDENT, 34))
+                || v.rpg.get_global(v.esm, 0x120f2f) != 1.)
+        {
+            return Err(
+                "Independent basement demonstration ended before the last upgrade line".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Demonstration {
+    fn track_robot_line(&mut self, id: u32) -> Result<bool, String> {
+        if self.robot_line == Some(id) {
+            return Ok(false);
+        }
+        let expected = self.robot_line.map_or(0x160724, |i| i + 1);
+        if id != expected || id > 0x160732 {
+            return Err(format!(
+                "Expected gallery line {expected:08X}, got {id:08X}"
+            ));
+        }
+        self.robot_line = Some(id);
+        Ok(true)
+    }
+
+    pub(super) fn independent(&mut self, v: &View<'_>, dt: f32) -> Result<bool, String> {
+        let Some(w) = v.world else { return Ok(false) };
+        let stage = v.rpg.quest_stage(INDEPENDENT);
+        let step = if !w.scene.is_interior
+            && w.world_edid == "Lucky38World"
+            && stage == 75
+            && active(v, INDEPENDENT, 30)
+        {
+            30
+        } else if w.scene.cell_form_id == Some(BASEMENT)
+            && matches!(stage, 75 | 80 | 100)
+            && v.rpg.completed_objectives.contains(&(INDEPENDENT, 30))
+            && v.rpg.displayed_objectives.contains(&(INDEPENDENT, 34))
+        {
+            // The last two spoken pages can run after 34 completes. Remain
+            // here until the original controller returns us to the tower.
+            34
+        } else {
+            return Ok(false);
+        };
+        let response = w
+            .director
+            .current_scene_line
+            .as_ref()
+            .filter(|l| {
+                l.started && l.speaker_ref_id == ROBOT_SCREEN && l.topic_id == ROBOT_UPGRADE
+            })
+            .map(|l| (l.info_form_id, l.response_num));
+        self.observe(step, response, dt)?;
+        Ok(true)
+    }
+
     // Each floor change is scripted. In between, the player walks to the
     // gallery marker, triggering the live SayTo sequence. Count new spoken
     // responses as progress, retaining the 30s guard during any silence.
@@ -396,6 +514,24 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(found, "Missing displayed assignment at {line:08X}");
     }
     assert!(briefing.linked_topics.contains(&info(0x14ead3).dial_id));
+    let robot = esm.persistent_actors[&ROBOT_SCREEN].base_id;
+    assert_eq!(esm.resolve_object_script(0x122c2c), Some(0x1285cc));
+    assert!(esm.scripts[&0x1285cc].refs.contains(&0x174561));
+    for id in 0x160724..=0x160732 {
+        let line = info(id);
+        assert_eq!(
+            (line.dial_id, line.speaker_id),
+            (ROBOT_UPGRADE, Some(robot))
+        );
+    }
+    let mut completion = false;
+    for script in &info(0x160732).end_scripts {
+        super::dialogue::effects(script, |op, q, n| {
+            completion |=
+                op == openbryo_world::script::FN_SET_STAGE && q == INDEPENDENT && n == Some(100);
+        });
+    }
+    assert!(completion);
     for info in [0x1564fa, 0x15827c] {
         assert!(dialogue.topic_infos[&DEMONSTRATION].iter().any(|&index| {
             let line = &dialogue.infos[index];
@@ -463,6 +599,18 @@ fn floor_selection_requires_an_offered_button_and_matching_label() {
     assert_eq!(offered_floor(&m, &buttons, 2), None);
     m.buttons.truncate(1);
     assert_eq!(offered_floor(&m, &buttons, 2), None);
+}
+
+#[test]
+fn independent_display_detects_skips_and_does_not_recount_spoken_frames() {
+    let mut demo = Demonstration::default();
+    assert!(demo.track_robot_line(0x160725).is_err());
+    for id in 0x160724..=0x160732 {
+        assert!(demo.track_robot_line(id).unwrap());
+        assert!(!demo.track_robot_line(id).unwrap());
+        assert!(demo.track_robot_line(id + 2).is_err());
+    }
+    assert!(demo.track_robot_line(0x160733).is_err());
 }
 
 #[test]
