@@ -3724,6 +3724,7 @@ pub(crate) fn run_scene_screenshot<F>(
         Some("mesg-multi") => {
             shot_hide_telemetry = true;
             AppOverlay::MessageBox(MessageBoxState {
+                record_id: None,
                 button_indices: Vec::new(),
                 title: lang.pick("Lucky 38 Elevator", "幸运 38 号电梯").into(),
                 body: lang.pick("Select your destination floor.", "请选择要前往的楼层。").into(),
@@ -3999,6 +4000,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                 })
                 .unwrap_or_default();
             MessageBoxState {
+                record_id: None,
                 button_indices: Vec::new(),
                 title: format!("获得随身装备 · 哔哔小子 3000{esm_hint}"),
                 body: "米切尔医生将你的随身物品交还给了你：\n\
@@ -4028,6 +4030,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                 .filter(|b| !b.is_empty())
                 .unwrap_or_else(|| vec!["OK".to_string()]);
             MessageBoxState {
+                record_id: None,
                 button_indices: Vec::new(),
                 title,
                 body: format!(

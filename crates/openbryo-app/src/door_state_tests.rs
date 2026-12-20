@@ -252,6 +252,14 @@ fn exercise_lift(private: bool) {
         let message = dir.pop_pending_mesg().unwrap();
         assert_eq!(message, expected_menu);
         let menu = build_mesg_from_esm(&esm, message, lang, &state, scene.cell_form_id);
+        let record = &esm.messages[&message];
+        assert!(menu.matches_record(record));
+        let mut other = record.clone();
+        other.form_id += 1;
+        assert!(!menu.matches_record(&other));
+        if record.cleaned_desc().is_empty() {
+            assert_eq!(menu.body, record.edid);
+        }
         if private {
             assert_eq!(menu.button_indices, [0, button]);
         }

@@ -27,7 +27,7 @@ pub(super) fn prompt(v: &View<'_>, rid: u32, m: &crate::MessageBoxState) -> Opti
     if !WINGS.contains(&rid)
         || !active(v, quest.form_id, 40)
         || v.rpg.item_count(BALLAST) == 0
-        || record.cleaned_desc() != m.body
+        || !m.matches_record(record)
     {
         return None;
     }

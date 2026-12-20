@@ -162,7 +162,7 @@ pub(super) fn prompt(
     let record = v.esm.messages.get(&message)?;
     if v.rpg.skill(crate::Skill::Medicine) < threshold
         || local(v, target, "PlayerMayAttempt") != Some(1.)
-        || record.cleaned_desc() != m.body
+        || !m.matches_record(record)
         || local(v, target, "BoomerHealed") != Some(0.)
     {
         return None;

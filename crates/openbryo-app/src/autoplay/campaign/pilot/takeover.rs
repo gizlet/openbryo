@@ -211,7 +211,7 @@ impl Pilot {
                 .messages
                 .get(&INNER_MENU)
                 .ok_or("Missing private lift menu")?;
-            if m.body != menu.cleaned_desc() {
+            if !m.matches_record(menu) {
                 return Ok(None);
             }
             let selected = lucky38::offered_floor(m, &menu.buttons, floor)
