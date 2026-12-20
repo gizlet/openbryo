@@ -41,9 +41,41 @@ pub(super) fn prompt(v: &View<'_>, rid: u32, m: &crate::MessageBoxState) -> Opti
     Some(row(m.selected, choice, CONTROLLER_BUTTON_A))
 }
 
+// The two sockets are on opposite sides of a solid fuselage. Swim forward
+// and above the wing before crossing. Approach the other socket from outside.
+fn wing_approach(esm: &crate::EsmIndex, next: u32) -> Result<[Vec3; 3], String> {
+    let wing = |id| {
+        esm.persistent_positions
+            .get(&id)
+            .copied()
+            .map(Vec3::from_array)
+            .ok_or_else(|| format!("Missing wing placement {id:08X}"))
+    };
+    let left = wing(WINGS[0])?;
+    let right = wing(WINGS[1])?;
+    let span = right.sub(left);
+    let forward = Vec3::new(span.y, -span.x, 0.).normalize_or_zero();
+    let (from, to) = if next == WINGS[1] {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let out = to.sub(from).normalize_or_zero();
+    let above = forward.scale(650.).add(Vec3::Z.scale(830.));
+    Ok([
+        from.sub(out.scale(320.)).add(above),
+        to.add(out.scale(530.)).add(above),
+        to.add(out.scale(510.))
+            .add(forward.scale(300.))
+            .add(Vec3::Z.scale(120.)),
+    ])
+}
+
 #[derive(Default)]
 pub(super) struct Lake {
     next_road: usize,
+    next_swim: usize,
+    last_wing: Option<u32>,
     back_at_gate: bool,
     prev_weapon: Option<u32>,
     fired: bool,
@@ -74,6 +106,7 @@ impl Lake {
             self.last = Some((objective, count));
             println!("[route] Lake Mead QOBJ={objective} carried={count} deployed={} floated={} shore={}",
                 script_value(v,id,"BallastDeployed")?, script_value(v,id,"PlaneFloated")?, script_value(v,id,"bAtLocation")?);
+            self.next_swim = 0;
             self.closest = 0.;
             self.stalled = 0.;
         }
@@ -207,17 +240,41 @@ impl Lake {
         if !p.is_swimming {
             return Ok(None);
         }
-        let target = match goal {
+        let destination = match goal {
             Goal::Activator(i) => w.scene.activators[i].aabb.center(),
             Goal::Reach(pos) => pos,
             _ => return Ok(None),
         };
         let eye = p.eye_pos();
+        let mut target = destination;
+        if let Some(last) = self.last_wing {
+            let next = if last == WINGS[0] { WINGS[1] } else { WINGS[0] };
+            let count = if rid == SHORE {
+                1
+            } else if rid == next {
+                3
+            } else {
+                0
+            };
+            if self.next_swim < count {
+                let points = wing_approach(v.esm, next)?;
+                while self.next_swim < count {
+                    let waypoint = points[self.next_swim];
+                    if waypoint.sub(eye).length() > 95. {
+                        target = waypoint;
+                        break;
+                    }
+                    self.next_swim += 1;
+                    self.closest = 0.;
+                    self.stalled = 0.;
+                }
+            }
+        }
         let range = target.sub(eye).length();
         if self.closest == 0. || range + 25. < self.closest {
             if self.closest == 0. || (self.closest / 500.).floor() != (range / 500.).floor() {
-                println!("[route] swim toward={rid:08X} range={range:.1} depth={:.1} breath={:.1} armor={:X?} at {:?}",
-                    p.submerged_depth, v.rpg.breath_secs, v.rpg.equipped_armor, p.foot_pos);
+                println!("[route] swim toward={rid:08X} leg={} range={range:.1} depth={:.1} breath={:.1} breathing={} armor={:X?} at {:?}",
+                    self.next_swim, p.submerged_depth, v.rpg.breath_secs, v.rpg.can_breathe_underwater(v.esm), v.rpg.equipped_armor, p.foot_pos);
             }
             self.closest = range;
             self.stalled = 0.;
@@ -239,6 +296,8 @@ impl Lake {
                 |id| !v.rpg.destroyed_refs.contains(&id) && v.rpg.is_ref_enabled(v.esm, id),
             );
             if matches!(hit, LookHit::Activator(j) if i == j) && !director.activate_disabled {
+                self.last_wing = Some(rid);
+                let range = destination.sub(eye).length();
                 println!(
                     "[pad] A wing={rid:08X} {hit:?} at {:?} range={range:.1}",
                     p.foot_pos
@@ -248,7 +307,7 @@ impl Lake {
         }
         let mut pad = InputFrame::default();
         let horizontal = dist(eye, target);
-        let inbound = rid == SHORE;
+        let inbound = rid == SHORE && target == destination;
         let mut look = target;
         if !inbound && horizontal > 2200. {
             look.z = eye.z;
@@ -257,7 +316,9 @@ impl Lake {
         if yaw.abs() < 35. && pitch.abs() < 20. {
             pad.ly = -(range / 160.).clamp(0.25, 1.);
         }
-        if inbound || (horizontal > 2200. && p.is_underwater) {
+        if (inbound && (p.submerged_depth > 80. || horizontal < 1300.))
+            || (horizontal > 2200. && p.is_underwater)
+        {
             pad.buttons |= 1 << CONTROLLER_BUTTON_Y;
         } else if horizontal < 2200. && eye.z - target.z > horizontal.max(180.) {
             pad.buttons |= 1 << CONTROLLER_BUTTON_LEFTSHOULDER;
@@ -280,6 +341,12 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     for name in ["BallastDeployed", "PlaneFloated", "bAtLocation"] {
         super::super::variable(esm, q.form_id, name).unwrap();
+    }
+    for id in WINGS {
+        let [first, across, descent] = wing_approach(esm, id).unwrap();
+        let wing = Vec3::from_array(esm.persistent_positions[&id]);
+        assert!(dist(first, wing) > dist(across, wing));
+        assert!(first.z > wing.z && across.z > wing.z && descent.z < across.z);
     }
     assert!(esm.persistent_positions.contains_key(&DEPLOYER));
     assert!(esm.armors.contains_key(&REBREATHER));
