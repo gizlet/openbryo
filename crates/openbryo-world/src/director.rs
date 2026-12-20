@@ -6456,6 +6456,29 @@ mod tests {
     }
 
     #[test]
+    fn destruction_continues_across_multiple_burning_rows_after_a_destroy_cap() {
+        use openbryo_formats::esm::{DestructionProfile, DestructionStage};
+        let (mut esm, _) = empty_test_world();
+        let mut rpg = RpgState::default();
+        let rows = [(92, 0, 1), (65, 5, 1), (40, 1, 1), (0, 1, 0)];
+        let stages = rows.into_iter().enumerate().map(|(index, (health_percent, flags, self_damage_per_second))| {
+            DestructionStage { index: index as u8, health_percent, flags, self_damage_per_second, ..Default::default() }
+        }).collect();
+        esm.destruction.insert(101, DestructionProfile { health: 200, flags: 0, stages });
+        let apply = |rpg: &mut RpgState, amount, internal| destruction::damage(&esm, rpg, 201, 101, amount, internal);
+        assert_eq!(apply(&mut rpg, 200.0, false), Some(2));
+        assert!(rpg.destroyed_refs.contains(&201));
+        assert_eq!(apply(&mut rpg, 200.0, false), None);
+        assert_eq!(rpg.destruction_stages[&201], (70.0, 2));
+        assert_eq!(apply(&mut rpg, 50.0, true), Some(3));
+        assert_eq!(apply(&mut rpg, 200.0, false), None);
+        assert_eq!(rpg.destruction_stages[&201], (120.0, 3));
+        assert_eq!(apply(&mut rpg, 80.0, true), Some(4));
+        assert_eq!(apply(&mut rpg, 80.0, true), None);
+        assert_eq!(rpg.destruction_stages[&201], (200.0, 4));
+    }
+
+    #[test]
     fn destruction_is_per_reference_and_skips_missing_inert_and_invalid_targets() {
         use crate::script::{FN_CLEAR_DESTRUCTION, FN_DAMAGE_OBJECT, FN_GET_DESTRUCTION_STAGE};
         use openbryo_formats::esm::{DestructionPlacement, DestructionProfile, DestructionStage};
