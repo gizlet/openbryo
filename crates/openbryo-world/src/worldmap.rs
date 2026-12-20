@@ -4,7 +4,7 @@
 use openbryo_formats::esm::{EsmIndex, MapMarkerRecord};
 use openbryo_formats::math::Vec3;
 
-use crate::rpg::RpgState;
+use crate::rpg::{QuestWaypoint, RpgState};
 use crate::terrain::CELL_SIZE;
 
 /// Bethesda distance threshold (`~31 m`, 2200 units) for automatic exterior MapMarker discovery.
@@ -202,6 +202,23 @@ impl WorldMapData {
         is_interior: bool,
         enemies_nearby: bool,
     ) -> Self {
+        Self::build_with_waypoint(esm, rpg, world_edid, player_pos, player_yaw_deg,
+            is_interior, enemies_nearby, None)
+    }
+
+    /// Use the live HUD result for outdoor maps. A missing position on a supplied
+    /// waypoint is authoritative, including disabled and unreachable targets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_waypoint(
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        world_edid: &str,
+        player_pos: Vec3,
+        player_yaw_deg: f32,
+        is_interior: bool,
+        enemies_nearby: bool,
+        waypoint: Option<&QuestWaypoint>,
+    ) -> Self {
         let cur_world = esm
             .find_world(world_edid)
             .or_else(|| esm.default_world());
@@ -298,8 +315,19 @@ impl WorldMapData {
             max_y += pad_y;
         }
 
-        // Resolve active tracked quest `QSTA` exterior position (if any) to pulse the matching landmark!
-        let quest_target_pos = resolve_tracked_quest_exterior_xy(esm, rpg);
+        // Keep the compass, player and quest in one map projection. Never draw
+        // interior coordinates on an exterior map or assume unrelated worlds
+        // use the same origin simply because the fallback map has landmarks.
+        let quest_target_pos = esm.find_world(world_edid).and_then(|source| {
+            let shown = esm.find_world(&display_world_edid)?;
+            let point = match waypoint {
+                Some(wp) if !is_interior => wp.world_pos?,
+                Some(wp) if wp.world_pos.is_none() => return None,
+                _ => rpg.map_quest_point(esm, source.form_id, (!is_interior).then_some(player_pos))?,
+            };
+            esm.project_world_pos_to_ancestor(source, shown.form_id, [point.x, point.y])
+                .filter(|xy| xy.iter().all(|v| v.is_finite()))
+        });
 
         let show_all_flag = rpg.map_all_visible
             || rpg.map_all_reachable
@@ -342,10 +370,6 @@ impl WorldMapData {
             let dx = m.pos[0] - eff_player_xy[0];
             let dy = m.pos[1] - eff_player_xy[1];
             let dist_u = dx.hypot(dy);
-            let is_quest_target = quest_target_pos
-                .map(|qxy| (m.pos[0] - qxy[0]).hypot(m.pos[1] - qxy[1]) <= 6500.0)
-                .unwrap_or(false);
-
             markers.push(WorldMapMarkerEntry {
                 form_id: m.form_id,
                 edid: m.edid.clone(),
@@ -366,9 +390,22 @@ impl WorldMapData {
                     && eff_fast_travel_enabled
                     && !is_interior
                     && !enemies_nearby,
-                is_quest_target,
+                is_quest_target: false,
                 distance_meters: dist_u / UNITS_PER_METER,
             });
+        }
+
+        // The UI rings only one visible landmark. Preserve the existing search
+        // radius, selection indices and fast-travel policy.
+        if let Some([x,y]) = quest_target_pos {
+            if let Some((_, marker)) = markers.iter_mut()
+                .filter(|m| rpg.is_ref_enabled(esm, m.form_id) && !rpg.destroyed_refs.contains(&m.form_id))
+                .map(|m| ((m.pos[0] - x).hypot(m.pos[1] - y), m))
+                .filter(|(distance, _)| *distance <= 6500.)
+                .min_by(|a,b| a.0.total_cmp(&b.0).then_with(|| a.1.form_id.cmp(&b.1.form_id)))
+            {
+                marker.is_quest_target = true;
+            }
         }
 
         // Deterministic sort: discovered first by distance, then visible-undiscovered by distance
@@ -442,36 +479,6 @@ impl WorldMapData {
             .map(|(i, _)| i)
             .unwrap_or(0)
     }
-}
-
-/// Resolve the active tracked quest's exterior world XY coordinate (if its current `QSTA` target
-/// ref lives in `WastelandNV` or an interior connected to `WastelandNV`).
-fn resolve_tracked_quest_exterior_xy(esm: &EsmIndex, rpg: &RpgState) -> Option<[f32; 2]> {
-    let qid = rpg
-        .tracked_quest_id
-        .or_else(|| rpg.quests.iter().find(|q| !q.completed).map(|q| q.quest_id))?;
-    let qrec = esm.quests.get(&qid)?;
-    for obj in &qrec.objectives {
-        if !rpg.displayed_objectives.contains(&(qid, obj.index))
-            || rpg.completed_objectives.contains(&(qid, obj.index))
-        {
-            continue;
-        }
-        for &tref in &obj.target_refs {
-            if let Some(&pos) = esm.persistent_positions.get(&tref) {
-                if let Some(&owner) = esm.door_owners.get(&tref) {
-                    if matches!(owner, openbryo_formats::esm::DoorOwner::World { .. }) {
-                        return Some([pos[0], pos[1]]);
-                    }
-                    // Interior target: resolve via first outgoing XTEL door into exterior worldspace
-                    if let Some(dp) = esm.door_portals.iter().find(|d| d.source_owner == owner) {
-                        return Some([dp.dest_pos[0], dp.dest_pos[1]]);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Check proximity against ALL `WastelandNV` ESM `MapMarker`s when outdoors; approaching within
@@ -840,6 +847,50 @@ mod tests {
         assert_eq!(wm.markers[nearest].form_id, 0x000C_DF51);
         let east = wm.navigate_direction(nearest, 1.0, 0.0);
         assert_ne!(east, nearest);
+    }
+
+    #[test]
+    fn world_map_projects_only_valid_waypoints_and_preserves_selection_order() {
+        use openbryo_formats::esm::{WorldMeta, WORLD_PNAM_USE_MAP};
+        let mut esm = sample_esm();
+        let parent = WorldMeta { form_id: 1, edid: "Parent".into(), ..Default::default() };
+        let child = WorldMeta { form_id: 2, edid: "Child".into(), parent_world_id: Some(1),
+            parent_use_flags: WORLD_PNAM_USE_MAP, parent_map_scale: 2.,
+            parent_map_offset: [10000., 20000.], ..Default::default() };
+        let other = WorldMeta { form_id: 3, edid: "Other".into(), ..Default::default() };
+        esm.worlds = vec![parent, child, other];
+        for (n, marker) in esm.map_markers.iter_mut().enumerate() {
+            marker.world_id = 1;
+            marker.world_edid = "Parent".into();
+            marker.pos = [10000. + n as f32 * 100., 20000., 0.];
+        }
+        let mut state = RpgState::default();
+        state.map_all_visible = true;
+        let point = QuestWaypoint {
+            quest_title: "Journey".into(), label: "Visit".into(),
+            world_pos: Some(Vec3::new(101., 0., 10.)), distance_meters: None,
+            bearing_deg: None, rel_bearing_deg: None,
+            target_kind: crate::rpg::WaypointTargetKind::Actor,
+        };
+        let build = |world, interior, wp| WorldMapData::build_with_waypoint(&esm, &state, world,
+            Vec3::new(1., 2., 0.), 0., interior, false, Some(wp));
+        let map = build("Child", false, &point);
+        assert_eq!(map.world_edid, "Parent");
+        assert_eq!(map.player_pos, [10002., 20004.]);
+        assert_eq!(map.quest_target_pos, Some([10202., 20000.]));
+        let pulsing = map.markers.iter().filter(|m| m.is_quest_target).collect::<Vec<_>>();
+        assert_eq!(pulsing.len(), 1);
+        assert_eq!(pulsing[0].form_id, esm.map_markers[2].form_id);
+        assert_eq!(map.markers[map.nearest_marker_to_player()].form_id, esm.map_markers[0].form_id);
+        let absent = QuestWaypoint { world_pos: None, ..point.clone() };
+        let no_target = build("Child", false, &absent);
+        assert!(no_target.quest_target_pos.is_none());
+        assert!(no_target.markers.iter().all(|m| !m.is_quest_target));
+        assert!(map.markers.iter().map(|m| (m.form_id, m.can_travel))
+            .eq(no_target.markers.iter().map(|m| (m.form_id, m.can_travel))));
+        assert!(build("Child", true, &point).quest_target_pos.is_none());
+        assert!(build("Other", false, &point).quest_target_pos.is_none());
+        assert!(build("Unknown", false, &point).quest_target_pos.is_none());
     }
 
     #[test]

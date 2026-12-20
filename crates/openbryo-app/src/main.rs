@@ -4525,7 +4525,7 @@ fn build_pipboy_ui(
         map_mode: pb.map_mode,
         world_map: if pb.tab == PipBoyTab::Map && pb.map_mode == PipBoyMapMode::World {
             Some(build_world_map_ui(
-                esm, scene, world_edid, player, rpg, runtimes, pb, hour, lang,
+                esm, waypoint, scene, world_edid, player, rpg, runtimes, pb, hour, lang,
             ))
         } else {
             None
@@ -4572,6 +4572,7 @@ fn build_pipboy_ui(
 #[allow(clippy::too_many_arguments)]
 fn build_world_map_ui(
     esm: &EsmIndex,
+    waypoint: &QuestWaypoint,
     scene: &Scene,
     world_edid: &str,
     player: &PlayerController,
@@ -4595,7 +4596,7 @@ fn build_world_map_ui(
     } else {
         esm.default_world_edid()
     };
-    let data = WorldMapData::build(
+    let data = WorldMapData::build_with_waypoint(
         esm,
         rpg,
         eff_world,
@@ -4603,6 +4604,7 @@ fn build_world_map_ui(
         player.yaw_deg,
         scene.is_interior,
         enemies_nearby,
+        Some(waypoint),
     );
     let markers: Vec<WorldMapMarkerUi> = data
         .markers
@@ -20141,6 +20143,8 @@ fn emit_dismemberment_vfx(
 
 #[cfg(test)]
 mod autoplay_guard_tests;
+#[cfg(test)]
+mod waypoint_tests;
 
 #[cfg(test)]
 mod tests {
