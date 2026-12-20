@@ -16,6 +16,7 @@ mod kings;
 mod lake;
 mod lucky38;
 mod nellis;
+mod regulators;
 mod republic;
 mod travel;
 mod warning;
@@ -472,6 +473,28 @@ impl Pilot {
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        // Chet supplies armor after recruitment. Put it on before the raid
+        // through the same inventory tab used for returned casino equipment.
+        if q.edid == "VMS16"
+            && v.rpg.completed_objectives.contains(&(id, 30))
+            && !active(v, id, 70)
+            && !w.director.player_controls.pipboy_disabled
+        {
+            let armor = 0x20423;
+            if v.rpg.equipped_armor != Some(armor)
+                && v.rpg.item_count(armor) > 0
+                && v.esm.armors.get(&armor).is_some_and(|item| {
+                    item.dt
+                        * v.rpg
+                            .gmst
+                            .armor_condition_dt_mult(v.rpg.item_condition(armor))
+                        > v.rpg.player_dt(v.esm)
+                })
+            {
+                self.equip_item = Some(armor);
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
+        }
         if q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)? {
             return Ok(Some(InputFrame::default()));
         }
@@ -746,6 +769,12 @@ impl Pilot {
         }
         let mut pad = match (lake_input, goal) {
             (Some(pad), _) => pad,
+            (None, Goal::Shoot(point)) if threat.is_none() => {
+                match regulators::aim(v, rid, point, dt) {
+                    Some(pad) => pad,
+                    None => self.nav.approach(v, goal, dt)?,
+                }
+            }
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || fort::on_trail(rid)
@@ -937,6 +966,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     republic::check(esm);
     warning::check(esm);
     travel::check_strip_gates(esm);
+    regulators::check(esm);
     weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);

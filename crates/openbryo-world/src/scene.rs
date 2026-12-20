@@ -775,6 +775,28 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Several interiors reuse a CELL water elevation far above the highest
+    /// ceiling. Treat it as stale only with evidence from the built room, its
+    /// collision and its navmesh. Keep separate placed PWAT volumes intact.
+    /// Apply once at load so rendering, swimming and script queries agree.
+    pub fn validate_interior_water(&mut self) {
+        let Some(plane) = self.water else { return };
+        if !self.is_interior || self.doors.is_empty() || !plane.height.is_finite() {
+            return;
+        }
+        let ceiling = self.batches.iter().filter(|b| b.aabb.is_valid())
+            .map(|b| b.aabb.max.z).fold(f32::NEG_INFINITY, f32::max);
+        let solid = self.collider.raw_triangles().iter()
+            .map(|t| t.max_z).fold(f32::NEG_INFINITY, f32::max);
+        let walk = self.navmeshes.iter().flat_map(|nav| &nav.vertices)
+            .map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
+        if [ceiling, solid, walk].into_iter().all(|z| {
+            z.is_finite() && plane.height - z > crate::physics::PLAYER_STAND_HEIGHT
+        }) {
+            self.water = None;
+        }
+    }
+
     /// Return the highest active `WaterPlane` covering world XY `(x, y)` (checking both primary
     /// `self.water` and `self.extra_water_planes`).
     pub fn water_at(&self, x: f32, y: f32) -> Option<WaterPlane> {
@@ -1493,7 +1515,7 @@ fn load_interior_scene(
         cell.edid.clone()
     };
 
-    Ok(Scene {
+    let mut scene = Scene {
         name: cell.edid.clone(),
         display_name,
         cell_form_id: Some(cell.form_id),
@@ -1537,7 +1559,9 @@ fn load_interior_scene(
         collider,
         default_camera,
         stats,
-    })
+    };
+    scene.validate_interior_water();
+    Ok(scene)
 }
 
 #[allow(clippy::too_many_arguments)]

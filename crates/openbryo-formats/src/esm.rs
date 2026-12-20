@@ -10,6 +10,9 @@ use flate2::read::ZlibDecoder;
 
 use crate::{normalize_vfs_path, FormatError, Result};
 
+mod destruction;
+pub use destruction::{DestructionPlacement, DestructionProfile, DestructionStage};
+
 pub const REC_FLAG_MASTER: u32 = 0x0000_0001;
 pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
 pub const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
@@ -4399,7 +4402,18 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_DESTRUCTION_STAGE => f32::from(*frame?.destruction_stages.get(&subj_ref).unwrap_or(&0)),
+        CTDA_GET_DESTRUCTION_STAGE => {
+            if let Some(&stage) = frame?.destruction_stages.get(&subj_ref) {
+                f32::from(stage)
+            } else {
+                // Only a known placed destructible can be confirmed intact.
+                let idx = esm?;
+                let base = idx.destruction_refs.get(&subj_ref).map(|r| r.base_id)
+                    .or_else(|| subj_state.map(|a| a.base_id))?;
+                idx.destruction_profile(base)?;
+                0.0
+            }
+        }
         CTDA_IS_IN_LIST => {
             let in_list = esm
                 .and_then(|e| e.form_lists.get(&cond.param1))
@@ -6004,6 +6018,10 @@ pub struct EsmIndex {
     /// Direct `NPC_`/`CREA` INAM -> LVLI links. Traits inheritance is resolved
     /// after overlays, independently of carried inventory (CNTO).
     pub actor_death_items: HashMap<u32, u32>,
+    /// Direct DEST profiles, including inert placeholders, keyed by base form.
+    pub destruction: HashMap<u32, DestructionProfile>,
+    /// Placed persistent objects targeted by DamageObject and GetDestructionStage.
+    pub destruction_refs: HashMap<u32, DestructionPlacement>,
     pub armors: HashMap<u32, ArmorRecord>,
     pub weapons: HashMap<u32, WeaponRecord>,
     pub alchs: HashMap<u32, AlchRecord>,
@@ -6353,6 +6371,7 @@ impl EsmIndex {
         let mut races = HashMap::new();
         let mut race_is_child = HashMap::new();
         let mut actor_death_items = HashMap::new();
+        let mut destruction = HashMap::new();
         let mut armors = HashMap::new();
         let mut weapons = HashMap::new();
         let mut alchs = HashMap::new();
@@ -6466,6 +6485,7 @@ impl EsmIndex {
                 if BASE_OBJECT_TYPES.contains(&label) {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_base_objects_buf(&data, &mut base_objects)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                     match &label {
                         b"LIGH" => parse_lights_buf(&data, &mut lights)?,
                         b"ARMO" => parse_armors_buf(&data, &mut armors)?,
@@ -6509,9 +6529,11 @@ impl EsmIndex {
                 } else if &label == b"NPC_" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_npcs_buf(&data, &mut npcs, &mut actor_death_items)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                 } else if &label == b"CREA" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_creatures_buf(&data, &mut creatures, &mut actor_death_items)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                 } else if &label == b"RACE" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_races_buf(&data, &mut races)?;
@@ -6588,6 +6610,7 @@ impl EsmIndex {
                 } else if &label == b"PROJ" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_projs_buf(&data, &mut projectiles)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                 } else if &label == b"EXPL" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_expls_buf(&data, &mut explosions)?;
@@ -6606,6 +6629,7 @@ impl EsmIndex {
                 } else if &label == b"IMOD" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_imods_buf(&data, &mut item_mods)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                 } else if &label == b"WTHR" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_wthrs_buf(&data, &mut weathers)?;
@@ -6633,6 +6657,7 @@ impl EsmIndex {
                 } else if &label == b"CHIP" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_chips_buf(&data, None, &mut chips)?;
+                    destruction::index_profiles(&data, None, &mut destruction)?;
                 } else if &label == b"CLAS" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_class_buf(&data, None, &mut classes)?;
@@ -6802,6 +6827,11 @@ impl EsmIndex {
         retain_scripted_placements(&mut enable_idx.disabled_candidates, &base_objects, &scripts);
         needed_refs.extend(enable_idx.disabled_candidates.keys().copied());
         persistent_positions.retain(|id, _| needed_refs.contains(id));
+        let destruction_refs = enable_idx.persistent_ref_bases.iter().filter_map(|(&id, &base_id)| {
+            destruction.contains_key(&base_id).then(|| (id, DestructionPlacement {
+                base_id, linked_ref_id: enable_idx.persistent_object_links.get(&id).copied(),
+            }))
+        }).collect();
         let door_bases = door_portals.iter().filter_map(|portal| {
             let id = portal.door_ref_id;
             let base = *enable_idx.persistent_ref_bases.get(&id)?;
@@ -6888,6 +6918,8 @@ impl EsmIndex {
             races,
             race_is_child,
             actor_death_items,
+            destruction,
+            destruction_refs,
             armors,
             weapons,
             alchs,
@@ -7171,6 +7203,8 @@ impl EsmIndex {
             races,
             race_is_child: HashMap::new(),
             actor_death_items: HashMap::new(),
+            destruction: HashMap::new(),
+            destruction_refs: HashMap::new(),
             armors,
             weapons,
             alchs,
@@ -9647,6 +9681,9 @@ impl EsmIndex {
                 let data_file_offset = (pos + 24) as u64;
                 let data = &bytes[pos + 24..pos + group_size];
 
+                if destruction::supports_destruction(&label) {
+                    destruction::index_profiles(data, Some(&remapper), &mut self.destruction)?;
+                }
                 if BASE_OBJECT_TYPES.contains(&label) {
                     apply_base_objects_plugin(data, &remapper, self, &mut report)?;
                 } else if &label == b"ARMA" {
@@ -9902,6 +9939,7 @@ impl EsmIndex {
             }
         }
 
+        self.destruction_refs.retain(|_, r| self.destruction.contains_key(&r.base_id));
         retain_scripted_placements(&mut self.scripted_disabled_refs, &self.base_objects, &self.scripts);
         if !self
             .loaded_plugins
@@ -13216,6 +13254,7 @@ fn index_plugin_cell_children_buf(
             if (flags & REC_FLAG_DELETED) != 0 {
                 esm.door_portals.retain(|d| d.door_ref_id != form_id);
                 esm.door_bases.remove(&form_id);
+                esm.destruction_refs.remove(&form_id);
                 esm.map_markers.retain(|m| m.form_id != form_id);
                 esm.radio_transmitters.retain(|r| r.refr_id != form_id);
                 esm.persistent_actors.remove(&form_id);
@@ -13246,9 +13285,13 @@ fn index_plugin_cell_children_buf(
                 let mut marker_name = String::new();
                 let mut marker_flags: Option<u8> = None;
                 let mut marker_type: Option<u16> = None;
+                let mut linked_ref_id = None;
                 let mut xrdo: Option<(f32, u8, f32)> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
+                        b"XLKR" if !is_actor && sub_data.len() >= 4 => {
+                            linked_ref_id = remapper.remap_nz(u32_le(sub_data));
+                        }
                         b"XPPA" => index_patrol_action(&mut esm.patrol, form_id, &body, Some(remapper)),
                         b"XLKR" if is_actor && sub_data.len() >= 4 => {
                             if let Some(link) = remapper.remap_nz(u32_le(sub_data)) {
@@ -13329,6 +13372,13 @@ fn index_plugin_cell_children_buf(
                     }
                 }
 
+                if !is_actor && base_id != 0 {
+                    if in_persistent {
+                        esm.destruction_refs.insert(form_id, DestructionPlacement { base_id, linked_ref_id });
+                    } else {
+                        esm.destruction_refs.remove(&form_id);
+                    }
+                }
                 if in_persistent || xtel.is_some() || is_map_marker || xrdo.is_some() {
                     esm.door_owners.insert(form_id, owner);
                     if let Some(sp) = ref_pos {
@@ -14098,6 +14148,7 @@ struct RefEnableIndex {
     merchant_links: HashMap<u32, u32>,
     /// Persistent non-actor `REFR -> base` (pruned to merchant chests and XTEL doors).
     persistent_ref_bases: HashMap<u32, u32>,
+    persistent_object_links: HashMap<u32, u32>,
     scratch: Vec<u8>,
 }
 
@@ -14537,6 +14588,11 @@ fn index_refr_headers_buf(
                 let mut merchant_cont: Option<u32> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
+                        b"XLKR" if !is_actor && sub_data.len() >= 4 => {
+                            if let Some(link) = remap_opt_nz(u32_le(sub_data), None) {
+                                enable_idx.persistent_object_links.insert(form_id, link);
+                            }
+                        }
                         b"XPPA" => index_patrol_action(&mut enable_idx.patrol, form_id, &body, None),
                         b"XLKR" if is_actor && sub_data.len() >= 4 => {
                             if let Some(link) = remap_opt_nz(u32_le(sub_data), None) {
@@ -23617,6 +23673,47 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn destruction_profiles_validate_stage_identity_and_remap_plugin_links() {
+        let header = sub(b"DEST", &[50, 0, 0, 0, 1, 0xd9, 0, 0]);
+        let mut data = vec![45, 0, 5, 0x05];
+        for value in [10u32, 0x0100_1201, 0x0000_1202, 3] { data.extend(value.to_le_bytes()); }
+        let body = [header.clone(), sub(b"DSTD", &data), sub(b"DMDL", b"Clutter\\Broken.nif\0"),
+            sub(b"DMDT", &[2, 7]), sub(b"DSTF", &[])].concat();
+        let mut table = HashMap::new();
+        for (idx, sig) in [b"ACTI", b"CONT", b"MSTT", b"CREA", b"NPC_", b"WEAP", b"PROJ", b"DOOR", b"IMOD", b"CHIP"]
+            .into_iter().enumerate() {
+            let id = 0x1000 + idx as u32;
+            destruction::index_profiles(&rec(sig, REC_FLAG_COMPRESSED, id, &body), None, &mut table).unwrap();
+            assert_eq!(table[&id].health, 50);
+            assert_eq!(table[&id].flags, 0xd9);
+            assert_eq!(table[&id].stages[0].damage_stage, 5);
+        }
+        let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
+        let id = 0x0500_1111;
+        let record = |flags, bytes: &[u8]| rec(b"ACTI", flags, 0x0100_1111, bytes);
+        destruction::index_profiles(&record(0, &body), Some(&mapper), &mut table).unwrap();
+        let row = &table[&id].stages[0];
+        assert_eq!((row.explosion_id, row.debris_id, row.debris_count), (Some(0x0500_1201), Some(0x1202), 3));
+        assert_eq!(row.replacement_model.as_deref(), Some("Clutter\\Broken.nif"));
+        assert_eq!(row.model_data, [2, 7]);
+        destruction::index_profiles(&record(0, &sub(b"FULL", b"Localized\0")), Some(&mapper), &mut table).unwrap();
+        assert!(table[&id].is_damageable());
+        destruction::index_profiles(&record(REC_FLAG_DELETED, &[]), Some(&mapper), &mut table).unwrap();
+        assert!(!table.contains_key(&id));
+        for bad in [header.clone(), [header.clone(), sub(b"DSTD", &data)].concat(),
+            [header.clone(), sub(b"DSTD", &[0; 19]), sub(b"DSTF", &[])].concat()] {
+            destruction::index_profiles(&record(0, &bad), Some(&mapper), &mut table).unwrap();
+            assert!(!table.contains_key(&id));
+        }
+        for (percent, index, flags) in [(101, 0, 0), (44, 1, 0), (50, 0, 8)] {
+            data[..4].copy_from_slice(&[percent, index, 0, flags]);
+            let bad = [header.clone(), sub(b"DSTD", &data), sub(b"DSTF", &[])].concat();
+            destruction::index_profiles(&record(0, &bad), Some(&mapper), &mut table).unwrap();
+            assert!(!table.get(&id).is_some_and(DestructionProfile::is_damageable));
+        }
     }
 
     #[test]

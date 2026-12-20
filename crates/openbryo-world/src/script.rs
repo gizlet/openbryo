@@ -975,7 +975,8 @@ pub struct ScriptExecReport {
     /// Milestone M12: `PlaceAtMe` / `PlaceAtReticle` / `PlaceLeveledActorAtMe` created refs.
     pub spawned_objects: Vec<SpawnRequest>,
     pub destroyed_refs: Vec<(u32, bool)>,
-    pub destruction_stage_changes: Vec<(u32, u8)>,
+    /// Placed reference, resolved base and script-visible stage at this particular impact.
+    pub destruction_stage_changes: Vec<(u32, u32, u8)>,
     pub shown_map_markers: Vec<u32>,
     pub broadcast_updates: Vec<(u32, bool)>,
     pub securitron_expressions: Vec<(u32, String, String)>,
@@ -4043,37 +4044,39 @@ fn exec_builtin_call(
             0.0
         }
         FN_DAMAGE_OBJECT => {
-            let dmg = args.first().map(|a| a.as_f32()).unwrap_or(25.0).max(1.0);
-            if effective_target != 0 {
-                let entry = rpg.destruction_stages.entry(effective_target).or_insert((0.0, 0));
-                let old_stage = entry.1;
-                entry.0 += dmg;
-                let new_stage = if entry.0 >= 100.0 {
-                    3
-                } else if entry.0 >= 50.0 {
-                    2
-                } else if entry.0 >= 20.0 {
-                    1
-                } else {
-                    old_stage
-                };
-                if new_stage > old_stage {
-                    entry.1 = new_stage;
-                    if new_stage >= 3 {
-                        rpg.destroyed_refs.insert(effective_target);
-                    }
-                    report
-                        .destruction_stage_changes
-                        .push((effective_target, new_stage));
-                }
+            let Some(amount) = args.first().map(|v| v.as_f32()) else { return 0.0 };
+            let base = esm.destruction_refs.get(&effective_target).map(|r| r.base_id)
+                .or_else(|| rpg.spawned_refs.get(&effective_target).copied())
+                .or_else(|| state.map(|a| a.base_id)).unwrap_or(target_base_id);
+            if let Some(stage) = crate::director::destruction::damage(esm, rpg, effective_target, base, amount, false) {
+                report.destruction_stage_changes.push((effective_target, base, stage));
             }
             0.0
         }
         FN_GET_DESTRUCTION_STAGE => {
-            rpg.destruction_stages.get(&effective_target).map_or(0.0, |&(_, stage)| f64::from(stage))
+            // Multiple DamageObject calls can be queued before the director
+            // drains the report. Each callback observes its own transition.
+            if ctx.block_filter == Some(BLOCK_ON_DESTRUCTION_STAGE_CHANGE) && effective_target == ctx.self_ref_id {
+                if let Some(stage) = ctx.event_param_id { return f64::from(stage); }
+            }
+            if let Some(&(_, stage)) = rpg.destruction_stages.get(&effective_target) {
+                return f64::from(stage);
+            }
+            let base = esm.destruction_refs.get(&effective_target).map(|r| r.base_id)
+                .or_else(|| rpg.spawned_refs.get(&effective_target).copied())
+                .or_else(|| state.map(|a| a.base_id)).unwrap_or(target_base_id);
+            if esm.destruction_profile(base).is_some() { 0.0 } else { f64::NAN }
         }
         FN_CLEAR_DESTRUCTION => {
-            rpg.destruction_stages.remove(&effective_target);
+            let base = esm.destruction_refs.get(&effective_target).map_or(target_base_id, |r| r.base_id);
+            if let Some((_, stage)) = rpg.destruction_stages.remove(&effective_target) {
+                if stage.checked_sub(1).and_then(|i| esm.destruction_profile(base)?.stages.get(i as usize))
+                    .is_some_and(|s| s.flags & openbryo_formats::esm::DestructionStage::DISABLE != 0) {
+                    rpg.set_ref_enabled(esm, effective_target, true);
+                }
+                std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut()
+                    .destruction_stages.remove(&effective_target);
+            }
             rpg.destroyed_refs.remove(&effective_target);
             rpg.script_locals.remove(&(effective_target, 0xFF02));
             0.0

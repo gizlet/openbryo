@@ -3808,6 +3808,8 @@ pub(crate) fn run_scene_screenshot<F>(
     let mut hud_state = if show_hud {
         Some(build_hud_state(
             &esm,
+            portal_graph,
+            true,
             scene,
             shot_world_edid,
             player,

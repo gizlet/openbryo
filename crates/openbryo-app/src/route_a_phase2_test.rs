@@ -783,9 +783,6 @@ pub fn run_test_route_a_phase2(
     let (on_pkg_done_obj, on_pkg_done_param) =
         find_object_with_block(esm, BLOCK_ON_PACKAGE_DONE, true)
             .ok_or("No real ESM actor with Begin OnPackageDone/End (0x0010)")?;
-    let (on_destr_obj, on_destr_param) =
-        find_object_with_block(esm, BLOCK_ON_DESTRUCTION_STAGE_CHANGE, false)
-            .ok_or("No real ESM object with Begin OnDestructionStageChange (0x0023)")?;
     let mgef_start = find_mgef_with_block(esm, BLOCK_SCRIPT_EFFECT_START)
         .ok_or("No real ESM MGEF with Begin ScriptEffectStart (0x0011)")?;
     let mgef_update = find_mgef_with_block(esm, BLOCK_SCRIPT_EFFECT_UPDATE)
@@ -888,32 +885,27 @@ pub fn run_test_route_a_phase2(
         p0,
         15.0,
     );
-    if let Some(req_stage) = on_destr_param {
-        let _ = director.on_destruction_stage_change(
-            0x7F00_0001,
-            on_destr_obj,
-            req_stage as u8,
-            &doc_scene,
-            esm,
-            &mut rpg_blocks,
-            &mut doc_radiant,
-            &mut doc_runtimes,
-            p0,
-            15.0,
-        );
+    // A script can be attached to a completely inert base. Choose a real,
+    // enabled placement and its own health instead of guessing the damage.
+    let handler = |base| {
+        let script = esm.scripts.get(&esm.resolve_object_script(base)?)?;
+        script_begin_blocks(script).into_iter().find(|&(kind, _)| kind == BLOCK_ON_DESTRUCTION_STAGE_CHANGE)
+    };
+    if esm.destruction.is_empty() {
+        let (base, param) = esm.base_objects.keys().filter_map(|&base| Some((base, handler(base)?.1)))
+            .min_by_key(|v| v.0).ok_or("No OnDestructionStageChange handler")?;
+        println!("[legacy component only] No DEST table. Checking isolated handler dispatch without damage or campaign evidence.");
+        director.on_destruction_stage_change(0x7F00_0001, base, param.unwrap_or(1) as u8,
+            &doc_scene, esm, &mut rpg_blocks, &mut doc_radiant, &mut doc_runtimes, p0, 15.0);
     } else {
-        let _ = director.on_destruction_damage(
-            0x7F00_0001,
-            on_destr_obj,
-            100.0,
-            &doc_scene,
-            esm,
-            &mut rpg_blocks,
-            &mut doc_radiant,
-            &mut doc_runtimes,
-            p0,
-            15.0,
-        );
+        let (id, base, health) = esm.destruction_refs.iter().filter_map(|(&id, placed)| {
+            let base = placed.base_id;
+            let profile = esm.destruction_profile(base)?;
+            (rpg_blocks.is_ref_enabled(esm, id) && handler(base)?.1.is_none())
+                .then_some((id, base, profile.health))
+        }).min_by_key(|v| v.0).ok_or("No enabled scripted destruction profile")?;
+        director.on_destruction_damage(id, base, health as f32, &doc_scene, esm, &mut rpg_blocks,
+            &mut doc_radiant, &mut doc_runtimes, p0, 15.0);
     }
     let n_eff = director.enqueue_script_effects_for_form(
         PLAYER_REF_ID,

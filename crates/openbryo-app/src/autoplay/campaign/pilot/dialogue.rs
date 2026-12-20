@@ -390,6 +390,10 @@ pub(super) fn conversation(
                     "YesManBenny" => 23,
                     "VMQTopsVMQTopsYesManTopic008" => 24,
                     "VMQTopsVMQTopsYesManTopic009" => 25,
+                    // After the takeover is proposed, ask about the bunker
+                    // before departing. The original follow-up offers the task.
+                    "VMQTopsVMQTopsYesManTopic014" if active(view, 0x157321, 15) => 26,
+                    "VMQTopsVMQTopsYesManTopic015" if active(view, 0x157321, 15) => 27,
                     _ => 0,
                 });
             }

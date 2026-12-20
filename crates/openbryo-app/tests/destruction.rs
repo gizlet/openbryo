@@ -1,0 +1,108 @@
+//! Isolated component fixture for the original vault regulator scripts, with no
+//! simulated travel, scripted quest advancement or controller-route claim.
+use openbryo_formats::{
+    bsa::Vfs,
+    esm::{DestructionStage, EsmIndex},
+};
+use openbryo_pack::runtime::PackedDataset;
+use openbryo_world::{
+    director::ScriptDirector,
+    radiant::RadiantAiState,
+    rpg::{ActorRuntime, RpgState},
+    save::SaveData,
+    scene::{load_scene, CellTarget, Scene},
+    script::{get_quest_var, ScriptContext, ScriptVm, BLOCK_ON_DESTRUCTION_STAGE_CHANGE, FN_DAMAGE_OBJECT},
+};
+use std::{env, path::Path};
+const REGS: [(u32, u32); 3] = [(0x1344e6, 0x1344ec), (0x1344ed, 0x1344cc), (0x1344c8, 0x12a391)];
+const BASE: u32 = 0x1344ca;
+fn count(esm: &EsmIndex, rpg: &RpgState) -> f32 {
+    get_quest_var(esm, rpg, 0x129d14, "RegulatorsDestroyed").unwrap()
+}
+
+fn exercise(esm: &EsmIndex, scene: &Scene) {
+    let p = esm.destruction_profile(BASE).unwrap();
+    assert_eq!(p.health, 50);
+    assert_eq!(p.stages.iter().map(|s| s.health_percent).collect::<Vec<_>>(), [95, 80, 45, 0]);
+    assert_eq!(p.stages[2].flags, DestructionStage::CAP_DAMAGE | DestructionStage::DESTROY);
+    assert_eq!(p.stages[2].explosion_id, Some(0x177aff));
+    let mut rpg = RpgState::default();
+    let mut dir = ScriptDirector::new();
+    let mut ai = RadiantAiState::new(scene, esm);
+    let mut live = ActorRuntime::from_scene_actors_with_esm(&scene.actors, esm, &rpg);
+    let pos = scene.activators.iter().find(|a| a.form_id == REGS[0].0).unwrap().pos;
+    dir.on_enter_cell(scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
+    assert_eq!(count(esm, &rpg), 0.0);
+    for (i, (id, link)) in REGS.into_iter().enumerate() {
+        assert_eq!(esm.destruction_refs[&id].base_id, BASE);
+        assert_eq!(esm.destruction_refs[&id].linked_ref_id, Some(link));
+        assert!(scene.activators.iter().any(|a| a.form_id == id && a.base_id == BASE));
+        assert!(!rpg.disabled_refs.contains(&link));
+        if i == 0 {
+            for (amount, loss, stage) in [(2.0, 2.0, 0), (0.5, 2.5, 1), (7.5, 10.0, 2)] {
+                dir.on_destruction_damage(id, BASE, amount, scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
+                assert_eq!(rpg.destruction_stages[&id], (loss, stage));
+                assert_eq!(count(esm, &rpg), 0.0);
+            }
+            let save = SaveData::from_runtime(
+                "SecuritronVault",
+                "WastelandNV",
+                pos.to_array(),
+                0.0,
+                0.0,
+                true,
+                12.0,
+                &rpg,
+            );
+            rpg = SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(esm);
+            dir = ScriptDirector::new();
+            for _ in 0..14 {
+                dir.step(0.25, 12.0, pos, scene, esm, &mut rpg, &mut ai, &mut live);
+            }
+        } else if i == 1 {
+            // An explicit SCRO target from a different script owner must retain the exact placed ID.
+            let mut code = vec![0x1c, 0, 1, 0];
+            code.extend(FN_DAMAGE_OBJECT.to_le_bytes());
+            code.extend([7, 0, 1, 0, b'n', 50, 0, 0, 0]);
+            let report = ScriptVm::execute(&code, &[id], esm, &mut rpg, &ScriptContext::default());
+            assert_eq!(report.destruction_stage_changes, [(id, BASE, 3)]);
+            dir.ingest_external_report(report, scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
+        } else {
+            for _ in 0..4 {
+                dir.on_destruction_damage(id, BASE, 8.0, scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
+            }
+        }
+        assert_eq!(rpg.destruction_stages[&id], (27.5, 3));
+        assert_eq!(rpg.script_ref_locals[&(id, 6)], id);
+        assert_eq!(rpg.script_ref_locals[&(id, 2)], link);
+        assert_eq!(rpg.script_locals[&(id, 7 + i as u16)], 1.0);
+        assert!(rpg.disabled_refs.contains(&link));
+        assert!(rpg.destroyed_refs.contains(&id));
+        assert_eq!(count(esm, &rpg), (i + 1) as f32);
+        let before = dir.block_type_counts[&BLOCK_ON_DESTRUCTION_STAGE_CHANGE];
+        dir.on_destruction_damage(id, BASE, 200.0, scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_DESTRUCTION_STAGE_CHANGE], before);
+        for _ in 0..12 {
+            dir.step(0.25, 12.0, pos, scene, esm, &mut rpg, &mut ai, &mut live);
+        }
+        assert_eq!(rpg.destruction_stages[&id], (50.0, 4));
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_DESTRUCTION_STAGE_CHANGE], before + 1);
+        assert_eq!(count(esm, &rpg), (i + 1) as f32);
+    }
+    println!("Three placed regulators reached stages 3 and 4, disabled their corresponding linked arcs and incremented the quest counter once each");
+}
+
+#[test]
+#[ignore = "requires OPENBRYO_SOURCE_DATA and OPENBRYO_DATA including destruction.bin"]
+fn vault_destruction_profiles_and_scripts_match_the_source() {
+    let source = env::var_os("OPENBRYO_SOURCE_DATA").unwrap();
+    let data = env::var_os("OPENBRYO_DATA").unwrap();
+    let vfs = Vfs::open(Path::new(&source)).unwrap();
+    let raw = EsmIndex::open(vfs.find_plugin("FalloutNV.esm").unwrap()).unwrap();
+    let pack = PackedDataset::try_open(data).unwrap().unwrap();
+    let idx = pack.load_esm_index().unwrap();
+    assert!(raw.destruction == idx.destruction && raw.destruction_refs == idx.destruction_refs);
+    let target = CellTarget::Name("SecuritronVault".into());
+    exercise(&raw, &load_scene(&vfs, &raw, "WastelandNV", &target, 1).unwrap());
+    exercise(&idx, &pack.try_load_scene("WastelandNV", &target).unwrap().unwrap());
+}

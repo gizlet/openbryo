@@ -2,6 +2,7 @@
 //! `.obmsh`), pure-Rust ETC2 RGB8/RGBA8 EAC texture codec, and UV-preserving cell-LOD pipeline.
 
 pub mod binio;
+pub mod destruction;
 pub mod door_bases;
 pub use game_kit_pack::etc2;
 pub mod gzla;
