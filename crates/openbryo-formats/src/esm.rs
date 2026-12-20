@@ -1804,13 +1804,14 @@ impl QuestStage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuestObjective {
     pub index: i32,
     pub text: String,
     /// `QSTA` target reference FormIDs for quest compass/waypoint tracking.
     pub target_refs: Vec<u32>,
-    /// Optional `CTDA` conditions attached to each `QSTA` target `(ref_id, conditions)`.
+    /// One condition group per QSTA. Repeated placements are alternatives.
+    /// Legacy indexes omit unguarded rows.
     pub target_conditions: Vec<(u32, Vec<Condition>)>,
 }
 
@@ -11637,6 +11638,7 @@ fn read_quest_body(
                     if !obj.target_refs.contains(&id) {
                         obj.target_refs.push(id);
                     }
+                    obj.target_conditions.push((id, Vec::new()));
                 }
             }
             b"CTDA" if entry.is_some() || target.is_some() || (stages.is_empty() && objectives.is_empty()) => {
@@ -11646,12 +11648,8 @@ fn read_quest_body(
                 let cond = remapper.map_or(raw, |m| m.remap_condition(raw));
                 if let Some(row) = &mut entry {
                     row.conditions.push(cond);
-                } else if let (Some(obj), Some(id)) = (objectives.last_mut(), target) {
-                    if let Some((_, list)) = obj.target_conditions.iter_mut().find(|(r, _)| *r == id) {
-                        list.push(cond);
-                    } else {
-                        obj.target_conditions.push((id, vec![cond]));
-                    }
+                } else if let Some((_, list)) = objectives.last_mut().and_then(|o| o.target_conditions.last_mut()) {
+                    list.push(cond);
                 } else {
                     conditions.push(cond);
                 }
@@ -11712,8 +11710,6 @@ fn read_quest_body(
                 }
                 if !obj.target_refs.is_empty() {
                     ex.target_refs = obj.target_refs;
-                }
-                if !obj.target_conditions.is_empty() {
                     ex.target_conditions = obj.target_conditions;
                 }
             } else {
@@ -24981,6 +24977,13 @@ mod tests {
         assert_eq!((c.comp_val.to_bits(), c.reference), (mapped + 1, mapped + 2));
         assert_eq!(quest.conditions, [c]);
         assert_eq!(quest.objectives[0].target_conditions, [(mapped, vec![c])]);
+        let repeated = [body.clone(), sub(b"QSTA", &qid.to_le_bytes()), sub(b"CTDA", &condition),
+            sub(b"QSTA", &0x0100_8080u32.to_le_bytes())].concat();
+        parse_quests_buf(&rec(b"QUST", 0, qid, &repeated), &mut quests).unwrap();
+        let obj = &quests[&qid].objectives[0];
+        assert_eq!(obj.target_refs, [qid, 0x0100_8080]);
+        assert_eq!(obj.target_conditions.iter().map(|(id, group)| (*id, group.len())).collect::<Vec<_>>(),
+            [(qid, 1), (qid, 1), (0x0100_8080, 0)]);
         let patch = [sub(b"INDX", &10i16.to_le_bytes()), sub(b"CNAM", b"localized\0")].concat();
         apply_quests_plugin(&rec(b"QUST", 0, qid, &patch), &remap, &mut quests, &mut report).unwrap();
         let updated = &quests[&mapped].stages[0].entries;

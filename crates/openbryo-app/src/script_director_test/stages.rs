@@ -285,6 +285,11 @@ fn master_and_encoded_index_agree_on_every_quest_entry() {
             quest.edid
         );
         assert_eq!(quest.stages, baked.quests[id].stages, "{}", quest.edid);
+        assert_eq!(
+            quest.objectives, baked.quests[id].objectives,
+            "{}",
+            quest.edid
+        );
     }
     check(&baked).unwrap();
     println!(

@@ -94,10 +94,10 @@ pub(super) fn travel_goal(
     index: i32,
 ) -> Option<super::nav::Goal> {
     let objective = q.objectives.iter().find(|o| o.index == index)?;
-    objective
-        .target_refs
-        .iter()
-        .find_map(|&id| pilot::target(view, id, false, false).map(|(goal, _)| goal))
+    view.rpg
+        .eligible_quest_targets(view.esm, objective, view.world?.scene.cell_form_id)
+        .into_iter()
+        .find_map(|id| pilot::target(view, id, false, false).map(|(goal, _)| goal))
 }
 
 fn successful(view: &View<'_>, q: &QuestRecord) -> bool {

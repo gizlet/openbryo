@@ -1,6 +1,6 @@
 //! Resolve named story objectives, authored landmarks and live portal paths.
 use super::{active, dist, Goal, Pilot, Vec3, View};
-use openbryo_formats::esm::{eval_conditions_with_esm, QuestObjective, QuestRecord};
+use openbryo_formats::esm::{QuestObjective, QuestRecord};
 use openbryo_world::{portal::PortalNode, rpg::ActorAiState};
 
 // Follow the caravan approach and motel parking lot, then the highways via
@@ -541,24 +541,10 @@ impl Pilot {
                     (q.edid.as_str(), o.index),
                     ("VMS16b", 10 | 70) | ("VMS16", 70)
                 );
-                let ctx = o
-                    .target_conditions
-                    .iter()
-                    .any(|(_, c)| !c.is_empty())
-                    .then(|| {
-                        v.rpg
-                            .build_condition_context(0, None, false, w.scene.cell_form_id)
-                    });
-                o.target_refs
-                    .iter()
-                    .filter_map(|&rid| {
-                        if let Some(ctx) = &ctx {
-                            if !o.target_conditions.iter().any(|(target, conditions)| {
-                                *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
-                            }) {
-                                return None;
-                            }
-                        }
+                v.rpg
+                    .eligible_quest_targets(v.esm, o, w.scene.cell_form_id)
+                    .into_iter()
+                    .filter_map(|rid| {
                         let loot = matches!(
                             (q.edid.as_str(), o.index),
                             ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)

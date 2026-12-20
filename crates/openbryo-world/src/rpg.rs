@@ -2705,10 +2705,34 @@ impl RpgState {
         (title, fallback)
     }
 
-    /// 100% generic Bethesda `QOBJ` + `QSTA` Objective & Compass Waypoint Resolver!
-    /// Reads the tracked quest's active displayed uncompleted `QOBJ`, evaluates `QSTA` `CTDA`
-    /// conditions, locates target refs directly inside the current scene OR routes across cells
-    /// via `EsmIndex::door_owners` & `EsmIndex::persistent_positions`!
+    /// Return each eligible placement once, preserving the objective's authored order.
+    /// The same reference can have several separate QSTA condition groups. A sparse
+    /// legacy list may describe only the guarded subset of an objective's markers.
+    pub fn eligible_quest_targets(
+        &self,
+        esm: &EsmIndex,
+        objective: &openbryo_formats::esm::QuestObjective,
+        cell: Option<u32>,
+    ) -> Vec<u32> {
+        let groups = &objective.target_conditions;
+        let mut context = None;
+        objective.target_refs.iter().copied().filter(|&id| {
+            if id == 0 { return false; }
+            let mut guarded = false;
+            for (reference, terms) in groups {
+                if *reference != id { continue; }
+                guarded = true;
+                if terms.is_empty() || eval_conditions_with_esm(terms,
+                    context.get_or_insert_with(|| self.build_condition_context(0, None, false, cell)), esm)
+                {
+                    return true;
+                }
+            }
+            !guarded
+        }).collect()
+    }
+
+    /// Resolve the displayed objective's eligible markers through nearby actors and portals.
     pub fn resolve_quest_waypoint(
         &self,
         esm: &EsmIndex,
@@ -2768,24 +2792,7 @@ impl RpgState {
             return make(&quest_title, &label, None, WaypointTargetKind::None);
         };
 
-        let ctx = self.build_condition_context(0, None, false, scene.cell_form_id);
-
-        // Gather candidate target ref FormIDs from `QSTA` (honoring `CTDA` conditions on each target!)
-        let mut candidates: Vec<u32> = Vec::new();
-        if !obj.target_conditions.is_empty() {
-            for (ref_id, conds) in &obj.target_conditions {
-                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, esm)) {
-                    candidates.push(*ref_id);
-                }
-            }
-        }
-        if candidates.is_empty() {
-            for &ref_id in &obj.target_refs {
-                if ref_id != 0 {
-                    candidates.push(ref_id);
-                }
-            }
-        }
+        let candidates = self.eligible_quest_targets(esm, obj, scene.cell_form_id);
 
         // Helper: find an exterior-exiting door inside an interior cell via `esm.door_owners`.
         let find_exterior_exit_door = || -> Option<Vec3> {
@@ -6937,6 +6944,30 @@ mod tests {
         assert!(outcome.skill_check_passed && rpg.passed_skill_checks.contains(&807));
         assert_eq!(outcome.script_report.xp_awarded, 0);
         assert_eq!(rpg.xp, before, "an unscripted reply cannot add a second XP source");
+    }
+
+    #[test]
+    fn repeated_and_sparse_objective_targets_do_not_resurrect_ineligible_placements() {
+        use openbryo_formats::esm::{Condition, QuestObjective, CTDA_GET_GLOBAL_VALUE};
+        let esm = test_dialogue_esm(Default::default());
+        let gate = |value| Condition {
+            operator: 0, func_id: CTDA_GET_GLOBAL_VALUE, comp_val: value,
+            param1: 1001, param2: 0, run_on: 0, reference: 0,
+        };
+        let mut obj = QuestObjective {
+            index: 5, text: String::new(), target_refs: vec![10, 20, 30, 40],
+            target_conditions: vec![(10, vec![gate(0.0)]), (20, vec![gate(1.0)]),
+                (30, vec![]), (10, vec![gate(2.0)])],
+        };
+        let mut state = RpgState::default();
+        assert_eq!(state.eligible_quest_targets(&esm, &obj, None), [30, 40]);
+        for (value, expected) in [(0.0, 10), (1.0, 20), (2.0, 10)] {
+            state.globals.insert(1001, value);
+            assert_eq!(state.eligible_quest_targets(&esm, &obj, None), [expected, 30, 40]);
+        }
+        obj.target_refs.truncate(2);
+        state.globals.insert(1001, 3.0);
+        assert!(state.eligible_quest_targets(&esm, &obj, None).is_empty());
     }
 
     #[test]
